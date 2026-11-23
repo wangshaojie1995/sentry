@@ -182,7 +182,7 @@ function resolveExpression(
       if (isTokenReference(token) && token.text in referenceMap) {
         return referenceMap[token.text]!;
       }
-      return isTokenFreeText(token) ? '' : token.text;
+      return isTokenFreeText(token) ? token.text.trim() : token.text;
     })
     .filter(text => text.length > 0)
     .join(' ');
@@ -206,11 +206,12 @@ function unresolveExpression(
   }
 
   return tokenizeExpression(expression)
-    .map(token =>
-      isTokenFunction(token)
-        ? (labelByKey.get(getAggregateKey(token.text)) ?? token.text)
-        : token.text
-    )
+    .map(token => {
+      if (isTokenFunction(token)) {
+        return labelByKey.get(getAggregateKey(token.text)) ?? token.text;
+      }
+      return isTokenFreeText(token) ? token.text.trim() : token.text;
+    })
     .filter(text => text.length > 0)
     .join(' ');
 }
@@ -300,26 +301,33 @@ export function rowsFromFields(
       .map(field => columnKey(field))
   );
 
-  // Pair equation fields with the previous equation rows, in order. Where the
-  // old labels still spell the saved text, reserve the rows they name that no
-  // visible field will match: hidden rows, so a visible field with the same
-  // aggregate cannot claim them, and visible rows whose field went away, which
-  // become hidden rows.
+  // Pair equation fields with the previous equation rows: the row that still
+  // spells the same text first, then the rest in order, so a delete or reorder
+  // outside the list does not shift the pairs. Where the old labels still spell
+  // the saved text, reserve the rows they name that no visible field will
+  // match: hidden rows, so a visible field with the same aggregate cannot claim
+  // them, and visible rows whose field went away, which become hidden rows.
   const previousMap = getReferenceMap(previous);
   const previousLabels = new Set(Object.keys(previousMap));
   const previousEquations = previous.filter(isEquationRow);
+  const previousTexts = new Map(
+    previousEquations.map(row => [row, resolveExpression(row.expression, previousMap)])
+  );
   const reusedHidden: Array<{index: number; row: MetricRow}> = [];
   const equationMatches = new Map<number, {keepsLabels: boolean; row: EquationRow}>();
   fields.forEach((field, fieldIndex) => {
     if (field.kind !== FieldValueKind.EQUATION) {
       return;
     }
-    const match = previousEquations[equationMatches.size];
+    const match =
+      previousEquations.find(
+        row => unused.has(row) && previousTexts.get(row) === field.field
+      ) ?? previousEquations.find(row => unused.has(row));
     if (!match) {
       return;
     }
     unused.delete(match);
-    const keepsLabels = resolveExpression(match.expression, previousMap) === field.field;
+    const keepsLabels = previousTexts.get(match) === field.field;
     equationMatches.set(fieldIndex, {row: match, keepsLabels});
     if (!keepsLabels) {
       return;
