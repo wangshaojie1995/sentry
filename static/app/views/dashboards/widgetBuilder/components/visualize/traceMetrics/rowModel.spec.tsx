@@ -440,6 +440,19 @@ describe('rowModel', () => {
       expect(next[2]).toMatchObject({id: rows[3]!.id, expression: 'A + B'});
     });
 
+    it('keeps an unchanged equation paired when one is added before it outside the model', () => {
+      let rows = rowsFromFields([fn(SUM_FOO), fn(SUM_FOO), eq('')]);
+      rows = setEquationExpression(rows, rows[2]!.id, 'A + B');
+
+      const next = rowsFromFields(
+        [fn(SUM_FOO), fn(SUM_FOO), eq(`${SUM_FOO} * 2`), eq(`${SUM_FOO} + ${SUM_FOO}`)],
+        rows
+      );
+
+      expect(next[2]).toMatchObject({expression: 'A * 2'});
+      expect(next[3]).toMatchObject({id: rows[2]!.id, expression: 'A + B'});
+    });
+
     it('hides a named row whose field was removed outside the model', () => {
       const rows = rowsFromFields([
         fn(SUM_FOO),

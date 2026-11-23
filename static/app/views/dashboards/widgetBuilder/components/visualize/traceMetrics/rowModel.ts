@@ -313,26 +313,39 @@ export function rowsFromFields(
   const previousTexts = new Map(
     previousEquations.map(row => [row, resolveExpression(row.expression, previousMap)])
   );
-  const reusedHidden: Array<{index: number; row: MetricRow}> = [];
+  const equationFields = fields.flatMap((field, fieldIndex) =>
+    field.kind === FieldValueKind.EQUATION ? [{field, fieldIndex}] : []
+  );
   const equationMatches = new Map<number, {keepsLabels: boolean; row: EquationRow}>();
-  fields.forEach((field, fieldIndex) => {
-    if (field.kind !== FieldValueKind.EQUATION) {
-      return;
+  const pairWhere = (accept: (row: EquationRow, text: string) => boolean) => {
+    for (const {field, fieldIndex} of equationFields) {
+      if (equationMatches.has(fieldIndex)) {
+        continue;
+      }
+      const match = previousEquations.find(
+        row => unused.has(row) && accept(row, field.field)
+      );
+      if (match) {
+        unused.delete(match);
+        equationMatches.set(fieldIndex, {
+          row: match,
+          keepsLabels: previousTexts.get(match) === field.field,
+        });
+      }
     }
-    const match =
-      previousEquations.find(
-        row => unused.has(row) && previousTexts.get(row) === field.field
-      ) ?? previousEquations.find(row => unused.has(row));
-    if (!match) {
-      return;
+  };
+  // Exact matches go first, so an equation added or changed earlier in the
+  // list cannot take an unchanged one's row.
+  pairWhere((row, text) => previousTexts.get(row) === text);
+  pairWhere(() => true);
+
+  const reusedHidden: Array<{index: number; row: MetricRow}> = [];
+  for (const {fieldIndex} of equationFields) {
+    const match = equationMatches.get(fieldIndex);
+    if (!match?.keepsLabels) {
+      continue;
     }
-    unused.delete(match);
-    const keepsLabels = previousTexts.get(match) === field.field;
-    equationMatches.set(fieldIndex, {row: match, keepsLabels});
-    if (!keepsLabels) {
-      return;
-    }
-    for (const token of tokenizeExpression(match.expression, previousLabels)) {
+    for (const token of tokenizeExpression(match.row.expression, previousLabels)) {
       if (!isTokenReference(token)) {
         continue;
       }
@@ -350,7 +363,7 @@ export function rowsFromFields(
         });
       }
     }
-  });
+  }
 
   const rows: TraceMetricRow[] = [];
   const pendingEquations: Array<{reused: boolean; row: EquationRow; text: string}> = [];
