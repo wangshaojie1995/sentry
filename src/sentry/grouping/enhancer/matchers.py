@@ -1,30 +1,14 @@
-from typing import Any
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, TypedDict
 
 from sentry.grouping.utils import bool_from_string
 from sentry.stacktraces.functions import get_function_name_for_frame
 from sentry.stacktraces.platform import get_behavior_family_for_platform
 from sentry.utils import metrics
-from sentry.utils.glob import glob_match
-from sentry.utils.safe import get_path
 
 from .exceptions import InvalidEnhancerConfig
-
-
-def _cached(cache, function, *args, **kwargs):
-    """Calls ``function`` or retrieves its return value from the ``cache``.
-
-    This is similar to ``functools.cache``, but uses a custom cache instead
-    of a global one. The cache can be shared between multiple functions.
-    """
-    key = (function, args, tuple(sorted(kwargs.items())))
-
-    if key in cache:
-        rv = cache[key]
-    else:
-        rv = cache[key] = function(*args)
-
-    return rv
-
 
 MATCH_KEYS = {
     "path": "p",
@@ -64,60 +48,87 @@ MATCHERS = {
     "value": "value",
     "mechanism": "mechanism",
     "category": "category",
-    # fingerprinting specific fields
+    # fingerprinting-specific fields
     "family": "family",
     "app": "app",
 }
 
 
-def _get_function_name(frame_data: dict, platform: str | None):
+class MatchFrame(TypedDict):
+    category: bytes | None
+    family: bytes | None
+    function: bytes
+    in_app: bool | None
+    orig_in_app: int | None
+    module: bytes | None
+    package: bytes | None
+    path: bytes | None
+
+
+def _get_function_name(frame_data: dict[str, Any], platform: str | None) -> str:
     function_name = get_function_name_for_frame(frame_data, platform)
 
     return function_name or "<unknown>"
 
 
-def create_match_frame(frame_data: dict, platform: str | None) -> dict:
+def _encode_if_str(value: str | bytes | None) -> bytes | None:
+    return value.encode("utf-8") if isinstance(value, str) else value
+
+
+def _normalize_path(value: str | bytes | None) -> bytes | None:
+    # Path-like matchers are case-insensitive and use `/` as the file-system separator.
+    encoded_value = _encode_if_str(value)
+    if isinstance(encoded_value, bytes):
+        return encoded_value.lower().replace(b"\\", b"/")
+    return encoded_value
+
+
+def create_match_frame(frame_data: dict[str, Any], platform: str | None) -> MatchFrame:
     """Create flat dict of values relevant to matchers"""
-    match_frame = dict(
-        category=get_path(frame_data, "data", "category"),
-        family=get_behavior_family_for_platform(frame_data.get("platform") or platform),
-        function=_get_function_name(frame_data, platform),
+    frame_metadata = frame_data.get("data")
+    if not isinstance(frame_metadata, Mapping):
+        frame_metadata = {}
+
+    category = _encode_if_str(frame_metadata.get("category"))
+    module = _encode_if_str(frame_data.get("module"))
+
+    package = _normalize_path(frame_data.get("package"))
+    path = _normalize_path(frame_data.get("abs_path") or frame_data.get("filename"))
+
+    return MatchFrame(
+        category=category,
+        family=get_behavior_family_for_platform(frame_data.get("platform") or platform).encode(
+            "utf-8"
+        ),
+        function=_get_function_name(frame_data, platform).encode("utf-8"),
         in_app=frame_data.get("in_app"),
-        orig_in_app=get_path(frame_data, "data", "orig_in_app"),
-        module=get_path(frame_data, "module"),
-        package=frame_data.get("package"),
-        path=frame_data.get("abs_path") or frame_data.get("filename"),
+        orig_in_app=frame_metadata.get("orig_in_app"),
+        module=module,
+        package=package,
+        path=path,
     )
-
-    for key in list(match_frame.keys()):
-        value = match_frame[key]
-        if isinstance(value, (bytes, str)):
-            if isinstance(value, str):
-                value = match_frame[key] = value.encode("utf-8")
-
-            if key in ("package", "path"):
-                # NOTE: path-like matchers are case insensitive, and normalize
-                # file-system separators to `/`.
-                # We do this here in a central place instead of in each matcher separately.
-                value = match_frame[key] = value.lower().replace(b"\\", b"/")
-
-    return match_frame
 
 
 class EnhancementMatch:
-    def matches_frame(self, frames, idx, exception_data, cache):
+    key: str
+    pattern: str
+
+    @property
+    def description(self) -> str:
         raise NotImplementedError()
 
-    def _to_config_structure(self, version):
+    def _to_config_structure(self, version: int) -> str:
         raise NotImplementedError()
 
     @staticmethod
-    def _from_config_structure(obj, version):
-        val = obj
+    def _from_config_structure(config_structure: str, version: int) -> EnhancementMatch:
+        val = config_structure
         if val.startswith("|[") and val.endswith("]"):
-            return CalleeMatch(EnhancementMatch._from_config_structure(val[2:-1], version))
+            frame_match: Any = EnhancementMatch._from_config_structure(val[2:-1], version)
+            return CalleeMatch(frame_match)
         if val.startswith("[") and val.endswith("]|"):
-            return CallerMatch(EnhancementMatch._from_config_structure(val[1:-2], version))
+            frame_match = EnhancementMatch._from_config_structure(val[1:-2], version)
+            return CallerMatch(frame_match)
 
         if val.startswith("!"):
             negated = True
@@ -138,182 +149,66 @@ InstanceKey = tuple[str, str, bool]
 
 class FrameMatch(EnhancementMatch):
     # Global registry of matchers
-    instances: dict[InstanceKey, EnhancementMatch] = {}
-    field: Any = None
+    instances: dict[InstanceKey, FrameMatch] = {}
 
     @classmethod
-    def from_key(cls, key: str, pattern: str, negated: bool) -> EnhancementMatch:
+    def from_key(cls, key: str, pattern: str, negated: bool) -> FrameMatch:
         instance_key = (key, pattern, negated)
         if instance_key in cls.instances:
             instance = cls.instances[instance_key]
         else:
-            instance = cls.instances[instance_key] = cls._from_key(key, pattern, negated)
+            instance = cls.instances[instance_key] = cls(key, pattern, negated)
             metrics.gauge("grouping.enhancer.matchers.registry_size", len(cls.instances))
 
         return instance
 
-    @classmethod
-    def _from_key(cls, key: str, pattern: str, negated: bool) -> EnhancementMatch:
-        subclass = {
-            "package": PackageMatch,
-            "path": PathMatch,
-            "family": FamilyMatch,
-            "app": InAppMatch,
-            "function": FunctionMatch,
-            "module": ModuleMatch,
-            "category": CategoryMatch,
-            "type": ExceptionTypeMatch,
-            "value": ExceptionValueMatch,
-            "mechanism": ExceptionMechanismMatch,
-        }[MATCHERS[key]]
-
-        return subclass(key, pattern, negated)
-
-    def __init__(self, key, pattern, negated=False):
+    def __init__(self, key: str, pattern: str, negated: bool = False):
         super().__init__()
         try:
             self.key = MATCHERS[key]
         except KeyError:
             raise InvalidEnhancerConfig("Unknown matcher '%s'" % key)
         self.pattern = pattern
-        self._encoded_pattern = pattern.encode("utf-8")
         self.negated = negated
 
     @property
     def description(self) -> str:
+        pattern_contains_whitespace = self.pattern.split() != [self.pattern]
         return "{}{}:{}".format(
-            self.negated and "!" or "",
+            "!" if self.negated else "",
             self.key,
-            self.pattern.split() != [self.pattern] and '"%s"' % self.pattern or self.pattern,
+            self.pattern if not pattern_contains_whitespace else f'"{self.pattern}"',
         )
 
-    def matches_frame(self, frames, idx, exception_data, cache):
-        match_frame = frames[idx]
-        rv = self._positive_frame_match(match_frame, exception_data, cache)
-        if self.negated:
-            rv = not rv
-        return rv
+    def _to_config_structure(self, version: int) -> str:
+        """
+        Convert the matcher into a string of the form
+            <match_type><match_pattern>
+        where
+            match_type is a single letter code for the match type (see MATCH_KEYS)
+            match_pattern is the value to match against
 
-    def _positive_frame_match(self, match_frame, exception_data, cache):
-        # Implement is subclasses
-        raise NotImplementedError
-
-    def _to_config_structure(self, version):
+        This will be preceded by a `!` if the match is negated. Families against which to match are
+        also converted to single-letter abbreviations, and in-app booleans are converted to 0 or 1.
+        """
+        # Convert the families to match into a string of single letter abbreviations (so
+        # `javascript,native` becomes `JN`, for example)
         if self.key == "family":
-            arg = "".join(_f for _f in [FAMILIES.get(x) for x in self.pattern.split(",")] if _f)
+            family_abbreviations = [FAMILIES.get(family) for family in self.pattern.split(",")]
+            value_to_match = "".join(
+                # Filter out Nones (which come from unrecognized families)
+                [abbreviation for abbreviation in family_abbreviations if abbreviation]
+            )
         elif self.key == "app":
             boolified_pattern = bool_from_string(self.pattern)
-            arg = "1" if boolified_pattern is True else "0" if boolified_pattern is False else ""
+            value_to_match = (
+                "1" if boolified_pattern is True else "0" if boolified_pattern is False else ""
+            )
         else:
-            arg = self.pattern
-        return ("!" if self.negated else "") + MATCH_KEYS[self.key] + arg
+            value_to_match = self.pattern
 
-
-def path_like_match(pattern, value):
-    """Stand-alone function for use with ``_cached``"""
-    if glob_match(value, pattern, ignorecase=False, doublestar=True, path_normalize=True):
-        return True
-    if not value.startswith(b"/") and glob_match(
-        b"/" + value, pattern, ignorecase=False, doublestar=True, path_normalize=True
-    ):
-        return True
-
-    return False
-
-
-class PathLikeMatch(FrameMatch):
-    def __init__(self, key, pattern, negated=False):
-        # NOTE: We do not want to mess with `pattern` directly, as that is used for the `description`.
-        # We rather want to `lower()` only the encoded pattern used within glob matching.
-        super().__init__(key, pattern, negated)
-        self._encoded_pattern = pattern.lower().encode("utf-8")
-
-    def _positive_frame_match(self, match_frame, exception_data, cache):
-        value = match_frame[self.field]
-        if value is None:
-            return False
-
-        return _cached(cache, path_like_match, self._encoded_pattern, value)
-
-
-class PackageMatch(PathLikeMatch):
-    field = "package"
-
-
-class PathMatch(PathLikeMatch):
-    field = "path"
-
-
-class FamilyMatch(FrameMatch):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._flags = set(self._encoded_pattern.split(b","))
-
-    def _positive_frame_match(self, match_frame, exception_data, cache):
-        if b"all" in self._flags:
-            return True
-
-        return match_frame["family"] in self._flags
-
-
-class InAppMatch(FrameMatch):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._ref_val = bool_from_string(self.pattern)
-
-    def _positive_frame_match(self, match_frame, exception_data, cache):
-        ref_val = self._ref_val
-        return ref_val is not None and ref_val == bool(match_frame["in_app"])
-
-
-class FrameFieldMatch(FrameMatch):
-    def _positive_frame_match(self, match_frame, exception_data, cache):
-        field = match_frame[self.field]
-        if field is None:
-            return False
-        if field == self._encoded_pattern:
-            return True
-
-        return _cached(cache, glob_match, field, self._encoded_pattern)
-
-
-class FunctionMatch(FrameFieldMatch):
-    field = "function"
-
-
-class ModuleMatch(FrameFieldMatch):
-    field = "module"
-
-
-class CategoryMatch(FrameFieldMatch):
-    field = "category"
-
-
-class ExceptionFieldMatch(FrameMatch):
-    field_path: list[str]
-
-    def matches_frame(self, frames, idx, exception_data, cache):
-        match_frame = None
-        rv = self._positive_frame_match(match_frame, exception_data, cache)
-        if self.negated:
-            rv = not rv
-        return rv
-
-    def _positive_frame_match(self, frame_data, exception_data, cache):
-        field = get_path(exception_data, *self.field_path) or "<unknown>"
-        return _cached(cache, glob_match, field, self._encoded_pattern)
-
-
-class ExceptionTypeMatch(ExceptionFieldMatch):
-    field_path = ["type"]
-
-
-class ExceptionValueMatch(ExceptionFieldMatch):
-    field_path = ["value"]
-
-
-class ExceptionMechanismMatch(ExceptionFieldMatch):
-    field_path = ["mechanism", "type"]
+        match_type_abbreviation = MATCH_KEYS[self.key]
+        return ("!" if self.negated else "") + match_type_abbreviation + value_to_match
 
 
 class CallerMatch(EnhancementMatch):
@@ -324,11 +219,8 @@ class CallerMatch(EnhancementMatch):
     def description(self) -> str:
         return f"[ {self.inner.description} ] |"
 
-    def _to_config_structure(self, version):
+    def _to_config_structure(self, version: int) -> str:
         return f"[{self.inner._to_config_structure(version)}]|"
-
-    def matches_frame(self, frames, idx, exception_data, cache):
-        return idx > 0 and self.inner.matches_frame(frames, idx - 1, exception_data, cache)
 
 
 class CalleeMatch(EnhancementMatch):
@@ -339,10 +231,5 @@ class CalleeMatch(EnhancementMatch):
     def description(self) -> str:
         return f"| [ {self.inner.description} ]"
 
-    def _to_config_structure(self, version):
+    def _to_config_structure(self, version: int) -> str:
         return f"|[{self.inner._to_config_structure(version)}]"
-
-    def matches_frame(self, frames, idx, exception_data, cache):
-        return idx < len(frames) - 1 and self.inner.matches_frame(
-            frames, idx + 1, exception_data, cache
-        )

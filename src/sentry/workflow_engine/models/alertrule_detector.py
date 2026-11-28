@@ -1,10 +1,39 @@
-from django.db.models import CheckConstraint, Q
+from typing import ClassVar
+
+from django.db.models import CheckConstraint, Q, UniqueConstraint
 
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import DefaultFieldsModel, FlexibleForeignKey, region_silo_model
+from sentry.constants import ObjectStatus
+from sentry.db.models import (
+    BoundedBigIntegerField,
+    DefaultFieldsModel,
+    FlexibleForeignKey,
+    cell_silo_model,
+)
+from sentry.db.models.manager.base import BaseManager
+from sentry.db.models.manager.base_query_set import BaseQuerySet
 
 
-@region_silo_model
+class AlertRuleDetectorManager(BaseManager["AlertRuleDetector"]):
+    """
+    Default manager that excludes rows whose related Detector is
+    pending deletion or being deleted.
+    """
+
+    def get_queryset(self) -> BaseQuerySet["AlertRuleDetector"]:
+        return (
+            super()
+            .get_queryset()
+            .exclude(
+                detector__status__in=(
+                    ObjectStatus.PENDING_DELETION,
+                    ObjectStatus.DELETION_IN_PROGRESS,
+                )
+            )
+        )
+
+
+@cell_silo_model
 class AlertRuleDetector(DefaultFieldsModel):
     """
     A lookup model for rules and detectors.
@@ -12,21 +41,28 @@ class AlertRuleDetector(DefaultFieldsModel):
 
     __relocation_scope__ = RelocationScope.Organization
 
-    alert_rule = FlexibleForeignKey("sentry.AlertRule", null=True)
-    rule = FlexibleForeignKey("sentry.Rule", null=True)
+    objects: ClassVar[AlertRuleDetectorManager] = AlertRuleDetectorManager()
+    objects_for_deletion: ClassVar[BaseManager["AlertRuleDetector"]] = BaseManager()
+
+    alert_rule_id = BoundedBigIntegerField(null=True, db_index=True)
+    rule_id = BoundedBigIntegerField(null=True, db_index=True)
     detector = FlexibleForeignKey("workflow_engine.Detector")
 
     class Meta:
         db_table = "workflow_engine_alertruledetector"
         app_label = "workflow_engine"
         unique_together = (
-            ("detector", "rule"),
-            ("detector", "alert_rule"),
+            ("detector", "rule_id"),
+            ("detector", "alert_rule_id"),
         )
         constraints = [
             CheckConstraint(
-                condition=Q(rule__isnull=False, alert_rule__isnull=True)
-                | Q(rule__isnull=True, alert_rule__isnull=False),
+                condition=Q(rule_id__isnull=False, alert_rule_id__isnull=True)
+                | Q(rule_id__isnull=True, alert_rule_id__isnull=False),
                 name="rule_or_alert_rule_detector",
+            ),
+            UniqueConstraint(
+                fields=["alert_rule_id"],
+                name="workflow_engine_alert_rule_id",
             ),
         ]

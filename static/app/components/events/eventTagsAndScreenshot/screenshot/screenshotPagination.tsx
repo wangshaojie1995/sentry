@@ -1,21 +1,21 @@
-import type {ReactEventHandler} from 'react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
 
-import {Button} from 'sentry/components/button';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import {IconChevron} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
 import {t} from 'sentry/locale';
 
 type Props = {
   nextDisabled: boolean;
-  onNext: ReactEventHandler;
-  onPrevious: ReactEventHandler;
+  onNext: React.MouseEventHandler;
+  onPrevious: React.MouseEventHandler;
   previousDisabled: boolean;
   className?: string;
   headerText?: React.ReactNode;
 };
 
-function ScreenshotPagination({
+export function ScreenshotPagination({
   className,
   previousDisabled,
   nextDisabled,
@@ -32,7 +32,7 @@ function ScreenshotPagination({
         disabled={previousDisabled}
         onClick={onPrevious}
       />
-      <span data-test-id="pagination-header-text">{headerText}</span>
+      <span>{headerText}</span>
       <Button
         icon={<IconChevron direction="right" />}
         aria-label={t('Next')}
@@ -52,7 +52,5 @@ const Wrapper = styled(PanelHeader)`
   align-items: center;
   justify-content: space-between;
   text-transform: none;
-  background: ${p => p.theme.background};
+  background: ${p => p.theme.tokens.background.primary};
 `;
-
-export default ScreenshotPagination;

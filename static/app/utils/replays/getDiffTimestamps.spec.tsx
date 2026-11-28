@@ -13,15 +13,15 @@ import {ReplayRecordFixture} from 'sentry-fixture/replayRecord';
 import {
   getReplayDiffOffsetsFromEvent,
   getReplayDiffOffsetsFromFrame,
-} from 'sentry/utils/replays/getDiffTimestamps';
-import hydrateBreadcrumbs from 'sentry/utils/replays/hydrateBreadcrumbs';
-import ReplayReader from 'sentry/utils/replays/replayReader';
+} from './getDiffTimestamps';
+import {hydrateBreadcrumbs} from './hydrateBreadcrumbs';
+import {ReplayReader} from './replayReader';
 import {
   IncrementalSource,
   isHydrationErrorFrame,
   type RawBreadcrumbFrame,
-} from 'sentry/utils/replays/types';
-import type {ReplayError} from 'sentry/views/replays/types';
+  type RawReplayError,
+} from './types';
 
 const START_DATE = new Date('2022-06-15T00:40:00.000Z');
 const INIT_DATE = new Date('2022-06-15T00:40:00.100Z');
@@ -32,28 +32,17 @@ const INCR_DATE = new Date('2022-06-15T00:40:05.000Z');
 const CRUMB_2_DATE = new Date('2022-06-15T00:40:05.350Z');
 const END_DATE = new Date('2022-06-15T00:50:00.555Z');
 
-const replayRecord = ReplayRecordFixture({
-  started_at: START_DATE,
-  finished_at: END_DATE,
-});
+const replayRecord = ReplayRecordFixture({started_at: START_DATE, finished_at: END_DATE});
 
 const RRWEB_EVENTS = [
-  ...RRWebInitFrameEventsFixture({
-    timestamp: INIT_DATE,
-  }),
+  ...RRWebInitFrameEventsFixture({timestamp: INIT_DATE}),
   RRWebFullSnapshotFrameEventFixture({timestamp: FULL_DATE}),
   RRWebIncrementalSnapshotFrameEventFixture({
     timestamp: INCR_DATE,
     data: {
       source: IncrementalSource.Mutation,
       adds: [
-        {
-          node: RRWebDOMFrameFixture({
-            tagName: 'canvas',
-          }),
-          parentId: 0,
-          nextId: null,
-        },
+        {node: RRWebDOMFrameFixture({tagName: 'canvas'}), parentId: 0, nextId: null},
       ],
       removes: [],
       texts: [],
@@ -62,7 +51,7 @@ const RRWEB_EVENTS = [
   }),
 ];
 
-function getMockReplay(rrwebEvents: any[], errors: ReplayError[]) {
+function getMockReplay(rrwebEvents: any[], errors: RawReplayError[]) {
   const attachments = [...rrwebEvents];
   const replay = ReplayReader.factory({
     replayRecord,
@@ -77,16 +66,14 @@ function getMockReplay(rrwebEvents: any[], errors: ReplayError[]) {
 function getMockReplayWithCrumbFrame(
   rrwebEvents: any[],
   crumbFrame: RawBreadcrumbFrame,
-  errors: ReplayError[]
+  errors: RawReplayError[]
 ) {
   const attachments = [...rrwebEvents];
 
   attachments.push(
     ReplayBreadcrumbFrameEventFixture({
       timestamp: new Date(crumbFrame.timestamp),
-      data: {
-        payload: crumbFrame,
-      },
+      data: {payload: crumbFrame},
     })
   );
 
@@ -155,7 +142,7 @@ describe('getReplayDiffOffsetsFromEvent', () => {
     });
     const errorEvent = EventFixture({dateCreated: ERROR_DATE.toISOString()});
     const {replay} = getMockReplayWithCrumbFrame(RRWEB_EVENTS, rawHydrationCrumbFrame, [
-      errorEvent as any as ReplayError,
+      errorEvent as any as RawReplayError,
     ]);
 
     const [hydratedHydrationCrumbFrame] = hydrateBreadcrumbs(replayRecord, [
@@ -170,7 +157,7 @@ describe('getReplayDiffOffsetsFromEvent', () => {
 
   it('should get offsets when no hydration breadcrumb exists', () => {
     const errorEvent = EventFixture({dateCreated: ERROR_DATE.toISOString()});
-    const {replay} = getMockReplay(RRWEB_EVENTS, [errorEvent as any as ReplayError]);
+    const {replay} = getMockReplay(RRWEB_EVENTS, [errorEvent as any as RawReplayError]);
 
     expect(getReplayDiffOffsetsFromEvent(replay!, errorEvent)).toEqual({
       frameOrEvent: errorEvent,

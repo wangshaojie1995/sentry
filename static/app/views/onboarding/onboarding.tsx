@@ -1,124 +1,275 @@
-import {useCallback, useContext, useEffect, useRef, useState} from 'react';
-import styled from '@emotion/styled';
-import type {MotionProps} from 'framer-motion';
-import {AnimatePresence, motion, useAnimation} from 'framer-motion';
+import {useCallback, useEffect, useLayoutEffect, useState} from 'react';
+import {IconArrow} from '@sentry/icons/arrow';
+import {AnimatePresence, motion} from 'framer-motion';
 
-import {removeProject} from 'sentry/actionCreators/projects';
-import type {ButtonProps} from 'sentry/components/button';
-import {Button} from 'sentry/components/button';
-import type {OpenConfirmOptions} from 'sentry/components/confirm';
-import Confirm, {openConfirmModal} from 'sentry/components/confirm';
-import Hook from 'sentry/components/hook';
-import Link from 'sentry/components/links/link';
-import LogoSentry from 'sentry/components/logoSentry';
-import {OnboardingContext} from 'sentry/components/onboarding/onboardingContext';
+import {Button} from '@sentry/scraps/button';
+import {Flex, Grid, Stack} from '@sentry/scraps/layout';
+
+import {LogoSentry} from 'sentry/components/logoSentry';
+import {
+  OnboardingContextProvider,
+  useOnboardingContext,
+} from 'sentry/components/onboarding/onboardingContext';
+import {Stepper} from 'sentry/components/onboarding/stepper';
 import {useRecentCreatedProject} from 'sentry/components/onboarding/useRecentCreatedProject';
-import Redirect from 'sentry/components/redirect';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import categoryList from 'sentry/data/platformPickerCategories';
-import platforms from 'sentry/data/platforms';
-import {IconArrow} from 'sentry/icons';
+import {Redirect} from 'sentry/components/redirect';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {categoryList} from 'sentry/data/platformPickerCategories';
+import {allPlatforms as platforms} from 'sentry/data/platforms';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
 import type {OnboardingSelectedSDK} from 'sentry/types/onboarding';
-import {defined} from 'sentry/utils';
-import {trackAnalytics} from 'sentry/utils/analytics';
-import {handleXhrErrorResponse} from 'sentry/utils/handleXhrErrorResponse';
-import testableTransition from 'sentry/utils/testableTransition';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
-import PageCorners from 'sentry/views/onboarding/components/pageCorners';
-import {useOnboardingSidebar} from 'sentry/views/onboarding/useOnboardingSidebar';
+import type {PlatformKey} from 'sentry/types/platform';
+import {defined} from 'sentry/utils/defined';
+import {useReplayForCriticalFlow} from 'sentry/utils/replays/useReplayForCriticalFlow';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useExperiment} from 'sentry/utils/useExperiment';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
 
-import Stepper from './components/stepper';
-import {PlatformSelection} from './platformSelection';
-import SetupDocs from './setupDocs';
-import type {StepDescriptor} from './types';
-import TargetedOnboardingWelcome from './welcome';
+import {FOOTER_HEIGHT} from './components/genericFooter';
+import {NewWelcomeUI} from './components/newWelcome';
+import {OnboardingSkipButton} from './components/onboardingSkipButton';
+import {ONBOARDING_STAGGER} from './animations';
+import {ScmConnect} from './scmConnect';
+import {ScmMessaging, SCM_MESSAGING_TITLE} from './scmMessaging';
+import {ScmPlatformFeatures} from './scmPlatformFeatures';
+import {SetupDocs} from './setupDocs';
+import {OnboardingStepId, type StepDescriptor, type StepProps} from './types';
+import {useBackActions} from './useBackActions';
 
-type RouteParams = {
-  step: string;
-};
+// Genuine new-org onboarding happens shortly after org creation. Existing orgs
+// only reach /onboarding via stale links + login replay and are far older than
+// this window, so gating exposure on org age keeps them out of the experiment.
+const NEW_ORG_ONBOARDING_WINDOW_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
-type Props = RouteComponentProps<RouteParams, {}>;
+/**
+ * On now that the messaging experiment has a rollout segment. Keep this as the
+ * one place to turn reporting off again if the rollout is pulled, so the
+ * experiment population does not fill with rows from a control-only config.
+ */
+const SCM_MESSAGING_EXPOSURE_ENABLED = true;
 
-function getOrganizationOnboardingSteps(): StepDescriptor[] {
-  return [
-    {
-      id: 'welcome',
-      title: t('Welcome'),
-      Component: TargetedOnboardingWelcome,
-      cornerVariant: 'top-right',
-    },
-    {
-      id: 'select-platform',
-      title: t('Select platform'),
-      Component: PlatformSelection,
-      hasFooter: true,
-      cornerVariant: 'top-left',
-    },
-    {
-      id: 'setup-docs',
-      title: t('Install the Sentry SDK'),
-      Component: SetupDocs,
-      hasFooter: true,
-      cornerVariant: 'top-left',
-    },
-  ];
+// Adapters bridge the SCM step components — which accept all flow state via
+// props — to the onboarding flow's OnboardingContext. They let the same step
+// components be reused by other flows (e.g. project creation) that source
+// state from somewhere other than session storage.
+
+function ScmConnectAdapter({onComplete, genBackButton}: StepProps) {
+  const {
+    selectedIntegration,
+    setSelectedIntegration,
+    selectedRepository,
+    setSelectedRepository,
+    clearDerivedState,
+  } = useOnboardingContext();
+
+  return (
+    <ScmConnect
+      selectedIntegration={selectedIntegration}
+      selectedRepository={selectedRepository}
+      onIntegrationChange={setSelectedIntegration}
+      onRepositoryChange={setSelectedRepository}
+      onClearDerivedState={clearDerivedState}
+      onComplete={onComplete}
+      genBackButton={genBackButton}
+    />
+  );
 }
 
-function Onboarding(props: Props) {
-  const api = useApi();
-  const organization = useOrganization();
-  const onboardingContext = useContext(OnboardingContext);
-  const selectedSDK = onboardingContext.data.selectedSDK;
-  const selectedProjectSlug = selectedSDK?.key;
-
+function ScmPlatformFeaturesAdapter({
+  deferProjectCreation,
+  genBackButton,
+  onComplete,
+}: StepProps & {deferProjectCreation: boolean}) {
   const {
-    params: {step: stepId},
-  } = props;
+    selectedRepository,
+    selectedPlatform,
+    setSelectedPlatform,
+    selectedFeatures,
+    setSelectedFeatures,
+    createdProject,
+    setCreatedProject,
+  } = useOnboardingContext();
 
-  const onboardingSteps = getOrganizationOnboardingSteps();
-  const stepObj = onboardingSteps.find(({id}) => stepId === id);
-  const stepIndex = onboardingSteps.findIndex(({id}) => stepId === id);
-  const projectSlug =
-    stepObj && stepObj.id === 'setup-docs' ? selectedProjectSlug : undefined;
+  return (
+    <ScmPlatformFeatures
+      selectedRepository={selectedRepository}
+      selectedPlatform={selectedPlatform}
+      selectedFeatures={selectedFeatures}
+      createdProject={createdProject}
+      deferProjectCreation={deferProjectCreation}
+      onPlatformChange={setSelectedPlatform}
+      onFeaturesChange={setSelectedFeatures}
+      onCreatedProjectChange={setCreatedProject}
+      onComplete={onComplete}
+      genBackButton={genBackButton}
+    />
+  );
+}
 
-  const recentCreatedProject = useRecentCreatedProject({
-    orgSlug: organization.slug,
-    projectSlug,
+function ScmPlatformFeaturesControlAdapter(props: StepProps) {
+  return <ScmPlatformFeaturesAdapter {...props} deferProjectCreation={false} />;
+}
+
+function ScmPlatformFeaturesTreatmentAdapter(props: StepProps) {
+  return <ScmPlatformFeaturesAdapter {...props} deferProjectCreation />;
+}
+
+function ScmMessagingAdapter({genBackButton, onComplete}: StepProps) {
+  const {
+    createdProject,
+    messagingSetup,
+    selectedFeatures,
+    selectedPlatform,
+    selectedRepository,
+    setCreatedProject,
+    setMessagingSetup,
+  } = useOnboardingContext();
+
+  // Type-narrowing only. `isInvalidMessagingStep` below redirects away from
+  // this step before it renders without a platform, so this is unreachable —
+  // it is not an empty state and should not grow into one.
+  if (!selectedPlatform) {
+    return null;
+  }
+
+  return (
+    <ScmMessaging
+      createdProject={createdProject}
+      messagingSetup={messagingSetup}
+      onCreatedProjectChange={setCreatedProject}
+      onMessagingSetupChange={setMessagingSetup}
+      onComplete={onComplete}
+      selectedFeatures={selectedFeatures}
+      selectedPlatform={selectedPlatform}
+      selectedRepository={selectedRepository}
+      genBackButton={genBackButton}
+    />
+  );
+}
+
+const scmOnboardingSharedSteps: StepDescriptor[] = [
+  {id: OnboardingStepId.WELCOME, title: t('Welcome'), Component: NewWelcomeUI},
+  {
+    id: OnboardingStepId.SCM_CONNECT,
+    title: t('Connect repository'),
+    Component: ScmConnectAdapter,
+  },
+];
+
+const scmOnboardingSteps: StepDescriptor[] = [
+  ...scmOnboardingSharedSteps,
+  {
+    id: OnboardingStepId.SCM_PLATFORM_FEATURES,
+    title: t('Create your first project'),
+    Component: ScmPlatformFeaturesControlAdapter,
+  },
+  {
+    id: OnboardingStepId.SETUP_DOCS,
+    title: t('Install the Sentry SDK'),
+    Component: SetupDocs,
+    hasFooter: true,
+  },
+];
+
+const scmMessagingOnboardingSteps: StepDescriptor[] = [
+  ...scmOnboardingSharedSteps,
+  {
+    id: OnboardingStepId.SCM_PLATFORM_FEATURES,
+    title: t('Create your first project'),
+    Component: ScmPlatformFeaturesTreatmentAdapter,
+  },
+  {
+    id: OnboardingStepId.SCM_MESSAGING,
+    title: SCM_MESSAGING_TITLE,
+    Component: ScmMessagingAdapter,
+  },
+  {
+    id: OnboardingStepId.SETUP_DOCS,
+    title: t('Install the Sentry SDK'),
+    Component: SetupDocs,
+    hasFooter: true,
+  },
+];
+
+export function OnboardingWithoutContext() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const {step: stepId} = useParams<{step: string}>();
+  const organization = useOrganization();
+  const onboardingContext = useOnboardingContext();
+  // Only a project this session created may back the docs step. The platform key
+  // is not a safe stand-in: the server dedupes slugs, so it can name an unrelated
+  // project (which Back would then delete) or none at all.
+  const createdProjectSlug = onboardingContext.createdProject?.slug;
+
+  // Only report experiment exposure for genuine new-org onboarding. Existing
+  // orgs can land on /onboarding via stale links, which would
+  // otherwise contaminate the experiment population. reportExposure does not
+  // affect the returned `inExperiment` assignment, so step selection below still
+  // works for everyone.
+  const [isNewOrgOnboarding] = useState(
+    () =>
+      Date.now() - new Date(organization.dateCreated).getTime() <
+      NEW_ORG_ONBOARDING_WINDOW_MS
+  );
+
+  // The arms first differ after platform/features: treatment continues to the
+  // messaging step, control to SDK setup. Exposure is reported once the user
+  // is past that fork, from the route rather than the step list because the
+  // list itself depends on this assignment.
+  //
+  // The route alone is not enough: the invalid-state guards below redirect off
+  // both of these steps, and the redirect runs in an effect, so a bare route
+  // check reports exposure for a user who is sent back before either arm
+  // renders. Repeat the same staged-state conditions here.
+  const isPastPlatformFeatures =
+    (stepId === OnboardingStepId.SCM_MESSAGING &&
+      defined(onboardingContext.selectedPlatform)) ||
+    (stepId === OnboardingStepId.SETUP_DOCS && defined(createdProjectSlug));
+  const {inExperiment: hasScmMessaging} = useExperiment({
+    feature: 'onboarding-scm-messaging-experiment',
+    reportExposure:
+      SCM_MESSAGING_EXPOSURE_ENABLED && isNewOrgOnboarding && isPastPlatformFeatures,
   });
 
-  const cornerVariantTimeoutRed = useRef<number | undefined>(undefined);
+  const onboardingSteps = hasScmMessaging
+    ? scmMessagingOnboardingSteps
+    : scmOnboardingSteps;
 
-  const {activateSidebar} = useOnboardingSidebar();
+  useReplayForCriticalFlow({flowName: 'scm_onboarding', enabled: true, sampleRate: 0.5});
 
-  useEffect(() => {
-    return () => {
-      window.clearTimeout(cornerVariantTimeoutRed.current);
-    };
-  }, []);
+  const stepObj = onboardingSteps.find(({id}) => stepId === id);
+  const stepIndex = onboardingSteps.findIndex(({id}) => stepId === id);
+
+  const projectSlug = stepObj?.id === 'setup-docs' ? createdProjectSlug : undefined;
+
+  const {project: recentCreatedProject, isProjectActive} = useRecentCreatedProject({
+    orgSlug: organization.slug,
+    projectSlug,
+    // Wait until the first event is received as we have an UI element that depends on it
+    pollUntilFirstEvent: true,
+  });
 
   useEffect(() => {
     if (
-      props.location.pathname === `/onboarding/${onboardingSteps[2]!.id}/` &&
-      props.location.query?.platform &&
-      onboardingContext.data.selectedSDK === undefined
+      normalizeUrl(location.pathname, {forceCustomerDomain: true}) ===
+        `/onboarding/${OnboardingStepId.SETUP_DOCS}/` &&
+      location.query?.platform &&
+      onboardingContext.selectedPlatform === undefined
     ) {
-      const platformKey = Object.keys(platforms).find(
-        // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
-        key => platforms[key].id === props.location.query.platform
+      const platform = Object.values(platforms).find(
+        p => p.id === location.query.platform
       );
 
-      // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
-      const platform = platformKey ? platforms[platformKey] : undefined;
-
-      // if no platform found, we redirect the user to the platform select page
+      // if no platform found, redirect to the appropriate platform selection step
       if (!platform) {
-        props.router.push(
-          normalizeUrl(`/onboarding/${organization.slug}/${onboardingSteps[1]!.id}/`)
+        navigate(
+          normalizeUrl(
+            `/onboarding/${organization.slug}/${OnboardingStepId.SCM_PLATFORM_FEATURES}/`
+          )
         );
         return;
       }
@@ -128,441 +279,203 @@ function Onboarding(props: Props) {
           return category.platforms?.has(platform.id);
         })?.id ?? 'all';
 
-      onboardingContext.setData({
-        ...onboardingContext.data,
-        selectedSDK: {
-          key: props.location.query.platform,
-          category: frameworkCategory,
-          language: platform.language,
-          type: platform.type,
-          link: platform.link,
-          name: platform.name,
-        },
+      onboardingContext.setSelectedPlatform({
+        key: location.query.platform as PlatformKey,
+        category: frameworkCategory,
+        language: platform.language,
+        type: platform.type,
+        link: platform.link,
+        name: platform.name,
       });
     }
-  }, [
-    props.location.query,
-    props.router,
-    onboardingContext,
-    onboardingSteps,
-    organization.slug,
-    props.location.pathname,
-  ]);
+  }, [location.query, navigate, onboardingContext, organization.slug, location.pathname]);
 
   const shallProjectBeDeleted =
-    stepObj?.id === 'setup-docs' &&
-    recentCreatedProject &&
-    // if the project has received a first error, we don't delete it
-    recentCreatedProject.firstError === false &&
-    // if the project has received a first transaction, we don't delete it
-    recentCreatedProject.firstTransaction === false &&
-    // if the project has replays, we don't delete it
-    recentCreatedProject.hasReplays === false &&
-    // if the project has sessions, we don't delete it
-    recentCreatedProject.hasSessions === false &&
-    // if the project is older than one hour, we don't delete it
-    recentCreatedProject.olderThanOneHour === false;
+    stepObj?.id === 'setup-docs' && defined(isProjectActive) && !isProjectActive;
 
-  const cornerVariantControl = useAnimation();
-  const updateCornerVariant = () => {
-    // TODO: find better way to delay the corner animation
-    window.clearTimeout(cornerVariantTimeoutRed.current);
+  const [containerHasFooter, setContainerHasFooter] = useState(false);
 
-    cornerVariantTimeoutRed.current = window.setTimeout(
-      () => cornerVariantControl.start(stepIndex === 0 ? 'top-right' : 'top-left'),
-      1000
-    );
-  };
-
-  useEffect(updateCornerVariant, [stepIndex, cornerVariantControl]);
-
-  // Called onExitComplete
-  const [containerHasFooter, setContainerHasFooter] = useState<boolean>(false);
-  const updateAnimationState = () => {
-    if (!stepObj) {
-      return;
-    }
-
-    setContainerHasFooter(stepObj.hasFooter ?? false);
-  };
-
-  const goToStep = (step: StepDescriptor) => {
-    if (!stepObj) {
-      return;
-    }
-    if (step.cornerVariant !== stepObj.cornerVariant) {
-      cornerVariantControl.start('none');
-    }
-    props.router.push(normalizeUrl(`/onboarding/${organization.slug}/${step.id}/`));
-  };
-
-  const goNextStep = useCallback(
-    (step: StepDescriptor, platform?: OnboardingSelectedSDK) => {
-      const currentStepIndex = onboardingSteps.findIndex(s => s.id === step.id);
-      const nextStep = onboardingSteps[currentStepIndex + 1]!;
-
-      if (nextStep.id === 'setup-docs' && !platform) {
-        return;
-      }
-
-      if (step.cornerVariant !== nextStep.cornerVariant) {
-        cornerVariantControl.start('none');
-      }
-
-      props.router.push(normalizeUrl(`/onboarding/${organization.slug}/${nextStep.id}/`));
-    },
-    [organization.slug, onboardingSteps, cornerVariantControl, props.router]
-  );
-
-  const deleteRecentCreatedProject = useCallback(async () => {
-    if (!recentCreatedProject?.slug) {
-      return;
-    }
-
-    const newProjects = Object.keys(onboardingContext.data.projects).reduce(
-      (acc, key) => {
-        if (
-          onboardingContext.data.projects[key]!.slug !==
-          onboardingContext.data.selectedSDK?.key
-        ) {
-          // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-          acc[key] = onboardingContext.data.projects[key];
-        }
-        return acc;
-      },
-      {}
-    );
-
-    try {
-      await removeProject({
-        api,
-        orgSlug: organization.slug,
-        projectSlug: recentCreatedProject.slug,
-        origin: 'onboarding',
-      });
-      onboardingContext.setData({
-        ...onboardingContext.data,
-        projects: newProjects,
-      });
-
-      trackAnalytics('onboarding.data_removed', {
-        organization,
-        date_created: recentCreatedProject.dateCreated,
-        platform: recentCreatedProject.slug,
-        project_id: recentCreatedProject.id,
-      });
-    } catch (error) {
-      handleXhrErrorResponse('Unable to delete project in onboarding', error);
-      // we don't give the user any feedback regarding this error as this shall be silent
-    }
-  }, [api, organization, recentCreatedProject, onboardingContext]);
-
-  const handleGoBack = useCallback(
-    (goToStepIndex?: number) => {
+  const goToStep = useCallback(
+    (step: StepDescriptor) => {
       if (!stepObj) {
         return;
       }
-
-      const previousStep = defined(goToStepIndex)
-        ? onboardingSteps[goToStepIndex]
-        : onboardingSteps[stepIndex - 1];
-
-      if (!previousStep) {
-        return;
-      }
-
-      if (stepObj.cornerVariant !== previousStep.cornerVariant) {
-        cornerVariantControl.start('none');
-      }
-
-      trackAnalytics('onboarding.back_button_clicked', {
-        organization,
-        from: onboardingSteps[stepIndex]!.id,
-        to: previousStep.id,
-      });
-
-      // from selected platform to welcome
-      if (onboardingSteps[stepIndex]!.id === 'select-platform') {
-        onboardingContext.setData({...onboardingContext.data, selectedSDK: undefined});
-
-        props.router.replace(
-          normalizeUrl(`/onboarding/${organization.slug}/${previousStep.id}/`)
-        );
-        return;
-      }
-
-      // from setup docs to selected platform
-      if (onboardingSteps[stepIndex]!.id === 'setup-docs' && shallProjectBeDeleted) {
-        trackAnalytics('onboarding.data_removal_modal_confirm_button_clicked', {
-          organization,
-          platform: recentCreatedProject.slug,
-          project_id: recentCreatedProject.id,
-        });
-        deleteRecentCreatedProject();
-      }
-
-      props.router.replace(
-        normalizeUrl(`/onboarding/${organization.slug}/${previousStep.id}/`)
-      );
+      navigate(normalizeUrl(`/onboarding/${organization.slug}/${step.id}/`));
     },
-    [
-      stepObj,
-      stepIndex,
-      onboardingSteps,
-      organization,
-      cornerVariantControl,
-      props.router,
-      onboardingContext,
-      shallProjectBeDeleted,
-      deleteRecentCreatedProject,
-      recentCreatedProject,
-    ]
+    [organization.slug, navigate, stepObj]
   );
 
-  const genSkipOnboardingLink = () => {
-    const source = `targeted-onboarding-${stepId}`;
+  const {handleGoBack} = useBackActions({
+    stepIndex,
+    onboardingSteps,
+    goToStep,
+    recentCreatedProject,
+    isRecentCreatedProjectActive: isProjectActive,
+  });
+
+  const goNextStep = (
+    step: StepDescriptor,
+    platform?: OnboardingSelectedSDK,
+    query?: Record<string, string[]>
+  ) => {
+    const currentStepIndex = onboardingSteps.findIndex(s => s.id === step.id);
+    const nextStep = onboardingSteps[currentStepIndex + 1]!;
+
+    if (
+      nextStep.id === OnboardingStepId.SETUP_DOCS &&
+      !platform &&
+      !onboardingContext.selectedPlatform
+    ) {
+      return;
+    }
+
+    const pathname = `/onboarding/${organization.slug}/${nextStep.id}/`;
+    navigate(query ? normalizeUrl({pathname, query}) : normalizeUrl(pathname));
+  };
+
+  const genBackButton = () => {
+    if (stepIndex <= 0) {
+      return null;
+    }
     return (
-      <SkipOnboardingLink
-        onClick={() => {
-          trackAnalytics('growth.onboarding_clicked_skip', {
-            organization,
-            source,
-          });
-          onboardingContext.setData({...onboardingContext.data, selectedSDK: undefined});
-          activateSidebar();
-        }}
-        to={normalizeUrl(
-          `/organizations/${organization.slug}/issues/?referrer=onboarding-skip`
-        )}
+      <Button
+        onClick={() => handleGoBack()}
+        icon={<IconArrow direction="left" />}
+        variant="transparent"
       >
-        {t('Skip Onboarding')}
-      </SkipOnboardingLink>
+        {t('Back')}
+      </Button>
     );
   };
 
-  // Redirect to the first step if we end up in an invalid state
-  const isInvalidDocsStep = stepId === 'setup-docs' && !projectSlug;
-  if (!stepObj || stepIndex === -1 || isInvalidDocsStep) {
+  // Redirect when the step cannot render from the staged state. Steps that
+  // depend on the platform step go back to it rather than to Welcome, which
+  // resets the session and would drop the SCM connection.
+  const isInvalidDocsStep = stepId === OnboardingStepId.SETUP_DOCS && !projectSlug;
+  // Keyed off `stepObj` rather than the experiment flag so the fallback below is
+  // always a step in the active list: `scm-messaging` only exists alongside
+  // `scm-platform-features`. Testing the flag instead would send a flow whose
+  // step list has neither on a second redirect to reach the first step.
+  const isInvalidMessagingStep =
+    stepObj?.id === OnboardingStepId.SCM_MESSAGING && !onboardingContext.selectedPlatform;
+  if (!stepObj || stepIndex === -1 || isInvalidDocsStep || isInvalidMessagingStep) {
+    const fallbackStep =
+      isInvalidDocsStep || isInvalidMessagingStep
+        ? OnboardingStepId.SCM_PLATFORM_FEATURES
+        : onboardingSteps[0]!.id;
     return (
-      <Redirect
-        to={normalizeUrl(`/onboarding/${organization.slug}/${onboardingSteps[0]!.id}/`)}
-      />
+      <Redirect to={normalizeUrl(`/onboarding/${organization.slug}/${fallbackStep}/`)} />
     );
   }
 
-  const goBackDeletionAlertModalProps: OpenConfirmOptions = {
-    message: t(
-      "Hey, just a heads up - we haven't received any data for this SDK yet and by going back all changes will be discarded. Are you sure you want to head back?"
-    ),
-    priority: 'danger',
-    confirmText: t("Yes I'm sure"),
-    onConfirm: handleGoBack,
-    onClose: () => {
-      if (!recentCreatedProject) {
-        return;
-      }
-
-      trackAnalytics('onboarding.data_removal_modal_dismissed', {
-        organization,
-        platform: recentCreatedProject.slug,
-        project_id: recentCreatedProject.id,
-      });
-    },
-    onRender: () => {
-      if (!recentCreatedProject) {
-        return;
-      }
-
-      trackAnalytics('onboarding.data_removal_modal_rendered', {
-        organization,
-        platform: recentCreatedProject.slug,
-        project_id: recentCreatedProject.id,
-      });
-    },
-  };
-
   return (
-    <OnboardingWrapper data-test-id="targeted-onboarding">
+    <Stack as="main" flexGrow={1} data-test-id="targeted-onboarding">
       <SentryDocumentTitle title={stepObj.title} />
-      <Header>
-        <LogoSvg />
-        {stepIndex !== -1 && (
-          <StyledStepper
-            numSteps={onboardingSteps.length}
-            currentStepIndex={stepIndex}
-            onClick={i => {
-              if ((i as number) < stepIndex && shallProjectBeDeleted) {
-                openConfirmModal({
-                  ...goBackDeletionAlertModalProps,
-                  // @ts-expect-error TS(2345): Argument of type 'number | MouseEvent<HTMLDivEleme... Remove this comment to see the full error message
-                  onConfirm: () => handleGoBack(i),
-                });
-                return;
-              }
-
-              // @ts-expect-error TS(2538): Type 'MouseEvent<HTMLDivElement, MouseEvent>' cann... Remove this comment to see the full error message
-              goToStep(onboardingSteps[i]);
-            }}
-          />
-        )}
-        <UpsellWrapper>
-          <Hook
-            name="onboarding:targeted-onboarding-header"
-            source="targeted-onboarding"
-          />
-        </UpsellWrapper>
-      </Header>
-      <Container hasFooter={containerHasFooter}>
-        <Confirm bypass={!shallProjectBeDeleted} {...goBackDeletionAlertModalProps}>
-          <Back animate={stepIndex > 0 ? 'visible' : 'hidden'} />
-        </Confirm>
-        <AnimatePresence mode="wait" onExitComplete={updateAnimationState}>
+      <Grid
+        as="header"
+        columns="repeat(2, 1fr)"
+        padding="md 3xl"
+        position="sticky"
+        minHeight="60px"
+        align="center"
+        top={0}
+        background="primary"
+        style={{zIndex: 100}}
+      >
+        <LogoSentry showWordmark={false} height="24px" />
+        <Flex align="center" justify="end">
+          <OnboardingSkipButton stepId={stepObj.id} />
+        </Flex>
+      </Grid>
+      <Stack
+        containerType="inline-size"
+        flexGrow={1}
+        position="relative"
+        overflowX="hidden"
+        background="primary"
+        width="100%"
+        margin="0 auto"
+        paddingLeft="2xl"
+        paddingRight="2xl"
+        style={{
+          paddingTop: 60,
+          paddingBottom: containerHasFooter ? FOOTER_HEIGHT : 60,
+          marginBottom: containerHasFooter ? FOOTER_HEIGHT : undefined,
+        }}
+      >
+        <AnimatePresence mode="wait">
           <OnboardingStep
-            initial="initial"
-            animate="animate"
-            exit="exit"
-            variants={{animate: {}}}
-            transition={testableTransition({
-              staggerChildren: 0.2,
-            })}
             key={stepObj.id}
+            {...ONBOARDING_STAGGER}
+            flexGrow={1}
+            justify="center"
             data-test-id={`onboarding-step-${stepObj.id}`}
           >
+            <SyncFooterOffset
+              hasFooter={stepObj.hasFooter ?? false}
+              onChange={setContainerHasFooter}
+            />
             {stepObj.Component && (
               <stepObj.Component
-                active
                 data-test-id={`onboarding-step-${stepObj.id}`}
-                stepIndex={stepIndex}
-                onComplete={platform => {
+                onComplete={(platform, query) => {
                   if (stepObj) {
-                    goNextStep(stepObj, platform);
+                    goNextStep(stepObj, platform, query);
                   }
                 }}
-                orgId={organization.slug}
-                search={props.location.search}
-                route={props.route}
-                router={props.router}
-                location={props.location}
                 recentCreatedProject={recentCreatedProject}
-                {...{
-                  genSkipOnboardingLink,
-                }}
+                genBackButton={genBackButton}
               />
             )}
           </OnboardingStep>
         </AnimatePresence>
-        <AdaptivePageCorners animateVariant={cornerVariantControl} />
-      </Container>
-    </OnboardingWrapper>
+        {stepIndex !== -1 && (
+          <Flex justify="center" paddingTop="3xl">
+            <Stepper
+              numSteps={onboardingSteps.length}
+              currentStepIndex={stepIndex}
+              onClick={i => {
+                if (i < stepIndex && shallProjectBeDeleted) {
+                  handleGoBack(i);
+                  return;
+                }
+
+                goToStep(onboardingSteps[i]!);
+              }}
+            />
+          </Flex>
+        )}
+      </Stack>
+    </Stack>
   );
 }
 
-const Container = styled('div')<{hasFooter: boolean}>`
-  flex-grow: 1;
-  display: flex;
-  flex-direction: column;
-  position: relative;
-  background: ${p => p.theme.background};
-  padding: 120px ${space(3)};
-  width: 100%;
-  margin: 0 auto;
-  padding-bottom: ${p => p.hasFooter && '72px'};
-  margin-bottom: ${p => p.hasFooter && '72px'};
-`;
-
-const Header = styled('header')`
-  background: ${p => p.theme.background};
-  padding-left: ${space(4)};
-  padding-right: ${space(4)};
-  position: sticky;
-  height: 80px;
-  align-items: center;
-  top: 0;
-  z-index: 100;
-  box-shadow: 0 5px 10px rgba(0, 0, 0, 0.05);
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  justify-items: stretch;
-`;
-
-const LogoSvg = styled(LogoSentry)`
-  width: 130px;
-  height: 30px;
-  color: ${p => p.theme.textColor};
-`;
-
-const OnboardingStep = styled(motion.div)`
-  flex-grow: 1;
-  display: flex;
-  flex-direction: column;
-`;
-
-const AdaptivePageCorners = styled(PageCorners)`
-  --corner-scale: 1;
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    --corner-scale: 0.5;
-  }
-`;
-
-const StyledStepper = styled(Stepper)`
-  justify-self: center;
-  @media (max-width: ${p => p.theme.breakpoints.medium}) {
-    display: none;
-  }
-`;
-
-interface BackButtonProps extends Omit<ButtonProps, 'icon' | 'priority'> {
-  animate: MotionProps['animate'];
-  className?: string;
+/**
+ * Mounts with its step. In "wait" mode AnimatePresence mounts the next step only
+ * after the previous one has exited, so the offset changes when the step
+ * appears. This includes the first render, where no step exits.
+ */
+function SyncFooterOffset({
+  hasFooter,
+  onChange,
+}: {
+  hasFooter: boolean;
+  onChange: (hasFooter: boolean) => void;
+}) {
+  useLayoutEffect(() => {
+    onChange(hasFooter);
+  }, [hasFooter, onChange]);
+  return null;
 }
 
-const Back = styled(({className, animate, ...props}: BackButtonProps) => (
-  <motion.div
-    className={className}
-    animate={animate}
-    transition={testableTransition()}
-    variants={{
-      initial: {opacity: 0, visibility: 'hidden'},
-      visible: {
-        opacity: 1,
-        visibility: 'visible',
-        transition: testableTransition({delay: 1}),
-      },
-      hidden: {
-        opacity: 0,
-        transitionEnd: {
-          visibility: 'hidden',
-        },
-      },
-    }}
-  >
-    <Button {...props} icon={<IconArrow direction="left" />} priority="link">
-      {t('Back')}
-    </Button>
-  </motion.div>
-))`
-  position: absolute;
-  top: 40px;
-  left: 20px;
+function Onboarding() {
+  return (
+    <OnboardingContextProvider>
+      <OnboardingWithoutContext />
+    </OnboardingContextProvider>
+  );
+}
 
-  button {
-    font-size: ${p => p.theme.fontSizeSmall};
-  }
-`;
-
-const SkipOnboardingLink = styled(Link)`
-  margin: auto ${space(4)};
-`;
-
-const UpsellWrapper = styled('div')`
-  grid-column: 3;
-  margin-left: auto;
-`;
-
-const OnboardingWrapper = styled('main')`
-  flex-grow: 1;
-  display: flex;
-  flex-direction: column;
-`;
+const OnboardingStep = motion.create(Stack);
 
 export default Onboarding;

@@ -1,14 +1,13 @@
 import {Fragment} from 'react';
 
 import {t, tct} from 'sentry/locale';
-import type {PlatformKey, Project} from 'sentry/types/project';
-import type {
-  IssueCategoryConfigMapping,
-  IssueTypeConfig,
-} from 'sentry/utils/issueTypeConfig/types';
-import {ErrorHelpType} from 'sentry/utils/issueTypeConfig/types';
-import isHydrationError from 'sentry/utils/react/isHydrationError';
+import type {PlatformKey} from 'sentry/types/platform';
+import type {Project} from 'sentry/types/project';
+import {isHydrationError} from 'sentry/utils/react/isHydrationError';
 import {Tab} from 'sentry/views/issueDetails/types';
+
+import type {IssueCategoryConfigMapping, IssueTypeConfig} from './types';
+import {ErrorHelpType} from './types';
 
 export const errorConfig: IssueCategoryConfigMapping = {
   _categoryDefaults: {
@@ -27,6 +26,7 @@ export const errorConfig: IssueCategoryConfigMapping = {
       events: {enabled: true},
       openPeriods: {enabled: false},
       checkIns: {enabled: false},
+      uptimeChecks: {enabled: false},
       attachments: {enabled: true},
       userFeedback: {enabled: true},
       replays: {enabled: true},
@@ -79,12 +79,12 @@ const ErrorInfoChecks: ErrorInfo[] = [
     errorHelpType: ErrorHelpType.HYDRATION_ERROR,
   },
   {
-    errorTitle: 'TypeError: Load failed',
+    errorTitle: 'Load failed',
     projectPlatforms: ['javascript'],
     errorHelpType: ErrorHelpType.LOAD_FAILED,
   },
   {
-    errorTitle: 'Failed to fetch',
+    errorTitle: /Failed to fetch|NetworkError when attempting to fetch resource/,
     projectPlatforms: ['javascript'],
     errorHelpType: ErrorHelpType.FAILED_TO_FETCH,
   },

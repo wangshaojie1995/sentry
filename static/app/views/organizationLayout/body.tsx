@@ -1,106 +1,152 @@
 import {useState} from 'react';
+import {useMutation} from '@tanstack/react-query';
 
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import * as Layout from 'sentry/components/layouts/thirds';
+import organizationDeletionIllustration from 'sentry-images/organizationDeletion.svg';
+
+import {Button} from '@sentry/scraps/button';
+import {Stack} from '@sentry/scraps/layout';
+import {Heading, Text} from '@sentry/scraps/text';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {LogoSentry} from 'sentry/components/logoSentry';
 import {t, tct} from 'sentry/locale';
-import AlertStore from 'sentry/stores/alertStore';
 import type {Organization} from 'sentry/types/organization';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useGlobalAlerts} from 'sentry/views/app/globalAlerts';
 
-type OrganizationProps = {
-  organization: Organization;
-};
+type OrganizationProps = {organization: Organization};
 
-type BodyProps = {
-  children?: React.ReactNode;
-};
+type BodyProps = {children: React.ReactNode};
 
 function DeletionInProgress({organization}: OrganizationProps) {
   return (
-    <Layout.Body>
-      <Layout.Main>
-        <Alert type="warning" showIcon>
-          {tct(
-            'The [organization] organization is currently in the process of being deleted from Sentry.',
-            {
-              organization: <strong>{organization.slug}</strong>,
-            }
-          )}
-        </Alert>
-      </Layout.Main>
-    </Layout.Body>
+    <Stack
+      align="center"
+      justify="center"
+      minHeight="100dvh"
+      style={{
+        backgroundImage: `url(${organizationDeletionIllustration})`,
+        backgroundSize: 'contain',
+        backgroundPosition: 'top center',
+        backgroundRepeat: 'no-repeat',
+      }}
+    >
+      <Stack
+        align="start"
+        gap="md"
+        maxWidth="580px"
+        padding="2xl"
+        background="primary"
+        radius="xl"
+      >
+        <LogoSentry height="24px" />
+        <Heading as="h1">{t('Deletion In Progress')}</Heading>
+        <Stack gap="lg" paddingTop="2xl">
+          <Text as="p" size="lg">
+            {tct(
+              'The [organization] organization is currently in the process of being deleted from Sentry.',
+              {organization: <strong>{organization.slug}</strong>}
+            )}
+          </Text>
+          <Text as="p" size="sm" variant="muted">
+            {t(
+              "Once deletion begins, there's no recovering the data that has been removed."
+            )}
+          </Text>
+        </Stack>
+      </Stack>
+    </Stack>
   );
 }
 
 function DeletionPending({organization}: OrganizationProps) {
-  const api = useApi();
+  const {addAlert} = useGlobalAlerts();
   const [isRestoring, setIsRestoring] = useState(false);
+
+  const {mutateAsync: cancelDeletion} = useMutation({
+    mutationFn: () =>
+      fetchMutation({
+        url: getApiUrl('/organizations/$organizationIdOrSlug/', {
+          path: {organizationIdOrSlug: organization.slug},
+        }),
+        method: 'PUT',
+        data: {cancelDeletion: true},
+      }),
+  });
 
   const onRestore = async () => {
     setIsRestoring(true);
 
     try {
-      await api.requestPromise(`/organizations/${organization.slug}/`, {
-        method: 'PUT',
-        data: {cancelDeletion: true},
-      });
-      window.location.reload();
+      await cancelDeletion();
+      testableWindowLocation.reload();
     } catch {
       setIsRestoring(false);
-      AlertStore.addAlert({
+      addAlert({
         message:
           'We were unable to restore this organization. Please try again or contact support.',
-        type: 'error',
+        variant: 'danger',
       });
     }
   };
 
   return (
-    <Layout.Body>
-      <Layout.Main>
-        <h3>{t('Deletion Scheduled')}</h3>
-        <p>
-          {tct('The [organization] organization is currently scheduled for deletion.', {
-            organization: <strong>{organization.slug}</strong>,
-          })}
-        </p>
-
-        {organization.access.includes('org:admin') ? (
-          <div>
-            <p>
-              {t(
-                'Would you like to cancel this process and restore the organization back to the original state?'
+    <Stack
+      align="center"
+      justify="center"
+      minHeight="100dvh"
+      style={{
+        backgroundImage: `url(${organizationDeletionIllustration})`,
+        backgroundSize: 'contain',
+        backgroundPosition: 'top center',
+        backgroundRepeat: 'no-repeat',
+      }}
+    >
+      <Stack
+        align="start"
+        gap="md"
+        maxWidth="580px"
+        padding="2xl"
+        background="primary"
+        radius="xl"
+      >
+        <LogoSentry height="24px" />
+        <Heading as="h1">{t('Deletion Scheduled')}</Heading>
+        <Stack gap="lg" paddingTop="2xl">
+          <Text as="p" size="lg">
+            {tct('The [organization] organization is currently scheduled for deletion.', {
+              organization: <strong>{organization.slug}</strong>,
+            })}
+            {'\u00A0'}
+            {!organization.access.includes('org:admin') &&
+              t(
+                'If this is a mistake, contact an organization owner and ask them to restore this organization.'
               )}
-            </p>
-            <p>
-              <Button priority="primary" onClick={onRestore} disabled={isRestoring}>
+          </Text>
+
+          {organization.access.includes('org:admin') && (
+            <Stack gap="sm" paddingTop="xl">
+              <Button variant="primary" onClick={onRestore} disabled={isRestoring}>
                 {t('Restore Organization')}
               </Button>
-            </p>
-          </div>
-        ) : (
-          <p>
+            </Stack>
+          )}
+
+          <Text as="p" size="sm" variant="muted">
             {t(
-              'If this is a mistake, contact an organization owner and ask them to restore this organization.'
+              "Note: Restoration is available until the process begins. Once deletion begins, there's no recovering the data anymore."
             )}
-          </p>
-        )}
-        <p>
-          <small>
-            {t(
-              "Note: Restoration is available until the process begins. Once it does, there's no recovering the data that has been removed."
-            )}
-          </small>
-        </p>
-      </Layout.Main>
-    </Layout.Body>
+          </Text>
+        </Stack>
+      </Stack>
+    </Stack>
   );
 }
 
-function OrganizationDetailsBody({children}: BodyProps) {
+export function OrganizationDetailsBody({children}: BodyProps) {
   // Organization may be null in account settings
   const organization = useOrganization({allowNull: true});
 
@@ -116,5 +162,3 @@ function OrganizationDetailsBody({children}: BodyProps) {
 
   return <ErrorBoundary>{children}</ErrorBoundary>;
 }
-
-export default OrganizationDetailsBody;

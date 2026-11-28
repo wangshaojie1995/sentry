@@ -1,7 +1,7 @@
-import {type RefObject, useCallback, useLayoutEffect, useState} from 'react';
-import {useResizeObserver} from '@react-aria/utils';
+import type {EventTag, EventTagWithMeta} from 'sentry/types/event';
 
-export const TAGS_DOCS_LINK = `https://docs.sentry.io/platform-redirect/?next=/enriching-events/tags`;
+export const TAGS_DOCS_LINK =
+  'https://docs.sentry.io/platform-redirect/?next=/enriching-events/tags';
 
 export enum TagFilter {
   ALL = 'All',
@@ -145,50 +145,25 @@ export const TagFilterData = {
  * Combines all of the above into a single set to determine if a tag is custom
  */
 export function getSentryDefaultTags() {
-  return Object.values(TagFilterData).reduce(
-    // TODO: result.union(s) when Set.prototype.union is Baseline
-    // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set/union
-    (result, s) => new Set([...result, ...s]),
-    new Set([])
-  );
+  return Object.values(TagFilterData).reduce((acc, set) => {
+    for (const tag of set) {
+      acc.add(tag);
+    }
+    return acc;
+  }, new Set());
 }
 
-const ISSUE_DETAILS_COLUMN_BREAKPOINTS = [
-  {minWidth: 1950, columnCount: 3},
-  {minWidth: 700, columnCount: 2},
-  {minWidth: 0, columnCount: 1},
-];
-
 /**
- * Determine the column count using available space.
- * Note: This is pretty inefficient since it recalculates on resize, but since Tags/Context is
- * rendered in the page contents, modals, and asides, we can't rely on window breakpoint to
- * accurately describe the available space.
+ * Associates a list of tags with the matching meta record (or undefined)
+ * Assumes the meta record a dictionary where the keys are the index of the tag in the list.
+ * Note: Filtering the list of tags prior to calling this will result in incorrect associations.
  */
-export function useIssueDetailsColumnCount(elementRef: RefObject<HTMLElement>): number {
-  const calculateColumnCount = useCallback(() => {
-    const width = elementRef.current?.clientWidth || 0;
-    const breakpoint = ISSUE_DETAILS_COLUMN_BREAKPOINTS.find(
-      ({minWidth}) => width >= minWidth
-    );
-    return breakpoint?.columnCount ?? 1;
-  }, [elementRef]);
-
-  const [columnCount, setColumnCount] = useState(calculateColumnCount());
-
-  // If the ref was undefined, calculate the column count again
-  useLayoutEffect(() => {
-    if (elementRef.current) {
-      setColumnCount(calculateColumnCount());
-    }
-  }, [calculateColumnCount, elementRef]);
-
-  const onResize = useCallback(() => {
-    const count = calculateColumnCount();
-    setColumnCount(count);
-  }, [calculateColumnCount]);
-
-  useResizeObserver({ref: elementRef, onResize});
-
-  return columnCount;
+export function associateTagsWithMeta({
+  tags,
+  meta,
+}: {
+  tags: EventTag[];
+  meta?: Record<string, any>;
+}): EventTagWithMeta[] {
+  return tags.map((tag, index) => ({...tag, meta: meta?.[index]}));
 }

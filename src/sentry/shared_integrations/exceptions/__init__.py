@@ -17,6 +17,7 @@ __all__ = (
     "ApiError",
     "ApiConflictError",
     "ApiHostError",
+    "ApiPaginationTruncated",
     "ApiTimeoutError",
     "ApiUnauthorized",
     "ApiRateLimitedError",
@@ -84,11 +85,13 @@ class ApiError(Exception):
         if response.status_code == 401:
             return ApiUnauthorized(response.text, url=url)
         elif response.status_code == 429:
-            return ApiRateLimitedError(response.text, url=url)
+            return ApiRateLimitedError.from_response(response, url=url)
         elif response.status_code == 409:
             return ApiConflictError(response.text, url=url)
         elif response.status_code == 400:
             return ApiInvalidRequestError(response.text, url=url)
+        elif response.status_code == 403:
+            return ApiForbiddenError(response.text, url=url)
 
         return cls(response.text, response.status_code, url=url)
 
@@ -112,6 +115,10 @@ class ApiHostError(ApiError):
     def from_request(cls, request: _RequestHasUrl) -> ApiHostError:
         host = urlparse(request.url).netloc
         return cls(f"Unable to reach host: {host}", url=request.url)
+
+
+class UnknownHostError(ApiError):
+    code = 500
 
 
 class ApiRetryError(ApiError):
@@ -146,6 +153,29 @@ class ApiUnauthorized(ApiError):
 class ApiRateLimitedError(ApiError):
     code = 429
 
+    def __init__(
+        self,
+        text: str,
+        code: int | None = None,
+        url: str | None = None,
+        host: str | None = None,
+        path: str | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        super().__init__(text, code=code, url=url, host=host, path=path)
+        self.retry_after = retry_after
+
+    @classmethod
+    def from_response(cls, response: Response, url: str | None = None) -> ApiRateLimitedError:
+        retry_after: int | None = None
+        try:
+            retry_after = int(response.headers.get("Retry-After", ""))
+        except ValueError:
+            pass
+        if retry_after is not None and retry_after < 0:
+            retry_after = None
+        return cls(response.text, url=url, retry_after=retry_after)
+
 
 class ApiConflictError(ApiError):
     code = 409
@@ -159,17 +189,42 @@ class ApiInvalidRequestError(ApiError):
     code = 400
 
 
+class ApiForbiddenError(ApiError):
+    code = 403
+
+
 class UnsupportedResponseType(ApiError):
     @property
     def content_type(self) -> str:
         return self.text
 
 
+class ApiPaginationTruncated(Exception):
+    """
+    Raised by paginated fetch helpers when they hit a cap (e.g. a
+    `page_number_limit`) while more pages were still available on the provider.
+
+    Callers that opt in use this to distinguish "we got everything" from "we got a prefix, there's more."
+    The partial results fetched before the cap are attached as ``partial_data`` so
+    callers can still use what was retrieved.
+    """
+
+    def __init__(self, partial_data: list[Any], message: str = "pagination truncated") -> None:
+        self.partial_data = partial_data
+        super().__init__(message)
+
+
 class IntegrationError(Exception):
-    pass
+    message: Any | None = None
+    error_code: int | None = None
+
+    def __init__(self, message: Any | None = None, error_code: int | None = None) -> None:
+        self.message = message
+        self.error_code = error_code
+        super().__init__(message)
 
 
-class IntegrationInstallationConfigurationError(Exception):
+class IntegrationConfigurationError(IntegrationError):
     """
     Error when external API access is blocked due to configuration issues
     like permissions, visibility changes, or invalid project settings.
@@ -178,6 +233,12 @@ class IntegrationInstallationConfigurationError(Exception):
     """
 
     pass
+
+
+class IntegrationResourceNotFoundError(IntegrationError):
+    """
+    Error when an external API resource is not found.
+    """
 
 
 class IntegrationProviderError(Exception):
@@ -189,7 +250,7 @@ class DuplicateDisplayNameError(IntegrationError):
 
 
 class IntegrationFormError(IntegrationError):
-    def __init__(self, field_errors: Mapping[str, Any]) -> None:
+    def __init__(self, field_errors: Mapping[str, Any] | None = None) -> None:
         error = "Invalid integration action"
         if field_errors:
             error = str(field_errors)
@@ -202,6 +263,6 @@ class IntegrationFormError(IntegrationError):
 class ClientError(RequestException):
     """4xx Error Occurred"""
 
-    def __init__(self, status_code: str, url: str, response: Response | None = None) -> None:
+    def __init__(self, status_code: str | int, url: str, response: Response | None = None) -> None:
         http_error_msg = f"{status_code} Client Error: for url: {url}"
         super().__init__(http_error_msg, response=response)

@@ -2,11 +2,16 @@ from django.urls import reverse
 
 from sentry.models.organizationaccessrequest import OrganizationAccessRequest
 from sentry.models.organizationmemberteam import OrganizationMemberTeam
+from sentry.silo.base import SiloMode
 from sentry.testutils.cases import APITestCase
+from sentry.testutils.helpers import Feature
+from sentry.testutils.helpers.features import with_feature
+from sentry.testutils.helpers.roles import granular_roles_granting
+from sentry.testutils.silo import assume_test_silo_mode
 
 
 class GetOrganizationAccessRequestTest(APITestCase):
-    def test_only_returns_valid_requests(self):
+    def test_only_returns_valid_requests(self) -> None:
         owner_user = self.create_user("owner@example.com")
         organization = self.create_organization(owner=owner_user)
         team = self.create_team(organization=organization)
@@ -47,7 +52,7 @@ class GetOrganizationAccessRequestTest(APITestCase):
 
 
 class UpdateOrganizationAccessRequestTest(APITestCase):
-    def test_approve_request(self):
+    def test_approve_request(self) -> None:
         self.login_as(user=self.user)
 
         organization = self.create_organization(name="foo", owner=self.user)
@@ -74,7 +79,7 @@ class UpdateOrganizationAccessRequestTest(APITestCase):
 
         assert not OrganizationAccessRequest.objects.filter(id=access_request.id).exists()
 
-    def test_deny_request(self):
+    def test_deny_request(self) -> None:
         self.login_as(user=self.user)
 
         organization = self.create_organization(name="foo", owner=self.user)
@@ -101,7 +106,39 @@ class UpdateOrganizationAccessRequestTest(APITestCase):
 
         assert not OrganizationAccessRequest.objects.filter(id=access_request.id).exists()
 
-    def test_team_admin_can_approve(self):
+    def test_team_admin_can_approve(self) -> None:
+        organization = self.create_organization(
+            name="foo",
+            owner=self.user,
+            flags=0,
+        )
+        user = self.create_user("bar@example.com")
+        member = self.create_member(organization=organization, user=user, role="member")
+        team = self.create_team(name="foo", organization=organization)
+        access_request = OrganizationAccessRequest.objects.create(member=member, team=team)
+        admin_user = self.create_user("admin@example.com")
+        self.create_member(
+            organization=organization,
+            user=admin_user,
+            role="member",
+            teams=[team],
+            teamRole="admin",
+        )
+        path = reverse(
+            "sentry-api-0-organization-access-request-details",
+            args=[organization.slug, access_request.id],
+        )
+
+        self.login_as(admin_user)
+        with Feature({"organizations:team-roles": True}):
+            resp = self.client.put(path, data={"isApproved": 1})
+
+        assert resp.status_code == 204
+        assert OrganizationMemberTeam.objects.filter(
+            organizationmember=member, team=team, is_active=True
+        ).exists()
+
+    def test_legacy_org_admin_can_approve(self) -> None:
         self.login_as(user=self.user)
 
         organization = self.create_organization(name="foo", owner=self.user)
@@ -125,11 +162,13 @@ class UpdateOrganizationAccessRequestTest(APITestCase):
 
         assert resp.status_code == 204
 
-    def test_teamless_admin_cannot_approve_with_closed_membership(self):
+    def test_teamless_admin_cannot_approve_with_closed_membership(self) -> None:
         self.login_as(user=self.user)
 
         organization = self.create_organization(
-            name="foo", owner=self.user, flags=0  # kill allow_joinleave
+            name="foo",
+            owner=self.user,
+            flags=0,  # kill allow_joinleave
         )
         user = self.create_user("bar@example.com")
         member = self.create_member(organization=organization, user=user, role="member")
@@ -150,3 +189,50 @@ class UpdateOrganizationAccessRequestTest(APITestCase):
         resp = self.client.put(path, data={"isApproved": 1})
 
         assert resp.status_code == 403
+
+
+class OrganizationAccessRequestMembershipScopeTest(APITestCase):
+    endpoint = "sentry-api-0-organization-access-requests"
+
+    def setUp(self) -> None:
+        self.team = self.create_team(organization=self.organization)
+        self.requester = self.create_member(
+            organization=self.organization, user=self.create_user(), role="member"
+        )
+        self.access_request = OrganizationAccessRequest.objects.create(
+            member=self.requester, team=self.team
+        )
+
+    def _use_token(self, scope_list: list[str]) -> None:
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            self.client.logout()
+            token = self.create_user_auth_token(user=self.user, scope_list=scope_list)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token.token}")
+
+    @with_feature("organizations:granular-permission-scopes")
+    @granular_roles_granting("membership:read")
+    def test_membership_read_lists_access_requests_like_member_read(self) -> None:
+        # Listing also needs org:write or team:write on the team, checked in the handler, so
+        # neither read scope sees requests on its own.
+        self._use_token(["member:read"])
+        member_read = self.get_success_response(self.organization.slug)
+        self._use_token(["membership:read"])
+        membership_read = self.get_success_response(self.organization.slug)
+        assert membership_read.data == member_read.data == []
+
+    @with_feature("organizations:granular-permission-scopes")
+    @granular_roles_granting("membership:read")
+    def test_membership_read_cannot_approve_access_request(self) -> None:
+        self._use_token(["membership:read"])
+        response = self.client.put(
+            reverse(
+                "sentry-api-0-organization-access-request-details",
+                args=[self.organization.slug, self.access_request.id],
+            ),
+            {"isApproved": 1},
+        )
+        assert response.status_code == 403, response.content
+        assert OrganizationAccessRequest.objects.filter(id=self.access_request.id).exists()
+        assert not OrganizationMemberTeam.objects.filter(
+            organizationmember=self.requester, team=self.team
+        ).exists()

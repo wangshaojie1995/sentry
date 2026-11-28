@@ -1,23 +1,17 @@
 import {EventFixture} from 'sentry-fixture/event';
-import {GroupFixture} from 'sentry-fixture/group';
 import {ProjectFixture} from 'sentry-fixture/project';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ContextCard from 'sentry/components/events/contexts/contextCard';
-import * as iconTools from 'sentry/components/events/contexts/contextIcon';
+import {ContextCard} from './contextCard';
+import * as iconTools from './contextIcon';
 
-describe('ContextCard', function () {
-  const group = GroupFixture();
+describe('ContextCard', () => {
   const project = ProjectFixture();
-  it('renders the card with formatted context data', function () {
+  it('renders the card with formatted context data', () => {
     const event = EventFixture();
     const alias = 'Things in my Vicinity';
-    const simpleContext = {
-      snack: 'peanut',
-      dinner: 'rice',
-      friend: 'noelle',
-    };
+    const simpleContext = {snack: 'peanut', dinner: 'rice', friend: 'noelle'};
     const structuredContext = {
       'my dogs': ['cocoa', 'butter'],
       book: {
@@ -26,18 +20,13 @@ describe('ContextCard', function () {
         published: '2018-07-21T00:00:00.000Z',
       },
     };
-    const customContext = {
-      ...simpleContext,
-      ...structuredContext,
-      type: 'default',
-    };
+    const customContext = {...simpleContext, ...structuredContext, type: 'default'};
     render(
       <ContextCard
         type="default"
         alias={alias}
         value={customContext}
         event={event}
-        group={group}
         project={project}
       />
     );
@@ -55,24 +44,19 @@ describe('ContextCard', function () {
     });
   });
 
-  it('renders with icons if able', function () {
+  it('renders with icons if able', () => {
     const event = EventFixture();
     const iconSpy = jest
       .spyOn(iconTools, 'getLogoImage')
       .mockReturnValue('data:image/firefox');
 
-    const browserContext = {
-      type: 'browser',
-      name: 'firefox',
-      version: 'Infinity',
-    };
+    const browserContext = {type: 'browser', name: 'firefox', version: 'Infinity'};
     const browserCard = render(
       <ContextCard
         type="browser"
         alias="browser"
         value={browserContext}
         event={event}
-        group={group}
         project={project}
       />
     );
@@ -82,18 +66,13 @@ describe('ContextCard', function () {
     iconSpy.mockReset();
     browserCard.unmount();
 
-    const unknownContext = {
-      type: 'default',
-      organization: 'acme',
-      tier: 'gold',
-    };
+    const unknownContext = {type: 'default', organization: 'acme', tier: 'gold'};
     render(
       <ContextCard
         type="default"
         alias="organization"
         value={unknownContext}
         event={event}
-        group={group}
         project={project}
       />
     );
@@ -101,7 +80,7 @@ describe('ContextCard', function () {
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
   });
 
-  it('renders the annotated text and errors', function () {
+  it('renders the annotated text and errors', () => {
     const alias = 'broken';
     const event = EventFixture({
       _meta: {
@@ -109,26 +88,14 @@ describe('ContextCard', function () {
           [alias]: {
             error: {
               '': {
-                err: [
-                  [
-                    'invalid_data',
-                    {
-                      reason: 'expected something better',
-                    },
-                  ],
-                ],
+                err: [['invalid_data', {reason: 'expected something better'}]],
                 val: 'worse',
               },
             },
             redacted: {
               '': {
                 chunks: [
-                  {
-                    remark: 'x',
-                    rule_id: 'project:0',
-                    text: '',
-                    type: 'redaction',
-                  },
+                  {remark: 'x', rule_id: 'project:0', text: '', type: 'redaction'},
                 ],
                 len: 9,
                 rem: [['project:0', 'x', 0, 0]],
@@ -138,11 +105,7 @@ describe('ContextCard', function () {
         },
       },
     });
-    const errorContext = {
-      error: '',
-      redacted: '',
-      type: 'default',
-    };
+    const errorContext = {error: '', redacted: '', type: 'default'};
 
     render(
       <ContextCard
@@ -150,7 +113,6 @@ describe('ContextCard', function () {
         alias={alias}
         value={errorContext}
         event={event}
-        group={group}
         project={project}
       />
     );

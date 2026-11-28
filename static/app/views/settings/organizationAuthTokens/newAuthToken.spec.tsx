@@ -1,35 +1,22 @@
-import {initializeOrg} from 'sentry-test/initializeOrg';
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
+import {
+  render,
+  renderGlobalModal,
+  screen,
+  userEvent,
+} from 'sentry-test/reactTestingLibrary';
 
-import * as indicators from 'sentry/actionCreators/indicator';
-import OrganizationsStore from 'sentry/stores/organizationsStore';
+import {toast} from '@sentry/scraps/toast';
+
 import type {OrgAuthToken} from 'sentry/types/user';
-import {OrganizationAuthTokensNewAuthToken} from 'sentry/views/settings/organizationAuthTokens/newAuthToken';
 
-describe('OrganizationAuthTokensNewAuthToken', function () {
+import OrganizationAuthTokensNewAuthToken from './newAuthToken';
+
+describe('OrganizationAuthTokensNewAuthToken', () => {
   const ENDPOINT = '/organizations/org-slug/org-auth-tokens/';
-  const {organization, router} = initializeOrg();
 
-  const defaultProps = {
-    organization,
-    router,
-    location: router.location,
-    params: {orgId: organization.slug},
-    routes: router.routes,
-    route: {},
-    routeParams: router.params,
-  };
-
-  beforeEach(function () {
-    OrganizationsStore.addOrReplace(organization);
-  });
-
-  afterEach(function () {
-    MockApiClient.clearMockResponses();
-  });
-
-  it('can create token', async function () {
-    render(<OrganizationAuthTokensNewAuthToken {...defaultProps} />);
+  it('can create token', async () => {
+    render(<OrganizationAuthTokensNewAuthToken />);
+    renderGlobalModal();
 
     const generatedToken: OrgAuthToken & {token: string} = {
       id: '1',
@@ -49,82 +36,71 @@ describe('OrganizationAuthTokensNewAuthToken', function () {
     expect(screen.queryByLabelText('Generated token')).not.toBeInTheDocument();
 
     await userEvent.type(screen.getByLabelText('Name'), 'My Token');
-    await userEvent.click(screen.getByRole('button', {name: 'Create Auth Token'}));
+    await userEvent.click(screen.getByRole('button', {name: 'Create Token'}));
 
-    expect(screen.getByLabelText('Generated token')).toHaveValue('sntrys_XXXXXXX');
-    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+    expect(await screen.findByLabelText('Generated token')).toHaveValue('sntrys_XXXXXXX');
 
     expect(mock).toHaveBeenCalledWith(
       ENDPOINT,
-      expect.objectContaining({
-        data: {name: 'My Token'},
-      })
+      expect.objectContaining({data: {name: 'My Token'}})
     );
   });
 
-  it('handles API errors when creating token', async function () {
-    jest.spyOn(indicators, 'addErrorMessage');
+  it('handles API errors when creating token', async () => {
+    jest.spyOn(toast, 'error');
 
-    render(<OrganizationAuthTokensNewAuthToken {...defaultProps} />);
+    render(<OrganizationAuthTokensNewAuthToken />);
 
     const mock = MockApiClient.addMockResponse({
       url: ENDPOINT,
       method: 'POST',
-      body: {
-        detail: 'Test API error occurred.',
-      },
+      body: {detail: 'Test API error occurred.'},
       statusCode: 400,
     });
 
     expect(screen.queryByLabelText('Generated token')).not.toBeInTheDocument();
 
     await userEvent.type(screen.getByLabelText('Name'), 'My Token');
-    await userEvent.click(screen.getByRole('button', {name: 'Create Auth Token'}));
+    await userEvent.click(screen.getByRole('button', {name: 'Create Token'}));
 
     expect(screen.queryByLabelText('Generated token')).not.toBeInTheDocument();
 
-    expect(indicators.addErrorMessage).toHaveBeenCalledWith(
-      'Failed to create a new auth token.'
+    expect(toast.error).toHaveBeenCalledWith(
+      'Failed to create a new organization token.'
     );
 
     expect(mock).toHaveBeenCalledWith(
       ENDPOINT,
-      expect.objectContaining({
-        data: {name: 'My Token'},
-      })
+      expect.objectContaining({data: {name: 'My Token'}})
     );
   });
 
-  it('handles missing_system_url_prefix API error when creating token', async function () {
-    jest.spyOn(indicators, 'addErrorMessage');
+  it('handles missing_system_url_prefix API error when creating token', async () => {
+    jest.spyOn(toast, 'error');
 
-    render(<OrganizationAuthTokensNewAuthToken {...defaultProps} />);
+    render(<OrganizationAuthTokensNewAuthToken />);
 
     const mock = MockApiClient.addMockResponse({
       url: ENDPOINT,
       method: 'POST',
-      body: {
-        detail: {message: 'test message', code: 'missing_system_url_prefix'},
-      },
+      body: {detail: {message: 'test message', code: 'missing_system_url_prefix'}},
       statusCode: 400,
     });
 
     expect(screen.queryByLabelText('Generated token')).not.toBeInTheDocument();
 
     await userEvent.type(screen.getByLabelText('Name'), 'My Token');
-    await userEvent.click(screen.getByRole('button', {name: 'Create Auth Token'}));
+    await userEvent.click(screen.getByRole('button', {name: 'Create Token'}));
 
     expect(screen.queryByLabelText('Generated token')).not.toBeInTheDocument();
 
-    expect(indicators.addErrorMessage).toHaveBeenCalledWith(
+    expect(toast.error).toHaveBeenCalledWith(
       'You have to configure `system.url-prefix` in your Sentry instance in order to generate tokens.'
     );
 
     expect(mock).toHaveBeenCalledWith(
       ENDPOINT,
-      expect.objectContaining({
-        data: {name: 'My Token'},
-      })
+      expect.objectContaining({data: {name: 'My Token'}})
     );
   });
 });

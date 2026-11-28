@@ -1,11 +1,18 @@
-import type {EventMetadata} from 'sentry/types/event';
-import type {Group} from 'sentry/types/group';
-import type {User} from 'sentry/types/user';
+import {t} from 'sentry/locale';
+import {isArrayOf} from 'sentry/types/utils';
 
 export enum DiffFileType {
   ADDED = 'A',
   MODIFIED = 'M',
   DELETED = 'D',
+}
+
+function isDiffFileType(value: unknown): value is DiffFileType {
+  return (
+    value === DiffFileType.ADDED ||
+    value === DiffFileType.MODIFIED ||
+    value === DiffFileType.DELETED
+  );
 }
 
 export enum DiffLineType {
@@ -14,175 +21,33 @@ export enum DiffLineType {
   CONTEXT = ' ',
 }
 
-export enum AutofixStepType {
-  DEFAULT = 'default',
-  ROOT_CAUSE_ANALYSIS = 'root_cause_analysis',
-  CHANGES = 'changes',
+function isDiffLineType(value: unknown): value is DiffLineType {
+  return (
+    value === DiffLineType.ADDED ||
+    value === DiffLineType.REMOVED ||
+    value === DiffLineType.CONTEXT
+  );
 }
 
-export enum AutofixCodebaseIndexingStatus {
-  UP_TO_DATE = 'up_to_date',
-  INDEXING = 'indexing',
-  NOT_INDEXED = 'not_indexed',
-  OUT_OF_DATE = 'out_of_date',
-  ERRORED = 'errored',
+export enum AutofixStoppingPoint {
+  ROOT_CAUSE = 'root_cause',
+  SOLUTION = 'solution',
+  CODE_CHANGES = 'code_changes',
+  OPEN_PR = 'open_pr',
 }
 
-export enum AutofixStatus {
-  COMPLETED = 'COMPLETED',
-  ERROR = 'ERROR',
-  PROCESSING = 'PROCESSING',
-  NEED_MORE_INFORMATION = 'NEED_MORE_INFORMATION',
-  CANCELLED = 'CANCELLED',
-  WAITING_FOR_USER_RESPONSE = 'WAITING_FOR_USER_RESPONSE',
+export enum CodingAgentStatus {
+  PENDING = 'pending',
+  RUNNING = 'running',
+  COMPLETED = 'completed',
+  FAILED = 'failed',
 }
 
-export type AutofixPullRequestDetails = {
-  pr_number: number;
-  pr_url: string;
-};
-
-export type AutofixOptions = {
-  iterative_feedback?: boolean;
-};
-
-export type AutofixRepository = {
-  default_branch: string;
-  external_id: string;
-  name: string;
-  provider: string;
-  url: string;
-};
-
-export type AutofixData = {
-  created_at: string;
-  repositories: AutofixRepository[];
-  run_id: string;
-  status: AutofixStatus;
-  actor_ids?: number[];
-  codebase_indexing?: {
-    status: 'COMPLETED';
-  };
-  completed_at?: string | null;
-  error_message?: string;
-  options?: AutofixOptions;
-  steps?: AutofixStep[];
-  users?: Record<number, User>;
-};
-
-export type AutofixProgressItem = {
-  message: string;
-  timestamp: string;
-  type: 'INFO' | 'WARNING' | 'ERROR' | 'NEED_MORE_INFORMATION';
-  data?: any;
-};
-
-export type AutofixStep = AutofixDefaultStep | AutofixRootCauseStep | AutofixChangesStep;
-
-interface BaseStep {
-  id: string;
-  index: number;
-  progress: AutofixProgressItem[];
-  status: AutofixStatus;
-  title: string;
-  type: AutofixStepType;
-  active_comment_thread?: CommentThread | null;
-  completedMessage?: string;
-  output_stream?: string | null;
+export enum CodingAgentProvider {
+  CURSOR_BACKGROUND_AGENT = 'cursor_background_agent',
+  CLAUDE_CODE_AGENT = 'claude_code_agent',
+  GITHUB_COPILOT_AGENT = 'github_copilot_agent',
 }
-
-export type CommentThread = {
-  id: string;
-  is_completed: boolean;
-  messages: CommentThreadMessage[];
-};
-
-export interface CommentThreadMessage {
-  content: string;
-  role: 'user' | 'assistant';
-  isLoading?: boolean;
-}
-
-export type CodeSnippetContext = {
-  file_path: string;
-  repo_name: string;
-  snippet: string;
-  end_line?: number;
-  start_line?: number;
-};
-
-export type AutofixInsight = {
-  insight: string;
-  justification: string;
-};
-
-export interface AutofixDefaultStep extends BaseStep {
-  insights: AutofixInsight[];
-  type: AutofixStepType.DEFAULT;
-}
-
-export type AutofixRootCauseSelection =
-  | {
-      cause_id: string;
-    }
-  | {custom_root_cause: string}
-  | null;
-
-export interface AutofixRootCauseStep extends BaseStep {
-  causes: AutofixRootCauseData[];
-  selection: AutofixRootCauseSelection;
-  type: AutofixStepType.ROOT_CAUSE_ANALYSIS;
-  termination_reason?: string;
-}
-
-export type AutofixCodebaseChange = {
-  description: string;
-  diff: FilePatch[];
-  repo_name: string;
-  title: string;
-  branch_name?: string;
-  diff_str?: string;
-  pull_request?: AutofixPullRequestDetails;
-  repo_external_id?: string;
-  repo_id?: number; // The repo_id is only here for temporary backwards compatibility for LA customers, and we should remove it soon. Use repo_external_id instead.
-};
-
-export interface AutofixChangesStep extends BaseStep {
-  changes: AutofixCodebaseChange[];
-  type: AutofixStepType.CHANGES;
-}
-
-export type AutofixRelevantCodeFile = {
-  file_path: string;
-  repo_name: string;
-};
-
-export type AutofixTimelineEvent = {
-  code_snippet_and_analysis: string;
-  is_most_important_event: boolean;
-  relevant_code_file: AutofixRelevantCodeFile;
-  timeline_item_type:
-    | 'environment'
-    | 'database'
-    | 'code'
-    | 'api_request'
-    | 'human_action';
-  title: string;
-};
-
-export type AutofixRootCauseData = {
-  id: string;
-  description?: string; // TODO: this is for backwards compatibility with old runs, we should remove it soon
-  root_cause_reproduction?: AutofixTimelineEvent[];
-};
-
-export type EventMetadataWithAutofix = EventMetadata & {
-  autofix?: AutofixData;
-};
-
-export type GroupWithAutofix = Group & {
-  metadata?: EventMetadataWithAutofix;
-};
 
 export type FilePatch = {
   added: number;
@@ -194,6 +59,22 @@ export type FilePatch = {
   type: DiffFileType;
 };
 
+export function isFilePatch(value: unknown): value is FilePatch {
+  if (value === null || typeof value !== 'object') {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.added === 'number' &&
+    isArrayOf(obj.hunks, isHunk) &&
+    typeof obj.path === 'string' &&
+    typeof obj.removed === 'number' &&
+    typeof obj.source_file === 'string' &&
+    typeof obj.target_file === 'string' &&
+    isDiffFileType(obj.type)
+  );
+}
+
 type Hunk = {
   lines: DiffLine[];
   section_header: string;
@@ -203,6 +84,21 @@ type Hunk = {
   target_start: number;
 };
 
+function isHunk(value: unknown): value is Hunk {
+  if (value === null || typeof value !== 'object') {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    isArrayOf(obj.lines, isDiffLine) &&
+    typeof obj.section_header === 'string' &&
+    typeof obj.source_length === 'number' &&
+    typeof obj.source_start === 'number' &&
+    typeof obj.target_length === 'number' &&
+    typeof obj.target_start === 'number'
+  );
+}
+
 export type DiffLine = {
   diff_line_no: number | null;
   line_type: DiffLineType;
@@ -211,8 +107,92 @@ export type DiffLine = {
   value: string;
 };
 
-export interface AutofixRepoDefinition {
+function isDiffLine(value: unknown): value is DiffLine {
+  if (value === null || typeof value !== 'object') {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    (typeof obj.diff_line_no === 'number' || obj.diff_line_no === null) &&
+    isDiffLineType(obj.line_type) &&
+    (typeof obj.source_line_no === 'number' || obj.source_line_no === null) &&
+    (typeof obj.target_line_no === 'number' || obj.target_line_no === null) &&
+    typeof obj.value === 'string'
+  );
+}
+
+interface AutofixRepo {
+  default_branch: string;
+  external_id: string;
+  has_read_access: boolean;
+  has_write_access: boolean;
   name: string;
   owner: string;
   provider: string;
+  repo_name: string;
+  integration_id?: number;
+}
+
+export interface AutofixReposResponse {
+  repos: AutofixRepo[];
+}
+
+interface BranchOverride {
+  branch_name: string;
+  tag_name: string;
+  tag_value: string;
+}
+
+export interface SeerRepoDefinition {
+  external_id: string;
+  name: string;
+  owner: string;
+  provider: string;
+  base_commit_sha?: string;
+  branch_name?: string;
+  branch_overrides?: BranchOverride[];
+  instructions?: string;
+  integration_id?: string;
+  organization_id?: number | string; // TODO: should be string
+  provider_raw?: string;
+}
+
+export interface SeerAutomationHandoffConfiguration {
+  handoff_point: 'root_cause';
+  integration_id: number;
+  target: CodingAgentProvider;
+  auto_create_pr?: boolean;
+}
+
+export const PROVIDER_TO_HANDOFF_TARGET: Record<
+  string,
+  SeerAutomationHandoffConfiguration['target']
+> = {
+  cursor: CodingAgentProvider.CURSOR_BACKGROUND_AGENT,
+  claude_code: CodingAgentProvider.CLAUDE_CODE_AGENT,
+  github_copilot: CodingAgentProvider.GITHUB_COPILOT_AGENT,
+};
+
+export interface ProjectSeerPreferences {
+  repositories: SeerRepoDefinition[];
+  automated_run_stopping_point?: 'root_cause' | 'solution' | 'code_changes' | 'open_pr';
+  automation_handoff?: SeerAutomationHandoffConfiguration;
+}
+
+export const AUTOFIX_TTL_IN_DAYS = 30;
+
+// Keep in sync with USER_CONTEXT_MAX_LENGTH in src/sentry/seer/endpoints/group_ai_autofix.py.
+export const AUTOFIX_USER_CONTEXT_MAX_LENGTH = 10000;
+
+export function getCodingAgentName(provider: string | undefined): string {
+  switch (provider) {
+    case CodingAgentProvider.CURSOR_BACKGROUND_AGENT:
+      return t('Cursor Cloud Agent');
+    case CodingAgentProvider.CLAUDE_CODE_AGENT:
+      return t('Claude Agent');
+    case CodingAgentProvider.GITHUB_COPILOT_AGENT:
+      return t('GitHub Copilot');
+    default:
+      return t('Coding Agent');
+  }
 }

@@ -1,25 +1,28 @@
-import {LinkButton} from 'sentry/components/button';
-import {canCreateProject} from 'sentry/components/projects/canCreateProject';
-import {IconAdd} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import useOrganization from 'sentry/utils/useOrganization';
+import {IconAdd} from '@sentry/icons/add';
 
-export default function CreateProjectButton() {
+import {LinkButton} from '@sentry/scraps/button';
+
+import {t} from 'sentry/locale';
+import {useCanCreateProject} from 'sentry/utils/useCanCreateProject';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {makeProjectsPathname} from 'sentry/views/projects/pathname';
+
+export function CreateProjectButton() {
   const organization = useOrganization();
-  const canUserCreateProject = canCreateProject(organization);
+  const canUserCreateProject = useCanCreateProject();
 
   return (
     <LinkButton
-      priority="primary"
+      variant="primary"
       size="sm"
       disabled={!canUserCreateProject}
-      title={
-        !canUserCreateProject
-          ? t('You do not have permission to create projects')
-          : undefined
-      }
-      to={`/organizations/${organization.slug}/projects/new/`}
-      icon={<IconAdd isCircled />}
+      tooltipProps={{
+        title: canUserCreateProject
+          ? undefined
+          : t('You do not have permission to create projects'),
+      }}
+      to={makeProjectsPathname({path: '/new/', organization})}
+      icon={<IconAdd />}
     >
       {t('Create Project')}
     </LinkButton>

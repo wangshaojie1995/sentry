@@ -1,7 +1,7 @@
 import type {DateTimeObject} from 'sentry/components/charts/utils';
 import {getSeriesApiInterval} from 'sentry/components/charts/utils';
 import {DATA_CATEGORY_INFO} from 'sentry/constants';
-import type {DataCategoryInfo} from 'sentry/types/core';
+import {DataCategory} from 'sentry/types/core';
 import {formatBytesBase10} from 'sentry/utils/bytes/formatBytesBase10';
 import {parsePeriodToHours} from 'sentry/utils/duration/parsePeriodToHours';
 
@@ -16,7 +16,7 @@ type FormatOptions = {
   isAbbreviated?: boolean;
 
   /**
-   * Convert attachments to use the most appropriate unit KB/MB/GB/TB/etc.
+   * Convert attachments to use the most appropriate unit kB/MB/GB/TB/etc.
    * Otherwise, it will default to GB
    */
   useUnitScaling?: boolean;
@@ -28,11 +28,15 @@ type FormatOptions = {
  * Note: usageQuantity for Attachments should be in BYTES
  */
 export function formatUsageWithUnits(
-  usageQuantity: number = 0,
-  dataCategory: DataCategoryInfo['plural'],
+  usageQuantity = 0,
+  dataCategory: DataCategory,
   options: FormatOptions = {isAbbreviated: false, useUnitScaling: false}
 ): string {
-  if (dataCategory === DATA_CATEGORY_INFO.attachment.plural) {
+  if (
+    dataCategory === DATA_CATEGORY_INFO.attachment.plural ||
+    dataCategory === DATA_CATEGORY_INFO.log_byte.plural ||
+    dataCategory === DATA_CATEGORY_INFO.trace_metric_byte.plural
+  ) {
     if (options.useUnitScaling) {
       return formatBytesBase10(usageQuantity);
     }
@@ -44,13 +48,13 @@ export function formatUsageWithUnits(
   }
 
   if (
-    dataCategory === DATA_CATEGORY_INFO.profileDuration.plural &&
+    (dataCategory === DATA_CATEGORY_INFO.profile_duration.plural ||
+      dataCategory === DATA_CATEGORY_INFO.profile_duration_ui.plural) &&
     Number.isFinite(usageQuantity)
   ) {
     // Profile duration is in milliseconds, convert to hours
-    return (usageQuantity / 1000 / 60 / 60).toLocaleString(undefined, {
-      maximumFractionDigits: 2,
-    });
+    const hours = usageQuantity / 1000 / 60 / 60;
+    return hours.toLocaleString(undefined, {maximumFractionDigits: hours < 0.01 ? 3 : 2});
   }
 
   return options.isAbbreviated
@@ -61,12 +65,16 @@ export function formatUsageWithUnits(
 /**
  * Good default for "formatUsageWithUnits"
  */
-export function getFormatUsageOptions(
-  dataCategory: DataCategoryInfo['plural']
-): FormatOptions {
+export function getFormatUsageOptions(dataCategory: DataCategory): FormatOptions {
   return {
-    isAbbreviated: dataCategory !== DATA_CATEGORY_INFO.attachment.plural,
-    useUnitScaling: dataCategory === DATA_CATEGORY_INFO.attachment.plural,
+    isAbbreviated:
+      dataCategory !== DATA_CATEGORY_INFO.attachment.plural &&
+      dataCategory !== DATA_CATEGORY_INFO.log_byte.plural &&
+      dataCategory !== DATA_CATEGORY_INFO.trace_metric_byte.plural,
+    useUnitScaling:
+      dataCategory === DATA_CATEGORY_INFO.attachment.plural ||
+      dataCategory === DATA_CATEGORY_INFO.log_byte.plural ||
+      dataCategory === DATA_CATEGORY_INFO.trace_metric_byte.plural,
   };
 }
 
@@ -80,7 +88,7 @@ export function getFormatUsageOptions(
  * If you are not displaying usage numbers, it might be better to use
  * `formatAbbreviatedNumber` in 'sentry/utils/formatters'
  */
-export function abbreviateUsageNumber(n: number) {
+function abbreviateUsageNumber(n: number) {
   if (n >= BILLION) {
     return (n / BILLION).toLocaleString(undefined, {maximumFractionDigits: 2}) + 'B';
   }

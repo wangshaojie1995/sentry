@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sentry_sdk
-from snuba_sdk import AliasedExpression, Function
+from snuba_sdk import AliasedExpression, Column, Function
 
 from sentry.discover.models import TeamKeyTransaction
 from sentry.exceptions import IncompatibleMetricsQuery
@@ -71,7 +71,11 @@ def get_team_transactions(
     # NOTE: this raw count is not 100% accurate because if it exceeds
     # `MAX_QUERYABLE_TEAM_KEY_TRANSACTIONS`, it will not be reflected
     sentry_sdk.set_tag("team_key_txns.count", count)
+    sentry_sdk.set_attribute("team_key_txns.count", count)
     sentry_sdk.set_tag(
+        "team_key_txns.count.grouped", format_grouped_length(count, [10, 100, 250, 500])
+    )
+    sentry_sdk.set_attribute(
         "team_key_txns.count.grouped", format_grouped_length(count, [10, 100, 250, 500])
     )
     return team_key_transactions
@@ -139,3 +143,11 @@ def resolve_precise_timestamp(timestamp_column: str, ms_column: str, alias: str)
         ],
         alias,
     )
+
+
+def resolve_column_if_exists(builder: BaseQueryBuilder, alias: str) -> SelectType:
+    if hasattr(builder, "resolve_tag_key"):
+        hasColumn = builder.resolve_tag_key(alias)
+        if hasColumn:
+            return builder.column(alias)
+    return Column("null")

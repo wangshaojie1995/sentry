@@ -1,21 +1,19 @@
 import styled from '@emotion/styled';
+import {IconEllipsis} from '@sentry/icons/ellipsis';
 import type {Location} from 'history';
 
-import {Button} from 'sentry/components/button';
-import type {MenuItemProps} from 'sentry/components/dropdownMenu';
-import {DropdownMenu} from 'sentry/components/dropdownMenu';
-import {IconEllipsis} from 'sentry/icons';
+import type {MenuItemProps} from '@sentry/scraps/dropdownMenu';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import toArray from 'sentry/utils/array/toArray';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import type {EventData} from 'sentry/utils/discover/eventView';
-import type EventView from 'sentry/utils/discover/eventView';
+import {toArray} from 'sentry/utils/array/toArray';
+import type {EventData, EventView} from 'sentry/utils/discover/eventView';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-
-import {addToFilter, excludeFromFilter} from '../cellAction';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {addToFilter, excludeFromFilter} from 'sentry/views/discover/table/cellAction';
 
 export enum ContextValueType {
   STRING = 'string',
@@ -37,10 +35,11 @@ type Props = {
   location: Location;
   organization: Organization;
   queryKey: string;
-  value: React.ReactText | string[];
+  value: string | number | string[];
 };
 
-function ActionDropDown(props: Props) {
+export function ActionDropDown(props: Props) {
+  const navigate = useNavigate();
   const menuItems: MenuItemProps[] = [];
   const {location, eventView, queryKey, value, organization, contextValueType, dataRow} =
     props;
@@ -53,20 +52,11 @@ function ActionDropDown(props: Props) {
 
     const oldField = eventView?.fields.map(field => field.field);
     const newField = toArray(oldField).concat(queryKey);
-    browserHistory.push({
-      ...location,
-      query: {
-        ...location?.query,
-        field: newField,
-      },
-    });
+    navigate({...location, query: {...location?.query, field: newField}});
   };
 
   function handleQueryUpdate(actionType: QueryUpdateActions) {
-    trackAnalytics('discover_v2.quick_context_update_query', {
-      organization,
-      queryKey,
-    });
+    trackAnalytics('discover_v2.quick_context_update_query', {organization, queryKey});
 
     const oldFilters = eventView?.query || '';
     const newFilters = new MutableSearch(oldFilters);
@@ -88,12 +78,9 @@ function ActionDropDown(props: Props) {
         throw new Error(`Unknown quick context action type. ${actionType}`);
     }
 
-    browserHistory.push({
+    navigate({
       ...location,
-      query: {
-        ...location?.query,
-        query: newFilters.formatString(),
-      },
+      query: {...location?.query, query: newFilters.formatString()},
     });
   }
 
@@ -154,13 +141,8 @@ function ActionDropDown(props: Props) {
           {...triggerProps}
           aria-label={t('Quick Context Action Menu')}
           data-test-id="quick-context-action-trigger"
-          borderless
+          variant="transparent"
           size="zero"
-          onClick={e => {
-            e.stopPropagation();
-            e.preventDefault();
-            triggerProps.onClick?.(e);
-          }}
           icon={<IconEllipsis size="sm" />}
         />
       )}
@@ -168,8 +150,6 @@ function ActionDropDown(props: Props) {
   );
 }
 
-const StyledTrigger = styled(Button)`
-  margin-left: ${space(0.5)};
+const StyledTrigger = styled(OverlayTrigger.IconButton)`
+  margin-left: ${p => p.theme.space.xs};
 `;
-
-export default ActionDropDown;

@@ -1,17 +1,20 @@
+import type {SVGIconProps} from '@sentry/icons/svgIcon';
 import {PlatformIcon} from 'platformicons';
 
-import {getLaravelContextData} from 'sentry/components/events/contexts/platformContext/laravel';
-import {getReactContextData} from 'sentry/components/events/contexts/platformContext/react';
-import {getUnityContextData} from 'sentry/components/events/contexts/platformContext/unity';
-import {getContextKeys} from 'sentry/components/events/contexts/utils';
+import {getContextKeys} from 'sentry/components/events/contexts/dataUtils';
 import {t} from 'sentry/locale';
 import type {KeyValueListData} from 'sentry/types/group';
-import type {IconSize} from 'sentry/utils/theme';
 
-export enum PlatformContextKeys {
+import {getLaravelContextData} from './laravel';
+import {getReactContextData} from './react';
+import {getSpringContextData} from './spring';
+import {getUnityContextData} from './unity';
+
+enum PlatformContextKeys {
   LARAVEL = 'laravel',
   REACT = 'react',
   UNITY = 'unity',
+  SPRING = 'spring',
 }
 
 export const PLATFORM_CONTEXT_KEYS = new Set<string>(Object.values(PlatformContextKeys));
@@ -24,6 +27,8 @@ export function getPlatformContextTitle({platform}: {platform: string}): string 
       return 'React';
     case PlatformContextKeys.UNITY:
       return 'Unity';
+    case PlatformContextKeys.SPRING:
+      return 'Spring';
     default:
       return platform;
   }
@@ -34,7 +39,7 @@ export function getPlatformContextIcon({
   size = 'sm',
 }: {
   platform: string;
-  size?: IconSize;
+  size?: SVGIconProps['size'];
 }) {
   let platformIconName = '';
   switch (platform) {
@@ -47,7 +52,8 @@ export function getPlatformContextIcon({
     case PlatformContextKeys.UNITY:
       platformIconName = 'unity';
       break;
-    default:
+    case PlatformContextKeys.SPRING:
+      platformIconName = 'java-spring';
       break;
   }
 
@@ -78,6 +84,8 @@ export function getPlatformContextData({
       return getReactContextData({data});
     case PlatformContextKeys.UNITY:
       return getUnityContextData({data});
+    case PlatformContextKeys.SPRING:
+      return getSpringContextData({data});
     default:
       return getContextKeys({data}).map(ctxKey => ({
         key: ctxKey,

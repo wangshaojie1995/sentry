@@ -5,19 +5,21 @@ from __future__ import annotations
 import datetime
 import decimal
 import uuid
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Generator, Mapping
 from enum import Enum
 from typing import IO, Any, NoReturn, TypeVar, overload
 
-import orjson
 import rapidjson
 from django.db.models.query import QuerySet
 from django.utils.encoding import force_str
 from django.utils.functional import Promise
 from django.utils.safestring import SafeString, mark_safe
 from django.utils.timezone import is_aware
-from simplejson import _default_decoder  # type: ignore[attr-defined]  # noqa: S003
-from simplejson import JSONDecodeError, JSONEncoder  # noqa: S003
+from simplejson import (  # type: ignore[attr-defined]  # noqa: S003
+    JSONDecodeError,
+    JSONEncoder,
+    _default_decoder,  # noqa: S003
+)
 
 from bitfield.types import BitHandler
 
@@ -25,12 +27,11 @@ TKey = TypeVar("TKey")
 TValue = TypeVar("TValue")
 
 
-def datetime_to_str(o: datetime.datetime) -> str:
+def datetime_to_str(o: datetime.date) -> str:
     return o.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def better_default_encoder(o: object) -> object:
-
     if isinstance(o, uuid.UUID):
         return o.hex
     elif isinstance(o, datetime.datetime):
@@ -91,6 +92,13 @@ _default_encoder = JSONEncoder(
     default=better_default_encoder,
 )
 
+_default_sorted_encoder = JSONEncoder(
+    separators=(",", ":"),
+    ignore_nan=True,
+    default=better_default_encoder,
+    sort_keys=True,
+)
+
 _default_escaped_encoder = JSONEncoderForHTML(
     separators=(",", ":"),
     ignore_nan=True,
@@ -105,10 +113,12 @@ def dump(value: Any, fp: IO[str], **kwargs: NoReturn) -> None:
 
 
 # NoReturn here is to make this a mypy error to pass kwargs, since they are currently silently dropped
-def dumps(value: Any, escape: bool = False, **kwargs: NoReturn) -> str:
+def dumps(value: Any, escape: bool = False, sort_keys: bool = False, **kwargs: NoReturn) -> str:
     # Legacy use. Do not use. Use dumps_htmlsafe
     if escape:
         return _default_escaped_encoder.encode(value)
+    if sort_keys:
+        return _default_sorted_encoder.encode(value)
     return _default_encoder.encode(value)
 
 
@@ -123,17 +133,6 @@ def loads(value: str | bytes, use_rapid_json: bool = False, **kwargs: NoReturn) 
         return rapidjson.loads(value)
     else:
         return _default_decoder.decode(value)
-
-
-# dumps JSON with `orjson` or the default function depending on `option_name`
-# TODO: remove this when orjson experiment is successful
-def dumps_experimental(option_name: str, data: Any) -> str:
-    from sentry.options.rollout import in_random_rollout
-
-    if in_random_rollout(option_name):
-        return orjson.dumps(data).decode()
-    else:
-        return dumps(data)
 
 
 def dumps_htmlsafe(value: object) -> SafeString:
@@ -165,37 +164,6 @@ def prune_empty_keys(obj: Mapping[TKey, TValue | None] | None) -> dict[TKey, TVa
     return {k: v for k, v in obj.items() if v is not None}
 
 
-def apply_key_filter(
-    obj: Mapping[TKey, TValue],
-    *,
-    keep_keys: Collection[TKey] | None = None,
-    key_filter: Callable[[TKey], bool] | None = None,
-) -> dict[TKey, TValue]:
-    """
-    A version of the built-in `filter` function which works on dictionaries, returning a (filtered)
-    shallow copy of the original.
-
-    If `keep_keys` is given, any key-value pair whose key isn't in `keep_keys` will be excluded from
-    the result.
-
-    If a `key_filter` function is given, any key-value pair for which `key_filter(key)` is False
-    will be excluded from the result.
-
-    If both are given, `keep_keys` takes precedence. If neither is given, an unfiltered shallow copy
-    of the original is returned.
-    """
-
-    if keep_keys:
-        key_filter = lambda key: key in keep_keys
-    elif not keep_keys and not key_filter:
-        key_filter = lambda _key: True
-
-    # `key_filter` can't be None by now, but mypy still thinks it might
-    assert key_filter
-
-    return {key: obj[key] for key in obj if key_filter(key)}
-
-
 __all__ = (
     "JSONDecodeError",
     "JSONEncoder",
@@ -205,5 +173,4 @@ __all__ = (
     "load",
     "loads",
     "prune_empty_keys",
-    "apply_key_filter",
 )

@@ -1,7 +1,6 @@
 from django.db import router, transaction
 from rest_framework import serializers
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import ListField
@@ -9,7 +8,9 @@ from rest_framework.serializers import ListField
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import Endpoint, control_silo_endpoint
 from sentry.api.exceptions import ResourceDoesNotExist
+from sentry.api.permissions import SentryIsAuthenticated
 from sentry.api.serializers import serialize
+from sentry.auth.principal import is_owned_by_acting_user
 from sentry.deletions.models.scheduleddeletion import ScheduledDeletion
 from sentry.models.apiapplication import ApiApplication, ApiApplicationStatus
 
@@ -38,12 +39,14 @@ class ApiApplicationEndpoint(Endpoint):
         self,
         request: Request,
         app_id: str,
-        *args,
-        **kwargs,
-    ):
+        *args: object,
+        **kwargs: object,
+    ) -> tuple[tuple[object, ...], dict[str, object]]:
         try:
             application = ApiApplication.objects.get(
-                owner_id=request.user.id, client_id=app_id, status=ApiApplicationStatus.active
+                is_owned_by_acting_user(request.user, "owner_id"),
+                client_id=app_id,
+                status=ApiApplicationStatus.active,
             )
         except ApiApplication.DoesNotExist:
             raise ResourceDoesNotExist
@@ -59,7 +62,7 @@ class ApiApplicationDetailsEndpoint(ApiApplicationEndpoint):
         "PUT": ApiPublishStatus.PRIVATE,
     }
     authentication_classes = (SessionAuthentication,)
-    permission_classes = (IsAuthenticated,)
+    permission_classes = (SentryIsAuthenticated,)
 
     def get(self, request: Request, application: ApiApplication) -> Response:
         return Response(serialize(application, request.user))

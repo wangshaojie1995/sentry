@@ -13,7 +13,6 @@ from sentry.monitors.models import (
     MonitorCheckIn,
     MonitorEnvironment,
     MonitorStatus,
-    MonitorType,
     ScheduleType,
 )
 from sentry.testutils.cases import TestCase
@@ -21,7 +20,7 @@ from sentry.testutils.cases import TestCase
 
 class MonitorClockTasksMarkUnknownTest(TestCase):
     @mock.patch("sentry.monitors.clock_tasks.mark_unknown.produce_task")
-    def test_mark_unknown(self, mock_produce_task):
+    def test_mark_unknown(self, mock_produce_task: mock.MagicMock) -> None:
         org = self.create_organization()
         project = self.create_project(organization=org)
 
@@ -31,7 +30,6 @@ class MonitorClockTasksMarkUnknownTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule_type": ScheduleType.CRONTAB,
                 "schedule": "0 0 * * *",
@@ -52,10 +50,8 @@ class MonitorClockTasksMarkUnknownTest(TestCase):
             status=MonitorStatus.OK,
         )
         # Checkin will timeout in 30 minutes
-        checkin = MonitorCheckIn.objects.create(
-            monitor=monitor,
+        checkin = self.create_monitor_checkin(
             monitor_environment=monitor_environment,
-            project_id=project.id,
             status=CheckInStatus.IN_PROGRESS,
             date_added=ts,
             date_updated=ts,

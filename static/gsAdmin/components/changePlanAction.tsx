@@ -1,0 +1,226 @@
+import {useMemo, useState} from 'react';
+import {useQuery} from '@tanstack/react-query';
+
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {openModal, type ModalRenderProps} from '@sentry/scraps/modal';
+import {SegmentedControl} from '@sentry/scraps/segmentedControl';
+import {toast} from '@sentry/scraps/toast';
+
+import {FormModel} from 'sentry/components/forms/model';
+import type {Data, OnSubmitCallback} from 'sentry/components/forms/types';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import type {DataCategory} from 'sentry/types/core';
+import type {Organization} from 'sentry/types/organization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {toTitleCase} from 'sentry/utils/string/toTitleCase';
+import {useApi} from 'sentry/utils/useApi';
+
+import {PlanList} from 'admin/components/planList';
+import {ANNUAL, BillingConfigTier, MONTHLY} from 'getsentry/constants';
+import type {BillingConfig, Plan, Subscription} from 'getsentry/types';
+import {isCheckoutCategory} from 'getsentry/utils/dataCategory';
+
+type Props = {
+  onSuccess: () => void;
+  organization: Organization;
+  partnerPlanId: string | null;
+  subscription: Subscription;
+} & ModalRenderProps;
+
+function ChangePlanAction({
+  subscription,
+  organization,
+  partnerPlanId,
+  onSuccess,
+  closeModal,
+}: Props) {
+  const [billingInterval, setBillingInterval] = useState(MONTHLY);
+  const [activePlan, setActivePlan] = useState<Plan | null>(null);
+  const [formModel] = useState(() => new FormModel());
+  const orgId = organization.slug;
+
+  const api = useApi({persistInFlight: true});
+  const {
+    data: configs,
+    isPending,
+    isError,
+  } = useQuery(
+    apiOptions.as<BillingConfig>()('/customers/$organizationIdOrSlug/billing-config/', {
+      path: {organizationIdOrSlug: orgId},
+      query: {tier: BillingConfigTier.ALL},
+      // TODO(isabella): pass billing config from customerDetails
+      staleTime: Infinity,
+    })
+  );
+
+  const planList = useMemo(() => configs?.planList ?? [], [configs]);
+
+  if (isPending) {
+    return <LoadingIndicator />;
+  }
+
+  if (isError) {
+    return <LoadingError />;
+  }
+
+  /**
+   * Get the selectable plans for the current billing/contract interval.
+   */
+  const getPlanList = (): BillingConfig['planList'] =>
+    planList.filter(
+      plan =>
+        plan.totalPrice &&
+        plan.userSelectable &&
+        plan.billingInterval === billingInterval &&
+        // Plan id on partner sponsored subscriptions is not modifiable so only
+        // including the existing plan in the list
+        (partnerPlanId === null || partnerPlanId === plan.id)
+    );
+
+  /**
+   * Find the closest volume tier in the plan for a given category and current volume
+   */
+  const findClosestTier = (
+    plan: Plan | null,
+    category: DataCategory,
+    currentValue: number
+  ): number | null => {
+    if (!plan?.planCategories || !(category in plan.planCategories)) {
+      return null;
+    }
+
+    const categoryBuckets = (plan.planCategories as Record<string, any>)[category];
+    if (!categoryBuckets?.length) {
+      return null;
+    }
+
+    const availableTiers: number[] = categoryBuckets.map(
+      (tier: {events: number}) => tier.events
+    );
+
+    // If the exact value exists, use it
+    if (availableTiers.includes(currentValue)) {
+      return currentValue;
+    }
+
+    // Find the closest tier, preferring the next higher tier if not exact
+    const sortedTiers = availableTiers.toSorted((a, b) => a - b);
+
+    // Find the first tier that's greater than the current value
+    const nextHigherTier = sortedTiers.find(tier => tier > currentValue);
+    if (nextHigherTier) {
+      return nextHigherTier;
+    }
+
+    // If no higher tier, take the highest available
+    return sortedTiers[sortedTiers.length - 1] ?? null;
+  };
+
+  /**
+   * Set initial values for reserved volumes based on the current subscription
+   * and available tiers in the newly selected plan
+   */
+  const setInitialReservedVolumes = (planId: string): void => {
+    const plan = getPlanList().find(p => p.id === planId) || null;
+    if (!plan) {
+      return;
+    }
+
+    Object.entries(subscription.categories).forEach(([category, metricHistory]) => {
+      if (metricHistory.reserved && isCheckoutCategory(category as DataCategory, plan)) {
+        const closestTier = findClosestTier(
+          plan,
+          category as DataCategory,
+          metricHistory.reserved
+        );
+        if (closestTier) {
+          formModel.setValue(
+            `reserved${toTitleCase(category, {allowInnerUpperCase: true})}`,
+            closestTier
+          );
+        }
+      }
+    });
+  };
+
+  const handlePlanChange = (plan: Plan) => {
+    setActivePlan(plan);
+    setInitialReservedVolumes(plan.id);
+  };
+
+  const handleSubmit: OnSubmitCallback = async (
+    data: Data,
+    onSubmitSuccess: (data: Data) => void,
+    onSubmitError: (error: any) => void
+  ) => {
+    toast.loading('Updating plan\u2026');
+
+    if (!data.plan || !planList.some(p => p.id === data.plan)) {
+      onSubmitError('Plan not found');
+      return;
+    }
+
+    try {
+      await api.requestPromise(`/customers/${orgId}/subscription/`, {
+        method: 'PUT',
+        data,
+      });
+      onSubmitSuccess(data);
+      onSuccess?.();
+    } catch (error) {
+      onSubmitError(error);
+    }
+  };
+
+  // Plan for partner sponsored subscriptions is not modifiable so skipping
+  // the navigation that will allow modifying the billing cycle
+  const header = partnerPlanId ? null : (
+    <Flex>
+      <SegmentedControl
+        aria-label="Billing interval"
+        value={billingInterval}
+        onChange={setBillingInterval}
+      >
+        <SegmentedControl.Item key={MONTHLY}>Monthly</SegmentedControl.Item>
+        <SegmentedControl.Item key={ANNUAL}>Annual (Upfront)</SegmentedControl.Item>
+      </SegmentedControl>
+    </Flex>
+  );
+
+  return (
+    <Stack gap="xl">
+      {header}
+      <PlanList
+        formModel={formModel}
+        activePlan={activePlan}
+        subscription={subscription}
+        onSubmit={handleSubmit}
+        onCancel={closeModal}
+        onSubmitSuccess={(data: Data) => {
+          toast.success(
+            `Customer account has been updated with ${JSON.stringify(data)}.`
+          );
+          closeModal();
+          onSuccess();
+        }}
+        onSubmitError={(error: any) => {
+          const detail: unknown = error?.responseJSON?.detail;
+          toast.error(typeof detail === 'string' ? detail : 'Unable to change plan');
+        }}
+        onPlanChange={handlePlanChange}
+        tierPlans={getPlanList()}
+      />
+    </Stack>
+  );
+}
+
+type Options = {
+  onSuccess: () => void;
+  organization: Organization;
+  partnerPlanId: string | null;
+  subscription: Subscription;
+};
+
+export const triggerChangePlanAction = (opts: Options) =>
+  openModal(deps => <ChangePlanAction {...deps} {...opts} />);

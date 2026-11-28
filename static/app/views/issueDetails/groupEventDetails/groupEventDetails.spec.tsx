@@ -1,28 +1,57 @@
-import {CommitFixture} from 'sentry-fixture/commit';
-import {CommitAuthorFixture} from 'sentry-fixture/commitAuthor';
+import {QueryClientProvider} from '@tanstack/react-query';
+import {AutofixSetupFixture} from 'sentry-fixture/autofixSetupFixture';
 import {EventFixture} from 'sentry-fixture/event';
+import {FrameFixture} from 'sentry-fixture/frame';
 import {GroupFixture} from 'sentry-fixture/group';
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
-import {SentryAppFixture} from 'sentry-fixture/sentryApp';
-import {SentryAppComponentFixture} from 'sentry-fixture/sentryAppComponent';
-import {SentryAppInstallationFixture} from 'sentry-fixture/sentryAppInstallation';
+import {SourceMapDebugResponseFixture} from 'sentry-fixture/sourceMapDebug';
 
-import {render, screen, waitFor, within} from 'sentry-test/reactTestingLibrary';
+import {makeTestQueryClient} from 'sentry-test/queryClient';
+import {
+  act,
+  render,
+  screen,
+  userEvent,
+  waitFor,
+  within,
+  type RouterConfig,
+} from 'sentry-test/reactTestingLibrary';
 
+import type {SourceMapDebugResponse} from 'sentry/components/events/interfaces/crashContent/exception/useSourceMapDebuggerData';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Event} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
-import {IssueCategory, IssueType} from 'sentry/types/group';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
+import {
+  GroupActivityType,
+  GroupStatus,
+  IssueCategory,
+  IssueType,
+} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import type {QuickTraceEvent} from 'sentry/utils/performance/quickTrace/types';
-import GroupEventDetails from 'sentry/views/issueDetails/groupEventDetails/groupEventDetails';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {GroupIdProvider} from 'sentry/views/issueDetails/groupIdContext';
+import {groupEventApiOptions} from 'sentry/views/issueDetails/utils';
+import type {TraceTree} from 'sentry/views/performance/traceDetails/traceModels/traceTree';
+import {
+  makeEAPError,
+  makeEAPOccurrence,
+  makeEAPSpan,
+} from 'sentry/views/performance/traceDetails/traceModels/traceTreeTestUtils';
+
+import GroupEventDetails from './groupEventDetails';
 
 const TRACE_ID = '797cda4e24844bdc90e0efe741616047';
+
+function GroupEventDetailsWithProvider({groupId}: {groupId: string}) {
+  return (
+    <GroupIdProvider groupId={groupId}>
+      <GroupEventDetails />
+    </GroupIdProvider>
+  );
+}
 
 const makeDefaultMockData = (
   organization?: Organization,
@@ -31,9 +60,9 @@ const makeDefaultMockData = (
 ): {
   event: Event;
   group: Group;
+  initialRouterConfig: RouterConfig;
   organization: Organization;
   project: Project;
-  router: InjectedRouter;
 } => {
   const group = GroupFixture();
   const org = organization ?? OrganizationFixture();
@@ -41,12 +70,13 @@ const makeDefaultMockData = (
   return {
     project: project ?? ProjectFixture(),
     organization: org,
-    router: RouterFixture({
-      params: {orgId: org.slug, groupId: group.id},
-      location: LocationFixture({
+    initialRouterConfig: {
+      location: {
+        pathname: `/organizations/${org.slug}/issues/${group.id}/`,
         query: query ?? {},
-      }),
-    }),
+      },
+      route: '/organizations/:orgId/issues/:groupId/',
+    },
     group,
     event: EventFixture({
       size: 1,
@@ -96,59 +126,53 @@ const makeDefaultMockData = (
           op: 'ui.action.click',
           type: 'trace',
         },
+        profile: {profiler_id: 'a0f6f14c42c36b13'},
       },
     }),
   };
 };
 
-const mockedTrace = (project: Project) => {
-  return {
+const mockedTrace = (project: Project): TraceTree.EAPSpan =>
+  makeEAPSpan({
     event_id: '8806ea4691c24fc7b1c77ecd78df574f',
-    span_id: 'b0e6f15b45c36b12',
     transaction: 'MainActivity.add_attachment',
-    'transaction.duration': 1000,
-    'transaction.op': 'navigation',
+    transaction_id: '8806ea4691c24fc7b1c77ecd78df574f',
+    name: 'MainActivity.add_attachment',
+    op: 'navigation',
     project_id: parseInt(project.id, 10),
     project_slug: project.slug,
     parent_span_id: null,
-    parent_event_id: null,
-    generation: 0,
+    is_transaction: true,
+    start_timestamp: 1678290374.150561,
+    end_timestamp: 1678290375.150561,
     errors: [
-      {
+      makeEAPError({
         event_id: 'c6971a73454646338bc3ec80c70f8891',
         issue_id: 104,
-        span: 'b0e6f15b45c36b12',
         project_id: parseInt(project.id, 10),
         project_slug: project.slug,
-        title: 'ApplicationNotResponding: ANR for at least 5000 ms.',
-        message: 'ANR for at least 5000 ms.',
+        description: 'ApplicationNotResponding: ANR for at least 5000 ms.',
         level: 'error',
-        issue: '',
-      },
+        start_timestamp: 1678290374.150561,
+        transaction: 'MainActivity.add_attachment',
+      }),
     ],
-    performance_issues: [
-      {
+    occurrences: [
+      makeEAPOccurrence({
         event_id: '8806ea4691c24fc7b1c77ecd78df574f',
         issue_id: 110,
-        issue_short_id: 'SENTRY-ANDROID-1R',
-        span: ['b0e6f15b45c36b12'],
-        suspect_spans: ['89930aab9a0314d4'],
+        short_id: 'SENTRY-ANDROID-1R',
         project_id: parseInt(project.id, 10),
         project_slug: project.slug,
-        title: 'File IO on Main Thread',
-        message: 'File IO on Main Thread',
+        description: 'File IO on Main Thread',
         level: 'info',
         culprit: 'MainActivity.add_attachment',
-        type: 1008,
-        end: 1678290375.15056,
-        start: 1678290374.150562,
-      },
+        issue_type: 1008,
+        start_timestamp: 1678290374.150562,
+        transaction: 'MainActivity.add_attachment',
+      }),
     ],
-    timestamp: 1678290375.150561,
-    start_timestamp: 1678290374.150561,
-    children: [],
-  } as QuickTraceEvent;
-};
+  });
 
 const mockGroupApis = (
   organization: Organization,
@@ -156,8 +180,12 @@ const mockGroupApis = (
   group: Group,
   event: Event,
   replayId?: string,
-  trace?: QuickTraceEvent
+  trace?: TraceTree.EAPSpan
 ) => {
+  MockApiClient.addMockResponse({
+    url: `/organizations/${organization.slug}/issues/`,
+    body: [],
+  });
   MockApiClient.addMockResponse({
     url: '/organizations/org-slug/issues/1/events/',
     body: [],
@@ -187,32 +215,13 @@ const mockGroupApis = (
   });
 
   MockApiClient.addMockResponse({
-    url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/committers/`,
-    body: {committers: []},
-  });
-
-  MockApiClient.addMockResponse({
-    url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/owners/`,
-    body: {owners: [], rules: []},
-  });
-
-  MockApiClient.addMockResponse({
     url: `/organizations/${organization.slug}/issues/${group.id}/tags/`,
     body: [],
   });
 
   MockApiClient.addMockResponse({
-    url: `/organizations/${organization.slug}/events-trace/${TRACE_ID}/`,
-    body: trace
-      ? {transactions: [trace], orphan_errors: []}
-      : {transactions: [], orphan_errors: []},
-  });
-
-  MockApiClient.addMockResponse({
-    url: `/organizations/${organization.slug}/events-trace-light/${TRACE_ID}/`,
-    body: trace
-      ? {transactions: [trace], orphan_errors: []}
-      : {transactions: [], orphan_errors: []},
+    url: `/organizations/${organization.slug}/trace/${TRACE_ID}/`,
+    body: trace ? ([trace] satisfies TraceTree.EAPTrace) : [],
   });
 
   MockApiClient.addMockResponse({
@@ -232,17 +241,12 @@ const mockGroupApis = (
 
   MockApiClient.addMockResponse({
     url: `/organizations/${organization.slug}/prompts-activity/`,
-    body: {data: {}, features: {['issue_feedback_hidden']: {}}},
+    body: {data: {}, features: {issue_feedback_hidden: {}}},
   });
 
   MockApiClient.addMockResponse({
     url: `/organizations/${organization.slug}/prompts-activity/`,
     method: 'PUT',
-  });
-
-  MockApiClient.addMockResponse({
-    url: `/organizations/${organization.slug}/has-mobile-app-events/`,
-    body: null,
   });
 
   MockApiClient.addMockResponse({
@@ -260,24 +264,14 @@ const mockGroupApis = (
   });
   MockApiClient.addMockResponse({
     url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/actionable-items/`,
-    body: {
-      errors: [],
-    },
+    body: {errors: []},
   });
 
   // Sentry related mocks
-  MockApiClient.addMockResponse({
-    url: '/sentry-apps/',
-    body: [],
-  });
+  MockApiClient.addMockResponse({url: '/sentry-apps/', body: []});
 
   MockApiClient.addMockResponse({
     url: `/organizations/${organization.slug}/sentry-apps/`,
-    body: [],
-  });
-
-  MockApiClient.addMockResponse({
-    url: `/organizations/${organization.slug}/sentry-app-installations/`,
     body: [],
   });
 
@@ -287,23 +281,14 @@ const mockGroupApis = (
     match: [MockApiClient.matchQuery({projectId: project.id})],
   });
 
-  MockApiClient.addMockResponse({
-    url: '/projects/org-slug/project-slug/',
-    body: project,
-  });
-  MockApiClient.addMockResponse({
-    url: '/organizations/org-slug/users/',
-    body: [],
-  });
+  MockApiClient.addMockResponse({url: '/projects/org-slug/project-slug/', body: project});
+  MockApiClient.addMockResponse({url: '/organizations/org-slug/users/', body: []});
   MockApiClient.addMockResponse({
     url: '/organizations/org-slug/projects/',
     body: [project],
   });
 
-  MockApiClient.addMockResponse({
-    url: `/customers/org-slug/policies/`,
-    body: {},
-  });
+  MockApiClient.addMockResponse({url: '/customers/org-slug/policies/', body: {}});
 
   MockApiClient.addMockResponse({
     url: `/organizations/${organization.slug}/issues/${group.id}/first-last-release/`,
@@ -311,10 +296,7 @@ const mockGroupApis = (
   });
   MockApiClient.addMockResponse({
     url: `/organizations/${organization.slug}/events/`,
-    body: {
-      data: [],
-      meta: {fields: {}, units: {}},
-    },
+    body: {data: [], meta: {fields: {}, units: {}}},
   });
   MockApiClient.addMockResponse({
     url: `/projects/${organization.slug}/${project.slug}/`,
@@ -322,19 +304,20 @@ const mockGroupApis = (
   });
 
   MockApiClient.addMockResponse({
-    url: `/issues/${group.id}/autofix/setup/`,
+    url: `/organizations/${organization.slug}/issues/${group.id}/autofix/setup/`,
     method: 'GET',
-    body: {
-      integration: {
-        ok: true,
-      },
-      genAIConsent: {
-        ok: true,
-      },
-      githubWriteIntegration: {
-        ok: true,
-      },
-    },
+    body: AutofixSetupFixture({integration: {ok: true, reason: null}}),
+  });
+  MockApiClient.addMockResponse({
+    url: `/organizations/${organization.slug}/issues/${group.id}/autofix/`,
+    body: {steps: []},
+  });
+
+  MockApiClient.addMockResponse({url: '/customers/org-slug/', method: 'GET', body: {}});
+
+  MockApiClient.addMockResponse({
+    url: `/organizations/${organization.slug}/profiling/chunks/`,
+    body: {chunk: {profiler_id: event.contexts?.profile?.profiler_id}},
   });
 };
 
@@ -343,13 +326,274 @@ describe('groupEventDetails', () => {
     MockApiClient.clearMockResponses();
   });
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('redirects on switching to an invalid environment selection for event', async function () {
+  it.each([
+    {entryType: EntryType.EXCEPTION, enabled: true},
+    {entryType: EntryType.EXCEPTION, enabled: false},
+    {entryType: EntryType.STACKTRACE, enabled: true},
+    {entryType: EntryType.STACKTRACE, enabled: false},
+  ])(
+    'renders native $entryType with the new renderer only when enabled=$enabled',
+    async ({entryType, enabled}) => {
+      const props = makeDefaultMockData(
+        OrganizationFixture({
+          features: enabled ? ['issue-details-native-stack-trace'] : [],
+        })
+      );
+      const stacktrace = {
+        frames: [
+          FrameFixture({
+            platform: 'cocoa',
+            function: 'causeCrash',
+            rawFunction: null,
+            module: null,
+          }),
+        ],
+        framesOmitted: null,
+        hasSystemFrames: false,
+        registers: null,
+      };
+      props.event = EventFixture({
+        platform: 'cocoa',
+        projectID: props.project.id,
+        entries:
+          entryType === EntryType.STACKTRACE
+            ? [{type: EntryType.STACKTRACE, data: stacktrace}]
+            : [
+                {
+                  type: EntryType.EXCEPTION,
+                  data: {
+                    values: [
+                      {
+                        type: 'EXC_BAD_ACCESS',
+                        value: 'invalid address',
+                        module: null,
+                        mechanism: null,
+                        threadId: null,
+                        rawStacktrace: null,
+                        stacktrace,
+                      },
+                    ],
+                  },
+                },
+              ],
+      });
+      ProjectsStore.loadInitialData([props.project]);
+      mockGroupApis(props.organization, props.project, props.group, props.event);
+      MockApiClient.addMockResponse({
+        url: `/projects/${props.organization.slug}/${props.project.slug}/events/${props.event.id}/committers/`,
+        body: {committers: []},
+      });
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/prompts-activity/',
+        body: {dismissed_ts: undefined, snoozed_ts: undefined},
+      });
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/sentry-app-components/',
+        body: [],
+      });
+      const stacktraceLinkMock = MockApiClient.addMockResponse({
+        url: '/projects/org-slug/project-slug/stacktrace-link/',
+        body: {config: null, sourceUrl: null, integrations: []},
+      });
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      expect(await screen.findByText('causeCrash')).toBeInTheDocument();
+      expect(screen.queryAllByTestId('native-stack-trace-frame-title')).toHaveLength(
+        enabled ? 1 : 0
+      );
+      await waitFor(() => expect(stacktraceLinkMock).toHaveBeenCalled());
+    }
+  );
+
+  describe('source-map issue content', () => {
+    const eventUrl = '/organizations/org-slug/issues/1/events/recommended/';
+    const diagnosticUrl =
+      '/projects/org-slug/project-slug/events/sample-event/source-map-debug/';
+    let props: ReturnType<typeof makeDefaultMockData>;
+
+    beforeEach(() => {
+      props = makeDefaultMockData();
+      props.group = GroupFixture({
+        issueCategory: IssueCategory.CONFIGURATION,
+        issueType: IssueType.SOURCEMAP_CONFIGURATION,
+      });
+      props.event = EventFixture({
+        sdk: {name: 'sentry.javascript.browser', version: '10.0.0'},
+        occurrence: {
+          ...EventFixture().occurrence!,
+          evidenceData: {sampleEventId: 'sample-event'},
+        },
+      });
+      mockGroupApis(props.organization, props.project, props.group, props.event);
+      MockApiClient.addMockResponse({
+        url: diagnosticUrl,
+        body: SourceMapDebugResponseFixture(),
+      });
+    });
+
+    it('loads project content before the sample, then shows the diagnosis and event header', async () => {
+      const sampleResponse = Promise.withResolvers<void>();
+      MockApiClient.addMockResponse({
+        url: eventUrl,
+        body: props.event,
+        asyncDelay: sampleResponse.promise,
+      });
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      expect(await screen.findByRole('heading', {name: 'Problem'})).toBeInTheDocument();
+      expect(
+        await screen.findByText('No impacted events found in the last 30 days.')
+      ).toBeInTheDocument();
+
+      await act(() => {
+        sampleResponse.resolve();
+        return sampleResponse.promise;
+      });
+
+      expect(
+        await screen.findByRole('button', {name: 'Upload Instructions'})
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', {name: 'Copy Event ID'})).toBeInTheDocument();
+      expect(screen.getByRole('link', {name: 'JSON'})).toHaveAttribute(
+        'href',
+        `${props.organization.links.regionUrl}/api/0/projects/${props.organization.slug}/${props.project.slug}/events/${props.event.id}/json/`
+      );
+    });
+
+    it.each([
+      {
+        url: eventUrl,
+        statusCode: 404,
+        message:
+          'No sample event is available for diagnosis. Use the troubleshooting suggestions below.',
+      },
+      {
+        url: eventUrl,
+        statusCode: 500,
+        message: 'Unable to load a sample event for diagnosis.',
+      },
+      {
+        url: diagnosticUrl,
+        statusCode: 404,
+        message:
+          'The sample event is no longer available for diagnosis. Use the troubleshooting suggestions below.',
+      },
+    ])(
+      'keeps project content visible after $statusCode from $url',
+      async ({url, statusCode, message}) => {
+        MockApiClient.addMockResponse({url, statusCode});
+        render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+          organization: props.organization,
+          initialRouterConfig: props.initialRouterConfig,
+        });
+
+        expect(await screen.findByText(message)).toBeInTheDocument();
+        expect(screen.getByRole('heading', {name: 'Problem'})).toBeInTheDocument();
+        expect(screen.getByRole('heading', {name: 'Impact'})).toBeInTheDocument();
+      }
+    );
+
+    it.each([eventUrl, diagnosticUrl])(
+      'keeps the cached diagnosis after a failed refresh of %s',
+      async url => {
+        const queryClient = makeTestQueryClient();
+        await queryClient.fetchQuery(
+          groupEventApiOptions({
+            orgSlug: props.organization.slug,
+            groupId: props.group.id,
+            eventId: 'recommended',
+            environments: [],
+          })
+        );
+        await queryClient.fetchQuery(
+          apiOptions.as<SourceMapDebugResponse>()(
+            '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/source-map-debug/',
+            {
+              path: {
+                organizationIdOrSlug: props.organization.slug,
+                projectIdOrSlug: props.project.slug,
+                eventId: 'sample-event',
+              },
+              staleTime: Infinity,
+            }
+          )
+        );
+        MockApiClient.addMockResponse({url, statusCode: 500});
+        await queryClient.refetchQueries();
+
+        render(
+          <QueryClientProvider client={queryClient}>
+            <GroupEventDetailsWithProvider groupId={props.group.id} />
+          </QueryClientProvider>,
+          {
+            organization: props.organization,
+            initialRouterConfig: props.initialRouterConfig,
+          }
+        );
+
+        expect(
+          await screen.findByRole('button', {name: 'Upload Instructions'})
+        ).toBeInTheDocument();
+      }
+    );
+
+    it('retries the sample request and displays its diagnosis', async () => {
+      MockApiClient.addMockResponse({url: eventUrl, statusCode: 500});
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+      const retry = await screen.findByRole('button', {name: 'Retry'});
+
+      MockApiClient.addMockResponse({url: eventUrl, body: props.event});
+      await userEvent.click(retry);
+
+      expect(
+        await screen.findByRole('button', {name: 'Upload Instructions'})
+      ).toBeInTheDocument();
+    });
+
+    it('shows general guidance when the sample has no SDK', async () => {
+      MockApiClient.addMockResponse({
+        url: eventUrl,
+        body: EventFixture({...props.event, sdk: undefined}),
+      });
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      expect(
+        await screen.findByText(
+          'Diagnostic information is unavailable for this sample. Use the troubleshooting suggestions below.'
+        )
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', {name: 'Verify Artifacts Are Uploaded'})
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('redirects on switching to an invalid environment selection for event', async () => {
     const props = makeDefaultMockData();
-    props.router.params.eventId = props.event.id;
+    const eventRouterConfig = {
+      ...props.initialRouterConfig,
+      location: {
+        ...props.initialRouterConfig.location,
+        pathname: `/organizations/${props.organization.slug}/issues/${props.group.id}/events/${props.event.id}/`,
+      },
+      route: '/organizations/:orgId/issues/:groupId/events/:eventId/',
+    };
     mockGroupApis(props.organization, props.project, props.group, props.event);
 
     MockApiClient.addMockResponse({
@@ -357,97 +601,246 @@ describe('groupEventDetails', () => {
       body: props.event,
     });
 
-    const {rerender} = render(<GroupEventDetails />, {
+    const {router} = render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
       organization: props.organization,
-      router: props.router,
+      initialRouterConfig: eventRouterConfig,
     });
-    expect(await screen.findByTestId('group-event-details')).toBeInTheDocument();
-    expect(props.router.replace).not.toHaveBeenCalled();
+    expect(
+      await screen.findByRole('button', {name: 'Copy Event ID'})
+    ).toBeInTheDocument();
 
-    props.router.location.query.environment = ['prod'];
-    rerender(<GroupEventDetails />);
+    router.navigate(`${router.location.pathname}?environment=prod`);
 
-    await waitFor(() => expect(props.router.replace).toHaveBeenCalled());
+    await waitFor(() => {
+      expect(router.location).toEqual(
+        expect.objectContaining({
+          pathname: `/organizations/${props.organization.slug}/issues/${props.group.id}/`,
+          query: expect.objectContaining({environment: 'prod'}),
+        })
+      );
+    });
   });
 
-  it('does not redirect when switching to a valid environment selection for event', async function () {
+  it('does not redirect when switching to a valid environment selection for event', async () => {
     const props = makeDefaultMockData();
     mockGroupApis(props.organization, props.project, props.group, props.event);
 
-    const {rerender} = render(<GroupEventDetails />, {
+    const {router} = render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
       organization: props.organization,
-      router: props.router,
+      initialRouterConfig: props.initialRouterConfig,
     });
 
-    expect(props.router.replace).not.toHaveBeenCalled();
-    props.router.location.query.environment = [];
-    rerender(<GroupEventDetails />);
+    const initialPathname = router.location.pathname;
+    router.navigate(`${initialPathname}?environment=`);
 
     expect(await screen.findByTestId('group-event-details')).toBeInTheDocument();
 
-    expect(props.router.replace).not.toHaveBeenCalled();
-  });
-
-  it('displays error on event error', async function () {
-    const props = makeDefaultMockData();
-
-    mockGroupApis(
-      props.organization,
-      props.project,
-      props.group,
-      EventFixture({
-        size: 1,
-        dateCreated: '2019-03-20T00:00:00.000Z',
-        errors: [],
-        entries: [],
-        tags: [{key: 'environment', value: 'dev'}],
-        previousEventID: 'prev-event-id',
-        nextEventID: 'next-event-id',
+    // Should not redirect - pathname should remain the same
+    expect(router.location).toEqual(
+      expect.objectContaining({
+        pathname: initialPathname,
+        query: expect.objectContaining({environment: ''}),
       })
     );
+  });
 
+  it('retries a failed event request without clearing filters', async () => {
+    const props = makeDefaultMockData();
+
+    mockGroupApis(props.organization, props.project, props.group, props.event);
+
+    const url = `/organizations/${props.organization.slug}/issues/${props.group.id}/events/recommended/`;
+    MockApiClient.addMockResponse({url, statusCode: 500});
+
+    const query = {query: 'release:1.0', environment: 'dev', statsPeriod: '7d'};
+
+    render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+      organization: props.organization,
+      initialRouterConfig: {
+        ...props.initialRouterConfig,
+        location: {
+          pathname: `/organizations/${props.organization.slug}/issues/${props.group.id}/`,
+          query,
+        },
+      },
+    });
+
+    const retryButton = await screen.findByRole('button', {name: 'Retry'});
+    expect(
+      screen.getByText('The server encountered an error while processing this request.')
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/couldn't track down an event/)).not.toBeInTheDocument();
+
+    const retryRequest = MockApiClient.addMockResponse({url, body: props.event});
+    await userEvent.click(retryButton);
+
+    expect(
+      await screen.findByRole('button', {name: 'Copy Event ID'})
+    ).toBeInTheDocument();
+    expect(retryRequest).toHaveBeenCalledWith(
+      url,
+      expect.objectContaining({
+        query: expect.objectContaining({...query, environment: ['dev']}),
+      })
+    );
+  });
+
+  it.each([
+    {statusCode: 503, buttonName: 'Copy Event ID'},
+    {statusCode: 403, buttonName: 'Retry'},
+  ])(
+    'handles a $statusCode refresh failure with cached event data',
+    async ({statusCode, buttonName}) => {
+      const props = makeDefaultMockData();
+      mockGroupApis(props.organization, props.project, props.group, props.event);
+      const queryClient = makeTestQueryClient();
+      const eventOptions = {
+        ...groupEventApiOptions({
+          orgSlug: props.organization.slug,
+          groupId: props.group.id,
+          eventId: 'recommended',
+          environments: [],
+        }),
+        staleTime: 0,
+      };
+      await queryClient.fetchQuery(eventOptions);
+      MockApiClient.addMockResponse({
+        url: `/organizations/${props.organization.slug}/issues/${props.group.id}/events/recommended/`,
+        statusCode,
+      });
+      await expect(queryClient.fetchQuery(eventOptions)).rejects.toMatchObject({
+        status: statusCode,
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <GroupEventDetailsWithProvider groupId={props.group.id} />
+        </QueryClientProvider>,
+        {organization: props.organization, initialRouterConfig: props.initialRouterConfig}
+      );
+
+      expect(await screen.findByRole('button', {name: buttonName})).toBeInTheDocument();
+    }
+  );
+
+  it.each([
+    {statusCode: 400, detail: 'Invalid search query.', message: 'Invalid search query.'},
+    {
+      statusCode: 403,
+      detail: undefined,
+      message: 'You do not have permission to load this data.',
+    },
+  ])(
+    'explains event request errors with status $statusCode',
+    async ({statusCode, detail, message}) => {
+      const props = makeDefaultMockData();
+      mockGroupApis(props.organization, props.project, props.group, props.event);
+      MockApiClient.addMockResponse({
+        url: `/organizations/${props.organization.slug}/issues/${props.group.id}/events/recommended/`,
+        statusCode,
+        body: {detail},
+      });
+
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      expect(await screen.findByText(message)).toBeInTheDocument();
+      expect(
+        screen.queryByRole('link', {name: 'Clear event filters'})
+      ).not.toBeInTheDocument();
+    }
+  );
+
+  it.each([
+    {eventId: 'recommended', linkName: 'Clear event filters'},
+    {eventId: 'missing-event', linkName: 'View recommended event'},
+  ])(
+    'preserves missing-event guidance for a 404 on $eventId',
+    async ({eventId, linkName}) => {
+      const props = makeDefaultMockData();
+      mockGroupApis(props.organization, props.project, props.group, props.event);
+      MockApiClient.addMockResponse({
+        url: `/organizations/${props.organization.slug}/issues/${props.group.id}/events/${eventId}/`,
+        statusCode: 404,
+      });
+
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: {
+          location: {
+            pathname: `/organizations/${props.organization.slug}/issues/${props.group.id}/events/${eventId}/`,
+          },
+          route: '/organizations/:orgId/issues/:groupId/events/:eventId/',
+        },
+      });
+
+      expect(await screen.findByRole('link', {name: linkName})).toBeInTheDocument();
+      expect(screen.queryByRole('button', {name: 'Retry'})).not.toBeInTheDocument();
+    }
+  );
+
+  it('preserves reprocessing progress when an event request fails', async () => {
+    const props = makeDefaultMockData();
+    const group = GroupFixture({
+      status: GroupStatus.REPROCESSING,
+      statusDetails: {pendingEvents: 5, info: null},
+      activity: [
+        {
+          id: 'reprocess-activity',
+          dateCreated: '2026-01-01T00:00:00Z',
+          type: GroupActivityType.REPROCESS,
+          data: {eventCount: 10, newGroupId: 2, oldGroupId: 1},
+        },
+      ],
+    });
+    mockGroupApis(props.organization, props.project, group, props.event);
     MockApiClient.addMockResponse({
-      url: `/organizations/${props.organization.slug}/issues/${props.group.id}/events/recommended/`,
+      url: `/organizations/${props.organization.slug}/issues/${group.id}/events/recommended/`,
       statusCode: 500,
     });
 
-    render(<GroupEventDetails />, {
+    render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
       organization: props.organization,
-      router: props.router,
+      initialRouterConfig: props.initialRouterConfig,
     });
 
     expect(
-      await screen.findByText(/events for this issue could not be found/)
+      await screen.findByRole('heading', {name: 'Reprocessing…'})
     ).toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: 'Retry'})).not.toBeInTheDocument();
   });
 
-  it('renders the Span Evidence section for Performance Issues', async function () {
+  it('renders the Span Evidence section for Performance Issues', async () => {
     const props = makeDefaultMockData();
-    const group: Group = GroupFixture({
+    const group = GroupFixture({
       issueCategory: IssueCategory.PERFORMANCE,
       issueType: IssueType.PERFORMANCE_N_PLUS_ONE_DB_QUERIES,
     });
     const transactionEvent = EventFixture({
       entries: [{type: EntryType.SPANS, data: []}],
+      contexts: {trace: {trace_id: TRACE_ID, span_id: 'b0e6f15b45c36b12', type: 'trace'}},
     });
 
     mockGroupApis(props.organization, props.project, group, transactionEvent);
 
-    render(<GroupEventDetails />, {
-      router: props.router,
+    render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
       organization: props.organization,
+      initialRouterConfig: props.initialRouterConfig,
     });
 
     expect(
-      await screen.findByRole('heading', {
-        name: /span evidence/i,
-      })
+      await screen.findByRole('region', {name: 'Span Evidence'})
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', {name: 'Collapse Span Evidence Section'})
     ).toBeInTheDocument();
   });
 
-  it('renders the Function Evidence section for Profile Issues', async function () {
+  it('renders the Function Evidence section for Profile Issues', async () => {
     const props = makeDefaultMockData();
-    const group: Group = GroupFixture({
+    const group = GroupFixture({
       issueCategory: IssueCategory.PERFORMANCE,
       issueType: IssueType.PROFILE_FILE_IO_MAIN_THREAD,
     });
@@ -455,170 +848,44 @@ describe('groupEventDetails', () => {
       entries: [],
       occurrence: {
         evidenceDisplay: [],
-        evidenceData: {
-          templateName: 'profile',
-        },
+        evidenceData: {templateName: 'profile'},
         type: 2001,
       },
     });
 
     mockGroupApis(props.organization, props.project, group, transactionEvent);
 
-    render(<GroupEventDetails />, {
+    render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
       organization: props.organization,
-      router: props.router,
+      initialRouterConfig: props.initialRouterConfig,
     });
 
     expect(
-      await screen.findByRole('heading', {
-        name: /function evidence/i,
-      })
+      await screen.findByRole('region', {name: 'Function Evidence'})
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', {name: 'Collapse Function Evidence Section'})
     ).toBeInTheDocument();
   });
 
   it('renders event tags ui', async () => {
-    const props = makeDefaultMockData();
-    mockGroupApis(props.organization, props.project, props.group, props.event);
-    render(<GroupEventDetails />, {
-      organization: props.organization,
-      router: props.router,
+    const {organization, project, group, event, initialRouterConfig} =
+      makeDefaultMockData();
+    mockGroupApis(organization, project, group, event);
+    render(<GroupEventDetailsWithProvider groupId={group.id} />, {
+      organization,
+      initialRouterConfig,
     });
 
-    expect(await screen.findByText('Event ID:')).toBeInTheDocument();
-    expect(screen.queryByTestId('context-summary')).not.toBeInTheDocument();
-    expect(screen.getByTestId('event-tags')).toBeInTheDocument();
-    const highlights = screen.getByTestId('event-highlights');
-    expect(
-      within(highlights).getByRole('button', {name: 'View All'})
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('region', {name: 'Tags'})).toBeInTheDocument();
+    const highlights = screen.getByRole('region', {name: 'Highlights'});
+
     expect(within(highlights).getByRole('button', {name: 'Edit'})).toBeInTheDocument();
     // No highlights setup
     expect(
-      within(highlights).getByRole('button', {name: 'Add Highlights'})
+      await within(highlights).findByRole('button', {name: 'Add Highlights'})
     ).toBeInTheDocument();
     expect(screen.getByText("There's nothing here...")).toBeInTheDocument();
-  });
-});
-
-describe('EventCause', () => {
-  beforeEach(() => {
-    MockApiClient.clearMockResponses();
-  });
-
-  afterEach(function () {
-    MockApiClient.clearMockResponses();
-  });
-
-  it('renders suspect commit', async function () {
-    const props = makeDefaultMockData(
-      undefined,
-      ProjectFixture({firstEvent: EventFixture().dateCreated})
-    );
-
-    mockGroupApis(
-      props.organization,
-      props.project,
-      props.group,
-      EventFixture({
-        size: 1,
-        dateCreated: '2019-03-20T00:00:00.000Z',
-        errors: [],
-        entries: [],
-        tags: [{key: 'environment', value: 'dev'}],
-        previousEventID: 'prev-event-id',
-        nextEventID: 'next-event-id',
-      })
-    );
-
-    MockApiClient.addMockResponse({
-      url: `/projects/${props.organization.slug}/${props.project.slug}/events/${props.event.id}/committers/`,
-      body: {
-        committers: [
-          {
-            commits: [CommitFixture({author: CommitAuthorFixture()})],
-            author: CommitAuthorFixture(),
-          },
-        ],
-      },
-    });
-
-    render(<GroupEventDetails />, {
-      organization: props.organization,
-      router: props.router,
-    });
-
-    expect(await screen.findByTestId(/suspect-commit/)).toBeInTheDocument();
-  });
-});
-
-describe('Platform Integrations', () => {
-  let componentsRequest: jest.Mock;
-
-  beforeEach(() => {
-    MockApiClient.clearMockResponses();
-  });
-
-  it('loads Integration UI components', async () => {
-    const props = makeDefaultMockData();
-
-    const unpublishedIntegration = SentryAppFixture({status: 'unpublished'});
-    const internalIntegration = SentryAppFixture({status: 'internal'});
-
-    const unpublishedInstall = SentryAppInstallationFixture({
-      app: {
-        slug: unpublishedIntegration.slug,
-        uuid: unpublishedIntegration.uuid,
-      },
-    });
-
-    const internalInstall = SentryAppInstallationFixture({
-      app: {
-        slug: internalIntegration.slug,
-        uuid: internalIntegration.uuid,
-      },
-    });
-
-    mockGroupApis(
-      props.organization,
-      props.project,
-      props.group,
-      EventFixture({
-        size: 1,
-        dateCreated: '2019-03-20T00:00:00.000Z',
-        errors: [],
-        entries: [],
-        tags: [{key: 'environment', value: 'dev'}],
-        previousEventID: 'prev-event-id',
-        nextEventID: 'next-event-id',
-      })
-    );
-
-    const component = SentryAppComponentFixture({
-      sentryApp: {
-        uuid: unpublishedIntegration.uuid,
-        slug: unpublishedIntegration.slug,
-        name: unpublishedIntegration.name,
-      },
-    });
-
-    MockApiClient.addMockResponse({
-      url: `/organizations/${props.organization.slug}/sentry-app-installations/`,
-      body: [unpublishedInstall, internalInstall],
-    });
-
-    componentsRequest = MockApiClient.addMockResponse({
-      url: `/organizations/${props.organization.slug}/sentry-app-components/`,
-      body: [component],
-      match: [MockApiClient.matchQuery({projectId: props.project.id})],
-    });
-
-    render(<GroupEventDetails />, {
-      organization: props.organization,
-      router: props.router,
-    });
-
-    expect(await screen.findByText('Sample App Issue')).toBeInTheDocument();
-    expect(componentsRequest).toHaveBeenCalled();
   });
 
   describe('ANR Root Cause', () => {
@@ -636,20 +903,127 @@ describe('Platform Integrations', () => {
         mockedTrace(props.project)
       );
 
-      render(<GroupEventDetails />, {
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
         organization: props.organization,
-        router: props.router,
+        initialRouterConfig: props.initialRouterConfig,
       });
 
       expect(
-        await screen.findByRole('heading', {
-          name: /suspect root cause/i,
-        })
+        await screen.findByRole('region', {name: 'Suspect Root Cause'})
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', {name: 'Collapse Suspect Root Cause Section'})
       ).toBeInTheDocument();
       expect(screen.getByText('File IO on Main Thread')).toBeInTheDocument();
     });
 
-    it('does not render root issues section if related perf issues do not exist', async () => {
+    it('shows anr root cause for non-fatal ANR events', async () => {
+      const props = makeDefaultMockData();
+      const event = {
+        ...props.event,
+        tags: [
+          {key: 'environment', value: 'dev'},
+          {key: 'mechanism', value: 'NonFatalANR'},
+        ],
+      };
+      mockGroupApis(
+        props.organization,
+        props.project,
+        props.group,
+        event,
+        undefined,
+        mockedTrace(props.project)
+      );
+
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      expect(
+        await screen.findByRole('region', {name: 'Suspect Root Cause'})
+      ).toBeInTheDocument();
+      expect(screen.getByText('File IO on Main Thread')).toBeInTheDocument();
+    });
+
+    it('shows ANR profile section for Android ANR events', async () => {
+      const project = ProjectFixture({platform: 'android'});
+      const props = makeDefaultMockData(undefined, project);
+      ProjectsStore.loadInitialData([props.project]);
+      mockGroupApis(
+        props.organization,
+        props.project,
+        props.group,
+        props.event,
+        undefined,
+        mockedTrace(props.project)
+      );
+
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      expect(
+        await screen.findByRole('region', {name: 'profile-preview'})
+      ).toBeInTheDocument();
+      expect(screen.getByText('ANR Profile')).toBeInTheDocument();
+    });
+
+    it('renders App Hang profile section for iOS ANR events', async () => {
+      const project = ProjectFixture({platform: 'apple-ios'});
+      const props = makeDefaultMockData(undefined, project);
+      ProjectsStore.loadInitialData([props.project]);
+
+      mockGroupApis(
+        props.organization,
+        props.project,
+        props.group,
+        props.event,
+        undefined,
+        mockedTrace(props.project)
+      );
+
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      expect(
+        await screen.findByRole('region', {name: 'profile-preview'})
+      ).toBeInTheDocument();
+      expect(screen.getByText('App Hang Profile')).toBeInTheDocument();
+    });
+
+    it('does not render ANR profile section for js events', async () => {
+      const project = ProjectFixture({platform: 'javascript-electron'});
+      const props = makeDefaultMockData(undefined, project);
+      ProjectsStore.loadInitialData([props.project]);
+
+      mockGroupApis(
+        props.organization,
+        props.project,
+        props.group,
+        props.event,
+        undefined,
+        mockedTrace(props.project)
+      );
+
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
+        organization: props.organization,
+        initialRouterConfig: props.initialRouterConfig,
+      });
+
+      // Wait for component to render by checking for an element that should be present
+      expect(await screen.findByTestId('group-event-details')).toBeInTheDocument();
+
+      // Check that profile-preview does not exist
+      expect(
+        screen.queryByRole('region', {name: 'profile-preview'})
+      ).not.toBeInTheDocument();
+    });
+
+    it('does not render root cause section if related perf issues do not exist', async () => {
       const props = makeDefaultMockData();
       const trace = mockedTrace(props.project);
       mockGroupApis(
@@ -658,23 +1032,18 @@ describe('Platform Integrations', () => {
         props.group,
         props.event,
         undefined,
-        {
-          ...trace,
-          performance_issues: [],
-        }
+        {...trace, occurrences: []}
       );
 
-      render(<GroupEventDetails />, {
+      render(<GroupEventDetailsWithProvider groupId={props.group.id} />, {
         organization: props.organization,
-        router: props.router,
+        initialRouterConfig: props.initialRouterConfig,
       });
 
       // mechanism: ANR
       expect(await screen.findByText('ANR')).toBeInTheDocument();
       expect(
-        screen.queryByRole('heading', {
-          name: /suspect root issues/i,
-        })
+        screen.queryByRole('region', {name: 'Suspect Root Cause'})
       ).not.toBeInTheDocument();
       expect(screen.queryByText('File IO on Main Thread')).not.toBeInTheDocument();
     });

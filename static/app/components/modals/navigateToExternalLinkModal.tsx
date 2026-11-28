@@ -1,13 +1,13 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button, LinkButton} from 'sentry/components/button';
-import {t} from 'sentry/locale';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
 
-type Props = ModalRenderProps & {
-  linkText: string;
-};
+import {t} from 'sentry/locale';
+import {isValidUrl} from 'sentry/utils/string/isValidUrl';
+
+type Props = ModalRenderProps & {linkText: string};
 
 function NavigateToExternalLinkModal({Body, closeModal, Header, linkText}: Props) {
   const handleClose = () => closeModal();
@@ -28,10 +28,12 @@ function NavigateToExternalLinkModal({Body, closeModal, Header, linkText}: Props
       </Body>
       <ButtonContainer>
         <ButtonBar>
-          <LinkButton priority="primary" href={linkText} onClick={handleClose} external>
-            {t('Continue')}
-          </LinkButton>
-          <Button priority="default" onClick={handleClose}>
+          {isValidUrl(linkText) && (
+            <LinkButton variant="primary" href={linkText} onClick={handleClose} external>
+              {t('Continue')}
+            </LinkButton>
+          )}
+          <Button variant="secondary" onClick={handleClose}>
             {t('Cancel')}
           </Button>
         </ButtonBar>
@@ -41,7 +43,6 @@ function NavigateToExternalLinkModal({Body, closeModal, Header, linkText}: Props
 }
 
 export default NavigateToExternalLinkModal;
-export {NavigateToExternalLinkModal};
 
 const ButtonContainer = styled('div')`
   display: flex;

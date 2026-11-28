@@ -1,7 +1,9 @@
-import {Component, Fragment, useEffect, useRef} from 'react';
-import styled from '@emotion/styled';
+import {useCallback, useEffect, useRef} from 'react';
 import * as Sentry from '@sentry/react';
-import type {Query} from 'history';
+import {useStore} from 'zustand';
+import {useShallow} from 'zustand/react/shallow';
+
+import {Container, Grid} from '@sentry/scraps/layout';
 
 import {
   closeGuide,
@@ -11,16 +13,14 @@ import {
   registerAnchor,
   unregisterAnchor,
 } from 'sentry/actionCreators/guides';
-import type {Guide} from 'sentry/components/assistant/types';
-import {Button, LinkButton} from 'sentry/components/button';
-import {Hovercard} from 'sentry/components/hovercard';
-import {t, tct} from 'sentry/locale';
-import type {GuideStoreState} from 'sentry/stores/guideStore';
-import GuideStore from 'sentry/stores/guideStore';
-import {space} from 'sentry/styles/space';
-import type {Organization} from 'sentry/types/organization';
+import type {Hovercard} from 'sentry/components/hovercard';
+import {TourAction, TourGuide} from 'sentry/components/tours/components';
+import {t} from 'sentry/locale';
+import {getActiveGuideStep, GuideStore} from 'sentry/stores/guideStore';
 
-type Props = {
+import type {GuideStep} from './types';
+
+interface Props {
   target: string;
   children?: React.ReactNode;
   /**
@@ -37,11 +37,7 @@ type Props = {
    */
   onStepComplete?: (e: React.MouseEvent) => void;
   position?: React.ComponentProps<typeof Hovercard>['position'];
-  to?: {
-    pathname: string;
-    query: Query;
-  };
-};
+}
 
 function ScrollToGuide({children}: {children: React.ReactNode}) {
   const containerElement = useRef<HTMLSpanElement>(null);
@@ -62,56 +58,48 @@ function ScrollToGuide({children}: {children: React.ReactNode}) {
   return <span ref={containerElement}>{children}</span>;
 }
 
-type State = {
-  active: boolean;
-  org: Organization | null;
-  orgId: string | null;
-  orgSlug: string | null;
-  step: number;
-  currentGuide?: Guide;
-};
+function BaseGuideAnchor({children, target, ...props}: Props) {
+  // Only the anchor that's showing a step re-renders when the guide changes.
+  const activeStep = useStore(GuideStore, state => getActiveGuideStep(state, target));
 
-class BaseGuideAnchor extends Component<Props, State> {
-  state: State = {
-    active: false,
-    step: 0,
-    orgId: null,
-    orgSlug: null,
-    org: null,
-  };
-
-  componentDidMount() {
-    const {target} = this.props;
+  useEffect(() => {
     registerAnchor(target);
-    this.unsubscribe = GuideStore.listen(
-      (data: GuideStoreState) => this.onGuideStateChange(data),
-      undefined
-    );
+    return () => {
+      unregisterAnchor(target);
+    };
+  }, [target]);
+
+  if (!activeStep) {
+    return children ? children : null;
   }
 
-  componentWillUnmount() {
-    const {target} = this.props;
-    unregisterAnchor(target);
-    this.unsubscribe?.();
-  }
+  return (
+    <ActiveGuideAnchor step={activeStep} {...props}>
+      {children}
+    </ActiveGuideAnchor>
+  );
+}
 
-  // TODO(TS): Reflux returns "Function" instead of () => void
-  unsubscribe: Function | undefined;
+interface ActiveGuideAnchorProps extends Omit<Props, 'target'> {
+  step: GuideStep;
+}
 
-  onGuideStateChange(data: GuideStoreState) {
-    const active =
-      data.currentGuide?.steps[data.currentStep]?.target === this.props.target &&
-      !data.forceHide;
-
-    this.setState({
-      active,
-      currentGuide: data.currentGuide ?? undefined,
-      step: data.currentStep,
-      orgId: data.orgId,
-      orgSlug: data.orgSlug,
-      org: data.organization,
-    });
-  }
+function ActiveGuideAnchor({
+  step: currentStep,
+  children,
+  position,
+  offset,
+  containerClassName,
+  onFinish,
+  onStepComplete,
+}: ActiveGuideAnchorProps) {
+  const {step, totalStepCount} = useStore(
+    GuideStore,
+    useShallow(state => ({
+      step: state.currentStep,
+      totalStepCount: state.currentGuide?.steps.length ?? 0,
+    }))
+  );
 
   /**
    * Terminology:
@@ -120,222 +108,91 @@ class BaseGuideAnchor extends Component<Props, State> {
    *  - A guide can be DISMISSED by x-ing out of it at any step except the last (where there is no x)
    *  - In both cases we consider it CLOSED
    */
-  handleFinish = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    this.props.onStepComplete?.(e);
-    this.props.onFinish?.(e);
+  const handleFinish = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      onStepComplete?.(e);
+      onFinish?.(e);
 
-    const {currentGuide, orgId, orgSlug, org} = this.state;
-    if (currentGuide) {
-      recordFinish(currentGuide.guide, orgId, orgSlug, org);
-    }
-    closeGuide();
-  };
+      const {currentGuide, orgId} = GuideStore.getState();
+      if (currentGuide) {
+        recordFinish(currentGuide.guide, orgId);
+      }
+      closeGuide();
+    },
+    [onFinish, onStepComplete]
+  );
 
-  handleNextStep = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    this.props.onStepComplete?.(e);
-    nextStep();
-  };
+  const handleNextStep = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      onStepComplete?.(e);
+      nextStep();
+    },
+    [onStepComplete]
+  );
 
-  handleDismiss = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const {currentGuide, step, orgId} = this.state;
-    if (currentGuide) {
-      dismissGuide(currentGuide.guide, step, orgId);
-    }
-  };
+  const currentStepCount = step + 1;
+  const lastStep = currentStepCount === totalStepCount && !currentStep.hasNextGuide;
+  const hasManySteps = totalStepCount > 1;
 
-  getHovercardBody() {
-    const {to} = this.props;
-    const {currentGuide, step} = this.state;
-    if (!currentGuide) {
-      return null;
-    }
-
-    const totalStepCount = currentGuide.steps.length;
-    const currentStepCount = step + 1;
-    const currentStep = currentGuide.steps[step]!;
-    const lastStep = currentStepCount === totalStepCount;
-    const hasManySteps = totalStepCount > 1;
-
-    // to clear `#assistant` from the url
-    const href = window.location.hash === '#assistant' ? '#' : '';
-
-    const dismissButton = (
-      <DismissButton
-        size="sm"
-        translucentBorder
-        href={href}
-        onClick={this.handleDismiss}
-        priority="link"
-      >
-        {currentStep.dismissText || t('Dismiss')}
-      </DismissButton>
-    );
-
-    return (
-      <GuideContainer data-test-id="guide-container">
-        <GuideContent>
-          {currentStep.title && <GuideTitle>{currentStep.title}</GuideTitle>}
-          <GuideDescription>{currentStep.description}</GuideDescription>
-        </GuideContent>
-        <GuideAction>
-          <div>
-            {lastStep ? (
-              <Fragment>
-                <StyledButton
-                  size="sm"
-                  translucentBorder
-                  to={to}
-                  onClick={this.handleFinish}
-                >
-                  {currentStep.nextText ||
-                    (hasManySteps ? t('Enough Already') : t('Got It'))}
-                </StyledButton>
-                {currentStep.hasNextGuide && dismissButton}
-              </Fragment>
-            ) : (
-              <Fragment>
-                <StyledButton
-                  size="sm"
-                  translucentBorder
-                  onClick={this.handleNextStep}
-                  to={to}
-                >
-                  {currentStep.nextText || t('Next')}
-                </StyledButton>
-                {!currentStep.cantDismiss && dismissButton}
-              </Fragment>
-            )}
-          </div>
-
-          {hasManySteps && (
-            <StepCount>
-              {tct('[currentStepCount] of [totalStepCount]', {
-                currentStepCount,
-                totalStepCount,
-              })}
-            </StepCount>
+  return (
+    <TourGuide
+      isOpen
+      title={currentStep.title}
+      description={currentStep.description}
+      stepCount={currentStepCount}
+      stepTotal={totalStepCount}
+      handleDismiss={e => {
+        e.stopPropagation();
+        const {currentGuide, orgId} = GuideStore.getState();
+        if (currentGuide) {
+          dismissGuide(currentGuide.guide, step, orgId);
+        }
+        window.location.hash = '';
+      }}
+      actions={
+        <Grid flow="column" align="center" gap="md">
+          {lastStep ? (
+            <TourAction size="xs" onClick={handleFinish}>
+              {currentStep.nextText || (hasManySteps ? t('Enough Already') : t('Got It'))}
+            </TourAction>
+          ) : (
+            <TourAction size="xs" onClick={handleNextStep}>
+              {currentStep.nextText || t('Next')}
+            </TourAction>
           )}
-        </GuideAction>
-      </GuideContainer>
-    );
-  }
-
-  render() {
-    const {children, position, offset, containerClassName} = this.props;
-    const {active} = this.state;
-
-    if (!active) {
-      return children ? children : null;
-    }
-
-    return (
-      <StyledHovercard
-        forceVisible
-        body={this.getHovercardBody()}
-        tipColor="purple300"
-        position={position}
-        offset={offset}
-        containerClassName={containerClassName}
-      >
-        <ScrollToGuide>{children}</ScrollToGuide>
-      </StyledHovercard>
-    );
-  }
+        </Grid>
+      }
+      className={containerClassName}
+      position={position}
+      offset={offset}
+    >
+      {tourProps => (
+        <Container as="span" maxWidth="100%" display="inline-block" {...tourProps}>
+          <ScrollToGuide>{children}</ScrollToGuide>
+        </Container>
+      )}
+    </TourGuide>
+  );
 }
 
 /**
  * Wraps the GuideAnchor so we don't have to render it if it's disabled
  * Using a class so we automatically have children as a typed prop
  */
-type WrapperProps = Props & {
-  children?: React.ReactNode;
+interface WrapperProps extends Props {
   disabled?: boolean;
-};
+}
 
 /**
  * A GuideAnchor puts an informative hovercard around an element. Guide anchors
  * register with the GuideStore, which uses registrations from one or more
  * anchors on the page to determine which guides can be shown on the page.
  */
-function GuideAnchor({disabled, children, ...rest}: WrapperProps) {
+export function GuideAnchor({disabled, children, ...rest}: WrapperProps) {
   if (disabled) {
-    return <Fragment>{children}</Fragment>;
+    return children;
   }
   return <BaseGuideAnchor {...rest}>{children}</BaseGuideAnchor>;
 }
-
-export default GuideAnchor;
-
-const GuideContainer = styled('div')`
-  display: grid;
-  grid-template-rows: repeat(2, auto);
-  gap: ${space(2)};
-  text-align: center;
-  line-height: 1.5;
-  background-color: ${p => p.theme.purple300};
-  border-color: ${p => p.theme.purple300};
-  color: ${p => p.theme.white};
-
-  a {
-    :hover {
-      color: ${p => p.theme.white};
-    }
-  }
-`;
-
-const GuideContent = styled('div')`
-  display: grid;
-  grid-template-rows: repeat(2, auto);
-  gap: ${space(1)};
-
-  a {
-    color: ${p => p.theme.white};
-    text-decoration: underline;
-  }
-`;
-
-const GuideTitle = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
-  font-size: ${p => p.theme.fontSizeExtraLarge};
-`;
-
-const GuideDescription = styled('div')`
-  font-size: ${p => p.theme.fontSizeMedium};
-`;
-
-const GuideAction = styled('div')`
-  display: grid;
-  grid-template-rows: repeat(2, auto);
-  gap: ${space(1)};
-`;
-
-const StyledButton = styled(Button)`
-  font-size: ${p => p.theme.fontSizeMedium};
-  min-width: 40%;
-`;
-
-const DismissButton = styled(LinkButton)`
-  font-size: ${p => p.theme.fontSizeMedium};
-  min-width: 40%;
-  margin-left: ${space(1)};
-
-  &:hover,
-  &:focus,
-  &:active {
-    color: ${p => p.theme.white};
-  }
-  color: ${p => p.theme.white};
-`;
-
-const StepCount = styled('div')`
-  font-size: ${p => p.theme.fontSizeSmall};
-  font-weight: ${p => p.theme.fontWeightBold};
-  text-transform: uppercase;
-`;
-
-const StyledHovercard = styled(Hovercard)`
-  background-color: ${p => p.theme.purple300};
-`;

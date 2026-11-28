@@ -1,117 +1,232 @@
 import logging
-from typing import Any, TypeVar
+from datetime import timedelta
+from typing import TypeVar
+
+from sentry_sdk import traces
 
 from sentry.utils.function_cache import cache_func_for_models
 from sentry.workflow_engine.models import DataCondition, DataConditionGroup
+from sentry.workflow_engine.models.data_condition import is_slow_condition
 from sentry.workflow_engine.processors.data_condition import split_conditions_by_speed
-from sentry.workflow_engine.types import DataConditionResult, ProcessedDataConditionResult
+from sentry.workflow_engine.processors.evaluations import (
+    DataConditionEvaluation,
+    DataConditionGroupEvaluation,
+)
+from sentry.workflow_engine.types import ConditionError
+from sentry.workflow_engine.utils import scopedstats
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-DataConditionGroupResult = tuple[bool, list[DataConditionResult], list[DataCondition]]
+
+DataConditionGroupResult = tuple[DataConditionGroupEvaluation, list[DataCondition]]
+
+
+# We use a defined function rather than a lambda below because otherwise
+# parameter type becomes Any.
+def _group_id_from_condition(condition: DataCondition) -> tuple[int]:
+    return (condition.condition_group_id,)
 
 
 @cache_func_for_models(
-    [(DataCondition, lambda condition: (condition.condition_group_id,))],
+    [(DataCondition, _group_id_from_condition)],
+    cache_ttl=timedelta(hours=4),
     recalculate=False,
 )
 def get_data_conditions_for_group(data_condition_group_id: int) -> list[DataCondition]:
     return list(DataCondition.objects.filter(condition_group_id=data_condition_group_id))
 
 
-def process_condition_group_results(
-    results: list[tuple[bool, DataConditionResult]],
-    logic_type: str,
-) -> ProcessedDataConditionResult:
-    logic_result = False
-    condition_results = []
-
-    if logic_type == DataConditionGroup.Type.NONE:
-        # if we get to this point, no conditions were met
-        # because we would have short-circuited
-        logic_result = True
-
-    elif logic_type == DataConditionGroup.Type.ANY:
-        logic_result = any([result[0] for result in results])
-
-        if logic_result:
-            condition_results = [result[1] for result in results if result[0]]
-
-    elif logic_type == DataConditionGroup.Type.ALL:
-        conditions_met = [result[0] for result in results]
-        logic_result = all(conditions_met)
-
-        if logic_result:
-            condition_results = [result[1] for result in results if result[0]]
-
-    return logic_result, condition_results
-
-
-def evaluate_condition_group(
-    data_condition_group: DataConditionGroup,
-    value: T,
-    is_fast: bool = True,
-) -> DataConditionGroupResult:
+@scopedstats.timer()
+def _get_data_conditions_for_group_shim(data_condition_group_id: int) -> list[DataCondition]:
     """
-    Evaluate the conditions for a given group and value.
+    Wrapper for single item use case so we can easily time it.
+    We can't timer() get_data_conditions_for_group because it's a CachedFunction, and
+    decorating it would turn it into a regular function and make `.batch()` unusable.
     """
-    results: list[tuple[bool, DataConditionResult]] = []
-    conditions = get_data_conditions_for_group(data_condition_group.id)
+    return get_data_conditions_for_group(data_condition_group_id)
 
-    if is_fast:
-        conditions, remaining_conditions = split_conditions_by_speed(conditions)
-    else:
-        _, conditions = split_conditions_by_speed(conditions)
-        remaining_conditions = []
 
-    if len(conditions) == 0:
-        # if we don't have any conditions, always return True
-        return True, [], remaining_conditions
+@traces.trace
+def get_slow_conditions_for_groups(
+    data_condition_group_ids: list[int],
+) -> dict[int, list[DataCondition]]:
+    """
+    Takes a list of DataConditionGroup IDs and returns a dict with
+    the slow conditions associated with each ID.
+    """
+    args_list = [(group_id,) for group_id in data_condition_group_ids]
+    results = get_data_conditions_for_group.batch(args_list)
+    return {
+        group_id: [cond for cond in conditions if is_slow_condition(cond)]
+        for group_id, conditions in zip(data_condition_group_ids, results)
+    }
 
-    for condition in conditions:
-        evaluation_result = condition.evaluate_value(value)
-        is_condition_triggered = evaluation_result is not None
 
-        if is_condition_triggered:
-            # Check for short-circuiting evaluations
-            if data_condition_group.logic_type == data_condition_group.Type.ANY_SHORT_CIRCUIT:
-                return is_condition_triggered, [evaluation_result], []
+def evaluate_condition_group_results(
+    condition_results: list[DataConditionEvaluation],
+    logic_type: DataConditionGroup.Type,
+) -> DataConditionGroupEvaluation:
+    triggered, error = False, None
 
-            if data_condition_group.logic_type == data_condition_group.Type.NONE:
-                return False, [], []
+    match logic_type:
+        case DataConditionGroup.Type.NONE:
+            triggered, error = DataConditionGroupEvaluation.none(condition_results)
+        case DataConditionGroup.Type.ANY | DataConditionGroup.Type.ANY_SHORT_CIRCUIT:
+            triggered, error = DataConditionGroupEvaluation.any(condition_results)
+        case DataConditionGroup.Type.ALL:
+            triggered, error = DataConditionGroupEvaluation.all(condition_results)
 
-        results.append((is_condition_triggered, evaluation_result))
-
-    logic_type = data_condition_group.logic_type
-    logic_result, condition_results = process_condition_group_results(
-        results,
-        logic_type,
+    # When the group didn't trigger, or it's a NONE group (which triggers precisely
+    # when nothing matched), this is empty.
+    passing_evaluations = (
+        [condition_result for condition_result in condition_results if condition_result.triggered]
+        if triggered
+        else []
     )
 
-    if (not logic_result and logic_type == DataConditionGroup.Type.ALL) or (
-        logic_result and logic_type == DataConditionGroup.Type.ANY
-    ):
-        # if we have a logic type of all and a False result,
-        # or if we have a logic type of any and a True result
-        # then we can short-circuit any remaining conditions since we have a completd logic result
-        remaining_conditions = []
+    return DataConditionGroupEvaluation(
+        result=triggered,
+        data={
+            "condition_evaluations": passing_evaluations,
+            "logic_type": logic_type,
+        },
+        triggered=triggered,
+        error=error,
+    )
 
-    return logic_result, condition_results, remaining_conditions
 
+@scopedstats.timer()
+def evaluate_data_conditions(
+    conditions_to_evaluate: list[tuple[DataCondition, T]],
+    logic_type: DataConditionGroup.Type,
+) -> DataConditionGroupEvaluation:
+    """
+    Evaluate a list of conditions. Each condition is a tuple with the value to evaluate the condition against.
+    Next we apply the logic_type to get the results of the list of conditions.
+    """
+    condition_evaluations: list[DataConditionEvaluation] = []
 
-def process_data_condition_group(
-    data_condition_group_id: int,
-    value: Any,
-) -> DataConditionGroupResult:
-    try:
-        group = DataConditionGroup.objects.get_from_cache(id=data_condition_group_id)
-    except DataConditionGroup.DoesNotExist:
-        logger.exception(
-            "DataConditionGroup does not exist",
-            extra={"id": data_condition_group_id},
+    if not conditions_to_evaluate:
+        # if there are no conditions on the group, always return True.
+        return DataConditionGroupEvaluation(
+            result=True,
+            triggered=True,
+            data={
+                "condition_evaluations": condition_evaluations,
+                "logic_type": logic_type,
+            },
         )
-        return False, [], []
 
-    return evaluate_condition_group(group, value)
+    for condition, value in conditions_to_evaluate:
+        evaluation = condition.evaluate_value(value)
+
+        # Check for short-circuiting evaluations
+        if evaluation.triggered:
+            match logic_type:
+                case DataConditionGroup.Type.ANY_SHORT_CIRCUIT:
+                    # The first matching condition conclusively satisfies the group.
+                    return DataConditionGroupEvaluation(
+                        result=True,
+                        triggered=True,
+                        error=evaluation.error,
+                        data={
+                            "condition_evaluations": [evaluation],
+                            "logic_type": logic_type,
+                        },
+                    )
+                case DataConditionGroup.Type.NONE:
+                    # A NONE group requires that no condition matches; a match
+                    # makes the group conclusively not triggered.
+                    return DataConditionGroupEvaluation(
+                        result=False,
+                        triggered=False,
+                        error=evaluation.error,
+                        data={
+                            "condition_evaluations": [],
+                            "logic_type": logic_type,
+                        },
+                    )
+
+        condition_evaluations.append(evaluation)
+
+    # Apply the grouping logic to the condition evaluation results.
+    return evaluate_condition_group_results(condition_evaluations, logic_type)
+
+
+def _resolve_group_conditions(group: DataConditionGroup) -> list[DataCondition]:
+    if (
+        hasattr(group, "_prefetched_objects_cache")
+        and "conditions" in group._prefetched_objects_cache
+    ):
+        return list(group.conditions.all())
+
+    return _get_data_conditions_for_group_shim(group.id)
+
+
+def _is_conclusive_evaluation(evaluation: DataConditionGroupEvaluation) -> bool:
+    """
+    Determines if a given group evaluation is completed based on the logic_type
+    and the results of the conditions in the evaluation.
+    """
+    logic_type = evaluation.data.get("logic_type")
+
+    match logic_type:
+        case DataConditionGroup.Type.ALL | DataConditionGroup.Type.NONE:
+            return not evaluation.triggered
+        case DataConditionGroup.Type.ANY | DataConditionGroup.Type.ANY_SHORT_CIRCUIT:
+            return evaluation.triggered
+
+    return False
+
+
+@scopedstats.timer()
+def process_data_condition_group(
+    group: DataConditionGroup,
+    value: T,
+    data_conditions_for_group: list[DataCondition] | None = None,
+) -> DataConditionGroupResult:
+    condition_results: list[DataConditionEvaluation] = []
+    all_conditions: list[DataCondition]
+
+    try:
+        logic_type = DataConditionGroup.Type(group.logic_type)
+    except ValueError:
+        return DataConditionGroupEvaluation(
+            result=False,
+            triggered=False,
+            data={
+                "condition_evaluations": condition_results,
+                "logic_type": group.logic_type,
+            },
+            error=ConditionError(msg="Invalid DataConditionGroup.logic_type"),
+        ), []
+
+    all_conditions = (
+        _resolve_group_conditions(group)
+        if data_conditions_for_group is None
+        else data_conditions_for_group
+    )
+    conditions = split_conditions_by_speed(all_conditions)
+
+    if not conditions.fast and conditions.slow:
+        # There are only slow conditions to evaluate. Don't evaluate an empty list
+        # of fast conditions, which would incorrectly resolve to triggered=True
+        # before the slow conditions have been evaluated.
+        return DataConditionGroupEvaluation(
+            result=False,
+            triggered=False,
+            data={
+                "condition_evaluations": condition_results,
+                "logic_type": logic_type,
+            },
+        ), conditions.slow
+
+    conditions_to_evaluate = [(condition, value) for condition in conditions.fast]
+    group_evaluation = evaluate_data_conditions(conditions_to_evaluate, logic_type)
+
+    if _is_conclusive_evaluation(group_evaluation):
+        return group_evaluation, []
+
+    return group_evaluation, conditions.slow

@@ -2,8 +2,8 @@
  * Taken from https://github.com/rrweb-io/rrweb/blob/master/packages/rrweb/src/replay/canvas/deserialize-args.ts
  * Modified to limit support to only canvas snapshots (rather than draw commands)
  */
-import type {Replayer} from '@sentry-internal/rrweb';
-import type {CanvasArg} from '@sentry-internal/rrweb-types';
+import type {Replayer} from '@sentry/rrweb';
+import type {CanvasArg} from '@sentry/rrweb-types';
 import {decode} from 'base64-arraybuffer';
 
 // TODO: add ability to wipe this list
@@ -12,7 +12,7 @@ type CanvasContexts =
   | CanvasRenderingContext2D
   | WebGLRenderingContext
   | WebGL2RenderingContext;
-const webGLVarMap: Map<CanvasContexts, GLVarMap> = new Map();
+const webGLVarMap = new Map<CanvasContexts, GLVarMap>();
 
 function variableListFor(ctx: CanvasContexts, ctor: string) {
   let contextMap = webGLVarMap.get(ctx);
@@ -24,15 +24,13 @@ function variableListFor(ctx: CanvasContexts, ctor: string) {
     contextMap.set(ctor, []);
   }
 
-  return contextMap.get(ctor) as any[];
+  return contextMap.get(ctor)!;
 }
 
 export function deserializeCanvasArg(
   imageMap: Replayer['imageMap'],
   ctx: CanvasContexts | null,
-  preload?: {
-    isUnchanged: boolean;
-  }
+  preload?: {isUnchanged: boolean}
 ): (arg: CanvasArg) => Promise<any> {
   return async (arg: CanvasArg): Promise<any> => {
     if (arg && typeof arg === 'object' && 'rr_type' in arg) {
@@ -81,9 +79,7 @@ export function deserializeCanvasArg(
         const blobContents = await Promise.all(
           arg.data.map(deserializeCanvasArg(imageMap, ctx, preload))
         );
-        const blob = new Blob(blobContents, {
-          type: arg.type,
-        });
+        const blob = new Blob(blobContents, {type: arg.type});
         return blob;
       }
     } else if (Array.isArray(arg)) {

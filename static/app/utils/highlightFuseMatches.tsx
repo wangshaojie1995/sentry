@@ -1,11 +1,8 @@
-import type {Fuse} from 'sentry/utils/fuzzySearch';
+import type {FuseResultMatch} from 'fuse.js/basic';
 
-type Match = Fuse.FuseResultMatch;
+type Match = FuseResultMatch;
 
-type HighlightResult = {
-  highlight: boolean;
-  text: string;
-};
+type HighlightResult = {highlight: boolean; text: string};
 
 type MatchResult = HighlightResult[];
 
@@ -50,18 +47,12 @@ const getFuseMatches = ({value, indices}: Match): MatchResult => {
 
     // Only add to result if non-empty string
     if (stringBeforeMatch) {
-      result.push({
-        highlight: false,
-        text: stringBeforeMatch,
-      });
+      result.push({highlight: false, text: stringBeforeMatch});
     }
 
     // This is the matched string, which should be highlighted
     const matchedString = value.substring(start, end + 1);
-    result.push({
-      highlight: true,
-      text: matchedString,
-    });
+    result.push({highlight: true, text: matchedString});
 
     prev = [start, end];
   });
@@ -82,7 +73,10 @@ type MarkProps = React.DetailedHTMLProps<React.HTMLAttributes<HTMLElement>, HTML
  * Given a match object from fuse.js, returns an array of components with
  * "highlighted" (bold) substrings.
  */
-const highlightFuseMatches = (matchObj: Match, Marker: React.ComponentType<MarkProps>) =>
+export const highlightFuseMatches = (
+  matchObj: Match,
+  Marker: React.ComponentType<MarkProps>
+) =>
   getFuseMatches(matchObj).map(({highlight, text}, index) => {
     if (!text) {
       return null;
@@ -95,4 +89,3 @@ const highlightFuseMatches = (matchObj: Match, Marker: React.ComponentType<MarkP
   });
 
 export {getFuseMatches};
-export default highlightFuseMatches;

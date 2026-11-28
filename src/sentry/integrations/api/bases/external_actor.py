@@ -1,24 +1,25 @@
-from collections.abc import Mapping, MutableMapping
+from collections.abc import MutableMapping
 from typing import Any, TypedDict
 
 from django.db import IntegrityError
 from django.http import Http404
-from drf_spectacular.utils import extend_schema_serializer
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 
 from sentry import features
+from sentry.api.bases import OrganizationPermission
+from sentry.api.exceptions import ConflictError
 from sentry.api.serializers.rest_framework.base import CamelSnakeModelSerializer
-from sentry.api.validators.external_actor import (
+from sentry.integrations.api.parsers.external_actor import (
     is_valid_provider,
     validate_external_id_option,
     validate_external_name,
     validate_integration_id,
 )
-from sentry.api.validators.integrations import validate_provider
+from sentry.integrations.api.parsers.integrations import validate_provider
 from sentry.integrations.models.external_actor import ExternalActor
-from sentry.integrations.types import ExternalProviders
+from sentry.integrations.types import ExternalActorSource, ExternalProviders
 from sentry.integrations.utils.providers import get_provider_choices
 from sentry.models.organization import Organization
 from sentry.models.team import Team
@@ -30,14 +31,27 @@ AVAILABLE_PROVIDERS = {
     ExternalProviders.GITHUB,
     ExternalProviders.GITHUB_ENTERPRISE,
     ExternalProviders.GITLAB,
+    ExternalProviders.CURSOR_ORIGIN,
     ExternalProviders.SLACK,
+    ExternalProviders.SLACK_STAGING,
     ExternalProviders.MSTEAMS,
+    ExternalProviders.JIRA_SERVER,
+    ExternalProviders.PERFORCE,
     ExternalProviders.CUSTOM,
 }
 
 STRICT_NAME_PROVIDERS = {
     ExternalProviders.GITHUB,
+    ExternalProviders.GITHUB_ENTERPRISE,
     ExternalProviders.GITLAB,
+    ExternalProviders.CURSOR_ORIGIN,
+}
+
+CASE_INSENSITIVE_PROVIDERS = {
+    ExternalProviders.GITHUB,
+    ExternalProviders.GITHUB_ENTERPRISE,
+    ExternalProviders.GITLAB,
+    ExternalProviders.CURSOR_ORIGIN,
 }
 
 
@@ -49,7 +63,7 @@ class ExternalActorResponse(TypedDict):
     integration_id: int
 
 
-class ExternalActorSerializerBase(CamelSnakeModelSerializer):
+class ExternalActorSerializerBase(CamelSnakeModelSerializer[Any]):
     external_id = serializers.CharField(
         required=False, allow_null=True, help_text="The associated user ID for provider."
     )
@@ -62,6 +76,7 @@ class ExternalActorSerializerBase(CamelSnakeModelSerializer):
     )
     integration_id = serializers.IntegerField(required=True, help_text="The Integration ID.")
     _actor_key: str
+    _include_actor_in_lookup: bool = False
 
     @property
     def organization(self) -> Organization:
@@ -84,7 +99,7 @@ class ExternalActorSerializerBase(CamelSnakeModelSerializer):
         provider = validate_provider(provider_name_option, available_providers=AVAILABLE_PROVIDERS)
         return int(provider.value)
 
-    def get_actor_params(self, validated_data: MutableMapping[str, Any]) -> Mapping[str, int]:
+    def get_actor_params(self, validated_data: MutableMapping[str, Any]) -> dict[str, Any]:
         actor_model = validated_data.pop(self._actor_key)
         if isinstance(actor_model, Team):
             return dict(team_id=actor_model.id)
@@ -93,11 +108,35 @@ class ExternalActorSerializerBase(CamelSnakeModelSerializer):
 
     def create(self, validated_data: MutableMapping[str, Any]) -> tuple[ExternalActor, bool]:
         actor_params = self.get_actor_params(validated_data)
-        return ExternalActor.objects.get_or_create(
-            **validated_data,
-            organization=self.organization,
-            defaults=actor_params,
-        )
+        lookup_params = actor_params if self._include_actor_in_lookup else {}
+        defaults = {"source": ExternalActorSource.MANUAL.value}
+        if not self._include_actor_in_lookup:
+            defaults.update(actor_params)
+
+        try:
+            if validated_data["provider"] in CASE_INSENSITIVE_PROVIDERS:
+                external_name = validated_data.pop("external_name")
+
+                return ExternalActor.objects.get_or_create(
+                    external_name__iexact=external_name,
+                    **validated_data,
+                    **lookup_params,
+                    organization=self.organization,
+                    defaults={**defaults, "external_name": external_name},
+                )
+
+            return ExternalActor.objects.get_or_create(
+                **validated_data,
+                **lookup_params,
+                organization=self.organization,
+                defaults=defaults,
+            )
+        except ExternalActor.MultipleObjectsReturned:
+            if not self._include_actor_in_lookup:
+                raise
+            raise ConflictError(
+                {"detail": "Multiple external associations match the requested actor."}
+            )
 
     def update(
         self, instance: ExternalActor, validated_data: MutableMapping[str, Any]
@@ -123,6 +162,7 @@ class ExternalActorSerializerBase(CamelSnakeModelSerializer):
 
 class ExternalUserSerializer(ExternalActorSerializerBase):
     _actor_key = "user_id"
+    _include_actor_in_lookup = True
 
     user_id = serializers.IntegerField(required=True, help_text="The user ID in Sentry.")
     id = serializers.IntegerField(
@@ -155,11 +195,13 @@ class ExternalUserSerializer(ExternalActorSerializerBase):
         fields = ["user_id", "external_id", "external_name", "provider", "integration_id", "id"]
 
 
-@extend_schema_serializer(exclude_fields=["team_id"])
 class ExternalTeamSerializer(ExternalActorSerializerBase):
     _actor_key = "team_id"
 
-    team_id = serializers.IntegerField(required=True)
+    team_id = serializers.IntegerField(
+        required=True,
+        help_text="ID of the Sentry team to link to the external team.",
+    )
 
     def validate_team_id(self, team_id: int) -> Team:
         """Ensure that this team exists and that they belong to the organization."""
@@ -171,6 +213,14 @@ class ExternalTeamSerializer(ExternalActorSerializerBase):
     class Meta:
         model = ExternalActor
         fields = ["team_id", "external_id", "external_name", "provider", "integration_id"]
+
+
+class ExternalUserPermission(OrganizationPermission):
+    scope_map = {
+        "POST": ["org:write", "org:admin"],
+        "PUT": ["org:write", "org:admin"],
+        "DELETE": ["org:write", "org:admin"],
+    }
 
 
 class ExternalActorEndpointMixin:

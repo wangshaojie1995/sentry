@@ -33,6 +33,8 @@
 
   <link rel="mask-icon" sizes="any" href="{% absolute_asset_url "sentry" "images/logos/logo-sentry.svg" %}" color="#FB4226">
 
+  <link rel="preload" href="{% frontend_app_asset_url "sentry" "entrypoints/app.js" %}" as="script" crossorigin="anonymous"{% if request.csp_nonce %} nonce="{{ request.csp_nonce }}"{% endif %} />
+
   <link href="{% frontend_app_asset_url "sentry" "entrypoints/sentry.css" %}" rel="stylesheet"/>
 
   <title>{% block title %}Sentry{% endblock %}</title>
@@ -54,7 +56,9 @@
   </script>
   {% endscript %}
 
-  {% include "sentry/partial/preload-data.html" %}
+  {% block preload_data %}
+    {% include "sentry/partial/preload-data.html" %}
+  {% endblock %}
 
   {% block scripts %}
   {% block scripts_main_entrypoint %}
@@ -76,7 +80,7 @@
 <body class="{% block wrapperclass %}{% endblock %}">
   {% block body %}
   <div class="app">
-    {% if request.is_superuser %}
+    {% if request.superuser.is_active %}
         {% show_system_status %}
     {% endif %}
 

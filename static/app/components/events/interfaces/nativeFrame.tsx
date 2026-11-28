@@ -1,13 +1,43 @@
 import type {MouseEvent} from 'react';
-import {Fragment, useContext, useState} from 'react';
+import {useState} from 'react';
 import styled from '@emotion/styled';
+import {mergeProps} from '@react-aria/utils';
+import {IconChevron} from '@sentry/icons/chevron';
+import {IconFileBroken} from '@sentry/icons/fileBroken';
+import {IconRefresh} from '@sentry/icons/refresh';
+import {IconWarning} from '@sentry/icons/warning';
 
-import Tag from 'sentry/components/badge/tag';
-import {Button} from 'sentry/components/button';
-import {Chevron} from 'sentry/components/chevron';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import {OpenInContextLine} from 'sentry/components/events/interfaces/frame/openInContextLine';
-import {StacktraceLink} from 'sentry/components/events/interfaces/frame/stacktraceLink';
+import {Tag} from '@sentry/scraps/badge';
+import {Button} from '@sentry/scraps/button';
+import {InfoText} from '@sentry/scraps/info';
+import {Container, Flex, Grid} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {AnnotatedText} from 'sentry/components/events/meta/annotatedText';
+import {InteractionStateLayer} from 'sentry/components/interactionStateLayer';
+import {StrictClick} from 'sentry/components/strictClick';
+import {SLOW_TOOLTIP_DELAY} from 'sentry/constants';
+import {t, tn} from 'sentry/locale';
+import type {Image} from 'sentry/types/debugImage';
+import type {Event, Frame} from 'sentry/types/event';
+import type {SentryAppSchemaStacktraceLink} from 'sentry/types/integrations';
+import type {PlatformKey} from 'sentry/types/platform';
+import {StackView, type StacktraceType} from 'sentry/types/stacktrace';
+import {defined} from 'sentry/utils/defined';
+import {useProjects} from 'sentry/utils/useProjects';
+import {useSentryAppComponents} from 'sentry/utils/useSentryAppComponents';
+import {useSyncedLocalStorageState} from 'sentry/utils/useSyncedLocalStorageState';
+import {SectionKey, useIssueDetails} from 'sentry/views/issueDetails/context';
+import {getFoldSectionKey} from 'sentry/views/issueDetails/foldSection';
+
+import {useOptionalDebugMetaSearch} from './debugMeta/debugMetaSearchContext';
+import {combineStatus} from './debugMeta/utils';
+import {Context} from './frame/context';
+import {FRAME_TOOLTIP_MAX_WIDTH} from './frame/defaultTitle';
+import {OpenInContextLine} from './frame/openInContextLine';
+import {StacktraceLink} from './frame/stacktraceLink';
 import {
   getLeadHint,
   hasAssembly,
@@ -16,66 +46,39 @@ import {
   hasContextVars,
   isExpandable,
   trimPackage,
-} from 'sentry/components/events/interfaces/frame/utils';
-import {formatAddress, parseAddress} from 'sentry/components/events/interfaces/utils';
-import {AnnotatedText} from 'sentry/components/events/meta/annotatedText';
-import {TraceEventDataSectionContext} from 'sentry/components/events/traceEventDataSection';
-import InteractionStateLayer from 'sentry/components/interactionStateLayer';
-import StrictClick from 'sentry/components/strictClick';
-import {Tooltip} from 'sentry/components/tooltip';
-import {SLOW_TOOLTIP_DELAY} from 'sentry/constants';
-import {IconFileBroken} from 'sentry/icons/iconFileBroken';
-import {IconRefresh} from 'sentry/icons/iconRefresh';
-import {IconWarning} from 'sentry/icons/iconWarning';
-import {t, tn} from 'sentry/locale';
-import DebugMetaStore from 'sentry/stores/debugMetaStore';
-import {space} from 'sentry/styles/space';
-import type {Event, Frame} from 'sentry/types/event';
-import type {
-  SentryAppComponent,
-  SentryAppSchemaStacktraceLink,
-} from 'sentry/types/integrations';
-import type {PlatformKey} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
-import {useSyncedLocalStorageState} from 'sentry/utils/useSyncedLocalStorageState';
-import withSentryAppComponents from 'sentry/utils/withSentryAppComponents';
-import {SectionKey, useIssueDetails} from 'sentry/views/issueDetails/streamline/context';
-import {getFoldSectionKey} from 'sentry/views/issueDetails/streamline/foldSection';
-import {useHasStreamlinedUI} from 'sentry/views/issueDetails/utils';
-
-import type DebugImage from './debugMeta/debugImage';
-import {combineStatus} from './debugMeta/utils';
-import Context from './frame/context';
+} from './frame/utils';
+import {useStacktraceContext} from './stackTraceContext';
 import {SymbolicatorStatus} from './types';
+import {formatAddress, getImageName, parseAddress} from './utils';
 
 type Props = {
-  components: Array<SentryAppComponent<SentryAppSchemaStacktraceLink>>;
+  emptySourceNotation: boolean;
   event: Event;
   frame: Frame;
+  frameMeta: Record<any, any>;
+  hiddenFrameCount: number | undefined;
+  image: Image | null;
   isFirstInAppFrame: boolean;
-  isUsedForGrouping: boolean;
-  platform: PlatformKey;
-  registers: Record<string, string>;
-  emptySourceNotation?: boolean;
-  frameMeta?: Record<any, any>;
-  hiddenFrameCount?: number;
-  image?: React.ComponentProps<typeof DebugImage>['image'];
-  isHoverPreviewed?: boolean;
-  isOnlyFrame?: boolean;
-  isShowFramesToggleExpanded?: boolean;
+  /**
+   * Is the stack trace being previewed in a hovercard?
+   */
+  isHoverPreviewed: boolean | undefined;
+  isShowFramesToggleExpanded: boolean;
   /**
    * Frames that are hidden under the most recent non-InApp frame
    */
-  isSubFrame?: boolean;
-  maxLengthOfRelativeAddress?: number;
-  nextFrame?: Frame;
-  onShowFramesToggle?: (event: React.MouseEvent<HTMLElement>) => void;
-  prevFrame?: Frame;
-  registersMeta?: Record<any, any>;
-  showStackedFrames?: boolean;
+  isSubFrame: boolean;
+  isUsedForGrouping: boolean;
+  maxLengthOfRelativeAddress: number;
+  nextFrame: Frame;
+  onShowFramesToggle: (event: React.MouseEvent<HTMLElement>) => void;
+  platform: PlatformKey;
+  prevFrame: Frame | undefined;
+  registers: StacktraceType['registers'];
+  registersMeta: Record<any, any>;
 };
 
-function NativeFrame({
+export function NativeFrame({
   frame,
   nextFrame,
   prevFrame,
@@ -83,9 +86,7 @@ function NativeFrame({
   maxLengthOfRelativeAddress,
   image,
   registers,
-  isOnlyFrame,
   event,
-  components,
   hiddenFrameCount,
   isFirstInAppFrame,
   isShowFramesToggleExpanded,
@@ -94,32 +95,34 @@ function NativeFrame({
   platform,
   registersMeta,
   frameMeta,
-  emptySourceNotation = false,
-  /**
-   * Is the stack trace being previewed in a hovercard?
-   */
+  emptySourceNotation,
   isHoverPreviewed = false,
 }: Props) {
-  const traceEventDataSectionContext = useContext(TraceEventDataSectionContext);
+  const {projects} = useProjects();
+  // Projects aren't loaded on the shared issue page, which can't make
+  // authenticated requests
+  const hasProject = projects.some(p => p.id === event.projectID);
+  const components = useSentryAppComponents<SentryAppSchemaStacktraceLink>({
+    componentType: 'stacktrace-link',
+    enabled: hasProject,
+  });
+  const isDartAsyncSuspensionFrame =
+    frame.filename === '<asynchronous suspension>' ||
+    frame.absPath === '<asynchronous suspension>';
+  const {displayOptions, stackView, hasScmSourceContext} = useStacktraceContext();
 
   const {sectionData} = useIssueDetails();
+  const debugMetaSearch = useOptionalDebugMetaSearch();
   const debugSectionConfig = sectionData[SectionKey.DEBUGMETA];
   const [_isCollapsed, setIsCollapsed] = useSyncedLocalStorageState(
     getFoldSectionKey(SectionKey.DEBUGMETA),
     debugSectionConfig?.initialCollapse ?? false
   );
-  const hasStreamlinedUI = useHasStreamlinedUI();
+  const fullStackTrace = stackView === StackView.FULL;
 
-  const absolute = traceEventDataSectionContext?.display.includes('absolute-addresses');
-
-  const fullStackTrace = traceEventDataSectionContext?.fullStackTrace;
-
-  const fullFunctionName = traceEventDataSectionContext?.display.includes(
-    'verbose-function-names'
-  );
-
-  const absoluteFilePaths =
-    traceEventDataSectionContext?.display.includes('absolute-file-paths');
+  const absolute = displayOptions.includes('absolute-addresses');
+  const fullFunctionName = displayOptions.includes('verbose-function-names');
+  const absoluteFilePaths = displayOptions.includes('absolute-file-paths');
 
   const tooltipDelay = isHoverPreviewed ? SLOW_TOOLTIP_DELAY : undefined;
   const foundByStackScanning = frame.trust === 'scan' || frame.trust === 'cfi-scan';
@@ -128,8 +131,8 @@ function NativeFrame({
     !!frame.symbolicatorStatus &&
     frame.symbolicatorStatus !== SymbolicatorStatus.UNKNOWN_IMAGE &&
     !isHoverPreviewed &&
-    // We know the debug section is rendered (only once streamline ui is enabled)
-    (hasStreamlinedUI ? !!debugSectionConfig : true);
+    !!debugSectionConfig &&
+    !!debugMetaSearch;
 
   const leadsToApp = !frame.inApp && (nextFrame?.inApp || !nextFrame);
   const expandable = isExpandable({
@@ -137,7 +140,7 @@ function NativeFrame({
     registers,
     platform,
     emptySourceNotation,
-    isOnlyFrame,
+    hasScmSourceContext,
   });
 
   const inlineFrame =
@@ -150,12 +153,12 @@ function NativeFrame({
     defined(frame.function) &&
     frame.function !== frame.rawFunction;
 
-  const [expanded, setExpanded] = useState(() => isOnlyFrame || isFirstInAppFrame);
+  const [expanded, setExpanded] = useState(() => isFirstInAppFrame);
   const [isHovering, setHovering] = useState(false);
 
   const contextLine = (frame?.context || []).find(l => l[0] === frame.lineNo);
-  const hasStacktraceLink = frame.inApp && !!frame.filename && (isHovering || expanded);
-  const showSentryAppStacktraceLinkInFrame = hasStacktraceLink && components.length > 0;
+  const showStacktraceLink = frame.inApp && !!frame.filename && (isHovering || expanded);
+  const showSentryAppStacktraceLinkInFrame = showStacktraceLink && components.length > 0;
 
   const handleMouseEnter = () => setHovering(true);
 
@@ -187,29 +190,28 @@ function NativeFrame({
       return t('Found by stack scanning');
     }
 
-    return undefined;
+    return;
   }
 
   function getFunctionName() {
     if (functionNameHiddenDetails && fullFunctionName && frame.rawFunction) {
-      return {
-        value: frame.rawFunction,
-        meta: frameMeta?.rawFunction?.[''],
-      };
+      return {value: frame.rawFunction, meta: frameMeta?.rawFunction?.['']};
     }
 
     if (frame.function) {
-      return {
-        value: frame.function,
-        meta: frameMeta?.function?.[''],
-      };
+      return {value: frame.function, meta: frameMeta?.function?.['']};
     }
 
-    return undefined;
+    return;
   }
 
   // this is the status of image that belongs to this frame
   function getStatus() {
+    // Treat Dart asynchronous suspension frames as symbolicated - these are synthetic markers set by Dart
+    if (isDartAsyncSuspensionFrame) {
+      return 'success';
+    }
+
     // If a matching debug image doesn't exist, fall back to symbolicator_status
     if (!image) {
       switch (frame.symbolicatorStatus) {
@@ -218,10 +220,11 @@ function NativeFrame({
         case SymbolicatorStatus.MISSING:
         case SymbolicatorStatus.MALFORMED:
           return 'error';
-        case SymbolicatorStatus.MISSING_SYMBOL:
         case SymbolicatorStatus.UNKNOWN_IMAGE:
+          return frame.instructionAddr === '0x0' ? 'success' : 'error';
+        case SymbolicatorStatus.MISSING_SYMBOL:
         default:
-          return undefined;
+          return;
       }
     }
 
@@ -229,7 +232,7 @@ function NativeFrame({
 
     switch (combinedStatus) {
       case 'unused':
-        return undefined;
+        return;
       case 'found':
         return 'success';
       default:
@@ -247,13 +250,11 @@ function NativeFrame({
           ? `${image.debug_id}!${frame.instructionAddr}`
           : frame.instructionAddr;
 
-      DebugMetaStore.updateFilter(searchTerm);
+      debugMetaSearch?.setSearchTerm(searchTerm);
     }
 
-    if (hasStreamlinedUI) {
-      // Expand the section
-      setIsCollapsed(false);
-    }
+    // Expand the section
+    setIsCollapsed(false);
 
     // Scroll to the section
     document
@@ -273,19 +274,23 @@ function NativeFrame({
   const addressTooltip = getAddressTooltip();
   const functionName = getFunctionName();
   const status = getStatus();
+  const packageName = frame.package ?? getImageName(image);
 
   return (
     <StackTraceFrame data-test-id="stack-trace-frame">
       <StrictClick onClick={handleToggleContext}>
         <RowHeader
-          expandable={expandable}
+          expandable={!!expandable}
           isInAppFrame={frame.inApp}
           isSubFrame={!!isSubFrame}
           onMouseEnter={handleMouseEnter}
           onMouseLeave={handleMouseLeave}
         >
           {expandable ? <InteractionStateLayer /> : null}
-          <SymbolicatorIcon>
+          <Container
+            row={{zero: hiddenFrameCount ? '1 / 5' : '1 / 4', xl: '1'}}
+            width="14px"
+          >
             {status === 'error' ? (
               <Tooltip
                 title={t(
@@ -294,7 +299,7 @@ function NativeFrame({
               >
                 <IconFileBroken
                   size="sm"
-                  color="errorText"
+                  variant="danger"
                   data-test-id="symbolication-error-icon"
                 />
               </Tooltip>
@@ -306,47 +311,76 @@ function NativeFrame({
               >
                 <IconWarning
                   size="sm"
-                  color="warningText"
+                  variant="warning"
                   data-test-id="symbolication-warning-icon"
                 />
               </Tooltip>
             ) : null}
-          </SymbolicatorIcon>
-          <div>
+          </Container>
+          <Container maxWidth="100%" minWidth="0" width="fit-content">
             {!fullStackTrace && !expanded && leadsToApp && (
-              <Fragment>
-                <PackageNote>
-                  {getLeadHint({event, hasNextFrame: defined(nextFrame)})}
-                </PackageNote>
-              </Fragment>
+              <Text as="div" size="xs" variant="secondary">
+                {getLeadHint({event, hasNextFrame: defined(nextFrame)})}
+              </Text>
             )}
-            <Tooltip
-              title={frame.package ?? t('Go to images loaded')}
-              position="bottom"
-              containerDisplayMode="inline-flex"
+            <InfoText
+              title={
+                packageName ??
+                (isDartAsyncSuspensionFrame
+                  ? t('Dart async operation')
+                  : t('Go to images loaded'))
+              }
               delay={tooltipDelay}
+              ellipsis
+              maxWidth={FRAME_TOOLTIP_MAX_WIDTH}
+              position="auto-start"
+              variant="inherit"
             >
-              <Package>
-                {frame.package ? trimPackage(frame.package) : `<${t('unknown')}>`}
-              </Package>
-            </Tooltip>
-          </div>
-          <GenericCellWrapper>
-            <AddressCell onClick={packageClickable ? handleGoToImagesLoaded : undefined}>
+              <Container as="span" paddingRight="2xs">
+                {packageName
+                  ? trimPackage(packageName)
+                  : isDartAsyncSuspensionFrame
+                    ? t('Dart async')
+                    : `<${t('unknown')}>`}
+              </Container>
+            </InfoText>
+          </Container>
+          <Flex column={{zero: '2', xl: '3'}} minWidth="0" row={{zero: '2', xl: '1'}}>
+            <Text
+              as="div"
+              monospace
+              size="sm"
+              cursor={packageClickable ? 'pointer' : undefined}
+              variant={packageClickable ? 'accent' : undefined}
+              onClick={packageClickable ? handleGoToImagesLoaded : undefined}
+            >
               <Tooltip
                 title={addressTooltip}
                 disabled={!(foundByStackScanning || inlineFrame)}
                 delay={tooltipDelay}
+                maxWidth={FRAME_TOOLTIP_MAX_WIDTH}
               >
                 {!relativeAddress || absolute ? frame.instructionAddr : relativeAddress}
               </Tooltip>
-            </AddressCell>
-          </GenericCellWrapper>
-          <FunctionNameCell>
+            </Text>
+          </Flex>
+          <Container
+            alignSelf="center"
+            column={{zero: '2 / 5', xl: '4'}}
+            minWidth="0"
+            row={{zero: '3', xl: '1'}}
+          >
             {functionName ? (
-              <Tooltip title={frame?.rawFunction ?? frame?.symbol} delay={tooltipDelay}>
+              <InfoText
+                title={frame?.rawFunction ?? frame?.symbol}
+                delay={tooltipDelay}
+                variant="inherit"
+                wordBreak="break-all"
+              >
                 <AnnotatedText value={functionName.value} meta={functionName.meta} />
-              </Tooltip>
+              </InfoText>
+            ) : isDartAsyncSuspensionFrame ? (
+              t('Dart')
             ) : (
               `<${t('unknown')}>`
             )}{' '}
@@ -355,7 +389,8 @@ function NativeFrame({
                 title={frame.absPath}
                 disabled={!(defined(frame.absPath) && frame.absPath !== frame.filename)}
                 delay={tooltipDelay}
-                isHoverable
+                maxWidth={FRAME_TOOLTIP_MAX_WIDTH}
+                position="auto-start"
               >
                 <FileName>
                   {'('}
@@ -365,40 +400,50 @@ function NativeFrame({
                 </FileName>
               </Tooltip>
             )}
-          </FunctionNameCell>
-          <GroupingCell>
+          </Container>
+          <Container column={{zero: '3', xl: '5'}} row={{zero: '2', xl: '1'}}>
             {isUsedForGrouping && (
               <Tooltip title={t('This frame is repeated in every event of this issue')}>
-                <IconRefresh size="sm" color="textColor" />
+                <IconRefresh size="sm" variant="primary" />
               </Tooltip>
             )}
-          </GroupingCell>
+          </Container>
           {hiddenFrameCount ? (
-            <ShowHideButton
-              analyticsEventName="Stacktrace Frames: toggled"
-              analyticsEventKey="stacktrace_frames.toggled"
-              analyticsParams={{
-                frame_count: hiddenFrameCount,
-                is_frame_expanded: isShowFramesToggleExpanded,
-              }}
-              size="zero"
-              borderless
-              onClick={e => {
-                onShowFramesToggle?.(e);
-              }}
+            <Flex
+              column={{zero: '2 / 4', xl: '6'}}
+              justify="end"
+              minWidth="0"
+              row={{zero: '4', xl: '1'}}
             >
-              {isShowFramesToggleExpanded
-                ? tn('Hide %s more frame', 'Hide %s more frames', hiddenFrameCount)
-                : tn('Show %s more frame', 'Show %s more frames', hiddenFrameCount)}
-            </ShowHideButton>
+              <Button
+                analyticsEventName="Stacktrace Frames: toggled"
+                analyticsEventKey="stacktrace_frames.toggled"
+                analyticsParams={{
+                  frame_count: hiddenFrameCount,
+                  is_frame_expanded: isShowFramesToggleExpanded,
+                }}
+                size="zero"
+                variant="transparent"
+                onClick={e => {
+                  onShowFramesToggle?.(e);
+                }}
+              >
+                <Text as="span" bold={false} italic size="sm" variant="secondary">
+                  {isShowFramesToggleExpanded
+                    ? tn('Hide %s more frame', 'Hide %s more frames', hiddenFrameCount)
+                    : tn('Show %s more frame', 'Show %s more frames', hiddenFrameCount)}
+                </Text>
+              </Button>
+            </Flex>
           ) : null}
-          <GenericCellWrapper>
-            {hasStacktraceLink && (
+          <Flex align="center" column={{zero: '3', xl: '7'}} gap="sm" justify="end">
+            {showStacktraceLink && (
               <ErrorBoundary>
                 <StacktraceLink
                   frame={frame}
                   line={contextLine ? contextLine[1] : ''}
                   event={event}
+                  disableSetup={isHoverPreviewed}
                 />
               </ErrorBoundary>
             )}
@@ -411,21 +456,28 @@ function NativeFrame({
                 />
               </ErrorBoundary>
             )}
-            <TypeCell>
-              {frame.inApp ? <Tag type="info">{t('In App')}</Tag> : null}
-            </TypeCell>
-          </GenericCellWrapper>
-          <ExpandCell>
+            {frame.inApp ? <Tag variant="info">{t('In App')}</Tag> : null}
+          </Flex>
+          <Container
+            column={{zero: '4', xl: '8'}}
+            justifySelf="end"
+            row={{zero: hiddenFrameCount ? '4' : '1', xl: '1'}}
+          >
             {expandable && (
-              <ToggleButton
-                type="button"
+              <Button
                 size="zero"
-                borderless
+                variant="transparent"
                 aria-label={expanded ? t('Collapse Context') : t('Expand Context')}
-                icon={<Chevron size="medium" direction={expanded ? 'up' : 'down'} />}
+                icon={
+                  <IconChevron
+                    size="sm"
+                    direction={expanded ? 'up' : 'down'}
+                    variant="secondary"
+                  />
+                }
               />
             )}
-          </ExpandCell>
+          </Container>
         </RowHeader>
       </StrictClick>
       {expanded && (
@@ -439,6 +491,7 @@ function NativeFrame({
           hasContextRegisters={hasContextRegisters(registers)}
           emptySourceNotation={emptySourceNotation}
           hasAssembly={hasAssembly(frame, platform)}
+          hasScmSourceContext={hasScmSourceContext}
           isExpanded={expanded}
           registersMeta={registersMeta}
           frameMeta={frameMeta}
@@ -449,123 +502,55 @@ function NativeFrame({
   );
 }
 
-export default withSentryAppComponents(NativeFrame, {componentType: 'stacktrace-link'});
-
-const GenericCellWrapper = styled('div')`
-  display: flex;
-`;
-
-const AddressCell = styled('div')`
-  font-family: ${p => p.theme.text.familyMono};
-  ${p => p.onClick && `cursor: pointer`};
-  ${p => p.onClick && `color:` + p.theme.linkColor};
-`;
-
-const FunctionNameCell = styled('div')`
-  word-break: break-all;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    grid-column: 2/6;
-  }
-`;
-
-const GroupingCell = styled('div')`
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    grid-row: 2/3;
-  }
-`;
-
-const TypeCell = styled('div')`
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    grid-column: 5/6;
-    grid-row: 1/2;
-  }
-`;
-
-const ExpandCell = styled('div')`
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    grid-column: 6/7;
-    grid-row: 1/2;
-  }
-`;
-
-const ToggleButton = styled(Button)`
-  display: block;
-  color: ${p => p.theme.subText};
-`;
-
 const Registers = styled(Context)`
-  border-bottom: 1px solid ${p => p.theme.border};
+  border-bottom: 1px solid ${p => p.theme.tokens.border.primary};
   padding: 0;
   margin: 0;
 `;
 
-const PackageNote = styled('div')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeExtraSmall};
-`;
-
-const Package = styled('span')`
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  width: 100%;
-  padding-right: 2px; /* Needed to prevent text cropping with italic font */
-`;
-
 const FileName = styled('span')`
-  color: ${p => p.theme.subText};
-  border-bottom: 1px dashed ${p => p.theme.border};
+  color: ${p => p.theme.tokens.content.secondary};
+  border-bottom: 1px dashed ${p => p.theme.tokens.border.primary};
 `;
 
-const RowHeader = styled('span')<{
+function RowHeader(props: React.ComponentProps<typeof StyledRowHeader>) {
+  return (
+    <Grid
+      align="center"
+      alignContent="center"
+      columns={{
+        zero: 'auto minmax(0, 1fr) max-content 24px',
+        xl: 'auto 150px 120px minmax(0, 1fr) repeat(3, auto) 24px',
+        '2xl': 'auto 150px 120px minmax(120px, 4fr) repeat(3, auto) 24px',
+      }}
+      gap={{zero: 'xs sm', xl: '0 sm'}}
+      padding={{zero: 'md', xl: 'sm lg'}}
+      position="relative"
+    >
+      {gridProps => <StyledRowHeader {...mergeProps(props, gridProps)} />}
+    </Grid>
+  );
+}
+
+const StyledRowHeader = styled('span')<{
   expandable: boolean;
   isInAppFrame: boolean;
   isSubFrame: boolean;
 }>`
-  position: relative;
-  display: grid;
-  grid-template-columns: auto 150px 120px 4fr repeat(3, auto) ${space(2)}; /* Adjusted to account for the extra element */
-  grid-template-rows: 1fr; /* Ensures a single row */
-  align-items: center;
-  align-content: center;
-  column-gap: ${space(1)};
   background-color: ${p =>
     !p.isInAppFrame && p.isSubFrame
-      ? `${p.theme.surface100}`
-      : `${p.theme.bodyBackground}`};
-  font-size: ${p => p.theme.fontSizeSmall};
-  padding: ${space(1)};
-  color: ${p => (!p.isInAppFrame ? p.theme.subText : '')};
-  font-style: ${p => (!p.isInAppFrame ? 'italic' : '')};
-  ${p => p.expandable && `cursor: pointer;`};
-
-  @media (min-width: ${p => p.theme.breakpoints.small}) {
-    grid-template-columns: auto 150px 120px 4fr repeat(3, auto) ${space(2)}; /* Matches the updated desktop layout */
-    padding: ${space(0.5)} ${space(1.5)};
-    min-height: 32px;
-  }
+      ? p.theme.colors.surface200
+      : p.theme.tokens.background.secondary};
+  font-size: ${p => p.theme.font.size.sm};
+  color: ${p => (p.isInAppFrame ? '' : p.theme.tokens.content.secondary)};
+  font-style: ${p => (p.isInAppFrame ? '' : 'italic')};
+  ${p => p.expandable && 'cursor: pointer;'};
 `;
 
 const StackTraceFrame = styled('li')`
   :not(:last-child) {
-    ${RowHeader} {
-      border-bottom: 1px solid ${p => p.theme.border};
+    ${StyledRowHeader} {
+      border-bottom: 1px solid ${p => p.theme.tokens.border.primary};
     }
-  }
-`;
-
-const SymbolicatorIcon = styled('div')`
-  width: ${p => p.theme.iconSizes.sm};
-`;
-
-const ShowHideButton = styled(Button)`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
-  font-style: italic;
-  font-weight: ${p => p.theme.fontWeightNormal};
-  padding: ${space(0.25)} ${space(0.5)};
-  &:hover {
-    color: ${p => p.theme.subText};
   }
 `;

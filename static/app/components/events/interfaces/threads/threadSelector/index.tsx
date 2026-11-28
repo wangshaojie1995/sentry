@@ -1,19 +1,21 @@
 import {useMemo, useState} from 'react';
 import styled from '@emotion/styled';
 
-import {CompactSelect} from 'sentry/components/compactSelect';
-import {Flex} from 'sentry/components/container/flex';
-import {IconArrow} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Event, ExceptionType, Frame, Thread} from 'sentry/types/event';
-import {defined} from 'sentry/utils';
-import {trackAnalytics} from 'sentry/utils/analytics';
-import useOrganization from 'sentry/utils/useOrganization';
+import {CompactSelect, type SelectOptionOrSection} from '@sentry/scraps/compactSelect';
+import {Container} from '@sentry/scraps/layout';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
 
-import filterThreadInfo, {type ThreadInfo} from './filterThreadInfo';
-import Option from './option';
-import {ThreadSelectorGrid, ThreadSelectorGridCell} from './styles';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import type {SortDirection} from 'sentry/components/tables/sortableHeaderCell';
+import {t} from 'sentry/locale';
+import type {Event, ExceptionType, Frame, Thread} from 'sentry/types/event';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {defined} from 'sentry/utils/defined';
+import {unreachable} from 'sentry/utils/unreachable';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {getThreadInfo, type ThreadInfo} from './getThreadInfo';
+import {getThreadSelectorColumns, Option} from './option';
 import {getMappedThreadState} from './threadStates';
 
 type Props = {
@@ -34,95 +36,98 @@ const enum SortAttribute {
   STATE = 'state',
 }
 
-function getThreadLabel(
-  details: ReturnType<typeof filterThreadInfo>,
-  name: string | null | undefined
-) {
-  if (name?.length) {
-    return name;
-  }
-
-  return details?.label || `<${t('unknown')}>`;
-}
-
-function ThreadSelector({threads, event, exception, activeThread, onChange}: Props) {
+export function ThreadSelector({
+  threads,
+  event,
+  exception,
+  activeThread,
+  onChange,
+}: Props) {
   const organization = useOrganization({allowNull: true});
-  const [currentThread, setCurrentThread] = useState<Thread>(activeThread);
-  const [sortAttribute, setSortAttribute] = useState<SortAttribute>(SortAttribute.ID);
-  const [isSortAscending, setIsSortAscending] = useState<boolean>(true);
+  const [sortAttribute, setSortAttribute] = useState(SortAttribute.ID);
+  const [isSortAscending, setIsSortAscending] = useState(true);
 
   const hasThreadStates = threads.some(thread =>
     defined(getMappedThreadState(thread.state))
   );
-  const threadInfoMap = useMemo(() => {
-    return threads.reduce<Record<number, ThreadInfo>>((acc, thread) => {
-      acc[thread.id] = filterThreadInfo(event, thread, exception);
+
+  const items = useMemo((): Array<SelectOptionOrSection<number>> => {
+    const threadInfoMap = threads.reduce<Record<number, ThreadInfo>>((acc, thread) => {
+      acc[thread.id] = getThreadInfo(event, thread, exception);
       return acc;
     }, {});
-  }, [threads, event, exception]);
 
-  const orderedThreads = useMemo(() => {
-    const sortedThreads: readonly Thread[] = threads.toSorted((threadA, threadB) => {
+    const direction = isSortAscending ? 1 : -1;
+    const sortedThreads = threads.toSorted((threadA, threadB) => {
       const threadInfoA = threadInfoMap[threadA.id] ?? {};
       const threadInfoB = threadInfoMap[threadB.id] ?? {};
 
       switch (sortAttribute) {
         case SortAttribute.ID:
-          return isSortAscending ? threadA.id - threadB.id : threadB.id - threadA.id;
+          return direction * (threadA.id - threadB.id);
         case SortAttribute.NAME:
-          return isSortAscending
-            ? threadA.name?.localeCompare(threadB.name ?? '') ?? 0
-            : threadB.name?.localeCompare(threadA.name ?? '') ?? 0;
+          return direction * (threadA.name?.localeCompare(threadB.name ?? '') ?? 0);
         case SortAttribute.LABEL:
-          return isSortAscending
-            ? threadInfoA.label?.localeCompare(threadInfoB.label ?? '') ?? 0
-            : threadInfoB.label?.localeCompare(threadInfoA.label ?? '') ?? 0;
+          return (
+            direction * (threadInfoA.label?.localeCompare(threadInfoB.label ?? '') ?? 0)
+          );
         case SortAttribute.STATE:
-          return isSortAscending
-            ? threadInfoA.state?.localeCompare(threadInfoB.state ?? '') ?? 0
-            : threadInfoB.state?.localeCompare(threadInfoA.state ?? '') ?? 0;
+          return (
+            direction * (threadInfoA.state?.localeCompare(threadInfoB.state ?? '') ?? 0)
+          );
         default:
+          unreachable(sortAttribute);
           return 0;
       }
     });
+
+    // Pin the active thread to the top of the list, preserving sort order for the rest.
     const currentThreadIndex = sortedThreads.findIndex(
-      thread => thread.id === currentThread.id
+      thread => thread.id === activeThread.id
     );
-    return [
-      sortedThreads[currentThreadIndex],
-      ...sortedThreads.slice(0, currentThreadIndex),
-      ...sortedThreads.slice(currentThreadIndex + 1),
-    ].filter(defined);
-  }, [threads, sortAttribute, isSortAscending, currentThread, threadInfoMap]);
+    if (currentThreadIndex > 0) {
+      const [current] = sortedThreads.splice(currentThreadIndex, 1);
+      sortedThreads.unshift(current!);
+    }
 
-  const items = orderedThreads.map((thread: Thread) => {
-    const threadInfo = threadInfoMap[thread.id] ?? {};
-    return {
-      value: thread.id,
-      textValue: `#${thread.id}: ${thread.name ?? ''} ${threadInfo.label ?? ''} ${threadInfo.filename ?? ''} ${threadInfo.state ?? ''}`,
-      label: (
-        <Option
-          thread={thread}
-          details={threadInfo}
-          crashedInfo={threadInfo?.crashedInfo}
-          hasThreadStates={hasThreadStates}
-        />
-      ),
-    };
-  });
+    return sortedThreads.map(thread => {
+      const threadInfo = threadInfoMap[thread.id] ?? {};
+      return {
+        value: thread.id,
+        textValue: `#${thread.id}: ${thread.name ?? ''} ${threadInfo.label ?? ''} ${threadInfo.filename ?? ''} ${threadInfo.state ?? ''}`,
+        label: (
+          <Option
+            thread={thread}
+            details={threadInfo}
+            crashedInfo={threadInfo?.crashedInfo}
+            hasThreadStates={hasThreadStates}
+          />
+        ),
+      };
+    });
+  }, [
+    threads,
+    event,
+    exception,
+    sortAttribute,
+    isSortAscending,
+    activeThread,
+    hasThreadStates,
+  ]);
 
-  const sortIcon = (
-    <IconArrow
-      direction={isSortAscending ? 'down' : 'up'}
-      style={{height: 10, width: 10}}
-    />
-  );
+  const sortableColumns = [
+    {attribute: SortAttribute.ID, label: t('ID')},
+    {attribute: SortAttribute.NAME, label: t('Name')},
+    {attribute: SortAttribute.LABEL, label: t('Label')},
+    ...(hasThreadStates ? [{attribute: SortAttribute.STATE, label: t('State')}] : []),
+  ];
+
+  const sortDirection: SortDirection = isSortAscending ? 'asc' : 'desc';
 
   return (
     <CompactSelect
       data-test-id="thread-selector"
-      searchable
-      searchPlaceholder={t('Filter threads')}
+      search={{placeholder: t('Filter threads')}}
       onOpenChange={() => {
         trackAnalytics('stack_trace.threads.thread_selector_opened', {
           organization,
@@ -132,77 +137,50 @@ function ThreadSelector({threads, event, exception, activeThread, onChange}: Pro
       }}
       value={activeThread.id}
       options={items}
-      menuWidth={450}
-      triggerProps={{size: 'xs'}}
-      triggerLabel={
-        <ThreadName>
-          {t('Thread #%s: ', activeThread.id)}
-          <ActiveThreadName>
-            {getThreadLabel(
-              filterThreadInfo(event, activeThread, exception),
-              activeThread.name
-            )}
-          </ActiveThreadName>
-        </ThreadName>
-      }
+      menuWidth={500}
+      trigger={triggerProps => (
+        <OverlayTrigger.Button {...triggerProps} size="xs">
+          <ThreadName>
+            {t('Thread #%s: ', activeThread.id)}
+            <ActiveThreadName>
+              {activeThread.name
+                ? activeThread.name
+                : getThreadInfo(event, activeThread, exception).label ||
+                  `<${t('unknown')}>`}
+            </ActiveThreadName>
+          </ThreadName>
+        </OverlayTrigger.Button>
+      )}
       menuBody={
-        <StyledGrid hasThreadStates={hasThreadStates}>
-          <ThreadSelectorGridCell />
-          <SortableThreadSelectorGridCell
-            onClick={() => {
-              setSortAttribute(SortAttribute.ID);
-              setIsSortAscending(
-                sortAttribute === SortAttribute.ID ? !isSortAscending : true
-              );
-            }}
+        <Container padding="0 0 xs">
+          <HeaderTable
+            aria-label={t('Sort threads')}
+            columns={getThreadSelectorColumns(hasThreadStates)}
+            customSections
+            density="compressed"
           >
-            <HeaderText>
-              {t('ID')}
-              {sortAttribute === SortAttribute.ID && sortIcon}
-            </HeaderText>
-          </SortableThreadSelectorGridCell>
-          <SortableThreadSelectorGridCell
-            onClick={() => {
-              setSortAttribute(SortAttribute.NAME);
-              setIsSortAscending(
-                sortAttribute === SortAttribute.NAME ? !isSortAscending : true
-              );
-            }}
-          >
-            <HeaderText>
-              {t('Name')}
-              {sortAttribute === SortAttribute.NAME && sortIcon}
-            </HeaderText>
-          </SortableThreadSelectorGridCell>
-          <SortableThreadSelectorGridCell
-            onClick={() => {
-              setSortAttribute(SortAttribute.LABEL);
-              setIsSortAscending(
-                sortAttribute === SortAttribute.LABEL ? !isSortAscending : true
-              );
-            }}
-          >
-            <HeaderText>
-              {t('Label')}
-              {sortAttribute === SortAttribute.LABEL && sortIcon}
-            </HeaderText>
-          </SortableThreadSelectorGridCell>
-          {hasThreadStates && (
-            <SortableThreadSelectorGridCell
-              onClick={() => {
-                setSortAttribute(SortAttribute.STATE);
-                setIsSortAscending(
-                  sortAttribute === SortAttribute.STATE ? !isSortAscending : true
-                );
-              }}
-            >
-              <HeaderText>
-                {t('State')}
-                {sortAttribute === SortAttribute.STATE && sortIcon}
-              </HeaderText>
-            </SortableThreadSelectorGridCell>
-          )}
-        </StyledGrid>
+            <SimpleTable.Head>
+              <HeaderRow>
+                <SimpleTable.HeaderCell />
+                {sortableColumns.map(({attribute, label}) => (
+                  <SimpleTable.HeaderCell
+                    key={attribute}
+                    divider={attribute !== SortAttribute.ID}
+                    sort={sortAttribute === attribute ? sortDirection : undefined}
+                    handleSortClick={() => {
+                      setSortAttribute(attribute);
+                      setIsSortAscending(
+                        sortAttribute === attribute ? !isSortAscending : true
+                      );
+                    }}
+                  >
+                    {label}
+                  </SimpleTable.HeaderCell>
+                ))}
+              </HeaderRow>
+            </SimpleTable.Head>
+          </HeaderTable>
+        </Container>
       }
       onChange={selected => {
         const threadIndex = threads.findIndex(th => th.id === selected.value);
@@ -222,50 +200,41 @@ function ThreadSelector({threads, event, exception, activeThread, onChange}: Pro
               0,
           });
           onChange(thread);
-          setCurrentThread(thread);
         }
       }}
     />
   );
 }
 
-export default ThreadSelector;
-
 const ThreadName = styled('div')`
   display: flex;
-  gap: ${space(0.5)};
-  font-weight: ${p => p.theme.fontWeightBold};
+  gap: ${p => p.theme.space.xs};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
 `;
 
 const ActiveThreadName = styled('span')`
-  font-weight: ${p => p.theme.fontWeightNormal};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
   max-width: 200px;
-  ${p => p.theme.overflowEllipsis};
+  display: block;
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 `;
 
-const StyledGrid = styled(ThreadSelectorGrid)`
-  padding-left: 36px;
-  padding-right: 20px;
-  color: ${p => p.theme.subText};
-  font-weight: ${p => p.theme.fontWeightBold};
-  border-bottom: 1px solid ${p => p.theme.border};
-  margin-bottom: ${space(0.5)};
+const HeaderTable = styled(SimpleTable)`
+  padding: 0 calc(${p => p.theme.space.xs} + ${p => p.theme.space.sm}) 0
+    calc(
+      ${p => p.theme.space.xs} + ${p => p.theme.space.md} + ${p => p.theme.space['2xl']} +
+        ${p => p.theme.space.xs}
+    );
+  scrollbar-gutter: stable;
+  background: ${p => p.theme.tokens.background.secondary};
+  border-width: 1px 0;
+  border-radius: 0;
 `;
 
-const SortableThreadSelectorGridCell = styled(ThreadSelectorGridCell)`
-  margin-bottom: ${space(0.5)};
-  cursor: pointer;
-  user-select: none;
-  border-radius: ${p => p.theme.borderRadius};
-  &:hover {
-    background-color: ${p => p.theme.backgroundSecondary};
-  }
-`;
-
-const HeaderText = styled(Flex)`
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: ${space(0.5)};
-  padding: 0 ${space(0.5)};
+const HeaderRow = styled(SimpleTable.HeaderRow)`
+  border-bottom: none;
+  border-radius: 0;
 `;

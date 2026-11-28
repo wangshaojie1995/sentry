@@ -1,34 +1,28 @@
-import type {ReactNode} from 'react';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {act, renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
+import {act, renderHookWithProviders, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
-import useProjects from 'sentry/utils/useProjects';
-import {OrganizationContext} from 'sentry/views/organizationContext';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+
+import {useProjects} from './useProjects';
 
 const org = OrganizationFixture();
-function TestContext({children}: {children?: ReactNode}) {
-  return (
-    <OrganizationContext.Provider value={org}>{children}</OrganizationContext.Provider>
-  );
-}
 
-describe('useProjects', function () {
+describe('useProjects', () => {
   const mockProjects = [ProjectFixture()];
 
-  it('provides projects from the team store', function () {
-    act(() => void ProjectsStore.loadInitialData(mockProjects));
+  it('provides projects from the team store', () => {
+    act(() => ProjectsStore.loadInitialData(mockProjects));
 
-    const {result} = renderHook(useProjects, {wrapper: TestContext});
+    const {result} = renderHookWithProviders(useProjects, {organization: org});
     const {projects} = result.current;
 
     expect(projects).toEqual(mockProjects);
   });
 
-  it('loads more projects when using onSearch', async function () {
-    act(() => void ProjectsStore.loadInitialData(mockProjects));
+  it('loads more projects when using onSearch', async () => {
+    act(() => ProjectsStore.loadInitialData(mockProjects));
 
     const newProject3 = ProjectFixture({id: '3', slug: 'test-project3'});
     const newProject4 = ProjectFixture({id: '4', slug: 'test-project4'});
@@ -39,9 +33,7 @@ describe('useProjects', function () {
       body: [newProject3, newProject4],
     });
 
-    const {result} = renderHook(useProjects, {
-      wrapper: TestContext,
-    });
+    const {result} = renderHookWithProviders(useProjects, {organization: org});
     const {onSearch} = result.current;
 
     // Works with append
@@ -64,8 +56,8 @@ describe('useProjects', function () {
     expect(result.current.projects).toEqual([...mockProjects, newProject3, newProject4]);
   });
 
-  it('provides only the specified slugs', async function () {
-    act(() => void ProjectsStore.loadInitialData(mockProjects));
+  it('provides only the specified slugs', async () => {
+    act(() => ProjectsStore.loadInitialData(mockProjects));
 
     const projectFoo = ProjectFixture({id: '3', slug: 'foo'});
     const mockRequest = MockApiClient.addMockResponse({
@@ -74,9 +66,9 @@ describe('useProjects', function () {
       body: [projectFoo],
     });
 
-    const {result} = renderHook(useProjects, {
+    const {result} = renderHookWithProviders(useProjects, {
+      organization: org,
       initialProps: {slugs: ['foo']},
-      wrapper: TestContext,
     });
 
     expect(result.current.initiallyLoaded).toBe(false);
@@ -88,16 +80,50 @@ describe('useProjects', function () {
     expect(projects).toEqual(expect.arrayContaining([projectFoo]));
   });
 
-  it('only loads slugs when needed', function () {
-    act(() => void ProjectsStore.loadInitialData(mockProjects));
+  it('only loads slugs when needed', () => {
+    act(() => ProjectsStore.loadInitialData(mockProjects));
 
-    const {result} = renderHook(useProjects, {
+    const {result} = renderHookWithProviders(useProjects, {
+      organization: org,
       initialProps: {slugs: [mockProjects[0]!.slug]},
-      wrapper: TestContext,
     });
 
     const {projects, initiallyLoaded} = result.current;
     expect(initiallyLoaded).toBe(true);
     expect(projects).toEqual(expect.arrayContaining(mockProjects));
+  });
+
+  it('keeps all projects when the store loads before a slug fetch resolves', async () => {
+    act(() => ProjectsStore.reset());
+
+    const target = ProjectFixture({id: '1', slug: 'target'});
+    const allProjects = [
+      target,
+      ProjectFixture({id: '2', slug: 'other-a'}),
+      ProjectFixture({id: '3', slug: 'other-b'}),
+    ];
+
+    let resolveSlugFetch!: () => void;
+    const slugFetchDone = new Promise<void>(r => (resolveSlugFetch = r));
+    const slugRequest = MockApiClient.addMockResponse({
+      url: `/organizations/${org.slug}/projects/`,
+      body: [target],
+      asyncDelay: slugFetchDone,
+    });
+
+    renderHookWithProviders(useProjects, {
+      organization: org,
+      initialProps: {slugs: ['target']},
+    });
+    expect(slugRequest).toHaveBeenCalled();
+
+    act(() => ProjectsStore.loadInitialData(allProjects));
+
+    await act(async () => {
+      resolveSlugFetch();
+      await slugFetchDone;
+    });
+
+    await waitFor(() => expect(ProjectsStore.getState().projects).toHaveLength(3));
   });
 });

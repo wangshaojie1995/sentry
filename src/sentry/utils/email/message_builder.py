@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import logging
-import os
-import time
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from functools import partial
 from operator import attrgetter
-from random import randrange
 from typing import Any
 
 import lxml.html
 import toronado
+from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
+from django.core.mail.message import make_msgid
 from django.utils.encoding import force_str
 
 from sentry import options
@@ -29,6 +28,7 @@ from sentry.web.helpers import render_to_string
 from .address import get_from_email_domain
 from .list_resolver import ListResolver
 from .manager import get_email_addresses
+from .sanitize import strip_control_chars
 from .send import send_messages
 
 logger = logging.getLogger("sentry.mail")
@@ -40,30 +40,11 @@ default_list_type_handlers: Mapping[type[Model], Callable[[Model], Iterable[str]
 }
 
 make_listid_from_instance = ListResolver(
-    options.get("mail.list-namespace"), default_list_type_handlers
+    settings.SENTRY_MAIL_LIST_NAMESPACE, default_list_type_handlers
 )
 
 # The maximum amount of recipients to display in human format.
 MAX_RECIPIENTS = 5
-
-
-# Slightly modified version of Django's `django.core.mail.message:make_msgid`
-# because we need to override the domain. If we ever upgrade to django 1.8, we
-# can/should replace this.
-def make_msgid(domain: str) -> str:
-    """Returns a string suitable for RFC 2822 compliant Message-ID, e.g:
-    <20020201195627.33539.96671@nightshade.la.mastaler.com>
-    Optional idstring if given is a string used to strengthen the
-    uniqueness of the message id.  Optional domain if given provides the
-    portion of the message id after the '@'.  It defaults to the locally
-    defined hostname.
-    """
-    timeval = time.time()
-    utcdate = time.strftime("%Y%m%d%H%M%S", time.gmtime(timeval))
-    pid = os.getpid()
-    randint = randrange(100000)
-    msgid = f"<{utcdate}.{pid}.{randint}@{domain}>"
-    return msgid
 
 
 def inline_css(value: str) -> str:
@@ -71,8 +52,31 @@ def inline_css(value: str) -> str:
     toronado.inline(tree)
     # CSS media query support is inconsistent when the DOCTYPE declaration is
     # missing, so we force it to HTML5 here.
-    html = lxml.html.tostring(tree, doctype="<!DOCTYPE html>", encoding=None).decode("utf-8")
-    return html
+    html = lxml.html.tostring(tree, doctype="<!DOCTYPE html>", encoding=None)
+    return html.decode("utf-8")
+
+
+def message_to_dict(message: EmailMultiAlternatives) -> dict[str, Any]:
+    return {
+        "subject": message.subject,
+        "body": message.body,
+        "from_email": message.from_email,
+        "to": message.to,
+        "cc": message.cc,
+        "bcc": message.bcc,
+        "attachments": message.attachments,
+        "headers": message.extra_headers,
+        "reply_to": message.reply_to,
+        "alternatives": [
+            # Django 5.2 uses a class for alternatives. Previously it was a tuple
+            [msg[0], msg[1]]
+            for msg in message.alternatives
+        ],
+    }
+
+
+def message_from_dict(raw: dict[str, Any]) -> EmailMultiAlternatives:
+    return EmailMultiAlternatives(**raw)
 
 
 class MessageBuilder:
@@ -149,18 +153,17 @@ class MessageBuilder:
     ) -> EmailMultiAlternatives:
         headers = {**self.headers}
 
-        if options.get("mail.enable-replies") and "X-Sentry-Reply-To" in headers:
+        if settings.SENTRY_MAIL_ENABLE_REPLIES and "X-Sentry-Reply-To" in headers:
             reply_to = headers["X-Sentry-Reply-To"]
         else:
             reply_to = set(reply_to or ())
-            reply_to.discard(to)
             reply_to = ", ".join(reply_to)
 
         if reply_to:
             headers.setdefault("Reply-To", reply_to)
 
         # Every message sent needs a unique message id
-        message_id = make_msgid(get_from_email_domain())
+        message_id = make_msgid(domain=get_from_email_domain())
         headers.setdefault("Message-Id", message_id)
 
         subject = force_str(self.subject)
@@ -168,20 +171,33 @@ class MessageBuilder:
         reference = self.reference
         if isinstance(reference, Activity):
             reference = reference.group
-            subject = f"Re: {subject}"
+            if reference is not None:
+                subject = f"Re: {subject}"
 
         if isinstance(reference, Group):
-            thread, created = GroupEmailThread.objects.get_or_create(
-                email=to,
-                group=reference,
-                defaults={"project": reference.project, "msgid": message_id},
-            )
-            if not created:
-                headers.setdefault("In-Reply-To", thread.msgid)
-                headers.setdefault("References", thread.msgid)
+            if GroupEmailThread.can_track_email(to):
+                thread, created = GroupEmailThread.objects.get_or_create(
+                    email=to,
+                    group=reference,
+                    defaults={"project": reference.project, "msgid": message_id},
+                )
+                if not created:
+                    headers.setdefault("In-Reply-To", thread.msgid)
+                    headers.setdefault("References", thread.msgid)
+            else:
+                # Email is too long for GroupEmailThread.email; send without threading.
+                metrics.incr(
+                    "mail.group_email_thread.skipped_long_email",
+                    tags={"source": "message_builder"},
+                    sample_rate=1.0,
+                )
+                logger.warning(
+                    "mail.group_email_thread.skipped_long_email",
+                    extra={"group_id": reference.id, "email_length": len(to)},
+                )
 
         msg = EmailMultiAlternatives(
-            subject=subject.splitlines()[0],
+            subject=strip_control_chars(subject.splitlines()[0]),
             body=self.__render_text_body(),
             from_email=self.from_email,
             to=(to,),
@@ -199,13 +215,14 @@ class MessageBuilder:
     def get_built_messages(
         self,
         to: Iterable[str] | None = None,
+        reply_to: Iterable[str] | None = None,
         cc: Sequence[str] | None = None,
         bcc: Sequence[str] | None = None,
     ) -> Sequence[EmailMultiAlternatives]:
         send_to = set(to or ())
         send_to.update(self._send_to)
         results = [
-            self.build(to=email, reply_to=send_to, cc=cc, bcc=bcc) for email in send_to if email
+            self.build(to=email, reply_to=reply_to, cc=cc, bcc=bcc) for email in send_to if email
         ]
         if not results:
             logger.debug("Did not build any messages, no users to send to.")
@@ -232,13 +249,14 @@ class MessageBuilder:
     def send_async(
         self,
         to: Iterable[str] | None = None,
+        reply_to: Iterable[str] | None = None,
         cc: Sequence[str] | None = None,
         bcc: Sequence[str] | None = None,
     ) -> None:
         from sentry.tasks.email import send_email, send_email_control
 
-        fmt = options.get("system.logging-format")
-        messages = self.get_built_messages(to, cc=cc, bcc=bcc)
+        fmt = settings.SENTRY_LOGGING_FORMAT
+        messages = self.get_built_messages(to, reply_to, cc=cc, bcc=bcc)
         extra: MutableMapping[str, str | tuple[str]] = {"message_type": self.type}
         loggable = [v for k, v in self.context.items() if hasattr(v, "id")]
         for context in loggable:
@@ -249,7 +267,7 @@ class MessageBuilder:
             send_email_task = send_email.delay
             if SiloMode.get_current_mode() == SiloMode.CONTROL:
                 send_email_task = send_email_control.delay
-            safe_execute(send_email_task, message=message)
+            safe_execute(send_email_task, message=message_to_dict(message))
             extra["message_id"] = message.extra_headers["Message-Id"]
             metrics.incr("email.queued", instance=self.type, skip_internal=False)
             if fmt == LoggingFormat.HUMAN:

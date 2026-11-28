@@ -1,37 +1,50 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from rest_framework import serializers
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from sentry import features
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.organization import (
     OrganizationEndpoint,
     OrganizationFlagWebHookSigningSecretPermission,
 )
 from sentry.api.paginator import OffsetPaginator
 from sentry.api.serializers import Serializer, register, serialize
+from sentry.auth.principal import acting_user_id, is_acting_user
 from sentry.flags.models import FlagWebHookSigningSecretModel
 from sentry.models.organization import Organization
+
+if TYPE_CHECKING:
+    from django.contrib.auth.models import AnonymousUser
+
+    from sentry.users.models.user import User
+    from sentry.users.services.user import RpcUser
 
 
 class FlagWebhookSigningSecretResponse(TypedDict):
     createdAt: str
-    createdBy: int
+    createdBy: int | None
     id: int
     provider: str
     secret: str
 
 
 @register(FlagWebHookSigningSecretModel)
-class FlagWebhookSigningSecretSerializer(Serializer):
-    def serialize(self, obj, attrs, user, **kwargs) -> FlagWebhookSigningSecretResponse:
+class FlagWebhookSigningSecretSerializer(Serializer[FlagWebhookSigningSecretResponse]):
+    def serialize(
+        self,
+        obj: FlagWebHookSigningSecretModel,
+        attrs: Mapping[str, Any],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: object,
+    ) -> FlagWebhookSigningSecretResponse:
         return {
             "createdAt": obj.date_added.isoformat(),
             "createdBy": obj.created_by,
@@ -43,12 +56,25 @@ class FlagWebhookSigningSecretSerializer(Serializer):
 
 class FlagWebhookSigningSecretValidator(serializers.Serializer):
     provider = serializers.ChoiceField(
-        choices=["launchdarkly", "generic", "unleash"], required=True
+        choices=["launchdarkly", "generic", "unleash", "statsig"], required=True
     )
-    secret = serializers.CharField(required=True, max_length=32, min_length=32)
+    secret = serializers.CharField(required=True)
+
+    def validate_secret(self, value: str) -> str:
+        if self.initial_data.get("provider") == "statsig":
+            if not value.startswith("webhook-"):
+                raise serializers.ValidationError(
+                    "Ensure this field is of the format webhook-<hash>"
+                )
+            return serializers.CharField(min_length=32, max_length=64).run_validation(value)
+
+        if self.initial_data.get("provider") == "generic":
+            return serializers.CharField(min_length=10, max_length=64).run_validation(value)
+
+        return serializers.CharField(min_length=32, max_length=32).run_validation(value)
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class OrganizationFlagsWebHookSigningSecretsEndpoint(OrganizationEndpoint):
     owner = ApiOwner.REPLAY
     permission_classes = (OrganizationFlagWebHookSigningSecretPermission,)
@@ -58,11 +84,6 @@ class OrganizationFlagsWebHookSigningSecretsEndpoint(OrganizationEndpoint):
     }
 
     def get(self, request: Request, organization: Organization) -> Response:
-        if not features.has(
-            "organizations:feature-flag-audit-log", organization, actor=request.user
-        ):
-            return Response("Not enabled.", status=404)
-
         return self.paginate(
             request=request,
             queryset=FlagWebHookSigningSecretModel.objects.filter(organization_id=organization.id),
@@ -74,11 +95,6 @@ class OrganizationFlagsWebHookSigningSecretsEndpoint(OrganizationEndpoint):
         )
 
     def post(self, request: Request, organization: Organization) -> Response:
-        if not features.has(
-            "organizations:feature-flag-audit-log", organization, actor=request.user
-        ):
-            return Response("Not enabled.", status=404)
-
         validator = FlagWebhookSigningSecretValidator(data=request.data)
         if not validator.is_valid():
             return self.respond(validator.errors, status=400)
@@ -93,17 +109,17 @@ class OrganizationFlagsWebHookSigningSecretsEndpoint(OrganizationEndpoint):
                 organization_id=organization.id
             ).get(provider=validator.validated_data["provider"])
             # allow update access if the user created the secret
-            is_creator = request.user.id == secret.created_by
+            is_creator = is_acting_user(request.user, secret.created_by)
         except FlagWebHookSigningSecretModel.DoesNotExist:
             # anyone can post a new secret
             is_creator = True
 
         if is_creator or has_permission:
-            FlagWebHookSigningSecretModel.objects.create_or_update(
+            FlagWebHookSigningSecretModel.objects.update_or_create(
                 organization=organization,
                 provider=validator.validated_data["provider"],
-                values={
-                    "created_by": request.user.id,
+                defaults={
+                    "created_by": acting_user_id(request.user),
                     "date_added": datetime.now(tz=timezone.utc),
                     "provider": validator.validated_data["provider"],
                     "secret": validator.validated_data["secret"],
@@ -117,7 +133,7 @@ class OrganizationFlagsWebHookSigningSecretsEndpoint(OrganizationEndpoint):
             )
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class OrganizationFlagsWebHookSigningSecretEndpoint(OrganizationEndpoint):
     owner = ApiOwner.REPLAY
     permission_classes = (OrganizationFlagWebHookSigningSecretPermission,)
@@ -126,11 +142,6 @@ class OrganizationFlagsWebHookSigningSecretEndpoint(OrganizationEndpoint):
     def delete(
         self, request: Request, organization: Organization, signing_secret_id: str
     ) -> Response:
-        if not features.has(
-            "organizations:feature-flag-audit-log", organization, actor=request.user
-        ):
-            return Response("Not enabled.", status=404)
-
         try:
             model = FlagWebHookSigningSecretModel.objects.filter(
                 organization_id=organization.id

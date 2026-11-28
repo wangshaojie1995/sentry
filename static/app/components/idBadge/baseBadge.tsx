@@ -1,14 +1,22 @@
 import {memo} from 'react';
 import styled from '@emotion/styled';
 
-import Avatar from 'sentry/components/avatar';
-import {space, type ValidSize} from 'sentry/styles/space';
+import {
+  ActorAvatar,
+  OrganizationAvatar,
+  ProjectAvatar,
+  TeamAvatar,
+  UserAvatar,
+} from '@sentry/scraps/avatar';
+import {Flex, type FlexProps} from '@sentry/scraps/layout';
+import type {SpaceSize} from '@sentry/scraps/theme';
+
 import type {Actor} from 'sentry/types/core';
-import type {Organization, Team} from 'sentry/types/organization';
+import type {OrganizationSummary, Team} from 'sentry/types/organization';
 import type {AvatarProject} from 'sentry/types/project';
 import type {AvatarUser} from 'sentry/types/user';
 
-export interface BaseBadgeProps {
+export interface BaseBadgeProps extends FlexProps {
   avatarProps?: Record<string, any>;
   avatarSize?: number;
   className?: string;
@@ -22,63 +30,96 @@ export interface BaseBadgeProps {
 interface AllBaseBadgeProps extends BaseBadgeProps {
   displayName: React.ReactNode;
   actor?: Actor;
-  organization?: Organization;
+  organization?: OrganizationSummary;
   project?: AvatarProject;
   team?: Team;
   user?: AvatarUser;
 }
 
-export const BaseBadge = memo(
-  ({
-    displayName,
-    hideName = false,
-    hideAvatar = false,
-    avatarProps = {},
-    avatarSize = 24,
-    description,
-    onClick,
-    team,
-    user,
-    organization,
-    project,
-    actor,
-    className,
-  }: AllBaseBadgeProps) => {
-    // Space items appropriatley depending on avatar size
-    const wrapperGap: ValidSize = avatarSize <= 14 ? 0.5 : avatarSize <= 20 ? 0.75 : 1;
+export const BaseBadge = memo(function BaseBadgeComponent({
+  displayName,
+  hideName = false,
+  hideAvatar = false,
+  avatarProps = {},
+  avatarSize = 24,
+  description,
+  onClick,
+  team,
+  user,
+  organization,
+  project,
+  actor,
+  className,
+  ...flexProps
+}: AllBaseBadgeProps) {
+  // Space items appropriately depending on avatar size
+  const wrapperGap: SpaceSize = avatarSize <= 14 ? 'xs' : avatarSize <= 20 ? 'sm' : 'md';
 
-    return (
-      <Wrapper className={className} style={{gap: space(wrapperGap)}} onClick={onClick}>
-        {!hideAvatar && (
-          <Avatar
-            {...avatarProps}
-            size={avatarSize}
-            team={team}
-            user={user}
-            organization={organization}
-            project={project}
-            actor={actor}
-          />
-        )}
+  return (
+    <Flex
+      {...flexProps}
+      align="center"
+      gap={wrapperGap}
+      flexShrink={0}
+      className={className}
+      onClick={onClick}
+    >
+      {!hideAvatar && (
+        <EntityAvatarType
+          team={team}
+          user={user}
+          organization={organization}
+          project={project}
+          actor={actor}
+          avatarProps={{...avatarProps, size: avatarSize}}
+        />
+      )}
 
-        {(!hideName || !!description) && (
-          <DisplayNameAndDescription>
-            {!hideName && (
-              <DisplayName data-test-id="badge-display-name">{displayName}</DisplayName>
-            )}
-            {!!description && <Description>{description}</Description>}
-          </DisplayNameAndDescription>
-        )}
-      </Wrapper>
-    );
+      {(!hideName || !!description) && (
+        <DisplayNameAndDescription>
+          {!hideName && (
+            <DisplayName data-test-id="badge-display-name">{displayName}</DisplayName>
+          )}
+          {!!description && <Description>{description}</Description>}
+        </DisplayNameAndDescription>
+      )}
+    </Flex>
+  );
+});
+
+function EntityAvatarType({
+  user,
+  team,
+  organization,
+  project,
+  actor,
+  avatarProps,
+}: Pick<
+  AllBaseBadgeProps,
+  'user' | 'team' | 'organization' | 'project' | 'actor' | 'avatarProps'
+>) {
+  if (user) {
+    return <UserAvatar user={user} {...avatarProps} />;
   }
-);
 
-const Wrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-`;
+  if (team) {
+    return <TeamAvatar team={team} {...avatarProps} />;
+  }
+
+  if (organization) {
+    return <OrganizationAvatar organization={organization} {...avatarProps} />;
+  }
+
+  if (project) {
+    return <ProjectAvatar project={project} {...avatarProps} />;
+  }
+
+  if (actor) {
+    return <ActorAvatar actor={actor} {...avatarProps} />;
+  }
+
+  return null;
+}
 
 const DisplayNameAndDescription = styled('div')`
   display: flex;
@@ -95,8 +136,12 @@ const DisplayName = styled('span')`
 
 const Description = styled('div')`
   font-size: 0.875em;
-  margin-top: ${space(0.25)};
-  color: ${p => p.theme.gray300};
+  margin-top: ${p => p.theme.space['2xs']};
+  color: ${p => p.theme.tokens.content.secondary};
   line-height: 14px;
-  ${p => p.theme.overflowEllipsis};
+  display: block;
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 `;

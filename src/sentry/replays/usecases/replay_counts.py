@@ -4,14 +4,19 @@ import dataclasses
 import uuid
 from collections import defaultdict
 from collections.abc import Generator, Sequence
-from typing import Any
+from typing import Any, Literal, Protocol, overload
 
-from sentry.api.event_search import ParenExpression, SearchFilter, parse_search_query
+from rest_framework.exceptions import ParseError
+
+from sentry.api.event_search import ParenExpression, QueryToken, SearchFilter, parse_search_query
 from sentry.models.group import Group
 from sentry.replays.query import query_replays_count
-from sentry.search.events.types import SnubaParams
-from sentry.snuba import discover, issue_platform
+from sentry.search.eap.types import SearchResolverConfig, SupportedTraceItemType
+from sentry.search.events.types import EventsResponse, SnubaParams
+from sentry.snuba import discover, errors, issue_platform, transactions
 from sentry.snuba.dataset import Dataset
+from sentry.snuba.referrer import Referrer
+from sentry.snuba.spans_rpc import Spans
 
 MAX_REPLAY_COUNT = 51
 MAX_VALS_PROVIDED = {
@@ -23,7 +28,43 @@ MAX_VALS_PROVIDED = {
 FILTER_HAS_A_REPLAY = ' AND !replay.id:""'
 
 
-def get_replay_counts(snuba_params: SnubaParams, query, return_ids, data_source) -> dict[str, Any]:
+class _DatasetQueryFunc(Protocol):
+    def __call__(
+        self,
+        *,
+        selected_columns: list[str],
+        query: str,
+        snuba_params: SnubaParams,
+        limit: int,
+        offset: int | None,
+        functions_acl: list[str] | None,
+        referrer: str,
+    ) -> EventsResponse: ...
+
+
+_DATASET_QUERY_FUNCS: dict[Dataset, _DatasetQueryFunc] = {
+    Dataset.Discover: discover.query,
+    Dataset.Events: errors.query,
+    Dataset.Transactions: transactions.query,
+    Dataset.IssuePlatform: issue_platform.query,
+}
+
+
+@overload
+def get_replay_counts(
+    snuba_params: SnubaParams, query: str, data_source: str | Dataset, *, return_ids: Literal[True]
+) -> dict[int, list[str]]: ...
+
+
+@overload
+def get_replay_counts(
+    snuba_params: SnubaParams, query: str, data_source: str | Dataset, *, return_ids: Literal[False]
+) -> dict[int, int]: ...
+
+
+def get_replay_counts(
+    snuba_params: SnubaParams, query: str, data_source: str | Dataset, *, return_ids: bool
+) -> dict[int, list[str]] | dict[int, int]:
     """
     Queries snuba/clickhouse for replay count of each identifier (usually an issue or transaction).
     - Identifier is parsed from 'query' (select column), and 'snuba_params' is used to filter on time range + project_id
@@ -33,6 +74,12 @@ def get_replay_counts(snuba_params: SnubaParams, query, return_ids, data_source)
 
     if snuba_params.start is None or snuba_params.end is None or snuba_params.organization is None:
         raise ValueError("Must provide start and end")
+
+    if not isinstance(data_source, Dataset):
+        if data_source == SupportedTraceItemType.SPANS.value:
+            data_source = Dataset.EventsAnalyticsPlatform
+        else:
+            data_source = Dataset(data_source)
 
     replay_ids_mapping = _get_replay_id_mappings(query, snuba_params, data_source)
 
@@ -56,30 +103,27 @@ def get_replay_counts(snuba_params: SnubaParams, query, return_ids, data_source)
 
 
 def _get_replay_id_mappings(
-    query, snuba_params, data_source=Dataset.Discover
-) -> dict[str, list[str]]:
+    query: str,
+    snuba_params: SnubaParams,
+    data_source: Dataset = Dataset.Discover,
+    # XXX: the returned list depends on the query and so it could be any type :(
+) -> dict[str, list[Any]]:
     """
     Parses select_column ("identifier") from a query, then queries data_source to map replay_id -> [identifier].
     If select_column is replay_id, return an identity map of replay_id -> [replay_id].
     The keys of the returned dict are UUIDs, represented as 32 char hex strings (all '-'s stripped)
     """
-
-    if data_source == Dataset.Discover:
-        search_query_func = discover.query
-    elif data_source == Dataset.IssuePlatform:
-        search_query_func = issue_platform.query  # type: ignore[assignment]
-
     select_column, column_value = _get_select_column(query)
-    query = query + FILTER_HAS_A_REPLAY if data_source == Dataset.Discover else query
 
     if select_column == "replay_id":
-        # just return a mapping of replay_id:replay_id instead of hitting discover.
-        # parses, validates, and formats the user-provided UUID's in a query/request.
+        # just return a mapping of replay_id:replay_id instead of hitting the dataset.
         identity_map = {}
         for replay_id in column_value:
-            replay_id = uuid.UUID(
-                hex=replay_id, version=4
-            ).hex  # raises ValueError if invalid. Strips '-'
+            try:
+                # Strips '-'.
+                replay_id = uuid.UUID(hex=replay_id, version=4).hex
+            except ValueError:
+                raise ParseError("Invalid replay_id value") from None
             identity_map[replay_id] = [replay_id]
         return identity_map
 
@@ -93,8 +137,9 @@ def _get_replay_id_mappings(
     # safety check is inexpensive and bad-actors (or malfunctioning clients) could
     # provide every project_id manually.
     if select_column == "issue.id":
+        accessible_project_ids = {p.id for p in snuba_params.projects}
         groups = Group.objects.select_related("project").filter(
-            project__organization_id=snuba_params.organization.id,
+            project_id__in=accessible_project_ids,
             id__in=column_value,
         )
         snuba_params = dataclasses.replace(
@@ -104,6 +149,20 @@ def _get_replay_id_mappings(
         # Discover queries raise an error if projects is empty, so we skip Snuba in this case.
         if not snuba_params.projects:
             return {}
+
+    if data_source == Dataset.EventsAnalyticsPlatform:
+        if len(column_value) != 1:
+            raise ParseError("The spans data source only supports a single value")
+        return _query_eap_spans_for_replay_ids(
+            query + FILTER_HAS_A_REPLAY, snuba_params, column_value[0]
+        )
+
+    if data_source not in _DATASET_QUERY_FUNCS:
+        raise ValueError("Invalid data source")
+    search_query_func = _DATASET_QUERY_FUNCS[data_source]
+
+    if data_source != Dataset.IssuePlatform:
+        query = query + FILTER_HAS_A_REPLAY
 
     results = search_query_func(
         snuba_params=snuba_params,
@@ -128,11 +187,39 @@ def _get_replay_id_mappings(
     return replay_id_to_issue_map
 
 
-def _get_counts(replay_results: Any, replay_ids_mapping: dict[str, list[str]]) -> dict[str, int]:
+def _query_eap_spans_for_replay_ids(
+    query: str,
+    snuba_params: SnubaParams,
+    identifier: Any,
+) -> dict[str, list[Any]]:
+    """Query EAP spans for unique replay IDs matching the given identifier."""
+    result = Spans.run_table_query(
+        params=snuba_params,
+        query_string=query,
+        selected_columns=["replay.id"],
+        orderby=None,
+        offset=0,
+        # In buffer mode we'll often set IDs for replays that are never sent to
+        # Sentry - load a lot of extra IDs to compensate.
+        limit=MAX_REPLAY_COUNT * 10,
+        referrer=Referrer.API_ORGANIZATION_SPAN_REPLAY_COUNT,
+        config=SearchResolverConfig(),
+    )
+
+    replay_id_to_identifier_map = defaultdict(list)
+    replay_ids = {replay_id for row in result["data"] if (replay_id := row.get("replay.id", ""))}
+    for replay_id in replay_ids:
+        replay_id = replay_id.replace("-", "")
+        replay_id_to_identifier_map[replay_id].append(identifier)
+
+    return replay_id_to_identifier_map
+
+
+def _get_counts(replay_results: Any, replay_ids_mapping: dict[str, list[int]]) -> dict[int, int]:
     """
     Get the number of existing replays associated with each identifier (ex identifier: issue_id)
     """
-    ret: dict[str, int] = defaultdict(int)
+    ret: dict[int, int] = defaultdict(int)
     for row in replay_results["data"]:
         identifiers = replay_ids_mapping[
             row["rid"]
@@ -143,13 +230,13 @@ def _get_counts(replay_results: Any, replay_ids_mapping: dict[str, list[str]]) -
 
 
 def _get_replay_ids(
-    replay_results: Any, replay_ids_mapping: dict[str, list[str]]
-) -> dict[str, list[str]]:
+    replay_results: Any, replay_ids_mapping: dict[str, list[int]]
+) -> dict[int, list[str]]:
     """
     Get replay ids associated with each identifier (identifier -> [replay_id]) (ex identifier: issue_id)
     Can think of it as the inverse of _get_replay_id_mappings, excluding the replay_ids that don't exist
     """
-    ret: dict[str, list[str]] = defaultdict(list)
+    ret: dict[int, list[str]] = defaultdict(list)
     for row in replay_results["data"]:
         identifiers = replay_ids_mapping[row["rid"]]
         for identifier in identifiers:
@@ -163,24 +250,24 @@ def _get_select_column(query: str) -> tuple[str, Sequence[Any]]:
 
     select_column_conditions = list(extract_columns_recursive(parsed_query))
     if len(select_column_conditions) > 1:
-        raise ValueError("Must provide only one of: issue.id, transaction, replay_id")
+        raise ParseError("Must provide only one of: issue.id, transaction, replay_id")
     elif len(select_column_conditions) == 0:
-        raise ValueError("Must provide at least one issue.id, transaction, or replay_id")
+        raise ParseError("Must provide at least one issue.id, transaction, or replay_id")
 
     condition = select_column_conditions[0]
 
     if not isinstance(condition.value.raw_value, Sequence) or isinstance(
         condition.value.raw_value, str
     ):
-        raise ValueError("Condition value must be a list of strings")
+        raise ParseError("Condition value must be a list of strings")
 
     if len(condition.value.raw_value) > MAX_VALS_PROVIDED[condition.key.name]:
-        raise ValueError("Too many values provided")
+        raise ParseError("Too many values provided")
 
     return condition.key.name, condition.value.raw_value
 
 
-def extract_columns_recursive(query: list[Any]) -> Generator[SearchFilter]:
+def extract_columns_recursive(query: Sequence[QueryToken]) -> Generator[SearchFilter]:
     for condition in query:
         if isinstance(condition, SearchFilter):
             if condition.key.name in ("issue.id", "transaction", "replay_id"):

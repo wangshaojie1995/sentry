@@ -1,6 +1,8 @@
 export enum MessageType {
   SUCCESS = 'success',
   ERROR = 'error',
+  WARNING = 'warning',
+  INFO = 'info',
 }
 
 export type TempestCredentials = {
@@ -11,6 +13,7 @@ export type TempestCredentials = {
   dateAdded: string;
   dateUpdated: string;
   id: number;
+  latestFetchedItemId: string;
   message: string;
-  messageType: MessageType;
+  messageType: MessageType | null;
 };

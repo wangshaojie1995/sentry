@@ -5,10 +5,9 @@ from uuid import uuid4
 
 import orjson
 import requests
-import sentry_sdk
 from django.conf import settings
+from sentry_sdk import traces
 
-from sentry import options
 from sentry.exceptions import InvalidConfiguration
 from sentry.models.file import get_storage
 from sentry.utils.http import absolute_uri
@@ -27,12 +26,12 @@ class Chartcuterie(ChartRenderer):
 
     @property
     def service_url(self) -> str | None:
-        return options.get("chart-rendering.chartcuterie", {}).get("url")
+        return settings.SENTRY_CHART_RENDERING_CHARTCUTERIE.get("url")
 
     @property
-    def storage_options(self):
-        backend = options.get("chart-rendering.storage.backend")
-        opts = options.get("chart-rendering.storage.options")
+    def storage_options(self) -> dict[str, Any] | None:
+        backend = settings.SENTRY_CHART_RENDERING_STORAGE_BACKEND
+        opts = settings.SENTRY_CHART_RENDERING_STORAGE_OPTIONS
 
         # No custom storage driver configured, let get_storage fallback to default
         if not backend:
@@ -65,11 +64,10 @@ class Chartcuterie(ChartRenderer):
         if size:
             payload.update(size)
 
-        with sentry_sdk.start_span(
-            op="charts.chartcuterie.generate_chart",
+        with traces.start_span(
             name=type(self).__name__,
+            attributes={"sentry.op": "charts.chartcuterie.generate_chart"},
         ):
-
             # Using sentry json formatter to handle datetime objects
             assert self.service_url is not None
             resp = requests.post(
@@ -80,7 +78,7 @@ class Chartcuterie(ChartRenderer):
 
             if resp.status_code == 503 and settings.DEBUG:
                 logger.info(
-                    "You may need to build the chartcuterie config using `yarn build-chartcuterie-config`"
+                    "You may need to build the chartcuterie config using `pnpm build-chartcuterie-config`"
                 )
 
             if resp.status_code != 200:
@@ -88,9 +86,9 @@ class Chartcuterie(ChartRenderer):
 
         file_name = f"{request_id}.png"
 
-        with sentry_sdk.start_span(
-            op="charts.chartcuterie.upload",
+        with traces.start_span(
             name=type(self).__name__,
+            attributes={"sentry.op": "charts.chartcuterie.upload"},
         ):
             storage = get_storage(self.storage_options)
             storage.save(file_name, BytesIO(resp.content))

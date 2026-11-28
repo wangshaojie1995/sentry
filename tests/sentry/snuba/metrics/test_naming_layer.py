@@ -13,11 +13,12 @@ from sentry.snuba.metrics.naming_layer.public import PUBLIC_NAME_REGEX
         "session.all",
         "session.abnormal",
         "session.crashed",
-        "session.crash_free_user_rate" "foo.bar.bar",
+        "session.unhandled",
+        "session.crash_free_user_ratefoo.bar.bar",
         "foo_bar.bar",
     ],
 )
-def test_valid_public_name_regex(name):
+def test_valid_public_name_regex(name: str) -> None:
     matches = re.compile(rf"^{PUBLIC_NAME_REGEX}$").match(name)
     assert matches
     assert matches[0] == name
@@ -32,11 +33,12 @@ def test_valid_public_name_regex(name):
         "..crashed",
         "e:sessions/error.preaggr@none",
         "e:sessions/crashed_abnormal@none",
+        "e:sessions/unhandled@none",
         "e:sessions/user.crashed_abnormal@none",
         "session.09_crashed",
     ],
 )
-def test_invalid_public_name_regex(name):
+def test_invalid_public_name_regex(name: str) -> None:
     assert re.compile(rf"^{PUBLIC_NAME_REGEX}$").match(name) is None
 
 
@@ -67,18 +69,11 @@ def test_invalid_public_name_regex(name):
             "d:transactions/measurements.disk_io@byte/second",
             ParsedMRI("d", "transactions", "measurements.disk_io", "byte/second"),
         ),
-        (
-            "c:custom/http.client.open_connections@{connection}",
-            ParsedMRI("c", "custom", "http.client.open_connections", "{connection}"),
-        ),
-        (
-            "c:custom/http.client.active_requests@{request}",
-            ParsedMRI("c", "custom", "http.client.active_requests", "{request}"),
-        ),
     ],
 )
-def test_parse_mri_with_valid_mri(name, expected):
+def test_parse_mri_with_valid_mri(name: str, expected: ParsedMRI) -> None:
     parsed_mri = parse_mri(name)
+    assert parsed_mri is not None
     assert parsed_mri == expected
     assert parsed_mri.mri_string == name
 
@@ -95,7 +90,7 @@ def test_parse_mri_with_valid_mri(name, expected):
         ":/@",
     ],
 )
-def test_parse_mri_with_invalid_mri(name):
+def test_parse_mri_with_invalid_mri(name: str) -> None:
     parsed_mri = parse_mri(name)
     assert parsed_mri is None
 
@@ -105,7 +100,7 @@ def test_parse_mri_with_invalid_mri(name):
     [
         (
             ParsedMRI("d", "transactions", "measurements.stall_longest_time", "millisecond"),
-            False,
+            True,
         ),
         (
             ParsedMRI("d", "transactions", "breakdowns.span_ops.ops.http", "millisecond"),
@@ -121,5 +116,5 @@ def test_parse_mri_with_invalid_mri(name):
         ),
     ],
 )
-def test_is_custom_measurement(parsed_mri, expected):
+def test_is_custom_measurement(parsed_mri: ParsedMRI, expected: bool) -> None:
     assert is_custom_measurement(parsed_mri) == expected

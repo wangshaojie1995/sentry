@@ -5,8 +5,13 @@ from collections.abc import Mapping, Sequence
 
 import requests
 from django.http import HttpRequest
-from jwt import ExpiredSignatureError, InvalidSignatureError
-from rest_framework.request import Request
+from jwt import (
+    DecodeError,
+    ExpiredSignatureError,
+    InvalidAlgorithmError,
+    InvalidSignatureError,
+    MissingRequiredClaimError,
+)
 
 from sentry.integrations.models.integration import Integration
 from sentry.integrations.services.integration.model import RpcIntegration
@@ -15,8 +20,14 @@ from sentry.silo.base import control_silo_function
 from sentry.utils import jwt
 from sentry.utils.http import absolute_uri, percent_encode
 
+INSTALL_KEY_FETCH_TIMEOUT = 10
+
 
 class AtlassianConnectValidationError(Exception):
+    pass
+
+
+class AtlassianConnectTokenExpiredError(AtlassianConnectValidationError):
     pass
 
 
@@ -37,7 +48,7 @@ def get_query_hash(
             if isinstance(v, str):
                 param_val = percent_encode(v)
             else:
-                param_val = ",".join(percent_encode(val) for val in v)
+                param_val = ",".join(percent_encode(val) for val in sorted(v))
             sorted_query.append(f"{percent_encode(k)}={param_val}")
 
     query_string = "{}&{}&{}".format(method, uri, "&".join(sorted_query))
@@ -51,6 +62,9 @@ def get_token(request: HttpRequest) -> str:
         return auth_header.split(" ", 1)[1]
     except (KeyError, IndexError):
         raise AtlassianConnectValidationError("Missing/Invalid authorization header")
+
+
+EXPECTED_ALG_FORMAT = "HS256"
 
 
 def get_integration_from_jwt(
@@ -67,8 +81,11 @@ def get_integration_from_jwt(
         raise AtlassianConnectValidationError("No token parameter")
     # Decode the JWT token, without verification. This gives
     # you a header JSON object, a claims JSON object, and a signature.
-    claims = jwt.peek_claims(token)
-    headers = jwt.peek_header(token)
+    try:
+        claims = jwt.peek_claims(token)
+        headers = jwt.peek_header(token)
+    except DecodeError as e:
+        raise AtlassianConnectValidationError("Malformed token") from e
 
     # Extract the issuer ('iss') claim from the decoded, unverified
     # claims object. This is the clientKey for the tenant - an identifier
@@ -84,19 +101,36 @@ def get_integration_from_jwt(
     # audience to the JWT validation that is require to match.  Bitbucket does give us an
     # audience claim however, so disable verification of this.
     key_id = headers.get("kid")
+    alg = headers.get("alg")
+
+    # Reject JWTs that specify an algorithm other than HS256 for symmetric validation.
+    # This prevents algorithm confusion attacks where an attacker could specify "none"
+    # or an asymmetric algorithm to bypass signature verification.
+    if not key_id and alg != EXPECTED_ALG_FORMAT:
+        raise AtlassianConnectValidationError("Invalid algorithm in JWT header")
+
+    shared_secret = integration.metadata.get("shared_secret")
+
     try:
         # We only authenticate asymmetrically (through the CDN) if the event provides a key ID
         # in its JWT headers. This should only appear for install/uninstall events.
-
-        decoded_claims = (
-            authenticate_asymmetric_jwt(token, key_id)
-            if key_id
-            else jwt.decode(token, integration.metadata["shared_secret"], audience=False)
-        )
+        # authenticate_asymmetric_jwt hardcodes algorithms=["RS256"], so the algorithm-confusion
+        # attack (forcing an asymmetric public key to be used as an HMAC secret) is not possible.
+        if key_id:
+            decoded_claims = authenticate_asymmetric_jwt(token, key_id)
+        elif shared_secret:
+            decoded_claims = jwt.decode(token, shared_secret, audience=False)
+        else:
+            # Forge-only integrations have no Connect secret, so no Connect JWT can name them.
+            raise AtlassianConnectValidationError("No Connect secret for this integration")
     except InvalidSignatureError as e:
         raise AtlassianConnectValidationError("Signature is invalid") from e
     except ExpiredSignatureError as e:
-        raise AtlassianConnectValidationError("Signature is expired") from e
+        raise AtlassianConnectTokenExpiredError("Signature is expired") from e
+    except InvalidAlgorithmError as e:
+        raise AtlassianConnectValidationError("Algorithm is invalid") from e
+    except MissingRequiredClaimError as e:
+        raise AtlassianConnectValidationError("Required claim is missing") from e
 
     verify_claims(decoded_claims, path, query_params, method)
 
@@ -123,18 +157,17 @@ def authenticate_asymmetric_jwt(token: str | None, key_id: str) -> dict[str, str
     """
     if token is None:
         raise AtlassianConnectValidationError("No token parameter")
-    headers = jwt.peek_header(token)
-    key_response = requests.get(f"https://connect-install-keys.atlassian.com/{key_id}")
-    public_key = key_response.content.decode("utf-8").strip()
-    decoded_claims = jwt.decode(
-        token, public_key, audience=absolute_uri(), algorithms=[headers.get("alg")]
+    key_response = requests.get(
+        f"https://connect-install-keys.atlassian.com/{key_id}", timeout=INSTALL_KEY_FETCH_TIMEOUT
     )
+    public_key = key_response.content.decode("utf-8").strip()
+    decoded_claims = jwt.decode(token, public_key, audience=absolute_uri(), algorithms=["RS256"])
     if not decoded_claims:
         raise AtlassianConnectValidationError("Unable to verify asymmetric installation JWT")
     return decoded_claims
 
 
-def get_integration_from_request(request: Request, provider: str) -> RpcIntegration:
+def get_integration_from_request(request: HttpRequest, provider: str) -> RpcIntegration:
     return get_integration_from_jwt(request.GET.get("jwt"), request.path, provider, request.GET)
 
 
@@ -152,4 +185,4 @@ def parse_integration_from_request(request: HttpRequest, provider: str) -> Integ
         query_params=request.GET,
         method=request.method if request.method else "POST",
     )
-    return Integration.objects.filter(id=rpc_integration.id).first()
+    return Integration.objects.get_or_none(id=rpc_integration.id)

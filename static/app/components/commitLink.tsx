@@ -1,15 +1,17 @@
-import {LinkButton} from 'sentry/components/button';
-import ExternalLink from 'sentry/components/links/externalLink';
-import {IconBitbucket, IconGithub, IconGitlab, IconVsts} from 'sentry/icons';
-import type {SVGIconProps} from 'sentry/icons/svgIcon';
+import {IconBitbucket} from '@sentry/icons/bitbucket';
+import {IconGithub} from '@sentry/icons/github';
+import {IconGitlab} from '@sentry/icons/gitlab';
+import type {SVGIconProps} from '@sentry/icons/svgIcon';
+import {IconVsts} from '@sentry/icons/vsts';
+
+import {LinkButton} from '@sentry/scraps/button';
+import {ExternalLink} from '@sentry/scraps/link';
+
 import {t} from 'sentry/locale';
 import type {Repository} from 'sentry/types/integrations';
 import {getShortCommitHash} from 'sentry/utils/git/getShortCommitHash';
 
-type CommitFormatterParameters = {
-  baseUrl: string;
-  commitId: string;
-};
+type CommitFormatterParameters = {baseUrl: string; commitId: string};
 
 type CommitProvider = {
   commitUrl: (opts: CommitFormatterParameters) => string;
@@ -51,7 +53,7 @@ type Props = {
   showIcon?: boolean;
 };
 
-function CommitLink({
+export function CommitLink({
   inline,
   commitId,
   repository,
@@ -83,15 +85,16 @@ function CommitLink({
   }
 
   const commitUrl =
-    repository.url &&
-    providerData.commitUrl({
-      commitId,
-      baseUrl: repository.url,
-    });
+    repository.url && providerData.commitUrl({commitId, baseUrl: repository.url});
 
   const Icon = providerData.icon;
 
-  return !inline ? (
+  return inline ? (
+    <ExternalLink href={commitUrl} onClick={onClick} className={className}>
+      {showIcon ? <Icon size="xs" /> : null}
+      {' ' + label}
+    </ExternalLink>
+  ) : (
     <LinkButton
       external
       href={commitUrl}
@@ -102,12 +105,5 @@ function CommitLink({
     >
       {label}
     </LinkButton>
-  ) : (
-    <ExternalLink href={commitUrl} onClick={onClick} className={className}>
-      {showIcon ? <Icon size="xs" /> : null}
-      {' ' + label}
-    </ExternalLink>
   );
 }
-
-export default CommitLink;

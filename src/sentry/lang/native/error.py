@@ -1,42 +1,53 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import MutableMapping
+from typing import Any, Protocol
 
 from sentry.lang.native.utils import image_name
-from sentry.models.eventerror import EventError
+from sentry.models.eventerror import EventErrorType
 
 FATAL_ERRORS = (
-    EventError.NATIVE_MISSING_DSYM,
-    EventError.NATIVE_BAD_DSYM,
-    EventError.NATIVE_SYMBOLICATOR_FAILED,
+    EventErrorType.NATIVE_MISSING_DSYM,
+    EventErrorType.NATIVE_BAD_DSYM,
+    EventErrorType.NATIVE_SYMBOLICATOR_FAILED,
 )
 
 USER_FIXABLE_ERRORS = (
-    EventError.NATIVE_MISSING_DSYM,
-    EventError.NATIVE_MISSING_OPTIONALLY_BUNDLED_DSYM,
-    EventError.NATIVE_BAD_DSYM,
+    EventErrorType.NATIVE_MISSING_DSYM,
+    EventErrorType.NATIVE_MISSING_OPTIONALLY_BUNDLED_DSYM,
+    EventErrorType.NATIVE_BAD_DSYM,
     # We tried to use a debug file for a purpose it doesn't support.
     # Currently this only happens when trying to symbolicate a
     # CLR (.NET) event with a Windows PDB file. The tracking issue
     # for supporting this is
     # https://github.com/getsentry/team-ingest/issues/550.
-    EventError.NATIVE_UNSUPPORTED_DSYM,
-    EventError.NATIVE_MISSING_SYMBOL,
-    EventError.FETCH_GENERIC_ERROR,
+    EventErrorType.NATIVE_UNSUPPORTED_DSYM,
+    EventErrorType.NATIVE_MISSING_SYMBOL,
+    EventErrorType.FETCH_GENERIC_ERROR,
     # Emitted for e.g. broken minidumps
-    EventError.NATIVE_SYMBOLICATOR_FAILED,
+    EventErrorType.NATIVE_SYMBOLICATOR_FAILED,
     # We want to let the user know when calling symbolicator failed, even
     # though it's not user fixable.
-    EventError.NATIVE_INTERNAL_FAILURE,
+    EventErrorType.NATIVE_INTERNAL_FAILURE,
 )
 
 logger = logging.getLogger(__name__)
 
 
-class SymbolicationFailed(Exception):
-    message = None
+class _NativeDebugImage(Protocol):
+    debug_id: object
+    name: str | None
+    arch: str | None
 
-    def __init__(self, message=None, type=None, obj=None):
+
+class SymbolicationFailed(Exception):
+    def __init__(
+        self,
+        message: object | None = None,
+        type: EventErrorType | None = None,
+        obj: _NativeDebugImage | None = None,
+    ) -> None:
         Exception.__init__(self)
         self.message = str(message)
         self.type = type
@@ -53,23 +64,23 @@ class SymbolicationFailed(Exception):
             self.image_arch = None
 
     @property
-    def is_user_fixable(self):
+    def is_user_fixable(self) -> bool:
         """These are errors that a user can fix themselves."""
         return self.type in USER_FIXABLE_ERRORS
 
     @property
-    def is_fatal(self):
+    def is_fatal(self) -> bool:
         """If this is true then a processing issues has to be reported."""
         return self.type in FATAL_ERRORS
 
     @property
-    def is_sdk_failure(self):
+    def is_sdk_failure(self) -> bool:
         """An error that most likely happened because of a bad SDK."""
-        return self.type == EventError.NATIVE_UNKNOWN_IMAGE
+        return self.type == EventErrorType.NATIVE_UNKNOWN_IMAGE
 
-    def get_data(self):
+    def get_data(self) -> dict[str, object]:
         """Returns the event data."""
-        rv = {"message": self.message, "type": self.type}
+        rv: dict[str, object] = {"message": self.message, "type": self.type}
         if self.image_path is not None:
             rv["image_path"] = self.image_path
         if self.image_uuid is not None:
@@ -78,7 +89,7 @@ class SymbolicationFailed(Exception):
             rv["image_arch"] = self.image_arch
         return rv
 
-    def __str__(self):
+    def __str__(self) -> str:
         rv = []
         if self.type is not None:
             rv.append("%s: " % self.type)
@@ -90,7 +101,7 @@ class SymbolicationFailed(Exception):
         return "".join(rv)
 
 
-def write_error(e, data):
+def write_error(e: SymbolicationFailed, data: MutableMapping[str, Any]) -> None:
     if e.is_user_fixable or e.is_sdk_failure:
         errors = data.setdefault("errors", [])
         errors.append(e.get_data())

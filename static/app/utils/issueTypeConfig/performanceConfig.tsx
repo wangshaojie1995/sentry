@@ -1,16 +1,14 @@
 import {t} from 'sentry/locale';
 import {IssueType} from 'sentry/types/group';
-import type {IssueCategoryConfigMapping} from 'sentry/utils/issueTypeConfig/types';
 import {Tab} from 'sentry/views/issueDetails/types';
 
-const performanceConfig: IssueCategoryConfigMapping = {
+import type {IssueCategoryConfigMapping} from './types';
+
+export const performanceConfig: IssueCategoryConfigMapping = {
   _categoryDefaults: {
     actions: {
       archiveUntilOccurrence: {enabled: true},
-      delete: {
-        enabled: false,
-        disabledReason: t('Not yet supported for performance issues'),
-      },
+      delete: {enabled: true},
       deleteAndDiscard: {
         enabled: false,
         disabledReason: t('Not yet supported for performance issues'),
@@ -29,6 +27,7 @@ const performanceConfig: IssueCategoryConfigMapping = {
       events: {enabled: true},
       openPeriods: {enabled: false},
       checkIns: {enabled: false},
+      uptimeChecks: {enabled: false},
       attachments: {enabled: false},
       userFeedback: {enabled: false},
       replays: {enabled: true},
@@ -113,7 +112,7 @@ const performanceConfig: IssueCategoryConfigMapping = {
   [IssueType.PERFORMANCE_N_PLUS_ONE_DB_QUERIES]: {
     resources: {
       description: t(
-        "N+1 queries are extraneous queries (N) caused by a single, initial query (+1). In the Span Evidence above, we've identified the parent span where the extraneous spans are located and the extraneous spans themselves. To learn more about how to fix N+1 problems, check out these resources:"
+        "N+1 queries are extraneous queries (N) caused by a single, initial query (+1). In the Span Evidence section, we've identified the parent span where the extraneous spans are located and the extraneous spans themselves. To learn more about how to fix N+1 problems, check out these resources:"
       ),
       links: [
         {
@@ -140,7 +139,7 @@ const performanceConfig: IssueCategoryConfigMapping = {
   [IssueType.PERFORMANCE_HTTP_OVERHEAD]: {
     resources: {
       description: t(
-        "HTTP/1.1 can cause overhead, with long request queue times in the browser due to max connection limits. In the Span Evidence above, we've identified the extent of the wait time and spans affected by request queueing. To learn more about how to fix HTTP Overhead, check out these resources:"
+        "HTTP/1.1 can cause overhead, with long request queue times in the browser due to max connection limits. In the Span Evidence section, we've identified the extent of the wait time and spans affected by request queueing. To learn more about how to fix HTTP Overhead, check out these resources:"
       ),
       links: [
         {
@@ -157,10 +156,7 @@ const performanceConfig: IssueCategoryConfigMapping = {
         'Large render blocking assets are a type of resource span delaying First Contentful Paint (FCP). Delaying FCP means it takes more time to initially load the page for the user. Spans that end after FCP are not as critical as those that end before it. The resource span may take form of a script, stylesheet, image, or other asset that requires optimization. To learn more about how to fix large render blocking assets, check out these resources:'
       ),
       links: [
-        {
-          text: t('Web Vital: First Contentful Paint'),
-          link: 'https://web.dev/fcp/',
-        },
+        {text: t('Web Vital: First Contentful Paint'), link: 'https://web.dev/fcp/'},
       ],
       linksByPlatform: {},
     },
@@ -182,7 +178,7 @@ const performanceConfig: IssueCategoryConfigMapping = {
   [IssueType.PERFORMANCE_LARGE_HTTP_PAYLOAD]: {
     resources: {
       description: t(
-        'A Large HTTP Payload issue occurs when an http payload size consistently exceeds a threshold of 300KB'
+        'A Large HTTP Payload issue occurs when an http payload size consistently exceeds a threshold of 300kB'
       ),
       links: [
         {
@@ -201,25 +197,6 @@ const performanceConfig: IssueCategoryConfigMapping = {
       links: [],
       linksByPlatform: {},
     },
-  },
-  [IssueType.PERFORMANCE_DURATION_REGRESSION]: {
-    pages: {
-      landingPage: Tab.DETAILS,
-      events: {enabled: true},
-      openPeriods: {enabled: false},
-      checkIns: {enabled: false},
-      attachments: {enabled: false},
-      userFeedback: {enabled: false},
-      replays: {enabled: false},
-      tagsTab: {enabled: false},
-    },
-    discover: {enabled: false},
-    regression: {enabled: true},
-    performanceDurationRegression: {enabled: true},
-    stats: {enabled: false},
-    tags: {enabled: false},
-    // We show the regression summary instead
-    spanEvidence: {enabled: false},
   },
   [IssueType.PERFORMANCE_ENDPOINT_REGRESSION]: {
     actions: {
@@ -252,17 +229,15 @@ const performanceConfig: IssueCategoryConfigMapping = {
       events: {enabled: false},
       openPeriods: {enabled: false},
       checkIns: {enabled: false},
+      uptimeChecks: {enabled: false},
       attachments: {enabled: false},
       userFeedback: {enabled: false},
       replays: {enabled: false},
       tagsTab: {enabled: false},
     },
     discover: {enabled: false},
-    regression: {enabled: true},
-    performanceDurationRegression: {enabled: true},
     stats: {enabled: false},
     tags: {enabled: false},
-    // We show the regression summary instead
     spanEvidence: {enabled: false},
   },
   [IssueType.PROFILE_FILE_IO_MAIN_THREAD]: {
@@ -335,39 +310,6 @@ const performanceConfig: IssueCategoryConfigMapping = {
       linksByPlatform: {},
     },
   },
-  [IssueType.PROFILE_FRAME_DROP_EXPERIMENTAL]: {
-    resources: {
-      description: t(
-        'The main (or UI) thread in a mobile app is responsible for handling all user interaction and needs to be able to respond to gestures and taps in real time. If a long-running operation blocks the main thread, the app becomes unresponsive, impacting the quality of the user experience. To learn more, read our documentation:'
-      ),
-      links: [
-        {
-          text: t('Frame Drop'),
-          link: 'https://docs.sentry.io/product/issues/issue-details/performance-issues/frame-drop/',
-        },
-      ],
-      linksByPlatform: {},
-    },
-  },
-  [IssueType.PROFILE_FUNCTION_REGRESSION_EXPERIMENTAL]: {
-    pages: {
-      landingPage: Tab.DETAILS,
-      events: {enabled: false},
-      openPeriods: {enabled: false},
-      checkIns: {enabled: false},
-      attachments: {enabled: false},
-      userFeedback: {enabled: false},
-      replays: {enabled: false},
-      tagsTab: {enabled: false},
-    },
-    discover: {enabled: false},
-    regression: {enabled: true},
-    profilingDurationRegression: {enabled: true},
-    // We show the regression summary instead
-    spanEvidence: {enabled: false},
-    stats: {enabled: false},
-    tags: {enabled: false},
-  },
   [IssueType.PROFILE_FUNCTION_REGRESSION]: {
     actions: {
       archiveUntilOccurrence: {
@@ -398,6 +340,7 @@ const performanceConfig: IssueCategoryConfigMapping = {
       landingPage: Tab.DETAILS,
       events: {enabled: false},
       openPeriods: {enabled: false},
+      uptimeChecks: {enabled: false},
       checkIns: {enabled: false},
       attachments: {enabled: false},
       userFeedback: {enabled: false},
@@ -413,5 +356,3 @@ const performanceConfig: IssueCategoryConfigMapping = {
     tags: {enabled: false},
   },
 };
-
-export default performanceConfig;

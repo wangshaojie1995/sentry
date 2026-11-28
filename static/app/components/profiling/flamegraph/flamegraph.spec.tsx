@@ -1,36 +1,27 @@
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {act, render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {useParams} from 'sentry/utils/useParams';
-import ProfileFlamegraph from 'sentry/views/profiling/profileFlamechart';
-import ProfilesAndTransactionProvider from 'sentry/views/profiling/transactionProfileProvider';
-
-jest.mock('sentry/utils/useParams', () => ({
-  useParams: jest.fn(),
-}));
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {FlamegraphRendererDOM as mockFlameGraphRenderer} from 'sentry/utils/profiling/renderers/testUtils';
+import ProfileFlamegraph from 'sentry/views/explore/profiling/profileFlamechart';
+import ProfilesAndTransactionProvider from 'sentry/views/explore/profiling/transactionProfileProvider';
 
 window.ResizeObserver =
   window.ResizeObserver ||
-  jest.fn().mockImplementation(() => ({
-    disconnect: jest.fn(),
-    observe: jest.fn(),
-    unobserve: jest.fn(),
-  }));
+  jest
+    .fn()
+    .mockImplementation(() => ({
+      disconnect: jest.fn(),
+      observe: jest.fn(),
+      unobserve: jest.fn(),
+    }));
 
 Element.prototype.scrollTo = () => {};
 
 // Replace the webgl renderer with a dom renderer for tests
 jest.mock('sentry/utils/profiling/renderers/flamegraphRendererWebGL', () => {
-  const {
-    FlamegraphRendererDOM,
-  } = require('sentry/utils/profiling/renderers/flamegraphRendererDOM');
-
-  return {
-    FlamegraphRendererWebGL: FlamegraphRendererDOM,
-  };
+  return {FlamegraphRendererWebGL: mockFlameGraphRenderer};
 });
 
 const flamechart = {
@@ -94,70 +85,61 @@ const flamechart = {
   version: '1',
 };
 
-Object.defineProperty(window, 'matchMedia', {
-  writable: true,
-  value: jest.fn().mockImplementation(query => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener: jest.fn(), // Deprecated
-    removeListener: jest.fn(), // Deprecated
-    addEventListener: jest.fn(),
-    removeEventListener: jest.fn(),
-    dispatchEvent: jest.fn(),
-  })),
-});
-
-describe('Flamegraph', function () {
+describe('Flamegraph', () => {
   beforeEach(() => {
     const project = ProjectFixture({slug: 'foo-project'});
-    act(() => void ProjectsStore.loadInitialData([project]));
+    act(() => ProjectsStore.loadInitialData([project]));
   });
-  it('renders a missing profile', async function () {
+
+  it('renders a missing profile', async () => {
     MockApiClient.addMockResponse({
       url: '/projects/org-slug/foo-project/profiling/profiles/profile-id/',
       statusCode: 404,
     });
 
-    jest.mocked(useParams).mockReturnValue({
-      orgId: 'org-slug',
-      projectId: 'foo-project',
-      eventId: 'profile-id',
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/events/',
+      body: {data: []},
     });
 
-    render(
-      <ProfilesAndTransactionProvider>
-        <ProfileFlamegraph />
-      </ProfilesAndTransactionProvider>,
-      {organization: initializeOrg().organization}
-    );
+    render(<ProfilesAndTransactionProvider />, {
+      initialRouterConfig: {
+        location: {
+          pathname: '/explore/profiles/profile/foo-project/profile-id/flamegraph/',
+        },
+        route: '/explore/profiles/profile/:projectId/:eventId/',
+        children: [{path: 'flamegraph/', element: <ProfileFlamegraph />}],
+      },
+    });
 
-    expect(await screen.findByText('Error: Unable to load profiles')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Error loading flamegraph'
+    );
+    expect(
+      await screen.findByText('The requested data could not be found.')
+    ).toBeInTheDocument();
   });
 
-  it('renders a profile', async function () {
+  it('renders a profile', async () => {
     MockApiClient.addMockResponse({
       url: '/projects/org-slug/foo-project/profiling/profiles/profile-id/',
       body: flamechart,
     });
 
     MockApiClient.addMockResponse({
-      url: `/projects/org-slug/foo-project/events/${flamechart.transaction.id}/`,
-      statusCode: 404,
+      url: '/organizations/org-slug/events/',
+      body: {data: []},
     });
 
-    jest.mocked(useParams).mockReturnValue({
-      orgId: 'org-slug',
-      projectId: 'foo-project',
-      eventId: 'profile-id',
+    render(<ProfilesAndTransactionProvider />, {
+      initialRouterConfig: {
+        location: {
+          pathname: '/explore/profiles/profile/foo-project/profile-id/flamegraph/',
+        },
+        route: '/explore/profiles/profile/:projectId/:eventId/',
+        children: [{path: 'flamegraph/', element: <ProfileFlamegraph />}],
+      },
     });
-
-    render(
-      <ProfilesAndTransactionProvider>
-        <ProfileFlamegraph />
-      </ProfilesAndTransactionProvider>,
-      {organization: initializeOrg().organization}
-    );
 
     const frames = await screen.findAllByTestId('flamegraph-frame', undefined, {
       timeout: 5000,
@@ -167,32 +149,33 @@ describe('Flamegraph', function () {
     expect(frames).toHaveLength(2);
   });
 
-  it('reads preferences from qs', async function () {
+  it('reads preferences from qs', async () => {
     MockApiClient.addMockResponse({
       url: '/projects/org-slug/foo-project/profiling/profiles/profile-id/',
       body: flamechart,
     });
 
     MockApiClient.addMockResponse({
-      url: `/projects/org-slug/foo-project/events/${flamechart.transaction.id}/`,
-      statusCode: 404,
+      url: '/organizations/org-slug/events/',
+      body: {data: []},
     });
 
-    jest.mocked(useParams).mockReturnValue({
-      orgId: 'org-slug',
-      projectId: 'foo-project',
-      eventId: 'profile-id',
+    render(<ProfilesAndTransactionProvider />, {
+      initialRouterConfig: {
+        location: {
+          pathname: '/explore/profiles/profile/foo-project/profile-id/flamegraph/',
+          query: {
+            colorCoding: 'by library',
+            query: '',
+            sorting: 'alphabetical',
+            tid: '0',
+            view: 'bottom up',
+          },
+        },
+        route: '/explore/profiles/profile/:projectId/:eventId/',
+        children: [{path: 'flamegraph/', element: <ProfileFlamegraph />}],
+      },
     });
-
-    window.location.search =
-      '?colorCoding=by+library&query=&sorting=alphabetical&tid=0&view=bottom+up';
-
-    render(
-      <ProfilesAndTransactionProvider>
-        <ProfileFlamegraph />
-      </ProfilesAndTransactionProvider>,
-      {organization: initializeOrg().organization}
-    );
 
     expect(await screen.findByRole('radio', {name: 'Alphabetical'})).toBeChecked();
     expect(await screen.findByRole('radio', {name: 'Bottom Up'})).toBeChecked();
@@ -204,31 +187,27 @@ describe('Flamegraph', function () {
     );
   });
 
-  it('populates search query and performs search', async function () {
+  it('populates search query and performs search', async () => {
     MockApiClient.addMockResponse({
       url: '/projects/org-slug/foo-project/profiling/profiles/profile-id/',
       body: flamechart,
     });
 
     MockApiClient.addMockResponse({
-      url: `/projects/org-slug/foo-project/events/${flamechart.transaction.id}/`,
-      statusCode: 404,
+      url: '/organizations/org-slug/events/',
+      body: {data: []},
     });
 
-    jest.mocked(useParams).mockReturnValue({
-      orgId: 'org-slug',
-      projectId: 'foo-project',
-      eventId: 'profile-id',
+    render(<ProfilesAndTransactionProvider />, {
+      initialRouterConfig: {
+        location: {
+          pathname: '/explore/profiles/profile/foo-project/profile-id/flamegraph/',
+          query: {query: 'profiling transaction'},
+        },
+        route: '/explore/profiles/profile/:projectId/:eventId/',
+        children: [{path: 'flamegraph/', element: <ProfileFlamegraph />}],
+      },
     });
-
-    window.location.search = '?query=profiling+transaction';
-
-    render(
-      <ProfilesAndTransactionProvider>
-        <ProfileFlamegraph />
-      </ProfilesAndTransactionProvider>,
-      {organization: initializeOrg().organization}
-    );
 
     expect(await screen.findByPlaceholderText('Find Frames')).toHaveValue(
       'profiling transaction'

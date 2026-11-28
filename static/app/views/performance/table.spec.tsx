@@ -4,47 +4,39 @@ import {ProjectFixture} from 'sentry-fixture/project';
 import {initializeData as _initializeData} from 'sentry-test/performance/initializePerformanceData';
 import {render, screen, userEvent, within} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
-import EventView from 'sentry/utils/discover/eventView';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {OrganizationContext} from 'sentry/utils/organizationContext';
 import {MEPSettingProvider} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import {useLocation} from 'sentry/utils/useLocation';
-import {OrganizationContext} from 'sentry/views/organizationContext';
-import Table from 'sentry/views/performance/table';
 
-const FEATURES = ['performance-view'];
-
-jest.mock('sentry/utils/useLocation');
-
-const mockUseLocation = jest.mocked(useLocation);
+import {Table} from './table';
 
 const initializeData = (settings = {}, features: string[] = []) => {
   const projects = [
     ProjectFixture({id: '1', slug: '1'}),
     ProjectFixture({id: '2', slug: '2'}),
   ];
-  return _initializeData({
-    features: [...FEATURES, ...features],
-    projects,
-    selectedProject: projects[0],
-    ...settings,
-  });
+  return _initializeData({features, projects, selectedProject: projects[0], ...settings});
 };
 
 function WrappedComponent({data, ...rest}: any) {
   return (
-    <OrganizationContext.Provider value={data.organization}>
+    <OrganizationContext value={data.organization}>
       <MEPSettingProvider>
         <Table
           organization={data.organization}
-          location={data.router.location}
+          location={
+            // oxlint-disable-next-line react/capitalized-calls -- Test fixture factory, not a component.
+            LocationFixture({...data.initialRouterConfig.location})
+          }
           setError={jest.fn()}
           summaryConditions=""
           {...data}
           {...rest}
         />
       </MEPSettingProvider>
-    </OrganizationContext.Provider>
+    </OrganizationContext>
   );
 }
 
@@ -53,39 +45,17 @@ function mockEventView(data: ReturnType<typeof initializeData>) {
     id: '1',
     name: 'my query',
     fields: [
-      {
-        field: 'team_key_transaction',
-      },
-      {
-        field: 'transaction',
-      },
-      {
-        field: 'project',
-      },
-      {
-        field: 'tpm()',
-      },
-      {
-        field: 'p50()',
-      },
-      {
-        field: 'p95()',
-      },
-      {
-        field: 'failure_rate()',
-      },
-      {
-        field: 'apdex()',
-      },
-      {
-        field: 'count_unique(user)',
-      },
-      {
-        field: 'count_miserable(user)',
-      },
-      {
-        field: 'user_misery()',
-      },
+      {field: 'team_key_transaction'},
+      {field: 'transaction'},
+      {field: 'project'},
+      {field: 'tpm()'},
+      {field: 'p50()'},
+      {field: 'p95()'},
+      {field: 'failure_rate()'},
+      {field: 'apdex()'},
+      {field: 'count_unique(user)'},
+      {field: 'count_miserable(user)'},
+      {field: 'user_misery()'},
     ],
     sorts: [{field: 'tpm  ', kind: 'desc'}],
     query: 'event.type:transaction transaction:/api*',
@@ -105,16 +75,10 @@ function mockEventView(data: ReturnType<typeof initializeData>) {
   return eventView;
 }
 
-describe('Performance > Table', function () {
+describe('Performance > Table', () => {
   let eventsMock: jest.Mock;
-  beforeEach(function () {
-    mockUseLocation.mockReturnValue(
-      LocationFixture({pathname: '/organizations/org-slug/performance/summary'})
-    );
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/projects/',
-      body: [],
-    });
+  beforeEach(() => {
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/projects/', body: []});
     const eventsMetaFieldsMock = {
       user: 'string',
       transaction: 'string',
@@ -177,31 +141,26 @@ describe('Performance > Table', function () {
     ];
     eventsMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {fields: eventsMetaFieldsMock},
-        data: eventsBodyMock,
-      },
+      body: {meta: {fields: eventsMetaFieldsMock}, data: eventsBodyMock},
     });
     MockApiClient.addMockResponse({
       method: 'GET',
-      url: `/organizations/org-slug/key-transactions-list/`,
+      url: '/organizations/org-slug/key-transactions-list/',
       body: [],
     });
   });
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  describe('with events', function () {
-    it('renders correct cell actions without feature', async function () {
-      const data = initializeData({
-        query: 'event.type:transaction transaction:/api*',
-      });
+  describe('with events', () => {
+    it('renders correct cell actions without feature', async () => {
+      const data = initializeData({query: 'event.type:transaction transaction:/api*'});
 
       ProjectsStore.loadInitialData(data.projects);
 
-      render(
+      const {router} = render(
         <WrappedComponent
           data={data}
           eventView={mockEventView(data)}
@@ -209,8 +168,9 @@ describe('Performance > Table', function () {
           summaryConditions=""
           projects={data.projects}
         />,
-        {router: data.router}
+        {initialRouterConfig: data.initialRouterConfig}
       );
+      const initialLocation = router.location;
 
       const rows = await screen.findAllByTestId('grid-body-row');
       const transactionCells = within(rows[0]!).getAllByTestId('grid-body-cell');
@@ -218,7 +178,7 @@ describe('Performance > Table', function () {
       const link = within(transactionCell).getByRole('link', {name: '/apple/cart'});
       expect(link).toHaveAttribute(
         'href',
-        '/organizations/org-slug/performance/summary/?end=2019-10-02T00%3A00%3A00&project=2&query=&referrer=performance-transaction-summary&start=2019-10-01T00%3A00%3A00&statsPeriod=14d&transaction=%2Fapple%2Fcart&unselectedSeries=p100%28%29&unselectedSeries=avg%28%29'
+        '/organizations/org-slug/insights/summary/?end=2019-10-02T00%3A00%3A00&project=2&query=&referrer=performance-transaction-summary&start=2019-10-01T00%3A00%3A00&statsPeriod=14d&transaction=%2Fapple%2Fcart&unselectedSeries=p100%28%29&unselectedSeries=avg%28%29'
       );
 
       const cellActionContainers = screen.getAllByTestId('cell-action-container');
@@ -240,22 +200,17 @@ describe('Performance > Table', function () {
       expect(transactionCellTrigger).toBeInTheDocument();
       await userEvent.click(transactionCellTrigger);
 
-      expect(data.router.push).toHaveBeenCalledTimes(0);
+      expect(router.location).toEqual(initialLocation);
       await userEvent.click(screen.getByRole('menuitemradio', {name: 'Add to filter'}));
 
-      expect(data.router.push).toHaveBeenCalledTimes(1);
-      expect(data.router.push).toHaveBeenNthCalledWith(1, {
-        pathname: undefined,
-        query: expect.objectContaining({
-          query: 'transaction:/apple/cart',
-        }),
-      });
+      expect(router.location).not.toEqual(initialLocation);
+      expect(router.location.query).toEqual(
+        expect.objectContaining({query: 'transaction:/apple/cart'})
+      );
     });
 
-    it('hides cell actions when withStaticFilters is true', async function () {
-      const data = initializeData({
-        query: 'event.type:transaction transaction:/api*',
-      });
+    it('hides cell actions when withStaticFilters is true', async () => {
+      const data = initializeData({query: 'event.type:transaction transaction:/api*'});
 
       render(
         <WrappedComponent
@@ -273,7 +228,7 @@ describe('Performance > Table', function () {
       expect(cellActionContainers).not.toBeInTheDocument();
     });
 
-    it('shows unparameterized tooltip when project only recently sent events', async function () {
+    it('shows unparameterized tooltip when project only recently sent events', async () => {
       const projects = [
         ProjectFixture({id: '1', slug: '1'}),
         ProjectFixture({id: '2', slug: '2'}),
@@ -300,14 +255,14 @@ describe('Performance > Table', function () {
       expect(indicatorContainer).toBeInTheDocument();
     });
 
-    it('does not show unparameterized tooltip when project only recently sent events', async function () {
+    it('does not show unparameterized tooltip when project only recently sent events', async () => {
       const projects = [
         ProjectFixture({id: '1', slug: '1'}),
         ProjectFixture({id: '2', slug: '2'}),
         ProjectFixture({
           id: '3',
           slug: '3',
-          firstEvent: new Date(+new Date() - 25920e5).toISOString(),
+          firstEvent: new Date(Date.now() - 25920e5).toISOString(),
         }),
       ];
       const data = initializeData({
@@ -332,13 +287,10 @@ describe('Performance > Table', function () {
       expect(indicatorContainer).not.toBeInTheDocument();
     });
 
-    it('sends MEP param when setting enabled', async function () {
-      const data = initializeData(
-        {
-          query: 'event.type:transaction transaction:/api*',
-        },
-        ['performance-use-metrics']
-      );
+    it('sends MEP param when setting enabled', async () => {
+      const data = initializeData({query: 'event.type:transaction transaction:/api*'}, [
+        'dynamic-sampling',
+      ]);
 
       render(
         <WrappedComponent
@@ -376,7 +328,7 @@ describe('Performance > Table', function () {
             per_page: 50,
             project: ['1', '2'],
             query: 'event.type:transaction transaction:/api*',
-            referrer: 'api.performance.landing-table',
+            referrer: 'api.insights.landing-table',
             sort: '-team_key_transaction',
             statsPeriod: '14d',
           }),

@@ -1,12 +1,13 @@
 import type {LocationDescriptor} from 'history';
 
-import type {SearchGroup} from 'sentry/components/deprecatedSmartSearchBar/types';
-import type {TitledPlugin} from 'sentry/components/group/pluginActions';
+import type {SearchGroup} from 'sentry/components/searchBar/types';
+import {t} from 'sentry/locale';
 import type {FieldKind} from 'sentry/utils/fields';
 
 import type {Actor, TimeseriesValue} from './core';
 import type {Event, EventMetadata, EventOrGroupType, Level} from './event';
 import type {
+  AvatarSentryApp,
   Commit,
   ExternalIssue,
   PlatformExternalIssue,
@@ -14,7 +15,9 @@ import type {
   Repository,
 } from './integrations';
 import type {Team} from './organization';
-import type {PlatformKey, Project} from './project';
+import type {ParsedOwnershipRule} from './ownership';
+import type {PlatformKey} from './platform';
+import type {AvatarProject, Project} from './project';
 import type {AvatarUser, User} from './user';
 
 export type EntryData = Record<string, any | any[]>;
@@ -44,7 +47,7 @@ export type SavedSearch = {
   visibility: SavedSearchVisibility;
 };
 
-export enum SavedSearchVisibility {
+enum SavedSearchVisibility {
   ORGANIZATION = 'organization',
   OWNER = 'owner',
   OWNER_PINNED = 'owner_pinned',
@@ -59,16 +62,137 @@ export enum SavedSearchType {
   SPAN = 5,
   ERROR = 6,
   TRANSACTION = 7,
+  LOG = 8,
+  TRACEMETRIC = 9,
+  PREPROD_APP_SIZE = 10,
+  // This and src/sentry/models/search_common.py must be updated together.
 }
 
 export enum IssueCategory {
-  PERFORMANCE = 'performance',
   ERROR = 'error',
+  FEEDBACK = 'feedback',
+
+  /**
+   * @deprecated
+   * Regression issues will move to the "metric" category
+   * Other issues will move to "db_query"/"http_client"/"mobile"/"frontend"
+   */
+  PERFORMANCE = 'performance',
+  /**
+   * @deprecated
+   * Cron issues will move to the "outage" category
+   */
   CRON = 'cron',
+  /**
+   * @deprecated
+   * Rage click and hydration issues will move to the "frontend" category
+   */
   REPLAY = 'replay',
+  /**
+   * @deprecated
+   * Uptime issues will move to the "outage" category
+   */
   UPTIME = 'uptime',
+  /**
+   * @deprecated
+   * Metric alert issues will move to the "metric" category
+   */
   METRIC_ALERT = 'metric_alert',
+
+  OUTAGE = 'outage',
+  METRIC = 'metric',
+  FRONTEND = 'frontend',
+  HTTP_CLIENT = 'http_client',
+  DB_QUERY = 'db_query',
+  MOBILE = 'mobile',
+
+  AI_DETECTED = 'ai_detected',
+
+  PREPROD = 'preprod',
+
+  CONFIGURATION = 'configuration',
 }
+
+/**
+ * These are issue categories that are generally filterable in the UI.
+ * Do not include deprecated or test categories.
+ */
+
+export const VALID_ISSUE_CATEGORIES = [
+  IssueCategory.ERROR,
+  IssueCategory.OUTAGE,
+  IssueCategory.METRIC,
+  IssueCategory.DB_QUERY,
+  IssueCategory.HTTP_CLIENT,
+  IssueCategory.FRONTEND,
+  IssueCategory.MOBILE,
+  IssueCategory.FEEDBACK,
+  IssueCategory.PREPROD,
+  IssueCategory.CONFIGURATION,
+];
+
+/**
+ * Numeric values used by issue category workflow conditions.
+ * These must match GroupCategory in src/sentry/issues/grouptype.py.
+ */
+export enum GroupCategory {
+  ERROR = 1,
+  PERFORMANCE = 2,
+  CRON = 4,
+  REPLAY = 5,
+  FEEDBACK = 6,
+  UPTIME = 7,
+  METRIC_ALERT = 8,
+  OUTAGE = 10,
+  METRIC = 11,
+  DB_QUERY = 12,
+  HTTP_CLIENT = 13,
+  FRONTEND = 14,
+  MOBILE = 15,
+  AI_DETECTED = 16,
+  PREPROD = 17,
+  CONFIGURATION = 19,
+}
+
+export const ISSUE_CATEGORY_TO_GROUP_CATEGORY: Record<IssueCategory, GroupCategory> = {
+  [IssueCategory.ERROR]: GroupCategory.ERROR,
+  [IssueCategory.PERFORMANCE]: GroupCategory.PERFORMANCE,
+  [IssueCategory.CRON]: GroupCategory.CRON,
+  [IssueCategory.REPLAY]: GroupCategory.REPLAY,
+  [IssueCategory.FEEDBACK]: GroupCategory.FEEDBACK,
+  [IssueCategory.UPTIME]: GroupCategory.UPTIME,
+  [IssueCategory.METRIC_ALERT]: GroupCategory.METRIC_ALERT,
+  [IssueCategory.OUTAGE]: GroupCategory.OUTAGE,
+  [IssueCategory.METRIC]: GroupCategory.METRIC,
+  [IssueCategory.DB_QUERY]: GroupCategory.DB_QUERY,
+  [IssueCategory.HTTP_CLIENT]: GroupCategory.HTTP_CLIENT,
+  [IssueCategory.FRONTEND]: GroupCategory.FRONTEND,
+  [IssueCategory.MOBILE]: GroupCategory.MOBILE,
+  [IssueCategory.AI_DETECTED]: GroupCategory.AI_DETECTED,
+  [IssueCategory.PREPROD]: GroupCategory.PREPROD,
+  [IssueCategory.CONFIGURATION]: GroupCategory.CONFIGURATION,
+};
+
+export const ISSUE_CATEGORY_TO_DESCRIPTION: Record<IssueCategory, string> = {
+  [IssueCategory.ERROR]: t('Runtime errors or exceptions.'),
+  [IssueCategory.OUTAGE]: t('Uptime or cron monitoring issues.'),
+  [IssueCategory.METRIC]: t('Performance regressions or metric threshold violations.'),
+  [IssueCategory.FRONTEND]: t('Frontend performance or usability issues.'),
+  [IssueCategory.HTTP_CLIENT]: t('Inefficient or problematic outgoing HTTP requests.'),
+  [IssueCategory.DB_QUERY]: t('Inefficient or problematic database queries.'),
+  [IssueCategory.MOBILE]: t('Mobile performance or usability issues.'),
+  [IssueCategory.FEEDBACK]: t('Feedback submitted directly by users.'),
+  [IssueCategory.METRIC_ALERT]: '',
+  [IssueCategory.PERFORMANCE]: '',
+  [IssueCategory.CRON]: '',
+  [IssueCategory.REPLAY]: '',
+  [IssueCategory.UPTIME]: '',
+  [IssueCategory.AI_DETECTED]: t('AI detected issues.'),
+  [IssueCategory.PREPROD]: t('Problems detected via static analysis.'),
+  [IssueCategory.CONFIGURATION]: t(
+    'Issues detected from SDK/tooling configuration problems.'
+  ),
+};
 
 export enum IssueType {
   // Error
@@ -86,7 +210,6 @@ export enum IssueType {
   PERFORMANCE_UNCOMPRESSED_ASSET = 'performance_uncompressed_assets',
   PERFORMANCE_LARGE_HTTP_PAYLOAD = 'performance_large_http_payload',
   PERFORMANCE_HTTP_OVERHEAD = 'performance_http_overhead',
-  PERFORMANCE_DURATION_REGRESSION = 'performance_duration_regression',
   PERFORMANCE_ENDPOINT_REGRESSION = 'performance_p95_endpoint_regression',
 
   // Profile
@@ -95,25 +218,69 @@ export enum IssueType {
   PROFILE_JSON_DECODE_MAIN_THREAD = 'profile_json_decode_main_thread',
   PROFILE_REGEX_MAIN_THREAD = 'profile_regex_main_thread',
   PROFILE_FRAME_DROP = 'profile_frame_drop',
-  PROFILE_FRAME_DROP_EXPERIMENTAL = 'profile_frame_drop_experimental',
   PROFILE_FUNCTION_REGRESSION = 'profile_function_regression',
-  PROFILE_FUNCTION_REGRESSION_EXPERIMENTAL = 'profile_function_regression_exp',
 
   // Replay
   REPLAY_RAGE_CLICK = 'replay_click_rage',
   REPLAY_HYDRATION_ERROR = 'replay_hydration_error',
 
+  // Monitors
+  MONITOR_CHECK_IN_FAILURE = 'monitor_check_in_failure',
+
   // Uptime
   UPTIME_DOMAIN_FAILURE = 'uptime_domain_failure',
+
+  // Metric Issues
+  METRIC_ISSUE = 'metric_issue',
+
+  // Detectors
+  QUERY_INJECTION_VULNERABILITY = 'query_injection_vulnerability',
+
+  // Insights Web Vitals
+  WEB_VITALS = 'web_vitals',
+
+  LLM_DETECTED_EXPERIMENTAL = 'llm_detected_experimental',
+  LLM_DETECTED_EXPERIMENTAL_V2 = 'llm_detected_experimental_v2',
+  AI_DETECTED_HTTP = 'ai_detected_http',
+  AI_DETECTED_DB = 'ai_detected_db',
+  AI_DETECTED_RUNTIME_PERFORMANCE = 'ai_detected_runtime_performance',
+  AI_DETECTED_SECURITY = 'ai_detected_security',
+  AI_DETECTED_CODE_HEALTH = 'ai_detected_code_health',
+  AI_DETECTED_GENERAL = 'ai_detected_general',
+
+  // Preprod
+  PREPROD_STATIC = 'preprod_static',
+  PREPROD_DELTA = 'preprod_delta',
+  PREPROD_SIZE_ANALYSIS = 'preprod_size_analysis',
+
+  // Configuration Issues
+  SOURCEMAP_CONFIGURATION = 'sourcemap_configuration',
+  LOW_VALUE_SPAN_CONFIGURATION = 'low_value_span_configuration',
 }
 
+// Issue types that should not be visible to users anywhere in the UI
 // Update this if adding an issue type that you don't want to show up in search!
+const HIDDEN_ISSUE_TYPES: IssueType[] = [
+  IssueType.LLM_DETECTED_EXPERIMENTAL,
+  IssueType.LLM_DETECTED_EXPERIMENTAL_V2,
+  IssueType.AI_DETECTED_HTTP,
+  IssueType.AI_DETECTED_DB,
+  IssueType.AI_DETECTED_RUNTIME_PERFORMANCE,
+  IssueType.AI_DETECTED_SECURITY,
+  IssueType.AI_DETECTED_CODE_HEALTH,
+  IssueType.AI_DETECTED_GENERAL,
+];
+
+export const AI_DETECTED_ISSUE_TYPES = new Set<IssueType>([
+  IssueType.AI_DETECTED_HTTP,
+  IssueType.AI_DETECTED_DB,
+  IssueType.AI_DETECTED_RUNTIME_PERFORMANCE,
+  IssueType.AI_DETECTED_SECURITY,
+  IssueType.AI_DETECTED_CODE_HEALTH,
+]);
+
 export const VISIBLE_ISSUE_TYPES = Object.values(IssueType).filter(
-  type =>
-    ![
-      IssueType.PROFILE_FRAME_DROP_EXPERIMENTAL,
-      IssueType.PROFILE_FUNCTION_REGRESSION_EXPERIMENTAL,
-    ].includes(type)
+  type => !HIDDEN_ISSUE_TYPES.includes(type)
 );
 
 export enum IssueTitle {
@@ -129,9 +296,8 @@ export enum IssueTitle {
   PERFORMANCE_SLOW_DB_QUERY = 'Slow DB Query',
   PERFORMANCE_RENDER_BLOCKING_ASSET = 'Large Render Blocking Asset',
   PERFORMANCE_UNCOMPRESSED_ASSET = 'Uncompressed Asset',
-  PERFORMANCE_LARGE_HTTP_PAYLOAD = 'Large HTTP payload',
+  PERFORMANCE_LARGE_HTTP_PAYLOAD = 'Large HTTP Payload',
   PERFORMANCE_HTTP_OVERHEAD = 'HTTP/1.1 Overhead',
-  PERFORMANCE_DURATION_REGRESSION = 'Duration Regression',
   PERFORMANCE_ENDPOINT_REGRESSION = 'Endpoint Regression',
 
   // Profile
@@ -141,11 +307,41 @@ export enum IssueTitle {
   PROFILE_REGEX_MAIN_THREAD = 'Regex on Main Thread',
   PROFILE_FRAME_DROP = 'Frame Drop',
   PROFILE_FUNCTION_REGRESSION = 'Function Regression',
-  PROFILE_FUNCTION_REGRESSION_EXPERIMENTAL = 'Function Duration Regression (Experimental)',
 
   // Replay
   REPLAY_RAGE_CLICK = 'Rage Click Detected',
   REPLAY_HYDRATION_ERROR = 'Hydration Error Detected',
+
+  // Metric Issues
+  METRIC_ISSUE = 'Issue Detected by Metric Monitor',
+
+  // Monitors
+  MONITOR_CHECK_IN_FAILURE = 'Missed or Failed Cron Check-In',
+
+  // Uptime
+  UPTIME_DOMAIN_FAILURE = 'Uptime Monitor Detected Downtime',
+
+  QUERY_INJECTION_VULNERABILITY = 'Potential Query Injection Vulnerability',
+
+  // Insights Web Vitals
+  WEB_VITALS = 'Web Vitals',
+
+  LLM_DETECTED_EXPERIMENTAL = 'LLM Detected Issue',
+  LLM_DETECTED_EXPERIMENTAL_V2 = 'LLM Detected Issue V2',
+  AI_DETECTED_HTTP = 'AI Detected HTTP Issue',
+  AI_DETECTED_DB = 'AI Detected Database Issue',
+  AI_DETECTED_RUNTIME_PERFORMANCE = 'AI Detected Runtime Performance Issue',
+  AI_DETECTED_SECURITY = 'AI Detected Security Issue',
+  AI_DETECTED_CODE_HEALTH = 'AI Detected Code Health Issue',
+  AI_DETECTED_GENERAL = 'AI Detected Issue',
+
+  PREPROD_STATIC = 'Static Analysis',
+  PREPROD_DELTA = 'Static Analysis Delta',
+  PREPROD_SIZE_ANALYSIS = 'Size Analysis',
+
+  // Configuration Issues
+  SOURCEMAP_CONFIGURATION = 'Missing or Broken Source Maps',
+  LOW_VALUE_SPAN_CONFIGURATION = 'AI Detected Low-Value Span',
 }
 
 const ISSUE_TYPE_TO_ISSUE_TITLE = {
@@ -162,7 +358,6 @@ const ISSUE_TYPE_TO_ISSUE_TITLE = {
   performance_uncompressed_assets: IssueTitle.PERFORMANCE_UNCOMPRESSED_ASSET,
   performance_large_http_payload: IssueTitle.PERFORMANCE_LARGE_HTTP_PAYLOAD,
   performance_http_overhead: IssueTitle.PERFORMANCE_HTTP_OVERHEAD,
-  performance_duration_regression: IssueTitle.PERFORMANCE_DURATION_REGRESSION,
   performance_p95_endpoint_regression: IssueTitle.PERFORMANCE_ENDPOINT_REGRESSION,
 
   profile_file_io_main_thread: IssueTitle.PROFILE_FILE_IO_MAIN_THREAD,
@@ -172,10 +367,34 @@ const ISSUE_TYPE_TO_ISSUE_TITLE = {
   profile_frame_drop: IssueTitle.PROFILE_FRAME_DROP,
   profile_frame_drop_experimental: IssueTitle.PROFILE_FRAME_DROP,
   profile_function_regression: IssueTitle.PROFILE_FUNCTION_REGRESSION,
-  profile_function_regression_exp: IssueTitle.PROFILE_FUNCTION_REGRESSION_EXPERIMENTAL,
+
+  query_injection_vulnerability: IssueTitle.QUERY_INJECTION_VULNERABILITY,
 
   replay_click_rage: IssueTitle.REPLAY_RAGE_CLICK,
   replay_hydration_error: IssueTitle.REPLAY_HYDRATION_ERROR,
+
+  metric_issue: IssueTitle.METRIC_ISSUE,
+
+  monitor_check_in_failure: IssueTitle.MONITOR_CHECK_IN_FAILURE,
+  uptime_domain_failure: IssueTitle.UPTIME_DOMAIN_FAILURE,
+
+  web_vitals: IssueTitle.WEB_VITALS,
+
+  llm_detected_experimental: IssueTitle.LLM_DETECTED_EXPERIMENTAL,
+  llm_detected_experimental_v2: IssueTitle.LLM_DETECTED_EXPERIMENTAL_V2,
+  ai_detected_http: IssueTitle.AI_DETECTED_HTTP,
+  ai_detected_db: IssueTitle.AI_DETECTED_DB,
+  ai_detected_runtime_performance: IssueTitle.AI_DETECTED_RUNTIME_PERFORMANCE,
+  ai_detected_security: IssueTitle.AI_DETECTED_SECURITY,
+  ai_detected_code_health: IssueTitle.AI_DETECTED_CODE_HEALTH,
+  ai_detected_general: IssueTitle.AI_DETECTED_GENERAL,
+
+  preprod_static: IssueTitle.PREPROD_STATIC,
+  preprod_delta: IssueTitle.PREPROD_DELTA,
+  preprod_size_analysis: IssueTitle.PREPROD_SIZE_ANALYSIS,
+
+  sourcemap_configuration: IssueTitle.SOURCEMAP_CONFIGURATION,
+  low_value_span_configuration: IssueTitle.LOW_VALUE_SPAN_CONFIGURATION,
 };
 
 export function getIssueTitleFromType(issueType: string): IssueTitle | undefined {
@@ -190,25 +409,57 @@ const OCCURRENCE_TYPE_TO_ISSUE_TYPE = {
   1001: IssueType.PERFORMANCE_SLOW_DB_QUERY,
   1004: IssueType.PERFORMANCE_RENDER_BLOCKING_ASSET,
   1006: IssueType.PERFORMANCE_N_PLUS_ONE_DB_QUERIES,
+  1906: IssueType.PERFORMANCE_N_PLUS_ONE_DB_QUERIES,
   1007: IssueType.PERFORMANCE_CONSECUTIVE_DB_QUERIES,
   1008: IssueType.PERFORMANCE_FILE_IO_MAIN_THREAD,
   1009: IssueType.PERFORMANCE_CONSECUTIVE_HTTP,
   1010: IssueType.PERFORMANCE_N_PLUS_ONE_API_CALLS,
+  1910: IssueType.PERFORMANCE_N_PLUS_ONE_API_CALLS,
   1012: IssueType.PERFORMANCE_UNCOMPRESSED_ASSET,
   1013: IssueType.PERFORMANCE_DB_MAIN_THREAD,
   1015: IssueType.PERFORMANCE_LARGE_HTTP_PAYLOAD,
   1016: IssueType.PERFORMANCE_HTTP_OVERHEAD,
-  1017: IssueType.PERFORMANCE_DURATION_REGRESSION,
   1018: IssueType.PERFORMANCE_ENDPOINT_REGRESSION,
+  1021: IssueType.QUERY_INJECTION_VULNERABILITY,
   2001: IssueType.PROFILE_FILE_IO_MAIN_THREAD,
   2002: IssueType.PROFILE_IMAGE_DECODE_MAIN_THREAD,
   2003: IssueType.PROFILE_JSON_DECODE_MAIN_THREAD,
   2007: IssueType.PROFILE_REGEX_MAIN_THREAD,
-  2008: IssueType.PROFILE_FRAME_DROP,
-  2009: IssueType.PROFILE_FRAME_DROP_EXPERIMENTAL,
-  2010: IssueType.PROFILE_FUNCTION_REGRESSION,
-  2011: IssueType.PROFILE_FUNCTION_REGRESSION_EXPERIMENTAL,
+  2009: IssueType.PROFILE_FRAME_DROP,
+  2011: IssueType.PROFILE_FUNCTION_REGRESSION,
+  3501: IssueType.LLM_DETECTED_EXPERIMENTAL,
+  3502: IssueType.LLM_DETECTED_EXPERIMENTAL_V2,
+  3503: IssueType.AI_DETECTED_HTTP,
+  3504: IssueType.AI_DETECTED_DB,
+  3505: IssueType.AI_DETECTED_RUNTIME_PERFORMANCE,
+  3506: IssueType.AI_DETECTED_SECURITY,
+  3507: IssueType.AI_DETECTED_CODE_HEALTH,
+  3508: IssueType.AI_DETECTED_GENERAL,
+  10001: IssueType.WEB_VITALS,
+  11001: IssueType.PREPROD_STATIC,
+  11002: IssueType.PREPROD_DELTA,
+  11003: IssueType.PREPROD_SIZE_ANALYSIS,
 };
+
+/**
+ * The inverse of `OCCURRENCE_TYPE_TO_ISSUE_TYPE` above, derived from it rather than maintained
+ * separately so the two can't drift. A few issue types have more than one occurrence type id (the
+ * same issue classified as either a regular or experimental version of the same grouptype, e.g.
+ * 1006 and 1906, which correspond to the backend's `PerformanceNPlusOneGroupType.type_id` and
+ * `PerformanceNPlusOneExperimentalGroupType.type_id`, respectively). Because of the way this is
+ * constructed, the last one mapped to a given issue type wins. That's arbitrary but harmless today
+ * (there's nowhere where we treat regular and experimental versions of the same grouptype
+ * differently, and in fact the experimental ones are currently unused), but if that ever changes,
+ * this shouldn't be relied upon to give the "right" answer.
+ *
+ * @internal used in tests
+ */
+export const ISSUE_TYPE_TO_OCCURRENCE_TYPE = Object.fromEntries(
+  Object.entries(OCCURRENCE_TYPE_TO_ISSUE_TYPE).map(([typeId, issueType]) => [
+    issueType,
+    Number(typeId), // Necessary because `Object.entries` stringifies keys
+  ])
+);
 
 const PERFORMANCE_REGRESSION_TYPE_IDS = new Set([1017, 1018, 2010, 2011]);
 
@@ -238,11 +489,11 @@ export function isOccurrenceBased(typeId: number | undefined): boolean {
   return !PERFORMANCE_REGRESSION_TYPE_IDS.has(typeId);
 }
 
-// endpoint: /api/0/issues/:issueId/attachments/?limit=50
+// endpoint: /api/0/organizations/:orgSlug/issues/:issueId/attachments/?limit=50
 export type IssueAttachment = {
   dateCreated: string;
   event_id: string;
-  headers: object;
+  headers: Record<PropertyKey, unknown>;
   id: string;
   mimetype: string;
   name: string;
@@ -262,6 +513,12 @@ export type Tag = {
   name: string;
   alias?: string;
 
+  /**
+   * For trace-item attributes, whether the attribute was defined by Sentry
+   * ('sentry') or sent by the user ('user').
+   */
+  attributeSource?: 'sentry' | 'user';
+
   isInput?: boolean;
 
   kind?: FieldKind;
@@ -271,6 +528,7 @@ export type Tag = {
    */
   maxSuggestedValues?: number;
   predefined?: boolean;
+  secondaryAliases?: string[];
   totalValues?: number;
   uniqueValues?: number;
   /**
@@ -286,7 +544,9 @@ export type TagValue = {
   firstSeen: string;
   lastSeen: string;
   name: string;
-  value: string;
+  // Missing tags come back as '' or, for tags Snuba stores in their own
+  // column (like user), null.
+  value: string | null;
   email?: string;
   identifier?: string;
   ipAddress?: string;
@@ -301,7 +561,7 @@ type Topvalue = {
   key: string;
   lastSeen: string;
   name: string;
-  value: string;
+  value: string | null;
   // Might not actually exist.
   query?: string;
   readable?: string;
@@ -317,41 +577,15 @@ export type TagWithTopValues = {
 };
 
 /**
- * Inbox, issue owners and Activity
+ * Issue owners and Activity
  */
-export type Annotation = {
-  displayName: string;
-  url: string;
-};
-
-export type InboxReasonDetails = {
-  count?: number | null;
-  until?: string | null;
-  user_count?: number | null;
-  user_window?: number | null;
-  window?: number | null;
-};
-
-export const enum GroupInboxReason {
-  NEW = 0,
-  UNIGNORED = 1,
-  REGRESSION = 2,
-  MANUAL = 3,
-  REPROCESSED = 4,
-  ESCALATING = 5,
-  ONGOING = 6,
-}
-
-export type InboxDetails = {
-  date_added?: string;
-  reason?: GroupInboxReason;
-  reason_details?: InboxReasonDetails | null;
-};
+type Annotation = {displayName: string; url: string};
 
 export type SuggestedOwnerReason =
   | 'suspectCommit'
   | 'ownershipRule'
   | 'projectOwnership'
+  | 'seerSuggested'
   // TODO: codeowners may no longer exist
   | 'codeowners';
 
@@ -361,11 +595,6 @@ export type SuggestedOwner = {
   owner: string;
   type: SuggestedOwnerReason;
 };
-
-export interface ParsedOwnershipRule {
-  matcher: {pattern: string; type: string};
-  owners: Actor[];
-}
 
 export type IssueOwnership = {
   autoAssignment:
@@ -387,6 +616,7 @@ export enum GroupActivityType {
   SET_RESOLVED_BY_AGE = 'set_resolved_by_age',
   SET_RESOLVED_IN_RELEASE = 'set_resolved_in_release',
   SET_RESOLVED_IN_COMMIT = 'set_resolved_in_commit',
+  REFERENCED_IN_COMMIT = 'referenced_in_commit',
   SET_RESOLVED_IN_PULL_REQUEST = 'set_resolved_in_pull_request',
   SET_UNRESOLVED = 'set_unresolved',
   SET_IGNORED = 'set_ignored',
@@ -406,26 +636,71 @@ export enum GroupActivityType {
   SET_ESCALATING = 'set_escalating',
   SET_PRIORITY = 'set_priority',
   DELETED_ATTACHMENT = 'deleted_attachment',
+  SEER_RCA_STARTED = 'seer_rca_started',
+  SEER_RCA_COMPLETED = 'seer_rca_completed',
+  SEER_SOLUTION_STARTED = 'seer_solution_started',
+  SEER_SOLUTION_COMPLETED = 'seer_solution_completed',
+  SEER_CODING_STARTED = 'seer_coding_started',
+  SEER_CODING_COMPLETED = 'seer_coding_completed',
+  SEER_PR_CREATED = 'seer_pr_created',
+  SEER_PR_READY_FOR_REVIEW = 'seer_pr_ready_for_review',
+  SEER_ITERATION_STARTED = 'seer_iteration_started',
+  SEER_ITERATION_COMPLETED = 'seer_iteration_completed',
+  SEER_STOPPED = 'seer_stopped',
+  PULL_REQUEST_CLOSED = 'pull_request_closed',
+  PULL_REQUEST_REOPENED = 'pull_request_reopened',
+  PULL_REQUEST_MERGED = 'pull_request_merged',
+  PULL_REQUEST_UNLINKED = 'pull_request_unlinked',
+  TRIGGER_AUTOFIX = 'trigger_autofix',
+  UNLINK_EXTERNAL_ISSUE = 'unlink_external_issue',
+  UNLINK_PLATFORM_EXTERNAL_ISSUE = 'unlink_platform_external_issue',
+  IMPACT_ASSESSMENT = 'impact_assessment',
+  INVESTIGATION_LINKED = 'investigation_linked',
+  INVESTIGATION_STARTED = 'investigation_started',
 }
+
+export const SEER_ACTIVITY_TYPES = new Set<GroupActivityType>([
+  GroupActivityType.SEER_RCA_STARTED,
+  GroupActivityType.SEER_RCA_COMPLETED,
+  GroupActivityType.SEER_SOLUTION_STARTED,
+  GroupActivityType.SEER_SOLUTION_COMPLETED,
+  GroupActivityType.SEER_CODING_STARTED,
+  GroupActivityType.SEER_CODING_COMPLETED,
+  GroupActivityType.SEER_PR_CREATED,
+  GroupActivityType.SEER_ITERATION_STARTED,
+  GroupActivityType.SEER_ITERATION_COMPLETED,
+  GroupActivityType.SEER_PR_READY_FOR_REVIEW,
+  GroupActivityType.SEER_STOPPED,
+  GroupActivityType.TRIGGER_AUTOFIX,
+]);
 
 interface GroupActivityBase {
   dateCreated: string;
   id: string;
-  project: Project;
   assignee?: string;
   issue?: Group;
+  sentry_app?: AvatarSentryApp;
+  /**
+   * Where the action came from, e.g. `web`, `api`, `sentry-cli`, `mcp:cursor`
+   */
+  source?: null | string;
   user?: null | User;
 }
 
+export interface GroupActivityIntegrationData {
+  integration_id?: number | string;
+  provider?: string;
+  provider_key?: string;
+}
+
 export interface GroupActivityNote extends GroupActivityBase {
-  data: {
-    text: string;
-  };
+  commentId: string;
+  data: {text: string};
   type: GroupActivityType.NOTE;
 }
 
 interface GroupActivitySetResolved extends GroupActivityBase {
-  data: {};
+  data: GroupActivityIntegrationData & Record<string, string>;
   type: GroupActivityType.SET_RESOLVED;
 }
 
@@ -448,14 +723,12 @@ interface GroupActivitySetResolvedIntegration extends GroupActivityBase {
 }
 
 interface GroupActivitySetUnresolved extends GroupActivityBase {
-  data: {};
+  data: GroupActivityIntegrationData & Record<string, string>;
   type: GroupActivityType.SET_UNRESOLVED;
 }
 
 interface GroupActivitySetUnresolvedForecast extends GroupActivityBase {
-  data: {
-    forecast: number;
-  };
+  data: GroupActivityIntegrationData & {forecast: number};
   type: GroupActivityType.SET_UNRESOLVED;
 }
 
@@ -488,7 +761,7 @@ interface GroupActivitySetPrivate extends GroupActivityBase {
 }
 
 interface GroupActivitySetByAge extends GroupActivityBase {
-  data: Record<string, any>;
+  data: {age?: number | string};
   type: GroupActivityType.SET_RESOLVED_BY_AGE;
 }
 
@@ -524,33 +797,85 @@ interface GroupActivityRegression extends GroupActivityBase {
   type: GroupActivityType.SET_REGRESSION;
 }
 
-export interface GroupActivitySetByResolvedInNextSemverRelease extends GroupActivityBase {
-  data: {
-    // Set for semver releases
-    current_release_version: string;
-  };
-  type: GroupActivityType.SET_RESOLVED_IN_RELEASE;
+interface GroupActivityResolvedInReleaseData extends GroupActivityIntegrationData {
+  /** The commit that caused the release to resolve the issue. */
+  commit?: Commit | null;
+  inNextRelease?: boolean;
 }
 
-export interface GroupActivitySetByResolvedInRelease extends GroupActivityBase {
-  data: {
-    version?: string;
-  };
+interface GroupActivityResolvedAfterCurrentReleaseData extends GroupActivityResolvedInReleaseData {
+  /** The current release; later releases resolve the issue. */
+  current_release_version: string;
+}
+
+interface GroupActivityResolvedInSpecificReleaseData extends GroupActivityResolvedInReleaseData {
+  version?: string;
+}
+
+interface GroupActivitySetByResolvedInRelease extends GroupActivityBase {
+  data:
+    | GroupActivityResolvedAfterCurrentReleaseData
+    | GroupActivityResolvedInSpecificReleaseData;
   type: GroupActivityType.SET_RESOLVED_IN_RELEASE;
 }
 
 interface GroupActivitySetByResolvedInCommit extends GroupActivityBase {
-  data: {
-    commit?: Commit;
-  };
+  data: {commit?: Commit | null};
   type: GroupActivityType.SET_RESOLVED_IN_COMMIT;
 }
 
-interface GroupActivitySetByResolvedInPullRequest extends GroupActivityBase {
-  data: {
-    pullRequest?: PullRequest;
-  };
+interface GroupActivityReferencedInCommit extends GroupActivityBase {
+  data: {commit?: Commit | null};
+  type: GroupActivityType.REFERENCED_IN_COMMIT;
+}
+
+export interface GroupActivitySetByResolvedInPullRequest extends GroupActivityBase {
+  data: {pullRequest?: PullRequest | null};
   type: GroupActivityType.SET_RESOLVED_IN_PULL_REQUEST;
+}
+
+export interface GroupActivityPullRequestClosed extends GroupActivityBase {
+  data: {pullRequest?: PullRequest | null};
+  type: GroupActivityType.PULL_REQUEST_CLOSED;
+}
+
+interface GroupActivityPullRequestReopened extends GroupActivityBase {
+  data: {pullRequest?: PullRequest | null};
+  type: GroupActivityType.PULL_REQUEST_REOPENED;
+}
+
+interface GroupActivityPullRequestMerged extends GroupActivityBase {
+  data: {pullRequest?: PullRequest | null};
+  type: GroupActivityType.PULL_REQUEST_MERGED;
+}
+
+interface GroupActivityPullRequestUnlinked extends GroupActivityBase {
+  data: {pullRequest?: PullRequest | null};
+  type: GroupActivityType.PULL_REQUEST_UNLINKED;
+}
+
+/**
+ * Mirrors `sentry.seer.autofix.constants.AutofixReferrer` on the backend.
+ * Keep these values in sync when the backend enum changes.
+ */
+type AutofixReferrer =
+  | 'api.cli'
+  | 'api.group_ai_autofix'
+  | 'api.linear_agent'
+  | 'api.mcp'
+  | 'api.web'
+  | 'autofix.on_completion_hook'
+  | 'github.check_suite'
+  | 'github.pr_comment'
+  | 'github.pr_review'
+  | 'issue_summary.post_process_fixability'
+  | 'night_shift'
+  | 'slack'
+  | 'unknown';
+
+interface GroupActivityTriggerAutofix extends GroupActivityBase {
+  data: {referrer?: AutofixReferrer};
+  type: GroupActivityType.TRIGGER_AUTOFIX;
 }
 
 export interface GroupActivitySetIgnored extends GroupActivityBase {
@@ -568,47 +893,27 @@ export interface GroupActivitySetIgnored extends GroupActivityBase {
 }
 
 export interface GroupActivityReprocess extends GroupActivityBase {
-  data: {
-    eventCount: number;
-    newGroupId: number;
-    oldGroupId: number;
-  };
+  data: {eventCount: number; newGroupId: number; oldGroupId: number};
   type: GroupActivityType.REPROCESS;
 }
 
 interface GroupActivityUnmergeDestination extends GroupActivityBase {
-  data: {
-    fingerprints: string[];
-    source?: {
-      id: string;
-      shortId: string;
-    };
-  };
+  data: {fingerprints: string[]; source?: {id: string; shortId: string}};
   type: GroupActivityType.UNMERGE_DESTINATION;
 }
 
 interface GroupActivityUnmergeSource extends GroupActivityBase {
-  data: {
-    fingerprints: string[];
-    destination?: {
-      id: string;
-      shortId: string;
-    };
-  };
+  data: {fingerprints: string[]; destination?: {id: string; shortId: string}};
   type: GroupActivityType.UNMERGE_SOURCE;
 }
 
 interface GroupActivityMerge extends GroupActivityBase {
-  data: {
-    issues: any[];
-  };
+  data: {issues: any[]};
   type: GroupActivityType.MERGE;
 }
 
 interface GroupActivityAutoSetOngoing extends GroupActivityBase {
-  data: {
-    afterDays?: number;
-  };
+  data: {after_days?: number};
   type: GroupActivityType.AUTO_SET_ONGOING;
 }
 
@@ -626,11 +931,8 @@ export interface GroupActivitySetEscalating extends GroupActivityBase {
   type: GroupActivityType.SET_ESCALATING;
 }
 
-export interface GroupActivitySetPriority extends GroupActivityBase {
-  data: {
-    priority: PriorityLevel;
-    reason: string;
-  };
+interface GroupActivitySetPriority extends GroupActivityBase {
+  data: {priority: PriorityLevel; reason: string};
   type: GroupActivityType.SET_PRIORITY;
 }
 
@@ -638,8 +940,8 @@ export interface GroupActivityAssigned extends GroupActivityBase {
   data: {
     assignee: string;
     assigneeType: string;
-    user: Team | User;
     assigneeEmail?: string;
+    assigneeName?: string;
     /**
      * If the user was assigned via an integration
      */
@@ -648,29 +950,180 @@ export interface GroupActivityAssigned extends GroupActivityBase {
       | 'codeowners'
       | 'slack'
       | 'msteams'
-      | 'suspectCommitter';
+      | 'suspectCommitter'
+      | 'seerSuggested';
     /** Codeowner or Project owner rule as a string */
     rule?: string;
+    user?: Team | User;
   };
   type: GroupActivityType.ASSIGNED;
 }
 
-export interface GroupActivityCreateIssue extends GroupActivityBase {
+interface GroupActivityCreateIssue extends GroupActivityBase {
   data: {
     location: string;
     provider: string;
     title: string;
+    label?: string;
     new?: boolean;
   };
   type: GroupActivityType.CREATE_ISSUE;
 }
 
 interface GroupActivityDeletedAttachment extends GroupActivityBase {
-  data: {};
+  data: Record<string, string>;
   type: GroupActivityType.DELETED_ATTACHMENT;
 }
 
+interface GroupActivitySeerRcaStarted extends GroupActivityBase {
+  data: {run_id?: number};
+  type: GroupActivityType.SEER_RCA_STARTED;
+}
+
+interface GroupActivitySeerRcaCompleted extends GroupActivityBase {
+  data: {run_id?: number; summary?: string};
+  type: GroupActivityType.SEER_RCA_COMPLETED;
+}
+
+interface GroupActivitySeerSolutionStarted extends GroupActivityBase {
+  data: {run_id?: number};
+  type: GroupActivityType.SEER_SOLUTION_STARTED;
+}
+
+interface GroupActivitySeerSolutionCompleted extends GroupActivityBase {
+  data: {run_id?: number; summary?: string};
+  type: GroupActivityType.SEER_SOLUTION_COMPLETED;
+}
+
+interface GroupActivitySeerCodingStarted extends GroupActivityBase {
+  data: {run_id?: number};
+  type: GroupActivityType.SEER_CODING_STARTED;
+}
+
+interface GroupActivitySeerCodingCompleted extends GroupActivityBase {
+  data: {run_id?: number};
+  type: GroupActivityType.SEER_CODING_COMPLETED;
+}
+
+interface GroupActivitySeerPrCreated extends GroupActivityBase {
+  data: {
+    pull_requests?: Array<{
+      provider: string;
+      pull_request: {pr_number: number; pr_url: string};
+      repo_name: string;
+    }>;
+    run_id?: number;
+  };
+  type: GroupActivityType.SEER_PR_CREATED;
+}
+interface GroupActivitySeerPrReadyForReview extends GroupActivityBase {
+  data: {
+    pull_requests?: Array<{
+      provider: string;
+      pull_request: {pr_number: number; pr_url: string};
+      repo_name: string;
+    }>;
+    run_id?: number;
+  };
+  type: GroupActivityType.SEER_PR_READY_FOR_REVIEW;
+}
+
+interface GroupActivitySeerIterationStarted extends GroupActivityBase {
+  data: {iteration_index?: number; referrer?: AutofixReferrer; run_id?: number};
+  type: GroupActivityType.SEER_ITERATION_STARTED;
+}
+
+interface GroupActivitySeerIterationCompleted extends GroupActivityBase {
+  data: {
+    code_changes?: unknown;
+    iteration_index?: number;
+    pull_requests?: Array<{
+      provider: string;
+      pull_request: {pr_number: number; pr_url: string};
+      repo_name: string;
+    }>;
+    run_id?: number;
+  };
+  type: GroupActivityType.SEER_ITERATION_COMPLETED;
+}
+
+interface GroupActivitySeerStopped extends GroupActivityBase {
+  data: {reason?: string; run_id?: number; suggestion?: string};
+  type: GroupActivityType.SEER_STOPPED;
+}
+
+interface GroupActivityUnlinkExternalIssue extends GroupActivityBase {
+  data: {external_issue_key: string; provider: string};
+  type: GroupActivityType.UNLINK_EXTERNAL_ISSUE;
+}
+
+interface GroupActivityUnlinkPlatformExternalIssue extends GroupActivityBase {
+  data: {display_name: string; service_type: string; web_url: string};
+  type: GroupActivityType.UNLINK_PLATFORM_EXTERNAL_ISSUE;
+}
+
+export type ImpactLevel = 'super_low' | 'low' | 'moderate' | 'high' | 'super_high';
+
+interface ImpactCitation {
+  claim: string;
+  reference: string;
+  source: string;
+}
+
+export interface ImpactAssessment {
+  citations: ImpactCitation[];
+  description: string;
+  level: ImpactLevel | null;
+  score: number | null;
+  sourceEventId: string;
+}
+
+export interface GroupActivityImpactAssessment extends GroupActivityBase {
+  data: ImpactAssessment;
+  type: GroupActivityType.IMPACT_ASSESSMENT;
+}
+
+interface LinkedInvestigation {
+  id: string;
+  status: 'active' | 'archived';
+  title: string;
+}
+
+export interface GroupActivityInvestigationLinked extends GroupActivityBase {
+  data: {
+    hypothesisId: string;
+    /**
+     * The confirmed hypothesis whose evidence named this issue.
+     */
+    hypothesisStatement: string;
+    /**
+     * Null once the investigation is deleted.
+     */
+    investigation: LinkedInvestigation | null;
+    /**
+     * Seer's note on the evidence, usually counts and culprits.
+     */
+    reason: string | null;
+  };
+  type: GroupActivityType.INVESTIGATION_LINKED;
+}
+
+/**
+ * An investigation was started from this issue, by a user or a Seer automation.
+ */
+interface GroupActivityInvestigationStarted extends GroupActivityBase {
+  data: {
+    /**
+     * Null once the investigation is deleted.
+     */
+    investigation: LinkedInvestigation | null;
+  };
+  type: GroupActivityType.INVESTIGATION_STARTED;
+}
+
 export type GroupActivity =
+  | GroupActivityUnlinkExternalIssue
+  | GroupActivityUnlinkPlatformExternalIssue
   | GroupActivityNote
   | GroupActivitySetResolved
   | GroupActivitySetResolvedIntegration
@@ -680,8 +1133,8 @@ export type GroupActivity =
   | GroupActivitySetIgnored
   | GroupActivitySetByAge
   | GroupActivitySetByResolvedInRelease
-  | GroupActivitySetByResolvedInNextSemverRelease
   | GroupActivitySetByResolvedInCommit
+  | GroupActivityReferencedInCommit
   | GroupActivitySetByResolvedInPullRequest
   | GroupActivityFirstSeen
   | GroupActivityMerge
@@ -698,7 +1151,26 @@ export type GroupActivity =
   | GroupActivityAutoSetOngoing
   | GroupActivitySetEscalating
   | GroupActivitySetPriority
-  | GroupActivityDeletedAttachment;
+  | GroupActivityDeletedAttachment
+  | GroupActivitySeerRcaStarted
+  | GroupActivitySeerRcaCompleted
+  | GroupActivitySeerSolutionStarted
+  | GroupActivitySeerSolutionCompleted
+  | GroupActivitySeerCodingStarted
+  | GroupActivitySeerCodingCompleted
+  | GroupActivitySeerPrCreated
+  | GroupActivitySeerPrReadyForReview
+  | GroupActivitySeerIterationStarted
+  | GroupActivitySeerIterationCompleted
+  | GroupActivitySeerStopped
+  | GroupActivityPullRequestClosed
+  | GroupActivityPullRequestReopened
+  | GroupActivityPullRequestMerged
+  | GroupActivityPullRequestUnlinked
+  | GroupActivityTriggerAutofix
+  | GroupActivityImpactAssessment
+  | GroupActivityInvestigationLinked
+  | GroupActivityInvestigationStarted;
 
 export type Activity = GroupActivity;
 
@@ -733,7 +1205,6 @@ export interface IgnoredStatusDetails {
 }
 export interface ResolvedStatusDetails {
   actor?: AvatarUser;
-  autoResolved?: boolean;
   inCommit?: {
     commit?: string;
     dateCreated?: string;
@@ -742,14 +1213,10 @@ export interface ResolvedStatusDetails {
   };
   inNextRelease?: boolean;
   inRelease?: string;
-  inUpcomingRelease?: boolean;
   repository?: string;
 }
 interface ReprocessingStatusDetails {
-  info: {
-    dateCreated: string;
-    totalEvents: number;
-  } | null;
+  info: {dateCreated: string; totalEvents: number} | null;
   pendingEvents: number;
 }
 
@@ -762,18 +1229,12 @@ export interface TeamParticipant extends Team {
 }
 
 /**
- * The payload sent when marking reviewed
- */
-export interface MarkReviewed {
-  inbox: false;
-}
-/**
  * The payload sent when updating a group's status
  */
 
 export interface GroupStatusResolution {
   status: GroupStatus.RESOLVED | GroupStatus.UNRESOLVED | GroupStatus.IGNORED;
-  statusDetails: ResolvedStatusDetails | IgnoredStatusDetails | {};
+  statusDetails: ResolvedStatusDetails | IgnoredStatusDetails | Record<string, unknown>;
   substatus?: GroupSubstatus | null;
 }
 
@@ -800,6 +1261,33 @@ export const enum PriorityLevel {
   LOW = 'low',
 }
 
+export const enum FixabilityScoreThresholds {
+  SUPER_HIGH = 'super_high',
+  HIGH = 'high',
+  MEDIUM = 'medium',
+  LOW = 'low',
+  SUPER_LOW = 'super_low',
+}
+
+export enum ProgressState {
+  IDENTIFIED = 'identified',
+  ASSIGNED = 'assigned',
+  DIAGNOSED = 'diagnosed',
+  FIX_PROPOSED = 'fix_proposed',
+  FIX_APPLIED = 'fix_applied',
+}
+
+interface GroupDerivedData {
+  hasOpenFixPr: boolean;
+  hasRootCause: boolean;
+  isAssigned: boolean;
+  lastProgressedAt: string | null;
+  progress: ProgressState;
+  status: 'open' | 'closed';
+  viewCount: number;
+  impact?: ImpactAssessment | null;
+}
+
 // TODO(ts): incomplete
 export interface BaseGroup {
   activity: GroupActivity[];
@@ -822,9 +1310,6 @@ export interface BaseGroup {
   participants: Array<UserParticipant | TeamParticipant>;
   permalink: string;
   platform: PlatformKey;
-  pluginActions: TitledPlugin[];
-  pluginContexts: any[]; // TODO(ts)
-  pluginIssues: TitledPlugin[];
   priority: PriorityLevel;
   priorityLockedAt: string | null;
   project: Project;
@@ -837,21 +1322,35 @@ export interface BaseGroup {
   title: string;
   type: EventOrGroupType;
   userReportCount: number;
-  inbox?: InboxDetails | null | false;
+  derivedData?: GroupDerivedData;
   integrationIssues?: ExternalIssue[];
   latestEvent?: Event;
   latestEventHasAttachments?: boolean;
-  openPeriods?: GroupOpenPeriod[] | null;
   owners?: SuggestedOwner[] | null;
+  seerAutofixLastTriggered?: string | null;
+  seerExplorerAutofixLastTriggered?: string | null;
+  seerFixabilityScore?: number | null;
   sentryAppIssues?: PlatformExternalIssue[];
   substatus?: GroupSubstatus | null;
 }
 
+export interface GroupOpenPeriodActivity {
+  dateCreated: string;
+  eventId: string | null;
+  id: string;
+  type: 'opened' | 'status_change' | 'closed';
+  value: 'high' | 'medium' | null;
+}
+
 export interface GroupOpenPeriod {
+  activities: GroupOpenPeriodActivity[];
   duration: string;
-  end: string;
+  end: string | null;
+  groupId: string;
+  id: string;
   isOpen: boolean;
   lastChecked: string;
+  shortId: string | null;
   start: string;
 }
 
@@ -860,30 +1359,51 @@ export interface GroupReprocessing extends BaseGroup, GroupStats {
   statusDetails: ReprocessingStatusDetails;
 }
 
-export interface GroupResolved extends BaseGroup, GroupStats {
+interface GroupResolved extends BaseGroup, GroupStats {
   status: GroupStatus.RESOLVED;
   statusDetails: ResolvedStatusDetails;
 }
 
-export interface GroupIgnored extends BaseGroup, GroupStats {
+interface GroupIgnored extends BaseGroup, GroupStats {
   status: GroupStatus.IGNORED;
   statusDetails: IgnoredStatusDetails;
 }
 
 export interface GroupUnresolved extends BaseGroup, GroupStats {
   status: GroupStatus.UNRESOLVED;
-  statusDetails: {};
+  statusDetails: Record<string, unknown>;
 }
 
 export type Group = GroupUnresolved | GroupResolved | GroupIgnored | GroupReprocessing;
 
+// Maps to SimpleGroupSerializer in the backend
+export type SimpleGroup = {
+  culprit: string | null;
+  firstSeen: string;
+  id: string;
+  issueCategory: IssueCategory;
+  issueType: IssueType;
+  lastSeen: string;
+  level: Level;
+  metadata: EventMetadata;
+  project: AvatarProject;
+  shortId: string;
+  status: GroupStatus;
+  substatus: GroupSubstatus | null;
+  title: string;
+  type: EventOrGroupType;
+};
+
 export interface GroupTombstone {
   actor: AvatarUser;
   culprit: string;
+  dateAdded: string | null;
   id: string;
   level: Level;
   metadata: EventMetadata;
   type: EventOrGroupType;
+  lastSeen?: string;
+  timesSeen?: number;
   title?: string;
 }
 export interface GroupTombstoneHelper extends GroupTombstone {
@@ -901,7 +1421,7 @@ export type Meta = {
 };
 
 export type MetaError = string | [string, any];
-export type MetaRemark = Array<string | number>;
+type MetaRemark = Array<string | number>;
 
 export type ChunkType = {
   rule_id: string | number;
@@ -916,31 +1436,32 @@ export type ChunkType = {
 export type UserReport = {
   comments: string;
   dateCreated: string;
-  email: string;
+  email: string | null;
   event: {eventID: string; id: string};
   eventID: string;
   id: string;
-  issue: Group;
-  name: string;
-  user: User;
+  name: string | null;
+  user: {
+    avatarUrl: string | null;
+    email: string | null;
+    id: string;
+    ipAddress: string | null;
+    name: string | null;
+    username: string | null;
+  } | null;
+  issue?: Group | null;
 };
 
 export type KeyValueListDataItem = {
   key: string;
   subject: string;
-  action?: {
-    link?: string | LocationDescriptor;
-  };
+  action?: {link?: LocationDescriptor};
   actionButton?: React.ReactNode;
   /**
    * If true, the action button will always be visible, not just on hover.
    */
   actionButtonAlwaysVisible?: boolean;
-  isContextData?: boolean;
-  isMultiValue?: boolean;
-  meta?: Meta;
   subjectDataTestId?: string;
-  subjectIcon?: React.ReactNode;
   subjectNode?: React.ReactNode;
   value?: React.ReactNode | Record<string, string | number>;
 };
@@ -955,19 +1476,4 @@ export type ShortIdResponse = {
   organizationSlug: string;
   projectSlug: string;
   shortId: string;
-};
-
-/**
- * Note used in Group Activity and Alerts for users to comment
- */
-export type Note = {
-  /**
-   * Array of [id, display string] tuples used for @-mentions
-   */
-  mentions: Array<[string, string]>;
-
-  /**
-   * Note contents (markdown allowed)
-   */
-  text: string;
 };

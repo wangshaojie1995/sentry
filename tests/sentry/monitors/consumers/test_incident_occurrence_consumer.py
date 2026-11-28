@@ -14,7 +14,6 @@ from sentry.monitors.consumers.incident_occurrences_consumer import (
 )
 from sentry.monitors.models import (
     CheckInStatus,
-    MonitorCheckIn,
     MonitorEnvironment,
     MonitorIncident,
     MonitorStatus,
@@ -36,7 +35,7 @@ def send_incident_occurrence(
     consumer: ProcessingStrategy[KafkaPayload],
     ts: datetime,
     incident_occurrence: IncidentOccurrence,
-):
+) -> None:
     value = BrokerValue(
         KafkaPayload(b"fake-key", MONITORS_INCIDENT_OCCURRENCES.encode(incident_occurrence), []),
         partition,
@@ -47,7 +46,7 @@ def send_incident_occurrence(
 
 
 class MonitorsIncidentOccurrenceConsumerTestCase(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.monitor = self.create_monitor()
         self.monitor_environment = MonitorEnvironment.objects.create(
@@ -55,10 +54,8 @@ class MonitorsIncidentOccurrenceConsumerTestCase(TestCase):
             environment_id=self.environment.id,
             status=MonitorStatus.ERROR,
         )
-        self.failed_checkin = MonitorCheckIn.objects.create(
-            monitor=self.monitor,
+        self.failed_checkin = self.create_monitor_checkin(
             monitor_environment=self.monitor_environment,
-            project_id=self.project.id,
             status=CheckInStatus.MISSED,
             date_added=timezone.now(),
         )
@@ -70,7 +67,7 @@ class MonitorsIncidentOccurrenceConsumerTestCase(TestCase):
         )
 
     @mock.patch("sentry.monitors.consumers.incident_occurrences_consumer.send_incident_occurrence")
-    def test_simple(self, mock_send_incident_occurrence):
+    def test_simple(self, mock_send_incident_occurrence: mock.MagicMock) -> None:
         ts = timezone.now().replace(second=0, microsecond=0)
 
         consumer = create_consumer()
@@ -95,7 +92,7 @@ class MonitorsIncidentOccurrenceConsumerTestCase(TestCase):
         )
 
     @mock.patch("sentry.monitors.consumers.incident_occurrences_consumer.logger")
-    def test_missing_data(self, mock_logger):
+    def test_missing_data(self, mock_logger: mock.MagicMock) -> None:
         ts = timezone.now().replace(second=0, microsecond=0)
 
         consumer = create_consumer()
@@ -147,9 +144,9 @@ class MonitorsIncidentOccurrenceConsumerTestCase(TestCase):
     @override_options({"crons.system_incidents.use_decisions": True})
     def test_delayed_decision_dispatch(
         self,
-        mock_memoized_tick_decision,
-        mock_send_incident_occurrence,
-    ):
+        mock_memoized_tick_decision: mock.MagicMock,
+        mock_send_incident_occurrence: mock.MagicMock,
+    ) -> None:
         """
         Tests that the consumer does NOT send an incident occurrence when the
         clock tick decision is marked as ABNORMAL or RECOVERING. In these cases
@@ -185,9 +182,9 @@ class MonitorsIncidentOccurrenceConsumerTestCase(TestCase):
     @override_options({"crons.system_incidents.use_decisions": True})
     def test_incident_decision_dispatch(
         self,
-        mock_memoized_tick_decision,
-        mock_send_incident_occurrence,
-    ):
+        mock_memoized_tick_decision: mock.MagicMock,
+        mock_send_incident_occurrence: mock.MagicMock,
+    ) -> None:
         """
         Tests that the cosnumer does NOT send an incident occurrence when the
         clock decision is INCIDENT, in which case we should update the failed

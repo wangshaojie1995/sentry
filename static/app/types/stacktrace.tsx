@@ -11,38 +11,26 @@ export enum StackType {
   MINIFIED = 'minified',
 }
 
-export type StacktraceType = {
-  framesOmitted: any;
+export interface StacktraceType {
+  /**
+   * Omitted segment of frames (start, end)
+   */
+  framesOmitted: [start: number, end: number] | null;
   hasSystemFrames: boolean;
-  registers: Record<string, any> | null;
+  registers: Record<string, string | null> | null;
   frames?: Frame[];
-};
+}
 
-export type RawStacktrace = StacktraceType | null;
+interface MechanismMeta {
+  errno?: {number: number; name?: string};
+  mach_exception?: {code: number; exception: number; subcode: number; name?: string};
+  signal?: {number: number; code?: number; code_name?: string; name?: string};
+}
 
-type MechanismMeta = {
-  errno?: {
-    number: number;
-    name?: string;
-  };
-  mach_exception?: {
-    code: number;
-    exception: number;
-    subcode: number;
-    name?: string;
-  };
-  signal?: {
-    number: number;
-    code?: number;
-    code_name?: string;
-    name?: string;
-  };
-};
-
-export type StackTraceMechanism = {
+export interface StackTraceMechanism {
   handled: boolean;
   type: string;
-  data?: object;
+  data?: Record<PropertyKey, string | unknown[] | Record<PropertyKey, unknown> | Date>;
   description?: string;
   exception_id?: number;
   help_link?: string;
@@ -51,4 +39,4 @@ export type StackTraceMechanism = {
   parent_id?: number;
   source?: string;
   synthetic?: boolean;
-};
+}

@@ -1,120 +1,188 @@
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import SelectField from 'sentry/components/forms/fields/selectField';
-import Form from 'sentry/components/forms/form';
-import NarrowLayout from 'sentry/components/narrowLayout';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {useMutation, useQuery} from '@tanstack/react-query';
+import {useQueryState} from 'nuqs';
+import {z} from 'zod';
+
+import {defaultFormOptions, useScrapsForm} from '@sentry/scraps/form';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {Heading, Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {NarrowLayout} from 'sentry/components/narrowLayout';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {RequestError} from 'sentry/utils/requestError/requestError';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
+import {useLocation} from 'sentry/utils/useLocation';
+import {parseAsSingleScalar} from 'sentry/views/explore/queryParams/parsers';
 
-type Props = RouteComponentProps<{}, {}>;
+type TransferDetails = {organizations: Organization[]; project: Project};
 
-type TransferDetails = {
-  organizations: Organization[];
-  project: Project;
-};
+const schema = z.object({
+  organization: z
+    .string()
+    .nullable()
+    .refine(value => value !== null, t('Please select an organization')),
+});
 
-type State = {
-  transferDetails: TransferDetails | null;
-} & DeprecatedAsyncComponent['state'];
-
-class AcceptProjectTransfer extends DeprecatedAsyncComponent<Props, State> {
-  disableErrorReport = false;
-
-  get regionHost(): string | undefined {
-    // Because this route happens outside of OrganizationContext we
-    // need to use initial data to decide which host to send the request to
-    // as `/accept-transfer/` cannot be resolved to a region.
-    const initialData = window.__initialData;
-    let host: string | undefined = undefined;
-    if (initialData && initialData.links?.regionUrl !== initialData.links?.sentryUrl) {
-      host = initialData.links.regionUrl;
-    }
-
-    return host;
+// Because this route happens outside of OrganizationContext we need to use
+// initial data to decide which host to send the request to as
+// `/accept-transfer/` cannot be resolved to a region.
+function getRegionHost(): string | undefined {
+  const initialData = window.__initialData;
+  if (initialData && initialData.links?.regionUrl !== initialData.links?.sentryUrl) {
+    return initialData.links.regionUrl;
   }
+  return undefined;
+}
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const query = this.props.location.query;
-    const host = this.regionHost;
-    return [['transferDetails', '/accept-transfer/', {query, host}]];
-  }
+interface TransferFormProps {
+  regionHost: string | undefined;
+  transferData: unknown;
+  transferDetails: TransferDetails;
+}
 
-  getTitle() {
-    return t('Accept Project Transfer');
-  }
+function AcceptProjectTransferForm({
+  transferDetails,
+  transferData,
+  regionHost,
+}: TransferFormProps) {
+  const options = transferDetails.organizations.map(org => ({
+    label: org.slug,
+    value: org.slug,
+  }));
 
-  handleSubmit = (formData: any) => {
-    this.api.request('/accept-transfer/', {
-      method: 'POST',
-      host: this.regionHost,
-      data: {
-        data: this.props.location.query.data,
-        organization: formData.organization,
-      },
-      success: () => {
-        const orgSlug = formData.organization;
-        const projectSlug = this.state?.transferDetails?.project.slug;
-        const sentryUrl = ConfigStore.get('links').sentryUrl;
-        if (!projectSlug) {
-          window.location.href = `${sentryUrl}/organizations/${orgSlug}/projects/`;
-        } else {
-          window.location.href = `${sentryUrl}/organizations/${orgSlug}/settings/projects/${projectSlug}/teams/`;
-          // done this way since we need to change subdomains
-        }
-      },
-      error: error => {
-        const errorMsg =
-          error?.responseJSON && typeof error.responseJSON.detail === 'string'
-            ? error.responseJSON.detail
-            : '';
-
-        addErrorMessage(
-          t('Unable to transfer project') + errorMsg ? `: ${errorMsg}` : ''
+  const {mutateAsync: submitTransfer} = useMutation({
+    mutationFn: (payload: {data: unknown; organization: string}) =>
+      fetchMutation({
+        method: 'POST',
+        url: getApiUrl('/accept-transfer/'),
+        data: payload,
+        options: {host: regionHost},
+      }),
+    onSuccess: (_data, payload) => {
+      const orgSlug = payload.organization;
+      const projectSlug = transferDetails.project.slug;
+      const sentryUrl = ConfigStore.get('links').sentryUrl;
+      if (projectSlug) {
+        // done this way since we need to change subdomains
+        testableWindowLocation.assign(
+          `${sentryUrl}/organizations/${orgSlug}/settings/projects/${projectSlug}/teams/`
         );
-      },
-    });
-  };
+      } else {
+        testableWindowLocation.assign(`${sentryUrl}/organizations/${orgSlug}/projects/`);
+      }
+    },
+    onError: error => {
+      const errorMsg =
+        error instanceof RequestError && typeof error.responseJSON?.detail === 'string'
+          ? error.responseJSON.detail
+          : '';
 
-  renderError(error: any) {
-    let disableLog = false;
-    // Check if there is an error message with `transferDetails` endpoint
-    // If so, show as toast and ignore, otherwise log to sentry
-    if (error?.responseJSON && typeof error.responseJSON.detail === 'string') {
-      addErrorMessage(error.responseJSON.detail);
-      disableLog = true;
-    }
+      toast.error(
+        errorMsg
+          ? t('Unable to transfer project. %s', errorMsg)
+          : t('Unable to transfer project.')
+      );
+    },
+  });
 
-    return super.renderError(error, disableLog);
+  // z.input accepts null; z.output (after refine) does not
+  const defaultValues: z.input<typeof schema> = {organization: options[0]?.value ?? null};
+
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues,
+    validators: {onDynamic: schema},
+    onSubmit: ({value}) => {
+      // schema.parse validates and narrows null away
+      const {organization} = schema.parse(value);
+      return submitTransfer({data: transferData, organization}).catch(() => {});
+    },
+  });
+
+  return (
+    <form.AppForm form={form}>
+      <Stack gap="xl">
+        <form.AppField name="organization">
+          {field => (
+            <field.Layout.Stack label={t('Organization')} required>
+              <field.Select
+                value={field.state.value}
+                onChange={field.handleChange}
+                options={options}
+              />
+            </field.Layout.Stack>
+          )}
+        </form.AppField>
+        <Flex justify="end" borderTop="secondary" paddingTop="xl" paddingBottom="xl">
+          <form.SubmitButton variant="danger">{t('Transfer Project')}</form.SubmitButton>
+        </Flex>
+      </Stack>
+    </form.AppForm>
+  );
+}
+
+function AcceptProjectTransfer() {
+  const location = useLocation();
+  const [transferData] = useQueryState('data', parseAsSingleScalar);
+
+  const {
+    data: transferDetails,
+    isPending,
+    isError,
+    error,
+    refetch,
+  } = useQuery(
+    apiOptions.as<TransferDetails>()('/accept-transfer/', {
+      query: location.query,
+      host: getRegionHost(),
+      staleTime: 0,
+    })
+  );
+
+  if (isPending) {
+    return <LoadingIndicator />;
   }
 
-  renderBody() {
-    const {transferDetails} = this.state;
-    const options = transferDetails?.organizations.map(org => ({
-      label: org.slug,
-      value: org.slug,
-    }));
-    const organization = options?.[0]?.value;
-
+  if (isError) {
     return (
-      <NarrowLayout>
-        <SentryDocumentTitle title={t('Accept Project Transfer')} />
-        <SettingsPageHeader title={t('Approve Transfer Project Request')} />
-        <p>
-          {tct(
-            'Projects must be transferred to a specific [organization]. You can grant specific teams access to the project later under the [projectSettings]. (Note that granting access to at least one team is necessary for the project to appear in all parts of the UI.)',
-            {
-              organization: <strong>{t('Organization')}</strong>,
-              projectSettings: <strong>{t('Project Settings')}</strong>,
-            }
-          )}
-        </p>
-        {transferDetails && (
-          <p>
+      <LoadingError
+        message={
+          error instanceof RequestError && typeof error.responseJSON?.detail === 'string'
+            ? error.responseJSON.detail
+            : undefined
+        }
+        onRetry={refetch}
+      />
+    );
+  }
+
+  return (
+    <NarrowLayout>
+      <SentryDocumentTitle title={t('Accept Project Transfer')} />
+      <Stack gap="xl">
+        <Stack gap="md">
+          <Heading as="h3" size="xl">
+            {t('Approve Transfer Project Request')}
+          </Heading>
+          <Text as="p">
+            {tct(
+              'Projects must be transferred to a specific [organization]. You can grant specific teams access to the project later under the [projectSettings]. (Note that granting access to at least one team is necessary for the project to appear in all parts of the UI.)',
+              {
+                organization: <strong>{t('Organization')}</strong>,
+                projectSettings: <strong>{t('Project Settings')}</strong>,
+              }
+            )}
+          </Text>
+          <Text as="p">
             {tct(
               'Please select which [organization] you want for the project [project].',
               {
@@ -122,24 +190,16 @@ class AcceptProjectTransfer extends DeprecatedAsyncComponent<Props, State> {
                 project: transferDetails.project.slug,
               }
             )}
-          </p>
-        )}
-        <Form
-          onSubmit={this.handleSubmit}
-          submitLabel={t('Transfer Project')}
-          submitPriority="danger"
-          initialData={organization ? {organization} : undefined}
-        >
-          <SelectField
-            options={options}
-            label={t('Organization')}
-            name="organization"
-            style={{borderBottom: 'none'}}
-          />
-        </Form>
-      </NarrowLayout>
-    );
-  }
+          </Text>
+        </Stack>
+        <AcceptProjectTransferForm
+          transferDetails={transferDetails}
+          transferData={transferData ?? undefined}
+          regionHost={getRegionHost()}
+        />
+      </Stack>
+    </NarrowLayout>
+  );
 }
 
 export default AcceptProjectTransfer;

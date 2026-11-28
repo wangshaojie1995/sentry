@@ -1,20 +1,22 @@
 import {Fragment, useMemo} from 'react';
+import {useMatches} from 'react-router';
 import styled from '@emotion/styled';
+import {IconPlay} from '@sentry/icons/play';
 
-import {LinkButton, type LinkButtonProps} from 'sentry/components/button';
-import {REPLAY_LOADING_HEIGHT} from 'sentry/components/events/eventReplay/constants';
+import {LinkButton, type LinkButtonProps} from '@sentry/scraps/button';
+
 import {Provider as ReplayContextProvider} from 'sentry/components/replays/replayContext';
-import ReplayPlayer from 'sentry/components/replays/replayPlayer';
-import ReplayProcessingError from 'sentry/components/replays/replayProcessingError';
-import {IconPlay} from 'sentry/icons';
+import {SentryPlayerRoot as ReplayPlayer} from 'sentry/components/replays/replayPlayer';
+import {ReplayProcessingError} from 'sentry/components/replays/replayProcessingError';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import getRouteStringFromRoutes from 'sentry/utils/getRouteStringFromRoutes';
+import {getRouteStringFromRoutes} from 'sentry/utils/getRouteStringFromRoutes';
 import {TabKey} from 'sentry/utils/replays/hooks/useActiveReplayTab';
-import type ReplayReader from 'sentry/utils/replays/replayReader';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useRoutes} from 'sentry/utils/useRoutes';
-import FluidHeight from 'sentry/views/replays/detail/layout/fluidHeight';
+import type {ReplayReader} from 'sentry/utils/replays/replayReader';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {FluidHeight} from 'sentry/views/explore/replays/detail/layout/fluidHeight';
+import {makeReplaysPathname} from 'sentry/views/explore/replays/pathnames';
+
+import {REPLAY_LOADING_HEIGHT} from './constants';
 
 type StaticReplayPreviewProps = {
   analyticsContext: string;
@@ -22,7 +24,6 @@ type StaticReplayPreviewProps = {
   isFetching: boolean;
   replay: ReplayReader | null;
   replayId: string;
-  focusTab?: TabKey;
   fullReplayButtonProps?: Partial<Omit<LinkButtonProps, 'external'>>;
 };
 
@@ -30,28 +31,22 @@ export function StaticReplayPreview({
   analyticsContext,
   initialTimeOffsetMs,
   isFetching,
-  focusTab,
   replayId,
   fullReplayButtonProps,
   replay,
 }: StaticReplayPreviewProps) {
   const organization = useOrganization();
-  const routes = useRoutes();
+  const matches = useMatches();
   const fullReplayUrl = {
-    pathname: `/organizations/${organization.slug}/replays/${replayId}/`,
+    pathname: makeReplaysPathname({path: `/${replayId}/`, organization}),
     query: {
-      referrer: getRouteStringFromRoutes(routes),
-      t_main: focusTab ?? TabKey.ERRORS,
+      referrer: getRouteStringFromRoutes({matches}),
+      t_main: TabKey.ERRORS,
       t: initialTimeOffsetMs / 1000,
     },
   };
 
-  const offset = useMemo(
-    () => ({
-      offsetMs: initialTimeOffsetMs,
-    }),
-    [initialTimeOffsetMs]
-  );
+  const offset = useMemo(() => ({offsetMs: initialTimeOffsetMs}), [initialTimeOffsetMs]);
 
   return (
     <ReplayContextProvider
@@ -60,9 +55,9 @@ export function StaticReplayPreview({
       isFetching={isFetching}
       replay={replay}
     >
-      <PlayerContainer data-test-id="player-container">
+      <PlayerContainer>
         {replay?.hasProcessingErrors() ? (
-          <ReplayProcessingError processingErrors={replay.processingErrors()} />
+          <ReplayProcessingError replay={replay} />
         ) : (
           <Fragment>
             <StaticPanel>
@@ -73,7 +68,7 @@ export function StaticReplayPreview({
               <LinkButton
                 {...fullReplayButtonProps}
                 icon={<IconPlay />}
-                priority="primary"
+                variant="primary"
                 to={fullReplayUrl}
               >
                 {t('Open Replay')}
@@ -88,14 +83,14 @@ export function StaticReplayPreview({
 
 const PlayerContainer = styled(FluidHeight)`
   position: relative;
-  background: ${p => p.theme.background};
-  gap: ${space(1)};
+  background: ${p => p.theme.tokens.background.primary};
+  gap: ${p => p.theme.space.md};
   max-height: ${REPLAY_LOADING_HEIGHT + 16}px;
 `;
 
 const StaticPanel = styled(FluidHeight)`
-  border: 1px solid ${p => p.theme.border};
-  border-radius: ${p => p.theme.borderRadius};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  border-radius: ${p => p.theme.radius.md};
 `;
 
 const CTAOverlay = styled('div')`

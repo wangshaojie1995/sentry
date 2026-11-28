@@ -1,30 +1,30 @@
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from functools import reduce
-from typing import Any, Optional
+from typing import Any
 
 from django.utils import timezone
 
-from sentry import features
-from sentry.api import client
 from sentry.api.base import logger
-from sentry.api.serializers import serialize
+from sentry.api.client import client
 from sentry.api.utils import get_datetime_from_stats_period
 from sentry.charts import backend as charts
 from sentry.charts.types import ChartSize, ChartType
-from sentry.incidents.endpoints.serializers.alert_rule import AlertRuleSerializer
-from sentry.incidents.endpoints.serializers.incident import DetailedIncidentSerializer
+from sentry.discover.arithmetic import is_equation
 from sentry.incidents.logic import translate_aggregate_field
-from sentry.incidents.models.alert_rule import AlertRule, AlertRuleDetectionType
-from sentry.incidents.models.incident import Incident
+from sentry.incidents.typings.metric_detector import AlertContext, OpenPeriodContext
 from sentry.models.apikey import ApiKey
 from sentry.models.organization import Organization
 from sentry.snuba.dataset import Dataset
 from sentry.snuba.entity_subscription import apply_dataset_query_conditions
-from sentry.snuba.models import QuerySubscription, SnubaQuery
+from sentry.snuba.models import QuerySubscription, SnubaQuery, SnubaQueryEventType
 from sentry.snuba.referrer import Referrer
 from sentry.snuba.utils import build_query_strings
 from sentry.users.models.user import User
+from sentry.users.services.user import RpcUser
+from sentry.workflow_engine.endpoints.serializers.detector_serializer import (
+    DetectorSerializerResponse,
+)
 
 CRASH_FREE_SESSIONS = "percentage(sessions_crashed, sessions) AS _crash_rate_alert_aggregate"
 CRASH_FREE_USERS = "percentage(users_crashed, users) AS _crash_rate_alert_aggregate"
@@ -39,7 +39,9 @@ API_INTERVAL_POINTS_MIN = 150
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 
-def incident_date_range(alert_time_window: int, incident: Incident) -> Mapping[str, str]:
+def incident_date_range(
+    alert_time_window: int, date_started: datetime, date_closed: datetime | None
+) -> Mapping[str, str]:
     """
     Retrieve the start/end for graphing an incident.
     Will show at least 150 and no more than 10,000 data points.
@@ -49,8 +51,8 @@ def incident_date_range(alert_time_window: int, incident: Incident) -> Mapping[s
     min_range = time_window_milliseconds * API_INTERVAL_POINTS_MIN
     max_range = time_window_milliseconds * API_INTERVAL_POINTS_LIMIT
     now = timezone.now()
-    start_date: datetime = incident.date_started
-    end_date: datetime = incident.date_closed if incident.date_closed else now
+    start_date: datetime = date_started
+    end_date: datetime = date_closed if date_closed else now
     incident_range = max(
         (end_date - start_date).total_seconds() * 1000, 3 * time_window_milliseconds
     )
@@ -66,7 +68,7 @@ def fetch_metric_alert_sessions_data(
     organization: Organization,
     rule_aggregate: str,
     query_params: Mapping[str, str],
-    user: Optional["User"] = None,
+    user: User | RpcUser | None = None,
 ) -> Any:
     try:
         resp = client.get(
@@ -92,7 +94,7 @@ def fetch_metric_alert_events_timeseries(
     organization: Organization,
     rule_aggregate: str,
     query_params: Mapping[str, str],
-    user: Optional["User"] = None,
+    user: User | RpcUser | None = None,
 ) -> list[Any]:
     try:
         resp = client.get(
@@ -126,25 +128,26 @@ def fetch_metric_alert_events_timeseries(
         raise
 
 
-def fetch_metric_alert_incidents(
+def fetch_metric_issue_open_periods(
     organization: Organization,
-    alert_rule: AlertRule,
+    open_period_identifier: int,
     time_period: Mapping[str, str],
-    user: Optional["User"] = None,
+    user: User | RpcUser | None = None,
+    time_window: int = 0,
 ) -> list[Any]:
+    detector_id = open_period_identifier
     try:
         resp = client.get(
             auth=ApiKey(organization_id=organization.id, scope_list=["org:read"]),
             user=user,
-            path=f"/organizations/{organization.slug}/incidents/",
+            path=f"/organizations/{organization.slug}/open-periods/",
             params={
-                "alertRule": alert_rule.id,
-                "expand": "activities",
-                "includeSnapshots": True,
-                "project": -1,
+                "detectorId": detector_id,
+                "bucketSize": time_window,
                 **time_period,
             },
         )
+
         return resp.data
     except Exception as exc:
         logger.error(
@@ -155,57 +158,38 @@ def fetch_metric_alert_incidents(
         return []
 
 
-def fetch_metric_alert_anomalies(
-    organization: Organization,
-    alert_rule: AlertRule,
-    time_period: Mapping[str, str],
-    user: Optional["User"] = None,
-) -> list[Any]:
-    try:
-        resp = client.get(
-            auth=ApiKey(organization_id=organization.id, scope_list=["org:read"]),
-            user=user,
-            path=f"/organizations/{organization.slug}/alert-rules/{alert_rule.id}/anomalies/",
-            params={
-                **time_period,
-            },
-        )
-        return resp.data
-    except Exception as exc:
-        logger.error(
-            "Failed to load anomalies for chart: %s",
-            exc,
-            exc_info=True,
-        )
-        return []
-
-
 def build_metric_alert_chart(
     organization: Organization,
-    alert_rule: AlertRule,
-    selected_incident: Incident | None = None,
+    snuba_query: SnubaQuery,
+    alert_context: AlertContext,
+    open_period_context: OpenPeriodContext | None = None,
     period: str | None = None,
     start: str | None = None,
     end: str | None = None,
-    user: Optional["User"] = None,
+    user: User | RpcUser | None = None,
     size: ChartSize | None = None,
     subscription: QuerySubscription | None = None,
+    detector_serialized_response: DetectorSerializerResponse | None = None,
 ) -> str | None:
     """
     Builds the dataset required for metric alert chart the same way the frontend would
     """
-    snuba_query = alert_rule.snuba_query
     dataset = Dataset(snuba_query.dataset)
     query_type = SnubaQuery.Type(snuba_query.type)
     is_crash_free_alert = query_type == SnubaQuery.Type.CRASH_RATE
+
     style = (
-        ChartType.SLACK_METRIC_ALERT_SESSIONS
+        ChartType.SLACK_METRIC_DETECTOR_SESSIONS
         if is_crash_free_alert
-        else ChartType.SLACK_METRIC_ALERT_EVENTS
+        else ChartType.SLACK_METRIC_DETECTOR_EVENTS
     )
 
-    if selected_incident:
-        time_period = incident_date_range(snuba_query.time_window, selected_incident)
+    if open_period_context:
+        time_period = incident_date_range(
+            snuba_query.time_window,
+            open_period_context.date_started,
+            open_period_context.date_closed,
+        )
     elif start and end:
         time_period = {"start": start, "end": end}
     else:
@@ -215,42 +199,28 @@ def build_metric_alert_chart(
             "end": timezone.now().strftime(TIME_FORMAT),
         }
 
-    chart_data = {
-        "rule": serialize(alert_rule, user, AlertRuleSerializer()),
-        "selectedIncident": serialize(selected_incident, user, DetailedIncidentSerializer()),
-        "incidents": fetch_metric_alert_incidents(
+    chart_data_detector = {
+        "detector": detector_serialized_response,
+        "openPeriods": fetch_metric_issue_open_periods(
             organization,
-            alert_rule,
+            alert_context.action_identifier_id,
             time_period,
             user,
+            snuba_query.time_window,
         ),
     }
-    # Flag can be enabled IF we want to enable marked lines/areas for anomalies in the future
-    # For now, we defer to incident lines as indicators for anomalies
-    if (
-        features.has(
-            "organizations:anomaly-detection-alerts-charts",
-            organization,
-        )
-        and alert_rule.detection_type == AlertRuleDetectionType.DYNAMIC
-    ):
-        chart_data["anomalies"] = fetch_metric_alert_anomalies(
-            organization,
-            alert_rule,
-            time_period,
-            user,
-        )
 
-    allow_mri = features.has(
-        "organizations:custom-metrics",
-        organization,
-        actor=user,
-    ) or features.has(
-        "organizations:insights-alerts",
-        organization,
-        actor=user,
+    # translate_aggregate_field can't resolve equations. Only trace metric and span
+    # queries accept them, and the validator never translates those aggregates.
+    aggregate = (
+        snuba_query.aggregate
+        if is_equation(snuba_query.aggregate)
+        else translate_aggregate_field(
+            snuba_query.aggregate,
+            reverse=True,
+            allow_eap=dataset == Dataset.EventsAnalyticsPlatform,
+        )
     )
-    aggregate = translate_aggregate_field(snuba_query.aggregate, reverse=True, allow_mri=allow_mri)
     # If we allow alerts to be across multiple orgs this will break
     # TODO: determine whether this validation is necessary
     first_subscription_or_none = snuba_query.subscriptions.first()
@@ -272,6 +242,7 @@ def build_metric_alert_chart(
         )
     )
 
+    chart_data = {}
     query_params = {
         **env_params,
         **time_period,
@@ -290,10 +261,21 @@ def build_metric_alert_chart(
         if query_type == SnubaQuery.Type.PERFORMANCE and dataset == Dataset.PerformanceMetrics:
             query_params["dataset"] = "metrics"
         elif (
+            query_type == SnubaQuery.Type.PERFORMANCE
+            and dataset == Dataset.EventsAnalyticsPlatform
+            and snuba_query.event_types == [SnubaQueryEventType.EventType.TRACE_ITEM_LOG]
+        ):
+            query_params["dataset"] = "logs"
+        elif (
+            query_type == SnubaQuery.Type.PERFORMANCE
+            and dataset == Dataset.EventsAnalyticsPlatform
+            and snuba_query.event_types == [SnubaQueryEventType.EventType.TRACE_ITEM_METRIC]
+        ):
+            query_params["dataset"] = "tracemetrics"
+        elif (
             query_type == SnubaQuery.Type.PERFORMANCE and dataset == Dataset.EventsAnalyticsPlatform
         ):
             query_params["dataset"] = "spans"
-            query_params["useRpc"] = "1"
         elif query_type == SnubaQuery.Type.ERROR:
             query_params["dataset"] = "errors"
         else:
@@ -306,6 +288,7 @@ def build_metric_alert_chart(
         )
 
     try:
+        chart_data.update(chart_data_detector)
         return charts.generate_chart(style, chart_data, size=size)
     except RuntimeError as exc:
         logger.error(

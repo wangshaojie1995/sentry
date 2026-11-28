@@ -1,8 +1,8 @@
 import {useEffect, useState} from 'react';
 import * as Sentry from '@sentry/react';
-import type RRWebPlayer from '@sentry-internal/rrweb-player';
+import type RRWebPlayer from '@sentry/rrweb-player';
 
-import BaseRRWebReplayer from './baseRRWebReplayer';
+import {BaseRRWebReplayer} from './baseRRWebReplayer';
 
 type RRWebEvents = ConstructorParameters<typeof RRWebPlayer>[0]['props']['events'];
 interface Props {
@@ -33,7 +33,7 @@ function RRWebReplayer({urls}: Props) {
       // list that has multiple "checkouts".
       const data: RRWebEvents[] = await Promise.all(
         urls.map(async url => {
-          const resp = await fetch(url);
+          const resp = await fetch(url, {credentials: 'include'});
           const json = await resp.json();
 
           return json.events;

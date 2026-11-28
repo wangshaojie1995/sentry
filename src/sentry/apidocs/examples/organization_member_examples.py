@@ -11,6 +11,7 @@ ORGANIZATION_MEMBER = {
         "email": "sirpenguin@antarcticarocks.com",
         "avatarUrl": "https://secure.gravatar.com/avatar/16aeb26c5fdba335c7078e9e9ddb5149?s=32&d=mm",
         "isActive": True,
+        "isSuspended": False,
         "hasPasswordAuth": True,
         "isManaged": False,
         "dateJoined": "2021-07-06T21:13:58.375239Z",
@@ -50,6 +51,7 @@ INVITED_ORGANIZATION_MEMBER = {
     "id": "57377908165",
     "email": "rockhopper@antarcticarocks.com",
     "name": "Rockhopper",
+    "user": None,
     "orgRole": "member",
     "pending": True,
     "expired": False,
@@ -62,7 +64,7 @@ INVITED_ORGANIZATION_MEMBER = {
         "partnership:restricted": False,
     },
     "dateCreated": "2021-07-07T21:13:01.120263Z",
-    "inviteStatus": "pending",
+    "inviteStatus": "approved",
     "inviterName": "maininviter@antarcticarocks.com",
 }
 

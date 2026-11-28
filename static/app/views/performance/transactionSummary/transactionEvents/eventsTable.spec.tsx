@@ -1,44 +1,32 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, waitForElementToBeRemoved} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
-import EventView from 'sentry/utils/discover/eventView';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {EventView} from 'sentry/utils/discover/eventView';
 import {SPAN_OP_RELATIVE_BREAKDOWN_FIELD} from 'sentry/utils/discover/fields';
-import EventsTable from 'sentry/views/performance/transactionSummary/transactionEvents/eventsTable';
-import {
-  EVENTS_TABLE_RESPONSE_FIELDS,
-  MOCK_EVENTS_TABLE_DATA,
-} from 'sentry/views/performance/transactionSummary/transactionEvents/testUtils';
 
-type Data = {
-  features?: string[];
-};
+import {EventsTable} from './eventsTable';
+import {EVENTS_TABLE_RESPONSE_FIELDS, MOCK_EVENTS_TABLE_DATA} from './testUtils';
+
+type Data = {features?: string[]};
 
 function initializeData({features: additionalFeatures = []}: Data = {}) {
-  const features = ['discover-basic', 'performance-view', ...additionalFeatures];
-  const organization = OrganizationFixture({
-    features,
-  });
-  const initialData = initializeOrg({
-    organization,
-    router: {
-      location: {
-        query: {
-          transaction: '/performance',
-          project: '1',
-          transactionCursor: '1:0:0',
-        },
-      },
+  const features = ['discover-basic', ...additionalFeatures];
+  const organization = OrganizationFixture({features});
+  const initialData = initializeOrg({organization, projects: []});
+  const router = RouterFixture({
+    location: {
+      query: {transaction: '/performance', project: '1', transactionCursor: '1:0:0'},
     },
-    projects: [],
   });
   ProjectsStore.loadInitialData(initialData.projects);
-  return initialData;
+  return {...initialData, router};
 }
 
-describe('Performance GridEditable Table', function () {
+describe('Performance events table', () => {
   const transactionsListTitles = [
     'event id',
     'user',
@@ -55,11 +43,8 @@ describe('Performance GridEditable Table', function () {
   const query =
     'transaction.duration:<15m event.type:transaction transaction:/api/0/organizations/{organization_slug}/events/';
 
-  beforeEach(function () {
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/projects/',
-      body: [],
-    });
+  beforeEach(() => {
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/projects/', body: []});
 
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/prompts-activity/',
@@ -82,14 +67,7 @@ describe('Performance GridEditable Table', function () {
           '<http://localhost/api/0/organizations/org-slug/events/?cursor=2:0:0>; rel="next"; results="true"; cursor="2:0:0",' +
           '<http://localhost/api/0/organizations/org-slug/events/?cursor=1:0:0>; rel="previous"; results="false"; cursor="1:0:0"',
       },
-      body: {
-        meta: {
-          fields: {
-            'count()': 'integer',
-          },
-        },
-        data: [{'count()': 100}],
-      },
+      body: {meta: {fields: {'count()': 'integer'}}, data: [{'count()': 100}]},
       match: [
         (_url, options) => {
           return options.query?.field?.includes('count()');
@@ -125,13 +103,13 @@ describe('Performance GridEditable Table', function () {
     });
   });
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
     ProjectsStore.reset();
     jest.clearAllMocks();
   });
 
-  it('renders ops breakdown bar when querying for span_ops_breakdown.relative', async function () {
+  it('renders ops breakdown bar when querying for span_ops_breakdown.relative', async () => {
     const initialData = initializeData();
 
     const eventView = EventView.fromNewQueryWithLocation(
@@ -151,23 +129,21 @@ describe('Performance GridEditable Table', function () {
       <EventsTable
         eventView={eventView}
         organization={organization}
-        routes={initialData.router.routes}
         location={initialData.router.location}
         setError={() => {}}
         columnTitles={transactionsListTitles}
         transactionName={transactionName}
-      />,
-      {router: initialData.router}
+      />
     );
 
     expect(await screen.findAllByTestId('relative-ops-breakdown')).toHaveLength(2);
 
     expect(screen.getAllByRole('columnheader')).toHaveLength(6);
-    expect(screen.getByText('operation duration')).toBeInTheDocument();
+    expect(screen.getByText('Operation duration')).toBeInTheDocument();
     expect(screen.queryByTestId('grid-head-cell-static')).not.toBeInTheDocument();
   });
 
-  it('renders basic columns without ops breakdown when not querying for span_ops_breakdown.relative', async function () {
+  it('renders basic columns without ops breakdown when not querying for span_ops_breakdown.relative', async () => {
     const initialData = initializeData();
 
     fields = [
@@ -196,13 +172,11 @@ describe('Performance GridEditable Table', function () {
       <EventsTable
         eventView={eventView}
         organization={organization}
-        routes={initialData.router.routes}
         location={initialData.router.location}
         setError={() => {}}
         columnTitles={transactionsListTitles}
         transactionName={transactionName}
-      />,
-      {router: initialData.router}
+      />
     );
 
     expect(await screen.findAllByRole('columnheader')).toHaveLength(6);
@@ -211,7 +185,7 @@ describe('Performance GridEditable Table', function () {
     expect(screen.queryByTestId('grid-head-cell-static')).not.toBeInTheDocument();
   });
 
-  it('renders event id and trace id url', async function () {
+  it('renders event id and trace id url', async () => {
     const initialData = initializeData();
     const eventView = EventView.fromNewQueryWithLocation(
       {
@@ -230,27 +204,59 @@ describe('Performance GridEditable Table', function () {
       <EventsTable
         eventView={eventView}
         organization={organization}
-        routes={initialData.router.routes}
         location={initialData.router.location}
         setError={() => {}}
         columnTitles={transactionsListTitles}
         transactionName={transactionName}
-      />,
-      {router: initialData.router}
+      />
     );
 
     expect(await screen.findByRole('link', {name: 'deadbeef'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/performance/undefined:deadbeef/?project=1&tab=events&transaction=transactionName&transactionCursor=1%3A0%3A0'
+      '/organizations/org-slug/insights/summary/trace/1234/?eventId=deadbeef&project=1&source=performance_transaction_summary&statsPeriod=14d&timestamp=1590075078&transaction=%2Fperformance&transactionCursor=1%3A0%3A0'
     );
 
     expect(screen.getByRole('link', {name: '1234'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/performance/trace/1234/?project=1&tab=events&transaction=%2Fperformance&transactionCursor=1%3A0%3A0'
+      '/organizations/org-slug/insights/summary/trace/1234/?project=1&source=performance_transaction_summary&timestamp=1590075078&transaction=%2Fperformance&transactionCursor=1%3A0%3A0'
     );
   });
 
-  it('renders replay id', async function () {
+  it('does not render trace link when trace id is missing', async () => {
+    const initialData = initializeData();
+    const eventView = EventView.fromNewQueryWithLocation(
+      {
+        id: undefined,
+        version: 2,
+        name: 'transactionName',
+        fields,
+        query,
+        projects: [],
+        orderby: '-timestamp',
+      },
+      initialData.router.location
+    );
+
+    render(
+      <EventsTable
+        eventView={eventView}
+        organization={organization}
+        location={initialData.router.location}
+        setError={() => {}}
+        columnTitles={transactionsListTitles}
+        transactionName={transactionName}
+      />
+    );
+
+    // First event has a trace and should render a trace link
+    expect(await screen.findByRole('link', {name: '1234'})).toBeInTheDocument();
+
+    // Second event has no trace - its (no value) should not be a link
+    const noValueElement = screen.getByText('(no value)');
+    expect(noValueElement.closest('a')).toBeNull();
+  });
+
+  it('renders replay id', async () => {
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/replay-count/',
       body: {},
@@ -277,20 +283,18 @@ describe('Performance GridEditable Table', function () {
       <EventsTable
         eventView={eventView}
         organization={organization}
-        routes={initialData.router.routes}
         location={initialData.router.location}
         setError={() => {}}
         columnTitles={transactionsListTitles}
         transactionName={transactionName}
-      />,
-      {router: initialData.router}
+      />
     );
 
     await waitForElementToBeRemoved(() => screen.queryByTestId('loading-indicator'));
     expect(screen.getAllByRole('columnheader')).toHaveLength(7);
   });
 
-  it('renders profile id', async function () {
+  it('renders profile id', async () => {
     const initialData = initializeData();
 
     fields = [...fields, 'profile.id'];
@@ -312,13 +316,11 @@ describe('Performance GridEditable Table', function () {
       <EventsTable
         eventView={eventView}
         organization={organization}
-        routes={initialData.router.routes}
         location={initialData.router.location}
         setError={() => {}}
         columnTitles={transactionsListTitles}
         transactionName={transactionName}
-      />,
-      {router: initialData.router}
+      />
     );
 
     await waitForElementToBeRemoved(() => screen.queryByTestId('loading-indicator'));

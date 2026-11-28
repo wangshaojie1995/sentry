@@ -1,363 +1,583 @@
-import {useCallback, useContext, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import styled from '@emotion/styled';
-import * as Sentry from '@sentry/react';
+import {useQuery} from '@tanstack/react-query';
+import debounce from 'lodash/debounce';
+import isEqual from 'lodash/isEqual';
 import omit from 'lodash/omit';
-import startCase from 'lodash/startCase';
+import {parseAsString, useQueryStates} from 'nuqs';
 import {PlatformIcon} from 'platformicons';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {openModal} from 'sentry/actionCreators/modal';
-import Access from 'sentry/components/acl/access';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import Input from 'sentry/components/input';
-import * as Layout from 'sentry/components/layouts/thirds';
-import ExternalLink from 'sentry/components/links/externalLink';
-import List from 'sentry/components/list';
-import ListItem from 'sentry/components/list/listItem';
+import {Button} from '@sentry/scraps/button';
+import {Input} from '@sentry/scraps/input';
+import {Grid, Container} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {useModal} from '@sentry/scraps/modal';
+import {toast} from '@sentry/scraps/toast';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {openConsoleModal} from 'sentry/actionCreators/modal';
+import {Access} from 'sentry/components/acl/access';
+import {List} from 'sentry/components/list';
+import {ListItem} from 'sentry/components/list/listItem';
+import {captureProjectCreationFailure} from 'sentry/components/onboarding/captureProjectCreationFailure';
 import {SupportedLanguages} from 'sentry/components/onboarding/frameworkSuggestionModal';
-import type {Platform} from 'sentry/components/platformPicker';
-import PlatformPicker from 'sentry/components/platformPicker';
-import {canCreateProject} from 'sentry/components/projects/canCreateProject';
-import TeamSelector from 'sentry/components/teamSelector';
-import {Tooltip} from 'sentry/components/tooltip';
+import {ProjectCreationErrorAlert} from 'sentry/components/onboarding/projectCreationErrorAlert';
+import {useCreateProjectAndRules} from 'sentry/components/onboarding/useCreateProjectAndRules';
+import type {CreatedProjectWorkflow} from 'sentry/components/onboarding/useCreateProjectWorkflow';
+import {PlatformPicker, type Platform} from 'sentry/components/platformPicker';
+import {TeamSelector} from 'sentry/components/teamSelector';
+import {categoryList} from 'sentry/data/platformPickerCategories';
 import {t, tct} from 'sentry/locale';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {space} from 'sentry/styles/space';
 import type {OnboardingSelectedSDK} from 'sentry/types/onboarding';
 import type {Team} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import useRouteAnalyticsEventNames from 'sentry/utils/routeAnalytics/useRouteAnalyticsEventNames';
-import slugify from 'sentry/utils/slugify';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useApi from 'sentry/utils/useApi';
-import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {isDisabledGamingPlatform} from 'sentry/utils/platform';
+import {useDetailedProject} from 'sentry/utils/project/useDetailedProject';
+import {useRouteAnalyticsEventNames} from 'sentry/utils/routeAnalytics/useRouteAnalyticsEventNames';
+import {useRouteAnalyticsParams} from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
+import {slugify} from 'sentry/utils/slugify';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useCanCreateProject} from 'sentry/utils/useCanCreateProject';
+import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useTeams} from 'sentry/utils/useTeams';
+import {parseAsScalar} from 'sentry/views/explore/queryParams/parsers';
+import {TopBar} from 'sentry/views/navigation/topBar';
+import {makeProjectsPathname} from 'sentry/views/projects/pathname';
+
+import {FROM_PROJECT_CREATION_STATE} from './gettingStartedLocationState';
+import {useCreateNotificationAction} from './issueAlertNotificationOptions';
+import type {AlertRuleOptions, RequestDataFragment} from './issueAlertOptions';
 import {
-  MultipleCheckboxOptions,
-  useCreateNotificationAction,
-} from 'sentry/views/projectInstall/issueAlertNotificationOptions';
-import IssueAlertOptions, {
-  MetricValues,
+  DEFAULT_ISSUE_ALERT_OPTIONS_VALUES,
+  getRequestDataFragment,
+  IssueAlertOptions,
   RuleAction,
-} from 'sentry/views/projectInstall/issueAlertOptions';
-import {GettingStartedWithProjectContext} from 'sentry/views/projects/gettingStartedWithProjectContext';
+} from './issueAlertOptions';
+import {
+  buildNotificationSelection,
+  MultipleCheckboxOptions,
+  type IntegrationChannel,
+  type NotificationSelection,
+} from './messagingIntegrationTypes';
+import {useProjectCreationPageOrigin} from './projectCreationOrigin';
+import {validateChannelQueryOptions} from './useValidateChannel';
 
-export type IssueAlertFragment = Parameters<
-  React.ComponentProps<typeof IssueAlertOptions>['onChange']
->[0];
+type FormData = {
+  projectName: string;
+  alertRule?: Partial<AlertRuleOptions>;
+  platform?: OnboardingSelectedSDK;
+  team?: string;
+};
 
-function CreateProject() {
-  const api = useApi();
+type CreatedProject = Pick<Project, 'name' | 'id'> & {
+  platform: OnboardingSelectedSDK;
+  alertRule?: Partial<AlertRuleOptions>;
+  notificationRule?: CreatedProjectWorkflow;
+  notificationSelection?: NotificationSelection;
+  team?: string;
+  wasNameManuallyModified?: boolean;
+};
+
+function isUnchangedFromCreatedProject({
+  formData,
+  createdProject,
+  project,
+  notificationSelection,
+}: {
+  createdProject: CreatedProject;
+  formData: FormData;
+  notificationSelection: NotificationSelection | undefined;
+  project: Project;
+}) {
+  return (
+    formData.platform?.key === project.platform &&
+    formData.projectName === createdProject.name &&
+    formData.team === createdProject.team &&
+    isEqual(
+      {...DEFAULT_ISSUE_ALERT_OPTIONS_VALUES, ...formData.alertRule},
+      {...DEFAULT_ISSUE_ALERT_OPTIONS_VALUES, ...createdProject.alertRule}
+    ) &&
+    isEqual(notificationSelection, createdProject.notificationSelection)
+  );
+}
+
+function getMissingValues({
+  team,
+  projectName,
+  conditions,
+  notificationProps,
+  shouldCreateRule,
+  shouldCreateCustomRule,
+  isOrgMemberWithNoAccess,
+  platform,
+}: {
+  isOrgMemberWithNoAccess: boolean;
+  notificationProps: {actions?: string[]; channel?: IntegrationChannel};
+  projectName: string;
+  team: string | undefined;
+  platform?: OnboardingSelectedSDK;
+} & Partial<
+  Pick<RequestDataFragment, 'conditions' | 'shouldCreateCustomRule' | 'shouldCreateRule'>
+>) {
+  return {
+    isMissingTeam: !isOrgMemberWithNoAccess && !team,
+    isMissingProjectName: projectName === '',
+    isMissingAlertThreshold:
+      shouldCreateCustomRule &&
+      (!conditions ||
+        conditions.length === 0 ||
+        !conditions.every(condition => !!condition.value)),
+    isMissingMessagingIntegrationChannel:
+      shouldCreateRule &&
+      notificationProps.actions?.includes(MultipleCheckboxOptions.INTEGRATION) &&
+      !notificationProps.channel,
+    isMissingPlatform: !platform,
+  };
+}
+
+function getSubmitTooltipText({
+  isMissingProjectName,
+  isMissingAlertThreshold,
+  isMissingMessagingIntegrationChannel,
+  isMissingPlatform,
+  formErrorCount,
+}: ReturnType<typeof getMissingValues> & {formErrorCount: number}): string {
+  if (formErrorCount > 1) {
+    return t('Please fill out all the required fields');
+  }
+  if (isMissingProjectName) {
+    return t('Please provide a project slug');
+  }
+  if (isMissingAlertThreshold) {
+    return t('Please provide an alert threshold');
+  }
+  if (isMissingMessagingIntegrationChannel) {
+    return t('Please provide an integration channel for alert notifications');
+  }
+  if (isMissingPlatform) {
+    return t('Please select a platform');
+  }
+
+  return t('Please select a team');
+}
+
+const autoFillParsers = {referrer: parseAsString, project: parseAsScalar};
+
+export function CreateProject() {
+  const {openModal, visible: isModalVisible} = useModal();
+  const navigate = useNavigate();
   const organization = useOrganization();
-  const location = useLocation();
-  const gettingStartedWithProjectContext = useContext(GettingStartedWithProjectContext);
+  const canUserCreateProject = useCanCreateProject();
+  const createProjectAndRules = useCreateProjectAndRules();
+
   const {teams} = useTeams();
-
-  const autoFill =
-    location.query.referrer === 'getting-started' &&
-    location.query.project === gettingStartedWithProjectContext.project?.id;
-
   const accessTeams = teams.filter((team: Team) => team.access.includes('team:admin'));
+  const [{referrer, project: projectParam}] = useQueryStates(autoFillParsers);
+  const projectId = projectParam ?? undefined;
+  const [createdProject, setCreatedProject] = useLocalStorageState<CreatedProject | null>(
+    'created-project-context',
+    null
+  );
+  const autoFill = useMemo(() => {
+    return referrer === 'getting-started' && projectId === createdProject?.id;
+  }, [referrer, projectId, createdProject?.id]);
+
+  // Fetched directly rather than read from the projects store: the query can
+  // fail or 404 (deleted on Back), so waiting on it never leaves Create stuck.
+  const returnedProjectQuery = useDetailedProject(
+    {orgSlug: organization.slug, projectSlug: createdProject?.id ?? ''},
+    {enabled: autoFill, staleTime: 0}
+  );
+  const returnedProject = autoFill ? returnedProjectQuery.data : undefined;
+
+  const notificationActionParam = useMemo(() => {
+    return autoFill && createdProject?.notificationRule?.actions
+      ? {actions: createdProject.notificationRule.actions}
+      : undefined;
+  }, [autoFill, createdProject]);
+
+  const {getIntegrationAction, isSelectionSettled, notificationProps} =
+    useCreateNotificationAction(notificationActionParam);
+  const isReturnCheckPending =
+    (autoFill && returnedProjectQuery.isPending) ||
+    (!!notificationActionParam && !isSelectionSettled);
+
+  const validateChannel = useQuery({
+    ...validateChannelQueryOptions({
+      organizationSlug: organization.slug,
+      channel: notificationProps.channel,
+      integrationId: notificationProps.integration?.id,
+    }),
+    enabled: false,
+  });
+  const validateChannelError =
+    validateChannel.data?.valid === false
+      ? (validateChannel.data.detail ?? t('Channel not found or restricted'))
+      : validateChannel.error
+        ? t('Unexpected integration channel validation error')
+        : undefined;
+
+  const defaultTeam = accessTeams?.[0]?.slug;
+
+  const initialData: FormData = useMemo(() => {
+    if (autoFill && createdProject) {
+      return {
+        projectName: createdProject.name ?? '',
+        platform: createdProject.platform,
+        team: createdProject.team ?? defaultTeam,
+        alertRule: createdProject.alertRule,
+      };
+    }
+
+    return {projectName: '', platform: undefined, team: defaultTeam};
+  }, [autoFill, defaultTeam, createdProject]);
+
+  const [formData, setFormData] = useState(initialData);
+  const pickerKeyRef = useRef<'create-project' | 'auto-fill'>('create-project');
+  const hasUserModifiedProjectName = useRef(false);
+
+  // Sync the ref when autoFill data becomes available.
+  // useRef only initializes once, but the component may first mount without
+  // query params (e.g. browser back fires a POP before router.replace adds them),
+  // so autoFill can transition from false → true after the initial render.
+  // When that happens we also need to populate the projectName since useState
+  // would have initialized with the non-autoFill (empty) value.
+  useEffect(() => {
+    if (autoFill && createdProject?.name) {
+      hasUserModifiedProjectName.current = createdProject.wasNameManuallyModified ?? true;
+      // oxlint-disable-next-line react/set-state-in-effect
+      setFormData(prev => ({
+        ...prev,
+        projectName: createdProject.name ?? prev.projectName,
+      }));
+    }
+  }, [autoFill, createdProject?.name, createdProject?.wasNameManuallyModified]);
+
+  const canCreateTeam = organization.access.includes('project:admin');
+  const isOrgMemberWithNoAccess = accessTeams.length === 0 && !canCreateTeam;
+
+  const alertRuleConfig = useMemo(
+    () => getRequestDataFragment(formData.alertRule),
+    [formData.alertRule]
+  );
+
+  const missingValues = getMissingValues({
+    isOrgMemberWithNoAccess,
+    notificationProps,
+    projectName: formData.projectName,
+    team: formData.team,
+    shouldCreateCustomRule: alertRuleConfig.shouldCreateCustomRule,
+    shouldCreateRule: alertRuleConfig.shouldCreateRule,
+    conditions: alertRuleConfig.conditions,
+    platform: formData.platform,
+  });
+
+  const isNotifyingViaIntegration =
+    alertRuleConfig.shouldCreateRule &&
+    notificationProps.actions?.includes(MultipleCheckboxOptions.INTEGRATION);
+  // Memoized so the creation callbacks, and the debounce built on them, stay
+  // stable across renders.
+  const {provider, integration, channel} = notificationProps;
+  const notificationSelection = useMemo(
+    () =>
+      isNotifyingViaIntegration
+        ? buildNotificationSelection({provider, integration, channel})
+        : undefined,
+    [isNotifyingViaIntegration, provider, integration, channel]
+  );
+
+  const formErrorCount = [
+    missingValues.isMissingPlatform,
+    missingValues.isMissingTeam,
+    missingValues.isMissingProjectName,
+    missingValues.isMissingAlertThreshold,
+    missingValues.isMissingMessagingIntegrationChannel,
+    isNotifyingViaIntegration && validateChannelError,
+  ].filter(Boolean).length;
+
+  const submitTooltipText =
+    isNotifyingViaIntegration && validateChannelError
+      ? validateChannelError
+      : getSubmitTooltipText({...missingValues, formErrorCount});
+
+  const updateFormData = useCallback(
+    <K extends keyof FormData>(field: K, value: FormData[K]) => {
+      setFormData(prev => ({...prev, [field]: value}));
+    },
+    []
+  );
+
+  useEffect(() => {
+    (Object.keys(initialData) as Array<keyof typeof initialData>).forEach(key => {
+      if (key === 'projectName' && hasUserModifiedProjectName.current) {
+        return;
+      }
+      updateFormData(key, initialData[key]);
+    });
+  }, [initialData, updateFormData]);
 
   useRouteAnalyticsEventNames(
     'project_creation_page.viewed',
     'Project Create: Creation page viewed'
   );
+  // Journey origin is sticky (sessionStorage seeded by
+  // ?projectCreationOrigin=org_creation from org-create). Orthogonal to
+  // `variant` and to `referrer=getting-started` autofill — back-from-docs
+  // must not reclassify an org-activation visit as existing_org.
+  useRouteAnalyticsParams({variant: 'legacy', origin: useProjectCreationPageOrigin()});
 
-  const [projectName, setProjectName] = useState(
-    autoFill ? gettingStartedWithProjectContext.project?.name : ''
-  );
-  const [platform, setPlatform] = useState<OnboardingSelectedSDK | undefined>(
-    autoFill ? gettingStartedWithProjectContext.project?.platform : undefined
-  );
-  const [team, setTeam] = useState(
-    autoFill
-      ? gettingStartedWithProjectContext.project?.teamSlug ?? accessTeams?.[0]?.slug
-      : accessTeams?.[0]?.slug
-  );
-
-  const [errors, setErrors] = useState(false);
-  const [inFlight, setInFlight] = useState(false);
-
-  const [alertRuleConfig, setAlertRuleConfig] = useState<IssueAlertFragment | undefined>(
-    undefined
-  );
-
-  const {createNotificationAction, notificationProps} = useCreateNotificationAction();
-
-  const createProject = useCallback(
-    async (selectedFramework?: OnboardingSelectedSDK) => {
-      const {slug} = organization;
-      const {
-        shouldCreateRule,
-        shouldCreateCustomRule,
-        name,
-        conditions,
-        actions,
-        actionMatch,
-        frequency,
-        defaultRules,
-      } = alertRuleConfig || {};
-
-      const selectedPlatform = selectedFramework ?? platform;
-
-      if (!selectedPlatform) {
-        addErrorMessage(t('Please select a platform in Step 1'));
-        return;
-      }
-
-      setInFlight(true);
-
-      try {
-        const url = team
-          ? `/teams/${slug}/${team}/projects/`
-          : `/organizations/${slug}/experimental/projects/`;
-        const projectData = await api.requestPromise(url, {
-          method: 'POST',
-          data: {
-            name: projectName,
-            platform: selectedPlatform.key,
-            default_rules: defaultRules ?? true,
-            origin: 'ui',
-          },
-        });
-
-        const ruleIds: string[] = [];
-        if (shouldCreateCustomRule) {
-          const ruleData = await api.requestPromise(
-            `/projects/${organization.slug}/${projectData.slug}/rules/`,
-            {
-              method: 'POST',
-              data: {
-                name,
-                conditions,
-                actions,
-                actionMatch,
-                frequency,
-              },
-            }
-          );
-          ruleIds.push(ruleData.id);
-        }
-        const ruleData = await createNotificationAction({
-          shouldCreateRule,
-          name,
-          projectSlug: projectData.slug,
-          conditions,
-          actionMatch,
-          frequency,
-        });
-        if (ruleData) {
-          ruleIds.push(ruleData.id);
-        }
-        trackAnalytics('project_creation_page.created', {
-          organization,
-          issue_alert: defaultRules
-            ? 'Default'
-            : shouldCreateCustomRule
-              ? 'Custom'
-              : 'No Rule',
-          project_id: projectData.id,
-          platform: selectedPlatform.key,
-          rule_ids: ruleIds,
-        });
-
-        ProjectsStore.onCreateSuccess(projectData, organization.slug);
-
-        if (team) {
-          addSuccessMessage(t('Created project %s', `${projectData.slug}`));
-        } else {
-          addSuccessMessage(
-            t(
-              'Created %s under new team %s',
-              `${projectData.slug}`,
-              `#${projectData.team_slug}`
-            )
-          );
-        }
-
-        browserHistory.push(
-          normalizeUrl(
-            `/organizations/${organization.slug}/projects/${projectData.slug}/getting-started/`
-          )
-        );
-      } catch (err) {
-        setInFlight(false);
-        setErrors(err.responseJSON);
-        addErrorMessage(t('Failed to create project %s', `${projectName}`));
-
-        // Only log this if the error is something other than:
-        // * The user not having access to create a project, or,
-        // * A project with that slug already exists
-        if (err.status !== 403 && err.status !== 409) {
-          Sentry.withScope(scope => {
-            scope.setExtra('err', err);
-            Sentry.captureMessage('Project creation failed');
-          });
-        }
-      }
+  const navigateToGettingStarted = useCallback(
+    (projectSlug: Project['slug']) => {
+      navigate(
+        {
+          pathname: normalizeUrl(
+            makeProjectsPathname({path: `/${projectSlug}/getting-started/`, organization})
+          ),
+          query: {projectCreationVariant: 'legacy'},
+        },
+        {state: FROM_PROJECT_CREATION_STATE}
+      );
     },
-    [
-      api,
-      alertRuleConfig,
-      organization,
+    [navigate, organization]
+  );
+
+  const configurePlatform = useCallback(
+    async ({
+      selectedFramework,
       platform,
       projectName,
       team,
-      createNotificationAction,
+      alertRule,
+    }: {selectedFramework?: OnboardingSelectedSDK} & Omit<FormData, 'platform'> & {
+        platform: OnboardingSelectedSDK;
+      }) => {
+      const selectedPlatform = selectedFramework ?? platform;
+
+      // Not in handleProjectCreation: every path into configurePlatform goes on
+      // to POST, so an abandoned framework modal stays out of the denominator.
+      trackAnalytics('project_creation.project_details_create_clicked', {
+        organization,
+        variant: 'legacy',
+      });
+
+      try {
+        const {project, notificationRule, workflowIds} =
+          await createProjectAndRules.mutateAsync({
+            projectName,
+            platform: selectedPlatform,
+            team,
+            alertRuleConfig,
+            getIntegrationAction,
+          });
+
+        trackAnalytics('project_creation_page.created', {
+          organization,
+          issue_alert: alertRuleConfig.shouldCreateCustomRule
+            ? 'Custom'
+            : alertRuleConfig.shouldCreateRule
+              ? 'Default'
+              : 'No Rule',
+          project_id: project.id,
+          platform: selectedPlatform.key,
+          workflow_ids: workflowIds,
+          notification_rule_created: !!notificationRule,
+          variant: 'legacy',
+        });
+
+        toast.success(
+          team
+            ? t('Created project %s', project.slug)
+            : t('Created %s under new team %s', project.slug, `#${project.team.slug}`)
+        );
+
+        setCreatedProject({
+          id: project.id,
+          name: project.name,
+          team: project.team?.slug,
+          platform: selectedPlatform,
+          alertRule,
+          notificationRule,
+          notificationSelection,
+          wasNameManuallyModified: hasUserModifiedProjectName.current,
+        });
+
+        navigateToGettingStarted(project.slug);
+      } catch (error: any) {
+        toast.error(t('Failed to create project %s', projectName));
+
+        // Unfiltered, unlike captureProjectCreationFailure below: both variants
+        // count every caught failure, so filtering here would skew the rate.
+        trackAnalytics('project_creation.project_details_create_failed', {
+          organization,
+          variant: 'legacy',
+        });
+
+        captureProjectCreationFailure({
+          error,
+          organization,
+          team,
+          accessTeams,
+          variant: 'legacy',
+        });
+      }
+    },
+    [
+      organization,
+      setCreatedProject,
+      navigateToGettingStarted,
+      createProjectAndRules,
+      getIntegrationAction,
+      alertRuleConfig,
+      notificationSelection,
+      accessTeams,
     ]
   );
 
-  const handleProjectCreation = useCallback(async () => {
-    const selectedPlatform = platform;
-
-    if (!selectedPlatform) {
-      addErrorMessage(t('Please select a platform in Step 1'));
-      return;
-    }
-
-    if (
-      selectedPlatform.type !== 'language' ||
-      !Object.values(SupportedLanguages).includes(
-        selectedPlatform.language as SupportedLanguages
-      )
-    ) {
-      createProject();
-      return;
-    }
-
-    const {FrameworkSuggestionModal, modalCss} = await import(
-      'sentry/components/onboarding/frameworkSuggestionModal'
-    );
-
-    openModal(
-      deps => (
-        <FrameworkSuggestionModal
-          {...deps}
-          organization={organization}
-          selectedPlatform={selectedPlatform}
-          onConfigure={selectedFramework => {
-            createProject(selectedFramework);
-          }}
-          onSkip={createProject}
-        />
-      ),
-      {
-        modalCss,
-        onClose: () => {
-          trackAnalytics('project_creation.select_framework_modal_close_button_clicked', {
-            platform: selectedPlatform.key,
-            organization,
-          });
-        },
+  const handleProjectCreation = useCallback(
+    async ({platform, ...data}: FormData) => {
+      // At this point, platform should be defined
+      // otherwise the submit button would be disabled.
+      if (!platform) {
+        return;
       }
-    );
-  }, [platform, createProject, organization]);
 
-  function handlePlatformChange(selectedPlatform: Platform | null) {
-    if (!selectedPlatform?.id) {
-      setPlatform(undefined);
-      setProjectName('');
-      return;
-    }
+      // Back from getting-started with nothing changed: reuse the project
+      // rather than create a duplicate the backend would give a new slug.
+      if (
+        returnedProject &&
+        createdProject &&
+        isUnchangedFromCreatedProject({
+          formData: {...data, platform},
+          createdProject,
+          project: returnedProject,
+          notificationSelection,
+        })
+      ) {
+        trackAnalytics('project_creation.project_reused', {
+          organization,
+          project_id: returnedProject.id,
+          platform: platform.key,
+          variant: 'legacy',
+        });
+        navigateToGettingStarted(returnedProject.slug);
+        return;
+      }
 
-    const userModifiedName = !!projectName && projectName !== platform?.key;
-    const newName = userModifiedName ? projectName : selectedPlatform.id;
+      if (
+        platform.type !== 'language' ||
+        !Object.values(SupportedLanguages).includes(
+          platform.language as SupportedLanguages
+        )
+      ) {
+        configurePlatform({...data, platform});
+        return;
+      }
 
-    setPlatform({
-      ...omit(selectedPlatform, 'id'),
-      key: selectedPlatform.id,
-    });
+      const {FrameworkSuggestionModal, modalCss} =
+        // oxlint-disable-next-line react/todo
+        await import('sentry/components/onboarding/frameworkSuggestionModal');
 
-    setProjectName(newName);
+      openModal(
+        deps => (
+          <FrameworkSuggestionModal
+            {...deps}
+            organization={organization}
+            selectedPlatform={platform}
+            onConfigure={selectedFramework => {
+              configurePlatform({...data, platform, selectedFramework});
+            }}
+            onSkip={() => configurePlatform({...data, platform})}
+          />
+        ),
+        {
+          modalCss,
+          onClose: () => {
+            trackAnalytics(
+              'project_creation.select_framework_modal_close_button_clicked',
+              {platform: platform.key, organization, variant: 'legacy'}
+            );
+          },
+        }
+      );
+    },
+    [
+      configurePlatform,
+      organization,
+      openModal,
+      returnedProject,
+      createdProject,
+      notificationSelection,
+      navigateToGettingStarted,
+    ]
+  );
+
+  const debounceHandleProjectCreation = useMemo(
+    // oxlint-disable-next-line react/refs
+    () => debounce(handleProjectCreation, 2000, {leading: true, trailing: false}),
+    [handleProjectCreation]
+  );
+
+  const handlePlatformChange = useCallback(
+    (value: Platform | null) => {
+      if (!value) {
+        updateFormData('platform', undefined);
+        return;
+      }
+
+      if (
+        isDisabledGamingPlatform({
+          platform: value,
+          enabledConsolePlatforms: organization.enabledConsolePlatforms,
+        })
+      ) {
+        openConsoleModal({
+          organization,
+          selectedPlatform: {
+            key: value.id,
+            name: value.name,
+            type: value.type,
+            language: value.language,
+            category: value.category,
+            link: value.link,
+          },
+          origin: 'project-creation',
+        });
+        return;
+      }
+
+      setFormData(prev => ({
+        ...prev,
+        platform: {...omit(value, 'id'), key: value.id},
+        projectName: hasUserModifiedProjectName.current ? prev.projectName : value.id,
+      }));
+    },
+    [updateFormData, organization]
+  );
+
+  const platform = formData.platform?.key;
+  const defaultCategory = platform
+    ? categoryList.find(({platforms}) => platforms.has(platform))?.id
+    : 'popular';
+
+  // Workaround to force PlatformPicker to re-render when users go back in the flow and fields should be pre-filled.
+  // Without this, the selected platform might not be visible depending on the active tab.
+  // oxlint-disable-next-line react/refs
+  if (autoFill && platform && pickerKeyRef.current === 'create-project') {
+    // oxlint-disable-next-line react/refs
+    pickerKeyRef.current = 'auto-fill';
   }
-
-  const {shouldCreateRule, shouldCreateCustomRule, conditions} = alertRuleConfig || {};
-  const canUserCreateProject = canCreateProject(organization);
-
-  const canCreateTeam = organization.access.includes('project:admin');
-  const isOrgMemberWithNoAccess = accessTeams.length === 0 && !canCreateTeam;
-
-  const isMissingTeam = !isOrgMemberWithNoAccess && !team;
-  const isMissingProjectName = projectName === '';
-  const isMissingAlertThreshold =
-    shouldCreateCustomRule && !conditions?.every?.(condition => condition.value);
-  const isMissingMessagingIntegrationChannel =
-    shouldCreateRule &&
-    notificationProps.actions?.some(
-      action => action === MultipleCheckboxOptions.INTEGRATION
-    ) &&
-    !notificationProps.channel;
-
-  const formErrorCount = [
-    isMissingTeam,
-    isMissingProjectName,
-    isMissingAlertThreshold,
-    isMissingMessagingIntegrationChannel,
-  ].filter(value => value).length;
-
-  const canSubmitForm = !inFlight && canUserCreateProject && formErrorCount === 0;
-
-  let submitTooltipText: string = t('Please select a team');
-  if (formErrorCount > 1) {
-    submitTooltipText = t('Please fill out all the required fields');
-  } else if (isMissingProjectName) {
-    submitTooltipText = t('Please provide a project name');
-  } else if (isMissingAlertThreshold) {
-    submitTooltipText = t('Please provide an alert threshold');
-  } else if (isMissingMessagingIntegrationChannel) {
-    submitTooltipText = t(
-      'Please provide an integration channel for alert notifications'
-    );
-  }
-
-  const keyToErrorText: Record<string, string> = {
-    actions: t('Notify via integration'),
-    conditions: t('Alert conditions'),
-    name: t('Alert name'),
-    detail: t('Project details'),
-  };
-
-  const alertFrequencyDefaultValues = useMemo(() => {
-    if (!autoFill) {
-      return {};
-    }
-
-    const alertRules = gettingStartedWithProjectContext.project?.alertRules;
-
-    if (alertRules?.length === 0) {
-      return {
-        alertSetting: String(RuleAction.CREATE_ALERT_LATER),
-      };
-    }
-
-    if (
-      alertRules?.[0]!.conditions?.[0]!.id?.endsWith('EventFrequencyCondition') ||
-      alertRules?.[0]!.conditions?.[0]!.id?.endsWith('EventUniqueUserFrequencyCondition')
-    ) {
-      return {
-        alertSetting: String(RuleAction.CUSTOMIZED_ALERTS),
-        interval: String(alertRules?.[0]!.conditions?.[0]!.interval),
-        threshold: String(alertRules?.[0]!.conditions?.[0]!.value),
-        metric: alertRules?.[0]!.conditions?.[0]!.id?.endsWith('EventFrequencyCondition')
-          ? MetricValues.ERRORS
-          : MetricValues.USERS,
-      };
-    }
-
-    return {
-      alertSetting: String(RuleAction.DEFAULT_ALERT),
-    };
-  }, [autoFill, gettingStartedWithProjectContext.project?.alertRules]);
 
   return (
     <Access access={canUserCreateProject ? ['project:read'] : ['project:admin']}>
       <div data-test-id="onboarding-info">
         <List symbol="colored-numeric">
-          <Layout.Title withMargins>{t('Create a new project in 3 steps')}</Layout.Title>
+          <TopBar.Slot
+            name="breadcrumbs"
+            title={{type: 'page-title', label: t('Create a new project in 3 steps')}}
+          />
           <HelpText>
             {tct(
               'Set up a separate project for each part of your application (for example, your API server and frontend client), to quickly pinpoint which part of your application errors are coming from. [link: Read the docs].',
@@ -370,83 +590,146 @@ function CreateProject() {
           </HelpText>
           <StyledListItem>{t('Choose your platform')}</StyledListItem>
           <PlatformPicker
-            platform={platform?.key}
-            defaultCategory={platform?.category}
+            // oxlint-disable-next-line react/refs
+            key={pickerKeyRef.current}
+            platform={platform}
+            defaultCategory={defaultCategory}
             setPlatform={handlePlatformChange}
             organization={organization}
-            showOther
+            source="project-creation"
+            variant="legacy"
             noAutoFilter
           />
           <StyledListItem>{t('Set your alert frequency')}</StyledListItem>
           <IssueAlertOptions
-            {...alertFrequencyDefaultValues}
-            platformLanguage={platform?.language as SupportedLanguages}
-            onChange={updatedData => setAlertRuleConfig(updatedData)}
+            alertSetting={formData.alertRule?.alertSetting}
+            interval={formData.alertRule?.interval}
+            metric={formData.alertRule?.metric}
+            threshold={formData.alertRule?.threshold}
             notificationProps={notificationProps}
-          />
-          <StyledListItem>{t('Name your project and assign it a team')}</StyledListItem>
-          <CreateProjectForm
-            onSubmit={(event: React.FormEvent<HTMLFormElement>) => {
-              // Prevent the page from reloading
-              event.preventDefault();
-              handleProjectCreation();
+            onFieldChange={(field, value) => {
+              updateFormData('alertRule', {...formData.alertRule, [field]: value});
+              if (field === 'alertSetting') {
+                const optionMap: Record<number, string> = {
+                  [RuleAction.DEFAULT_ALERT]: 'high_priority',
+                  [RuleAction.CUSTOMIZED_ALERTS]: 'custom',
+                  [RuleAction.CREATE_ALERT_LATER]: 'create_later',
+                };
+                trackAnalytics('project_creation.project_details_alert_selected', {
+                  organization,
+                  option: optionMap[value as number] ?? String(value),
+                  variant: 'legacy',
+                });
+              } else if (
+                (field === 'threshold' || field === 'metric' || field === 'interval') &&
+                formData.alertRule?.alertSetting === RuleAction.CUSTOMIZED_ALERTS
+              ) {
+                trackAnalytics('project_creation.alert_threshold_edited', {
+                  organization,
+                  field,
+                  variant: 'legacy',
+                });
+              }
             }}
+          />
+          <StyledListItem>
+            {isOrgMemberWithNoAccess
+              ? t('Name your project')
+              : t('Name your project and assign it a team')}
+          </StyledListItem>
+          <Grid
+            columns={{
+              zero: 'minmax(0, 1fr)',
+              lg: 'minmax(0, 300px) minmax(250px, 1fr) max-content',
+            }}
+            gap="xl"
+            align="end"
+            padding="2xl 0"
+            background="primary"
           >
             <div>
-              <FormLabel>{t('Project name')}</FormLabel>
-              <ProjectNameInputWrap>
-                <StyledPlatformIcon platform={platform?.key ?? 'other'} size={20} />
+              <FormLabel>{t('Project slug')}</FormLabel>
+              <Container position="relative">
+                <StyledPlatformIcon
+                  platform={formData.platform?.key ?? 'other'}
+                  size={20}
+                />
                 <ProjectNameInput
                   type="text"
                   name="name"
-                  placeholder={t('project-name')}
+                  placeholder={t('project-slug')}
                   autoComplete="off"
-                  value={projectName}
-                  onChange={e => setProjectName(slugify(e.target.value))}
+                  value={formData.projectName}
+                  onChange={e => {
+                    const slugified = slugify(e.target.value);
+                    // Track whether the user has intentionally set a custom name.
+                    // Reset if they clear the field so platform selection can fill it in again.
+                    hasUserModifiedProjectName.current = slugified !== '';
+                    updateFormData('projectName', slugified);
+                  }}
                 />
-              </ProjectNameInputWrap>
+              </Container>
             </div>
             {!isOrgMemberWithNoAccess && (
               <div>
                 <FormLabel>{t('Team')}</FormLabel>
-                <TeamSelectInput>
+                <Grid align="center" gap="md" columns="1fr min-content">
                   <TeamSelector
                     allowCreate
-                    name="select-team"
+                    name="team"
                     aria-label={t('Select a Team')}
-                    menuPlacement="auto"
                     clearable={false}
-                    value={team}
                     placeholder={t('Select a Team')}
-                    onChange={(choice: any) => setTeam(choice.value)}
                     teamFilter={(tm: Team) => tm.access.includes('team:admin')}
+                    minMenuHeight={240}
+                    value={formData.team ?? null}
+                    onChange={({value}: {value: string}) => {
+                      updateFormData('team', value);
+                    }}
                   />
-                </TeamSelectInput>
+                </Grid>
               </div>
             )}
             <div>
-              <Tooltip title={submitTooltipText} disabled={formErrorCount === 0}>
+              <Tooltip
+                title={
+                  canUserCreateProject
+                    ? isNotifyingViaIntegration && validateChannel.isFetching
+                      ? t('Validating integration channel\u2026')
+                      : submitTooltipText
+                    : t('You do not have permission to create projects')
+                }
+                disabled={
+                  formErrorCount === 0 &&
+                  canUserCreateProject &&
+                  !(isNotifyingViaIntegration && validateChannel.isFetching)
+                }
+              >
                 <Button
-                  type="submit"
                   data-test-id="create-project"
-                  priority="primary"
-                  disabled={!canSubmitForm}
+                  variant="primary"
+                  disabled={
+                    !(
+                      canUserCreateProject &&
+                      formErrorCount === 0 &&
+                      !isReturnCheckPending &&
+                      !(isNotifyingViaIntegration && validateChannel.isFetching)
+                    )
+                  }
+                  busy={
+                    createProjectAndRules.isPending ||
+                    isReturnCheckPending ||
+                    (isNotifyingViaIntegration && validateChannel.isFetching)
+                  }
+                  onClick={() => debounceHandleProjectCreation(formData)}
                 >
                   {t('Create Project')}
                 </Button>
               </Tooltip>
             </div>
-          </CreateProjectForm>
-
-          {errors && (
-            <Alert type="error">
-              {Object.keys(errors).map(key => (
-                <div key={key}>
-                  <strong>{keyToErrorText[key] ?? startCase(key)}</strong>:{' '}
-                  {(errors as any)[key]}
-                </div>
-              ))}
-            </Alert>
+          </Grid>
+          {!isModalVisible && (
+            <ProjectCreationErrorAlert error={createProjectAndRules.error} />
           )}
         </List>
       </div>
@@ -454,50 +737,28 @@ function CreateProject() {
   );
 }
 
-export {CreateProject};
-
 const StyledListItem = styled(ListItem)`
-  margin: ${space(2)} 0 ${space(1)} 0;
-  font-size: ${p => p.theme.fontSizeExtraLarge};
-`;
-
-const CreateProjectForm = styled('form')`
-  display: grid;
-  grid-template-columns: 300px minmax(250px, max-content) max-content;
-  gap: ${space(2)};
-  align-items: end;
-  padding: ${space(3)} 0;
-  background: ${p => p.theme.background};
+  margin: ${p => p.theme.space.xl} 0 ${p => p.theme.space.md} 0;
+  font-size: ${p => p.theme.font.size.xl};
 `;
 
 const FormLabel = styled('div')`
-  font-size: ${p => p.theme.fontSizeExtraLarge};
-  margin-bottom: ${space(1)};
-`;
-
-const ProjectNameInputWrap = styled('div')`
-  position: relative;
+  font-size: ${p => p.theme.font.size.xl};
+  margin-bottom: ${p => p.theme.space.md};
 `;
 
 const ProjectNameInput = styled(Input)`
-  padding-left: calc(${p => p.theme.formPadding.md.paddingLeft}px * 1.5 + 20px);
+  padding-left: calc(${p => p.theme.form.md.paddingLeft}px * 1.5 + 20px);
 `;
 
 const StyledPlatformIcon = styled(PlatformIcon)`
   position: absolute;
   top: 50%;
-  left: ${p => p.theme.formPadding.md.paddingLeft}px;
+  left: ${p => p.theme.form.md.paddingLeft}px;
   transform: translateY(-50%);
 `;
 
-const TeamSelectInput = styled('div')`
-  display: grid;
-  gap: ${space(1)};
-  grid-template-columns: 1fr min-content;
-  align-items: center;
-`;
-
 const HelpText = styled('p')`
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
   max-width: 760px;
 `;

@@ -1,142 +1,291 @@
-import {useMemo, useState} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
-import * as Sentry from '@sentry/react';
+import {useQuery} from '@tanstack/react-query';
 
-import Alert from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import {getDiffInMinutes} from 'sentry/components/charts/utils';
+import {Flex} from '@sentry/scraps/layout';
+
 import * as Layout from 'sentry/components/layouts/thirds';
-import {DatePageFilter} from 'sentry/components/organizations/datePageFilter';
-import {EnvironmentPageFilter} from 'sentry/components/organizations/environmentPageFilter';
-import PageFilterBar from 'sentry/components/organizations/pageFilterBar';
-import {ProjectPageFilter} from 'sentry/components/organizations/projectPageFilter';
-import {
-  EAPSpanSearchQueryBuilder,
-  SpanSearchQueryBuilder,
-} from 'sentry/components/performance/spanSearchQueryBuilder';
-import {IconChevron} from 'sentry/icons/iconChevron';
+import type {DatePageFilterProps} from 'sentry/components/pageFilters/date/datePageFilter';
+import {DatePageFilter} from 'sentry/components/pageFilters/date/datePageFilter';
+import {EnvironmentPageFilter} from 'sentry/components/pageFilters/environment/environmentPageFilter';
+import {PageFilterBar} from 'sentry/components/pageFilters/pageFilterBar';
+import {ProjectPageFilter} from 'sentry/components/pageFilters/project/projectPageFilter';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {useCaseInsensitivity} from 'sentry/components/searchQueryBuilder/hooks';
+import {TourElement} from 'sentry/components/tours/components';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {PageFilters} from 'sentry/types/core';
-import {defined} from 'sentry/utils';
-import {dedupeArray} from 'sentry/utils/dedupeArray';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
+import {parseError} from 'sentry/utils/discover/genericDiscoverQuery';
 import {DiscoverDatasets} from 'sentry/utils/discover/types';
+import {useChartInterval} from 'sentry/utils/useChartInterval';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {ChartSelectionProvider} from 'sentry/views/explore/components/attributeBreakdowns/chartSelectionContext';
+import {ExploreQuotaExceededAlert} from 'sentry/views/explore/components/exploreQuotaExceededAlert';
+import {ExploreShareButton} from 'sentry/views/explore/components/exploreShareButton';
+import {ExploreSidebarToggle} from 'sentry/views/explore/components/exploreSidebarToggle';
+import {OverChartButtonGroup} from 'sentry/views/explore/components/overChartButtonGroup';
 import {
-  type AggregationKey,
-  ALLOWED_EXPLORE_VISUALIZE_AGGREGATES,
-} from 'sentry/utils/fields';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {ExploreCharts} from 'sentry/views/explore/charts';
-import {
-  PageParamsProvider,
-  useExploreDataset,
-  useExploreMode,
-  useExploreQuery,
-  useExploreVisualizes,
-  useSetExploreQuery,
-} from 'sentry/views/explore/contexts/pageParamsContext';
+  ExploreBodyContent,
+  ExploreBodySearch,
+  ExploreContentSection,
+  ExploreControlSection,
+} from 'sentry/views/explore/components/styles';
 import {Mode} from 'sentry/views/explore/contexts/pageParamsContext/mode';
-import {
-  SpanTagsProvider,
-  useSpanTags,
-} from 'sentry/views/explore/contexts/spanTagsContext';
 import {useAnalytics} from 'sentry/views/explore/hooks/useAnalytics';
+import {useControlSectionExpanded} from 'sentry/views/explore/hooks/useControlSectionExpanded';
+import {useCrossEventQueries} from 'sentry/views/explore/hooks/useCrossEventQueries';
 import {useExploreAggregatesTable} from 'sentry/views/explore/hooks/useExploreAggregatesTable';
 import {useExploreSpansTable} from 'sentry/views/explore/hooks/useExploreSpansTable';
 import {useExploreTimeseries} from 'sentry/views/explore/hooks/useExploreTimeseries';
-import {useExploreTracesTable} from 'sentry/views/explore/hooks/useExploreTracesTable';
+import {
+  type TracesTableResult,
+  useExploreTracesTableApiOptions,
+} from 'sentry/views/explore/hooks/useExploreTracesTable';
 import {Tab, useTab} from 'sentry/views/explore/hooks/useTab';
+import {useVisitQuery} from 'sentry/views/explore/hooks/useVisitQuery';
+import {
+  useQueryParamsAggregateSortBys,
+  useQueryParamsExtrapolate,
+  useQueryParamsGroupBys,
+  useQueryParamsId,
+  useQueryParamsQuery,
+  useQueryParamsSortBys,
+  useQueryParamsVisualizes,
+  useSetQueryParamsVisualizes,
+} from 'sentry/views/explore/queryParams/context';
 import {ExploreTables} from 'sentry/views/explore/tables';
 import {ExploreToolbar} from 'sentry/views/explore/toolbar';
+import {TraceItemDataset} from 'sentry/views/explore/types';
+import {useRawCounts} from 'sentry/views/explore/useRawCounts';
+import {Onboarding} from 'sentry/views/performance/onboarding';
+import {TracingEmptyState} from 'sentry/views/performance/tracingEmptyState';
+import {useLLMContext} from 'sentry/views/seerExplorer/contexts/llmContext';
+import {registerLLMContext} from 'sentry/views/seerExplorer/contexts/registerLLMContext';
 import {
-  combineConfidenceForSeries,
-  type DefaultPeriod,
-  type MaxPickableDays,
-} from 'sentry/views/explore/utils';
+  toLLMContextProjectFields,
+  useSelectedProjectsForLLMContext,
+} from 'sentry/views/seerExplorer/utils/selectedProjectsForLLMContext';
 
-export type SpanTabProps = {
-  defaultPeriod: DefaultPeriod;
-  maxPickableDays: MaxPickableDays;
-  relativeOptions: Record<string, React.ReactNode>;
+import {useCrossEventDatasetAvailability} from './crossEvents/useCrossEventDatasetAvailability';
+import {ExploreCharts} from './charts';
+import {SPANS_TABLE_LIMIT} from './constants';
+import {DroppedFieldsAlert} from './droppedFieldsAlert';
+import {ExtrapolationEnabledAlert} from './extrapolationEnabledAlert';
+import {SettingsDropdown} from './settingsDropdown';
+import {SpanTabSearchSection} from './spansTabSearchSection';
+import {ExploreSpansTour, ExploreSpansTourContext} from './tour';
+import {TracesExportModalButton} from './tracesExportModalButton';
+
+interface SpansTabOnboardingProps {
+  datePageFilterProps: DatePageFilterProps;
+  organization: Organization;
+  project: Project;
+  onFirstTraceReady?: () => void;
+}
+
+function SpansTabOnboardingInner({
+  datePageFilterProps,
+  organization,
+  project,
+  onFirstTraceReady,
+}: SpansTabOnboardingProps) {
+  const selectedProjects = useSelectedProjectsForLLMContext();
+
+  useLLMContext({
+    contextHint:
+      'Sentry traces explorer page. Shows setup instructions because the selected projects have not sent any spans yet. ' +
+      'onboardingProject is the project the setup instructions are for. ' +
+      'projectSelectionInstruction describes the page-filter project scope (explicit pins vs My/All Projects). ' +
+      'When projectIds/projectSlugs are empty, that is expected for My/All Projects — follow projectSelectionInstruction.',
+    onboardingProject: {slug: project.slug, platform: project.platform},
+    ...toLLMContextProjectFields(selectedProjects),
+  });
+
+  return (
+    <Layout.Body>
+      <PageFilterBar condensed>
+        <ProjectPageFilter />
+        <EnvironmentPageFilter />
+        <DatePageFilter {...datePageFilterProps} />
+      </PageFilterBar>
+      <OnboardingContentSection>
+        <ExploreQuotaExceededAlert referrer="spans-explore" traceItemDataset="spans" />
+        {organization.features.includes('agent-handoff-empty-states-tracing') ? (
+          <TracingEmptyState
+            project={project}
+            organization={organization}
+            onFirstTraceReady={onFirstTraceReady}
+          />
+        ) : (
+          <Onboarding
+            project={project}
+            organization={organization}
+            onFirstTraceReady={onFirstTraceReady}
+          />
+        )}
+      </OnboardingContentSection>
+    </Layout.Body>
+  );
+}
+
+interface SpanTabProps {
+  datePageFilterProps: DatePageFilterProps;
+}
+
+const SPANS_TOOLBAR_STORAGE_KEY = 'explore-spans-toolbar';
+
+export function SpansTabContent({datePageFilterProps}: SpanTabProps) {
+  const id = useQueryParamsId();
+  useVisitQuery(id);
+
+  const [controlSectionExpanded, setControlSectionExpanded] = useControlSectionExpanded(
+    SPANS_TOOLBAR_STORAGE_KEY
+  );
+
+  return (
+    <Fragment>
+      <ChartSelectionProvider>
+        <ExploreBodySearch>
+          <SpanTabSearchSection datePageFilterProps={datePageFilterProps} />
+        </ExploreBodySearch>
+        <ExploreBodyContent>
+          <SpanTabControlSection controlSectionExpanded={controlSectionExpanded} />
+          <SpanTabContentSection
+            setControlSectionExpanded={setControlSectionExpanded}
+            controlSectionExpanded={controlSectionExpanded}
+          />
+        </ExploreBodyContent>
+      </ChartSelectionProvider>
+    </Fragment>
+  );
+}
+
+interface SpanTabControlSectionProps {
+  controlSectionExpanded: boolean;
+}
+
+function SpanTabControlSection({controlSectionExpanded}: SpanTabControlSectionProps) {
+  const toolbarExtras: Array<'equations'> = ['equations'];
+
+  return (
+    <ExploreControlSection expanded={controlSectionExpanded}>
+      <TourElement<ExploreSpansTour>
+        tourContext={ExploreSpansTourContext}
+        id={ExploreSpansTour.TOOLBAR}
+        title={t('Configure Your Query')}
+        description={t(
+          'Based on your search, you can determine how you want your results shown. Choose your metric visualization, group (optional) and sort.'
+        )}
+        position="right"
+        margin={-8}
+      >
+        {tourProps => (
+          <div {...tourProps}>
+            {controlSectionExpanded && (
+              <ExploreToolbar width={300} extras={toolbarExtras} />
+            )}
+          </div>
+        )}
+      </TourElement>
+    </ExploreControlSection>
+  );
+}
+
+type SpanTabContentSectionProps = {
+  controlSectionExpanded: boolean;
+  setControlSectionExpanded: (expanded: boolean) => void;
 };
 
-export function SpansTabContentImpl({
-  defaultPeriod,
-  maxPickableDays,
-  relativeOptions,
-}: SpanTabProps) {
+function SpanTabContentSectionInner({
+  controlSectionExpanded,
+  setControlSectionExpanded,
+}: SpanTabContentSectionProps) {
+  const {isReady, selection} = usePageFilters();
+  const selectedProjects = useSelectedProjectsForLLMContext();
+  const query = useQueryParamsQuery();
+  const visualizes = useQueryParamsVisualizes();
+  const setVisualizes = useSetQueryParamsVisualizes();
+  const extrapolate = useQueryParamsExtrapolate();
+  const id = useQueryParamsId();
+  const [tab, setTab] = useTab();
+  const [caseInsensitive] = useCaseInsensitivity();
   const organization = useOrganization();
-  const {selection} = usePageFilters();
-  const dataset = useExploreDataset();
-  const mode = useExploreMode();
-  const visualizes = useExploreVisualizes();
-  const [samplesTab, setSamplesTab] = useTab();
+  const crossEventDatasetAvailability = useCrossEventDatasetAvailability(organization);
+  const crossEventQueries = useCrossEventQueries(crossEventDatasetAvailability);
+  const sortBys = useQueryParamsSortBys();
+  const aggregateSortBys = useQueryParamsAggregateSortBys();
+  const groupBys = useQueryParamsGroupBys();
+  const [interval] = useChartInterval();
 
-  const numberTags = useSpanTags('number');
-  const stringTags = useSpanTags('string');
+  // In aggregate mode the table is driven by aggregateSortBys, not the
+  // samples sort (which falls back to `-timestamp`), so pick accordingly.
+  const activeSortBys = tab === Mode.AGGREGATE ? aggregateSortBys : sortBys;
 
-  const query = useExploreQuery();
-  const setQuery = useSetExploreQuery();
+  // Push page state into the LLM context tree for Seer Explorer.
+  useLLMContext({
+    contextHint:
+      'Sentry traces explorer page. Users search spans/traces by attributes and view samples, aggregates, or breakdowns. ' +
+      'You can search live telemetry for spans/traces/errors/logs/metrics, get a trace waterfall by trace ID, ' +
+      'list telemetry index nodes by keyword to discover span/function types, and query node dependencies for upstream/downstream call graphs. ' +
+      'projectSelectionInstruction describes the page-filter project scope (explicit pins vs My/All Projects). ' +
+      'When projectIds/projectSlugs are empty, that is expected for My/All Projects — follow projectSelectionInstruction.',
+    searchQuery: query,
+    activeTab: tab,
+    visualizes: visualizes.map(v => v.serialize()),
+    interval,
+    groupBys: groupBys.filter(g => g !== ''),
+    sortBys: activeSortBys.map(s => (s.kind === 'desc' ? `-${s.field}` : s.field)),
+    currentSelectedDateRange: selection.datetime,
+    ...toLLMContextProjectFields(selectedProjects),
+  });
 
-  const toolbarExtras = organization?.features?.includes('visibility-explore-dataset')
-    ? ['dataset toggle' as const]
-    : [];
-
-  const queryType: 'aggregate' | 'samples' | 'traces' =
-    mode === Mode.AGGREGATE
+  const queryType =
+    tab === Mode.AGGREGATE
       ? 'aggregate'
-      : samplesTab === Tab.TRACE
+      : tab === Tab.TRACE
         ? 'traces'
-        : 'samples';
+        : tab === Tab.ATTRIBUTE_BREAKDOWNS
+          ? 'attribute_breakdowns'
+          : 'samples';
 
-  const limit = 25;
-
-  const isAllowedSelection = useMemo(
-    () => checkIsAllowedSelection(selection, maxPickableDays),
-    [selection, maxPickableDays]
-  );
+  const rawSpanCounts = useRawCounts({dataset: DiscoverDatasets.SPANS});
 
   const aggregatesTableResult = useExploreAggregatesTable({
     query,
-    limit,
-    enabled: isAllowedSelection && queryType === 'aggregate',
+    limit: SPANS_TABLE_LIMIT,
+    enabled: isReady && queryType === 'aggregate',
+    queryExtras: {caseInsensitive, ...crossEventQueries},
   });
   const spansTableResult = useExploreSpansTable({
     query,
-    limit,
-    enabled: isAllowedSelection && queryType === 'samples',
+    limit: SPANS_TABLE_LIMIT,
+    enabled: isReady && queryType === 'samples',
+    queryExtras: {caseInsensitive, ...crossEventQueries},
   });
-  const tracesTableResult = useExploreTracesTable({
-    query,
-    limit,
-    enabled: isAllowedSelection && queryType === 'traces',
+  const tracesTableQuery = useQuery({
+    ...useExploreTracesTableApiOptions({
+      query,
+      limit: SPANS_TABLE_LIMIT,
+      queryExtras: {caseInsensitive, ...crossEventQueries},
+    }),
+    select: selectJsonWithHeaders,
+    enabled: isReady && queryType === 'traces',
   });
-  const {timeseriesResult, canUsePreviousResults} = useExploreTimeseries({
-    query,
-    enabled: isAllowedSelection,
-  });
-  const confidences = useMemo(
-    () =>
-      visualizes.map(visualize => {
-        const dedupedYAxes = dedupeArray(visualize.yAxes);
-        const series = dedupedYAxes
-          .flatMap(yAxis => timeseriesResult.data[yAxis])
-          .filter(defined);
-        return combineConfidenceForSeries(series);
-      }),
-    [timeseriesResult.data, visualizes]
-  );
+  const tracesTableResult = {
+    result: tracesTableQuery,
+    error: parseError(tracesTableQuery.error),
+  } satisfies TracesTableResult;
 
-  const tableError =
-    queryType === 'aggregate'
-      ? aggregatesTableResult.result.error?.message ?? ''
-      : queryType === 'traces'
-        ? tracesTableResult.result.error?.message ?? ''
-        : spansTableResult.result.error?.message ?? '';
-  const chartError = timeseriesResult.error?.message ?? '';
-
-  const [expanded, setExpanded] = useState(true);
+  const {result: timeseriesResult, samplingMode: timeseriesSamplingMode} =
+    useExploreTimeseries({
+      query,
+      enabled: isReady,
+      queryExtras: {caseInsensitive, ...crossEventQueries},
+    });
 
   useAnalytics({
     queryType,
@@ -144,193 +293,88 @@ export function SpansTabContentImpl({
     spansTableResult,
     tracesTableResult,
     timeseriesResult,
+    interval,
+    crossEventQueries,
   });
 
   return (
-    <Body withToolbar={expanded}>
-      <TopSection>
-        <StyledPageFilterBar condensed>
-          <ProjectPageFilter />
-          <EnvironmentPageFilter />
-          <DatePageFilter
-            defaultPeriod={defaultPeriod}
-            maxPickableDays={maxPickableDays}
-            relativeOptions={({arbitraryOptions}) => ({
-              ...arbitraryOptions,
-              ...relativeOptions,
-            })}
-          />
-        </StyledPageFilterBar>
-        {dataset === DiscoverDatasets.SPANS_INDEXED ? (
-          <SpanSearchQueryBuilder
-            projects={selection.projects}
-            initialQuery={query}
-            onSearch={setQuery}
-            searchSource="explore"
-          />
-        ) : (
-          <EAPSpanSearchQueryBuilder
-            projects={selection.projects}
-            initialQuery={query}
-            onSearch={setQuery}
-            searchSource="explore"
-            getFilterTokenWarning={
-              mode === Mode.SAMPLES
-                ? key => {
-                    if (
-                      ALLOWED_EXPLORE_VISUALIZE_AGGREGATES.includes(key as AggregationKey)
-                    ) {
-                      return t(
-                        "This key won't affect the results because samples mode does not support aggregate functions"
-                      );
-                    }
-                    return undefined;
-                  }
-                : undefined
-            }
-            supportedAggregates={
-              mode === Mode.SAMPLES ? [] : ALLOWED_EXPLORE_VISUALIZE_AGGREGATES
-            }
-            numberTags={numberTags}
-            stringTags={stringTags}
-          />
-        )}
-      </TopSection>
-      <SideSection>
-        <ExploreToolbar width={300} extras={toolbarExtras} />
-      </SideSection>
-      <section>
-        {(tableError || chartError) && (
-          <Alert type="error" showIcon>
-            {tableError || chartError}
-          </Alert>
-        )}
-        <MainContent>
-          <ExploreCharts
-            canUsePreviousResults={canUsePreviousResults}
-            confidences={confidences}
-            isAllowedSelection={isAllowedSelection}
-            query={query}
-            timeseriesResult={timeseriesResult}
-          />
-          <ExploreTables
+    <ExploreContentSection gap="md">
+      <OverChartButtonGroup>
+        <ExploreSidebarToggle
+          expanded={controlSectionExpanded}
+          onExpandedChange={setControlSectionExpanded}
+        />
+        <Flex gap="xs">
+          <ExploreShareButton traceItemDataset={TraceItemDataset.SPANS} />
+          <TracesExportModalButton
             aggregatesTableResult={aggregatesTableResult}
             spansTableResult={spansTableResult}
-            tracesTableResult={tracesTableResult}
-            confidences={confidences}
-            samplesTab={samplesTab}
-            setSamplesTab={setSamplesTab}
+            rawSpanCounts={rawSpanCounts}
           />
-          <Toggle withToolbar={expanded}>
-            <StyledButton
-              aria-label={expanded ? t('Collapse sidebar') : t('Expande sidebar')}
-              size="xs"
-              icon={<IconDoubleChevron direction={expanded ? 'left' : 'right'} />}
-              onClick={() => setExpanded(!expanded)}
+          <SettingsDropdown />
+        </Flex>
+      </OverChartButtonGroup>
+      {defined(id) && <DroppedFieldsAlert />}
+      <ExploreQuotaExceededAlert referrer="spans-explore" traceItemDataset="spans" />
+      <ExtrapolationEnabledAlert />
+      <TourElement<ExploreSpansTour>
+        tourContext={ExploreSpansTourContext}
+        id={ExploreSpansTour.RESULTS}
+        title={t('Get Results')}
+        description={t(
+          'See a chart and list of samples or aggregates. IDs will link you to a waterfall for debugging while aggregates will let you scope it down further.'
+        )}
+        position="top"
+        margin={-8}
+      >
+        {props => (
+          <div {...props}>
+            <ExploreCharts
+              query={query}
+              extrapolate={extrapolate}
+              timeseriesResult={timeseriesResult}
+              visualizes={visualizes}
+              setVisualizes={setVisualizes}
+              samplingMode={timeseriesSamplingMode}
+              rawSpanCounts={rawSpanCounts}
             />
-          </Toggle>
-        </MainContent>
-      </section>
-    </Body>
+            <ExploreTables
+              aggregatesTableResult={aggregatesTableResult}
+              spansTableResult={spansTableResult}
+              tracesTableResult={tracesTableResult}
+              tab={tab}
+              setTab={(newTab, reason) => {
+                if (newTab === Mode.AGGREGATE) {
+                  setControlSectionExpanded(true);
+                }
+
+                if (reason === 'click') {
+                  trackAnalytics('trace.explorer.table_tab_changed', {
+                    organization,
+                    tab: newTab,
+                  });
+                }
+
+                setTab(newTab);
+              }}
+            />
+          </div>
+        )}
+      </TourElement>
+    </ExploreContentSection>
   );
 }
 
-function IconDoubleChevron(props: React.ComponentProps<typeof IconChevron>) {
-  return (
-    <DoubleChevronWrapper>
-      <IconChevron style={{marginRight: `-3px`}} {...props} />
-      <IconChevron style={{marginLeft: `-3px`}} {...props} />
-    </DoubleChevronWrapper>
-  );
-}
+export const SpansTabOnboarding = registerLLMContext(
+  'traces-explorer',
+  SpansTabOnboardingInner
+);
 
-function ExploreTagsProvider({children}: any) {
-  const dataset = useExploreDataset();
+const SpanTabContentSection = registerLLMContext(
+  'traces-explorer',
+  SpanTabContentSectionInner
+);
 
-  return (
-    <SpanTagsProvider dataset={dataset} enabled>
-      {children}
-    </SpanTagsProvider>
-  );
-}
-
-export function SpansTabContent(props: SpanTabProps) {
-  Sentry.setTag('explore.visited', 'yes');
-
-  return (
-    <PageParamsProvider>
-      <ExploreTagsProvider>
-        <SpansTabContentImpl {...props} />
-      </ExploreTagsProvider>
-    </PageParamsProvider>
-  );
-}
-
-function checkIsAllowedSelection(
-  selection: PageFilters,
-  maxPickableDays: MaxPickableDays
-) {
-  const maxPickableMinutes = maxPickableDays * 24 * 60;
-  const selectedMinutes = getDiffInMinutes(selection.datetime);
-  return selectedMinutes <= maxPickableMinutes;
-}
-
-const Body = styled(Layout.Body)<{withToolbar: boolean}>`
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    display: grid;
-    ${p =>
-      p.withToolbar
-        ? `grid-template-columns: 300px minmax(100px, auto);`
-        : `grid-template-columns: 0px minmax(100px, auto);`}
-    gap: ${space(2)} ${p => (p.withToolbar ? `${space(2)}` : '0px')};
-    transition: 700ms;
-  }
-`;
-
-const TopSection = styled('div')`
-  display: grid;
-  gap: ${space(2)};
+const OnboardingContentSection = styled('section')`
   grid-column: 1/3;
-  margin-bottom: ${space(2)};
-
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    grid-template-columns: minmax(300px, auto) 1fr;
-    margin-bottom: 0;
-  }
-`;
-
-const SideSection = styled('aside')`
-  overflow: hidden;
-`;
-
-const MainContent = styled('div')`
-  position: relative;
-  max-width: 100%;
-`;
-
-const StyledPageFilterBar = styled(PageFilterBar)`
-  width: auto;
-`;
-
-const Toggle = styled('div')<{withToolbar: boolean}>`
-  display: none;
-  position: absolute;
-  top: 0px;
-
-  z-index: 1; /* place above loading mask */
-
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    display: block;
-  }
-`;
-
-const StyledButton = styled(Button)`
-  width: 28px;
-  border-left: 0px;
-  border-top-left-radius: 0px;
-  border-bottom-left-radius: 0px;
-`;
-
-const DoubleChevronWrapper = styled('div')`
-  display: flex;
 `;

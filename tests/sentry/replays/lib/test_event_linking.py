@@ -5,7 +5,7 @@ from sentry.testutils.cases import ReplaysSnubaTestCase
 
 
 class TestEventLink(ReplaysSnubaTestCase):
-    def test_event_link_types(self):
+    def test_event_link_types(self) -> None:
         replay_id = uuid.uuid4().hex
 
         for level in ["debug", "info", "warning", "error", "fatal"]:
@@ -20,4 +20,4 @@ class TestEventLink(ReplaysSnubaTestCase):
             stored = transform_event_for_linking_payload(replay_id, event)
             # make sure snuba 200s which means that the payload was successfully written to clickhouse
             # (method will raise if it doesnt)
-            self.store_replays(stored)
+            self.store_replays(dict(stored))

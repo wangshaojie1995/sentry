@@ -1,50 +1,48 @@
-import type {ModuleName} from 'webpack-cli';
-
 import {useLocation} from 'sentry/utils/useLocation';
-import {AI_LANDING_SUB_PATH} from 'sentry/views/insights/pages/ai/settings';
-import {BACKEND_LANDING_SUB_PATH} from 'sentry/views/insights/pages/backend/settings';
-import {FRONTEND_LANDING_SUB_PATH} from 'sentry/views/insights/pages/frontend/settings';
-import {MOBILE_LANDING_SUB_PATH} from 'sentry/views/insights/pages/mobile/settings';
-import {DOMAIN_VIEW_BASE_URL} from 'sentry/views/insights/pages/settings';
+
+import {AGENTS_LANDING_SUB_PATH} from './agents/settings';
+import {BACKEND_LANDING_SUB_PATH} from './backend/settings';
+import {FRONTEND_LANDING_SUB_PATH} from './frontend/settings';
+import {MCP_LANDING_SUB_PATH} from './mcp/settings';
+import {MOBILE_LANDING_SUB_PATH} from './mobile/settings';
+import {DOMAIN_VIEW_BASE_URL} from './settings';
 
 export type DomainView =
   | typeof FRONTEND_LANDING_SUB_PATH
   | typeof BACKEND_LANDING_SUB_PATH
-  | typeof AI_LANDING_SUB_PATH
+  | typeof AGENTS_LANDING_SUB_PATH
+  | typeof MCP_LANDING_SUB_PATH
   | typeof MOBILE_LANDING_SUB_PATH;
 
-const domainViews = [
+export const domainViews: DomainView[] = [
   FRONTEND_LANDING_SUB_PATH,
   BACKEND_LANDING_SUB_PATH,
-  AI_LANDING_SUB_PATH,
   MOBILE_LANDING_SUB_PATH,
+  AGENTS_LANDING_SUB_PATH,
+  MCP_LANDING_SUB_PATH,
 ];
 
-export type DomainViewFilters = {
+type DomainViewFilters = {
   isInDomainView?: boolean;
+  isInOverviewPage?: boolean;
   view?: DomainView;
-};
-
-export type Filters = {
-  module?: ModuleName;
 };
 
 export const useDomainViewFilters = () => {
   const location = useLocation();
   const pathSegments = location.pathname.split('/').filter(Boolean);
-  const indexOfPerformance = pathSegments.indexOf(DOMAIN_VIEW_BASE_URL);
-  const isInDomainView = indexOfPerformance !== -1;
-  const view = pathSegments[indexOfPerformance + 1] as DomainViewFilters['view'];
+  const indexOfInsights = pathSegments.indexOf(DOMAIN_VIEW_BASE_URL);
+  const isInDomainView = indexOfInsights !== -1;
+  const view = pathSegments[indexOfInsights + 1] as DomainViewFilters['view'];
+  const isInOverviewPage = pathSegments.length === indexOfInsights + 2; // Used to check if is in laravel/nextjs page
 
-  if (!domainViews.includes(view || '')) {
+  if (!view || !domainViews.includes(view)) {
     return {isInDomainView: false};
   }
 
   if (isInDomainView) {
-    return {
-      view,
-      isInDomainView,
-    };
+    return {view, isInDomainView, isInOverviewPage};
   }
+
   return {isInDomainView};
 };

@@ -9,23 +9,17 @@ import {
   makeCloseButton,
   ModalBody,
   ModalFooter,
-} from 'sentry/components/globalModal/components';
-import {ReprocessingEventModal} from 'sentry/components/modals/reprocessEventModal';
+} from '@sentry/scraps/modal';
 
-const group = GroupFixture({
-  id: '1337',
-  pluginActions: [],
-  pluginIssues: [],
-});
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
 
-describe('ReprocessEventModal', function () {
-  it('form fields & info', function () {
-    const {organization} = initializeOrg({
-      organization: {
-        id: '4660',
-        slug: 'org',
-      },
-    });
+import {ReprocessingEventModal} from './reprocessEventModal';
+
+const group = GroupFixture({id: '1337'});
+
+describe('ReprocessEventModal', () => {
+  it('form fields & info', () => {
+    const {organization} = initializeOrg({organization: {id: '4660', slug: 'org'}});
 
     render(
       <ReprocessingEventModal
@@ -67,13 +61,8 @@ describe('ReprocessEventModal', function () {
     ).toBeInTheDocument();
   });
 
-  it('reprocess all events', async function () {
-    const {organization} = initializeOrg({
-      organization: {
-        id: '4660',
-        slug: 'org',
-      },
-    });
+  it('reprocess all events', async () => {
+    const {organization} = initializeOrg({organization: {id: '4660', slug: 'org'}});
 
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/issues/${group.id}/reprocessing/`,
@@ -81,7 +70,6 @@ describe('ReprocessEventModal', function () {
       body: [],
     });
 
-    jest.spyOn(window.location, 'reload').mockImplementation(() => {});
     const handleCloseModal = jest.fn();
 
     render(
@@ -105,7 +93,7 @@ describe('ReprocessEventModal', function () {
 
     await userEvent.click(screen.getByRole('button', {name: 'Reprocess Events'}));
 
-    await waitFor(() => expect(window.location.reload).toHaveBeenCalled());
+    await waitFor(() => expect(testableWindowLocation.reload).toHaveBeenCalled());
     expect(handleCloseModal).toHaveBeenCalled();
   });
 });

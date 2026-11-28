@@ -1,24 +1,20 @@
+import {skipToken, useQuery} from '@tanstack/react-query';
+
 import type {Team} from 'sentry/types/organization';
-import {useQuery} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useApi from 'sentry/utils/useApi';
-import type {OrganizationWithRegion} from 'sentry/views/setupWizard/types';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import type {OrganizationSummaryWithLocality} from 'sentry/views/setupWizard/types';
 
 export function useOrganizationTeams({
   organization,
 }: {
-  organization?: OrganizationWithRegion;
+  organization?: OrganizationSummaryWithLocality;
 }) {
-  const api = useApi();
-
-  return useQuery<Team[], RequestError>({
-    queryKey: [`/organizations/${organization?.slug}/teams/`],
-    queryFn: () => {
-      return api.requestPromise(`/organizations/${organization?.slug}/teams/`, {
-        host: organization?.region.url,
-      });
-    },
-    enabled: !!organization,
+  return useQuery({
+    ...apiOptions.as<Team[]>()('/organizations/$organizationIdOrSlug/teams/', {
+      path: organization ? {organizationIdOrSlug: organization.slug} : skipToken,
+      host: organization?.region.url,
+      staleTime: 0,
+    }),
     refetchOnWindowFocus: true,
     retry: false,
   });

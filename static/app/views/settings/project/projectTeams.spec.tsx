@@ -7,21 +7,20 @@ import {
   screen,
   userEvent,
   waitFor,
+  within,
 } from 'sentry-test/reactTestingLibrary';
 
-import ModalStore from 'sentry/stores/modalStore';
-import TeamStore from 'sentry/stores/teamStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import ProjectTeams from 'sentry/views/settings/project/projectTeams';
 
-describe('ProjectTeams', function () {
+import ProjectTeams from './projectTeams';
+
+describe('ProjectTeams', () => {
   let org: Organization;
   let project: Project;
 
-  const team1WithAdmin = TeamFixture({
-    access: ['team:read', 'team:write', 'team:admin'],
-  });
+  const team1WithAdmin = TeamFixture({access: ['team:read', 'team:write', 'team:admin']});
   const team2WithAdmin = TeamFixture({
     id: '2',
     slug: 'team-slug-2',
@@ -37,7 +36,7 @@ describe('ProjectTeams', function () {
     access: ['team:read'],
   });
 
-  beforeEach(function () {
+  beforeEach(() => {
     const initialData = initializeOrg();
     org = initialData.organization;
     project = {
@@ -47,11 +46,6 @@ describe('ProjectTeams', function () {
 
     TeamStore.loadInitialData([team1WithAdmin, team2WithAdmin]);
 
-    MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/`,
-      method: 'GET',
-      body: project,
-    });
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/teams/`,
       method: 'GET',
@@ -64,12 +58,11 @@ describe('ProjectTeams', function () {
     });
   });
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
-    ModalStore.reset();
   });
 
-  it('can remove a team from project', async function () {
+  it('can remove a team from project', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/teams/`,
       method: 'GET',
@@ -90,9 +83,9 @@ describe('ProjectTeams', function () {
       statusCode: 200,
     });
 
-    render(<ProjectTeams organization={org} project={project} />);
+    render(<ProjectTeams />, {outletContext: {project}, organization: org});
 
-    expect(await screen.findByText('Project Teams for project-slug')).toBeInTheDocument();
+    expect(await screen.findByText('#team-slug')).toBeInTheDocument();
 
     expect(mock1).not.toHaveBeenCalled();
 
@@ -105,9 +98,7 @@ describe('ProjectTeams', function () {
     await waitFor(() => {
       expect(mock1).toHaveBeenCalledWith(
         endpoint1,
-        expect.objectContaining({
-          method: 'DELETE',
-        })
+        expect.objectContaining({method: 'DELETE'})
       );
     });
     expect(screen.queryByText('#team-slug')).not.toBeInTheDocument();
@@ -118,14 +109,12 @@ describe('ProjectTeams', function () {
     await waitFor(() => {
       expect(mock2).toHaveBeenCalledWith(
         endpoint2,
-        expect.objectContaining({
-          method: 'DELETE',
-        })
+        expect.objectContaining({method: 'DELETE'})
       );
     });
   });
 
-  it('cannot remove a team without admin scopes', async function () {
+  it('cannot remove a team without admin scopes', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/teams/`,
       method: 'GET',
@@ -146,9 +135,9 @@ describe('ProjectTeams', function () {
       statusCode: 200,
     });
 
-    render(<ProjectTeams organization={org} project={project} />);
+    render(<ProjectTeams />, {outletContext: {project}, organization: org});
 
-    expect(await screen.findByText('Project Teams for project-slug')).toBeInTheDocument();
+    expect(await screen.findByText('#team-slug')).toBeInTheDocument();
 
     // Remove first team
     await userEvent.click(screen.getAllByRole('button', {name: 'Remove'})[0]!);
@@ -157,9 +146,7 @@ describe('ProjectTeams', function () {
     await waitFor(() => {
       expect(mock1).toHaveBeenCalledWith(
         endpoint1,
-        expect.objectContaining({
-          method: 'DELETE',
-        })
+        expect.objectContaining({method: 'DELETE'})
       );
     });
     expect(screen.queryByText('#team-slug')).not.toBeInTheDocument();
@@ -169,7 +156,7 @@ describe('ProjectTeams', function () {
     expect(mock3).not.toHaveBeenCalled();
   });
 
-  it('removes team from project when project team is not in org list', async function () {
+  it('removes team from project when project team is not in org list', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/teams/`,
       method: 'GET',
@@ -177,16 +164,10 @@ describe('ProjectTeams', function () {
     });
 
     const endpoint1 = `/projects/${org.slug}/${project.slug}/teams/${team1WithAdmin.slug}/`;
-    const mock1 = MockApiClient.addMockResponse({
-      url: endpoint1,
-      method: 'DELETE',
-    });
+    const mock1 = MockApiClient.addMockResponse({url: endpoint1, method: 'DELETE'});
 
     const endpoint2 = `/projects/${org.slug}/${project.slug}/teams/${team2WithAdmin.slug}/`;
-    const mock2 = MockApiClient.addMockResponse({
-      url: endpoint2,
-      method: 'DELETE',
-    });
+    const mock2 = MockApiClient.addMockResponse({url: endpoint2, method: 'DELETE'});
 
     MockApiClient.addMockResponse({
       url: `/organizations/${org.slug}/teams/`,
@@ -194,9 +175,9 @@ describe('ProjectTeams', function () {
       body: [team3NoAdmin],
     });
 
-    render(<ProjectTeams organization={org} project={project} />);
+    render(<ProjectTeams />, {outletContext: {project}, organization: org});
 
-    expect(await screen.findByText('Project Teams for project-slug')).toBeInTheDocument();
+    expect(await screen.findByText('#team-slug')).toBeInTheDocument();
 
     expect(mock1).not.toHaveBeenCalled();
 
@@ -207,9 +188,7 @@ describe('ProjectTeams', function () {
     await waitFor(() => {
       expect(mock1).toHaveBeenCalledWith(
         endpoint1,
-        expect.objectContaining({
-          method: 'DELETE',
-        })
+        expect.objectContaining({method: 'DELETE'})
       );
     });
     expect(screen.queryByText('#team-slug')).not.toBeInTheDocument();
@@ -226,14 +205,12 @@ describe('ProjectTeams', function () {
     await waitFor(() => {
       expect(mock2).toHaveBeenCalledWith(
         endpoint2,
-        expect.objectContaining({
-          method: 'DELETE',
-        })
+        expect.objectContaining({method: 'DELETE'})
       );
     });
   });
 
-  it('can associate a team with project', async function () {
+  it('can associate a team with project', async () => {
     const endpoint = `/projects/${org.slug}/${project.slug}/teams/${team2WithAdmin.slug}/`;
     const mock = MockApiClient.addMockResponse({
       url: endpoint,
@@ -241,35 +218,27 @@ describe('ProjectTeams', function () {
       statusCode: 200,
     });
 
-    render(<ProjectTeams organization={org} project={project} />);
+    render(<ProjectTeams />, {outletContext: {project}, organization: org});
 
-    expect(await screen.findByText('Project Teams for project-slug')).toBeInTheDocument();
+    expect(await screen.findByText('#team-slug')).toBeInTheDocument();
 
     expect(mock).not.toHaveBeenCalled();
 
     // Add a team
-    await userEvent.click(screen.getAllByRole('button', {name: 'Add Team'})[1]!);
-    await userEvent.click(screen.getByText('#team-slug-2'));
+    await userEvent.click(screen.getByRole('button', {name: 'Add Team'}));
+    await userEvent.click(await screen.findByText('#team-slug-2'));
 
     await waitFor(() => {
       expect(mock).toHaveBeenCalledWith(
         endpoint,
-        expect.objectContaining({
-          method: 'POST',
-        })
+        expect.objectContaining({method: 'POST'})
       );
     });
   });
 
-  it('creates a new team adds it to current project using the "create team modal" in dropdown', async function () {
-    MockApiClient.addMockResponse({
-      url: '/assistant/',
-      body: {},
-    });
-    MockApiClient.addMockResponse({
-      url: '/organizations/',
-      body: [org],
-    });
+  it('creates a new team adds it to current project using the "create team modal" in dropdown', async () => {
+    MockApiClient.addMockResponse({url: '/assistant/', body: {}});
+    MockApiClient.addMockResponse({url: '/organizations/', body: [org]});
     const addTeamToProject = MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/teams/new-team/`,
       method: 'POST',
@@ -280,29 +249,26 @@ describe('ProjectTeams', function () {
       body: TeamFixture({slug: 'new-team'}),
     });
 
-    render(<ProjectTeams project={project} organization={org} />);
+    render(<ProjectTeams />, {outletContext: {project}, organization: org});
 
-    expect(await screen.findByText('Project Teams for project-slug')).toBeInTheDocument();
+    expect(await screen.findByText('#team-slug')).toBeInTheDocument();
 
     // Add new team
-    await userEvent.click(screen.getAllByRole('button', {name: 'Add Team'})[1]!);
+    await userEvent.click(screen.getByRole('button', {name: 'Add Team'}));
 
-    // XXX(epurkhiser): Create Team should really be a button
-    await userEvent.click(screen.getByRole('link', {name: 'Create Team'}));
+    await userEvent.click(screen.getByRole('button', {name: 'Create Team'}));
 
     renderGlobalModal();
-    await screen.findByRole('dialog');
+    const modal = await screen.findByRole('dialog');
 
-    await userEvent.type(screen.getByRole('textbox', {name: 'Team Name'}), 'new-team');
-    await userEvent.click(screen.getByRole('button', {name: 'Create Team'}));
+    await userEvent.type(screen.getByRole('textbox', {name: 'Team Slug'}), 'new-team');
+    await userEvent.click(within(modal).getByRole('button', {name: 'Create Team'}));
 
     await waitFor(() => expect(createTeam).toHaveBeenCalledTimes(1));
 
     expect(createTeam).toHaveBeenCalledWith(
       '/organizations/org-slug/teams/',
-      expect.objectContaining({
-        data: {slug: 'new-team'},
-      })
+      expect.objectContaining({data: {slug: 'new-team'}})
     );
 
     expect(addTeamToProject).toHaveBeenCalledTimes(1);

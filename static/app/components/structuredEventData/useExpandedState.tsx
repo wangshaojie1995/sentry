@@ -5,15 +5,11 @@ import {uniq} from 'sentry/utils/array/uniq';
 
 type State = 'expanded' | 'collapsed';
 
-const context = createContext<{
+const Context = createContext<{
   collapse: (path: string) => void;
   expand: (path: string) => void;
   expandedPaths: string[];
-}>({
-  collapse: () => {},
-  expand: () => {},
-  expandedPaths: [],
-});
+}>({collapse: () => {}, expand: () => {}, expandedPaths: []});
 
 interface Props {
   children: ReactNode;
@@ -26,7 +22,7 @@ export function ExpandedStateContextProvider({
   initialExpandedPaths,
   onToggleExpand,
 }: Props) {
-  const expandedRef = useRef<string[]>(initialExpandedPaths());
+  const expandedRef = useRef(initialExpandedPaths());
 
   const expand = useCallback(
     (path: any) => {
@@ -45,22 +41,19 @@ export function ExpandedStateContextProvider({
   );
 
   const value = useMemo(
+    // oxlint-disable-next-line react/refs
     () => ({collapse, expand, expandedPaths: expandedRef.current}),
     [collapse, expand]
   );
 
-  return <context.Provider value={value}>{children}</context.Provider>;
+  return <Context value={value}>{children}</Context>;
 }
 
-export default function useExpandedState({path}: {path: string}) {
-  const {collapse, expand, expandedPaths} = useContext(context);
+export function useExpandedState({path}: {path: string}) {
+  const {collapse, expand, expandedPaths} = useContext(Context);
   const isExpanded = expandedPaths.includes(path);
   return useMemo(
-    () => ({
-      collapse: () => collapse(path),
-      expand: () => expand(path),
-      isExpanded,
-    }),
+    () => ({collapse: () => collapse(path), expand: () => expand(path), isExpanded}),
     [collapse, expand, isExpanded, path]
   );
 }

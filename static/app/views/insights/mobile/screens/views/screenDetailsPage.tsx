@@ -1,45 +1,43 @@
 import type React from 'react';
 import {useState} from 'react';
+import omit from 'lodash/omit';
 
-import FeatureBadge, {type BadgeType} from 'sentry/components/badge/featureBadge';
+import {FeatureBadge, type FeatureBadgeProps} from '@sentry/scraps/badge';
+import {Stack} from '@sentry/scraps/layout';
+import type {TabsComponents} from '@sentry/scraps/tabs';
+
 import * as Layout from 'sentry/components/layouts/thirds';
-import PageFiltersContainer from 'sentry/components/organizations/pageFilters/container';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {TabList, Tabs} from 'sentry/components/tabs';
+import {PageFiltersContainer} from 'sentry/components/pageFilters/container';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
 import {PageAlert, PageAlertProvider} from 'sentry/utils/performance/contexts/pageAlert';
 import {decodeScalar} from 'sentry/utils/queryString';
 import {useLocation} from 'sentry/utils/useLocation';
 import {useNavigate} from 'sentry/utils/useNavigate';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useModuleURL} from 'sentry/views/insights/common/utils/useModuleURL';
-import {ScreenSummaryContentPage as AppStartPage} from 'sentry/views/insights/mobile/appStarts/views/screenSummaryPage';
-import useCrossPlatformProject from 'sentry/views/insights/mobile/common/queries/useCrossPlatformProject';
-import {PlatformSelector} from 'sentry/views/insights/mobile/screenload/components/platformSelector';
-import {ScreenLoadSpansContent as ScreenLoadPage} from 'sentry/views/insights/mobile/screenload/views/screenLoadSpansPage';
-import {ScreenSummaryContent as UiPage} from 'sentry/views/insights/mobile/ui/views/screenSummaryPage';
 import {MobileHeader} from 'sentry/views/insights/pages/mobile/mobilePageHeader';
 import {ModuleName} from 'sentry/views/insights/types';
 
-type Query = {
-  project: string;
-  tab: string | undefined;
-  transaction: string;
-};
+import {PlatformizedAppStartsOverview} from './platformizedAppStartsOverview';
+import {PlatformizedScreenLoadsOverview} from './platformizedScreenLoadsOverview';
+import {PlatformizedScreenRenderingOverview} from './platformizedScreenRenderingOverview';
+
+type Query = {project: string; tab: string | undefined; transaction: string};
+
+export type TabKey = 'app_start' | 'screen_load' | 'screen_rendering';
 
 type Tab = {
   content: () => React.ReactNode;
-  key: string;
+  key: TabKey;
   label: string;
-  feature?: string;
-  featureBadge?: BadgeType;
+  featureBadge?: FeatureBadgeProps['type'];
 };
 
-export function ScreenDetailsPage() {
+function ScreenDetailsPage() {
   const navigate = useNavigate();
   const location = useLocation<Query>();
   const organization = useOrganization();
-  const {isProjectCrossPlatform} = useCrossPlatformProject();
 
   const {transaction: transactionName} = location.query;
   const moduleName = ModuleName.MOBILE_VITALS;
@@ -48,24 +46,18 @@ export function ScreenDetailsPage() {
     {
       key: 'app_start',
       label: t('App Start'),
-      content: () => {
-        return <AppStartPage key={'app_start'} />;
-      },
+      content: () => <PlatformizedAppStartsOverview key="app_start" />,
     },
     {
       key: 'screen_load',
       label: t('Screen Load'),
-      content: () => {
-        return <ScreenLoadPage key={'screen_load'} />;
-      },
+      content: () => <PlatformizedScreenLoadsOverview key="screen_load" />,
     },
     {
       key: 'screen_rendering',
       label: t('Screen Rendering'),
       featureBadge: 'experimental',
-      content: () => {
-        return <UiPage key={'screen_rendering'} />;
-      },
+      content: () => <PlatformizedScreenRenderingOverview key="screen_rendering" />,
     },
   ];
 
@@ -78,28 +70,24 @@ export function ScreenDetailsPage() {
   const [selectedTabKey, setSelectedTabKey] = useState(getTabKeyFromQuery());
   const moduleURL = useModuleURL(moduleName);
 
-  function handleTabChange(tabKey: string) {
+  function handleTabChange(tabKey: TabKey) {
     setSelectedTabKey(tabKey);
 
     const newQuery = {...location.query, tab: tabKey};
 
     navigate({
       pathname: location.pathname,
-      query: newQuery,
+      query: omit(newQuery, 'field', 'query', 'referrer', 'sampling', 'sort', 'span.op'),
     });
   }
 
-  const tabList = (
-    <TabList hideBorder>
+  const renderTabList = (TabList: TabsComponents<TabKey>['TabList']) => (
+    <TabList>
       {tabs.map(tab => {
-        const visible =
-          tab.feature === undefined || organization.features.includes(tab.feature);
         return (
-          <TabList.Item key={tab.key} hidden={!visible} textValue={tab.label}>
+          <TabList.Item key={tab.key} textValue={tab.label}>
             {tab.label}
-            {tab.featureBadge && (
-              <FeatureBadge type={tab.featureBadge} variant={'badge'} />
-            )}
+            {tab.featureBadge && <FeatureBadge type={tab.featureBadge} />}
           </TabList.Item>
         );
       })}
@@ -109,34 +97,25 @@ export function ScreenDetailsPage() {
   return (
     <PageFiltersContainer>
       <SentryDocumentTitle title={t('Mobile Vitals')} orgSlug={organization.slug} />
-      <Layout.Page>
+      <Stack flex={1}>
         <PageAlertProvider>
-          <Tabs value={selectedTabKey} onChange={tabKey => handleTabChange(tabKey)}>
+          <Stack flexGrow={1} minWidth="0" flexBasis="0" alignSelf="stretch">
             <MobileHeader
               module={moduleName}
               hideDefaultTabs
-              tabs={{tabList, value: selectedTabKey, onTabChange: handleTabChange}}
-              headerActions={isProjectCrossPlatform && <PlatformSelector />}
+              tabs={{renderTabList, value: selectedTabKey, onTabChange: handleTabChange}}
               headerTitle={transactionName}
-              breadcrumbs={[
-                {
-                  label: t('Mobile Vitals'),
-                  to: moduleURL,
-                },
-                {
-                  label: t('Screen Summary'),
-                },
-              ]}
+              breadcrumbs={[{type: 'link', label: t('Mobile Vitals'), to: moduleURL}]}
             />
             <Layout.Body>
-              <Layout.Main fullWidth>
+              <Layout.Main width="full">
                 <PageAlert />
                 {tabs.filter(tab => tab.key === selectedTabKey).map(tab => tab.content())}
               </Layout.Main>
             </Layout.Body>
-          </Tabs>
+          </Stack>
         </PageAlertProvider>
-      </Layout.Page>
+      </Stack>
     </PageFiltersContainer>
   );
 }

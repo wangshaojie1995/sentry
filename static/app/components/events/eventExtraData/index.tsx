@@ -1,65 +1,72 @@
-import {memo, useState} from 'react';
+import {useState} from 'react';
 
-import ContextBlock from 'sentry/components/events/contexts/contextBlock';
-import {SegmentedControl} from 'sentry/components/segmentedControl';
+import {SegmentedControl} from '@sentry/scraps/segmentedControl';
+
+import {StructuredData} from 'sentry/components/structuredEventData';
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
-
-import {getKnownData, getKnownStructuredData} from '../contexts/utils';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
 import {getEventExtraDataKnownDataDetails} from './getEventExtraDataKnownDataDetails';
-import type {EventExtraData as TEventExtraData, EventExtraDataType} from './types';
+import {EventExtraDataType} from './types';
 
-type Props = {
-  event: Event;
-};
+type Props = {event: Event};
 
-export const EventExtraData = memo(
-  ({event}: Props) => {
-    const [raw, setRaw] = useState(false);
+export function EventExtraData({event}: Props) {
+  const [raw, setRaw] = useState(false);
+  const data = event.context;
 
-    if (isEmptyObject(event.context)) {
-      return null;
-    }
-    let contextBlock: React.ReactNode = null;
-    if (defined(event.context)) {
-      const knownData = getKnownData<TEventExtraData, EventExtraDataType>({
-        data: event.context,
-        knownDataTypes: Object.keys(event.context),
-        meta: event._meta?.context,
-        onGetKnownDataDetails: v => getEventExtraDataKnownDataDetails(v),
-      });
-      const formattedKnownData = raw
-        ? knownData
-        : getKnownStructuredData(knownData, event._meta?.context);
-      contextBlock = <ContextBlock data={formattedKnownData} raw={raw} />;
+  if (!defined(data) || isEmptyObject(data)) {
+    return null;
+  }
+
+  const meta = event._meta?.context;
+  const knownData = Object.keys(data).map(key => {
+    if (key === EventExtraDataType.CRASHED_PROCESS) {
+      return {key, ...getEventExtraDataKnownDataDetails({data, type: key})};
     }
 
-    return (
-      <InterimSection
-        type={SectionKey.EXTRA}
-        title={t('Additional Data')}
-        actions={
-          <SegmentedControl
-            aria-label={t('View')}
-            size="xs"
-            value={raw ? 'raw' : 'formatted'}
-            onChange={key => setRaw(key === 'raw')}
-          >
-            <SegmentedControl.Item key="formatted">
-              {t('Formatted')}
-            </SegmentedControl.Item>
-            <SegmentedControl.Item key="raw">{t('Raw')}</SegmentedControl.Item>
-          </SegmentedControl>
-        }
-      >
-        {contextBlock}
-      </InterimSection>
-    );
-  },
-  (prevProps: Props, nextProps: Props) => prevProps.event.id === nextProps.event.id
-);
+    return {key, subject: key, value: data[key]};
+  });
+
+  const contentItems = knownData.map(item => ({
+    item: raw
+      ? item
+      : {
+          ...item,
+          value: (
+            <StructuredData
+              withAnnotatedText
+              value={item.value}
+              maxDefaultDepth={2}
+              meta={meta?.[item.key]}
+            />
+          ),
+        },
+    disableFormattedData: raw,
+  }));
+
+  return (
+    <FoldSection
+      sectionKey={SectionKey.EXTRA}
+      title={t('Additional Data')}
+      actions={
+        <SegmentedControl
+          aria-label={t('View')}
+          size="xs"
+          value={raw ? 'raw' : 'formatted'}
+          onChange={key => setRaw(key === 'raw')}
+        >
+          <SegmentedControl.Item key="formatted">{t('Formatted')}</SegmentedControl.Item>
+          <SegmentedControl.Item key="raw">{t('Raw')}</SegmentedControl.Item>
+        </SegmentedControl>
+      }
+    >
+      <KeyValueTableCard contentItems={contentItems} sortAlphabetically variant="label" />
+    </FoldSection>
+  );
+}

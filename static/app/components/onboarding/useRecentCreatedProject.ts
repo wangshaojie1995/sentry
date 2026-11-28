@@ -1,0 +1,79 @@
+import {useQuery} from '@tanstack/react-query';
+import moment from 'moment-timezone';
+
+import type {OnboardingRecentCreatedProject} from 'sentry/types/onboarding';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {isRetryableRequestError} from 'sentry/utils/queryClientConfig';
+import {useProjects} from 'sentry/utils/useProjects';
+
+// Refetch the data every second
+const DEFAULT_POLL_INTERVAL_MS = 1000;
+
+type Props = {
+  orgSlug: Organization['slug'];
+  pollUntilFirstEvent?: boolean;
+  projectSlug?: Project['slug'];
+};
+
+function isProjectActive(project: Project) {
+  const olderThanOneHour = project
+    ? moment.duration(moment().diff(project.dateCreated)).asHours() > 1
+    : false;
+  return !!(
+    project?.firstTransactionEvent ||
+    project?.hasReplays ||
+    project?.hasSessions ||
+    project?.firstEvent ||
+    olderThanOneHour
+  );
+}
+
+// This hook will fetch the project details endpoint until a firstEvent (issue) is received
+// It uses useProjects() to leverage already loaded data while also fetching for updates
+export function useRecentCreatedProject({
+  orgSlug,
+  projectSlug,
+  pollUntilFirstEvent,
+}: Props): OnboardingRecentCreatedProject {
+  const {projects, initiallyLoaded} = useProjects({
+    slugs: projectSlug ? [projectSlug] : undefined,
+    orgId: orgSlug,
+  });
+
+  const project =
+    projectSlug && initiallyLoaded
+      ? projects.find(p => p.slug === projectSlug)
+      : undefined;
+
+  const {isPending: isProjectLoading, data: freshProject} = useQuery({
+    ...apiOptions.as<Project>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/overview/',
+      {path: {organizationIdOrSlug: orgSlug, projectIdOrSlug: projectSlug!}, staleTime: 0}
+    ),
+    enabled: !!projectSlug,
+    refetchInterval: query => {
+      if (!query.state.data) {
+        // A failed first fetch leaves no data. Keep polling through transient
+        // errors so the page still sees the first event; client errors fail
+        // the same way on every attempt, so stop on those.
+        return query.state.error && !isRetryableRequestError(query.state.error)
+          ? false
+          : DEFAULT_POLL_INTERVAL_MS;
+      }
+      const projectData = query.state.data.json;
+
+      if (pollUntilFirstEvent) {
+        return projectData.firstEvent ? false : DEFAULT_POLL_INTERVAL_MS;
+      }
+      return isProjectActive(projectData) ? false : DEFAULT_POLL_INTERVAL_MS;
+    },
+  });
+
+  if (isProjectLoading || !freshProject) {
+    return {isProjectActive: project ? isProjectActive(project) : false, project};
+  }
+
+  return {isProjectActive: isProjectActive(freshProject), project: freshProject};
+}

@@ -9,11 +9,13 @@ from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import control_silo_endpoint
 from sentry.auth import password_validation
+from sentry.auth.principal import require_user
+from sentry.auth.twofactor import reset_2fa_rate_limits
+from sentry.ratelimits.config import RateLimitConfig
 from sentry.security.utils import capture_security_activity
 from sentry.types.ratelimit import RateLimit, RateLimitCategory
 from sentry.users.api.bases.user import UserEndpoint
 from sentry.users.models.user import User
-from sentry.web.frontend.twofactor import reset_2fa_rate_limits
 
 
 class UserPasswordSerializer(serializers.Serializer[User]):
@@ -59,13 +61,15 @@ class UserPasswordEndpoint(UserEndpoint):
     }
 
     enforce_rate_limit = True
-    rate_limits = {
-        "PUT": {
-            RateLimitCategory.USER: RateLimit(
-                limit=5, window=60 * 60
-            ),  # 5 PUT requests per hour per user
+    rate_limits = RateLimitConfig(
+        limit_overrides={
+            "PUT": {
+                RateLimitCategory.USER: RateLimit(
+                    limit=5, window=60 * 60
+                ),  # 5 PUT requests per hour per user
+            }
         }
-    }
+    )
 
     def put(self, request: Request, user: User) -> Response:
         # pass some context to serializer otherwise when we create a new serializer instance,
@@ -78,6 +82,7 @@ class UserPasswordEndpoint(UserEndpoint):
 
         result = serializer.validated_data
 
+        actor = require_user(request)
         user.set_password(result["passwordNew"])
         user.refresh_session_nonce(request._request)
         user.clear_lost_passwords()
@@ -86,7 +91,7 @@ class UserPasswordEndpoint(UserEndpoint):
         capture_security_activity(
             account=user,
             type="password-changed",
-            actor=request.user,
+            actor=actor,
             ip_address=request.META["REMOTE_ADDR"],
             send_email=True,
         )

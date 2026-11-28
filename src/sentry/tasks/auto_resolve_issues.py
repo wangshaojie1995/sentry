@@ -5,35 +5,37 @@ from datetime import datetime, timedelta, timezone
 from time import time
 from typing import Any
 
+from django.db.models import Exists, OuterRef
 from django.utils import timezone as django_timezone
 
 from sentry import analytics
+from sentry.analytics.events.issue_auto_resolved import IssueAutoResolvedEvent
 from sentry.integrations.tasks.kick_off_status_syncs import kick_off_status_syncs
 from sentry.issues import grouptype
+from sentry.issues.action_log import SYSTEM_ACTOR, ActionSource, action_context_scope
 from sentry.models.activity import Activity
 from sentry.models.group import Group, GroupStatus
 from sentry.models.grouphistory import GroupHistoryStatus, record_group_history
 from sentry.models.groupinbox import GroupInboxRemoveAction, remove_group_from_inbox
+from sentry.models.groupopenperiod import update_group_open_period
 from sentry.models.options.project_option import ProjectOption
 from sentry.models.project import Project
 from sentry.signals import issue_resolved
 from sentry.silo.base import SiloMode
-from sentry.tasks.auto_ongoing_issues import log_error_if_queue_has_items
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import issues_tasks
 from sentry.types.activity import ActivityType
 
-ONE_HOUR = 3600
+TEN_MINUTES = 10 * 60
 
 
 @instrumented_task(
     name="sentry.tasks.schedule_auto_resolution",
-    queue="auto_transition_issue_states",
-    time_limit=75,
-    soft_time_limit=60,
-    silo_mode=SiloMode.REGION,
+    namespace=issues_tasks,
+    processing_deadline_duration=75,
+    silo_mode=SiloMode.CELL,
 )
-@log_error_if_queue_has_items
-def schedule_auto_resolution():
+def schedule_auto_resolution() -> None:
     options_qs = ProjectOption.objects.filter(
         key__in=["sentry:resolve_age", "sentry:_last_auto_resolve"]
     )
@@ -41,7 +43,7 @@ def schedule_auto_resolution():
     for opt in options_qs:
         opts_by_project[opt.project_id][opt.key] = opt.value
 
-    cutoff = time() - ONE_HOUR
+    cutoff = time() - TEN_MINUTES
     for project_id, options in opts_by_project.items():
         if not options.get("sentry:resolve_age"):
             # kill the option to avoid it coming up in the future
@@ -53,18 +55,25 @@ def schedule_auto_resolution():
         if int(options.get("sentry:_last_auto_resolve", 0)) > cutoff:
             continue
 
-        auto_resolve_project_issues.delay(project_id=project_id, expires=ONE_HOUR)
+        auto_resolve_project_issues.apply_async(
+            args=[project_id],
+            expires=TEN_MINUTES,
+            headers={"sentry-propagate-traces": False},
+        )
 
 
 @instrumented_task(
     name="sentry.tasks.auto_resolve_project_issues",
-    queue="auto_transition_issue_states",
-    time_limit=75,
-    soft_time_limit=60,
-    silo_mode=SiloMode.REGION,
+    namespace=issues_tasks,
+    processing_deadline_duration=90,
+    silo_mode=SiloMode.CELL,
 )
-@log_error_if_queue_has_items
-def auto_resolve_project_issues(project_id, cutoff=None, chunk_size=1000, **kwargs):
+def auto_resolve_project_issues(
+    project_id: int,
+    cutoff: int | None = None,
+    chunk_size: int = 1000,
+    **kwargs: Any,
+) -> None:
     project = Project.objects.get_from_cache(id=project_id)
     age = project.get_option("sentry:resolve_age", None)
     if not age:
@@ -73,13 +82,13 @@ def auto_resolve_project_issues(project_id, cutoff=None, chunk_size=1000, **kwar
     project.update_option("sentry:_last_auto_resolve", int(time()))
 
     if cutoff:
-        cutoff = datetime.fromtimestamp(cutoff, timezone.utc)
+        cutoff_dt = datetime.fromtimestamp(cutoff, timezone.utc)
     else:
-        cutoff = django_timezone.now() - timedelta(hours=int(age))
+        cutoff_dt = django_timezone.now() - timedelta(hours=int(age))
 
-    filter_conditions = {
+    filter_conditions: dict[str, Any] = {
         "project": project,
-        "last_seen__lte": cutoff,
+        "last_seen__lte": cutoff_dt,
         "status": GroupStatus.UNRESOLVED,
     }
 
@@ -90,23 +99,36 @@ def auto_resolve_project_issues(project_id, cutoff=None, chunk_size=1000, **kwar
     ]
     filter_conditions["type__in"] = enabled_auto_resolve_types
 
-    queryset = list(Group.objects.filter(**filter_conditions)[:chunk_size])
+    recently_reopened = Exists(
+        Activity.objects.get_recent_unresolved_activities(project.id, cutoff_dt).filter(
+            group_id=OuterRef("id")
+        )
+    )
+    queryset = list(
+        Group.objects.filter(**filter_conditions).exclude(recently_reopened)[:chunk_size]
+    )
 
     might_have_more = len(queryset) == chunk_size
 
     for group in queryset:
-        happened = Group.objects.filter(
-            id=group.id,
-            status=GroupStatus.UNRESOLVED,
-            last_seen__lte=cutoff,
-        ).update(
-            status=GroupStatus.RESOLVED,
-            resolved_at=django_timezone.now(),
-            substatus=None,
+        resolution_time = django_timezone.now()
+        # Recheck this issue's Activity in the UPDATE: it may have been reopened
+        # after candidate selection. Status and Activity writes are not atomic,
+        # so a reopening whose Activity is not yet committed can still race.
+        happened = (
+            Group.objects.filter(id=group.id, **filter_conditions)
+            .exclude(recently_reopened)
+            .update(status=GroupStatus.RESOLVED, resolved_at=resolution_time, substatus=None)
         )
+        if not happened:
+            continue
+
+        group.status = GroupStatus.RESOLVED
+        group.resolved_at = resolution_time
+        group.substatus = None
         remove_group_from_inbox(group, action=GroupInboxRemoveAction.RESOLVED)
 
-        if happened:
+        with action_context_scope(ActionSource.SYSTEM, SYSTEM_ACTOR):
             Activity.objects.create(
                 group=group,
                 project=project,
@@ -114,32 +136,42 @@ def auto_resolve_project_issues(project_id, cutoff=None, chunk_size=1000, **kwar
                 data={"age": age},
             )
             record_group_history(group, GroupHistoryStatus.AUTO_RESOLVED)
+        update_group_open_period(
+            group=group,
+            new_status=GroupStatus.RESOLVED,
+            resolution_time=resolution_time,
+        )
 
-            kick_off_status_syncs.apply_async(
-                kwargs={"project_id": group.project_id, "group_id": group.id}
-            )
+        kick_off_status_syncs.apply_async(
+            kwargs={"project_id": group.project_id, "group_id": group.id}
+        )
 
-            analytics.record(
-                "issue.auto_resolved",
+        analytics.record(
+            IssueAutoResolvedEvent(
                 project_id=project.id,
                 organization_id=project.organization_id,
                 group_id=group.id,
                 issue_type=group.issue_type.slug,
                 issue_category=group.issue_category.name.lower(),
             )
-            # auto-resolve is a kind of resolve and this signal makes
-            # sure all things that need to happen after resolve are triggered
-            # examples are analytics and webhooks
-            issue_resolved.send_robust(
-                organization_id=project.organization_id,
-                user=None,
-                group=group,
-                project=project,
-                resolution_type="autoresolve",
-                sender="auto_resolve_issues",
-            )
+        )
+        # auto-resolve is a kind of resolve and this signal makes
+        # sure all things that need to happen after resolve are triggered
+        # examples are analytics and webhooks
+        issue_resolved.send_robust(
+            organization_id=project.organization_id,
+            user=None,
+            group=group,
+            project=project,
+            resolution_type="autoresolve",
+            commit_id=None,
+            sender="auto_resolve_issues",
+        )
 
     if might_have_more:
-        auto_resolve_project_issues.delay(
-            project_id=project_id, cutoff=int(cutoff.strftime("%s")), chunk_size=chunk_size
+        auto_resolve_project_issues.apply_async(
+            args=[project_id],
+            kwargs={"cutoff": int(cutoff_dt.strftime("%s")), "chunk_size": chunk_size},
+            expires=TEN_MINUTES,
+            headers={"sentry-propagate-traces": False},
         )

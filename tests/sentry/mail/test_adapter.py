@@ -1,27 +1,42 @@
+import re
 import uuid
 import zoneinfo
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
+from typing import Any
 from unittest import mock
-from unittest.mock import ANY
+from unittest.mock import MagicMock
 
+import responses
 from django.contrib.auth.models import AnonymousUser
 from django.core import mail
 from django.core.mail.message import EmailMultiAlternatives
 from django.db.models import F
+from django.template import loader
 from django.utils import timezone
 
+from sentry.analytics.events.alert_sent import AlertSentEvent
 from sentry.api.serializers import serialize
-from sentry.api.serializers.models.userreport import UserReportWithGroupSerializer
+from sentry.api.serializers.models.userreport_with_group import UserReportWithGroupSerializer
 from sentry.digests.notifications import build_digest, event_to_record
 from sentry.event_manager import EventManager, get_event_type
-from sentry.issues.grouptype import MonitorIncidentType
+from sentry.issues.grouptype import (
+    PerformanceP95EndpointRegressionGroupType,
+    ProfileFunctionRegressionType,
+)
 from sentry.issues.issue_occurrence import IssueEvidence, IssueOccurrence
+from sentry.issues.ownership import grammar
+from sentry.issues.ownership.grammar import Matcher, Owner, dump_schema
 from sentry.mail import build_subject_prefix, mail_adapter
+from sentry.mail.adapter import MailAdapter
+from sentry.mail.adapter import RuleFuture as MailRuleFuture
+from sentry.mail.analytics import EmailNotificationSent
 from sentry.models.activity import Activity
-from sentry.models.grouprelease import GroupRelease
+from sentry.models.commit import Commit
+from sentry.models.commitauthor import CommitAuthor
+from sentry.models.groupowner import GroupOwner, GroupOwnerType, SuspectCommitStrategy
 from sentry.models.options.project_option import ProjectOption
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
@@ -31,45 +46,92 @@ from sentry.models.projectownership import ProjectOwnership
 from sentry.models.repository import Repository
 from sentry.models.rule import Rule
 from sentry.models.userreport import UserReport
+from sentry.monitors.grouptype import MonitorIncidentType
 from sentry.notifications.models.notificationsettingoption import NotificationSettingOption
 from sentry.notifications.models.notificationsettingprovider import NotificationSettingProvider
 from sentry.notifications.notifications.rules import AlertRuleNotification
-from sentry.notifications.types import ActionTargetType, FallthroughChoiceType
+from sentry.notifications.types import (
+    ActionTargetType,
+    FallthroughChoiceType,
+    NotificationActionContext,
+    RuleFuture,
+)
 from sentry.notifications.utils.digest import get_digest_subject
-from sentry.ownership import grammar
-from sentry.ownership.grammar import Matcher, Owner, dump_schema
 from sentry.plugins.base import Notification
 from sentry.replays.testutils import mock_replay
+from sentry.services.eventstore.models import Event, GroupEvent
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import PerformanceIssueTestCase, ReplaysSnubaTestCase, TestCase
+from sentry.testutils.helpers.analytics import (
+    assert_any_analytics_event,
+    assert_last_analytics_event,
+)
 from sentry.testutils.helpers.datetime import before_now
+from sentry.testutils.helpers.notifications import (
+    create_notification_action_context,
+    create_workflow_notification_origin_for_rule,
+)
 from sentry.testutils.silo import assume_test_silo_mode
 from sentry.testutils.skips import requires_snuba
 from sentry.types.activity import ActivityType
 from sentry.types.actor import Actor
 from sentry.types.group import GroupSubStatus
-from sentry.types.rules import RuleFuture
+from sentry.types.rules import RuleFuture as LegacyRuleFuture
 from sentry.users.models.user_option import UserOption
 from sentry.users.models.useremail import UserEmail
 from sentry.utils.email import MessageBuilder, get_email_addresses
-from sentry_plugins.opsgenie.plugin import OpsGeniePlugin
+from sentry.utils.email.sanitize import WORD_JOINER
 from tests.sentry.mail import make_event_data, mock_notify
 
 pytestmark = requires_snuba
 
+# Test addresses have no Gravatar, so the real lookup returns 404 and the email
+# falls back to a letter avatar.
+GRAVATAR_AVATAR_URL = re.compile(r"https://gravatar\.com/avatar/")
+
+
+def as_group_event(event: Event | GroupEvent) -> GroupEvent:
+    if isinstance(event, GroupEvent):
+        return event
+    return event.for_group(event.groups[0])
+
+
+def test_rule_future_import_compatibility() -> None:
+    assert MailRuleFuture is RuleFuture
+    assert LegacyRuleFuture is RuleFuture
+
+    context = MagicMock(spec=NotificationActionContext)
+    kwargs = {"key": "value"}
+    future = RuleFuture(context=context, kwargs=kwargs)
+
+    assert future._fields == ("context", "kwargs")
+    assert future[0] is context
+    assert future[1] == kwargs
+    assert isinstance(future, tuple)
+    unpacked_context, unpacked_kwargs = future
+    assert unpacked_context is context
+    assert unpacked_kwargs == kwargs
+    assert future == (context, kwargs)
+
 
 class BaseMailAdapterTest(TestCase, PerformanceIssueTestCase):
     @cached_property
-    def adapter(self):
+    def project(self) -> Project:
+        return self.create_project(
+            name="Bar", slug="bar", teams=[self.team], fire_project_created=True
+        )
+
+    @cached_property
+    def adapter(self) -> MailAdapter:
         return mail_adapter
 
     def assert_notify(
         self,
-        event,
-        emails_sent_to,
-        target_type=ActionTargetType.ISSUE_OWNERS,
-        target_identifier=None,
-    ):
+        event: Event | GroupEvent,
+        emails_sent_to: Sequence[str],
+        target_type: ActionTargetType = ActionTargetType.ISSUE_OWNERS,
+        target_identifier: int | None = None,
+    ) -> None:
         mail.outbox = []
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(Notification(event=event), target_type, target_identifier)
@@ -77,7 +139,7 @@ class BaseMailAdapterTest(TestCase, PerformanceIssueTestCase):
 
 
 class MailAdapterGetSendableUsersTest(BaseMailAdapterTest):
-    def test_get_sendable_user_objects(self):
+    def test_get_sendable_user_objects(self) -> None:
         user = self.create_user(email="foo@example.com", is_active=True)
         user2 = self.create_user(email="baz@example.com", is_active=True)
         self.create_user(email="baz2@example.com", is_active=True)
@@ -142,10 +204,10 @@ class MailAdapterGetSendableUsersTest(BaseMailAdapterTest):
 
 
 class MailAdapterBuildSubjectPrefixTest(BaseMailAdapterTest):
-    def test_default_prefix(self):
+    def test_default_prefix(self) -> None:
         assert build_subject_prefix(self.project) == "[Sentry]"
 
-    def test_project_level_prefix(self):
+    def test_project_level_prefix(self) -> None:
         prefix = "[Example prefix]"
         ProjectOption.objects.set_value(
             project=self.project, key="mail:subject_prefix", value=prefix
@@ -154,16 +216,46 @@ class MailAdapterBuildSubjectPrefixTest(BaseMailAdapterTest):
 
 
 class MailAdapterNotifyTest(BaseMailAdapterTest):
+    def test_endpoint_regression_uses_performance_template(self) -> None:
+        event = as_group_event(
+            self.store_event(data={"message": "Hello world"}, project_id=self.project.id)
+        )
+        assert event.group is not None
+        event.group.type = PerformanceP95EndpointRegressionGroupType.type_id
+
+        notification = AlertRuleNotification(
+            Notification(event=event), ActionTargetType.ISSUE_OWNERS
+        )
+
+        assert notification.template_path == "sentry/emails/performance"
+        assert loader.render_to_string(f"{notification.template_path}.txt")
+        assert loader.render_to_string(f"{notification.template_path}.html")
+
+    def test_profile_regression_uses_generic_template(self) -> None:
+        event = as_group_event(
+            self.store_event(data={"message": "Hello world"}, project_id=self.project.id)
+        )
+        assert event.group is not None
+        event.group.type = ProfileFunctionRegressionType.type_id
+
+        notification = AlertRuleNotification(
+            Notification(event=event), ActionTargetType.ISSUE_OWNERS
+        )
+
+        assert notification.template_path == "sentry/emails/generic"
+
     @mock.patch("sentry.analytics.record")
-    def test_simple_notification(self, mock_record):
+    def test_simple_notification(self, mock_record: MagicMock) -> None:
         event = self.store_event(
             data={"message": "Hello world", "level": "error"}, project_id=self.project.id
         )
 
-        rule = Rule.objects.create(project=self.project, label="my rule")
+        rule: Rule = self.create_project_rule(name="my rule")
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
 
-        notification = Notification(event=event, rule=rule)
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
+        )
 
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(
@@ -178,44 +270,80 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         assert isinstance(msg.alternatives[0][0], str)
         assert "my rule" in msg.alternatives[0][0]
         assert "notification_uuid" in msg.body
-        mock_record.assert_any_call(
-            "integrations.email.notification_sent",
-            category="issue_alert",
-            target_type=ANY,
-            target_identifier=None,
-            project_id=self.project.id,
-            organization_id=self.organization.id,
-            group_id=event.group_id,
-            user_id=ANY,
-            id=ANY,
-            actor_type="User",
-            notification_uuid=ANY,
-            alert_id=rule.id,
+        assert_any_analytics_event(
+            mock_record,
+            EmailNotificationSent(
+                organization_id=self.organization.id,
+                project_id=self.project.id,
+                category="issue_alert",
+                group_id=event.group_id,
+                user_id=0,
+                id=0,
+                actor_type="User",
+                notification_uuid="",
+                alert_id=rule.id,
+            ),
+            exclude_fields=[
+                "id",
+                "project_id",
+                "actor_id",
+                "user_id",
+                "notification_uuid",
+                "alert_id",
+            ],
         )
-        mock_record.assert_called_with(
-            "alert.sent",
-            organization_id=self.organization.id,
-            project_id=self.project.id,
-            provider="email",
-            alert_id=rule.id,
-            alert_type="issue_alert",
-            external_id=ANY,
-            notification_uuid=ANY,
+        assert_last_analytics_event(
+            mock_record,
+            AlertSentEvent(
+                organization_id=self.organization.id,
+                project_id=self.project.id,
+                provider="email",
+                alert_id=rule.id,
+                alert_type="issue_alert",
+                external_id="ANY",
+                notification_uuid="ANY",
+            ),
+            exclude_fields=["external_id", "notification_uuid"],
         )
 
-    def test_notification_with_environment(self):
+    @mock.patch("sentry.mail.notifications.get_context")
+    @mock.patch("sentry.analytics.record")
+    def test_email_with_reply_to(self, mock_record: MagicMock, mock_context: MagicMock) -> None:
+        mock_context.return_value = {"reply_to": "reply@example.com"}
+        event = self.store_event(
+            data={"message": "Hello world", "level": "error"}, project_id=self.project.id
+        )
+
+        rule = self.create_project_rule(name="my rule")
+        ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
+
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
+        )
+
+        with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
+            self.adapter.notify(
+                notification,
+                ActionTargetType.ISSUE_OWNERS,
+                fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
+            )
+
+        msg = mail.outbox[0]
+        assert msg.message()["Reply-To"] == "reply@example.com"
+
+    def test_notification_with_environment(self) -> None:
         environment = self.create_environment(self.project, name="production")
         event = self.store_event(
             data={"message": "Hello world", "level": "error", "environment": environment.name},
             project_id=self.project.id,
         )
 
-        rule = Rule.objects.create(
-            project=self.project, label="my rule", environment_id=environment.id
-        )
+        rule = self.create_project_rule(name="my rule", environment_id=environment.id)
         ProjectOwnership.objects.create(project_id=self.project.id)
 
-        notification = Notification(event=event, rule=rule)
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
+        )
 
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(
@@ -232,52 +360,18 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         assert f"&environment={environment.name}" in msg.body
         assert "notification_uuid" in msg.body
 
-    def test_simple_snooze(self):
-        """Test that notification for alert snoozed by user is not send to that user."""
+    def test_notification_tag_keys_are_not_auto_linked(self) -> None:
         event = self.store_event(
-            data={"message": "Hello world", "level": "error"}, project_id=self.project.id
+            data={"message": "Hello world", "level": "error", "tags": {"os.name": "Debian"}},
+            project_id=self.project.id,
         )
 
-        rule = self.create_project_rule(project=self.project)
-        self.snooze_rule(user_id=self.user.id, owner_id=self.user.id, rule=rule)
+        rule = self.create_project_rule(name="my rule")
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
 
-        notification = Notification(event=event, rule=rule)
-
-        with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
-            self.adapter.notify(notification, ActionTargetType.ISSUE_OWNERS)
-
-        assert len(mail.outbox) == 0
-
-    def test_snooze_for_all(self):
-        """Test that notification for alert snoozed for everyone is not send to user."""
-        event = self.store_event(
-            data={"message": "Hello world", "level": "error"}, project_id=self.project.id
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
         )
-
-        rule = self.create_project_rule(project=self.project)
-        self.snooze_rule(owner_id=self.user.id, rule=rule)
-        ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-
-        notification = Notification(event=event, rule=rule)
-
-        with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
-            self.adapter.notify(notification, ActionTargetType.ISSUE_OWNERS)
-
-        assert len(mail.outbox) == 0
-
-    def test_someone_else_snoozes_themself(self):
-        """Test that notification for alert snoozed by user2 for themself is sent to user"""
-        event = self.store_event(
-            data={"message": "Hello world", "level": "error"}, project_id=self.project.id
-        )
-
-        rule = self.create_project_rule(project=self.project)
-        user2 = self.create_user(email="otheruser@example.com")
-        self.snooze_rule(user_id=user2.id, owner_id=user2.id, rule=rule)
-        ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-
-        notification = Notification(event=event, rule=rule)
 
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(
@@ -286,29 +380,16 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
                 fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
             )
 
-        assert len(mail.outbox) == 1
         msg = mail.outbox[0]
-        assert msg.subject == "[Sentry] BAR-1 - Hello world"
+        assert isinstance(msg, EmailMultiAlternatives)
+        assert f"* os{WORD_JOINER}.name = Debian" in msg.body
+        html = msg.alternatives[0][0]
+        assert isinstance(html, str)
+        assert ">os&#8288;.name</strong>" in html
+        # The search link keeps the real tag key.
+        assert "query=os.name%3A%22Debian%22" in html
 
-    def test_someone_else_snoozes_everyone(self):
-        """Test that notification for alert snoozed by user2 for everyone is not sent to user"""
-        event = self.store_event(
-            data={"message": "Hello world", "level": "error"}, project_id=self.project.id
-        )
-
-        rule = self.create_project_rule(project=self.project)
-        user2 = self.create_user(email="otheruser@example.com")
-        self.snooze_rule(owner_id=user2.id, rule=rule)
-        ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-
-        notification = Notification(event=event, rule=rule)
-
-        with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
-            self.adapter.notify(notification, ActionTargetType.ISSUE_OWNERS)
-
-        assert len(mail.outbox) == 0
-
-    def test_simple_notification_generic(self):
+    def test_simple_notification_generic(self) -> None:
         """Test that an issue that is neither error nor performance type renders a generic email template"""
         orig_event = self.store_event(
             data={"message": "Hello world", "level": "error"}, project_id=self.project.id
@@ -338,10 +419,12 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
 
         event.group.type = MonitorIncidentType.type_id
 
-        rule = Rule.objects.create(project=self.project, label="my rule")
+        rule = self.create_project_rule(name="my rule")
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
 
-        notification = Notification(event=event, rule=rule)
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
+        )
 
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(
@@ -364,11 +447,11 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         ]
         for checked_value in checked_values:
             assert isinstance(msg.alternatives[0][0], str)
-            assert (
-                checked_value in msg.alternatives[0][0]
-            ), f"{checked_value} not present in message"
+            assert checked_value in msg.alternatives[0][0], (
+                f"{checked_value} not present in message"
+            )
 
-    def test_simple_notification_generic_no_evidence(self):
+    def test_simple_notification_generic_no_evidence(self) -> None:
         """Test that an issue with no evidence that is neither error nor performance type renders a generic email template"""
         orig_event = self.store_event(
             data={"message": "Hello world", "level": "error"}, project_id=self.project.id
@@ -394,10 +477,12 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
 
         event.group.type = MonitorIncidentType.type_id
 
-        rule = Rule.objects.create(project=self.project, label="my rule")
+        rule = self.create_project_rule(name="my rule")
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
 
-        notification = Notification(event=event, rule=rule)
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
+        )
 
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(
@@ -412,12 +497,14 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         assert isinstance(msg.alternatives[0][0], str)
         assert "Issue Data" not in msg.alternatives[0][0]
 
-    def test_simple_notification_perf(self):
+    def test_simple_notification_perf(self) -> None:
         event = self.create_performance_issue()
-        rule = Rule.objects.create(project=self.project, label="my rule")
+        rule = self.create_project_rule(name="my rule")
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
 
-        notification = Notification(event=event, rule=rule)
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
+        )
 
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(
@@ -440,14 +527,16 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         ]
         for checked_value in checked_values:
             assert isinstance(msg.alternatives[0][0], str)
-            assert (
-                checked_value in msg.alternatives[0][0]
-            ), f"{checked_value} not present in message"
+            assert checked_value in msg.alternatives[0][0], (
+                f"{checked_value} not present in message"
+            )
         assert "notification_uuid" in msg.body
 
     @mock.patch("sentry.interfaces.stacktrace.Stacktrace.get_title")
     @mock.patch("sentry.interfaces.stacktrace.Stacktrace.to_email_html")
-    def test_notify_users_renders_interfaces_with_utf8(self, _to_email_html, _get_title):
+    def test_notify_users_renders_interfaces_with_utf8(
+        self, _to_email_html: MagicMock, _get_title: MagicMock
+    ) -> None:
         _to_email_html.return_value = "רונית מגן"
         _get_title.return_value = "Stacktrace"
 
@@ -471,7 +560,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
 
     @mock_notify
     @mock.patch("sentry.notifications.notifications.rules.logger")
-    def test_notify_users_does_email(self, mock_logger, mock_func):
+    def test_notify_users_does_email(self, mock_logger: MagicMock, mock_func: MagicMock) -> None:
         self.create_user_option(user=self.user, key="timezone", value="Europe/Vienna")
         event_manager = EventManager({"message": "hello world", "level": "error"})
         event_manager.normalize()
@@ -492,10 +581,12 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
             value="never",
         )
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-
+        rule = self.create_project_rule(project=self.project)
         with self.tasks():
             AlertRuleNotification(
-                Notification(event=event),
+                Notification(
+                    event=event, rules=[create_workflow_notification_origin_for_rule(rule)]
+                ),
                 ActionTargetType.ISSUE_OWNERS,
                 fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
             ).send()
@@ -527,7 +618,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         )
 
     @mock_notify
-    def test_email_notification_is_not_sent_to_deleted_email(self, mock_func):
+    def test_email_notification_is_not_sent_to_deleted_email(self, mock_func: MagicMock) -> None:
         """
         Test that ensures if we still have some stale emails in UserOption, then upon attempting
         to send an email notification to those emails, these stale `UserOption` instances are
@@ -597,7 +688,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
             assert not len(UserOption.objects.filter(key="mail:email", value="foo@bar.dodo"))
 
     @mock_notify
-    def test_multiline_error(self, mock_func):
+    def test_multiline_error(self, mock_func: MagicMock) -> None:
         event_manager = EventManager({"message": "hello world\nfoo bar", "level": "error"})
         event_manager.normalize()
         event_data = event_manager.get_data()
@@ -630,7 +721,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         notification = args[1]
         assert notification.get_subject() == "BAR-1 - hello world"
 
-    def test_notify_users_with_utf8_subject(self):
+    def test_notify_users_with_utf8_subject(self) -> None:
         event = self.store_event(
             data={"message": "רונית מגן", "level": "error"}, project_id=self.project.id
         )
@@ -649,18 +740,20 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         msg = mail.outbox[0]
         assert msg.subject == "[Sentry] BAR-1 - רונית מגן"
 
-    def test_notify_users_with_their_timezones(self):
+    def test_notify_users_with_their_time_preferences(self) -> None:
         """
-        Test that ensures that datetime in issue alert email is in the user's timezone
+        Test that ensures that datetime in issue alert email is in the user's timezone, and their
+        preferred clock format (24h or 12h)
         """
         from django.template.defaultfilters import date
 
         timestamp = timezone.now()
         local_timestamp_s = timezone.localtime(timestamp, zoneinfo.ZoneInfo("Europe/Vienna"))
-        local_timestamp = date(local_timestamp_s, "N j, Y, g:i:s a e")
+        local_timestamp_24h = date(local_timestamp_s, "N j, Y, H:i:s e")
 
         with assume_test_silo_mode(SiloMode.CONTROL):
             UserOption.objects.create(user=self.user, key="timezone", value="Europe/Vienna")
+            UserOption.objects.create(user=self.user, key="clock_24_hours", value=True)
 
         event = self.store_event(
             data={"message": "foobar", "level": "error", "timestamp": timestamp.isoformat()},
@@ -680,7 +773,14 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         assert len(mail.outbox) == 1
         msg = mail.outbox[0]
         assert isinstance(msg, EmailMultiAlternatives)
-        assert local_timestamp in str(msg.alternatives)
+        assert local_timestamp_24h in str(msg.alternatives)
+
+        alert_notification = AlertRuleNotification(notification, ActionTargetType.ISSUE_OWNERS)
+        recipient_context = alert_notification.get_recipient_context(
+            Actor.from_orm_user(self.user), {}
+        )
+        assert recipient_context["timezone"] == zoneinfo.ZoneInfo("Europe/Vienna")
+        assert recipient_context["clock_24_hours"] is True
 
     def _test_invalid_timezone(self, s: str) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -696,63 +796,63 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         recipient_context = notification.get_recipient_context(Actor.from_orm_user(self.user), {})
         assert recipient_context["timezone"] == UTC
 
-    def test_context_invalid_timezone_empty_string(self):
+    def test_context_invalid_timezone_empty_string(self) -> None:
         self._test_invalid_timezone("")
 
-    def test_context_invalid_timezone_garbage_value(self):
+    def test_context_invalid_timezone_garbage_value(self) -> None:
         self._test_invalid_timezone("not/a/real/timezone")
 
-    def test_notify_with_suspect_commits(self):
+    def test_recipient_context_clock_24_hours_false_by_default(self) -> None:
+        event = self.store_event(
+            data={"message": "foobar", "level": "error"},
+            project_id=self.project.id,
+        )
+        notification = AlertRuleNotification(
+            Notification(event=event), ActionTargetType.ISSUE_OWNERS
+        )
+        recipient_context = notification.get_recipient_context(Actor.from_orm_user(self.user), {})
+        assert recipient_context["clock_24_hours"] is False
+
+    @responses.activate
+    def test_notify_with_suspect_commits(self) -> None:
+        responses.add(responses.GET, GRAVATAR_AVATAR_URL, status=404)
         repo = Repository.objects.create(
             organization_id=self.organization.id, name=self.organization.id
         )
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-        release = self.create_release(project=self.project, version="v12")
-        release.set_commits(
-            [
-                {
-                    "id": "a" * 40,
-                    "repository": repo.name,
-                    "author_email": "bob@example.com",
-                    "author_name": "Bob",
-                    "message": "i fixed a bug",
-                    "patch_set": [{"path": "src/sentry/models/release.py", "type": "M"}],
-                }
-            ]
-        )
 
         event = self.store_event(
             data={
                 "message": "Kaboom!",
                 "platform": "python",
                 "timestamp": before_now(seconds=1).isoformat(),
-                "stacktrace": {
-                    "frames": [
-                        {
-                            "function": "handle_set_commits",
-                            "abs_path": "/usr/src/sentry/src/sentry/tasks.py",
-                            "module": "sentry.tasks",
-                            "in_app": True,
-                            "lineno": 30,
-                            "filename": "sentry/tasks.py",
-                        },
-                        {
-                            "function": "set_commits",
-                            "abs_path": "/usr/src/sentry/src/sentry/models/release.py",
-                            "module": "sentry.models.release",
-                            "in_app": True,
-                            "lineno": 39,
-                            "filename": "sentry/models/release.py",
-                        },
-                    ]
-                },
-                "tags": {"sentry:release": release.version},
             },
             project_id=self.project.id,
         )
+
+        commit = Commit.objects.create(
+            organization_id=self.organization.id,
+            repository_id=repo.id,
+            key=uuid.uuid4().hex,
+            author=CommitAuthor.objects.create(
+                organization_id=self.organization.id,
+                name=self.user.name,
+                email=self.user.email,
+            ),
+        )
+
+        # create the suspect commit record
         assert event.group is not None
-        GroupRelease.objects.create(
-            group_id=event.group.id, project_id=self.project.id, release_id=self.release.id
+        GroupOwner.objects.create(
+            group_id=event.group.id,
+            project=self.project,
+            organization_id=self.organization.id,
+            type=GroupOwnerType.SUSPECT_COMMIT.value,
+            user_id=self.user.id,
+            context={
+                "commitId": commit.id,
+                "suspectCommitStrategy": SuspectCommitStrategy.SCM_BASED,
+            },
         )
 
         with self.tasks():
@@ -769,8 +869,10 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         msg = mail.outbox[-1]
 
         assert "Suspect Commits" in msg.body
+        assert self.user.email in msg.body
+        assert commit.key[:7] in msg.body
 
-    def test_notify_with_replay_id(self):
+    def test_notify_with_replay_id(self) -> None:
         project = self.project
         organization = project.organization
         event = self.store_event(
@@ -788,7 +890,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         event.group.substatus = GroupSubStatus.REGRESSED
         event.group.save()
 
-        features = ["organizations:session-replay", "organizations:session-replay-issue-emails"]
+        features = ["organizations:session-replay"]
         with self.feature(features):
             with self.tasks():
                 notification = Notification(event=event)
@@ -808,7 +910,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         assert isinstance(msg.alternatives[0][0], str)
         assert expected_url in msg.alternatives[0][0]
 
-    def test_slack_link(self):
+    def test_slack_link(self) -> None:
         project = self.project
         organization = project.organization
         event = self.store_event(data=make_event_data("foo.jx"), project_id=project.id)
@@ -833,7 +935,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         )
         assert "notification_uuid" in msg.body
 
-    def test_slack_link_with_integration(self):
+    def test_slack_link_with_integration(self) -> None:
         project = self.project
         organization = project.organization
         event = self.store_event(data=make_event_data("foo.jx"), project_id=project.id)
@@ -862,33 +964,7 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         )
         assert "notification_uuid" in msg.body
 
-    def test_slack_link_with_plugin(self):
-        project = self.project
-        organization = project.organization
-        event = self.store_event(data=make_event_data("foo.jx"), project_id=project.id)
-        ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-
-        OpsGeniePlugin().enable(project)
-
-        with self.tasks():
-            notification = Notification(event=event)
-            self.adapter.notify(
-                notification,
-                ActionTargetType.ISSUE_OWNERS,
-                fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
-            )
-
-        assert len(mail.outbox) >= 1
-
-        msg = mail.outbox[-1]
-        assert isinstance(msg, EmailMultiAlternatives)
-        assert isinstance(msg.alternatives[0][0], str)
-        assert (
-            f"/settings/{organization.slug}/integrations/slack/?referrer=alert_email"
-            not in msg.alternatives[0][0]
-        )
-
-    def test_notify_team_members(self):
+    def test_notify_team_members(self) -> None:
         """Test that each member of a team is notified"""
 
         user = self.create_user(email="foo@example.com", is_active=True)
@@ -896,13 +972,13 @@ class MailAdapterNotifyTest(BaseMailAdapterTest):
         team = self.create_team(organization=self.organization, members=[user, user2])
         project = self.create_project(teams=[team])
         event = self.store_event(data=make_event_data("foo.py"), project_id=project.id)
-        self.assert_notify(event, [user.email, user2.email], ActionTargetType.TEAM, str(team.id))
+        self.assert_notify(event, [user.email, user2.email], ActionTargetType.TEAM, team.id)
 
-    def test_notify_user(self):
+    def test_notify_user(self) -> None:
         user = self.create_user(email="foo@example.com", is_active=True)
         self.create_team(organization=self.organization, members=[user])
         event = self.store_event(data=make_event_data("foo.py"), project_id=self.project.id)
-        self.assert_notify(event, [user.email], ActionTargetType.MEMBER, str(user.id))
+        self.assert_notify(event, [user.email], ActionTargetType.MEMBER, user.id)
 
 
 class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
@@ -910,9 +986,9 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
         self,
         proj: Project,
         rules: Sequence[grammar.Rule],
-        data: Mapping,
+        data: Mapping[str, Any],
         asserted_emails_fired: Sequence[str],
-    ):
+    ) -> None:
         po = ProjectOwnership.objects.create(
             project_id=proj.id, schema=dump_schema(rules), fallthrough=False
         )
@@ -922,7 +998,7 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
         )
         po.delete()
 
-    def test_notify_with_path(self):
+    def test_notify_with_path(self) -> None:
         user = self.create_user(email="foo@example.com", is_active=True)
         user2 = self.create_user(email="baz@example.com", is_active=True)
 
@@ -974,7 +1050,7 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
                 value="never",
             )
 
-    def test_notify_with_release_tag(self):
+    def test_notify_with_release_tag(self) -> None:
         owner = self.create_user(email="theboss@example.com", is_active=True)
         organization = self.create_organization(owner=owner)
         team = self.create_team(organization=organization, name="awesome")
@@ -1036,7 +1112,7 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
             [user3.email, user4.email, user5.email],
         )
 
-    def test_notify_with_dist_tag(self):
+    def test_notify_with_dist_tag(self) -> None:
         owner = self.create_user(email="theboss@example.com", is_active=True)
         organization = self.create_organization(owner=owner)
         team = self.create_team(organization=organization, name="awesome")
@@ -1099,7 +1175,7 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
             [user3.email, user4.email, user5.email],
         )
 
-    def test_dont_notify_with_dist_if_no_rule(self):
+    def test_dont_notify_with_dist_if_no_rule(self) -> None:
         owner = self.create_user(email="theboss@example.com", is_active=True)
         organization = self.create_organization(owner=owner)
         team = self.create_team(organization=organization, name="awesome")
@@ -1119,7 +1195,9 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
             [],
         )
 
-    def test_notify_with_user_tag(self):
+    @responses.activate
+    def test_notify_with_user_tag(self) -> None:
+        responses.add(responses.GET, GRAVATAR_AVATAR_URL, status=404)
         owner = self.create_user(email="theboss@example.com", is_active=True)
         organization = self.create_organization(owner=owner)
         team = self.create_team(organization=organization, name="sentry")
@@ -1185,7 +1263,7 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
             ],
         )
 
-    def test_notify_with_user_tag_edge_cases(self):
+    def test_notify_with_user_tag_edge_cases(self) -> None:
         owner = self.create_user(email="theboss@example.com", is_active=True)
         organization = self.create_organization(owner=owner)
         team = self.create_team(organization=organization, name="sentry")
@@ -1286,19 +1364,27 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
             [],
         )
 
-    def test_group_substatus_header(self):
+    def test_group_substatus_header(self) -> None:
+        self.assert_group_substatus_header(GroupSubStatus.REGRESSED, "Regressed issue")
+
+    def test_escalating_group_substatus_header(self) -> None:
+        self.assert_group_substatus_header(GroupSubStatus.ESCALATING, "Escalating issue")
+
+    def assert_group_substatus_header(self, substatus: int, header: str) -> None:
         event = self.store_event(
             data={"message": "Hello world", "level": "error"}, project_id=self.project.id
         )
         # Header is based on the group substatus
         assert event.group is not None
-        event.group.substatus = GroupSubStatus.REGRESSED
+        event.group.substatus = substatus
         event.group.save()
 
-        rule = Rule.objects.create(project=self.project, label="my rule")
+        rule = self.create_project_rule(name="my rule")
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
 
-        notification = Notification(event=event, rule=rule)
+        notification = Notification(
+            event=event, rule=create_workflow_notification_origin_for_rule(rule)
+        )
 
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(
@@ -1311,11 +1397,11 @@ class MailAdapterNotifyIssueOwnersTest(BaseMailAdapterTest):
         assert isinstance(msg, EmailMultiAlternatives)
         assert msg.subject == "[Sentry] BAR-1 - Hello world"
         assert isinstance(msg.alternatives[0][0], str)
-        assert "Regressed issue" in msg.alternatives[0][0]
+        assert header in msg.alternatives[0][0]
 
 
 class MailAdapterGetDigestSubjectTest(BaseMailAdapterTest):
-    def test_get_digest_subject(self):
+    def test_get_digest_subject(self) -> None:
         assert (
             get_digest_subject(
                 mock.Mock(qualified_short_id="BAR-1"),
@@ -1328,7 +1414,7 @@ class MailAdapterGetDigestSubjectTest(BaseMailAdapterTest):
 
 class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
     @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
-    def test_notify_digest(self, notify):
+    def test_notify_digest(self, notify: MagicMock) -> None:
         project = self.project
         timestamp = before_now(minutes=1).isoformat()
         event = self.store_event(
@@ -1340,10 +1426,15 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
             project_id=project.id,
         )
 
-        rule = project.rule_set.all()[0]
+        rule = self.create_project_rule(project=project)
+        origin = create_workflow_notification_origin_for_rule(rule)
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
         digest = build_digest(
-            project, (event_to_record(event, (rule,)), event_to_record(event2, (rule,)))
+            project,
+            (
+                event_to_record(as_group_event(event), (origin,)),
+                event_to_record(as_group_event(event2), (origin,)),
+            ),
         )
 
         with self.tasks():
@@ -1364,7 +1455,7 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
         assert "notification_uuid" in message.alternatives[0][0]
 
     @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
-    def test_notify_digest_replay_id(self, notify):
+    def test_notify_digest_replay_id(self, notify: MagicMock) -> None:
         project = self.project
         self.project.flags.has_replays = True
         self.project.save()
@@ -1396,13 +1487,18 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
             )
         )
 
-        rule = project.rule_set.all()[0]
+        rule = self.create_project_rule(project=project)
+        origin = create_workflow_notification_origin_for_rule(rule)
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
         digest = build_digest(
-            project, (event_to_record(event, (rule,)), event_to_record(event2, (rule,)))
+            project,
+            (
+                event_to_record(as_group_event(event), (origin,)),
+                event_to_record(as_group_event(event2), (origin,)),
+            ),
         )
 
-        features = ["organizations:session-replay", "organizations:session-replay-issue-emails"]
+        features = ["organizations:session-replay"]
         with self.feature(features), self.tasks():
             self.adapter.notify_digest(
                 project,
@@ -1421,180 +1517,13 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
         assert "notification_uuid" in message.alternatives[0][0]
 
     @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
-    def test_dont_notify_digest_snoozed(self, notify):
-        """Test that a digest for an alert snoozed by user is not sent."""
-        project = self.project
-        timestamp = before_now(minutes=1).isoformat()
-        event = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-1"]},
-            project_id=project.id,
-        )
-        event2 = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-2"]},
-            project_id=project.id,
-        )
-
-        rule = project.rule_set.all()[0]
-        self.snooze_rule(user_id=self.user.id, owner_id=self.user.id, rule=rule)
-        ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-        digest = build_digest(
-            project, (event_to_record(event, (rule,)), event_to_record(event2, (rule,)))
-        )
-
-        with self.tasks():
-            self.adapter.notify_digest(
-                project,
-                digest,
-                ActionTargetType.ISSUE_OWNERS,
-                fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
-            )
-
-        assert notify.call_count == 0
-        assert len(mail.outbox) == 0
-
-    @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
-    def test_notify_digest_snooze_one_rule(self, notify):
-        """Test that a digest is sent containing only notifications about an unsnoozed alert."""
-        user2 = self.create_user(email="baz@example.com", is_active=True)
-        self.create_member(user=user2, organization=self.organization, teams=[self.team])
-        project = self.project
-        timestamp = before_now(minutes=1).isoformat()
-        event = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-1"]},
-            project_id=project.id,
-        )
-        event2 = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-2"]},
-            project_id=project.id,
-        )
-
-        rule = project.rule_set.all()[0]
-        rule2 = Rule.objects.create(project=project, label="my rule")
-        # mute the first rule only for self.user, not user2
-        self.snooze_rule(user_id=self.user.id, owner_id=self.user.id, rule=rule)
-
-        ProjectOwnership.objects.create(project_id=project.id, fallthrough=True)
-        digest = build_digest(
-            project, (event_to_record(event, (rule,)), event_to_record(event2, (rule2,)))
-        )
-
-        with self.tasks():
-            self.adapter.notify_digest(
-                project,
-                digest,
-                ActionTargetType.ISSUE_OWNERS,
-                fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
-            )
-
-        assert notify.call_count == 0
-        assert len(mail.outbox) == 2  # we send it to 2 users
-        messages = sorted(mail.outbox, key=lambda message: message.to[0])
-
-        message1 = messages[0]
-        message2 = messages[1]
-
-        # self.user only receives a digest about one alert, since a rule was muted
-        assert message1.to[0] == self.user.email
-        assert "1 new alert since" in message1.subject
-
-        # user2 receives a digest about both alerts, since no rules were muted
-        assert message2.to[0] == user2.email
-        assert "2 new alerts since" in message2.subject
-
-    @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
-    def test_dont_notify_digest_snoozed_multiple_rules(self, notify):
-        """Test that a digest is only sent to the user who hasn't snoozed the rules."""
-        user2 = self.create_user(email="baz@example.com", is_active=True)
-        self.create_member(user=user2, organization=self.organization, teams=[self.team])
-        project = self.project
-        timestamp = before_now(minutes=1).isoformat()
-        event = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-1"]},
-            project_id=project.id,
-        )
-        event2 = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-2"]},
-            project_id=project.id,
-        )
-
-        rule = project.rule_set.all()[0]
-        rule2 = Rule.objects.create(project=project, label="my rule")
-        # mute the rules for self.user, not user2
-        self.snooze_rule(user_id=self.user.id, owner_id=self.user.id, rule=rule)
-        self.snooze_rule(user_id=self.user.id, owner_id=self.user.id, rule=rule2)
-
-        ProjectOwnership.objects.create(project_id=project.id, fallthrough=True)
-        digest = build_digest(
-            project, (event_to_record(event, (rule,)), event_to_record(event2, (rule2,)))
-        )
-
-        with self.tasks():
-            self.adapter.notify_digest(
-                project,
-                digest,
-                ActionTargetType.ISSUE_OWNERS,
-                fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
-            )
-
-        assert notify.call_count == 0
-        assert len(mail.outbox) == 1  # we send it to only 1 user
-        message = mail.outbox[0]
-
-        # user2 receives a digest about both alerts, since no rules were muted
-        assert message.to[0] == user2.email
-        assert "2 new alerts since" in message.subject
-
-    @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
-    def test_dont_notify_digest_snoozed_multiple_rules_global_snooze(self, notify):
-        """Test that a digest with only one rule is only sent to the user who didn't snooze one rule."""
-        user2 = self.create_user(email="baz@example.com", is_active=True)
-        self.create_member(user=user2, organization=self.organization, teams=[self.team])
-        project = self.project
-        timestamp = before_now(minutes=1).isoformat()
-        event = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-1"]},
-            project_id=project.id,
-        )
-        event2 = self.store_event(
-            data={"timestamp": timestamp, "fingerprint": ["group-2"]},
-            project_id=project.id,
-        )
-
-        rule = project.rule_set.all()[0]
-        rule2 = Rule.objects.create(project=project, label="my rule")
-        # mute the first rule for self.user, not user2
-        self.snooze_rule(user_id=self.user.id, owner_id=self.user.id, rule=rule)
-        # mute the 2nd rule for both
-        self.snooze_rule(owner_id=self.user.id, rule=rule2)
-
-        ProjectOwnership.objects.create(project_id=project.id, fallthrough=True)
-        digest = build_digest(
-            project, (event_to_record(event, (rule,)), event_to_record(event2, (rule2,)))
-        )
-
-        with self.tasks():
-            self.adapter.notify_digest(
-                project,
-                digest,
-                ActionTargetType.ISSUE_OWNERS,
-                fallthrough_choice=FallthroughChoiceType.ACTIVE_MEMBERS,
-            )
-
-        assert notify.call_count == 0
-        assert len(mail.outbox) == 1  # we send it to only 1 user
-        message = mail.outbox[0]
-
-        # user2 receives a digest about only one alert
-        assert message.to[0] == user2.email
-        assert "1 new alert since" in message.subject
-
-    @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
     @mock.patch.object(MessageBuilder, "send_async", autospec=True)
-    def test_notify_digest_single_record(self, send_async, notify):
+    def test_notify_digest_single_record(self, send_async: MagicMock, notify: MagicMock) -> None:
         event = self.store_event(data={}, project_id=self.project.id)
-        rule = self.project.rule_set.all()[0]
+        rule = self.create_project_rule(project=self.project)
+        origin = create_workflow_notification_origin_for_rule(rule)
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
-        digest = build_digest(self.project, (event_to_record(event, (rule,)),))
+        digest = build_digest(self.project, (event_to_record(as_group_event(event), (origin,)),))
         self.adapter.notify_digest(
             self.project,
             digest,
@@ -1604,7 +1533,7 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
         assert send_async.call_count == 1
         assert notify.call_count == 1
 
-    def test_notify_digest_subject_prefix(self):
+    def test_notify_digest_subject_prefix(self) -> None:
         ProjectOption.objects.set_value(
             project=self.project, key="mail:subject_prefix", value="[Example prefix] "
         )
@@ -1619,10 +1548,15 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
             project_id=self.project.id,
         )
 
-        rule = self.project.rule_set.all()[0]
+        rule = self.create_project_rule(project=self.project)
+        origin = create_workflow_notification_origin_for_rule(rule)
 
         digest = build_digest(
-            self.project, (event_to_record(event, (rule,)), event_to_record(event2, (rule,)))
+            self.project,
+            (
+                event_to_record(as_group_event(event), (origin,)),
+                event_to_record(as_group_event(event2), (origin,)),
+            ),
         )
 
         with self.tasks():
@@ -1640,7 +1574,7 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
         assert msg.subject.startswith("[Example prefix]")
 
     @mock.patch.object(mail_adapter, "notify", side_effect=mail_adapter.notify, autospec=True)
-    def test_notify_digest_user_does_not_exist(self, notify):
+    def test_notify_digest_user_does_not_exist(self, notify: MagicMock) -> None:
         """Test that in the event a rule has been created with an action to send to a user who
         no longer exists, we don't blow up when getting users in get_send_to
         """
@@ -1660,17 +1594,15 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
             "targetType": "Member",
             "targetIdentifier": str(444),
         }
-        rule = Rule.objects.create(
-            project=self.project,
-            label="a rule",
-            data={
-                "match": "all",
-                "actions": [action_data],
-            },
-        )
+        rule = self.create_project_rule(name="a rule", action_data=[action_data])
+        origin = create_workflow_notification_origin_for_rule(rule)
 
         digest = build_digest(
-            project, (event_to_record(event, (rule,)), event_to_record(event2, (rule,)))
+            project,
+            (
+                event_to_record(as_group_event(event), (origin,)),
+                event_to_record(as_group_event(event2), (origin,)),
+            ),
         )
 
         with self.tasks():
@@ -1682,12 +1614,12 @@ class MailAdapterNotifyDigestTest(BaseMailAdapterTest, ReplaysSnubaTestCase):
 
 class MailAdapterRuleNotifyTest(BaseMailAdapterTest):
     @mock.patch("sentry.mail.adapter.logger")
-    def test_normal(self, mock_logger):
+    def test_normal(self, mock_logger: MagicMock) -> None:
         event = self.store_event(data={}, project_id=self.project.id)
-        rule = Rule.objects.create(project=self.project, label="my rule")
-        futures = [RuleFuture(rule, {})]
+        rule = self.create_project_rule(name="my rule")
+        futures = [RuleFuture(create_notification_action_context(rule), {})]
         with mock.patch.object(self.adapter, "notify") as notify:
-            self.adapter.rule_notify(event, futures, ActionTargetType.ISSUE_OWNERS)
+            self.adapter.rule_notify(as_group_event(event), futures, ActionTargetType.ISSUE_OWNERS)
             assert notify.call_count == 1
             assert event.group
             mock_logger.info.assert_called_with(
@@ -1708,15 +1640,19 @@ class MailAdapterRuleNotifyTest(BaseMailAdapterTest):
 
     @mock.patch("sentry.mail.adapter.digests")
     @mock.patch("sentry.mail.adapter.logger")
-    def test_digest(self, mock_logger, digests):
+    def test_digest(self, mock_logger: MagicMock, digests: MagicMock) -> None:
         digests.backend.enabled.return_value = True
 
         event = self.store_event(data={}, project_id=self.project.id)
         rule = self.create_project_rule(project=self.project)
 
-        futures = [RuleFuture(rule, {})]
-        self.adapter.rule_notify(event, futures, ActionTargetType.ISSUE_OWNERS)
+        futures = [RuleFuture(create_notification_action_context(rule), {})]
+        self.adapter.rule_notify(as_group_event(event), futures, ActionTargetType.ISSUE_OWNERS)
         assert digests.backend.add.call_count == 1
+        record = digests.backend.add.call_args.args[1]
+        workflow_id = futures[0].context.origin.workflow_id
+        assert workflow_id is not None
+        assert record.value.rules == [workflow_id]
         assert event.group
         mock_logger.info.assert_called_with(
             "mail.adapter.notification.%s",
@@ -1736,23 +1672,44 @@ class MailAdapterRuleNotifyTest(BaseMailAdapterTest):
         )
 
     @mock.patch("sentry.mail.adapter.digests")
-    def test_digest_with_perf_issue(self, digests):
+    def test_digest_with_perf_issue(self, digests: MagicMock) -> None:
         digests.backend.enabled.return_value = True
         event = self.create_performance_issue()
         rule = self.create_project_rule(project=self.project)
 
-        futures = [RuleFuture(rule, {})]
-        self.adapter.rule_notify(event, futures, ActionTargetType.ISSUE_OWNERS)
+        futures = [RuleFuture(create_notification_action_context(rule), {})]
+        self.adapter.rule_notify(as_group_event(event), futures, ActionTargetType.ISSUE_OWNERS)
         assert digests.backend.add.call_count == 1
 
-    def test_notify_includes_uuid(self):
+    @mock.patch("sentry.mail.adapter.digests")
+    @mock.patch("sentry.mail.adapter.logger")
+    def test_digest_skips_rule_without_workflow_id(
+        self, mock_logger: MagicMock, digests: MagicMock
+    ) -> None:
+        digests.backend.enabled.return_value = True
         event = self.store_event(data={}, project_id=self.project.id)
-        rule = Rule.objects.create(project=self.project, label="my rule")
-        futures = [RuleFuture(rule, {})]
+        rule = self.create_project_rule(project=self.project)
+        future = RuleFuture(create_notification_action_context(rule, with_workflow=False), {})
+
+        self.adapter.rule_notify(as_group_event(event), [future], ActionTargetType.ISSUE_OWNERS)
+
+        digests.backend.add.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "mail.adapter.notification.missing_workflow_id",
+            extra={"rule_id": rule.id, "project_id": self.project.id},
+        )
+
+    def test_notify_includes_uuid(self) -> None:
+        event = self.store_event(data={}, project_id=self.project.id)
+        rule = self.create_project_rule(name="my rule")
+        futures = [RuleFuture(create_notification_action_context(rule), {})]
         notification_uuid = str(uuid.uuid4())
         with mock.patch.object(self.adapter, "notify") as notify:
             self.adapter.rule_notify(
-                event, futures, ActionTargetType.ISSUE_OWNERS, notification_uuid=notification_uuid
+                as_group_event(event),
+                futures,
+                ActionTargetType.ISSUE_OWNERS,
+                notification_uuid=notification_uuid,
             )
             notify.assert_called_once_with(
                 mock.ANY, ActionTargetType.ISSUE_OWNERS, None, None, notification_uuid
@@ -1760,7 +1717,7 @@ class MailAdapterRuleNotifyTest(BaseMailAdapterTest):
 
 
 class MailAdapterNotifyAboutActivityTest(BaseMailAdapterTest):
-    def test_assignment(self):
+    def test_assignment(self) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             NotificationSettingOption.objects.create(
                 user_id=self.user.id,
@@ -1788,7 +1745,7 @@ class MailAdapterNotifyAboutActivityTest(BaseMailAdapterTest):
         assert msg.to == [self.user.email]
         assert "notification_uuid" in msg.body
 
-    def test_assignment_team(self):
+    def test_assignment_team(self) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             NotificationSettingOption.objects.create(
                 user_id=self.user.id,
@@ -1797,12 +1754,15 @@ class MailAdapterNotifyAboutActivityTest(BaseMailAdapterTest):
                 type="workflow",
                 value="always",
             )
+        assignee = self.project.teams.first()
+        assert assignee is not None
+
         activity = Activity.objects.create(
             project=self.project,
             group=self.group,
             type=ActivityType.ASSIGNED.value,
             user_id=self.create_user("foo@example.com").id,
-            data={"assignee": str(self.project.teams.first().id), "assigneeType": "team"},
+            data={"assignee": str(assignee.id), "assigneeType": "team"},
         )
 
         with self.tasks():
@@ -1816,7 +1776,7 @@ class MailAdapterNotifyAboutActivityTest(BaseMailAdapterTest):
         assert msg.to == [self.user.email]
         assert "notification_uuid" in msg.body
 
-    def test_note(self):
+    def test_note(self) -> None:
         user_foo = self.create_user("foo@example.com")
         with assume_test_silo_mode(SiloMode.CONTROL):
             NotificationSettingOption.objects.create(
@@ -1834,7 +1794,9 @@ class MailAdapterNotifyAboutActivityTest(BaseMailAdapterTest):
             data={"text": "sup guise"},
         )
 
-        self.project.teams.first().organization.member_set.create(user_id=user_foo.id)
+        team = self.project.teams.first()
+        assert team is not None
+        team.organization.member_set.create(user_id=user_foo.id)
 
         with self.tasks():
             self.adapter.notify_about_activity(activity)
@@ -1849,9 +1811,11 @@ class MailAdapterNotifyAboutActivityTest(BaseMailAdapterTest):
 
 
 class MailAdapterHandleSignalTest(BaseMailAdapterTest):
-    def create_report(self):
+    def create_report(self) -> UserReport:
         user_foo = self.create_user("foo@example.com")
-        self.project.teams.first().organization.member_set.create(user_id=user_foo.id)
+        team = self.project.teams.first()
+        assert team is not None
+        team.organization.member_set.create(user_id=user_foo.id)
 
         return UserReport.objects.create(
             project_id=self.project.id,
@@ -1860,7 +1824,9 @@ class MailAdapterHandleSignalTest(BaseMailAdapterTest):
             email="homer.simpson@example.com",
         )
 
-    def test_user_feedback(self):
+    @responses.activate
+    def test_user_feedback(self) -> None:
+        responses.add(responses.GET, GRAVATAR_AVATAR_URL, status=404)
         with assume_test_silo_mode(SiloMode.CONTROL):
             NotificationSettingOption.objects.create(
                 user_id=self.user.id,
@@ -1870,10 +1836,11 @@ class MailAdapterHandleSignalTest(BaseMailAdapterTest):
                 value="always",
             )
         report = self.create_report()
+        serialized_report = serialize(report, AnonymousUser(), UserReportWithGroupSerializer())
         with self.tasks():
             self.adapter.handle_user_report(
                 project=self.project,
-                report=serialize(report, AnonymousUser(), UserReportWithGroupSerializer()),
+                report=serialized_report,
             )
 
         assert len(mail.outbox) == 1
@@ -1892,7 +1859,7 @@ class MailAdapterHandleSignalTest(BaseMailAdapterTest):
         assert msg.to == [self.user.email]
         assert "notification_uuid" in msg.body
 
-    def test_user_feedback__enhanced_privacy(self):
+    def test_user_feedback__enhanced_privacy(self) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             NotificationSettingOption.objects.create(
                 user_id=self.user.id,
@@ -1902,13 +1869,14 @@ class MailAdapterHandleSignalTest(BaseMailAdapterTest):
                 value="always",
             )
         self.organization.update(flags=F("flags").bitor(Organization.flags.enhanced_privacy))
-        assert self.organization.flags.enhanced_privacy.is_set is True
+        assert self.organization.flags.enhanced_privacy
         report = self.create_report()
 
+        serialized_report = serialize(report, AnonymousUser(), UserReportWithGroupSerializer())
         with self.tasks():
             self.adapter.handle_user_report(
                 project=self.project,
-                report=serialize(report, AnonymousUser(), UserReportWithGroupSerializer()),
+                report=serialized_report,
             )
 
         assert len(mail.outbox) == 1

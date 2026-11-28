@@ -44,10 +44,12 @@ export type SourceSuggestion = {
   examples?: string[];
 };
 
-type RuleBase = {
-  id: number;
-  source: string;
+export type AttributeSuggestion = {
+  label: string;
+  value: string; // Hidden from the user.
 };
+
+type RuleBase = {id: number; source: string};
 
 export type RuleDefault = RuleBase & {
   method: MethodType.MASK | MethodType.REMOVE | MethodType.HASH;
@@ -66,53 +68,60 @@ export type RuleDefault = RuleBase & {
     | RuleType.ANYTHING;
 };
 
-export type RulePattern = RuleBase & {
+type RulePattern = RuleBase & {
   pattern: string;
+  replaceCaptured: boolean;
   type: RuleType.PATTERN;
 } & Pick<RuleDefault, 'method'>;
 
-export type RuleReplace = RuleBase & {
-  method: MethodType.REPLACE;
-  placeholder?: string;
-} & Pick<RuleDefault, 'type'>;
+type RuleReplace = RuleBase & {method: MethodType.REPLACE; placeholder?: string} & Pick<
+    RuleDefault,
+    'type'
+  >;
 
-export type KeysOfUnion<T> = T extends any ? keyof T : never;
+type KeysOfUnion<T> = T extends any ? keyof T : never;
 
-export type RuleReplaceAndPattern = Omit<RulePattern, 'method'> &
-  Omit<RuleReplace, 'type'>;
+type RuleReplaceAndPattern = Omit<RulePattern, 'method'> & Omit<RuleReplace, 'type'>;
 
 export type Rule = RuleDefault | RuleReplace | RulePattern | RuleReplaceAndPattern;
 
-export type EventId = {
-  status: EventIdStatus;
-  value: string;
-};
+export type EventId = {status: EventIdStatus; value: string};
+
+export type EditableRule = Omit<
+  {
+    [K in KeysOfUnion<Rule>]: K extends 'replaceCaptured' ? boolean : string;
+  },
+  'id'
+>;
 
 type PiiConfigDefault = {
-  redaction: {
-    method: RuleDefault['method'];
-  };
+  redaction: {method: RuleDefault['method']};
   type: RuleDefault['type'];
 };
 
 type PiiConfigReplace = {
-  redaction: {
-    method: RuleReplace['method'];
-    text?: string;
-  };
+  redaction: {method: RuleReplace['method']; text?: string};
   type: RuleReplace['type'];
 };
 
 type PiiConfigPattern = {
   pattern: string;
-  redaction: {
-    method: RulePattern['method'];
-  };
+  redaction: {method: RulePattern['method']};
   type: RulePattern['type'];
+  replaceGroups?: number[];
 };
 
 type PiiConfigReplaceAndPattern = Omit<PiiConfigPattern, 'redaction'> &
   Pick<PiiConfigReplace, 'redaction'>;
+
+export enum AllowedDataScrubbingDatasets {
+  // This is the default dataset that is used for data scrubbing. When this is selected, the user will be shown the old 'source' field.
+  DEFAULT = 'default',
+  // This is the dataset that is used for data scrubbing. When this is selected, the user will be shown a trace item attribute picker.
+  LOGS = 'logs',
+  // Trace metrics dataset. When selected, the user will be shown a trace item attribute picker for metrics.
+  METRICS = 'metrics',
+}
 
 export type PiiConfig =
   | PiiConfigDefault
@@ -121,5 +130,3 @@ export type PiiConfig =
   | PiiConfigReplaceAndPattern;
 
 export type Applications = Record<string, string[]>;
-
-export type Errors = Partial<Record<KeysOfUnion<Rule>, string>>;

@@ -2,47 +2,56 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Sequence
-from typing import NamedTuple, TypeAlias
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple, TypeAlias
 
 from sentry import tsdb
 from sentry.digests.types import Notification, Record, RecordWithRuleObjects
-from sentry.eventstore.models import Event
 from sentry.models.group import Group, GroupStatus
 from sentry.models.project import Project
-from sentry.models.rule import Rule
-from sentry.notifications.types import ActionTargetType, FallthroughChoiceType
+from sentry.notifications.types import ActionTargetType, FallthroughChoiceType, NotificationOrigin
+from sentry.notifications.utils.rules import get_notification_origins
+from sentry.services.eventstore.models import GroupEvent
 from sentry.tsdb.base import TSDBModel
 
 logger = logging.getLogger("sentry.digests")
 
-Digest: TypeAlias = dict[Rule, dict[Group, list[RecordWithRuleObjects]]]
+Digest: TypeAlias = dict[NotificationOrigin, dict[Group, list[RecordWithRuleObjects]]]
 
 
 class DigestInfo(NamedTuple):
     digest: Digest
     event_counts: dict[int, int]
-    user_counts: dict[int, int]
+    user_counts: Mapping[int, int]
 
 
 def split_key(
     key: str,
-) -> tuple[Project, ActionTargetType, str | None, FallthroughChoiceType | None]:
+) -> tuple[Project, ActionTargetType, int | str | None, FallthroughChoiceType | None]:
     key_parts = key.split(":", 5)
     project_id = key_parts[2]
     # XXX: We transitioned to new style keys (len == 5) a while ago on
     # sentry.io. But self-hosted users might transition at any time, so we need
     # to keep this transition code around for a while, maybe indefinitely.
+    target_identifier: int | str | None = None
     if len(key_parts) == 6:
         target_type = ActionTargetType(key_parts[3])
-        target_identifier = key_parts[4] if key_parts[4] else None
+        if key_parts[4]:
+            if key_parts[4] == "None":
+                target_identifier = key_parts[4]
+            else:
+                target_identifier = int(key_parts[4])
         try:
             fallthrough_choice = FallthroughChoiceType(key_parts[5])
         except ValueError:
             fallthrough_choice = None
     elif len(key_parts) == 5:
         target_type = ActionTargetType(key_parts[3])
-        target_identifier = key_parts[4] if key_parts[4] else None
+        if key_parts[4]:
+            if key_parts[4] == "None":
+                target_identifier = key_parts[4]
+            else:
+                target_identifier = int(key_parts[4])
         fallthrough_choice = None
     else:
         target_type = ActionTargetType.ISSUE_OWNERS
@@ -54,7 +63,7 @@ def split_key(
 def unsplit_key(
     project: Project,
     target_type: ActionTargetType,
-    target_identifier: str | None,
+    target_identifier: int | None,
     fallthrough_choice: FallthroughChoiceType | None,
 ) -> str:
     target_str = target_identifier if target_identifier is not None else ""
@@ -63,20 +72,28 @@ def unsplit_key(
 
 
 def event_to_record(
-    event: Event, rules: Sequence[Rule], notification_uuid: str | None = None
+    event: GroupEvent,
+    origins: Sequence[NotificationOrigin],
+    notification_uuid: str | None = None,
 ) -> Record:
-    if not rules:
-        logger.warning("Creating record for %s that does not contain any rules!", event)
+    if not origins:
+        logger.warning(
+            "Creating record for %s that does not contain any notification origins!", event
+        )
 
+    workflow_ids = []
+    for origin in origins:
+        assert origin.workflow_id is not None
+        workflow_ids.append(origin.workflow_id)
     return Record(
         event.event_id,
-        Notification(event, [rule.id for rule in rules], notification_uuid),
+        Notification(event, workflow_ids, notification_uuid),
         event.datetime.timestamp(),
     )
 
 
 def _bind_records(
-    records: Sequence[Record], groups: dict[int, Group], rules: dict[int, Rule]
+    records: Sequence[Record], groups: dict[int, Group], rules: dict[int, NotificationOrigin]
 ) -> list[RecordWithRuleObjects]:
     ret = []
     for record in records:
@@ -102,7 +119,9 @@ def _bind_records(
 
 
 def _group_records(
-    records: Sequence[RecordWithRuleObjects], groups: dict[int, Group], rules: dict[int, Rule]
+    records: Sequence[RecordWithRuleObjects],
+    groups: dict[int, Group],
+    rules: dict[int, NotificationOrigin],
 ) -> Digest:
     grouped: Digest = defaultdict(lambda: defaultdict(list))
     for record in records:
@@ -113,7 +132,7 @@ def _group_records(
 
 
 def _sort_digest(
-    digest: Digest, event_counts: dict[int, int], user_counts: dict[int, int]
+    digest: Digest, event_counts: dict[int, int], user_counts: Mapping[Any, int]
 ) -> Digest:
     # sort inner groups dict by (event_count, user_count) descending
     for key, rule_groups in digest.items():
@@ -140,14 +159,21 @@ def _sort_digest(
 def _build_digest_impl(
     records: Sequence[Record],
     groups: dict[int, Group],
-    rules: dict[int, Rule],
+    rules: dict[int, NotificationOrigin],
     event_counts: dict[int, int],
-    user_counts: dict[int, int],
+    user_counts: Mapping[Any, int],
 ) -> Digest:
     # sans-io implementation details
     bound_records = _bind_records(records, groups, rules)
     grouped = _group_records(bound_records, groups, rules)
     return _sort_digest(grouped, event_counts=event_counts, user_counts=user_counts)
+
+
+def get_rules_from_workflows(
+    project: Project, workflow_ids: set[int]
+) -> dict[int, NotificationOrigin]:
+    origins = get_notification_origins(project, workflow_ids=workflow_ids)
+    return {origin.workflow_id: origin for origin in origins if origin.workflow_id is not None}
 
 
 def build_digest(project: Project, records: Sequence[Record]) -> DigestInfo:
@@ -161,17 +187,21 @@ def build_digest(project: Project, records: Sequence[Record]) -> DigestInfo:
     start = records[-1].datetime
     end = records[0].datetime
 
+    workflow_ids: set[int] = set()
+
+    for record in records:
+        workflow_ids.update(record.value.rules)
+
     groups = Group.objects.in_bulk(record.value.event.group_id for record in records)
     group_ids = list(groups)
-    rules = Rule.objects.in_bulk(rule_id for record in records for rule_id in record.value.rules)
+    origins = get_notification_origins(project, workflow_ids=workflow_ids)
+    rules = {origin.workflow_id: origin for origin in origins if origin.workflow_id is not None}
 
     for group_id, g in groups.items():
         assert g.project_id == project.id, "Group must belong to Project"
-    for rule_id, rule in rules.items():
-        assert rule.project_id == project.id, "Rule must belong to Project"
 
-    tenant_ids = {"organization_id": project.organization_id}
-    event_counts = tsdb.backend.get_sums(
+    tenant_ids: dict[str, int | str] = {"organization_id": project.organization_id}
+    event_counts = tsdb.backend.get_timeseries_sums(
         TSDBModel.group,
         group_ids,
         start,
@@ -185,7 +215,6 @@ def build_digest(project: Project, records: Sequence[Record]) -> DigestInfo:
         end,
         tenant_ids=tenant_ids,
     )
-
     digest = _build_digest_impl(records, groups, rules, event_counts, user_counts)
 
     return DigestInfo(digest, event_counts, user_counts)

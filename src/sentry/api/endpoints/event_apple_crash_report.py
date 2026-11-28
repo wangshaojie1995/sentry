@@ -1,25 +1,27 @@
+import sentry_sdk
 from django.http import HttpResponse, StreamingHttpResponse
 from django.http.response import HttpResponseBase
 from rest_framework.request import Request
 
-from sentry import eventstore
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.project import ProjectEndpoint
 from sentry.api.exceptions import ResourceDoesNotExist
 from sentry.lang.native.applecrashreport import AppleCrashReport
+from sentry.models.project import Project
+from sentry.services import eventstore
 from sentry.utils.safe import get_path
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class EventAppleCrashReportEndpoint(ProjectEndpoint):
     owner = ApiOwner.OWNERS_INGEST
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
     }
 
-    def get(self, request: Request, project, event_id) -> HttpResponseBase:
+    def get(self, request: Request, project: Project, event_id: str) -> HttpResponseBase:
         """
         Retrieve an Apple Crash Report from an event
         `````````````````````````````````````````````
@@ -31,12 +33,15 @@ class EventAppleCrashReportEndpoint(ProjectEndpoint):
         if event is None:
             raise ResourceDoesNotExist
 
+        sentry_sdk.set_attribute("event.type", event.get_event_type())
+
         if event.platform not in ("cocoa", "native"):
             return HttpResponse(
                 {"message": "Only cocoa events can return an apple crash report"}, status=403
             )
 
         symbolicated = request.GET.get("minified") not in ("1", "true")
+        prioritized_thread_id = request.GET.get("thread_id") or None
 
         apple_crash_report_string = str(
             AppleCrashReport(
@@ -45,6 +50,7 @@ class EventAppleCrashReportEndpoint(ProjectEndpoint):
                 debug_images=get_path(event.data, "debug_meta", "images", filter=True),
                 exceptions=get_path(event.data, "exception", "values", filter=True),
                 symbolicated=symbolicated,
+                prioritized_thread_id=prioritized_thread_id,
             )
         )
 

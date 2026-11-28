@@ -1,62 +1,51 @@
-import type {Organization} from 'sentry/types/organization';
-import {useQuery} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import {semverCompare} from 'sentry/utils/versions/semverCompare';
+import {useQuery} from '@tanstack/react-query';
 
-type Opts = {
-  minVersion: string;
-  organization: Organization;
-  projectId: string[];
-};
+import type {ProjectSdkUpdates} from 'sentry/types/project';
 
-function useProjectSdkNeedsUpdate({
+import {apiOptions} from './api/apiOptions';
+import {semverCompare} from './versions/semverCompare';
+import {useOrganization} from './useOrganization';
+
+type Opts = {minVersion: string; projectId: string[]};
+
+export function useProjectSdkNeedsUpdate({
   minVersion,
-  organization,
   projectId,
 }: Opts):
-  | {isError: false; isFetching: true; needsUpdate: undefined}
-  | {isError: true; isFetching: false; needsUpdate: undefined}
-  | {isError: false; isFetching: false; needsUpdate: boolean} {
-  const path = `/organizations/${organization.slug}/sdk-updates/`;
-  const api = useApi({persistInFlight: true});
-  const {data, isPending, isError} = useQuery({
-    queryKey: [path],
-    queryFn: async () => {
-      try {
-        return await api.requestPromise(path, {
-          method: 'GET',
-        });
-      } catch {
-        return [];
+  | {data: undefined; isError: false; isFetching: true; needsUpdate: undefined}
+  | {data: undefined; isError: true; isFetching: false; needsUpdate: undefined}
+  | {data: ProjectSdkUpdates[]; isError: false; isFetching: false; needsUpdate: boolean} {
+  const organization = useOrganization();
+
+  const {data, isError, isPending} = useQuery({
+    ...apiOptions.as<ProjectSdkUpdates[]>()(
+      '/organizations/$organizationIdOrSlug/sdk-updates/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: {project: projectId},
+        staleTime: Infinity,
       }
-    },
-    staleTime: 5000,
-    refetchOnMount: false,
+    ),
+
+    refetchOnMount: true,
   });
 
   if (isPending) {
-    return {isError: false, isFetching: true, needsUpdate: undefined};
+    return {isError: false, isFetching: true, needsUpdate: undefined, data: undefined};
   }
-
   if (isError) {
-    return {isError: true, isFetching: false, needsUpdate: undefined};
+    return {isError: true, isFetching: false, needsUpdate: undefined, data: undefined};
   }
 
-  const selectedProjects = data.filter((sdkUpdate: any) =>
+  const selectedProjects = data.filter(sdkUpdate =>
     projectId.includes(sdkUpdate.projectId)
   );
 
   const needsUpdate =
     selectedProjects.length > 0 &&
     selectedProjects.every(
-      (sdkUpdate: any) => semverCompare(sdkUpdate.sdkVersion || '', minVersion) === -1
+      sdkUpdate => semverCompare(sdkUpdate.sdkVersion || '', minVersion) === -1
     );
 
-  return {
-    isError: false,
-    isFetching: false,
-    needsUpdate,
-  };
+  return {isError: false, isFetching: false, needsUpdate, data: selectedProjects};
 }
-
-export default useProjectSdkNeedsUpdate;

@@ -1,4 +1,5 @@
 import styled from '@emotion/styled';
+import {IconArrow} from '@sentry/icons/arrow';
 import isNumber from 'lodash/isNumber';
 
 import {
@@ -7,19 +8,14 @@ import {
   getPolarityRating,
   type Polarity,
 } from 'sentry/components/percentChange';
-import {IconArrow} from 'sentry/icons';
-import {space} from 'sentry/styles/space';
-import {
-  DEEMPHASIS_COLOR_NAME,
-  LOADING_PLACEHOLDER,
-} from 'sentry/views/dashboards/widgets/bigNumberWidget/settings';
-import type {TableData} from 'sentry/views/dashboards/widgets/common/types';
+import {DEFAULT_FIELD} from 'sentry/views/dashboards/widgets/common/settings';
+import type {TabularRow} from 'sentry/views/dashboards/widgets/common/types';
 
-import {DEFAULT_FIELD} from '../common/settings';
+import {DEEMPHASIS_VARIANT, LOADING_PLACEHOLDER} from './settings';
 
 interface DifferenceToPreviousPeriodValueProps {
   previousPeriodValue: number;
-  renderer: (datum: TableData[number]) => React.ReactNode;
+  renderer: (datum: TabularRow) => React.ReactNode;
   value: number;
   field?: string;
   preferredPolarity?: Polarity;
@@ -43,9 +39,7 @@ export function DifferenceToPreviousPeriodValue({
   const directionMarker = getDifferenceDirectionMarker(difference);
 
   // Create a fake data row so we can pass it to field renderers. Omit the +/- sign since the direction marker will indicate it
-  const differenceAsDatum = {
-    [field ?? 'unknown']: Math.abs(difference),
-  };
+  const differenceAsDatum = {[field ?? 'unknown']: Math.abs(difference)};
 
   return (
     <Difference rating={rating}>
@@ -57,7 +51,7 @@ export function DifferenceToPreviousPeriodValue({
 
 const Difference = styled(ColorizedRating)`
   display: flex;
-  gap: ${space(0.25)};
+  gap: ${p => p.theme.space['2xs']};
   margin-bottom: 6cqh;
 
   @container (min-height: 50px) {
@@ -74,12 +68,12 @@ const Text = styled('div')`
 `;
 
 const Deemphasize = styled('span')`
-  color: ${p => p.theme[DEEMPHASIS_COLOR_NAME]};
+  color: ${p => p.theme.tokens.content[DEEMPHASIS_VARIANT]};
 `;
 
 function getDifferenceDirectionMarker(difference: number) {
   if (difference > 0) {
-    return <IconArrow direction="up" size="xs" />;
+    return <IconArrow size="xs" />;
   }
 
   if (difference < 0) {

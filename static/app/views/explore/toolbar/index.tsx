@@ -1,27 +1,18 @@
-import styled from '@emotion/styled';
+import {Container} from '@sentry/scraps/layout';
 
-import {defined} from 'sentry/utils';
 import {
-  useExploreDataset,
-  useExploreFields,
-  useExploreGroupBys,
-  useExploreMode,
-  useExploreSortBys,
-  useExploreVisualizes,
-  useSetExploreDataset,
-  useSetExploreMode,
-  useSetExploreSortBys,
-} from 'sentry/views/explore/contexts/pageParamsContext';
-import {Mode} from 'sentry/views/explore/contexts/pageParamsContext/mode';
-import {ToolbarDataset} from 'sentry/views/explore/toolbar/toolbarDataset';
-import {ToolbarGroupBy} from 'sentry/views/explore/toolbar/toolbarGroupBy';
-import {ToolbarMode} from 'sentry/views/explore/toolbar/toolbarMode';
-import {ToolbarSaveAs} from 'sentry/views/explore/toolbar/toolbarSaveAs';
-import {ToolbarSortBy} from 'sentry/views/explore/toolbar/toolbarSortBy';
-import {ToolbarSuggestedQueries} from 'sentry/views/explore/toolbar/toolbarSuggestedQueries';
-import {ToolbarVisualize} from 'sentry/views/explore/toolbar/toolbarVisualize';
+  useQueryParamsGroupBys,
+  useQueryParamsVisualizes,
+  useSetQueryParamsGroupBys,
+  useSetQueryParamsVisualizes,
+} from 'sentry/views/explore/queryParams/context';
 
-type Extras = 'dataset toggle';
+import {ToolbarGroupBy} from './toolbarGroupBy';
+import {ToolbarQuerySpeed} from './toolbarQuerySpeed';
+import {ToolbarSortBy} from './toolbarSortBy';
+import {ToolbarVisualize} from './toolbarVisualize';
+
+type Extras = 'equations';
 
 interface ExploreToolbarProps {
   extras?: Extras[];
@@ -29,37 +20,25 @@ interface ExploreToolbarProps {
 }
 
 export function ExploreToolbar({extras, width}: ExploreToolbarProps) {
-  const dataset = useExploreDataset();
-  const setDataset = useSetExploreDataset();
-  const mode = useExploreMode();
-  const setMode = useSetExploreMode();
-  const fields = useExploreFields();
-  const groupBys = useExploreGroupBys();
-  const visualizes = useExploreVisualizes();
-  const sortBys = useExploreSortBys();
-  const setSortBys = useSetExploreSortBys();
+  const visualizes = useQueryParamsVisualizes();
+  const setVisualizes = useSetQueryParamsVisualizes();
+
+  const groupBys = useQueryParamsGroupBys();
+  const setGroupBys = useSetQueryParamsGroupBys();
 
   return (
-    <Container width={width}>
-      {extras?.includes('dataset toggle') && (
-        <ToolbarDataset dataset={dataset} setDataset={setDataset} />
-      )}
-      <ToolbarMode mode={mode} setMode={setMode} />
-      <ToolbarVisualize />
-      {mode === Mode.AGGREGATE && <ToolbarGroupBy />}
-      <ToolbarSortBy
-        fields={fields}
-        groupBys={groupBys}
+    <Container
+      data-test-id="explore-span-toolbar"
+      minWidth={width === undefined ? undefined : `${width}px`}
+    >
+      <ToolbarVisualize
         visualizes={visualizes}
-        sorts={sortBys}
-        setSorts={setSortBys}
+        setVisualizes={setVisualizes}
+        allowEquations={extras?.includes('equations') || false}
       />
-      <ToolbarSaveAs />
-      <ToolbarSuggestedQueries />
+      <ToolbarGroupBy groupBys={groupBys} setGroupBys={setGroupBys} />
+      <ToolbarSortBy />
+      <ToolbarQuerySpeed />
     </Container>
   );
 }
-
-const Container = styled('div')<{width?: number}>`
-  ${p => defined(p.width) && `min-width: ${p.width}px;`}
-`;

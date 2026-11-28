@@ -1,67 +1,60 @@
-import {Fragment, useCallback, useState} from 'react';
+import {useCallback, useMemo, useState, Fragment} from 'react';
 import styled from '@emotion/styled';
-import sortBy from 'lodash/sortBy';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+import {useQueryState} from 'nuqs';
 
-import {
-  deleteMonitorProcessingErrorByType,
-  updateMonitor,
-} from 'sentry/actionCreators/monitors';
-import Alert from 'sentry/components/alert';
+import {Alert} from '@sentry/scraps/alert';
+import {DateTimeProvider, useClock, useTimezone} from '@sentry/scraps/dateTime';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+
+import {updateMonitor} from 'sentry/actionCreators/monitors';
+import {SectionHeading} from 'sentry/components/charts/styles';
 import * as Layout from 'sentry/components/layouts/thirds';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {DatePageFilter} from 'sentry/components/organizations/datePageFilter';
-import {EnvironmentPageFilter} from 'sentry/components/organizations/environmentPageFilter';
-import PageFilterBar from 'sentry/components/organizations/pageFilterBar';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {DatePageFilter} from 'sentry/components/pageFilters/date/datePageFilter';
+import {EnvironmentPageFilter} from 'sentry/components/pageFilters/environment/environmentPageFilter';
+import {PageFilterBar} from 'sentry/components/pageFilters/pageFilterBar';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import {setApiQueryData, useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
-import {DetailsSidebar} from 'sentry/views/monitors/components/detailsSidebar';
-import {DetailsTimeline} from 'sentry/views/monitors/components/detailsTimeline';
-import {MonitorCheckIns} from 'sentry/views/monitors/components/monitorCheckIns';
-import {MonitorHeader} from 'sentry/views/monitors/components/monitorHeader';
-import {MonitorIssues} from 'sentry/views/monitors/components/monitorIssues';
-import {MonitorStats} from 'sentry/views/monitors/components/monitorStats';
-import {MonitorOnboarding} from 'sentry/views/monitors/components/onboarding';
-import {MonitorProcessingErrors} from 'sentry/views/monitors/components/processingErrors/monitorProcessingErrors';
-import {makeMonitorErrorsQueryKey} from 'sentry/views/monitors/components/processingErrors/utils';
-import {StatusToggleButton} from 'sentry/views/monitors/components/statusToggleButton';
-import type {
-  CheckinProcessingError,
-  Monitor,
-  MonitorBucket,
-  ProcessingErrorType,
-} from 'sentry/views/monitors/types';
-import {makeMonitorDetailsQueryKey} from 'sentry/views/monitors/utils';
-
-const DEFAULT_POLL_INTERVAL_MS = 5000;
-
-type Props = RouteComponentProps<{monitorSlug: string; projectId: string}, {}>;
+import {getMonitorRefetchInterval, getNextCheckInEnv} from 'sentry/utils/monitor/cron';
+import {pageFilterParsers} from 'sentry/utils/url/pageFilterParsers';
+import {useApi} from 'sentry/utils/useApi';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {DetailsSidebar} from 'sentry/views/insights/crons/components/detailsSidebar';
+import {DetailsTimeline} from 'sentry/views/insights/crons/components/detailsTimeline';
+import {MonitorCheckIns} from 'sentry/views/insights/crons/components/monitorCheckIns';
+import {MonitorHeader} from 'sentry/views/insights/crons/components/monitorHeader';
+import {MonitorIssues} from 'sentry/views/insights/crons/components/monitorIssues';
+import {MonitorOnboarding} from 'sentry/views/insights/crons/components/onboarding';
+import {MonitorProcessingErrors} from 'sentry/views/insights/crons/components/processingErrors/monitorProcessingErrors';
+import {StatusToggleButton} from 'sentry/views/insights/crons/components/statusToggleButton';
+import {TimezoneOverride} from 'sentry/views/insights/crons/components/timezoneOverride';
+import type {Monitor, MonitorBucket} from 'sentry/views/insights/crons/types';
+import {useMonitorProcessingErrors} from 'sentry/views/insights/crons/useMonitorProcessingErrors';
+import {monitorDetailsApiOptions} from 'sentry/views/insights/crons/utils';
 
 function hasLastCheckIn(monitor: Monitor) {
   return monitor.environments.some(e => e.lastCheckIn);
 }
 
-function MonitorDetails({params, location}: Props) {
+export default function MonitorDetails() {
   const api = useApi();
-
   const organization = useOrganization();
   const queryClient = useQueryClient();
+  const params = useParams<{monitorSlug: string; projectId: string}>();
+  const [environment] = useQueryState('environment', pageFilterParsers.environment);
 
-  const queryKey = makeMonitorDetailsQueryKey(
+  const monitorOptions = monitorDetailsApiOptions(
     organization,
     params.projectId,
     params.monitorSlug,
-    {
-      environment: location.query.environment,
-    }
+    {environment}
   );
 
-  const {data: monitor, isError} = useApiQuery<Monitor>(queryKey, {
+  const {data: monitor, isError} = useQuery({
+    ...monitorOptions,
     staleTime: 0,
     refetchOnWindowFocus: true,
     // Refetches while we are waiting for the user to send their first check-in
@@ -69,50 +62,39 @@ function MonitorDetails({params, location}: Props) {
       if (!query.state.data) {
         return false;
       }
-      const [monitorData] = query.state.data;
-      return hasLastCheckIn(monitorData) ? false : DEFAULT_POLL_INTERVAL_MS;
+      return getMonitorRefetchInterval(query.state.data.json, new Date());
     },
   });
 
-  const {data: checkinErrors, refetch: refetchErrors} = useApiQuery<
-    CheckinProcessingError[]
-  >(makeMonitorErrorsQueryKey(organization, params.projectId, params.monitorSlug), {
-    staleTime: 0,
-    refetchOnWindowFocus: true,
+  const {checkinErrors, handleDismissError} = useMonitorProcessingErrors({
+    organization,
+    projectId: params.projectId,
+    monitorSlug: params.monitorSlug,
   });
 
-  function onUpdate(data: Monitor) {
-    const updatedMonitor = {
-      ...data,
-      // TODO(davidenwang): This is a bit of a hack, due to the PUT request
-      // which pauses/unpauses a monitor not returning monitor environments
-      // we should reuse the environments retrieved from the initial request
-      environments: monitor?.environments,
-    };
-    setApiQueryData(queryClient, queryKey, updatedMonitor);
+  function onUpdate() {
+    // Invalidate the query to refetch the monitor with updated environment data.
+    // The PUT request doesn't return environments, so we need to refetch to get
+    // the latest environment muting status and other environment data.
+    queryClient.invalidateQueries({queryKey: monitorOptions.queryKey});
   }
 
   const handleUpdate = async (data: Partial<Monitor>) => {
     if (monitor === undefined) {
       return;
     }
-    const resp = await updateMonitor(api, organization.slug, monitor, data);
-
-    if (resp !== null) {
-      onUpdate(resp);
-    }
+    await updateMonitor(api, organization.slug, monitor, data);
+    onUpdate();
   };
 
-  function handleDismissError(errortype: ProcessingErrorType) {
-    deleteMonitorProcessingErrorByType(
-      api,
-      organization.slug,
-      params.projectId,
-      params.monitorSlug,
-      errortype
-    );
-    refetchErrors();
-  }
+  const userTimezone = useTimezone();
+  const clock = useClock();
+  const [timezoneOverride, setTimezoneOverride] = useState(userTimezone);
+
+  const dateTime = useMemo(
+    () => ({timezone: timezoneOverride, clock}),
+    [timezoneOverride, clock]
+  );
 
   // Only display the unknown legend when there are visible unknown check-ins
   // in the timeline
@@ -133,93 +115,92 @@ function MonitorDetails({params, location}: Props) {
 
   if (!monitor) {
     return (
-      <Layout.Page>
+      <Stack flex={1}>
         <LoadingIndicator />
-      </Layout.Page>
+      </Stack>
     );
   }
 
-  const envsSortedByLastCheck = sortBy(monitor.environments, e => e.lastCheckIn);
-
   return (
-    <Layout.Page>
+    <Stack flex={1}>
       <SentryDocumentTitle title={`${monitor.name} — Alerts`} />
-      <MonitorHeader
-        linkToAlerts
-        monitor={monitor}
-        orgSlug={organization.slug}
-        onUpdate={onUpdate}
-      />
+      <MonitorHeader monitor={monitor} orgSlug={organization.slug} onUpdate={onUpdate} />
       <Layout.Body>
-        <Layout.Main>
-          <StyledPageFilterBar condensed>
-            <DatePageFilter />
-            <EnvironmentPageFilter />
-          </StyledPageFilterBar>
-          {monitor.status === 'disabled' && (
-            <Alert
-              type="muted"
-              showIcon
-              trailingItems={
-                <StatusToggleButton
-                  monitor={monitor}
-                  size="xs"
-                  onToggleStatus={status => handleUpdate({status})}
+        <DateTimeProvider value={dateTime}>
+          <Layout.Main>
+            <Flex justify="between" align="center" gap="md">
+              <StyledPageFilterBar condensed>
+                <DatePageFilter maxPickableDays={30} />
+                <EnvironmentPageFilter />
+              </StyledPageFilterBar>
+              <TimezoneOverride
+                monitor={monitor}
+                userTimezone={userTimezone}
+                onTimezoneSelected={setTimezoneOverride}
+              />
+            </Flex>
+            {monitor.status === 'disabled' && (
+              <Alert.Container>
+                <Alert
+                  variant="muted"
+                  trailingItems={
+                    <StatusToggleButton
+                      monitor={monitor}
+                      size="xs"
+                      onToggleStatus={status => handleUpdate({status})}
+                    >
+                      {t('Enable')}
+                    </StatusToggleButton>
+                  }
                 >
-                  {t('Enable')}
-                </StatusToggleButton>
-              }
-            >
-              {t('This monitor is disabled and is not accepting check-ins.')}
-            </Alert>
-          )}
-          {!!checkinErrors?.length && (
-            <MonitorProcessingErrors
-              checkinErrors={checkinErrors}
-              onDismiss={handleDismissError}
-            >
-              {t('Errors were encountered while ingesting check-ins for this monitor')}
-            </MonitorProcessingErrors>
-          )}
-          {!hasLastCheckIn(monitor) ? (
-            <MonitorOnboarding monitor={monitor} />
-          ) : (
-            <Fragment>
-              <DetailsTimeline monitor={monitor} onStatsLoaded={checkHasUnknown} />
-              <MonitorStats
-                orgSlug={organization.slug}
-                monitor={monitor}
-                monitorEnvs={monitor.environments}
-              />
-
-              <MonitorIssues
-                orgSlug={organization.slug}
-                monitor={monitor}
-                monitorEnvs={monitor.environments}
-              />
-
-              <MonitorCheckIns
-                orgSlug={organization.slug}
-                monitor={monitor}
-                monitorEnvs={monitor.environments}
-              />
-            </Fragment>
-          )}
-        </Layout.Main>
-        <Layout.Side>
-          <DetailsSidebar
-            monitorEnv={envsSortedByLastCheck[envsSortedByLastCheck.length - 1]}
-            monitor={monitor}
-            showUnknownLegend={showUnknownLegend}
-          />
-        </Layout.Side>
+                  {t('This monitor is disabled and is not accepting check-ins.')}
+                </Alert>
+              </Alert.Container>
+            )}
+            {!!checkinErrors?.length && (
+              <Alert.Container>
+                <MonitorProcessingErrors
+                  checkinErrors={checkinErrors}
+                  onDismiss={handleDismissError}
+                >
+                  {t(
+                    'Errors were encountered while ingesting check-ins for this monitor'
+                  )}
+                </MonitorProcessingErrors>
+              </Alert.Container>
+            )}
+            {hasLastCheckIn(monitor) ? (
+              <Fragment>
+                <Stack gap="xl">
+                  <DetailsTimeline monitor={monitor} onStatsLoaded={checkHasUnknown} />
+                  <Container>
+                    <MonitorIssues monitor={monitor} monitorEnvs={monitor.environments} />
+                  </Container>
+                </Stack>
+                <SectionHeading>{t('Recent Check-Ins')}</SectionHeading>
+                <MonitorCheckIns
+                  monitorSlug={monitor.slug}
+                  monitorEnvs={monitor.environments}
+                  project={monitor.project}
+                />
+              </Fragment>
+            ) : (
+              <MonitorOnboarding monitorSlug={monitor.slug} project={monitor.project} />
+            )}
+          </Layout.Main>
+          <Layout.Side>
+            <DetailsSidebar
+              monitorEnv={getNextCheckInEnv(monitor.environments)}
+              monitor={monitor}
+              showUnknownLegend={showUnknownLegend}
+            />
+          </Layout.Side>
+        </DateTimeProvider>
       </Layout.Body>
-    </Layout.Page>
+    </Stack>
   );
 }
 
 const StyledPageFilterBar = styled(PageFilterBar)`
-  margin-bottom: ${space(2)};
+  margin-bottom: ${p => p.theme.space.xl};
 `;
-
-export default MonitorDetails;

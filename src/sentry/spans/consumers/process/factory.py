@@ -1,266 +1,27 @@
-import dataclasses
 import logging
-from collections import defaultdict
+import time
 from collections.abc import Mapping
-from datetime import datetime
-from typing import Any
+from functools import partial
+from typing import Annotated
 
-import orjson
-import rapidjson
+import msgspec
 import sentry_sdk
-from arroyo import Topic as ArroyoTopic
-from arroyo.backends.kafka import KafkaProducer, build_kafka_configuration
-from arroyo.backends.kafka.consumer import Headers, KafkaPayload
+from arroyo.backends.kafka.consumer import KafkaPayload
+from arroyo.dlq import InvalidMessage
 from arroyo.processing.strategies.abstract import ProcessingStrategy, ProcessingStrategyFactory
 from arroyo.processing.strategies.batching import BatchStep, ValuesBatch
-from arroyo.processing.strategies.produce import Produce
+from arroyo.processing.strategies.commit import CommitOffsets
 from arroyo.processing.strategies.run_task import RunTask
-from arroyo.processing.strategies.unfold import Unfold
-from arroyo.types import (
-    FILTERED_PAYLOAD,
-    BrokerValue,
-    Commit,
-    FilteredPayload,
-    Message,
-    Partition,
-    Value,
-)
-from sentry_kafka_schemas.codecs import Codec
-from sentry_kafka_schemas.schema_types.snuba_spans_v1 import SpanEvent
+from arroyo.types import BrokerValue, Commit, FilteredPayload, Message, Partition
 
-from sentry import options
-from sentry.conf.types.kafka_definition import Topic, get_topic_codec
-from sentry.spans.buffer.redis import ProcessSegmentsContext, RedisSpansBuffer, SegmentKey
-from sentry.spans.consumers.process.strategy import CommitSpanOffsets, NoOp
+from sentry import killswitches
+from sentry.spans.buffer import SpansBuffer
+from sentry.spans.buffer_types import Span
+from sentry.spans.consumers.process.flusher import ProduceToPipe, SpanFlusher
 from sentry.utils import metrics
-from sentry.utils.arroyo import MultiprocessingPool, run_task_with_multiprocessing
-from sentry.utils.kafka_config import get_kafka_producer_cluster_options, get_topic_definition
+from sentry.utils.arroyo import MultiprocessingPool, SetJoinTimeout, run_task_with_multiprocessing
 
 logger = logging.getLogger(__name__)
-
-SPANS_CODEC: Codec[SpanEvent] = get_topic_codec(Topic.SNUBA_SPANS)
-MAX_PAYLOAD_SIZE = 10 * 1000 * 1000  # 10 MB
-
-BATCH_SIZE = 100
-
-
-def in_process_spans_rollout_group(project_id: int | None) -> bool:
-    if project_id and project_id in options.get(
-        "standalone-spans.process-spans-consumer.project-allowlist"
-    ):
-        return True
-
-    if project_id and (project_id % 100000) / 100000 < options.get(
-        "standalone-spans.process-spans-consumer.project-rollout"
-    ):
-        return True
-    return False
-
-
-@dataclasses.dataclass
-class SpanMessageWithMetadata:
-    segment_id: str
-    project_id: int
-    timestamp: int
-    partition: int
-    span: bytes
-
-
-def get_project_id(headers: Headers) -> int | None:
-    for k, v in headers:
-        if k == "project_id":
-            return int(v.decode("utf-8"))
-
-    return None
-
-
-def prepare_buffered_segment_payload(segments) -> bytes:
-    segment_str = b",".join(segments)
-    return b'{"spans": [' + segment_str + b"]}"
-
-
-@metrics.wraps("spans.consumers.process.deserialize_span")
-def _deserialize_span(value: bytes, use_orjson=False, use_rapidjson=False) -> Mapping[str, Any]:
-    if use_orjson:
-        sentry_sdk.set_tag("json_lib", "orjson")
-        return orjson.loads(value)
-    if use_rapidjson:
-        sentry_sdk.set_tag("json_lib", "rapidjson")
-        return rapidjson.loads(value)
-
-    return SPANS_CODEC.decode(value)
-
-
-def _process_message(message: Message[KafkaPayload]) -> SpanMessageWithMetadata | FilteredPayload:
-    """
-    Deserializes span to get segment_id. Returns `SpanMessageWithMetadata` which contains the
-    original span payload value in bytes along with other segment_id, message timestamp and
-    partition data to ensure correct bucketing in redis.
-    """
-    if not options.get("standalone-spans.process-spans-consumer.enable"):
-        return FILTERED_PAYLOAD
-
-    try:
-        project_id = get_project_id(message.payload.headers)
-    except Exception:
-        logger.exception("Failed to parse span message header")
-        return FILTERED_PAYLOAD
-
-    if not project_id or not in_process_spans_rollout_group(project_id=project_id):
-        return FILTERED_PAYLOAD
-
-    assert isinstance(message.value, BrokerValue)
-
-    with sentry_sdk.start_transaction(op="process", name="spans.process.process_message") as txn:
-        payload_value = message.payload.value
-        timestamp = int(message.value.timestamp.timestamp())
-        partition = message.value.partition.index
-
-        use_orjson = options.get("standalone-spans.deserialize-spans-orjson.enable")
-        use_rapidjson = options.get("standalone-spans.deserialize-spans-rapidjson.enable")
-
-        with txn.start_child(op="deserialize"):
-            span = _deserialize_span(
-                payload_value, use_orjson=use_orjson, use_rapidjson=use_rapidjson
-            )
-
-        segment_id: str | None = span.get("segment_id", None)
-        if segment_id is None:
-            return FILTERED_PAYLOAD
-
-    return SpanMessageWithMetadata(
-        segment_id=segment_id,
-        project_id=project_id,
-        timestamp=timestamp,
-        partition=partition,
-        span=payload_value,
-    )
-
-
-def process_message(message: Message[KafkaPayload]) -> SpanMessageWithMetadata | FilteredPayload:
-    try:
-        return _process_message(message)
-    except Exception:
-        sentry_sdk.capture_exception()
-        return FILTERED_PAYLOAD
-
-
-def _batch_write_to_redis(message: Message[ValuesBatch[SpanMessageWithMetadata]]):
-    """
-    Gets a batch of `SpanMessageWithMetadata` and creates a dictionary with
-    segment_id as key and a list of spans belonging to that segment_id as value.
-    Pushes the batch of spans to redis.
-    """
-    with sentry_sdk.start_transaction(op="process", name="spans.process.expand_segments"):
-        batch = message.payload
-        latest_ts_by_partition: dict[int, int] = {}
-        spans_map: dict[SegmentKey, list[bytes]] = defaultdict(list)
-        segment_first_seen_ts: dict[SegmentKey, int] = {}
-
-        for item in batch:
-            payload = item.payload
-            partition = payload.partition
-            segment_id = payload.segment_id
-            project_id = payload.project_id
-            span = payload.span
-            timestamp = payload.timestamp
-
-            key = SegmentKey(segment_id, project_id, partition)
-
-            # Collects spans for each segment_id
-            spans_map[key].append(span)
-
-            # Collects "first_seen" timestamps for each segment in batch.
-            # Batch step doesn't guarantee order, so pick lowest ts.
-            if key not in segment_first_seen_ts or timestamp < segment_first_seen_ts[key]:
-                segment_first_seen_ts[key] = timestamp
-
-            # Collects latest timestamps processed in each partition. It is
-            # important to keep track of this per partition because message
-            # timestamps are guaranteed to be monotonic per partition only.
-            if (
-                partition not in latest_ts_by_partition
-                or timestamp > latest_ts_by_partition[partition]
-            ):
-                latest_ts_by_partition[partition] = timestamp
-
-        client = RedisSpansBuffer()
-
-        return client.batch_write_and_check_processing(
-            spans_map=spans_map,
-            segment_first_seen_ts=segment_first_seen_ts,
-            latest_ts_by_partition=latest_ts_by_partition,
-        )
-
-
-def batch_write_to_redis(
-    message: Message[ValuesBatch[SpanMessageWithMetadata]],
-):
-    try:
-        return _batch_write_to_redis(message)
-    except Exception:
-        sentry_sdk.capture_exception()
-        return FILTERED_PAYLOAD
-
-
-def _expand_segments(should_process_segments: list[ProcessSegmentsContext]):
-    with sentry_sdk.start_transaction(op="process", name="spans.process.expand_segments") as txn:
-        buffered_segments: list[Value] = []
-
-        for result in should_process_segments:
-            timestamp = result.timestamp
-            partition = result.partition
-            should_process = result.should_process_segments
-
-            if not should_process:
-                continue
-
-            client = RedisSpansBuffer()
-            payload_context = {}
-
-            with txn.start_child(op="process", name="fetch_unprocessed_segments"):
-                keys = client.get_unprocessed_segments_and_prune_bucket(timestamp, partition)
-
-            sentry_sdk.set_measurement("segments.count", len(keys))
-            if len(keys) > 0:
-                payload_context["sample_key"] = keys[0]
-
-            # With pipelining, redis server is forced to queue replies using
-            # up memory, so batching the keys we fetch.
-            with txn.start_child(op="process", name="read_and_expire_many_segments"):
-                for i in range(0, len(keys), BATCH_SIZE):
-                    segments = client.read_and_expire_many_segments(keys[i : i + BATCH_SIZE])
-
-                    for j, segment in enumerate(segments):
-                        if not segment:
-                            continue
-
-                        payload_data = prepare_buffered_segment_payload(segment)
-                        if len(payload_data) > MAX_PAYLOAD_SIZE:
-                            logger.warning(
-                                "Failed to produce message: max payload size exceeded.",
-                                extra={"segment_key": keys[i + j]},
-                            )
-                            metrics.incr("performance.buffered_segments.max_payload_size_exceeded")
-                            continue
-
-                        buffered_segments.append(
-                            Value(
-                                KafkaPayload(None, payload_data, []),
-                                {},
-                                datetime.fromtimestamp(timestamp),
-                            )
-                        )
-
-    return buffered_segments
-
-
-def expand_segments(should_process_segments: list[ProcessSegmentsContext]):
-    try:
-        return _expand_segments(should_process_segments)
-    except Exception:
-        sentry_sdk.capture_exception()
-        return []
 
 
 class ProcessSpansStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
@@ -270,7 +31,7 @@ class ProcessSpansStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
     3. Reduce the messages to find the latest timestamp to process
     4. Fetch all segments are two minutes or older and expire the keys so they
        aren't reprocessed
-    5. Produce segments to buffered-segments topic
+    5. Spawn a process_segment task for each flushed segment
     """
 
     def __init__(
@@ -280,59 +41,235 @@ class ProcessSpansStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
         num_processes: int,
         input_block_size: int | None,
         output_block_size: int | None,
+        flusher_processes: int | None = None,
+        produce_to_pipe: ProduceToPipe | None = None,
+        kafka_slice_id: int | None = None,
     ):
         super().__init__()
+
+        self.rebalancing_count = 0
+
+        # config
         self.max_batch_size = max_batch_size
         self.max_batch_time = max_batch_time
         self.input_block_size = input_block_size
         self.output_block_size = output_block_size
-        self.__pool = MultiprocessingPool(num_processes)
+        self.num_processes = num_processes
+        self.flusher_processes = flusher_processes
+        self.produce_to_pipe = produce_to_pipe
+        self.kafka_slice_id = kafka_slice_id
 
-        cluster_name = get_topic_definition(Topic.BUFFERED_SEGMENTS)["cluster"]
-
-        producer_config = get_kafka_producer_cluster_options(cluster_name)
-        self.producer = KafkaProducer(build_kafka_configuration(default_config=producer_config))
-        self.output_topic = ArroyoTopic(
-            get_topic_definition(Topic.BUFFERED_SEGMENTS)["real_topic_name"]
-        )
+        if self.num_processes != 1:
+            self.__pool = MultiprocessingPool(num_processes)
 
     def create_with_partitions(
         self,
         commit: Commit,
         partitions: Mapping[Partition, int],
     ) -> ProcessingStrategy[KafkaPayload]:
+        # TODO: remove once span buffer is live in all regions
+        scope = sentry_sdk.get_isolation_scope()
+        scope.set_level("warning")
 
-        produce_step = Produce(
-            producer=self.producer,
-            topic=self.output_topic,
-            next_step=NoOp(),
+        self.rebalancing_count += 1
+        sentry_sdk.set_tag("sentry_spans_rebalancing_count", str(self.rebalancing_count))
+        sentry_sdk.set_attribute("sentry_spans_rebalancing_count", str(self.rebalancing_count))
+        sentry_sdk.set_tag("sentry_spans_buffer_component", "consumer")
+        sentry_sdk.set_attribute("sentry_spans_buffer_component", "consumer")
+
+        committer = CommitOffsets(commit)
+
+        buffer = SpansBuffer(
+            assigned_shards=[p.index for p in partitions],
+            slice_id=self.kafka_slice_id,
         )
 
-        unfold_step = Unfold(generator=expand_segments, next_step=produce_step)
-
-        commit_step = CommitSpanOffsets(commit=commit, next_step=unfold_step)
-
-        batch_processor = RunTask(
-            function=batch_write_to_redis,
-            next_step=commit_step,
+        # patch onto self just for testing
+        flusher: ProcessingStrategy[FilteredPayload | int]
+        flusher = self._flusher = SpanFlusher(
+            buffer,
+            next_step=committer,
+            max_processes=self.flusher_processes,
+            produce_to_pipe=self.produce_to_pipe,
         )
 
-        batch_step = BatchStep(
+        # The flusher must be given some time to shut down, because otherwise
+        # we may double-produce segments.
+        flusher = SetJoinTimeout(None, flusher)
+
+        if self.num_processes != 1:
+            run_task = run_task_with_multiprocessing(
+                function=partial(
+                    process_batch,
+                    buffer,
+                ),
+                next_step=flusher,
+                max_batch_size=self.max_batch_size,
+                max_batch_time=self.max_batch_time,
+                pool=self.__pool,
+                input_block_size=self.input_block_size,
+                output_block_size=self.output_block_size,
+            )
+        else:
+            run_task = RunTask(
+                function=partial(
+                    process_batch,
+                    buffer,
+                ),
+                next_step=flusher,
+                better_backpressure=True,
+            )
+
+        batch = BatchStep(
             max_batch_size=self.max_batch_size,
             max_batch_time=self.max_batch_time,
-            next_step=batch_processor,
+            next_step=run_task,
         )
 
-        return run_task_with_multiprocessing(
-            function=process_message,
-            next_step=batch_step,
-            max_batch_size=self.max_batch_size,
-            max_batch_time=self.max_batch_time,
-            pool=self.__pool,
-            input_block_size=self.input_block_size,
-            output_block_size=self.output_block_size,
+        def prepare_message(message: Message[KafkaPayload]) -> tuple[int, KafkaPayload]:
+            # We use the produce timestamp to drive the clock for flushing, so that
+            # consumer backlogs do not cause segments to be flushed prematurely.
+            # The received timestamp in the span is too old for this purpose if
+            # Relay starts buffering, and we don't want that effect to propagate
+            # into this system.
+            return (
+                int(message.timestamp.timestamp() if message.timestamp else time.time()),
+                message.payload,
+            )
+
+        add_timestamp = RunTask(
+            function=prepare_message,
+            next_step=batch,
         )
+
+        # Our entire insertion process into redis is perfectly idempotent. It
+        # makes no sense to spend time inserting into redis during rebalancing
+        # when we can just parse and batch again.
+        return SetJoinTimeout(0.0, add_timestamp)
 
     def shutdown(self) -> None:
-        self.producer.close()
-        self.__pool.close()
+        if self.num_processes != 1:
+            self.__pool.close()
+
+
+@metrics.wraps("spans.buffer.process_batch")
+def process_batch(
+    buffer: SpansBuffer,
+    values: Message[ValuesBatch[tuple[int, KafkaPayload]]],
+) -> int:
+    killswitch_config = killswitches.get_killswitch_value("spans.drop-in-buffer")
+    min_timestamp = None
+    decode_time = 0.0
+    spans = []
+
+    for value in values.payload:
+        assert isinstance(value, BrokerValue)
+
+        try:
+            timestamp, payload = value.payload
+            if min_timestamp is None or timestamp < min_timestamp:
+                min_timestamp = timestamp
+
+            # Decoding into the typed struct validates the fields the buffer relies on (presence
+            # and types); malformed spans raise here and are dropped below. See also:
+            # INC-1453, INC-1458.
+            decode_start = time.monotonic()
+            span_event = _PROCESS_SPAN_DECODER.decode(payload.value)
+            decode_time += time.monotonic() - decode_start
+
+            if killswitches.value_matches(
+                "spans.drop-in-buffer",
+                killswitch_config,
+                {
+                    "org_id": span_event.organization_id,
+                    "project_id": span_event.project_id,
+                    "trace_id": span_event.trace_id,
+                    "partition_id": value.partition.index,
+                },
+                emit_metrics=False,
+            ):
+                continue
+
+            span = Span(
+                trace_id=span_event.trace_id,
+                span_id=span_event.span_id,
+                parent_span_id=span_event.parent_span_id,
+                segment_id=span_event.segment_id,
+                project_id=span_event.project_id,
+                payload=payload.value,
+                is_segment_span=span_event.is_segment_span,
+                partition=value.partition.index,
+            )
+
+            spans.append(span)
+
+        except msgspec.ValidationError:
+            logger.exception("spans.invalid-message")
+            metrics.incr("spans.buffer.process_batch.dropped_invalid_span")
+            # The DLQ is currently broken, so a span that fails validation is
+            # dropped rather than routed to it.
+            continue
+
+        except Exception:
+            logger.exception("spans.invalid-message")
+            # We only DLQ when parsing the input for now. All other errors
+            # beyond this point are very unlikely to pertain to a specific message:
+            #
+            # * if we get exceptions from buffer.process_spans, it's likely
+            #   because Redis is down entirely.
+            # * if we get exceptions from the flusher, it's likely that there
+            #   is a broader issue with traffic patterns where no individual
+            #   message is at fault.
+            #
+            # in those situations it's better to halt the consumer as we're
+            # otherwise very likely to just DLQ everything anyway.
+            raise InvalidMessage(value.partition, value.offset)
+
+    # This timing is not tracked in case of an exception. This is desired
+    # because otherwise the ratio with other batch metrics is out of sync.
+    metrics.timing("spans.buffer.process_batch.decode", decode_time)
+
+    assert min_timestamp is not None
+    buffer.process_spans(spans, now=min_timestamp)
+    return min_timestamp
+
+
+class SpanAttributeValue(msgspec.Struct, gc=False):
+    value: Annotated[str, msgspec.Meta(pattern=r"\A[0-9a-fA-F]{16}\Z")] | None = None
+
+
+class SpanAttributes(msgspec.Struct, gc=False):
+    segment_id: SpanAttributeValue | None = msgspec.field(name="sentry.segment.id", default=None)
+
+
+class ProcessSpanEvent(msgspec.Struct, gc=False):
+    organization_id: int
+    project_id: int
+    trace_id: str
+    span_id: str
+    start_timestamp: float
+    end_timestamp: float
+    received: float
+    retention_days: int
+    status: str
+    name: str | None = None
+    parent_span_id: str | None = None
+    is_segment: bool | None = None
+    attributes: SpanAttributes | None = None
+
+    @property
+    def segment_id(self) -> str | None:
+        if self.attributes is None or self.attributes.segment_id is None:
+            return None
+        return self.attributes.segment_id.value
+
+    @property
+    def is_segment_span(self) -> bool:
+        return self.parent_span_id is None or bool(self.is_segment)
+
+
+_PROCESS_SPAN_DECODER = msgspec.json.Decoder(type=ProcessSpanEvent)
+
+
+def decode_process_span_event(buf: bytes) -> ProcessSpanEvent:
+    return _PROCESS_SPAN_DECODER.decode(buf)

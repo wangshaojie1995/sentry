@@ -1,59 +1,120 @@
 # This is used by the action https://github.com/dorny/paths-filter
 
-sentry_specific_workflow: &sentry_specific_workflow
+sentry_frontend_workflow_file: &sentry_frontend_workflow_file
   - added|modified: '.github/workflows/frontend.yml'
-sentry_specific_test_files: &sentry_specific_test_files
+
+sentry_frontend_snapshots_workflow_file: &sentry_frontend_snapshots_workflow_file
+  - added|modified: '.github/workflows/frontend-snapshots.yml'
+
+# Provides list of changed files to test (jest)
+# getsentry/sentry does not use the list directly, instead we shard tests inside tests/js/createJestConfig.ts
+testable_modified: &testable_modified
+  - added|modified: 'package.json'
+  - added|deleted|modified: 'static/**/!(*.generated).{ts,tsx,js,jsx,mjs,pegjs}'
   - added|modified: 'tests/js/**/*'
   - added|deleted|modified: 'fixtures/search-syntax/**/*'
 
-# Provides list of changed files to test (jest)
-# getsentry/sentry does not use this directly, instead we shard tests inside jest.config.js
-testable_modified: &testable_modified
-  - added|modified: 'package.json'
-  - added|modified: 'static/**/*.[tj]{s,sx}'
-  - *sentry_specific_test_files
-
 # Trigger for when we must run full tests (jest)
 testable_rules_changed: &testable_rules_changed
-  - *sentry_specific_workflow
+  - *sentry_frontend_workflow_file
   - added|modified: '.github/file-filters.yml'
-  - added|modified: 'jest.config.ts'
+  - added|deleted|modified: '.github/workflows/scripts/jest-test-config.sh'
+  - added|deleted|modified: 'tests/js/jest.config.mjs'
+  - added|deleted|modified: 'tests/js/jest.config.ci.mjs'
+  - added|deleted|modified: 'tests/js/createJestConfig.ts'
+  - added|deleted|modified: 'tests/js/bin/test.mjs'
+  - added|deleted|modified: 'scripts/{test,testCi,jestSingleShard}.js'
+  - added|deleted|modified: 'scripts/testCi.test.ts'
+  - added|deleted|modified: 'static/packages/**/package.json'
+  - added|deleted|modified: 'pnpm-lock.yaml'
+  - added|deleted|modified: 'pnpm-workspace.yaml'
 
-# Trigger whether to run tsc or not
+# Trigger whether to run TypeScript typechecking or not
 # There's no "rules_changed" for this, because we run it for all files always
-# getsentry/sentry does not use this directly, instead frontend_all is a superset to trigger tsc
+# getsentry/sentry does not use this directly, instead frontend_all is a superset to trigger typechecking
 typecheckable_rules_changed: &typecheckable_rules_changed
-  - *sentry_specific_workflow
+  - *sentry_frontend_workflow_file
   - added|modified: '.github/file-filters.yml'
   - added|deleted|modified: '**/tsconfig*.json'
-  - added|deleted|modified: 'static/**/*.[tj]{s,sx}'
+  - added|deleted|modified: 'static/**/*.{ts,tsx,js,jsx,mjs}'
+  - added|deleted|modified: 'static/**/*.mdx'
 
 # Trigger to apply the 'Scope: Frontend' label to PRs
 frontend_all: &frontend_all
-  - added|modified: '**/*.[tj]{s,sx}'
-  - added|modified: '**/*.{less,json,yml,md}'
-  - added|modified: '{.volta,vercel}.json'
+  - *sentry_frontend_workflow_file
+  - *sentry_frontend_snapshots_workflow_file
+  - *typecheckable_rules_changed
+  - added|deleted|modified: 'pnpm-lock.yaml'
+  - added|deleted|modified: 'pnpm-workspace.yaml'
+  - added|modified: 'oxlint.*.ts'
+  - added|modified: '**/*.{ts,tsx,js,jsx,mjs,pegjs}'
+  - added|modified: 'static/**/*.{less,yml,md,mdx}'
+  - added|modified: 'static/**/!(oxlint-suppressions).json'
+  - added|modified: '{vercel,tsconfig,biome,package}.json'
+
+frontend_lint:
+  - *frontend_all
+  - added|deleted|modified: 'oxlint.config.ts'
+  - added|deleted|modified: '**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts,pegjs}'
+  - added|deleted|modified: '{vercel,tsconfig,biome,package}.json'
+  - added|deleted|modified: 'pnpm-lock.yaml'
+  - added|deleted|modified: 'pnpm-workspace.yaml'
+  - added|deleted|modified: '**/package.json'
+  - added|deleted|modified: '**/tsconfig*.json'
+  - added|deleted|modified: '.node-version'
+  - added|deleted|modified: '**/.{git,eslint,oxlint}ignore'
+  - added|deleted|modified: '**/oxlint-suppressions.json'
+
+api_url_codegen:
+  - added|modified: 'static/app/utils/api/knownSentryApiUrls.generated.ts'
+
+embed_widget_schema:
+  - added|modified: 'static/app/components/seer/markdown/embeds/schemas.ts'
+  - added|modified: 'scripts/genEmbedWidgets.ts'
+
+embed_widget_codegen:
+  - added|modified: 'src/sentry/seer/agent/embed_widgets.generated.json'
+
+nav_snapshot_codegen:
+  - added|modified: 'src/sentry/seer/nav_snapshot.generated.json'
+
+test_utility_only_paths:
+  - 'src/sentry/replays/testutils.py'
+  - 'fixtures/search-syntax/**/*'
 
 # Also used in `getsentry-dispatch.yml` to dispatch backend tests on getsentry
 backend_dependencies: &backend_dependencies
   - 'requirements-*.txt'
+  - 'pyproject.toml'
+  - 'uv.lock'
 
 backend_build_changes: &backend_build_changes
-  # If you change this line make sure that workflows using this action (e.g. acceptance, api_docs)
-  # *and* file-filters would be updated as well
-  - '.github/actions/setup-sentry/action.yml'
   - '.github/workflows/backend.yml'
   - '.pre-commit-config.yaml'
   - 'Makefile'
   - 'pyproject.toml'
 
+# Files that impact the list of URLS served by the API.
+# The main entry file is `src/sentry/api/urls.py`
+# But that module imports from some other places too, which are also named
+# `urls.py` by convention, it's not enforced anywhere.
+# Examples:
+#   - src/sentry/workflow_engine/endpoints/urls.py
+#   - src/sentry/notifications/platform/api/endpoints/urls.py
+#   - src/sentry/preprod/api/endpoints/urls.py
+#   - and maybe more in the future.
+backend_api_urls: &backend_api_urls
+  - '**/urls.py'
+
 # `backend_src` filters on files that are backend changes excluding
-# changes to the tests/ directory and changes to typescript related config files.
+# changes to tests/, acceptance page objects, and TypeScript-related config files.
 # If you want to filter on *all* backend files, use the `backend_all` filter.
 backend_src: &backend_src
   - *backend_build_changes
   - *backend_dependencies
-  - '!(tests)/**/*.py'
+  - '!(tests|fixtures)/**/*.py'
+  - 'fixtures/*.py'
+  - 'fixtures/!(page_objects)/**/*.py'
   - '**/*.sh'
   - '**/*.pysnap'
   - 'src/sentry/!(static)/**'
@@ -61,24 +122,54 @@ backend_src: &backend_src
   - 'migrations_lockfile.txt'
   - 'config/**/!(tsconfig)*'
   - 'fixtures/search-syntax/**/*'
+  # There is a dependency between CODEOWNERS and sentry.api.api_owners in
+  # tests/sentry/api/test_api_owners.py. As a result, any change to CODEOWNERS
+  # needs to trigger the backend tests.
+  - '.github/CODEOWNERS'
+
+backend_common: &backend_common
+  - *backend_src
+  - 'devservices/**'
+  - '.github/actions/setup-sentry/action.yml'
 
 backend_all: &backend_all
-  - *backend_src
+  - *backend_common
   - '**/*.py'
   - '**/*.pyi'
+
+# Like backend_all, but excludes tests/acceptance/ and fixtures/page_objects/.
+# Those are covered by acceptance.yml and are not part of test-python-ci.
+# Used by backend.yml to avoid triggering the full backend suite unnecessarily.
+backend_all_without_acceptance: &backend_all_without_acceptance
+  - *backend_common
+  - 'tests/!(acceptance)/**/*.{py,pyi}'
+  - 'tests/*.py'
+  - '!(tests|fixtures)/**/*.pyi'
+  - 'fixtures/*.{py,pyi}'
+  - 'fixtures/!(page_objects)/**/*.{py,pyi}'
 
 # This is the ultimate controller for acceptance.yml
 acceptance: &acceptance
   - *frontend_all
   - *backend_all
-  # This is verbose because backend_build_changes includes it, however,
-  - '.github/actions/setup-sentry/action.yml'
   - '.github/workflows/acceptance.yml'
+
+# Used in `getsentry-dispatch.js` to decide whether to run getsentry's
+# acceptance suite against a sentry PR. Scoped to gsApp and gsAdmin
+# frontend changes (both have acceptance tests in getsentry).
+gsapp: &gsapp
+  - added|deleted|modified: 'static/{gsApp,gsAdmin}/**/*.{ts,tsx}'
 
 api_docs: &api_docs
   - *backend_all
   - 'api-docs/**'
   - 'tests/apidocs/**'
+
+# The @sentry/api package builds from the API spec, so it rebuilds whenever
+# the spec might change, and when the package itself does.
+api_client:
+  - *api_docs
+  - 'static/packages/api/**'
 
 # This is the ultimate controller for backend.yml
 backend_any_type: &backend_any_type
@@ -89,6 +180,16 @@ backend_any_type: &backend_any_type
 migrations_added:
   - added:
       - 'src/sentry/**/migrations/*'
+
+# Migration tests only exercise migrations, so PRs only run them when these change.
+migration_tests:
+  - '.github/workflows/backend.yml'
+  - '.github/workflows/scripts/migration-test-db.py'
+  - 'Makefile'
+  - 'src/**/migrations/**'
+  - 'tests/**/migrations/**'
+  - 'src/sentry/new_migrations/**'
+  - 'src/sentry/testutils/cases.py'
 
 # These files will trigger our workflow to check if lockfile
 # updates are needed

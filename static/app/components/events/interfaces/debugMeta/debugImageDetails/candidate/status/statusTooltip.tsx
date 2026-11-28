@@ -1,19 +1,15 @@
 import styled from '@emotion/styled';
 
-import {Tooltip} from 'sentry/components/tooltip';
-import {space} from 'sentry/styles/space';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {getStatusTooltipDescription} from 'sentry/components/events/interfaces/debugMeta/debugImageDetails/candidate/utils';
 import type {ImageCandidate} from 'sentry/types/debugImage';
 
-import {getStatusTooltipDescription} from '../utils';
+import {Status} from '.';
 
-import Status from '.';
+type Props = {candidate: ImageCandidate; hasReprocessWarning: boolean};
 
-type Props = {
-  candidate: ImageCandidate;
-  hasReprocessWarning: boolean;
-};
-
-function StatusTooltip({candidate, hasReprocessWarning}: Props) {
+export function StatusTooltip({candidate, hasReprocessWarning}: Props) {
   const {download} = candidate;
   const {label, description, disabled} = getStatusTooltipDescription(
     candidate,
@@ -37,13 +33,11 @@ function StatusTooltip({candidate, hasReprocessWarning}: Props) {
   );
 }
 
-export default StatusTooltip;
-
 const Title = styled('div')`
   text-align: left;
 `;
 
 const Label = styled('div')`
   display: inline-block;
-  margin-bottom: ${space(0.25)};
+  margin-bottom: ${p => p.theme.space['2xs']};
 `;

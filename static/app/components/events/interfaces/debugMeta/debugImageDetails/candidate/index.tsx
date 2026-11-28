@@ -1,18 +1,14 @@
-import {Fragment} from 'react';
-import styled from '@emotion/styled';
-
+import {INTERNAL_SOURCE} from 'sentry/components/events/interfaces/debugMeta/debugImageDetails/utils';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import type {ImageCandidate} from 'sentry/types/debugImage';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 
-import {INTERNAL_SOURCE} from '../utils';
-
-import StatusTooltip from './status/statusTooltip';
-import Actions from './actions';
-import Information from './information';
+import {StatusTooltip} from './status/statusTooltip';
+import {Actions} from './actions';
+import {Information} from './information';
 
 type Props = {
-  baseUrl: string;
   candidate: ImageCandidate;
   hasReprocessWarning: boolean;
   haveCandidatesAtLeastOneAction: boolean;
@@ -22,11 +18,10 @@ type Props = {
   eventDateReceived?: string;
 };
 
-function Candidate({
+export function Candidate({
   candidate,
   organization,
   projSlug,
-  baseUrl,
   haveCandidatesAtLeastOneAction,
   hasReprocessWarning,
   onDelete,
@@ -36,48 +31,36 @@ function Candidate({
   const isInternalSource = source === INTERNAL_SOURCE;
 
   return (
-    <Fragment>
-      <Column>
+    <SimpleTable.Row>
+      <SimpleTable.RowCell align="center">
         <StatusTooltip candidate={candidate} hasReprocessWarning={hasReprocessWarning} />
-      </Column>
+      </SimpleTable.RowCell>
 
-      <InformationColumn>
+      <SimpleTable.RowCell direction="column" align="start">
         <Information
           candidate={candidate}
           isInternalSource={isInternalSource}
           eventDateReceived={eventDateReceived}
           hasReprocessWarning={hasReprocessWarning}
         />
-      </InformationColumn>
+      </SimpleTable.RowCell>
 
       {haveCandidatesAtLeastOneAction && (
-        <ActionsColumn>
+        <SimpleTable.RowCell
+          justify="end"
+          column={{zero: '2', lg: '3'}}
+          row={{zero: '2', lg: '1'}}
+          padding={{zero: '0 xl lg xl', lg: 'lg xl'}}
+        >
           <Actions
             onDelete={onDelete}
-            baseUrl={baseUrl}
             projSlug={projSlug}
             organization={organization}
             candidate={candidate}
             isInternalSource={isInternalSource}
           />
-        </ActionsColumn>
+        </SimpleTable.RowCell>
       )}
-    </Fragment>
+    </SimpleTable.Row>
   );
 }
-
-export default Candidate;
-
-const Column = styled('div')`
-  display: flex;
-  align-items: center;
-`;
-
-const InformationColumn = styled(Column)`
-  flex-direction: column;
-  align-items: flex-start;
-`;
-
-const ActionsColumn = styled(Column)`
-  justify-content: flex-end;
-`;

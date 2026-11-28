@@ -1,20 +1,28 @@
+from typing import Any
+from unittest.mock import ANY, patch
+
 from django.test import override_settings
 
 from sentry.constants import SentryAppStatus
 from sentry.integrations.models.integration_feature import Feature
+from sentry.models.organization import Organization, OrganizationStatus
+from sentry.organizations.services.organization import organization_service
+from sentry.organizations.services.organization.impl import DatabaseBackedOrganizationService
 from sentry.sentry_apps.logic import SentryAppUpdater
+from sentry.sentry_apps.models.sentry_app import SentryApp
 from sentry.sentry_apps.models.sentry_app_installation import SentryAppInstallation
-from sentry.slug.errors import DEFAULT_SLUG_ERROR_MESSAGE
+from sentry.testutils.asserts import assert_no_organization_resource_hydration
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.helpers.options import override_options
-from sentry.testutils.silo import control_silo_test
+from sentry.testutils.silo import assume_test_silo_mode_of, control_silo_test
+from sentry.utils.slug import DEFAULT_SLUG_ERROR_MESSAGE
 
 
 class SentryAppInstallationsTest(APITestCase):
     endpoint = "sentry-api-0-sentry-app-installations"
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.superuser = self.create_user(email="a@example.com", is_superuser=True)
         self.user = self.create_user(email="boop@example.com")
         self.org = self.create_organization(owner=self.user)
@@ -37,22 +45,32 @@ class SentryAppInstallationsTest(APITestCase):
             user=self.user,
             prevent_token_exchange=True,
         )
+        installation_grant = self.installation.api_grant
+        installation2_grant = self.installation2.api_grant
+        assert installation_grant is not None
+        assert installation2_grant is not None
+        self.installation_grant = installation_grant
+        self.installation2_grant = installation2_grant
 
 
 @control_silo_test
 class GetSentryAppInstallationsTest(SentryAppInstallationsTest):
     method = "get"
 
-    def test_superuser_sees_all_installs(self):
+    def test_superuser_sees_all_installs(self) -> None:
         self.login_as(user=self.superuser, superuser=True)
         response = self.get_success_response(self.org.slug, status_code=200)
 
         assert response.data == [
             {
-                "app": {"slug": self.unpublished_app.slug, "uuid": self.unpublished_app.uuid},
+                "app": {
+                    "slug": self.unpublished_app.slug,
+                    "uuid": self.unpublished_app.uuid,
+                    "sentryAppId": self.unpublished_app.id,
+                },
                 "organization": {"slug": self.org.slug, "id": self.org.id},
                 "uuid": self.installation2.uuid,
-                "code": self.installation2.api_grant.code,
+                "code": self.installation2_grant.code,
                 "status": "installed",
             }
         ]
@@ -61,10 +79,14 @@ class GetSentryAppInstallationsTest(SentryAppInstallationsTest):
 
         assert response.data == [
             {
-                "app": {"slug": self.published_app.slug, "uuid": self.published_app.uuid},
+                "app": {
+                    "slug": self.published_app.slug,
+                    "uuid": self.published_app.uuid,
+                    "sentryAppId": self.published_app.id,
+                },
                 "organization": {"slug": self.super_org.slug, "id": self.super_org.id},
                 "uuid": self.installation.uuid,
-                "code": self.installation.api_grant.code,
+                "code": self.installation_grant.code,
                 "status": "installed",
             }
         ]
@@ -76,7 +98,7 @@ class GetSentryAppInstallationsTest(SentryAppInstallationsTest):
 
     @override_settings(SENTRY_SELF_HOSTED=False)
     @override_options({"superuser.read-write.ga-rollout": True})
-    def test_superuser_read_and_write_sees_all_installs(self):
+    def test_superuser_read_and_write_sees_all_installs(self) -> None:
         # test SaaS only
         self.login_as(user=self.superuser, superuser=True)
         self.get_success_response(self.org.slug, status_code=200)
@@ -87,39 +109,77 @@ class GetSentryAppInstallationsTest(SentryAppInstallationsTest):
         self.get_success_response(self.org.slug, status_code=200)
         self.get_success_response(self.super_org.slug, status_code=200)
 
-    def test_users_only_sees_installs_on_their_org(self):
+    def test_users_only_sees_installs_on_their_org(self) -> None:
+        self._assert_member_installations(
+            "slug", "get_access_context_by_slug", {"slug": self.org.slug, "only_visible": False}
+        )
+
+    def test_users_only_sees_installs_on_their_org_by_id(self) -> None:
+        self._assert_member_installations(
+            "id", "get_access_context", {"organization_id": self.org.id}
+        )
+
+    def _assert_member_installations(
+        self, identifier: str, method: str, lookup: dict[str, Any]
+    ) -> None:
         self.login_as(user=self.user)
-        response = self.get_success_response(self.org.slug, status_code=200)
+        self.create_project(organization=self.org)
+        self.create_team(organization=self.org)
+        with (
+            assert_no_organization_resource_hydration(),
+            patch.object(
+                DatabaseBackedOrganizationService,
+                method,
+                autospec=True,
+                side_effect=getattr(DatabaseBackedOrganizationService, method),
+            ) as get_context,
+            patch.object(organization_service, "get_org_by_slug") as get_summary_by_slug,
+            patch.object(organization_service, "get_org_by_id") as get_summary_by_id,
+        ):
+            response = self.get_success_response(getattr(self.org, identifier), status_code=200)
+        get_context.assert_called_once_with(
+            ANY, **lookup, user_id=self.user.id, include_resource_ids=False
+        )
+        get_summary_by_slug.assert_not_called()
+        get_summary_by_id.assert_not_called()
 
         assert response.data == [
             {
-                "app": {"slug": self.unpublished_app.slug, "uuid": self.unpublished_app.uuid},
+                "app": {
+                    "slug": self.unpublished_app.slug,
+                    "uuid": self.unpublished_app.uuid,
+                    "sentryAppId": self.unpublished_app.id,
+                },
                 "organization": {"slug": self.org.slug, "id": self.org.id},
                 "uuid": self.installation2.uuid,
-                "code": self.installation2.api_grant.code,
+                "code": self.installation2_grant.code,
                 "status": "installed",
             }
         ]
 
         # Org the User is not a part of
-        response = self.get_error_response(self.super_org.slug, status_code=404)
+        response = self.get_error_response(getattr(self.super_org, identifier), status_code=404)
         assert response.status_code == 404
+
+        with assume_test_silo_mode_of(Organization):
+            self.org.update(status=OrganizationStatus.PENDING_DELETION)
+        self.get_error_response(getattr(self.org, identifier), status_code=404)
 
 
 @control_silo_test
 class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
     method = "post"
 
-    def get_expected_response(self, app, org):
+    def get_expected_response(self, app: SentryApp, org: Organization) -> dict[str, Any]:
         installation = SentryAppInstallation.objects.get(sentry_app=app, organization_id=org.id)
         assert installation.api_grant is not None
         return {
-            "app": {"slug": app.slug, "uuid": app.uuid},
+            "app": {"slug": app.slug, "uuid": app.uuid, "sentryAppId": app.id},
             "organization": {"slug": org.slug, "id": org.id},
             "code": installation.api_grant.code,
         }
 
-    def test_install_unpublished_app(self):
+    def test_install_unpublished_app(self) -> None:
         self.login_as(user=self.user)
         app = self.create_sentry_app(name="Sample", organization=self.org)
         response = self.get_success_response(self.org.slug, slug=app.slug, status_code=200)
@@ -127,7 +187,7 @@ class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
 
         assert expected.items() <= response.data.items()
 
-    def test_install_published_app(self):
+    def test_install_published_app(self) -> None:
         self.login_as(user=self.user)
         app = self.create_sentry_app(name="Sample", organization=self.org, published=True)
         response = self.get_success_response(self.org.slug, slug=app.slug, status_code=200)
@@ -135,7 +195,7 @@ class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
 
         assert expected.items() <= response.data.items()
 
-    def test_install_published_app_by_other_org(self):
+    def test_install_published_app_by_other_org(self) -> None:
         user2 = self.create_user("foo@example.com")
         org2 = self.create_organization(owner=user2)
         self.login_as(user=user2)
@@ -147,7 +207,7 @@ class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
 
         assert expected.items() <= response.data.items()
 
-    def test_install_superuser(self):
+    def test_install_superuser(self) -> None:
         self.login_as(user=self.superuser, superuser=True)
         app = self.create_sentry_app(name="Sample", organization=self.org)
         self.get_success_response(self.org.slug, slug=app.slug, status_code=200)
@@ -156,7 +216,7 @@ class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
             app = self.create_sentry_app(name="Sample 2", organization=self.org, published=True)
             self.get_success_response(self.org.slug, slug=app.slug, status_code=200)
 
-    def test_can_install_unpublished_unowned_app_as_superuser(self):
+    def test_can_install_unpublished_unowned_app_as_superuser(self) -> None:
         self.login_as(user=self.user)
         org2 = self.create_organization()
         app2 = self.create_sentry_app(name="Unpublished", organization=org2)
@@ -166,7 +226,7 @@ class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
 
     @override_settings(SENTRY_SELF_HOSTED=False)
     @override_options({"superuser.read-write.ga-rollout": True})
-    def test_install_superuser_read(self):
+    def test_install_superuser_read(self) -> None:
         self.login_as(user=self.superuser, superuser=True)
 
         app = self.create_sentry_app(name="Sample", organization=self.org)
@@ -174,21 +234,21 @@ class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
 
     @override_settings(SENTRY_SELF_HOSTED=False)
     @override_options({"superuser.read-write.ga-rollout": True})
-    def test_install_superuser_write(self):
+    def test_install_superuser_write(self) -> None:
         self.login_as(user=self.superuser, superuser=True)
         self.add_user_permission(self.superuser, "superuser.write")
 
         app = self.create_sentry_app(name="Sample", organization=self.org)
         self.get_success_response(self.org.slug, slug=app.slug, status_code=200)
 
-    def test_members_cannot_install_apps(self):
+    def test_members_cannot_install_apps(self) -> None:
         user = self.create_user("bar@example.com")
         self.create_member(organization=self.org, user=user, role="member")
         self.login_as(user)
         app = self.create_sentry_app(name="Sample", organization=self.org, published=True)
         self.get_error_response(self.org.slug, slug=app.slug, status_code=403)
 
-    def test_install_twice(self):
+    def test_install_twice(self) -> None:
         self.login_as(user=self.user)
         app = self.create_sentry_app(name="Sample", organization=self.org)
         self.get_success_response(self.org.slug, slug=app.slug, status_code=200)
@@ -197,29 +257,29 @@ class PostSentryAppInstallationsTest(SentryAppInstallationsTest):
         assert SentryAppInstallation.objects.filter(sentry_app=app).count() == 1
         assert response.status_code == 200
 
-    def test_invalid_numeric_slug(self):
+    def test_invalid_numeric_slug(self) -> None:
         self.login_as(user=self.user)
         response = self.get_error_response(self.org.slug, slug="1234", status_code=400)
         assert response.data["slug"][0] == DEFAULT_SLUG_ERROR_MESSAGE
 
-    def test_cannot_install_nonexistent_app(self):
+    def test_cannot_install_nonexistent_app(self) -> None:
         self.login_as(user=self.user)
         self.get_error_response(self.org.slug, slug="nonexistent", status_code=404)
 
-    def test_cannot_install_unpublished_unowned_app(self):
+    def test_cannot_install_unpublished_unowned_app(self) -> None:
         self.login_as(user=self.user)
         org2 = self.create_organization()
         app2 = self.create_sentry_app(name="Unpublished", organization=org2)
         self.get_error_response(self.org.slug, slug=app2.slug, status_code=404)
 
-    def test_cannot_install_other_org_internal_app(self):
+    def test_cannot_install_other_org_internal_app(self) -> None:
         self.login_as(user=self.user)
         org2 = self.create_organization()
         internal_app = self.create_internal_integration(name="Internal App", organization=org2)
         self.get_error_response(self.org.slug, slug=internal_app.slug, status_code=404)
 
     @with_feature({"organizations:integrations-alert-rule": False})
-    def test_disallow_app_with_all_features_disabled(self):
+    def test_disallow_app_with_all_features_disabled(self) -> None:
         # prepare an app with paid features
         app = self.unpublished_app
         SentryAppUpdater(sentry_app=app, features=[Feature.ALERTS]).run(user=self.user)

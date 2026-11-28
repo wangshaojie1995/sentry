@@ -8,17 +8,21 @@ import {
   useState,
 } from 'react';
 import styled from '@emotion/styled';
+import {IconCheckmark} from '@sentry/icons/checkmark';
 import orderBy from 'lodash/orderBy';
 
-import {type BaseButtonProps, Button} from 'sentry/components/button';
-import {IconCheckmark} from 'sentry/icons';
+import type {ButtonProps} from '@sentry/scraps/button';
+import {Button} from '@sentry/scraps/button';
+import {Flex, Stack, Container} from '@sentry/scraps/layout';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import usePrevious from 'sentry/utils/usePrevious';
+import {defined} from 'sentry/utils/defined';
+import {usePrevious} from 'sentry/utils/usePrevious';
 
 type GuidedStepsProps = {
   children: React.ReactNode;
   className?: string;
+  initialStep?: number;
   onStepChange?: (step: number) => void;
 };
 
@@ -34,13 +38,14 @@ interface GuidedStepsContextState {
 interface StepProps {
   children: React.ReactNode;
   stepKey: string;
-  title: string;
+  title: React.ReactNode;
   isCompleted?: boolean;
   optional?: boolean;
+  trailingItems?: React.ReactNode;
 }
 
 type RegisterStepInfo = Pick<StepProps, 'stepKey' | 'isCompleted'>;
-type RegisteredSteps = {[key: string]: {stepNumber: number; isCompleted?: boolean}};
+type RegisteredSteps = Record<string, {stepNumber: number; isCompleted?: boolean}>;
 
 const GuidedStepsContext = createContext<GuidedStepsContextState>({
   advanceToNextIncompleteStep: () => {},
@@ -56,11 +61,12 @@ export function useGuidedStepsContext() {
 }
 
 function useGuidedStepsContentValue({
+  initialStep,
   onStepChange,
-}: Pick<GuidedStepsProps, 'onStepChange'>): GuidedStepsContextState {
+}: Pick<GuidedStepsProps, 'onStepChange' | 'initialStep'>): GuidedStepsContextState {
   const registeredStepsRef = useRef<RegisteredSteps>({});
-  const [totalSteps, setTotalSteps] = useState<number>(0);
-  const [currentStep, setCurrentStep] = useState<number>(1);
+  const [totalSteps, setTotalSteps] = useState(0);
+  const [currentStep, setCurrentStep] = useState(initialStep ?? 1);
 
   // Steps are registered on initial render to determine the step order and which step to start on.
   // This allows Steps to be wrapped in other components, but does require that they exist on first
@@ -95,12 +101,6 @@ function useGuidedStepsContentValue({
     }
   }, [getFirstIncompleteStep]);
 
-  // On initial load, set the current step to the first incomplete step
-  useEffect(() => {
-    const firstIncompleteStep = getFirstIncompleteStep();
-    setCurrentStep(firstIncompleteStep?.stepNumber ?? 1);
-  }, [getFirstIncompleteStep]);
-
   const handleSetCurrentStep = useCallback(
     (step: number) => {
       setCurrentStep(step);
@@ -108,6 +108,26 @@ function useGuidedStepsContentValue({
     },
     [onStepChange]
   );
+
+  // On initial load, set the current step to the first incomplete step
+  // if the initial step is not defined. If initialStep exceeds the number
+  // of available steps (e.g. the guidedStep URL param persists from a
+  // project with more steps), reset to step 1.
+  useEffect(() => {
+    // Wait for steps to register before running initialization
+    if (totalSteps === 0) {
+      return;
+    }
+    if (defined(initialStep)) {
+      if (initialStep > totalSteps) {
+        // oxlint-disable-next-line react/set-state-in-effect
+        handleSetCurrentStep(1);
+      }
+      return;
+    }
+    const firstIncompleteStep = getFirstIncompleteStep();
+    handleSetCurrentStep(firstIncompleteStep?.stepNumber ?? 1);
+  }, [getFirstIncompleteStep, initialStep, totalSteps, handleSetCurrentStep]);
 
   return useMemo(
     () => ({
@@ -147,24 +167,42 @@ function Step(props: StepProps) {
     }
   }, [advanceToNextIncompleteStep, isActive, isCompleted, previousIsCompleted]);
 
-  return (
-    <StepWrapper data-test-id={`guided-step-${stepNumber}`}>
-      <StepNumber isActive={isActive}>{stepNumber}</StepNumber>
-      <StepDetails>
+  const headingContent = (
+    <StepButton hasTrailingItems={!!props.trailingItems} disabled>
+      <Flex align="center" gap="lg">
+        <StepNumber isActive={isActive}>{stepNumber}</StepNumber>
         <StepHeading isActive={isActive}>
           {props.title}
           {isCompleted && <StepDoneIcon isActive={isActive} size="sm" />}
         </StepHeading>
+      </Flex>
+    </StepButton>
+  );
+
+  return (
+    <StepWrapper data-test-id={`guided-step-${stepNumber}`}>
+      {props.trailingItems ? (
+        <Flex align="center" justify="between" gap="sm" wrap="wrap" area="heading">
+          {headingContent}
+          <Flex align="center" onClick={e => e.stopPropagation()}>
+            {props.trailingItems}
+          </Flex>
+        </Flex>
+      ) : (
+        headingContent
+      )}
+
+      <Container minWidth="0" area="details">
         {props.optional ? <StepOptionalLabel>Optional</StepOptionalLabel> : null}
         {isActive && (
           <ChildrenWrapper isActive={isActive}>{props.children}</ChildrenWrapper>
         )}
-      </StepDetails>
+      </Container>
     </StepWrapper>
   );
 }
 
-function BackButton({children, ...props}: BaseButtonProps) {
+function BackButton(props: Partial<ButtonProps>) {
   const {currentStep, setCurrentStep} = useGuidedStepsContext();
 
   if (currentStep === 1) {
@@ -173,12 +211,12 @@ function BackButton({children, ...props}: BaseButtonProps) {
 
   return (
     <Button size="sm" onClick={() => setCurrentStep(currentStep - 1)} {...props}>
-      {children ?? t('Back')}
+      {t('Back')}
     </Button>
   );
 }
 
-function NextButton({children, ...props}: BaseButtonProps) {
+function NextButton(props: Partial<ButtonProps>) {
   const {currentStep, setCurrentStep, totalSteps} = useGuidedStepsContext();
 
   if (currentStep >= totalSteps) {
@@ -187,7 +225,7 @@ function NextButton({children, ...props}: BaseButtonProps) {
 
   return (
     <Button size="sm" onClick={() => setCurrentStep(currentStep + 1)} {...props}>
-      {children ?? t('Next')}
+      {t('Next')}
     </Button>
   );
 }
@@ -202,51 +240,67 @@ function StepButtons({children}: {children?: React.ReactNode}) {
   );
 }
 
-export function GuidedSteps({className, children, onStepChange}: GuidedStepsProps) {
-  const value = useGuidedStepsContentValue({onStepChange});
+export function GuidedSteps({
+  className,
+  children,
+  onStepChange,
+  initialStep,
+}: GuidedStepsProps) {
+  const value = useGuidedStepsContentValue({onStepChange, initialStep});
 
   return (
-    <GuidedStepsContext.Provider value={value}>
-      <StepsWrapper className={className}>{children}</StepsWrapper>
-    </GuidedStepsContext.Provider>
+    <GuidedStepsContext value={value}>
+      <Stack gap="xl" background="primary" className={className}>
+        {children}
+      </Stack>
+    </GuidedStepsContext>
   );
 }
 
 const StepButtonsWrapper = styled('div')`
   display: flex;
   flex-wrap: wrap;
-  gap: ${space(1)};
-  margin-top: ${space(1.5)};
-`;
-
-const StepsWrapper = styled('div')`
-  background: ${p => p.theme.background};
-  display: flex;
-  flex-direction: column;
-  gap: ${space(2)};
+  align-items: center;
+  gap: ${p => p.theme.space.md};
+  margin-top: ${p => p.theme.space.lg};
 `;
 
 const StepWrapper = styled('div')`
   display: grid;
+  grid-template-areas: 'heading heading' '. details';
   grid-template-columns: 34px 1fr;
-  gap: ${space(1.5)};
+  gap: 0 ${p => p.theme.space.lg};
   position: relative;
 
   :not(:last-child)::before {
     content: '';
     position: absolute;
-    height: calc(100% + ${space(2)});
+    height: calc(100% + ${p => p.theme.space.xl});
     width: 1px;
-    background: ${p => p.theme.border};
+    /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+    background: ${p => p.theme.tokens.border.primary};
     left: 17px;
   }
+`;
+
+const StepButton = styled('button')<{hasTrailingItems: boolean}>`
+  ${p =>
+    p.hasTrailingItems ? 'flex: 1 1 auto; text-align: left;' : 'grid-area: heading;'}
+
+  position: relative;
+  background: none;
+  border: none;
+  padding: ${p => p.theme.space.sm} ${p => p.theme.space.md};
+  margin: -${p => p.theme.space.sm} -${p => p.theme.space.md};
+  border-radius: ${p => p.theme.radius.md};
+  overflow: hidden;
 `;
 
 const StepNumber = styled('div')<{isActive: boolean}>`
   position: relative;
   z-index: 2;
-  font-size: ${p => p.theme.fontSizeLarge};
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-size: ${p => p.theme.font.size.lg};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   display: flex;
   align-items: center;
   justify-content: center;
@@ -254,44 +308,51 @@ const StepNumber = styled('div')<{isActive: boolean}>`
   width: 34px;
   line-height: 34px;
   border-radius: 50%;
-  background: ${p => (p.isActive ? p.theme.purple300 : p.theme.gray100)};
-  color: ${p => (p.isActive ? p.theme.white : p.theme.subText)};
-  border: 4px solid ${p => p.theme.background};
+  background: ${p =>
+    p.isActive
+      ? p.theme.tokens.graphics.accent.vibrant
+      : p.theme.tokens.graphics.neutral.moderate};
+  color: ${p => p.theme.colors.white};
+  border: 4px solid ${p => p.theme.tokens.border.primary};
 `;
 
 const StepHeading = styled('h4')<{isActive: boolean}>`
   line-height: 34px;
   margin: 0;
-  font-weight: ${p => p.theme.fontWeightBold};
-  font-size: ${p => p.theme.fontSizeLarge};
-  color: ${p => (p.isActive ? p.theme.textColor : p.theme.subText)};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
+  font-size: ${p => p.theme.font.size.lg};
+  color: ${p =>
+    p.isActive ? p.theme.tokens.content.primary : p.theme.tokens.content.secondary};
+
+  position: relative;
+  border: none;
+  background: none;
+  border-radius: ${p => p.theme.radius.md};
 `;
 
 const StepDoneIcon = styled(IconCheckmark, {
   shouldForwardProp: prop => prop !== 'isActive',
 })<{isActive: boolean}>`
-  color: ${p => (p.isActive ? p.theme.successText : p.theme.subText)};
-  margin-left: ${space(1)};
+  color: ${p =>
+    p.isActive ? p.theme.tokens.content.success : p.theme.tokens.content.secondary};
+  margin-left: ${p => p.theme.space.md};
   vertical-align: middle;
 `;
 
 const StepOptionalLabel = styled('div')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
-  margin-top: -${space(0.75)};
-  margin-bottom: ${space(1)};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
+  margin-top: -${p => p.theme.space.sm};
+  margin-bottom: ${p => p.theme.space.md};
 `;
 
 const ChildrenWrapper = styled('div')<{isActive: boolean}>`
-  color: ${p => (p.isActive ? p.theme.textColor : p.theme.subText)};
+  color: ${p =>
+    p.isActive ? p.theme.tokens.content.primary : p.theme.tokens.content.secondary};
 
   p {
-    margin-bottom: ${space(1)};
+    margin-bottom: ${p => p.theme.space.md};
   }
-`;
-
-const StepDetails = styled('div')`
-  overflow: hidden;
 `;
 
 GuidedSteps.Step = Step;

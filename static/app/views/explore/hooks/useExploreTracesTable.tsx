@@ -1,39 +1,43 @@
-import {useMemo} from 'react';
+import type {UseQueryResult} from '@tanstack/react-query';
 
-import {decodeScalar} from 'sentry/utils/queryString';
-import {useLocation} from 'sentry/utils/useLocation';
-import {useExploreDataset} from 'sentry/views/explore/contexts/pageParamsContext';
-import {useTraces} from 'sentry/views/explore/hooks/useTraces';
+import type {CaseInsensitive} from 'sentry/components/searchQueryBuilder/hooks';
+import type {ApiResponse} from 'sentry/utils/api/apiFetch';
+import type {QueryError} from 'sentry/utils/discover/genericDiscoverQuery';
+import {useQueryParamsCursor} from 'sentry/views/explore/queryParams/context';
+
+import {type TraceResults, useTracesApiOptions} from './useTraces';
 
 interface UseExploreTracesTableOptions {
-  enabled: boolean;
   limit: number;
   query: string;
+  queryExtras?: {
+    caseInsensitive?: CaseInsensitive;
+    logQuery?: string[];
+    metricQuery?: string[];
+    spanQuery?: string[];
+  };
 }
 
-export interface TracesTableResult {
-  result: ReturnType<typeof useTraces>;
-}
+export type TracesTableResult = {
+  error: QueryError | null;
+  result: UseQueryResult<ApiResponse<TraceResults>>;
+};
 
-export function useExploreTracesTable({
-  enabled,
+export function useExploreTracesTableApiOptions({
   limit,
   query,
-}: UseExploreTracesTableOptions): TracesTableResult {
-  const location = useLocation();
-  const cursor = decodeScalar(location.query.cursor);
-  const dataset = useExploreDataset();
+  queryExtras,
+}: UseExploreTracesTableOptions) {
+  const cursor = useQueryParamsCursor() || undefined;
 
-  const result = useTraces({
-    enabled,
-    dataset,
+  return useTracesApiOptions({
     query,
     limit,
     sort: '-timestamp',
     cursor,
+    caseInsensitive: queryExtras?.caseInsensitive,
+    logQuery: queryExtras?.logQuery,
+    metricQuery: queryExtras?.metricQuery,
+    spanQuery: queryExtras?.spanQuery,
   });
-
-  return useMemo(() => {
-    return {result};
-  }, [result]);
 }

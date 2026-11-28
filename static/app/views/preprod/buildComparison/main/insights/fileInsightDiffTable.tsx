@@ -1,0 +1,201 @@
+import {Fragment, useEffect, useState} from 'react';
+import {IconChevron} from '@sentry/icons/chevron';
+
+import {Tag} from '@sentry/scraps/badge';
+import {Button, ButtonBar} from '@sentry/scraps/button';
+import {CopyToClipboardButton} from '@sentry/scraps/clipboard';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {TextOverflow} from 'sentry/components/textOverflow';
+import {t} from 'sentry/locale';
+import {
+  DiffTableChangeAmountCell,
+  DiffTableHeader,
+  DiffTableWithColumns,
+  getDiffChangeElements,
+  ITEMS_PER_PAGE,
+  type DiffTableSort,
+} from 'sentry/views/preprod/buildComparison/main/diffTable';
+import type {DiffItem, DiffType} from 'sentry/views/preprod/types/appSizeTypes';
+import {formattedSizeDiff} from 'sentry/views/preprod/utils/labelUtils';
+
+const tableHeaders = [
+  {key: 'type', label: t('Status'), width: '150px'},
+  {key: 'path', label: t('Affected Files'), width: 'minmax(200px, 3fr)'},
+  {key: 'size_diff', label: t('Potential Savings'), width: '180px'},
+];
+
+interface FileInsightItemDiffTableProps {
+  fileDiffItems: DiffItem[];
+}
+
+// This table is very similar  to FileInsightItemDiffTable, but shows only files. Should remain separate.
+export function FileInsightItemDiffTable({fileDiffItems}: FileInsightItemDiffTableProps) {
+  const [sort, setSort] = useState<DiffTableSort>({field: 'size_diff', kind: 'desc'});
+
+  const [currentPage, setCurrentPage] = useState(0);
+
+  const sortedDiffItems = fileDiffItems.toSorted((a: DiffItem, b: DiffItem) => {
+    const {field, kind} = sort;
+
+    let aValue: number | string = '';
+    let bValue: number | string = '';
+
+    switch (field) {
+      case 'type': {
+        // Sort by type: added < modified < removed
+        const order: Record<DiffType, number> = {
+          added: 0,
+          increased: 1,
+          decreased: 2,
+          removed: 3,
+        };
+        aValue = order[a.type];
+        bValue = order[b.type];
+        break;
+      }
+      case 'path':
+        aValue = a.path || '';
+        bValue = b.path || '';
+        break;
+      case 'size_diff':
+        aValue = Math.abs(a.size_diff ?? 0);
+        bValue = Math.abs(b.size_diff ?? 0);
+        break;
+      default:
+        throw new Error(`Invalid field: ${field}`);
+    }
+
+    if (aValue < bValue) {
+      return kind === 'asc' ? -1 : 1;
+    }
+    if (aValue > bValue) {
+      return kind === 'asc' ? 1 : -1;
+    }
+    return 0;
+  });
+
+  const totalPages = Math.ceil(sortedDiffItems.length / ITEMS_PER_PAGE);
+  const lastPageIndex = Math.max(totalPages - 1, 0);
+  const safeCurrentPage = Math.min(currentPage, lastPageIndex);
+  const startIndex = safeCurrentPage * ITEMS_PER_PAGE;
+  const currentDiffItems = sortedDiffItems.slice(startIndex, startIndex + ITEMS_PER_PAGE);
+  const showPagination = totalPages > 1;
+
+  useEffect(() => {
+    if (safeCurrentPage !== currentPage) {
+      // oxlint-disable-next-line react/set-state-in-effect
+      setCurrentPage(safeCurrentPage);
+    }
+  }, [currentPage, safeCurrentPage]);
+
+  useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect
+    setCurrentPage(0);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
+  }, [sort.field, sort.kind, fileDiffItems.length]);
+
+  const handlePageChange = (newPage: number) => {
+    const clampedPage = Math.max(0, Math.min(newPage, lastPageIndex));
+    setCurrentPage(clampedPage);
+  };
+
+  let rowIndex = 0;
+  return (
+    <Stack gap="md">
+      <DiffTableWithColumns
+        columns={tableHeaders}
+        header={<DiffTableHeader headers={tableHeaders} onSort={setSort} sort={sort} />}
+      >
+        {sortedDiffItems.length === 0 && (
+          <SimpleTable.Empty>
+            <Stack gap="lg" align="center" justify="center">
+              <Text size="lg" variant="muted" bold>
+                {t('No results found')}
+              </Text>
+            </Stack>
+          </SimpleTable.Empty>
+        )}
+        {currentDiffItems.map(fileDiffItem => {
+          // oxlint-disable-next-line react/immutability
+          rowIndex++;
+          const fileDiffItemChange = getDiffChangeElements(fileDiffItem);
+
+          const actualDiff =
+            fileDiffItem.size_diff === 0
+              ? (fileDiffItem.head_size ?? 0) - (fileDiffItem.base_size ?? 0)
+              : fileDiffItem.size_diff;
+          const changeAmount = formattedSizeDiff(actualDiff);
+
+          return (
+            <Fragment key={rowIndex}>
+              <SimpleTable.Row key={rowIndex}>
+                <SimpleTable.RowCell>
+                  <Tag icon={fileDiffItemChange.icon} variant={fileDiffItemChange.type}>
+                    {fileDiffItemChange.label}
+                  </Tag>
+                </SimpleTable.RowCell>
+                <SimpleTable.RowCell justify="start" style={{minWidth: 0}}>
+                  <Tooltip
+                    title={
+                      fileDiffItem.path ? (
+                        <Flex align="start" gap="xs">
+                          <Text monospace>{fileDiffItem.path}</Text>
+                          <CopyToClipboardButton
+                            variant="transparent"
+                            size="zero"
+                            text={fileDiffItem.path}
+                            style={{flexShrink: 0}}
+                            aria-label={t('Copy path to clipboard')}
+                          />
+                        </Flex>
+                      ) : null
+                    }
+                    disabled={!fileDiffItem.path}
+                    maxWidth={420}
+                  >
+                    <TextOverflow
+                      ellipsisDirection="right"
+                      style={{display: 'block', width: '100%'}}
+                    >
+                      {fileDiffItem.path ?? ''}
+                    </TextOverflow>
+                  </Tooltip>
+                </SimpleTable.RowCell>
+                <DiffTableChangeAmountCell changeType={fileDiffItem.type}>
+                  {changeAmount}
+                </DiffTableChangeAmountCell>
+              </SimpleTable.Row>
+            </Fragment>
+          );
+        })}
+      </DiffTableWithColumns>
+      {showPagination && (
+        <Flex align="center" justify="end" gap="md" padding="md">
+          <Text size="sm" variant="muted">
+            {t('Page %s of %s', safeCurrentPage + 1, totalPages)}
+          </Text>
+          <ButtonBar>
+            <Button
+              size="xs"
+              icon={<IconChevron direction="left" />}
+              aria-label={t('Previous')}
+              onClick={() => handlePageChange(safeCurrentPage - 1)}
+              disabled={safeCurrentPage === 0}
+            />
+            <Button
+              size="xs"
+              icon={<IconChevron direction="right" />}
+              aria-label={t('Next')}
+              onClick={() => handlePageChange(safeCurrentPage + 1)}
+              disabled={safeCurrentPage >= lastPageIndex}
+            />
+          </ButtonBar>
+        </Flex>
+      )}
+    </Stack>
+  );
+}

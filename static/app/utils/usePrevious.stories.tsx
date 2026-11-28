@@ -1,10 +1,11 @@
 import {Fragment, useState} from 'react';
 
-import StructuredEventData from 'sentry/components/structuredEventData';
-import storyBook from 'sentry/stories/storyBook';
-import usePrevious from 'sentry/utils/usePrevious';
+import {StructuredEventData} from 'sentry/components/structuredEventData';
+import * as Storybook from 'sentry/stories';
 
-export default storyBook('usePrevious', story => {
+import {usePrevious} from './usePrevious';
+
+export default Storybook.story('usePrevious', story => {
   story('Default', () => {
     const [count, setCount] = useState(0);
     const prevCount = usePrevious(count);

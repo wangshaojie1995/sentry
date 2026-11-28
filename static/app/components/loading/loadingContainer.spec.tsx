@@ -1,10 +1,10 @@
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import type {LoadingContainerProps} from 'sentry/components/loading/loadingContainer';
-import LoadingContainer from 'sentry/components/loading/loadingContainer';
+import type {LoadingContainerProps} from './loadingContainer';
+import {LoadingContainer} from './loadingContainer';
 
-function renderComponent(props: LoadingContainerProps = {}) {
-  return render(
+function ExampleLoadingContainer(props: LoadingContainerProps) {
+  return (
     <LoadingContainer {...props}>
       <div>hello!</div>
     </LoadingContainer>
@@ -12,14 +12,14 @@ function renderComponent(props: LoadingContainerProps = {}) {
 }
 
 describe('LoadingContainer', () => {
-  it('handles normal state', function () {
-    renderComponent();
+  it('handles normal state', () => {
+    render(<ExampleLoadingContainer />);
     expect(screen.getByText('hello!')).toBeInTheDocument();
     expect(() => screen.getByTestId('loading-indicator')).toThrow();
   });
 
-  it('handles loading state', function () {
-    const {rerender} = renderComponent({isLoading: true});
+  it('handles loading state', () => {
+    const {rerender} = render(<ExampleLoadingContainer isLoading />);
     expect(screen.getByText('hello!')).toBeInTheDocument();
     expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
     rerender(<LoadingContainer isLoading />);
@@ -27,8 +27,8 @@ describe('LoadingContainer', () => {
     expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
   });
 
-  it('handles reloading state', function () {
-    const {rerender} = renderComponent({isReloading: true});
+  it('handles reloading state', () => {
+    const {rerender} = render(<ExampleLoadingContainer isReloading />);
     expect(screen.getByText('hello!')).toBeInTheDocument();
     expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
     rerender(<LoadingContainer isReloading />);

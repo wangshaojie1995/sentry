@@ -1,13 +1,12 @@
-import type {ColorChannels} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
-import {Rect} from 'sentry/utils/profiling/speedscope';
-import type {ProfilingFormatterUnit} from 'sentry/utils/profiling/units/units';
-
 import {colorComponentsToRGBA} from './colors/utils';
+import type {ColorChannels} from './flamegraph/flamegraphTheme';
+import type {ProfilingFormatterUnit} from './units/units';
 import {
   assertValidProfilingUnit,
   makeFormatter,
   makeTimelineFormatter,
 } from './units/units';
+import {Rect} from './speedscope';
 
 interface Series {
   fillColor: string;
@@ -49,16 +48,10 @@ export class FlamegraphChart {
   timelineFormatter: (value: number) => string;
   series: Series[];
   status: 'no metrics' | 'empty metrics' | 'insufficient data' | 'ok' = 'no metrics';
-  domains: {
-    x: [number, number];
-    y: [number, number];
-  } = {
-    x: [0, 0],
-    y: [0, 0],
-  };
+  domains: {x: [number, number]; y: [number, number]} = {x: [0, 0], y: [0, 0]};
 
   static MIN_RENDERABLE_POINTS = 2;
-  static Empty = new FlamegraphChart(Rect.Empty(), [], [[0, 0, 0, 0]]);
+  static Empty = new FlamegraphChart(Rect.empty(), [], [[0, 0, 0, 0]]);
 
   constructor(
     configSpace: Rect,
@@ -69,12 +62,12 @@ export class FlamegraphChart {
     this.series = new Array<Series>();
     this.timelineFormatter = makeTimelineFormatter(options.timelineUnit ?? 'nanoseconds');
 
-    if (!measurements || !measurements.length) {
+    if (!measurements?.length) {
       this.formatter = makeFormatter('percent');
       this.tooltipFormatter = makeFormatter('percent');
       this.unit = 'percent';
       this.configSpace = configSpace.clone();
-      this.status = !measurements ? 'no metrics' : 'empty metrics';
+      this.status = measurements ? 'empty metrics' : 'no metrics';
       return;
     }
 
@@ -95,7 +88,8 @@ export class FlamegraphChart {
         name: measurement.name,
         lineColor: colorComponentsToRGBA(colors[j]!),
         fillColor: colorComponentsToRGBA(colors[j]!),
-        points: new Array(measurement?.values?.length ?? 0).fill(0),
+        // @ts-expect-error -- TODO: Figure out how to resolve this types mismatch?
+        points: Array.from({length: measurement?.values?.length ?? 0}).fill(0),
       };
 
       if (

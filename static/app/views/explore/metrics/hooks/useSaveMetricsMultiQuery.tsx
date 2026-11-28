@@ -1,0 +1,113 @@
+import {useMemo} from 'react';
+import * as Sentry from '@sentry/react';
+import {useMutation} from '@tanstack/react-query';
+import {useQueryStates} from 'nuqs';
+
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {defined} from 'sentry/utils/defined';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {encodeSort} from 'sentry/utils/queryString';
+import {useChartInterval} from 'sentry/utils/useChartInterval';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {
+  useInvalidateSavedQueries,
+  useInvalidateSavedQuery,
+} from 'sentry/views/explore/hooks/useGetSavedQueries';
+import {useMultiMetricsQueryParams} from 'sentry/views/explore/metrics/multiMetricsQueryParams';
+import {serializeAggregateFields} from 'sentry/views/explore/queryParams/aggregateField';
+import {parseAsScalar} from 'sentry/views/explore/queryParams/parsers';
+import {
+  isVisualize,
+  isVisualizeFunction,
+} from 'sentry/views/explore/queryParams/visualize';
+
+const METRICS_DATASET = 'metrics';
+
+export function useSaveMetricsMultiQuery() {
+  const [savedQueryParams] = useQueryStates({id: parseAsScalar, title: parseAsScalar});
+  const id = savedQueryParams.id ?? undefined;
+  const title = savedQueryParams.title ?? undefined;
+
+  const metricQueries = useMultiMetricsQueryParams();
+
+  const {selection} = usePageFilters();
+  const {datetime, projects, environments} = selection;
+  const {start, end, period} = datetime;
+  const [interval] = useChartInterval();
+
+  const organization = useOrganization();
+  const invalidateSavedQueries = useInvalidateSavedQueries();
+  const invalidateSavedQuery = useInvalidateSavedQuery(id);
+
+  const data = useMemo(() => {
+    return {
+      name: title,
+      isMultiQuery: true,
+      dataset: METRICS_DATASET,
+      start,
+      end,
+      statsPeriod: period,
+      interval,
+      projects,
+      environment: environments,
+      query: metricQueries
+        .map(metricQuery => {
+          const visualize = metricQuery.queryParams.aggregateFields.find(isVisualize);
+
+          if (!defined(visualize) || !visualize) {
+            Sentry.captureException(new Error('No visualize found for metric query'));
+            return null;
+          }
+
+          return {
+            aggregateField: serializeAggregateFields(
+              metricQuery.queryParams.aggregateFields
+            ),
+            ...(isVisualizeFunction(visualize) ? {metric: metricQuery.metric} : {}),
+            fields: metricQuery.queryParams.fields,
+            orderby: metricQuery.queryParams.sortBys[0]
+              ? encodeSort(metricQuery.queryParams.sortBys[0])
+              : undefined,
+            aggregateOrderby: metricQuery.queryParams.aggregateSortBys[0]
+              ? encodeSort(metricQuery.queryParams.aggregateSortBys[0])
+              : undefined,
+            query: metricQuery.queryParams.query ?? '',
+            mode: metricQuery.queryParams.mode,
+          };
+        })
+        .filter(defined),
+    };
+  }, [title, start, end, period, interval, projects, environments, metricQueries]);
+
+  const {mutateAsync: saveQuery} = useMutation({
+    mutationFn: ({name, starred = true}: {name: string; starred?: boolean}) =>
+      fetchMutation<{id: string}>({
+        url: getApiUrl('/organizations/$organizationIdOrSlug/explore/saved/', {
+          path: {organizationIdOrSlug: organization.slug},
+        }),
+        method: 'POST',
+        data: {...data, name, starred},
+      }),
+    onSuccess: () => {
+      invalidateSavedQueries();
+    },
+  });
+
+  const {mutateAsync: updateQuery} = useMutation({
+    mutationFn: () =>
+      fetchMutation<{id: string}>({
+        url: getApiUrl('/organizations/$organizationIdOrSlug/explore/saved/$id/', {
+          path: {organizationIdOrSlug: organization.slug, id: String(id)},
+        }),
+        method: 'PUT',
+        data,
+      }),
+    onSuccess: () => {
+      invalidateSavedQueries();
+      invalidateSavedQuery();
+    },
+  });
+
+  return {saveQuery, updateQuery};
+}

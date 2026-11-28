@@ -6,17 +6,14 @@ from typing import Union
 
 import sentry_sdk
 from django.conf import settings
+from sentry_sdk import traces
+from sentry_sdk.scope import Scope
 
 from sentry import options
 from sentry.processing.backpressure.health import UnhealthyReasons, record_consumer_health
 
 # from sentry import options
-from sentry.processing.backpressure.memory import (
-    Cluster,
-    ServiceMemory,
-    iter_cluster_memory_usage,
-    query_rabbitmq_memory_usage,
-)
+from sentry.processing.backpressure.memory import Cluster, ServiceMemory, iter_cluster_memory_usage
 from sentry.processing.backpressure.topology import ProcessingServices
 from sentry.utils import redis
 
@@ -28,12 +25,7 @@ class Redis:
     cluster: Cluster
 
 
-@dataclass
-class RabbitMq:
-    servers: list[str]
-
-
-Service = Union[Redis, RabbitMq, None]
+Service = Union[Redis, None]
 
 
 def check_service_memory(service: Service) -> Generator[ServiceMemory]:
@@ -45,10 +37,6 @@ def check_service_memory(service: Service) -> Generator[ServiceMemory]:
     if isinstance(service, Redis):
         yield from iter_cluster_memory_usage(service.cluster)
 
-    elif isinstance(service, RabbitMq):
-        for server in service.servers:
-            yield query_rabbitmq_memory_usage(server)
-
 
 def load_service_definitions() -> dict[str, Service]:
     services: dict[str, Service] = {}
@@ -57,14 +45,11 @@ def load_service_definitions() -> dict[str, Service]:
             _is_cluster, cluster, _config = redis.get_dynamic_cluster_from_options(
                 setting=f"SENTRY_PROCESSING_SERVICES[{name}]",
                 config={"cluster": cluster_id},
+                decode_responses=True,
             )
             services[name] = Redis(cluster)
-
-        elif rabbitmq_urls := definition.get("rabbitmq"):
-            services[name] = RabbitMq(rabbitmq_urls)
-
         else:
-            services[name] = None
+            logger.error("Unknown service: %s", name)
 
     return services
 
@@ -128,7 +113,19 @@ def start_service_monitoring() -> None:
             time.sleep(options.get("backpressure.monitoring.interval"))
             continue
 
-        with sentry_sdk.start_transaction(name="backpressure.monitoring", sampled=True):
+        traces.new_trace()
+        propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+        prev_sampling_context = propagation_context.custom_sampling_context
+        Scope.set_custom_sampling_context({"sample_rate": 1.0})
+        try:
+            span = traces.start_span(
+                name="backpressure.monitoring",
+                parent_span=None,
+            )
+        finally:
+            propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+            propagation_context.custom_sampling_context = prev_sampling_context
+        with span:
             # first, check each base service and record its health
             unhealthy_services = check_service_health(services)
 

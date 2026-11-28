@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, MutableMapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from sentry import options
 from sentry.constants import ObjectStatus
 from sentry.integrations.base import IntegrationInstallation
 from sentry.integrations.services.integration import integration_service
+from sentry.integrations.services.integration.model import RpcIntegration
+from sentry.integrations.source_code_management.repository_reconciliation import RepositoryConfig
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.models.organization import Organization
 from sentry.models.pullrequest import PullRequest
 from sentry.models.repository import Repository
@@ -13,12 +18,19 @@ from sentry.organizations.services.organization.model import RpcOrganization
 from sentry.plugins.providers import IntegrationRepositoryProvider
 from sentry.shared_integrations.exceptions import ApiError, IntegrationError
 
+if TYPE_CHECKING:
+    from sentry.integrations.github.integration import GitHubIntegration  # NOQA
+
 WEBHOOK_EVENTS = ["push", "pull_request"]
+MAX_COMPARE_COMMITS_OPTION_KEY = "github-app.fetch-commits.max-compare-commits"
+logger = logging.getLogger(__name__)
 
 
-class GitHubRepositoryProvider(IntegrationRepositoryProvider):
+class GitHubRepositoryProvider(IntegrationRepositoryProvider["GitHubIntegration"]):
     name = "GitHub"
-    repo_provider = "github"
+    repo_provider = IntegrationProviderSlug.GITHUB.value
+
+    can_transfer_repositories = True
 
     def _validate_repo(self, client: Any, installation: IntegrationInstallation, repo: str) -> Any:
         try:
@@ -39,40 +51,31 @@ class GitHubRepositoryProvider(IntegrationRepositoryProvider):
 
     def get_repository_data(
         self, organization: Organization, config: MutableMapping[str, Any]
-    ) -> Mapping[str, Any]:
+    ) -> MutableMapping[str, Any]:
         installation = self.get_installation(config.get("installation"), organization.id)
         client = installation.get_client()
 
         repo = self._validate_repo(client, installation, config["identifier"])
-        config["external_id"] = str(repo["id"])
+        config["external_id"] = installation.get_repo_external_id(repo)
         config["integration_id"] = installation.model.id
 
         return config
 
+    def build_repository_url(self, integration: RpcIntegration | None, identifier: str) -> str:
+        return f"https://github.com/{identifier}"
+
     def build_repository_config(
         self, organization: RpcOrganization, data: Mapping[str, Any]
-    ) -> Mapping[str, Any]:
+    ) -> RepositoryConfig:
         return {
             "name": data["identifier"],
             "external_id": data["external_id"],
-            "url": "https://github.com/{}".format(data["identifier"]),
+            "url": self.build_repository_url(None, data["identifier"]),
             "config": {"name": data["identifier"]},
             "integration_id": data["integration_id"],
         }
 
-    def compare_commits(
-        self, repo: Repository, start_sha: str | None, end_sha: str
-    ) -> Sequence[Mapping[str, Any]]:
-        def eval_commits(client: Any) -> Sequence[Mapping[str, Any]]:
-            # use config name because that is kept in sync via webhooks
-            name = repo.config["name"]
-            if start_sha is None:
-                res = client.get_last_commits(name, end_sha)
-                return self._format_commits(client, name, res[:20])
-            else:
-                res = client.compare_commits(name, start_sha, end_sha)
-                return self._format_commits(client, name, res["commits"])
-
+    def _get_installation_and_client(self, repo: Repository) -> tuple[IntegrationInstallation, Any]:
         integration_id = repo.integration_id
         if integration_id is None:
             raise NotImplementedError("GitHub apps requires an integration id to fetch commits")
@@ -85,12 +88,59 @@ class GitHubRepositoryProvider(IntegrationRepositoryProvider):
             )
 
         installation = integration.get_installation(organization_id=repo.organization_id)
-        client = installation.get_client()
+        return installation, installation.get_client()
+
+    def fetch_recent_commits(
+        self, repo: Repository, end_sha: str, *, actor: Any | None = None
+    ) -> Sequence[Mapping[str, Any]]:
+        installation, client = self._get_installation_and_client(repo)
+        # use config name because that is kept in sync via webhooks
+        name = repo.config["name"]
 
         try:
-            return eval_commits(client)
+            commits = client.get_last_commits(name, end_sha, per_page=20)
+            return self._format_commits(client, name, commits)
         except Exception as e:
             installation.raise_error(e)
+
+    def fetch_commits_for_compare_range(
+        self,
+        repo: Repository,
+        start_sha: str,
+        end_sha: str,
+        *,
+        actor: Any | None = None,
+    ) -> Sequence[Mapping[str, Any]]:
+        installation, client = self._get_installation_and_client(repo)
+        # use config name because that is kept in sync via webhooks
+        name = repo.config["name"]
+
+        try:
+            commits = client.compare_commits(name, start_sha, end_sha)
+            max_compare_commits = options.get(MAX_COMPARE_COMMITS_OPTION_KEY)
+            if max_compare_commits and len(commits) > max_compare_commits:
+                logger.info(
+                    "fetch_commits.truncated",
+                    extra={
+                        "organization_id": repo.organization_id,
+                        "repository": repo.name,
+                        "start_sha": start_sha,
+                        "end_sha": end_sha,
+                        "original_count": len(commits),
+                        "truncated_count": max_compare_commits,
+                    },
+                )
+                commits = commits[-max_compare_commits:]
+            return self._format_commits(client, name, commits)
+        except Exception as e:
+            installation.raise_error(e)
+
+    def compare_commits(
+        self, repo: Repository, start_sha: str | None, end_sha: str
+    ) -> Sequence[Mapping[str, Any]]:
+        if start_sha is None:
+            return self.fetch_recent_commits(repo, end_sha)
+        return self.fetch_commits_for_compare_range(repo, start_sha, end_sha)
 
     def _format_commits(
         self,

@@ -10,7 +10,6 @@ from sentry.backup.dependencies import ImportKind, PrimaryKeyMap, get_model_name
 from sentry.backup.helpers import ImportFlags
 from sentry.backup.scopes import ImportScope, RelocationScope
 from sentry.db.models import FlexibleForeignKey, Model, control_silo_model, sane_repr
-from sentry.db.models.fields import PickledObjectField
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
 from sentry.db.models.manager.option import OptionManager
 
@@ -60,7 +59,7 @@ class UserOptionManager(OptionManager["UserOption"]):
         """
         This isn't implemented for user-organization scoped options yet, because it hasn't been needed.
         """
-        self.filter(user=user, project=project, key=key).delete()
+        self.filter(user=user, project_id=project.id, key=key).delete()
 
         if not hasattr(self, "_metadata"):
             return
@@ -110,7 +109,7 @@ class UserOptionManager(OptionManager["UserOption"]):
         if organization and project:
             raise NotImplementedError(option_scope_error)
 
-        uid = user.id if user and not isinstance(user, int) else user
+        uid = user if isinstance(user, int) else user.id
         metakey = self._make_key(user, project=project, organization=organization)
         project_id: int | None = project.id if isinstance(project, Model) else project
         organization_id: int | None = (
@@ -163,7 +162,7 @@ class UserOption(Model):
         - unused
      - issues:defaults:jira_server
         - unused
-    - prefers_issue_details_streamlined_ui
+     - prefers_issue_details_streamlined_ui
         - Whether the user prefers the new issue details experience (boolean)
      - language
         - which language to display the app in
@@ -178,7 +177,7 @@ class UserOption(Model):
      - self_notifications
         - "Notify Me About My Own Activity"
      - stacktrace_order
-        - default, most recent first, most recent last
+        - default, most recent first, most recent last (see `StacktraceOrder` enum)
      - subscribe_by_default
         - "Only On Issues I Subscribe To", "Only On Deploys With My Commits"
      - subscribe_notes
@@ -187,6 +186,8 @@ class UserOption(Model):
         - user's timezone to display timestamps
      - theme
         - dark, light, or default
+     - theme_variant_dark
+        - palette used in dark mode; see `THEME_VARIANT_DARK_CHOICES`
      - twilio:alert
         - unused
      - workflow_notifications
@@ -199,7 +200,7 @@ class UserOption(Model):
     project_id = HybridCloudForeignKey("sentry.Project", null=True, on_delete="CASCADE")
     organization_id = HybridCloudForeignKey("sentry.Organization", null=True, on_delete="CASCADE")
     key = models.CharField(max_length=64)
-    value = PickledObjectField()
+    value = models.JSONField(null=True)
 
     objects: ClassVar[UserOptionManager] = UserOptionManager()
 
@@ -211,7 +212,7 @@ class UserOption(Model):
     __repr__ = sane_repr("user_id", "project_id", "organization_id", "key", "value")
 
     @classmethod
-    def get_relocation_ordinal_fields(self, json_model: Any) -> list[str] | None:
+    def get_relocation_ordinal_fields(cls, json_model: Any) -> list[str] | None:
         # "global" user options (those with no organization and/or project scope) get a custom
         # ordinal; non-global ones use the default ordering.
         org_id = json_model["fields"].get("organization_id", None)
@@ -257,7 +258,7 @@ class UserOption(Model):
         if self.organization_id is None and self.project_id is None:
             colliding_global_user_option = self.objects.filter(
                 user=self.user, key=self.key, organization_id__isnull=True, project_id__isnull=True
-            ).first()
+            ).first()  # noqa: S035
             if colliding_global_user_option is not None:
                 return None
 

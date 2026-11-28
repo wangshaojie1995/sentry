@@ -46,7 +46,7 @@ export function getPeriod(
     if (!shouldDoublePeriod) {
       return {statsPeriod: period};
     }
-    const [, periodNumber, periodLength] = period.match(/([0-9]+)([mhdw])/)!;
+    const [, periodNumber, periodLength] = period.match(/(\d+)([mhdw])/)!;
 
     return {statsPeriod: `${parseInt(periodNumber!, 10) * 2}${periodLength}`};
   }
@@ -65,14 +65,8 @@ export function getPeriod(
     const previousPeriodStart = moment(start).subtract(diff);
 
     // This is not as accurate as having 2 start/end objs
-    return {
-      start: getUtcDateString(previousPeriodStart),
-      end: formattedEnd,
-    };
+    return {start: getUtcDateString(previousPeriodStart), end: formattedEnd};
   }
 
-  return {
-    start: formattedStart,
-    end: formattedEnd,
-  };
+  return {start: formattedStart, end: formattedEnd};
 }

@@ -1,52 +1,28 @@
-import {Fragment} from 'react';
-import styled from '@emotion/styled';
-
 import zeroInboxIssuesImg from 'sentry-images/spot/zero-inbox-issues.svg';
 
-import {space} from 'sentry/styles/space';
+import {Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
 
 function Message({title, subtitle}: {subtitle: React.ReactNode; title: React.ReactNode}) {
   return (
-    <Fragment>
-      <EmptyMessage>{title}</EmptyMessage>
-      <p>{subtitle}</p>
-    </Fragment>
+    <Stack gap="xs">
+      <Text bold size={{zero: 'md', sm: 'xl'}} align="center" variant="muted">
+        {title}
+      </Text>
+      <Text as="p" size="md" align="center" variant="muted">
+        {subtitle}
+      </Text>
+    </Stack>
   );
 }
 
-type Props = {
-  subtitle: React.ReactNode;
-  title: React.ReactNode;
-};
+type Props = {subtitle: React.ReactNode; title: React.ReactNode};
 
-function NoUnresolvedIssues({title, subtitle}: Props) {
+export function NoUnresolvedIssues({title, subtitle}: Props) {
   return (
-    <Wrapper>
+    <Stack align="center" padding="3xl">
       <img src={zeroInboxIssuesImg} alt="No issues found spot illustration" />
       <Message title={title} subtitle={subtitle} />
-    </Wrapper>
+    </Stack>
   );
 }
-
-const Wrapper = styled('div')`
-  display: flex;
-  padding: ${space(4)} ${space(4)};
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  color: ${p => p.theme.subText};
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    font-size: ${p => p.theme.fontSizeMedium};
-  }
-`;
-
-const EmptyMessage = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
-
-  @media (min-width: ${p => p.theme.breakpoints.small}) {
-    font-size: ${p => p.theme.fontSizeExtraLarge};
-  }
-`;
-
-export default NoUnresolvedIssues;

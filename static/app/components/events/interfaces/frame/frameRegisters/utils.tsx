@@ -1,3 +1,5 @@
+import type {StacktraceType} from 'sentry/types/stacktrace';
+
 import {
   REGISTERS_ARM,
   REGISTERS_ARM64,
@@ -8,54 +10,86 @@ import {
 } from './registers';
 
 function getRegisterMap(deviceArch: string) {
-  if (deviceArch.startsWith('x86_64')) {
+  const normalizedDeviceArch = deviceArch.trim().toLowerCase();
+
+  if (
+    normalizedDeviceArch.startsWith('x86_64') ||
+    normalizedDeviceArch.startsWith('amd64')
+  ) {
     return REGISTERS_X86_64;
   }
 
-  if (deviceArch.startsWith('x86')) {
+  if (
+    normalizedDeviceArch.startsWith('x86') ||
+    normalizedDeviceArch.startsWith('i386') ||
+    normalizedDeviceArch.startsWith('i686')
+  ) {
     return REGISTERS_X86;
   }
 
-  if (deviceArch.startsWith('arm64')) {
+  if (
+    normalizedDeviceArch.startsWith('arm64') ||
+    normalizedDeviceArch.startsWith('aarch64')
+  ) {
     return REGISTERS_ARM64;
   }
 
-  if (deviceArch.startsWith('arm')) {
+  if (normalizedDeviceArch.startsWith('arm')) {
     return REGISTERS_ARM;
   }
 
-  if (deviceArch.startsWith('mips')) {
+  if (normalizedDeviceArch.startsWith('mips')) {
     return REGISTERS_MIPS;
   }
 
-  if (deviceArch.startsWith('ppc')) {
+  if (normalizedDeviceArch.startsWith('ppc')) {
     return REGISTERS_PPC;
   }
 
-  return undefined;
+  return;
+}
+
+function normalizeRegisterName(register: string) {
+  return register.startsWith('$') ? register.slice(1) : register;
 }
 
 function getRegisterIndex(register: string, registerMap: Record<string, number>) {
-  return registerMap[register[0] === '$' ? register.slice(1) : register] ?? -1;
+  return registerMap[normalizeRegisterName(register)];
+}
+
+function compareRegisterNames(a: string, b: string) {
+  return normalizeRegisterName(a).localeCompare(normalizeRegisterName(b), undefined, {
+    numeric: true,
+  });
 }
 
 export function getSortedRegisters(
-  registers: Record<string, string | null>,
-  deviceArch?: string
+  registers: NonNullable<StacktraceType['registers']>,
+  deviceArch: string | undefined
 ) {
   const entries = Object.entries(registers);
+  const registerMap = deviceArch ? getRegisterMap(deviceArch) : undefined;
 
-  if (!deviceArch) {
-    return entries;
-  }
+  return entries.sort((a, b) => {
+    if (registerMap) {
+      const indexA = getRegisterIndex(a[0], registerMap);
+      const indexB = getRegisterIndex(b[0], registerMap);
 
-  const registerMap = getRegisterMap(deviceArch);
+      // If both registers are in the map, sort by index
+      if (indexA !== undefined && indexB !== undefined) {
+        return indexA - indexB || compareRegisterNames(a[0], b[0]);
+      }
 
-  if (!registerMap) {
-    return entries;
-  }
+      // Mapped registers come before unmapped ones
+      if (indexA !== undefined) {
+        return -1;
+      }
+      if (indexB !== undefined) {
+        return 1;
+      }
+    }
 
-  return entries.sort(
-    (a, b) => getRegisterIndex(a[0], registerMap) - getRegisterIndex(b[0], registerMap)
-  );
+    // Fallback: natural sort (handles numeric suffixes correctly)
+    return compareRegisterNames(a[0], b[0]);
+  });
 }

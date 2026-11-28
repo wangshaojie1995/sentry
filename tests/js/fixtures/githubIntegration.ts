@@ -1,4 +1,4 @@
-import {GroupIntegration} from 'sentry/types/integrations';
+import type {GroupIntegration} from 'sentry/types/integrations';
 
 export function GitHubIntegrationFixture(
   params: Partial<GroupIntegration> = {}
@@ -13,17 +13,11 @@ export function GitHubIntegrationFixture(
       key: 'github',
       canAdd: true,
       features: [],
-      aspects: {
-        alerts: [
-          {
-            type: 'warning',
-            text: 'This is a an alert example',
-          },
-        ],
-      },
+      aspects: {alerts: [{variant: 'warning', text: 'This is a an alert example'}]},
       canDisable: false,
       slug: '',
     },
+    scopes: null,
     externalIssues: [],
     accountType: '',
     gracePeriodEnd: '',

@@ -1,139 +1,266 @@
 import type {MouseEvent} from 'react';
 import {Fragment, useMemo} from 'react';
-import styled from '@emotion/styled';
+import {useTheme} from '@emotion/react';
+import {IconCheckmark} from '@sentry/icons/checkmark';
+import {IconClock} from '@sentry/icons/clock';
+import {IconCopy} from '@sentry/icons/copy';
+import {IconEllipsis} from '@sentry/icons/ellipsis';
+import {IconFilter} from '@sentry/icons/filter';
+import {IconSubscribed} from '@sentry/icons/subscribed';
+import {IconUnsubscribed} from '@sentry/icons/unsubscribed';
+import {IconUpload} from '@sentry/icons/upload';
+import {useMutation, useQueryClient} from '@tanstack/react-query';
+import {parseAsString, useQueryStates} from 'nuqs';
+
+import {FeatureBadge} from '@sentry/scraps/badge';
+import {Button} from '@sentry/scraps/button';
+import {openConfirmModal} from '@sentry/scraps/confirm';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {Flex} from '@sentry/scraps/layout';
+import {useModal} from '@sentry/scraps/modal';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {toast} from '@sentry/scraps/toast';
 
 import {bulkDelete, bulkUpdate} from 'sentry/actionCreators/group';
-import {addLoadingMessage, clearIndicators} from 'sentry/actionCreators/indicator';
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {openModal, openReprocessEventModal} from 'sentry/actionCreators/modal';
-import Feature from 'sentry/components/acl/feature';
-import FeatureDisabled from 'sentry/components/acl/featureDisabled';
-import ArchiveActions, {getArchiveActions} from 'sentry/components/actions/archive';
-import ResolveActions from 'sentry/components/actions/resolve';
-import {renderArchiveReason} from 'sentry/components/archivedBox';
-import GuideAnchor from 'sentry/components/assistant/guideAnchor';
-import {Button, LinkButton} from 'sentry/components/button';
-import {Flex} from 'sentry/components/container/flex';
-import {DropdownMenu} from 'sentry/components/dropdownMenu';
-import {EnvironmentPageFilter} from 'sentry/components/organizations/environmentPageFilter';
-import {renderResolutionReason} from 'sentry/components/resolutionBox';
-import {
-  IconCheckmark,
-  IconEllipsis,
-  IconSubscribed,
-  IconUnsubscribed,
-} from 'sentry/icons';
+import {openReprocessEventModal} from 'sentry/actionCreators/modal';
+import {Feature} from 'sentry/components/acl/feature';
+import {FeatureDisabled} from 'sentry/components/acl/featureDisabled';
+import {ArchiveActions} from 'sentry/components/actions/archive';
+import {ResolveActions} from 'sentry/components/actions/resolve';
+import {CMDKAction} from 'sentry/components/commandPalette/ui/cmdk';
+import {CommandPaletteSlot} from 'sentry/components/commandPalette/ui/commandPaletteSlot';
+import ProjectBadge from 'sentry/components/idBadge/projectBadge';
 import {t} from 'sentry/locale';
-import GroupStore from 'sentry/stores/groupStore';
-import IssueListCacheStore from 'sentry/stores/IssueListCacheStore';
-import {space} from 'sentry/styles/space';
+import {IssueListCacheStore} from 'sentry/stores/IssueListCacheStore';
 import type {Event} from 'sentry/types/event';
-import type {Group, GroupStatusResolution, MarkReviewed} from 'sentry/types/group';
+import {EventOrGroupType} from 'sentry/types/event';
+import type {Group, GroupStatusResolution} from 'sentry/types/group';
 import {GroupStatus, GroupSubstatus} from 'sentry/types/group';
-import type {SavedQueryVersions} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import {stripAnsi} from 'sentry/utils/ansiEscapeCodes';
 import {getUtcDateString} from 'sentry/utils/dates';
-import EventView from 'sentry/utils/discover/eventView';
-import {DiscoverDatasets, SavedQueryDatasets} from 'sentry/utils/discover/types';
 import {displayReprocessEventAction} from 'sentry/utils/displayReprocessEventAction';
-import {getAnalyticsDataForGroup} from 'sentry/utils/events';
-import {uniqueId} from 'sentry/utils/guid';
+import {getAnalyticsDataForGroup, getMessage, getTitle} from 'sentry/utils/events';
+import {getStacktraceBody} from 'sentry/utils/getStacktraceBody';
 import {getConfigForIssueType} from 'sentry/utils/issueTypeConfig';
 import {getAnalyicsDataForProject} from 'sentry/utils/projects';
-import useApi from 'sentry/utils/useApi';
-import {useLocation} from 'sentry/utils/useLocation';
+import {useApi} from 'sentry/utils/useApi';
+import {copyToClipboard} from 'sentry/utils/useCopyToClipboard';
 import {useNavigate} from 'sentry/utils/useNavigate';
-import useOrganization from 'sentry/utils/useOrganization';
-import {hasDatasetSelector} from 'sentry/views/dashboards/utils';
-import {NewIssueExperienceButton} from 'sentry/views/issueDetails/actions/newIssueExperienceButton';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {isVersionInfoSemver} from 'sentry/views/explore/releases/utils';
+import {discardIssueMutationOptions} from 'sentry/views/issueDetails/discardIssueMutationOptions';
 import {Divider} from 'sentry/views/issueDetails/divider';
-import {useHasStreamlinedUI} from 'sentry/views/issueDetails/utils';
+import {
+  useAssessImpact,
+  useHasImpactAssessment,
+} from 'sentry/views/issueDetails/groupImpact';
+import {GroupPriorityCommandPaletteAction} from 'sentry/views/issueDetails/groupPriority';
+import {GroupHeaderAssigneeCommandPaletteAction} from 'sentry/views/issueDetails/header/assigneeSelector';
+import {groupQueryFilter} from 'sentry/views/issueDetails/useGroup';
+import {useProjectReleaseVersionIsSemver} from 'sentry/views/issueDetails/useProjectReleaseVersionIsSemver';
+import {
+  getGroupReprocessingStatus,
+  ReprocessingStatus,
+} from 'sentry/views/issueDetails/utils';
+import {getAddInboundFilterAvailability} from 'sentry/views/settings/project/projectFilters/addInboundFilterAvailability';
 
-import ShareIssueModal from './shareModal';
-import SubscribeAction from './subscribeAction';
+import {SeerCommandPaletteActions} from './seerCommandPaletteActions';
+import {ShareIssueModal} from './shareModal';
+import {StatusBanner} from './statusBanner';
+import {SubscribeAction} from './subscribeAction';
 
 type UpdateData =
   | {isBookmarked: boolean}
   | {isSubscribed: boolean}
-  | MarkReviewed
   | GroupStatusResolution;
 
 const isResolutionStatus = (data: UpdateData): data is GroupStatusResolution => {
   return (data as GroupStatusResolution).status !== undefined;
 };
 
+const getUpdateSuccessMessage = (group: Group, data: UpdateData) => {
+  if (isResolutionStatus(data)) {
+    switch (data.status) {
+      case GroupStatus.RESOLVED:
+        return t('Issue resolved');
+      case GroupStatus.IGNORED:
+        return t('Issue archived');
+      case GroupStatus.UNRESOLVED:
+        return group.status === GroupStatus.IGNORED
+          ? t('Issue unarchived')
+          : t('Issue marked unresolved');
+      default:
+        return;
+    }
+  }
+
+  return;
+};
+
 interface GroupActionsProps {
-  disabled: boolean;
   event: Event | null;
   group: Group;
   project: Project;
 }
 
-export function GroupActions({group, project, disabled, event}: GroupActionsProps) {
+interface GroupResolutionActionsProps extends GroupActionsProps {
+  disabled: boolean;
+  onUpdate: (data: GroupStatusResolution) => void;
+  variant?: 'primary' | 'secondary';
+}
+
+export function GroupResolutionActions({
+  disabled,
+  event,
+  group,
+  onUpdate,
+  project,
+  variant = 'primary',
+}: GroupResolutionActionsProps) {
+  const hasRelease = !!project.features?.includes('releases');
+  const eventReleaseVersion = event?.release?.versionInfo?.version;
+  const projectHasSemverRelease = useProjectReleaseVersionIsSemver({
+    version: project.latestRelease?.version,
+    enabled: !eventReleaseVersion,
+  });
+  const hasSemverReleaseFeature = eventReleaseVersion
+    ? isVersionInfoSemver(eventReleaseVersion)
+    : projectHasSemverRelease;
+  const config = useMemo(() => getConfigForIssueType(group, project), [group, project]);
+  const {resolve: resolveCap, resolveInRelease: resolveInReleaseCap} = config.actions;
+
+  if (group.status === GroupStatus.RESOLVED) {
+    return resolveCap.enabled ? (
+      <Button
+        size="sm"
+        disabled={disabled}
+        onClick={() =>
+          onUpdate({
+            status: GroupStatus.UNRESOLVED,
+            statusDetails: {},
+            substatus: GroupSubstatus.ONGOING,
+          })
+        }
+      >
+        {t('Unresolve')}
+      </Button>
+    ) : null;
+  }
+
+  if (group.status === GroupStatus.IGNORED) {
+    return (
+      <Button
+        size="sm"
+        disabled={disabled}
+        onClick={() =>
+          onUpdate({
+            status: GroupStatus.UNRESOLVED,
+            statusDetails: {},
+            substatus: GroupSubstatus.ONGOING,
+          })
+        }
+      >
+        {t('Unarchive')}
+      </Button>
+    );
+  }
+
+  if (!resolveCap.enabled) {
+    return null;
+  }
+
+  return (
+    <ResolveActions
+      disableResolveInRelease={!resolveInReleaseCap.enabled}
+      disabled={disabled}
+      disableDropdown={disabled}
+      hasRelease={hasRelease}
+      latestRelease={project.latestRelease}
+      hasSemverReleaseFeature={hasSemverReleaseFeature}
+      onUpdate={onUpdate}
+      project={project}
+      size="sm"
+      variant={variant}
+    />
+  );
+}
+
+// The modal and its form live with the project settings, so the issue page only
+// loads them once the action runs.
+async function openCustomFilterModalFromEvent(project: Project, event: Event) {
+  const {getFilterDraftFromEvent, openCustomFilterModal} =
+    await import('sentry/views/settings/project/projectFilters/customFilterModal');
+  openCustomFilterModal({
+    project,
+    initialValues: getFilterDraftFromEvent(event),
+    draftSource: 'event',
+  });
+}
+
+export function GroupActions({
+  group,
+  project,
+  event,
+  onUpdateSuccess,
+  resolveVariant = 'primary',
+}: GroupActionsProps & {
+  onUpdateSuccess?: () => void;
+  resolveVariant?: 'primary' | 'secondary';
+}) {
+  const disabled = [
+    ReprocessingStatus.REPROCESSING,
+    ReprocessingStatus.REPROCESSED_AND_HASNT_EVENT,
+  ].includes(getGroupReprocessingStatus(group));
+  const {openModal} = useModal();
+
+  const theme = useTheme();
   const api = useApi({persistInFlight: true});
   const organization = useOrganization();
   const navigate = useNavigate();
-  const location = useLocation();
-  const hasStreamlinedUI = useHasStreamlinedUI();
+  const [{alert_date, alert_rule_id, alert_type}] = useQueryStates({
+    alert_date: parseAsString,
+    alert_rule_id: parseAsString,
+    alert_type: parseAsString,
+  });
+  const queryClient = useQueryClient();
+  const {mutate: discardIssue} = useMutation(discardIssueMutationOptions({navigate}));
+  const {mutate: assessImpact, isPending: isAssessingImpact} = useAssessImpact(group);
+  const hasImpactAssessment = useHasImpactAssessment();
 
   const bookmarkKey = group.isBookmarked ? 'unbookmark' : 'bookmark';
   const bookmarkTitle = group.isBookmarked ? t('Remove bookmark') : t('Bookmark');
-  const hasRelease = !!project.features?.includes('releases');
   const isResolved = group.status === 'resolved';
-  const isAutoResolved =
-    group.status === 'resolved' ? group.statusDetails.autoResolved : undefined;
   const isIgnored = group.status === 'ignored';
-
   const hasDeleteAccess = organization.access.includes('event:admin');
 
   const config = useMemo(() => getConfigForIssueType(group, project), [group, project]);
+  const issueCommandLabel = useMemo(() => {
+    const title = stripAnsi(getTitle(group).title ?? '');
+    const message = stripAnsi(getMessage(group) ?? '');
+    return message && message !== title ? `${title}: ${message}` : title;
+  }, [group]);
+
+  const stacktraceBody = useMemo(() => {
+    if (!event) {
+      return '';
+    }
+    const result = getStacktraceBody({event});
+    return result && Array.isArray(result) ? result.join('\n\n') : '';
+  }, [event]);
 
   const {
     actions: {
       archiveUntilOccurrence: archiveUntilOccurrenceCap,
       delete: deleteCap,
       deleteAndDiscard: deleteDiscardCap,
-      share: shareCap,
       resolve: resolveCap,
-      resolveInRelease: resolveInReleaseCap,
+      share: shareCap,
     },
     customCopy: {resolution: resolvedCopyCap},
-    discover: discoverCap,
   } = config;
-
-  // Update the deleteCap to be enabled if the feature flag is present
-  const hasIssuePlatformDeletionUI = organization.features.includes(
-    'issue-platform-deletion-ui'
-  );
-  const updatedDeleteCap = {
-    ...deleteCap,
-    enabled: hasIssuePlatformDeletionUI || deleteCap.enabled,
-    disabledReason: hasIssuePlatformDeletionUI ? null : deleteCap.disabledReason,
-  };
-
-  const getDiscoverUrl = () => {
-    const {title, type, shortId} = group;
-
-    const discoverQuery = {
-      id: undefined,
-      name: title || type,
-      fields: ['title', 'release', 'environment', 'user.display', 'timestamp'],
-      orderby: '-timestamp',
-      query: `issue:${shortId}`,
-      projects: [Number(project.id)],
-      version: 2 as SavedQueryVersions,
-      range: '90d',
-      dataset: config.usesIssuePlatform ? DiscoverDatasets.ISSUE_PLATFORM : undefined,
-    };
-
-    const discoverView = EventView.fromSavedQuery(discoverQuery);
-    return discoverView.getResultsViewUrlTarget(
-      organization.slug,
-      false,
-      hasDatasetSelector(organization) ? SavedQueryDatasets.ERRORS : undefined
-    );
-  };
 
   const trackIssueAction = (
     action:
@@ -141,71 +268,52 @@ export function GroupActions({group, project, disabled, event}: GroupActionsProp
       | 'deleted'
       | 'bookmarked'
       | 'subscribed'
-      | 'mark_reviewed'
       | 'discarded'
-      | 'open_in_discover'
+      | 'add_inbound_filter'
       | GroupStatus,
     substatus?: GroupSubstatus | null,
     statusDetailsKey?: string
   ) => {
-    const {alert_date, alert_rule_id, alert_type} = location.query;
     trackAnalytics('issue_details.action_clicked', {
       organization,
       action_type: action,
       action_substatus: substatus ?? undefined,
       action_status_details: statusDetailsKey,
       // Alert properties track if the user came from email/slack alerts
-      alert_date:
-        typeof alert_date === 'string' ? getUtcDateString(Number(alert_date)) : undefined,
-      alert_rule_id: typeof alert_rule_id === 'string' ? alert_rule_id : undefined,
-      alert_type: typeof alert_type === 'string' ? alert_type : undefined,
+      alert_date: alert_date === null ? undefined : getUtcDateString(Number(alert_date)),
+      alert_rule_id: alert_rule_id ?? undefined,
+      alert_type: alert_type ?? undefined,
       ...getAnalyticsDataForGroup(group),
       ...getAnalyicsDataForProject(project),
       org_streamline_only: organization.streamlineOnly ?? undefined,
     });
   };
 
-  const onDelete = () => {
-    addLoadingMessage(t('Delete event\u2026'));
-
-    bulkDelete(
-      api,
-      {
-        orgId: organization.slug,
-        projectId: project.slug,
-        itemIds: [group.id],
-      },
-      {
-        complete: () => {
-          clearIndicators();
-
-          navigate({
-            pathname: `/organizations/${organization.slug}/issues/`,
-            query: {project: project.id},
-          });
-        },
-      }
-    );
-
+  const onDelete = async () => {
+    toast.loading(t('Delete event\u2026'));
     trackIssueAction('deleted');
     IssueListCacheStore.reset();
-  };
 
-  const onUpdate = (data: UpdateData) => {
-    addLoadingMessage(t('Saving changes\u2026'));
-
-    bulkUpdate(
-      api,
-      {
+    try {
+      await bulkDelete(api, {
         orgId: organization.slug,
         projectId: project.slug,
         itemIds: [group.id],
-        data,
-      },
-      {
-        complete: clearIndicators,
-      }
-    );
+      });
+      toast.dismiss();
+
+      toast.success(t('Issue deleted'));
+      navigate({
+        pathname: `/organizations/${organization.slug}/issues/`,
+        query: {project: project.id},
+      });
+    } catch {
+      // GroupStore already shows the error
+    }
+  };
+
+  const onUpdate = async (data: UpdateData, onComplete?: () => void) => {
+    const successMessage = getUpdateSuccessMessage(group, data);
 
     if (isResolutionStatus(data)) {
       trackIssueAction(
@@ -214,59 +322,84 @@ export function GroupActions({group, project, disabled, event}: GroupActionsProp
         Object.keys(data.statusDetails || {})[0]
       );
     }
-    if ((data as {inbox: boolean}).inbox !== undefined) {
-      trackIssueAction('mark_reviewed');
-    }
     IssueListCacheStore.reset();
+
+    try {
+      await bulkUpdate(api, {
+        orgId: organization.slug,
+        projectId: project.slug,
+        itemIds: [group.id],
+        data,
+      });
+      toast.dismiss();
+      if (successMessage) {
+        toast.success(successMessage);
+      }
+      onComplete?.();
+      onUpdateSuccess?.();
+    } catch {
+      // GroupStore already shows the error
+      // oxlint-disable-next-line react/todo
+    } finally {
+      queryClient.invalidateQueries(
+        groupQueryFilter({organizationSlug: organization.slug, groupId: group.id})
+      );
+    }
   };
 
   const onReprocessEvent = () => {
     openReprocessEventModal({organization, groupId: group.id});
   };
 
-  const onToggleShare = () => {
+  // The "Add Inbound Filter" menu item drafts a filter from the fields of the
+  // error event on screen, so it needs one.
+  const addInboundFilterAvailability = getAddInboundFilterAvailability(
+    organization,
+    project
+  );
+  const canAddInboundFilter =
+    addInboundFilterAvailability.isVisible &&
+    (event?.type === EventOrGroupType.ERROR || event?.type === EventOrGroupType.DEFAULT);
+  const addInboundFilterDisabledReason = addInboundFilterAvailability.disabledReason;
+  const isInboundFilterAllowed = addInboundFilterDisabledReason === undefined;
+
+  const onAddInboundFilter = () => {
+    if (!event) {
+      return;
+    }
+    trackIssueAction('add_inbound_filter');
+    openCustomFilterModalFromEvent(project, event);
+  };
+
+  const onTogglePublicShare = () => {
     const newIsPublic = !group.isPublic;
     if (newIsPublic) {
-      trackAnalytics('issue.shared_publicly', {
-        organization,
-      });
+      trackAnalytics('issue.shared_publicly', {organization});
     }
     trackIssueAction('shared');
   };
 
   const onToggleBookmark = () => {
-    onUpdate({isBookmarked: !group.isBookmarked});
-    trackIssueAction('bookmarked');
+    onUpdate({isBookmarked: !group.isBookmarked}, () => {
+      trackIssueAction('bookmarked');
+      toast.success(
+        group.isBookmarked ? t('Issue bookmark removed') : t('Issue bookmarked')
+      );
+    });
   };
 
   const onToggleSubscribe = () => {
-    onUpdate({isSubscribed: !group.isSubscribed});
-    trackIssueAction('subscribed');
+    onUpdate({isSubscribed: !group.isSubscribed}, () => {
+      trackIssueAction('subscribed');
+      toast.success(
+        group.isSubscribed ? t('Unsubscribed from issue') : t('Subscribed to issue')
+      );
+    });
   };
 
   const onDiscard = () => {
-    const id = uniqueId();
-    addLoadingMessage(t('Discarding event\u2026'));
-
-    GroupStore.onDiscard(id, group.id);
-
-    api.request(`/issues/${group.id}/`, {
-      method: 'PUT',
-      data: {discard: true},
-      success: response => {
-        GroupStore.onDiscardSuccess(id, group.id, response);
-        navigate({
-          pathname: `/organizations/${organization.slug}/issues/`,
-          query: {project: project.id},
-        });
-      },
-      error: error => {
-        GroupStore.onDiscardError(id, group.id, error);
-      },
-      complete: clearIndicators,
-    });
     trackIssueAction('discarded');
-    IssueListCacheStore.reset();
+    discardIssue({groupId: group.id, orgSlug: organization.slug, projectId: project.id});
   };
 
   const renderDiscardModal = ({Body, Footer, closeModal}: ModalRenderProps) => {
@@ -286,7 +419,7 @@ export function GroupActions({group, project, disabled, event}: GroupActionsProp
     return (
       <Feature
         features="projects:discard-groups"
-        hookName="feature-disabled:discard-groups"
+        overrideName="feature-disabled:discard-groups"
         organization={organization}
         project={project}
         renderDisabled={renderDiscardDisabled}
@@ -298,14 +431,14 @@ export function GroupActions({group, project, disabled, event}: GroupActionsProp
                 typeof renderDisabled === 'function' &&
                 renderDisabled({...innerProps, hasFeature, children: null})}
               {t(
-                `Discarding this event will result in the deletion of most data associated with this issue and future events being discarded before reaching your stream. Are you sure you wish to continue?`
+                'Discarding this event will result in the deletion of most data associated with this issue and future events being discarded before reaching your stream. Are you sure you wish to continue?'
               )}
             </Body>
             <Footer>
               <Button onClick={closeModal}>{t('Cancel')}</Button>
               <Button
-                style={{marginLeft: space(1)}}
-                priority="primary"
+                style={{marginLeft: theme.space.md}}
+                variant="primary"
                 onClick={onDiscard}
                 disabled={!hasFeature}
               >
@@ -319,19 +452,12 @@ export function GroupActions({group, project, disabled, event}: GroupActionsProp
   };
 
   const openDeleteModal = () =>
-    openModal(({Body, Footer, closeModal}: ModalRenderProps) => (
-      <Fragment>
-        <Body>
-          {t('Deleting this issue is permanent. Are you sure you wish to continue?')}
-        </Body>
-        <Footer>
-          <Button onClick={closeModal}>{t('Cancel')}</Button>
-          <Button style={{marginLeft: space(1)}} priority="primary" onClick={onDelete}>
-            {t('Delete')}
-          </Button>
-        </Footer>
-      </Fragment>
-    ));
+    openConfirmModal({
+      message: t('Deleting this issue is permanent. Are you sure you wish to continue?'),
+      priority: 'danger',
+      confirmText: t('Delete'),
+      onConfirm: onDelete,
+    });
 
   const openDiscardModal = () => {
     openModal(renderDiscardModal);
@@ -342,9 +468,11 @@ export function GroupActions({group, project, disabled, event}: GroupActionsProp
       <ShareIssueModal
         {...modalProps}
         organization={organization}
-        projectSlug={group.project.slug}
         groupId={group.id}
-        onToggle={onToggleShare}
+        event={event}
+        onToggle={onTogglePublicShare}
+        projectSlug={project.slug}
+        hasIssueShare={shareCap.enabled}
       />
     ));
   };
@@ -361,293 +489,204 @@ export function GroupActions({group, project, disabled, event}: GroupActionsProp
     };
   };
 
-  const {dropdownItems: archiveDropdownItems} = getArchiveActions({
-    onUpdate,
-  });
   return (
-    <ActionWrapper>
-      {hasStreamlinedUI &&
-        (isResolved || isIgnored ? (
-          <ResolvedActionWapper>
-            <ResolvedWrapper>
-              <IconCheckmark size="md" />
-              <Flex column>
-                {isResolved ? resolvedCopyCap || t('Resolved') : t('Archived')}
-                <ReasonBanner>
-                  {group.status === 'resolved'
-                    ? renderResolutionReason({
-                        statusDetails: group.statusDetails,
-                        activities: group.activity,
-                        hasStreamlinedUI,
-                        project,
-                        organization,
-                      })
-                    : null}
-                  {group.status === 'ignored'
-                    ? renderArchiveReason({
-                        substatus: group.substatus,
-                        statusDetails: group.statusDetails,
-                        organization,
-                        hasStreamlinedUI,
-                      })
-                    : null}
-                </ReasonBanner>
-              </Flex>
-            </ResolvedWrapper>
-
-            <Divider />
-            {resolveCap.enabled && (
-              <Button
-                size="sm"
-                disabled={disabled || isAutoResolved}
-                onClick={() =>
+    <Fragment>
+      {!disabled && (
+        <CommandPaletteSlot name="page">
+          <CMDKAction
+            display={{
+              label: issueCommandLabel,
+              icon: (
+                <ProjectBadge project={project} avatarSize={16} hideName disableLink />
+              ),
+            }}
+          >
+            {resolveCap.enabled && !isResolved && !isIgnored && (
+              <CMDKAction
+                display={{label: t('Resolve'), icon: <IconCheckmark />}}
+                onAction={() =>
+                  onUpdate({
+                    status: GroupStatus.RESOLVED,
+                    statusDetails: {},
+                    substatus: null,
+                  })
+                }
+              />
+            )}
+            {!isResolved && !isIgnored && (
+              <CMDKAction
+                display={{label: t('Archive'), icon: <IconClock />}}
+                onAction={() =>
+                  onUpdate({
+                    status: GroupStatus.IGNORED,
+                    statusDetails: {},
+                    substatus: GroupSubstatus.ARCHIVED_UNTIL_ESCALATING,
+                  })
+                }
+              />
+            )}
+            {isResolved && resolveCap.enabled && (
+              <CMDKAction
+                display={{label: t('Unresolve'), icon: <IconCheckmark />}}
+                onAction={() =>
                   onUpdate({
                     status: GroupStatus.UNRESOLVED,
                     statusDetails: {},
                     substatus: GroupSubstatus.ONGOING,
                   })
                 }
-              >
-                {isResolved ? t('Unresolve') : t('Unarchive')}
-              </Button>
-            )}
-          </ResolvedActionWapper>
-        ) : (
-          <Fragment>
-            {resolveCap.enabled && (
-              <ResolveActions
-                disableResolveInRelease={!resolveInReleaseCap.enabled}
-                disabled={disabled}
-                disableDropdown={disabled}
-                hasRelease={hasRelease}
-                latestRelease={project.latestRelease}
-                onUpdate={onUpdate}
-                projectSlug={project.slug}
-                isResolved={isResolved}
-                isAutoResolved={isAutoResolved}
-                size="sm"
-                priority="primary"
               />
             )}
+            {isIgnored && (
+              <CMDKAction
+                display={{label: t('Unarchive'), icon: <IconClock />}}
+                onAction={() =>
+                  onUpdate({
+                    status: GroupStatus.UNRESOLVED,
+                    statusDetails: {},
+                    substatus: GroupSubstatus.ONGOING,
+                  })
+                }
+              />
+            )}
+            {canAddInboundFilter && isInboundFilterAllowed && (
+              <CMDKAction
+                display={{label: t('Add Inbound Filter'), icon: <IconFilter />}}
+                keywords={['inbound', 'filter', 'drop', 'custom filter', 'data filter']}
+                onAction={onAddInboundFilter}
+              />
+            )}
+            {stacktraceBody && (
+              <CMDKAction
+                display={{label: t('Copy Stack Trace'), icon: <IconCopy />}}
+                keywords={['stacktrace', 'exception', 'error', 'trace', 'copy']}
+                onAction={() => copyToClipboard(stacktraceBody)}
+              />
+            )}
+            <GroupPriorityCommandPaletteAction group={group} />
+            <GroupHeaderAssigneeCommandPaletteAction
+              event={event}
+              group={group}
+              project={project}
+            />
+            <SeerCommandPaletteActions event={event} group={group} project={project} />
+          </CMDKAction>
+        </CommandPaletteSlot>
+      )}
+      <Flex align="center" gap="xs">
+        {isResolved || isIgnored ? (
+          <Flex align="center" gap="md">
+            <StatusBanner
+              group={group}
+              project={project}
+              resolvedCopy={resolvedCopyCap}
+            />
+
+            <Divider />
+            <GroupResolutionActions
+              disabled={disabled}
+              event={event}
+              group={group}
+              onUpdate={onUpdate}
+              project={project}
+              variant={resolveVariant}
+            />
+          </Flex>
+        ) : (
+          <Fragment>
+            <GroupResolutionActions
+              disabled={disabled}
+              event={event}
+              group={group}
+              onUpdate={onUpdate}
+              project={project}
+              variant={resolveVariant}
+            />
             <ArchiveActions
-              className={hasStreamlinedUI ? undefined : 'hidden-xs'}
               size="sm"
               isArchived={isIgnored}
               onUpdate={onUpdate}
               disabled={disabled}
               disableArchiveUntilOccurrence={!archiveUntilOccurrenceCap.enabled}
             />
-            <SubscribeAction
-              className={hasStreamlinedUI ? undefined : 'hidden-xs'}
-              disabled={disabled}
-              disablePriority
-              group={group}
-              onClick={handleClick(onToggleSubscribe)}
-              icon={group.isSubscribed ? <IconSubscribed /> : <IconUnsubscribed />}
+          </Fragment>
+        )}
+        <SubscribeAction
+          disabled={disabled}
+          disablePriority
+          group={group}
+          onClick={handleClick(onToggleSubscribe)}
+          icon={group.isSubscribed ? <IconSubscribed /> : <IconUnsubscribed />}
+          size="sm"
+        />
+        <Button
+          size="sm"
+          onClick={openShareModal}
+          icon={<IconUpload />}
+          aria-label={t('Share')}
+          tooltipProps={{title: t('Share Issue')}}
+          disabled={disabled}
+          analyticsEventKey="issue_details.share_action_clicked"
+          analyticsEventName="Issue Details: Share Action Clicked"
+        />
+        <DropdownMenu
+          trigger={triggerProps => (
+            <OverlayTrigger.IconButton
+              {...triggerProps}
+              aria-label={t('More Actions')}
+              icon={<IconEllipsis />}
               size="sm"
             />
-          </Fragment>
-        ))}
-      <DropdownMenu
-        triggerProps={{
-          'aria-label': t('More Actions'),
-          icon: <IconEllipsis />,
-          showChevron: false,
-          size: 'sm',
-        }}
-        items={[
-          // XXX: Never show for streamlined UI
-          ...(isIgnored || hasStreamlinedUI
-            ? []
-            : [
-                {
-                  key: 'Archive',
-                  className: hasStreamlinedUI
-                    ? undefined
-                    : 'hidden-sm hidden-md hidden-lg',
-                  label: t('Archive'),
-                  isSubmenu: true,
-                  disabled,
-                  children: archiveDropdownItems,
-                },
-              ]),
-          {
-            key: 'open-in-discover',
-            // XXX: Always show for streamlined UI
-            className: hasStreamlinedUI ? undefined : 'hidden-sm hidden-md hidden-lg',
-            label: t('Open in Discover'),
-            to: disabled ? '' : getDiscoverUrl(),
-            onAction: () => trackIssueAction('open_in_discover'),
-          },
-          // We don't hide the subscribe button for streamlined UI
-          ...(hasStreamlinedUI
-            ? []
-            : [
-                {
-                  key: group.isSubscribed ? 'unsubscribe' : 'subscribe',
-                  className: 'hidden-sm hidden-md hidden-lg',
-                  label: group.isSubscribed ? t('Unsubscribe') : t('Subscribe'),
-                  disabled: disabled || group.subscriptionDetails?.disabled,
-                  onAction: onToggleSubscribe,
-                },
-              ]),
-          {
-            key: 'mark-review',
-            label: t('Mark reviewed'),
-            disabled: !group.inbox || disabled,
-            details: !group.inbox || disabled ? t('Issue has been reviewed') : undefined,
-            onAction: () => onUpdate({inbox: false}),
-          },
-          {
-            key: 'share',
-            label: t('Share'),
-            disabled: disabled || !shareCap.enabled,
-            hidden: !organization.features.includes('shared-issues'),
-            onAction: openShareModal,
-          },
-          {
-            key: bookmarkKey,
-            label: bookmarkTitle,
-            onAction: onToggleBookmark,
-          },
-          {
-            key: 'reprocess',
-            label: t('Reprocess events'),
-            hidden: !displayReprocessEventAction(event),
-            onAction: onReprocessEvent,
-          },
-          {
-            key: 'delete-issue',
-            priority: 'danger',
-            label: t('Delete'),
-            hidden: !hasDeleteAccess,
-            disabled: !updatedDeleteCap.enabled,
-            details: updatedDeleteCap.disabledReason,
-            onAction: openDeleteModal,
-          },
-          {
-            key: 'delete-and-discard',
-            priority: 'danger',
-            label: t('Delete and discard future events'),
-            hidden: !hasDeleteAccess,
-            disabled: !deleteDiscardCap.enabled,
-            details: deleteDiscardCap.disabledReason,
-            onAction: openDiscardModal,
-          },
-        ]}
-      />
-      {!hasStreamlinedUI && (
-        <Fragment>
-          <NewIssueExperienceButton />
-          <SubscribeAction
-            className="hidden-xs"
-            disabled={disabled}
-            disablePriority
-            group={group}
-            onClick={handleClick(onToggleSubscribe)}
-            icon={group.isSubscribed ? <IconSubscribed /> : <IconUnsubscribed />}
-            size="sm"
-          />
-          <div className="hidden-xs">
-            <EnvironmentPageFilter position="bottom-end" size="sm" />
-          </div>
-          {discoverCap.enabled && (
-            <Feature
-              hookName="feature-disabled:open-in-discover"
-              features="discover-basic"
-              organization={organization}
-            >
-              <LinkButton
-                className="hidden-xs"
-                disabled={disabled}
-                to={disabled ? '' : getDiscoverUrl()}
-                onClick={() => trackIssueAction('open_in_discover')}
-                size="sm"
-              >
-                {t('Open in Discover')}
-              </LinkButton>
-            </Feature>
           )}
-          {isResolved || isIgnored ? (
-            <Button
-              priority="primary"
-              title={
-                isAutoResolved
-                  ? t(
-                      'This event is resolved due to the Auto Resolve configuration for this project'
-                    )
-                  : t('Change status to unresolved')
-              }
-              size="sm"
-              disabled={disabled || isAutoResolved || !resolveCap.enabled}
-              onClick={() =>
-                onUpdate({
-                  status: GroupStatus.UNRESOLVED,
-                  statusDetails: {},
-                  substatus: GroupSubstatus.ONGOING,
-                })
-              }
-            >
-              {isIgnored ? t('Archived') : t('Resolved')}
-            </Button>
-          ) : (
-            <Fragment>
-              <ArchiveActions
-                className="hidden-xs"
-                size="sm"
-                isArchived={isIgnored}
-                onUpdate={onUpdate}
-                disabled={disabled}
-                disableArchiveUntilOccurrence={!archiveUntilOccurrenceCap.enabled}
-              />
-              {resolveCap.enabled && (
-                <GuideAnchor target="resolve" position="bottom" offset={20}>
-                  <ResolveActions
-                    disableResolveInRelease={!resolveInReleaseCap.enabled}
-                    disabled={disabled}
-                    disableDropdown={disabled}
-                    hasRelease={hasRelease}
-                    latestRelease={project.latestRelease}
-                    onUpdate={onUpdate}
-                    projectSlug={project.slug}
-                    isResolved={isResolved}
-                    isAutoResolved={isAutoResolved}
-                    size="sm"
-                    priority="primary"
-                  />
-                </GuideAnchor>
-              )}
-            </Fragment>
-          )}
-        </Fragment>
-      )}
-    </ActionWrapper>
+          items={[
+            {
+              key: 'impact-assessment',
+              label: t('Assess impact'),
+              trailingItems: <FeatureBadge type="alpha" />,
+              hidden: !hasImpactAssessment,
+              disabled: disabled || isAssessingImpact,
+              details: isAssessingImpact
+                ? t('Impact assessment is being started')
+                : undefined,
+              onAction: () => assessImpact(),
+            },
+            {key: bookmarkKey, label: bookmarkTitle, onAction: onToggleBookmark},
+            {
+              key: 'reprocess',
+              label: t('Reprocess events'),
+              hidden: !displayReprocessEventAction(event),
+              onAction: onReprocessEvent,
+            },
+            {
+              key: 'add-inbound-filter',
+              label: t('Add Inbound Filter'),
+              hidden: !canAddInboundFilter,
+              disabled: !isInboundFilterAllowed,
+              details: addInboundFilterDisabledReason,
+              onAction: onAddInboundFilter,
+            },
+            {
+              key: 'delete-issue',
+              priority: 'danger',
+              label: t('Delete'),
+              disabled: !hasDeleteAccess || !deleteCap.enabled,
+              details: hasDeleteAccess
+                ? deleteCap.disabledReason
+                : t('Only admins can delete issues'),
+              onAction: openDeleteModal,
+            },
+            {
+              key: 'delete-and-discard',
+              priority: 'danger',
+              label: t('Delete and discard future events'),
+              hidden: !hasDeleteAccess,
+              disabled: !deleteDiscardCap.enabled,
+              details: deleteDiscardCap.disabledReason,
+              onAction: openDiscardModal,
+            },
+          ]}
+        />
+      </Flex>
+    </Fragment>
   );
 }
-
-const ActionWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  gap: ${space(0.5)};
-`;
-
-const ResolvedWrapper = styled('div')`
-  display: flex;
-  gap: ${space(1.5)};
-  align-items: center;
-  color: ${p => p.theme.green400};
-  font-weight: bold;
-  font-size: ${p => p.theme.fontSizeLarge};
-`;
-
-const ResolvedActionWapper = styled('div')`
-  display: flex;
-  gap: ${space(1)};
-  align-items: center;
-`;
-
-const ReasonBanner = styled('div')`
-  font-weight: normal;
-  color: ${p => p.theme.green400};
-  font-size: ${p => p.theme.fontSizeSmall};
-`;

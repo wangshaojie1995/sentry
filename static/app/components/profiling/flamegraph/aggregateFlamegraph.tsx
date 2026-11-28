@@ -1,14 +1,18 @@
 import type {ReactElement} from 'react';
 import {Fragment, useEffect, useLayoutEffect, useMemo, useState} from 'react';
 import * as Sentry from '@sentry/react';
+import type {QueryStatus} from '@tanstack/react-query';
 import type {mat3} from 'gl-matrix';
 import {vec2} from 'gl-matrix';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import {ContinuousFlamegraphContextMenu} from 'sentry/components/profiling/flamegraph/flamegraphContextMenu';
-import {FlamegraphWarnings} from 'sentry/components/profiling/flamegraph/flamegraphOverlays/FlamegraphWarnings';
-import {FlamegraphZoomView} from 'sentry/components/profiling/flamegraph/flamegraphZoomView';
-import {defined} from 'sentry/utils';
+import {toast} from '@sentry/scraps/toast';
+
+import {t} from 'sentry/locale';
+import type {
+  AggregateProfileSource,
+  ProfileSource,
+} from 'sentry/utils/analytics/profilingAnalyticsEvents';
+import {defined} from 'sentry/utils/defined';
 import type {
   CanvasPoolManager,
   CanvasScheduler,
@@ -29,16 +33,22 @@ import {
 import {FlamegraphRenderer2D} from 'sentry/utils/profiling/renderers/flamegraphRenderer2D';
 import {FlamegraphRendererWebGL} from 'sentry/utils/profiling/renderers/flamegraphRendererWebGL';
 import {Rect} from 'sentry/utils/profiling/speedscope';
-import type {QueryStatus} from 'sentry/utils/queryClient';
-import {useFlamegraph} from 'sentry/views/profiling/flamegraphProvider';
-import {useProfileGroup} from 'sentry/views/profiling/profileGroupProvider';
+import {getRequestErrorUserMessage} from 'sentry/utils/requestError/getRequestErrorUserMessage';
+import {useFlamegraph} from 'sentry/views/explore/profiling/flamegraphProvider';
+import {useProfileGroup} from 'sentry/views/explore/profiling/profileGroupProvider';
+
+import {FlamegraphWarnings} from './flamegraphOverlays/FlamegraphWarnings';
+import {ContinuousFlamegraphContextMenu} from './flamegraphContextMenu';
+import {FlamegraphZoomView} from './flamegraphZoomView';
 
 interface AggregateFlamegraphProps {
   canvasPoolManager: CanvasPoolManager;
   filter: 'application' | 'system' | 'all';
   onResetFilter: () => void;
+  profileType: ProfileSource | AggregateProfileSource;
   scheduler: CanvasScheduler;
   status: QueryStatus;
+  queryError?: Error | null;
 }
 
 export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactElement {
@@ -94,7 +104,7 @@ export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactEleme
   // when we register/unregister these top level listeners.
   useLayoutEffect(() => {
     if (!flamegraphCanvas || !flamegraphView) {
-      return undefined;
+      return;
     }
 
     // This code below manages the synchronization of the config views between spans and flamegraph
@@ -153,7 +163,7 @@ export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactEleme
     return [flamegraphCanvasRef, flamegraphOverlayCanvasRef];
   }, [flamegraphCanvasRef, flamegraphOverlayCanvasRef]);
 
-  const flamegraphCanvasBounds = useResizeCanvasObserver(
+  useResizeCanvasObserver(
     flamegraphCanvases,
     props.canvasPoolManager,
     flamegraphCanvas,
@@ -167,20 +177,12 @@ export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactEleme
 
     const renderer = initializeFlamegraphRenderer(
       [FlamegraphRendererWebGL, FlamegraphRenderer2D],
-      [
-        flamegraphCanvasRef,
-        flamegraph,
-        flamegraphTheme,
-        {
-          colorCoding,
-          draw_border: true,
-        },
-      ]
+      [flamegraphCanvasRef, flamegraph, flamegraphTheme, {colorCoding, draw_border: true}]
     );
 
     if (renderer === null) {
       Sentry.captureException('Failed to initialize a flamegraph renderer');
-      addErrorMessage('Failed to initialize renderer');
+      toast.error('Failed to initialize renderer');
       return null;
     }
 
@@ -198,10 +200,7 @@ export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactEleme
     // fall back case, when we finally load the active profile index from the profile,
     // make sure we update the thread id so that it is show first
     if (defined(threadID)) {
-      dispatch({
-        type: 'set thread id',
-        payload: threadID,
-      });
+      dispatch({type: 'set thread id', payload: threadID});
     }
   }, [profileGroup, profiles.threadId, dispatch]);
 
@@ -213,7 +212,13 @@ export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactEleme
           props.status === 'pending'
             ? {type: 'loading'}
             : props.status === 'error'
-              ? {type: 'errored', error: 'error'}
+              ? {
+                  type: 'errored',
+                  error: getRequestErrorUserMessage(
+                    props.queryError,
+                    t('Failed to load profile')
+                  ),
+                }
               : {type: 'resolved', data: null}
         }
         onResetFilter={props.onResetFilter}
@@ -225,7 +230,6 @@ export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactEleme
         disableCallOrderSort
         disableColorCoding
         scheduler={props.scheduler}
-        canvasBounds={flamegraphCanvasBounds}
         canvasPoolManager={props.canvasPoolManager}
         flamegraph={flamegraph}
         flamegraphRenderer={flamegraphRenderer}
@@ -236,6 +240,7 @@ export function AggregateFlamegraph(props: AggregateFlamegraphProps): ReactEleme
         setFlamegraphCanvasRef={setFlamegraphCanvasRef}
         setFlamegraphOverlayCanvasRef={setFlamegraphOverlayCanvasRef}
         contextMenu={ContinuousFlamegraphContextMenu}
+        profileType={props.profileType}
       />
     </Fragment>
   );

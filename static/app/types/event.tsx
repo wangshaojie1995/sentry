@@ -1,7 +1,11 @@
 import type {CloudResourceContext} from '@sentry/core';
 
+import type {AppContext} from 'sentry/components/events/contexts/knownContext/app';
 import type {CultureContext} from 'sentry/components/events/contexts/knownContext/culture';
+import type {GPUContext} from 'sentry/components/events/contexts/knownContext/gpu';
+import type {GPUCrashContext} from 'sentry/components/events/contexts/knownContext/gpuCrash';
 import type {MissingInstrumentationContext} from 'sentry/components/events/contexts/knownContext/missingInstrumentation';
+import type {WERContext} from 'sentry/components/events/contexts/knownContext/wer';
 import type {
   AggregateSpanType,
   RawSpanType,
@@ -11,10 +15,10 @@ import type {SymbolicatorStatus} from 'sentry/components/events/interfaces/types
 
 import type {RawCrumb} from './breadcrumbs';
 import type {Image} from './debugImage';
-import type {IssueAttachment, IssueCategory, IssueType} from './group';
-import type {PlatformKey} from './project';
+import type {IssueAttachment, IssueCategory, Meta, UserReport} from './group';
+import type {PlatformKey} from './platform';
 import type {Release} from './release';
-import type {RawStacktrace, StackTraceMechanism, StacktraceType} from './stacktrace';
+import type {StackTraceMechanism, StacktraceType} from './stacktrace';
 
 export type Level = 'error' | 'fatal' | 'info' | 'warning' | 'sample' | 'unknown';
 
@@ -28,18 +32,7 @@ export type EventGroupComponent = {
   name: string | null;
   values: EventGroupComponent[] | string[];
 };
-export type EventGroupingConfig = {
-  base: string | null;
-  changelog: string;
-  delegates: string[];
-  hidden: boolean;
-  id: string;
-  latest: boolean;
-  risk: number;
-  strategies: string[];
-};
-
-export type VariantEvidence = {
+type VariantEvidence = {
   desc: string;
   fingerprint: string;
   cause_span_hashes?: string[];
@@ -51,27 +44,21 @@ export type VariantEvidence = {
   parent_span_ids?: string[];
 };
 
-type EventGroupVariantKey =
-  | 'built-in-fingerprint'
-  | 'custom-fingerprint'
-  | 'app'
-  | 'default'
-  | 'system';
-
 export const enum EventGroupVariantType {
   CHECKSUM = 'checksum',
   FALLBACK = 'fallback',
-  CUSTOM_FINGERPRINT = 'custom-fingerprint',
-  BUILT_IN_FINGERPRINT = 'built-in-fingerprint',
+  CUSTOM_FINGERPRINT = 'custom_fingerprint',
   COMPONENT = 'component',
-  SALTED_COMPONENT = 'salted-component',
-  PERFORMANCE_PROBLEM = 'performance-problem',
+  SALTED_COMPONENT = 'salted_component',
+  PERFORMANCE_PROBLEM = 'performance_problem',
 }
 
 interface BaseVariant {
+  contributes: boolean;
   description: string | null;
   hash: string | null;
   hashMismatch: boolean;
+  hint: string | null;
   key: string;
   type: string;
 }
@@ -87,7 +74,6 @@ interface ChecksumVariant extends BaseVariant {
 interface HasComponentGrouping {
   client_values?: string[];
   component?: EventGroupComponent;
-  config?: EventGroupingConfig;
   matched_rule?: string;
   values?: string[];
 }
@@ -98,10 +84,6 @@ interface ComponentVariant extends BaseVariant, HasComponentGrouping {
 
 interface CustomFingerprintVariant extends BaseVariant, HasComponentGrouping {
   type: EventGroupVariantType.CUSTOM_FINGERPRINT;
-}
-
-interface BuiltInFingerprintVariant extends BaseVariant, HasComponentGrouping {
-  type: EventGroupVariantType.BUILT_IN_FINGERPRINT;
 }
 
 interface SaltedComponentVariant extends BaseVariant, HasComponentGrouping {
@@ -119,10 +101,7 @@ export type EventGroupVariant =
   | ComponentVariant
   | SaltedComponentVariant
   | CustomFingerprintVariant
-  | BuiltInFingerprintVariant
   | PerformanceProblemVariant;
-
-export type EventGroupInfo = Record<EventGroupVariantKey, EventGroupVariant>;
 
 /**
  * SDK Update metadata
@@ -134,7 +113,7 @@ type EnableIntegrationSuggestion = {
   integrationUrl?: string | null;
 };
 
-export type UpdateSdkSuggestion = {
+type UpdateSdkSuggestion = {
   enables: SDKUpdatesSuggestion[];
   newSdkVersion: string;
   sdkName: string;
@@ -161,7 +140,7 @@ export interface Thread {
   crashed: boolean;
   current: boolean;
   id: number;
-  rawStacktrace: RawStacktrace;
+  rawStacktrace: StacktraceType | null;
   stacktrace: StacktraceType | null;
   heldLocks?: Record<string, Lock> | null;
   name?: string | null;
@@ -186,7 +165,7 @@ export enum LockType {
 export type Frame = {
   absPath: string | null;
   colNo: number | null;
-  context: Array<[number, string]>;
+  context: Array<[number, string | null]>;
   filename: string | null;
   function: string | null;
   inApp: boolean;
@@ -201,29 +180,31 @@ export type Frame = {
   trust: any | null;
   vars: Record<string, any> | null;
   addrMode?: string;
+  fileRevision?: string | null;
   lock?: Lock | null;
   // map exists if the frame has a source map
   map?: string | null;
   mapUrl?: string | null;
   minGroupingLevel?: number;
   origAbsPath?: string | null;
+  parentIndex?: number | null;
+  sampleCount?: number | null;
   sourceLink?: string | null;
   symbolicatorStatus?: SymbolicatorStatus;
 };
 
-export enum FrameBadge {
-  GROUPING = 'grouping',
-}
-
 export type ExceptionValue = {
   mechanism: StackTraceMechanism | null;
   module: string | null;
-  rawStacktrace: RawStacktrace;
+  rawStacktrace: StacktraceType | null;
   stacktrace: StacktraceType | null;
   threadId: number | null;
   type: string;
-  value: string;
+  value: string | null;
   frames?: Frame[] | null;
+  rawModule?: string | null;
+  rawType?: string | null;
+  rawValue?: string | null;
 };
 
 export type ExceptionType = {
@@ -241,6 +222,11 @@ export type EventMetadata = {
   message?: string;
   origin?: string;
   stripped_crash?: boolean;
+  /**
+   * Set when the SDK fabricated the exception to carry a stacktrace. Its `type` is then a
+   * platform label (`SIGSEGV`, `AppHang`) rather than the identity of what went wrong.
+   */
+  synthetic?: boolean;
   title?: string;
   type?: string;
   uri?: string;
@@ -250,9 +236,6 @@ export type EventMetadata = {
 export enum EventOrGroupType {
   ERROR = 'error',
   CSP = 'csp',
-  HPKP = 'hpkp',
-  EXPECTCT = 'expectct',
-  EXPECTSTAPLE = 'expectstaple',
   NEL = 'nel',
   DEFAULT = 'default',
   TRANSACTION = 'transaction',
@@ -270,9 +253,6 @@ export enum EntryType {
   STACKTRACE = 'stacktrace',
   TEMPLATE = 'template',
   CSP = 'csp',
-  EXPECTCT = 'expectct',
-  EXPECTSTAPLE = 'expectstaple',
-  HPKP = 'hpkp',
   BREADCRUMBS = 'breadcrumbs',
   THREADS = 'threads',
   THREAD_STATE = 'thread-state',
@@ -284,60 +264,41 @@ export enum EntryType {
 
 export type EntryDebugMeta = {
   data: {
-    images: Array<Image | null>;
+    images?: Array<Image | null>;
+    sdk_info?: {
+      sdk_name: string;
+      version_major: number;
+      version_minor: number;
+      version_patchlevel: number;
+    };
   };
   type: EntryType.DEBUGMETA;
 };
 
-export type EntryBreadcrumbs = {
-  data: {
-    values: RawCrumb[];
-  };
-  type: EntryType.BREADCRUMBS;
-};
+export type EntryBreadcrumbs = {data: {values: RawCrumb[]}; type: EntryType.BREADCRUMBS};
 
-export type EntryThreads = {
-  data: {
-    values?: Thread[];
-  };
-  type: EntryType.THREADS;
-};
+export type EntryThreads = {data: {values?: Thread[]}; type: EntryType.THREADS};
 
-export type EntryException = {
-  data: ExceptionType;
-  type: EntryType.EXCEPTION;
-};
+export type EntryException = {data: ExceptionType; type: EntryType.EXCEPTION};
 
-export type EntryStacktrace = {
-  data: StacktraceType;
-  type: EntryType.STACKTRACE;
-};
+export type EntryStacktrace = {data: StacktraceType; type: EntryType.STACKTRACE};
 
-export type EntrySpans = {
-  data: RawSpanType[];
-  type: EntryType.SPANS;
-};
+export type EntrySpans = {data: RawSpanType[]; type: EntryType.SPANS};
 
-export type AggregateEntrySpans = {
-  data: AggregateSpanType[];
-  type: EntryType.SPANS;
-};
+type AggregateEntrySpans = {data: AggregateSpanType[]; type: EntryType.SPANS};
 
 type EntryMessage = {
-  data: {
-    formatted: string;
-    params?: Record<string, any> | any[];
-  };
+  data: {formatted: string; params?: Record<string, any> | any[]};
   type: EntryType.MESSAGE;
 };
 
-export interface EntryRequestDataDefault {
+interface EntryRequestDataDefault {
   apiTarget: null;
-  method: string;
+  method: string | null;
   url: string;
   cookies?: Array<[key: string, value: string] | null>;
   data?: string | null | Record<string, any> | Array<[key: string, value: any]>;
-  env?: Record<string, string>;
+  env?: Record<string, string> | null;
   fragment?: string | null;
   headers?: Array<[key: string, value: string] | null>;
   inferredContentType?:
@@ -348,8 +309,10 @@ export interface EntryRequestDataDefault {
   query?: Array<[key: string, value: string] | null> | string;
 }
 
-export interface EntryRequestDataGraphQl
-  extends Omit<EntryRequestDataDefault, 'apiTarget' | 'data'> {
+export interface EntryRequestDataGraphQl extends Omit<
+  EntryRequestDataDefault,
+  'apiTarget' | 'data'
+> {
   apiTarget: 'graphql';
   data: {
     query: string;
@@ -363,20 +326,9 @@ export type EntryRequest = {
   type: EntryType.REQUEST;
 };
 
-type EntryTemplate = {
-  data: Frame;
-  type: EntryType.TEMPLATE;
-};
+type EntryTemplate = {data: Frame; type: EntryType.TEMPLATE};
 
-type EntryCsp = {
-  data: Record<string, any>;
-  type: EntryType.CSP;
-};
-
-type EntryGeneric = {
-  data: Record<string, any>;
-  type: EntryType.EXPECTCT | EntryType.EXPECTSTAPLE | EntryType.HPKP;
-};
+type EntryCsp = {data: Record<string, any>; type: EntryType.CSP};
 
 type EntryResources = {
   data: any; // Data is unused here
@@ -394,12 +346,16 @@ export type Entry =
   | EntryRequest
   | EntryTemplate
   | EntryCsp
-  | EntryGeneric
   | EntryResources;
+
+/** Maps each EntryType to its corresponding Entry subtype. */
+export type EntryMap = {
+  [E in Entry as E['type']]: E;
+};
 
 // Contexts: https://develop.sentry.dev/sdk/event-payloads/contexts/
 
-export interface BaseContext {
+interface BaseContext {
   type: string;
 }
 
@@ -443,12 +399,18 @@ export enum DeviceContextKey {
   SUPPORTS_LOCATION_SERVICE = 'supports_location_service',
   SUPPORTS_VIBRATION = 'supports_vibration',
   USABLE_MEMORY = 'usable_memory',
+  TIMEZONE = 'timezone',
+  LOCALE = 'locale',
+  ARCHS = 'archs',
+  CHIPSET = 'chipset',
+  CONNECTION_TYPE = 'connection_type',
+  LOW_POWER_MODE = 'low_power_mode',
+  THERMAL_STATE = 'thermal_state',
 }
 
 // https://develop.sentry.dev/sdk/event-payloads/contexts/#device-context
 export interface DeviceContext
-  extends Partial<Record<DeviceContextKey, unknown>>,
-    BaseContext {
+  extends Partial<Record<DeviceContextKey, unknown>>, BaseContext {
   type: 'device';
   [DeviceContextKey.NAME]: string;
   [DeviceContextKey.ARCH]?: string;
@@ -489,10 +451,16 @@ export interface DeviceContext
   [DeviceContextKey.SUPPORTS_LOCATION_SERVICE]?: boolean;
   [DeviceContextKey.SUPPORTS_VIBRATION]?: boolean;
   [DeviceContextKey.USABLE_MEMORY]?: number;
+  [DeviceContextKey.LOCALE]?: string;
+  [DeviceContextKey.ARCHS]?: string[];
+  [DeviceContextKey.CHIPSET]?: string;
+  [DeviceContextKey.CONNECTION_TYPE]?: string;
+  [DeviceContextKey.LOW_POWER_MODE]?: boolean;
+  // This field is deprecated in favour of timezone field in culture context
+  [DeviceContextKey.TIMEZONE]?: string;
+  [DeviceContextKey.THERMAL_STATE]?: string;
   // This field is deprecated in favour of locale field in culture context
   language?: string;
-  // This field is deprecated in favour of timezone field in culture context
-  timezone?: string;
 }
 
 enum RuntimeContextKey {
@@ -504,8 +472,7 @@ enum RuntimeContextKey {
 
 // https://develop.sentry.dev/sdk/event-payloads/contexts/#runtime-context
 interface RuntimeContext
-  extends Partial<Record<RuntimeContextKey, unknown>>,
-    BaseContext {
+  extends Partial<Record<RuntimeContextKey, unknown>>, BaseContext {
   type: 'runtime';
   [RuntimeContextKey.BUILD]?: string;
   [RuntimeContextKey.NAME]?: string;
@@ -519,9 +486,28 @@ type OSContext = {
   name: string;
   type: string;
   version: string;
+  raw_description?: string;
 };
 
-export enum OtelContextKey {
+type UnrealContext = {
+  build_config?: string;
+  build_version?: string;
+  cpu_brand?: string;
+  crash_type?: string;
+  engine_mode?: string;
+  engine_version?: string;
+  error_message?: string;
+  game?: string;
+  is_assert?: boolean;
+  is_ensure?: boolean;
+  is_stall?: boolean;
+  os?: string;
+  platform?: string;
+  seconds_since_start?: number | string;
+  total_ram_gb?: number | string;
+};
+
+enum OtelContextKey {
   ATTRIBUTES = 'attributes',
   RESOURCE = 'resource',
 }
@@ -535,19 +521,21 @@ interface OtelContext extends Partial<Record<OtelContextKey, unknown>>, BaseCont
 }
 
 export enum UnityContextKey {
+  ACTIVE_SCENE_NAME = 'active_scene_name',
   COPY_TEXTURE_SUPPORT = 'copy_texture_support',
   EDITOR_VERSION = 'editor_version',
   INSTALL_MODE = 'install_mode',
+  IS_MAIN_THREAD = 'is_main_thread',
   RENDERING_THREADING_MODE = 'rendering_threading_mode',
   TARGET_FRAME_RATE = 'target_frame_rate',
 }
 
-// Unity Context
-// TODO(Priscila): Add this context to the docs
 export interface UnityContext {
+  [UnityContextKey.ACTIVE_SCENE_NAME]: string;
   [UnityContextKey.COPY_TEXTURE_SUPPORT]: string;
   [UnityContextKey.EDITOR_VERSION]: string;
   [UnityContextKey.INSTALL_MODE]: string;
+  [UnityContextKey.IS_MAIN_THREAD]: boolean;
   [UnityContextKey.RENDERING_THREADING_MODE]: string;
   [UnityContextKey.TARGET_FRAME_RATE]: string;
   type: 'unity';
@@ -555,6 +543,7 @@ export interface UnityContext {
 
 export enum MemoryInfoContextKey {
   ALLOCATED_BYTES = 'allocated_bytes',
+  TOTAL_ALLOCATED_BYTES = 'total_allocated_bytes',
   FRAGMENTED_BYTES = 'fragmented_bytes',
   HEAP_SIZE_BYTES = 'heap_size_bytes',
   HIGH_MEMORY_LOAD_THRESHOLD_BYTES = 'high_memory_load_threshold_bytes',
@@ -571,8 +560,6 @@ export enum MemoryInfoContextKey {
   PAUSE_DURATIONS = 'pause_durations',
 }
 
-// MemoryInfo Context
-// TODO(Priscila): Add this context to the docs
 export interface MemoryInfoContext {
   type: 'Memory Info' | 'memory_info';
   [MemoryInfoContextKey.FINALIZATION_PENDING_COUNT]: number;
@@ -587,6 +574,7 @@ export interface MemoryInfoContext {
   [MemoryInfoContextKey.PAUSE_TIME_PERCENTAGE]?: number;
   [MemoryInfoContextKey.INDEX]?: number;
   [MemoryInfoContextKey.ALLOCATED_BYTES]?: number;
+  [MemoryInfoContextKey.TOTAL_ALLOCATED_BYTES]?: number;
   [MemoryInfoContextKey.FRAGMENTED_BYTES]?: number;
   [MemoryInfoContextKey.HEAP_SIZE_BYTES]?: number;
   [MemoryInfoContextKey.HIGH_MEMORY_LOAD_THRESHOLD_BYTES]?: number;
@@ -601,8 +589,6 @@ export enum ThreadPoolInfoContextKey {
   AVAILABLE_COMPLETION_PORT_THREADS = 'available_completion_port_threads',
 }
 
-// ThreadPoolInfo Context
-// TODO(Priscila): Add this context to the docs
 export interface ThreadPoolInfoContext {
   type: 'ThreadPool Info' | 'threadpool_info';
   [ThreadPoolInfoContextKey.MIN_WORKER_THREADS]: number;
@@ -613,9 +599,7 @@ export interface ThreadPoolInfoContext {
   [ThreadPoolInfoContextKey.AVAILABLE_COMPLETION_PORT_THREADS]: number;
 }
 
-export type MetricAlertContextType = {
-  alert_rule_id?: string;
-};
+type MetricAlertContextType = {alert_rule_id?: string};
 
 export enum ProfileContextKey {
   PROFILE_ID = 'profile_id',
@@ -635,24 +619,46 @@ export interface ReplayContext {
   [ReplayContextKey.REPLAY_ID]: string;
   type: string;
 }
-export interface BrowserContext {
+interface BrowserContext {
   name: string;
   version: string;
 }
 
-export interface ResponseContext {
+/**
+ * Added by Relay when it rate limits attachments of the event.
+ */
+interface AttachmentsContext {
+  rate_limited?: Array<{
+    /**
+     * The reason code of the quota that rate limited the attachment, for example `attachment_usage_exceeded`.
+     */
+    reason_code?: string | null;
+    /**
+     * The attachment type, for example `event.minidump`.
+     */
+    type?: string | null;
+  } | null> | null;
+  /**
+   * Sentry stores contexts it doesn't know as `default`.
+   */
+  type?: string;
+}
+
+interface ResponseContext {
   data: unknown;
   type: 'response';
 }
 
 // event.contexts.flags can be overriden by the user so the type is not strict
 export type FeatureFlag = {flag?: string; result?: boolean};
-export type Flags = {values?: FeatureFlag[]};
+type Flags = {values?: Array<FeatureFlag | null>};
 
 export type EventContexts = {
   'Current Culture'?: CultureContext;
   'Memory Info'?: MemoryInfoContext;
   'ThreadPool Info'?: ThreadPoolInfoContext;
+  app?: AppContext;
+  attachments?: AttachmentsContext;
   browser?: BrowserContext;
   client_os?: OSContext;
   cloud_resource?: CloudResourceContext;
@@ -660,6 +666,8 @@ export type EventContexts = {
   device?: DeviceContext;
   feedback?: Record<string, any>;
   flags?: Flags;
+  gpu?: GPUContext;
+  gpu_crash?: GPUCrashContext;
   memory_info?: MemoryInfoContext;
   metric_alert?: MetricAlertContextType;
   missing_instrumentation?: MissingInstrumentationContext;
@@ -675,36 +683,26 @@ export type EventContexts = {
   threadpool_info?: ThreadPoolInfoContext;
   trace?: TraceContextType;
   unity?: UnityContext;
+  unreal?: UnrealContext;
+  wer?: WERContext;
 };
 
 export type Measurement = {value: number; type?: string; unit?: string};
 
 export type EventTag = {key: string; value: string};
+export type EventTagWithMeta = EventTag & {meta?: Record<string, any>};
 
-export type EventUser = {
+type EventUser = {
   data?: string | null;
   email?: string;
+  geo?: {city?: string; country_code?: string; region?: string; subdivision?: string};
   id?: string;
   ip_address?: string;
   name?: string | null;
   username?: string | null;
 };
 
-export type PerformanceDetectorData = {
-  causeSpanIds: string[];
-  offenderSpanIds: string[];
-  parentSpanIds: string[];
-  issueType?: IssueType;
-};
-
-type EventEvidenceDisplay = {
-  /**
-   * Used for alerting, probably not useful for the UI
-   */
-  important: boolean;
-  name: string;
-  value: string;
-};
+export type EventEvidenceDisplay = {important: boolean; name: string; value: string};
 
 export type EventOccurrence = {
   detectionTime: string;
@@ -763,23 +761,15 @@ interface EventBase {
   size: number;
   tags: EventTag[];
   title: string;
-  type:
-    | EventOrGroupType.CSP
-    | EventOrGroupType.DEFAULT
-    | EventOrGroupType.EXPECTCT
-    | EventOrGroupType.EXPECTSTAPLE
-    | EventOrGroupType.HPKP;
+  type: EventOrGroupType.CSP | EventOrGroupType.DEFAULT;
   user: EventUser | null;
   _meta?: Record<string, any>;
   context?: Record<string, any>;
   dateCreated?: string;
-  device?: Record<string, any>;
   endTimestamp?: number;
+  formatted?: {content: string; format: string};
   groupID?: string;
-  groupingConfig?: {
-    enhancements: string;
-    id: string;
-  };
+  groupingConfig?: {enhancements: string; id: string};
   issueCategory?: IssueCategory;
   latestEventID?: string | null;
   measurements?: Record<string, Measurement>;
@@ -791,12 +781,9 @@ interface EventBase {
   projectSlug?: string;
   release?: EventRelease | null;
   resolvedWith?: string[];
-  sdk?: {
-    name: string;
-    version: string;
-  } | null;
+  sdk?: {name: string | null; version: string | null} | null;
   sdkUpdates?: SDKUpdatesSuggestion[];
-  userReport?: any;
+  userReport?: UserReport | null;
 }
 
 interface TraceEventContexts extends EventContexts {
@@ -804,8 +791,10 @@ interface TraceEventContexts extends EventContexts {
   profile?: ProfileContext;
 }
 
-export interface EventTransaction
-  extends Omit<EventBase, 'entries' | 'type' | 'contexts'> {
+export interface EventTransaction extends Omit<
+  EventBase,
+  'entries' | 'type' | 'contexts'
+> {
   contexts: TraceEventContexts;
   endTimestamp: number;
   // EntryDebugMeta is required for profiles to render in the span
@@ -815,35 +804,6 @@ export interface EventTransaction
   >;
   startTimestamp: number;
   type: EventOrGroupType.TRANSACTION;
-  perfProblem?: PerformanceDetectorData;
-}
-
-export interface AggregateEventTransaction
-  extends Omit<
-    EventTransaction,
-    | 'crashFile'
-    | 'culprit'
-    | 'dist'
-    | 'dateReceived'
-    | 'errors'
-    | 'location'
-    | 'metadata'
-    | 'message'
-    | 'occurrence'
-    | 'type'
-    | 'size'
-    | 'user'
-    | 'eventID'
-    | 'fingerprints'
-    | 'id'
-    | 'projectID'
-    | 'tags'
-    | 'title'
-  > {
-  count: number;
-  frequency: number;
-  total: number;
-  type: EventOrGroupType.AGGREGATE_TRANSACTION;
 }
 
 export interface EventError extends Omit<EventBase, 'entries' | 'type'> {
@@ -864,3 +824,89 @@ export type EventIdResponse = {
   organizationSlug: string;
   projectSlug: string;
 };
+
+/**
+ * A value Symbolicator extracted from a native crash: a variable or a structure member.
+ * A value without `value`, `members` and `pointer_address` could not be read.
+ * https://github.com/getsentry/symbolicator/blob/master/crates/symbolicator-native/src/interface/variables.rs
+ */
+export interface NativeFrameVariableValue {
+  /**
+   * Structure members. For a pointer, the members of the final pointee. A member at
+   * Relay's depth limit is a JSON string. Below a nested pointee the members as a whole
+   * can be at that limit.
+   * TODO: Remove the outer `| string` once
+   * https://github.com/getsentry/symbolicator/pull/2211 is deployed.
+   */
+  members?: Record<string, NativeFrameVariableValue | string> | string;
+  /**
+   * Dereferenced value of a pointer, a JSON string at Relay's depth limit.
+   * TODO: Remove once https://github.com/getsentry/symbolicator/pull/2211 is deployed.
+   */
+  pointee?: NativeFrameVariableValue | string;
+  /**
+   * The pointer chain: one address per pointer level, outermost first, ending at the
+   * first address that cannot be dereferenced. A single address until
+   * https://github.com/getsentry/symbolicator/pull/2211 is deployed.
+   */
+  pointer_address?: string | string[];
+  /**
+   * Type name, empty when Symbolicator does not support the type. Missing when Relay's
+   * size limit cut the value.
+   */
+  type?: string;
+  /**
+   * Formatted value. For a pointer, the value of the final pointee. Bytes of an
+   * unknown encoding are a list of hex strings.
+   */
+  value?: boolean | number | string | string[];
+}
+
+/** A native variable in `frame.vars`. `kind` describes the variable's scope. */
+export interface NativeFrameVariable extends NativeFrameVariableValue {
+  kind: 'local' | 'parameter';
+}
+
+interface FrameVariableBase {
+  name: string;
+  /** Annotations for this value; len is the original string or collection length. */
+  meta?: Partial<Meta>;
+  /**
+   * Addresses of the native pointers that were dereferenced to reach this value,
+   * outermost first.
+   */
+  pointerAddresses?: readonly string[];
+  /** Native type label, when provided separately by Symbolicator. */
+  type?: string;
+}
+
+type FrameVariableCollection = FrameVariableBase & {
+  children: readonly FrameVariable[];
+} & ({kind: 'object'} | {kind: 'array'});
+
+interface FrameVariableScalar extends FrameVariableBase {
+  kind: 'number' | 'string' | 'unformatted' | 'boolean';
+  /** Preserve pointer addresses and full numeric precision. */
+  value: string;
+}
+
+interface FrameVariableNull extends FrameVariableBase {
+  kind: 'null';
+  value?: string;
+}
+
+interface FrameVariableUnavailable extends FrameVariableBase {
+  kind: 'unavailable';
+}
+
+/**
+ * Renderer model built from frame.vars. Here `kind` selects the display representation,
+ * unlike NativeFrameVariable.kind, which describes local variables and parameters.
+ * Legacy native strings are preserved verbatim; Symbolicator's native payloads supply
+ * a separate type label, the pointer chain and an already-formatted value.
+ */
+export type FrameVariable =
+  | FrameVariableCollection
+  | FrameVariableScalar
+  | FrameVariableNull
+  | FrameVariableUnavailable;

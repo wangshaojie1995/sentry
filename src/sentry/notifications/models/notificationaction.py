@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABCMeta, abstractmethod
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -10,7 +10,7 @@ from django.db import models
 
 from sentry.backup.scopes import RelocationScope
 from sentry.db.models import FlexibleForeignKey, Model, sane_repr
-from sentry.db.models.base import region_silo_model
+from sentry.db.models.base import cell_silo_model
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
 from sentry.integrations.types import ExternalProviders
 from sentry.models.organization import Organization
@@ -52,12 +52,14 @@ class ActionService(FlexibleIntEnum):
     SENTRY_NOTIFICATION = 5  # Use personal notification platform (src/sentry/notifications)
     OPSGENIE = 6
     DISCORD = 7
+    SLACK_STAGING = 8
 
     @classmethod
     def as_choices(cls) -> tuple[tuple[int, str], ...]:
         assert ExternalProviders.EMAIL.name is not None
         assert ExternalProviders.PAGERDUTY.name is not None
         assert ExternalProviders.SLACK.name is not None
+        assert ExternalProviders.SLACK_STAGING.name is not None
         assert ExternalProviders.MSTEAMS.name is not None
         assert ExternalProviders.OPSGENIE.name is not None
         assert ExternalProviders.DISCORD.name is not None
@@ -65,6 +67,7 @@ class ActionService(FlexibleIntEnum):
             (cls.EMAIL.value, ExternalProviders.EMAIL.name),
             (cls.PAGERDUTY.value, ExternalProviders.PAGERDUTY.name),
             (cls.SLACK.value, ExternalProviders.SLACK.name),
+            (cls.SLACK_STAGING.value, ExternalProviders.SLACK_STAGING.name),
             (cls.MSTEAMS.value, ExternalProviders.MSTEAMS.name),
             (cls.SENTRY_APP.value, "sentry_app"),
             (cls.SENTRY_NOTIFICATION.value, "sentry_notification"),
@@ -118,7 +121,7 @@ class ActionTrigger(FlexibleIntEnum):
 
 
 class ActionRegistration(metaclass=ABCMeta):
-    def __init__(self, action: NotificationAction):
+    def __init__(self, action: NotificationAction) -> None:
         self.action = action
 
     @abstractmethod
@@ -185,15 +188,15 @@ class AbstractNotificationAction(Model):
         abstract = True
 
 
-@region_silo_model
+@cell_silo_model
 class NotificationActionProject(Model):
     __relocation_scope__ = {RelocationScope.Global, RelocationScope.Organization}
 
     project = FlexibleForeignKey("sentry.Project")
-    action = FlexibleForeignKey("sentry.NotificationAction")
+    action = FlexibleForeignKey("notifications.NotificationAction")
 
     class Meta:
-        app_label = "sentry"
+        app_label = "notifications"
         db_table = "sentry_notificationactionproject"
 
     def get_relocation_scope(self) -> RelocationScope:
@@ -201,7 +204,7 @@ class NotificationActionProject(Model):
         return action.get_relocation_scope()
 
 
-@region_silo_model
+@cell_silo_model
 class NotificationAction(AbstractNotificationAction):
     """
     Generic notification action model to programmatically route depending on the trigger (or source) for the notification
@@ -220,11 +223,13 @@ class NotificationAction(AbstractNotificationAction):
     trigger_type = models.SmallIntegerField(choices=_trigger_types)
 
     class Meta:
-        app_label = "sentry"
+        app_label = "notifications"
         db_table = "sentry_notificationaction"
 
     @classmethod
-    def register_action(cls, trigger_type: int, service_type: int, target_type: int):
+    def register_action(
+        cls, trigger_type: int, service_type: int, target_type: int
+    ) -> Callable[[type[ActionRegistrationT]], type[ActionRegistrationT]]:
         """
         Register a new trigger/service/target combination for NotificationActions.
         For example, allowing audit-logs (trigger) to fire actions to slack (service) channels (target)
@@ -262,7 +267,7 @@ class NotificationAction(AbstractNotificationAction):
         return inner
 
     @classmethod
-    def get_trigger_types(cls):
+    def get_trigger_types(cls) -> tuple[tuple[int, str], ...]:
         return cls._trigger_types
 
     @classmethod
@@ -291,7 +296,7 @@ class NotificationAction(AbstractNotificationAction):
         """
         return {"trigger": NotificationAction.get_trigger_text(self.trigger_type)}
 
-    def fire(self, *args, **kwargs):
+    def fire(self, *args: object, **kwargs: object) -> None:
         registration = NotificationAction.get_registration(
             self.trigger_type, self.service_type, self.target_type
         )

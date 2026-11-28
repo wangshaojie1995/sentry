@@ -1,37 +1,8 @@
-import {Fragment} from 'react';
+import {getKnownData} from './utils';
 
-import {render, screen} from 'sentry-test/reactTestingLibrary';
-
-import {
-  getKnownData,
-  getKnownStructuredData,
-  getUnknownData,
-} from 'sentry/components/events/contexts/utils';
-
-describe('contexts utils', function () {
-  describe('getUnknownData', function () {
-    it('filters out unknown data and transforms into the right way', function () {
-      const allData = {
-        id: 1,
-        email: 'a@a.com',
-        username: 'a',
-        count: 1000,
-        type: 'type',
-        title: 'title',
-      };
-      const knownKeys = ['id', 'email'];
-
-      const unknownData = getUnknownData({allData, knownKeys});
-
-      expect(unknownData).toEqual([
-        {key: 'username', value: 'a', subject: 'username', meta: undefined},
-        {key: 'count', value: 1000, subject: 'count', meta: undefined},
-      ]);
-    });
-  });
-
-  describe('getKnownData', function () {
-    it('filters out known data and transforms into the right way', function () {
+describe('contexts utils', () => {
+  describe('getKnownData', () => {
+    it('filters out known data and transforms into the right way', () => {
       const data = {
         device_app_hash: '2421fae1ac9237a8131e74883e52b0f7034a143f',
         build_type: 0,
@@ -50,27 +21,18 @@ describe('contexts utils', function () {
         knownDataTypes,
         onGetKnownDataDetails: v => {
           if (v.type === 'device_app_hash') {
-            return {
-              subject: 'Device App Hash',
-              value: v.data.device_app_hash,
-            };
+            return {subject: 'Device App Hash', value: v.data.device_app_hash};
           }
 
           if (v.type === 'app_name') {
-            return {
-              subject: 'App Name',
-              value: v.data.app_name,
-            };
+            return {subject: 'App Name', value: v.data.app_name};
           }
 
           if (v.type === 'build_type') {
-            return {
-              subject: 'Build Type',
-              value: v.data.build_type,
-            };
+            return {subject: 'Build Type', value: v.data.build_type};
           }
 
-          return undefined;
+          return;
         },
       });
 
@@ -90,7 +52,7 @@ describe('contexts utils', function () {
       ]);
     });
 
-    it('does not format the value when displaying raw', function () {
+    it('does not format the value when displaying raw', () => {
       const data = {device_app_hash: 'abc'};
       const knownDataTypes = ['device_app_hash'];
 
@@ -99,13 +61,10 @@ describe('contexts utils', function () {
         knownDataTypes,
         onGetKnownDataDetails: v => {
           if (v.type === 'device_app_hash') {
-            return {
-              subject: 'Device App Hash',
-              value: v.data.device_app_hash,
-            };
+            return {subject: 'Device App Hash', value: v.data.device_app_hash};
           }
 
-          return undefined;
+          return;
         },
       });
 
@@ -117,48 +76,6 @@ describe('contexts utils', function () {
           meta: undefined,
         },
       ]);
-    });
-  });
-
-  describe('getKnownStructuredData', function () {
-    it('formats the output from getKnownData into StructuredEventData', function () {
-      const data = {device_app_hash: 'abc'};
-      const knownDataTypes = ['device_app_hash'];
-      const knownData = getKnownData({
-        data,
-        knownDataTypes,
-        onGetKnownDataDetails: v => {
-          if (v.type === 'device_app_hash') {
-            return {
-              subject: 'Device App Hash',
-              value: v.data.device_app_hash,
-            };
-          }
-
-          return undefined;
-        },
-      });
-      const errMeta = {
-        device_app_hash: {
-          '': {
-            err: [
-              [
-                'invalid_data',
-                {
-                  reason: 'bad device',
-                },
-              ],
-            ],
-          },
-        },
-      };
-
-      const knownStructuredData = getKnownStructuredData(knownData, errMeta);
-      expect(knownData[0]!.key).toEqual(knownStructuredData[0]!.key);
-      expect(knownData[0]!.subject).toEqual(knownStructuredData[0]!.subject);
-      render(<Fragment>{knownStructuredData[0]!.value as React.ReactNode}</Fragment>);
-      expect(screen.getByText(`${knownData[0]!.value}`)).toBeInTheDocument();
-      expect(screen.getByTestId('annotated-text-error-icon')).toBeInTheDocument();
     });
   });
 });

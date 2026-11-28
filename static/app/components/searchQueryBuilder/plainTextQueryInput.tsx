@@ -1,16 +1,20 @@
 import {
-  type ChangeEvent,
-  type KeyboardEvent,
-  type SyntheticEvent,
   useCallback,
   useRef,
   useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+  type SyntheticEvent,
 } from 'react';
 import styled from '@emotion/styled';
 
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import HighlightQuery from 'sentry/components/searchSyntax/renderer';
-import {space} from 'sentry/styles/space';
+import {HighlightQuery} from 'sentry/components/searchSyntax/renderer';
+
+import {
+  useSearchQueryBuilderConfig,
+  useSearchQueryBuilderLayout,
+  useSearchQueryBuilderState,
+} from './context';
 
 interface PlainTextQueryInputProps {
   label?: string;
@@ -18,24 +22,28 @@ interface PlainTextQueryInputProps {
 
 export function PlainTextQueryInput({label}: PlainTextQueryInputProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const {query, parsedQuery, dispatch, handleSearch, size, placeholder, disabled} =
-    useSearchQueryBuilder();
+  const {query, parsedQuery, dispatch, handleSearch} = useSearchQueryBuilderState();
+  const {placeholder, disabled} = useSearchQueryBuilderConfig();
+  const {size} = useSearchQueryBuilderLayout();
   const [cursorPosition, setCursorPosition] = useState(0);
 
-  const setCursorPositionOnEvent = (event: SyntheticEvent<HTMLTextAreaElement>) => {
-    if (event.currentTarget !== document.activeElement) {
-      setCursorPosition(-1);
-    } else {
-      setCursorPosition(event.currentTarget.selectionStart);
-    }
-  };
+  const setCursorPositionOnEvent = useCallback(
+    (event: SyntheticEvent<HTMLTextAreaElement>) => {
+      if (event.currentTarget === document.activeElement) {
+        setCursorPosition(event.currentTarget.selectionStart);
+      } else {
+        setCursorPosition(-1);
+      }
+    },
+    []
+  );
 
   const onChange = useCallback(
     (e: ChangeEvent<HTMLTextAreaElement>) => {
       setCursorPositionOnEvent(e);
       dispatch({type: 'UPDATE_QUERY', query: e.target.value});
     },
-    [dispatch]
+    [dispatch, setCursorPositionOnEvent]
   );
 
   const onKeyDown = useCallback(
@@ -47,7 +55,7 @@ export function PlainTextQueryInput({label}: PlainTextQueryInputProps) {
         handleSearch(query);
       }
     },
-    [handleSearch, query]
+    [handleSearch, query, setCursorPositionOnEvent]
   );
 
   return (
@@ -87,23 +95,23 @@ const InputWrapper = styled('div')`
 const Highlight = styled('div')<{size: 'small' | 'normal'}>`
   padding: ${p =>
     p.size === 'small'
-      ? `${space(0.75)} ${space(1)}`
-      : `${space(0.75)} 48px ${space(0.75)} 44px`};
+      ? `${p.theme.space.sm} ${p.theme.space.md}`
+      : `${p.theme.space.sm} 48px ${p.theme.space.sm} 44px`};
   width: 100%;
   height: 100%;
   user-select: none;
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 24px;
-  font-size: ${p => p.theme.fontSizeSmall};
-  font-family: ${p => p.theme.text.familyMono};
+  font-size: ${p => p.theme.font.size.sm};
+  font-family: ${p => p.theme.font.family.mono};
 `;
 
 const InvisibleInput = styled('textarea')<{size: 'small' | 'normal'}>`
   padding: ${p =>
     p.size === 'small'
-      ? `${space(0.75)} ${space(1)}`
-      : `${space(0.75)} 48px ${space(0.75)} 44px`};
+      ? `${p.theme.space.sm} ${p.theme.space.md}`
+      : `${p.theme.space.sm} 48px ${p.theme.space.sm} 44px`};
   position: absolute;
   inset: 0;
   resize: none;
@@ -113,16 +121,16 @@ const InvisibleInput = styled('textarea')<{size: 'small' | 'normal'}>`
   line-height: 25px;
   margin-bottom: -1px;
   background: transparent;
-  font-size: ${p => p.theme.fontSizeSmall};
-  font-family: ${p => p.theme.text.familyMono};
-  caret-color: ${p => p.theme.subText};
+  font-size: ${p => p.theme.font.size.sm};
+  font-family: ${p => p.theme.font.family.mono};
+  caret-color: ${p => p.theme.tokens.interactive.link.neutral.rest};
   color: transparent;
 
   &::selection {
     background: rgba(0, 0, 0, 0.2);
   }
   &::placeholder {
-    color: ${p => p.theme.formPlaceholder};
+    color: ${p => p.theme.colors.gray300};
   }
   :placeholder-shown {
     overflow: hidden;
@@ -131,6 +139,6 @@ const InvisibleInput = styled('textarea')<{size: 'small' | 'normal'}>`
   }
 
   [disabled] {
-    color: ${p => p.theme.disabled};
+    color: ${p => p.theme.tokens.content.disabled};
   }
 `;

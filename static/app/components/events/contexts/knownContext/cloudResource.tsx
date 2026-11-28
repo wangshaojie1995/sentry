@@ -1,4 +1,4 @@
-import {getContextKeys} from 'sentry/components/events/contexts/utils';
+import {getContextKeys} from 'sentry/components/events/contexts/dataUtils';
 import {t} from 'sentry/locale';
 import type {KeyValueListData} from 'sentry/types/group';
 
@@ -35,7 +35,7 @@ const CLOUD_PROVIDERS = {
 };
 
 export function getCloudResourceContextData({
-  data = {},
+  data,
   meta,
 }: {
   data: CloudResourceContext;

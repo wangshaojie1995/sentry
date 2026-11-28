@@ -1,5 +1,5 @@
 import type {CalendarProps, DateRangeProps, Range, RangeKeyDict} from 'react-date-range';
-import format from 'date-fns/format';
+import moment from 'moment-timezone';
 
 /**
  * Auto-mock of the react-date-range library for jest
@@ -17,16 +17,13 @@ type DatePickerInputProps = {
   onChange?: (date: Date) => void;
 };
 
-type DateRangeInputsProps = {
-  onChange: (range: Range) => void;
-  range: Range;
-};
+type DateRangeInputsProps = {onChange: (range: Range) => void; range: Range};
 
 function DatePickerInput({date, onChange, ...props}: DatePickerInputProps) {
   return (
     <input
       type="date"
-      value={date ? format(date, 'yyyy-MM-dd') : ''}
+      value={date ? moment(date).format('YYYY-MM-DD') : ''}
       onChange={e => {
         const newDate = new Date(e.target.value + 'T00:00:00');
 

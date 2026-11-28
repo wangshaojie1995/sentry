@@ -1,0 +1,84 @@
+import {Outlet} from 'react-router';
+import {useQueryStates} from 'nuqs';
+
+import {FeatureBadge} from '@sentry/scraps/badge';
+import {Stack} from '@sentry/scraps/layout';
+
+import {AnalyticsArea} from 'sentry/components/analyticsArea';
+import {NoProjectMessage} from 'sentry/components/noProjectMessage';
+import {PageFiltersContainer} from 'sentry/components/pageFilters/container';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {defined} from 'sentry/utils/defined';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {ExploreSavedQueryBreadcrumbs} from 'sentry/views/explore/components/exploreSavedQueryBreadcrumbs';
+import {parseAsScalar} from 'sentry/views/explore/queryParams/parsers';
+import {TopBar} from 'sentry/views/navigation/topBar';
+
+import {CONVERSATIONS_LANDING_TITLE, MAX_PICKABLE_DAYS} from './settings';
+
+function ConversationsLayout() {
+  const organization = useOrganization();
+  const {conversationId} = useParams<{conversationId?: string}>();
+  const isDetailPage = !!conversationId;
+
+  return (
+    <SentryDocumentTitle title={CONVERSATIONS_LANDING_TITLE} orgSlug={organization.slug}>
+      <AnalyticsArea name="explore.conversations">
+        <Stack flex={1}>
+          <ConversationsHeader />
+          <NoProjectMessage organization={organization}>
+            <PageFiltersContainer
+              maxPickableDays={MAX_PICKABLE_DAYS}
+              skipLoadLastUsed={isDetailPage}
+            >
+              <Outlet />
+            </PageFiltersContainer>
+          </NoProjectMessage>
+        </Stack>
+      </AnalyticsArea>
+    </SentryDocumentTitle>
+  );
+}
+
+function ConversationsHeader() {
+  const {conversationId} = useParams<{conversationId?: string}>();
+  const isDetailPage = !!conversationId;
+
+  // The detail page renders its own breadcrumbs (with the project badge and
+  // copy affordance) into the TopBar slots, so the layout only owns the title
+  // for the landing page.
+  return isDetailPage ? null : <ConversationsLandingHeader />;
+}
+
+function ConversationsLandingHeader() {
+  const [{title: savedQueryTitle, id: savedQueryId}] = useQueryStates({
+    title: parseAsScalar,
+    id: parseAsScalar,
+  });
+  const hasSavedQuery =
+    defined(savedQueryId) && defined(savedQueryTitle) && savedQueryTitle.length > 0;
+
+  if (!hasSavedQuery) {
+    return (
+      <TopBar.Slot
+        name="breadcrumbs"
+        title={{
+          type: 'page-title',
+          label: CONVERSATIONS_LANDING_TITLE,
+          trailingActions: {type: 'badge', element: <FeatureBadge type="new" />},
+        }}
+      />
+    );
+  }
+
+  return (
+    <ExploreSavedQueryBreadcrumbs
+      surface="agents"
+      savedQueryId={savedQueryId}
+      title={savedQueryTitle}
+    />
+  );
+}
+
+export default ConversationsLayout;

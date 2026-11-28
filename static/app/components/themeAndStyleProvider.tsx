@@ -1,17 +1,26 @@
-import {Fragment, useEffect} from 'react';
+import {Fragment, lazy, useRef} from 'react';
 import {createPortal} from 'react-dom';
 import createCache from '@emotion/cache';
 import {CacheProvider, ThemeProvider} from '@emotion/react';
+import {useStore} from 'zustand';
 
-import {loadPreferencesState} from 'sentry/actionCreators/preferences';
-import ConfigStore from 'sentry/stores/configStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import GlobalStyles from 'sentry/styles/global';
-import {darkTheme, lightTheme} from 'sentry/utils/theme';
+import {darkTheme, lightTheme} from '@sentry/scraps/theme';
 
-type Props = {
-  children: React.ReactNode;
-};
+import {printConsoleBanner} from 'sentry/bootstrap/printConsoleBanner';
+import {NODE_ENV} from 'sentry/constants';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {GlobalStyles} from 'sentry/styles/global';
+
+const SentryComponentInspector =
+  NODE_ENV === 'development'
+    ? lazy(() =>
+        import('sentry/components/inspector').then(module => ({
+          default: module.SentryComponentInspector,
+        }))
+      )
+    : null;
+
+type Props = {children: React.ReactNode};
 
 // XXX(epurkhiser): We create our own emotion cache object to disable the
 // stylis prefixer plugin. This plugin does NOT use browserlist to determine
@@ -28,22 +37,32 @@ cache.compat = true;
  * Also injects the sentry GlobalStyles .
  */
 export function ThemeAndStyleProvider({children}: Props) {
-  useEffect(() => void loadPreferencesState(), []);
+  const colorMode = useStore(ConfigStore, state => state.theme);
 
-  const config = useLegacyStore(ConfigStore);
-  const theme = config.theme === 'dark' ? darkTheme : lightTheme;
+  const theme = colorMode === 'dark' ? darkTheme : lightTheme;
+
+  const didPrintBanner = useRef(false);
+  // oxlint-disable-next-line react/refs
+  if (!didPrintBanner.current && NODE_ENV !== 'development' && NODE_ENV !== 'test') {
+    didPrintBanner.current = true;
+    printConsoleBanner(theme.tokens.content.accent, theme.font.family.mono);
+  }
 
   return (
     <ThemeProvider theme={theme}>
-      <GlobalStyles isDark={config.theme === 'dark'} theme={theme} />
+      <GlobalStyles theme={theme} />
       <CacheProvider value={cache}>{children}</CacheProvider>
       {createPortal(
         <Fragment>
-          <meta name="color-scheme" content={config.theme} />
-          <meta name="theme-color" content={theme.sidebar.background} />
+          <meta name="color-scheme" content={colorMode} />
+          <meta name="theme-color" content={theme.tokens.background.primary} />
         </Fragment>,
         document.head
       )}
+      {/* Only render the inspector in development */}
+      {NODE_ENV === 'development' && SentryComponentInspector ? (
+        <SentryComponentInspector />
+      ) : null}
     </ThemeProvider>
   );
 }

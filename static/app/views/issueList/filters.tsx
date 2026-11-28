@@ -1,99 +1,64 @@
-import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import {DatePageFilter} from 'sentry/components/organizations/datePageFilter';
-import {EnvironmentPageFilter} from 'sentry/components/organizations/environmentPageFilter';
-import PageFilterBar from 'sentry/components/organizations/pageFilterBar';
-import {ProjectPageFilter} from 'sentry/components/organizations/projectPageFilter';
-import {space} from 'sentry/styles/space';
-import useOrganization from 'sentry/utils/useOrganization';
-import IssueListSortOptions from 'sentry/views/issueList/actions/sortOptions';
-import {IssueSearchWithSavedSearches} from 'sentry/views/issueList/issueSearchWithSavedSearches';
+import {Flex, Grid} from '@sentry/scraps/layout';
+
+import {DatePageFilter} from 'sentry/components/pageFilters/date/datePageFilter';
+import {EnvironmentPageFilter} from 'sentry/components/pageFilters/environment/environmentPageFilter';
+import {PageFilterBar} from 'sentry/components/pageFilters/pageFilterBar';
+import {ProjectPageFilter} from 'sentry/components/pageFilters/project/projectPageFilter';
+
+import {IssueListSortOptions} from './actions/sortOptions';
+import {IssueViewSaveButton} from './issueViews/issueViewSaveButton';
+import {IssueSearch} from './issueSearch';
+import type {IssueSortOptions} from './utils';
 
 interface Props {
   onSearch: (query: string) => void;
   onSortChange: (sort: string) => void;
   query: string;
-  sort: string;
+  sort: IssueSortOptions;
 }
 
-function IssueListFilters({query, sort, onSortChange, onSearch}: Props) {
-  const organization = useOrganization();
+const RESET_PARAMS_ON_CHANGE = ['page', 'cursor'];
 
-  const hasNewLayout = organization.features.includes('issue-stream-table-layout');
-
+export function IssueListFilters({query, sort, onSortChange, onSearch}: Props) {
   return (
-    <FiltersContainer hasNewLayout={hasNewLayout}>
+    <Grid
+      columns={{zero: '100%', xl: '1fr auto', '4xl': 'auto 1fr auto'}}
+      areas={{
+        zero: `
+          "page-filters"
+          "search"
+          "sort-save"
+        `,
+        xl: `
+          "page-filters sort-save"
+          "search search"
+        `,
+        '4xl': '"page-filters search sort-save"',
+      }}
+      gap="md"
+      marginBottom="xl"
+      width="100%"
+    >
       <StyledPageFilterBar>
-        <ProjectPageFilter />
-        <EnvironmentPageFilter />
-        <DatePageFilter />
+        <ProjectPageFilter resetParamsOnChange={RESET_PARAMS_ON_CHANGE} />
+        <EnvironmentPageFilter resetParamsOnChange={RESET_PARAMS_ON_CHANGE} />
+        <DatePageFilter resetParamsOnChange={RESET_PARAMS_ON_CHANGE} />
       </StyledPageFilterBar>
 
       <Search {...{query, onSearch}} />
 
-      {organization.features.includes('issue-stream-table-layout') && (
-        <Sort
-          query={query}
-          sort={sort}
-          onSelect={onSortChange}
-          triggerSize="md"
-          showIcon={false}
-        />
-      )}
-    </FiltersContainer>
+      <Flex justifySelf="end" gap="md" area="sort-save" align="start">
+        <IssueListSortOptions sort={sort} onSelect={onSortChange} triggerSize="md" />
+
+        <IssueViewSaveButton query={query} sort={sort} />
+      </Flex>
+    </Grid>
   );
 }
 
-const FiltersContainer = styled('div')<{hasNewLayout: boolean}>`
-  display: grid;
-  column-gap: ${space(1)};
-  row-gap: ${space(1)};
-  margin-bottom: ${space(2)};
-  width: 100%;
-
-  ${p =>
-    p.hasNewLayout
-      ? css`
-          grid-template-columns: 100%;
-          grid-template-areas:
-            'page-filters'
-            'search'
-            'sort';
-
-          @media (min-width: ${p.theme.breakpoints.xsmall}) {
-            grid-template-columns: auto 1fr;
-            grid-template-areas:
-              'page-filters sort'
-              'search search';
-          }
-
-          @media (min-width: ${p.theme.breakpoints.large}) {
-            grid-template-columns: auto 1fr auto;
-            grid-template-areas: 'page-filters search sort';
-          }
-        `
-      : css`
-          grid-template-columns: 100%;
-          grid-template-areas:
-            'page-filters'
-            'search';
-
-          @media (min-width: ${p.theme.breakpoints.xsmall}) {
-            grid-template-columns: auto 1fr;
-            grid-template-areas:
-              'page-filters sort'
-              'search search';
-          }
-
-          @media (min-width: ${p.theme.breakpoints.large}) {
-            grid-template-columns: auto 1fr;
-            grid-template-areas: 'page-filters search';
-          }
-        `}
-`;
-
-const Search = styled(IssueSearchWithSavedSearches)`
+const Search = styled(IssueSearch)`
   grid-area: search;
 `;
 
@@ -101,18 +66,10 @@ const StyledPageFilterBar = styled(PageFilterBar)`
   grid-area: page-filters;
   display: flex;
   flex-basis: content;
-  width: 100%;
-  max-width: 43rem;
+  max-width: 100%;
   justify-self: start;
 
   > div > button {
     width: 100%;
   }
 `;
-
-const Sort = styled(IssueListSortOptions)`
-  grid-area: sort;
-  justify-self: end;
-`;
-
-export default IssueListFilters;

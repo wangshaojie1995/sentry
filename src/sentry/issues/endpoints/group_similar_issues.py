@@ -5,27 +5,46 @@ from rest_framework.response import Response
 
 from sentry import similarity
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
-from sentry.api.bases.group import GroupEndpoint
+from sentry.api.base import DEFAULT_DURATION_BUDGET, cell_silo_endpoint
+from sentry.api.helpers.deprecation import deprecated
 from sentry.api.serializers import serialize
+from sentry.constants import CELL_API_DEPRECATION_DATE
+from sentry.issues.endpoints.bases.group import GroupEndpoint
 from sentry.models.group import Group
+from sentry.seer.similarity.utils import project_uses_seer_similarity
 
 logger = logging.getLogger(__name__)
 
 
-def _fix_label(label) -> str:
+def _fix_label(label: tuple[str, ...] | str) -> str:
     if isinstance(label, tuple):
         return ":".join(label)
     return label
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class GroupSimilarIssuesEndpoint(GroupEndpoint):
+    max_acceptable_duration = DEFAULT_DURATION_BUDGET
+
+    """
+    This endpoint uses the legacy MinHash similarity system which has been replaced
+    by embeddings-based grouping for SaaS.
+    """
+
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
     }
 
+    @deprecated(
+        CELL_API_DEPRECATION_DATE,
+        suggested_api="sentry-api-0-organization-group-group-similar",
+        url_names=["sentry-api-0-group-similar"],
+    )
     def get(self, request: Request, group: Group) -> Response:
+        # Any project using embeddings-based grouping will not work with this endpoint
+        if project_uses_seer_similarity(group.project):
+            return Response([])
+
         features = similarity.features
 
         limit_s = request.GET.get("limit", None)

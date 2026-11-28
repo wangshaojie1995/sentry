@@ -1,17 +1,18 @@
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import Section from 'sentry/components/feedback/feedbackItem/feedbackItemSection';
-import ReplayInlineCTAPanel from 'sentry/components/feedback/feedbackItem/replayInlineCTAPanel';
-import ReplaySection from 'sentry/components/feedback/feedbackItem/replaySection';
-import Placeholder from 'sentry/components/placeholder';
+import {IconPlay} from '@sentry/icons/play';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {Placeholder} from 'sentry/components/placeholder';
 import {replayPlatforms} from 'sentry/data/platformCategories';
-import {IconPlay} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import type {Organization} from 'sentry/types/organization';
-import type {PlatformKey} from 'sentry/types/project';
 import type {FeedbackIssue} from 'sentry/utils/feedback/types';
-import useReplayCountForFeedbacks from 'sentry/utils/replayCount/useReplayCountForFeedbacks';
+import {useReplayCountForFeedbacks} from 'sentry/utils/replayCount/useReplayCountForFeedbacks';
 import {useHaveSelectedProjectsSentAnyReplayEvents} from 'sentry/utils/replays/hooks/useReplayOnboarding';
+
+import {FeedbackItemSection} from './feedbackItemSection';
+import {ReplayInlineCTAPanel} from './replayInlineCTAPanel';
+import {ReplaySection} from './replaySection';
 
 interface Props {
   eventData: Event | undefined;
@@ -19,7 +20,7 @@ interface Props {
   organization: Organization;
 }
 
-export default function FeedbackReplay({eventData, feedbackItem, organization}: Props) {
+export function FeedbackReplay({eventData, feedbackItem, organization}: Props) {
   const {feedbackHasReplay} = useReplayCountForFeedbacks();
   const hasReplayId = feedbackHasReplay(feedbackItem.id);
 
@@ -30,13 +31,16 @@ export default function FeedbackReplay({eventData, feedbackItem, organization}: 
     eventData?.tags?.find(({key}) => key === 'replayId')?.value;
   const {hasSentOneReplay, fetching: isFetchingSentOneReplay} =
     useHaveSelectedProjectsSentAnyReplayEvents();
-  const platformSupported = replayPlatforms.includes(
-    feedbackItem.project?.platform as PlatformKey
-  );
+  const platformSupported = replayPlatforms.includes(feedbackItem.project?.platform!);
 
   if (replayId && hasReplayId) {
     return (
-      <Section icon={<IconPlay size="xs" />} title={t('Linked Replay')}>
+      <FeedbackItemSection
+        collapsible
+        icon={<IconPlay size="xs" />}
+        sectionKey="replay"
+        title={t('Linked Replay')}
+      >
         <ErrorBoundary mini>
           <ReplaySection
             eventTimestampMs={new Date(feedbackItem.firstSeen).getTime()}
@@ -44,23 +48,33 @@ export default function FeedbackReplay({eventData, feedbackItem, organization}: 
             replayId={replayId}
           />
         </ErrorBoundary>
-      </Section>
+      </FeedbackItemSection>
     );
   }
 
   if ((replayId && hasReplayId === undefined) || isFetchingSentOneReplay) {
     return (
-      <Section icon={<IconPlay size="xs" />} title={t('Linked Replay')}>
+      <FeedbackItemSection
+        collapsible
+        icon={<IconPlay size="xs" />}
+        sectionKey="replay"
+        title={t('Linked Replay')}
+      >
         <Placeholder />
-      </Section>
+      </FeedbackItemSection>
     );
   }
 
   if (!hasSentOneReplay && platformSupported) {
     return (
-      <Section icon={<IconPlay size="xs" />} title={t('Linked Replay')}>
+      <FeedbackItemSection
+        collapsible
+        icon={<IconPlay size="xs" />}
+        sectionKey="replay"
+        title={t('Linked Replay')}
+      >
         <ReplayInlineCTAPanel />
-      </Section>
+      </FeedbackItemSection>
     );
   }
 

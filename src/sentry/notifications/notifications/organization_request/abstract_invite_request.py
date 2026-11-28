@@ -6,8 +6,10 @@ from typing import TYPE_CHECKING, Any
 
 from django.urls import reverse
 
+from sentry.integrations.slack.message_builder.routing import encode_action_id
 from sentry.integrations.types import ExternalProviders
 from sentry.models.organizationmember import OrganizationMember
+from sentry.models.organizationmemberinvite import OrganizationMemberInvite
 from sentry.notifications.notifications.organization_request import OrganizationRequestNotification
 from sentry.notifications.notifications.strategies.member_write_role_recipient_strategy import (
     MemberWriteRoleRecipientStrategy,
@@ -15,6 +17,7 @@ from sentry.notifications.notifications.strategies.member_write_role_recipient_s
 from sentry.notifications.utils.actions import MessageAction
 from sentry.types.actor import Actor
 from sentry.users.services.user.service import user_service
+from sentry.utils.email.sanitize import sanitize_outbound_name
 
 if TYPE_CHECKING:
     from sentry.users.models.user import User
@@ -24,7 +27,9 @@ if TYPE_CHECKING:
 class AbstractInviteRequestNotification(OrganizationRequestNotification, abc.ABC):
     RoleBasedRecipientStrategyClass = MemberWriteRoleRecipientStrategy
 
-    def __init__(self, pending_member: OrganizationMember, requester: User):
+    def __init__(
+        self, pending_member: OrganizationMember | OrganizationMemberInvite, requester: User
+    ) -> None:
         super().__init__(pending_member.organization, requester)
         self.pending_member = pending_member
 
@@ -37,7 +42,7 @@ class AbstractInviteRequestNotification(OrganizationRequestNotification, abc.ABC
         )
 
     def get_subject(self, context: Mapping[str, Any] | None = None) -> str:
-        return f"Access request to {self.organization.name}"
+        return f"Access request to {sanitize_outbound_name(self.organization.name)}"
 
     def get_recipient_context(
         self, recipient: Actor, extra_context: Mapping[str, Any]
@@ -60,7 +65,8 @@ class AbstractInviteRequestNotification(OrganizationRequestNotification, abc.ABC
                 inviter = None
             if inviter:
                 context["inviter_name"] = inviter.get_salutation_name()
-            context["inviter_name"] = inviter_name
+            else:
+                context["inviter_name"] = inviter_name
         return context
 
     def get_message_actions(
@@ -71,14 +77,22 @@ class AbstractInviteRequestNotification(OrganizationRequestNotification, abc.ABC
             MessageAction(
                 name="Approve",
                 style="primary",
-                action_id="approve_request",
+                action_id=encode_action_id(
+                    action="approve_request",
+                    organization_id=self.organization.id,
+                    project_id=None,
+                ),
                 value="approve_member",
                 label="Approve",
             ),
             MessageAction(
                 name="Reject",
                 style="danger",
-                action_id="reject_request",
+                action_id=encode_action_id(
+                    action="reject_request",
+                    organization_id=self.organization.id,
+                    project_id=None,
+                ),
                 value="reject_member",
                 label="Reject",
             ),

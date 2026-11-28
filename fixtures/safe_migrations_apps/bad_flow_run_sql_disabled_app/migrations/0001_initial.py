@@ -6,11 +6,8 @@ from sentry.new_migrations.migrations import CheckedMigration
 
 
 class Migration(CheckedMigration):
-
     initial = True
 
     dependencies = []
-
-    allow_run_sql = False
 
     operations = [migrations.RunSQL("select 1;")]

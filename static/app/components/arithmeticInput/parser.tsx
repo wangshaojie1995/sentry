@@ -2,17 +2,13 @@ import type {LocationRange} from 'peggy';
 
 import {t} from 'sentry/locale';
 
-import grammar from './grammar.pegjs';
+import {parse} from './grammar.pegjs';
 
 // This constant should stay in sync with the backend parser
 const MAX_OPERATORS = 10;
 const MAX_OPERATOR_MESSAGE = t('Maximum operators exceeded');
 
-type OperationOpts = {
-  operator: Operator;
-  rhs: Expression;
-  lhs?: Expression;
-};
+type OperationOpts = {operator: Operator; rhs: Expression; lhs?: Expression};
 
 type Operator = 'plus' | 'minus' | 'multiply' | 'divide';
 type Expression = Operation | string | number | null;
@@ -39,7 +35,7 @@ class Term {
   }
 }
 
-export class TokenConverter {
+class TokenConverter {
   numOperations: number;
   errors: string[];
   fields: Term[];
@@ -110,18 +106,14 @@ function flatten(remaining: Operation[]): Operation {
   return term;
 }
 
-type ParseResult = {
-  error: string | undefined;
-  result: Expression;
-  tc: TokenConverter;
-};
+type ParseResult = {error: string | undefined; result: Expression; tc: TokenConverter};
 
 export function parseArithmetic(query: string): ParseResult {
   const tc = new TokenConverter();
   try {
-    const result = grammar.parse(query, {tc});
+    const result = parse(query, {tc});
     return {result, error: tc.errors[0], tc};
-  } catch (error) {
+  } catch (error: any) {
     return {result: null, error: error.message, tc};
   }
 }

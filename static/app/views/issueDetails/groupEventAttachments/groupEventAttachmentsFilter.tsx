@@ -1,9 +1,9 @@
-import styled from '@emotion/styled';
+import {parseAsString, useQueryStates} from 'nuqs';
 
-import {SegmentedControl} from 'sentry/components/segmentedControl';
+import {Flex} from '@sentry/scraps/layout';
+import {SegmentedControl} from '@sentry/scraps/segmentedControl';
+
 import {t} from 'sentry/locale';
-import {useLocation} from 'sentry/utils/useLocation';
-import {useNavigate} from 'sentry/utils/useNavigate';
 
 export const enum EventAttachmentFilter {
   ALL = 'all',
@@ -17,28 +17,25 @@ interface GroupEventAttachmentsFilterProps {
   onChange?: (filter: EventAttachmentFilter) => void;
 }
 
-function GroupEventAttachmentsFilter({onChange}: GroupEventAttachmentsFilterProps) {
-  const location = useLocation();
-  const navigate = useNavigate();
+export function GroupEventAttachmentsFilter({
+  onChange,
+}: GroupEventAttachmentsFilterProps) {
+  const [{attachmentFilter}, setQueryParams] = useQueryStates({
+    attachmentFilter: parseAsString,
+    cursor: parseAsString,
+  });
 
-  const activeFilter: AttachmentFilterValue =
-    (location.query.attachmentFilter as AttachmentFilterValue | undefined) ??
-    EventAttachmentFilter.ALL;
+  const activeFilter =
+    (attachmentFilter as AttachmentFilterValue | null) ?? EventAttachmentFilter.ALL;
 
   return (
-    <FilterWrapper>
+    <Flex maxWidth="100%">
       <SegmentedControl
         aria-label={t('Attachment Filter')}
         size="sm"
         value={activeFilter}
         onChange={key => {
-          navigate(
-            {
-              pathname: location.pathname,
-              query: {...location.query, attachmentFilter: key},
-            },
-            {replace: true}
-          );
+          setQueryParams({attachmentFilter: key, cursor: null});
           onChange?.(key as EventAttachmentFilter);
         }}
       >
@@ -52,13 +49,6 @@ function GroupEventAttachmentsFilter({onChange}: GroupEventAttachmentsFilterProp
           {t('Only Crash Reports')}
         </SegmentedControl.Item>
       </SegmentedControl>
-    </FilterWrapper>
+    </Flex>
   );
 }
-
-const FilterWrapper = styled('div')`
-  display: flex;
-  justify-content: flex-end;
-`;
-
-export default GroupEventAttachmentsFilter;

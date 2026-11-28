@@ -2,70 +2,89 @@ import {EventFixture} from 'sentry-fixture/event';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {render, screen} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Frame} from 'sentry/types/event';
-import type {LineCoverage} from 'sentry/types/integrations';
-import {CodecovStatusCode, Coverage} from 'sentry/types/integrations';
 
-import Context, {getLineCoverage} from './context';
+import {Context} from './context';
 
-describe('Frame - Context', function () {
+describe('Frame - Context', () => {
   const org = OrganizationFixture();
   const project = ProjectFixture();
   const event = EventFixture({projectID: project.id});
   const frame = {filename: '/sentry/app.py', lineNo: 233} as Frame;
 
-  beforeEach(function () {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     ProjectsStore.loadInitialData([project]);
   });
 
-  const lines: Array<[number, string]> = [
-    [231, 'this is line 231'],
-    [232, 'this is line 232'],
-    [233, 'this is line 233'],
-    [234, 'this is line 234'],
-  ];
+  it('renders and copies extracted native variables when the flag is enabled', async () => {
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, {clipboard: {writeText}});
 
-  const lineCoverage: LineCoverage[] = [
-    [230, Coverage.PARTIAL],
-    [231, Coverage.PARTIAL],
-    [232, Coverage.COVERED],
-    [234, Coverage.NOT_COVERED],
-  ];
+    render(
+      <Context
+        isExpanded
+        hasContextVars
+        platform="native"
+        frame={{...frame, vars: {argc: '0x2 (int)'}}}
+        event={event}
+        registers={{}}
+        components={[]}
+      />,
+      {organization: OrganizationFixture({features: ['native-variable-extraction']})}
+    );
 
-  it("gets coverage data for the frame's lines", function () {
-    expect(getLineCoverage(lines, lineCoverage)).toEqual([
-      [Coverage.PARTIAL, Coverage.COVERED, undefined, Coverage.NOT_COVERED],
-      true,
-    ]);
+    expect(screen.getByText('0x2 (int)')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', {name: 'Copy argc value'}));
+    expect(writeText).toHaveBeenCalledWith('0x2 (int)');
   });
 
-  it("doesn't query stacktrace coverage if the flag is off", function () {
-    const mock = MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/stacktrace-coverage/`,
-      body: {status: CodecovStatusCode.NO_COVERAGE_DATA},
+  it('collapses registers only when the frame shows extracted variables', () => {
+    const props = {
+      isExpanded: true,
+      hasContextRegisters: true,
+      platform: 'native' as const,
+      event,
+      registers: {x0: '0x0000000000000001'},
+      components: [],
+    };
+    const withVariables = {
+      ...frame,
+      vars: {argc: {kind: 'parameter', type: 'int', value: 2}},
+    };
+    const extraction = OrganizationFixture({features: ['native-variable-extraction']});
+
+    const collapsed = render(
+      <Context {...props} hasContextVars frame={withVariables} />,
+      {organization: extraction}
+    );
+    expect(
+      screen.getByRole('button', {name: 'Registers', expanded: false})
+    ).toBeInTheDocument();
+    expect(screen.queryByText('x0')).not.toBeInTheDocument();
+    collapsed.unmount();
+
+    // Without variables there is nothing to read instead of the registers.
+    const noVariables = render(<Context {...props} frame={frame} />, {
+      organization: extraction,
     });
-    render(<Context frame={frame} event={event} registers={{}} components={[]} />, {
+    expect(screen.getByText('x0')).toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: 'Registers'})).not.toBeInTheDocument();
+    noVariables.unmount();
+
+    // Without the flag nothing changes.
+    render(<Context {...props} hasContextVars frame={withVariables} />, {
       organization: org,
     });
-
-    expect(mock).not.toHaveBeenCalled();
+    expect(screen.getByText('x0')).toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: 'Registers'})).not.toBeInTheDocument();
   });
 
-  describe('syntax highlighting', function () {
-    it('renders code correctly when context lines end in newline characters', function () {
-      const organization = {
-        ...org,
-        codecovAccess: true,
-      };
-      MockApiClient.addMockResponse({
-        url: `/projects/${org.slug}/${project.slug}/stacktrace-coverage/`,
-        body: {status: CodecovStatusCode.NO_COVERAGE_DATA},
-      });
-
+  describe('syntax highlighting', () => {
+    it('renders code correctly when context lines end in newline characters', () => {
       const testFrame: Frame = {
         ...frame,
         lineNo: 2,
@@ -85,7 +104,7 @@ describe('Frame - Context', function () {
           registers={{}}
           components={[]}
         />,
-        {organization}
+        {organization: org}
       );
 
       expect(screen.getAllByTestId('context-line')).toHaveLength(3);

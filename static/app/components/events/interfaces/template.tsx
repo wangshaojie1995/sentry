@@ -1,33 +1,34 @@
+import {FrameContent} from 'sentry/components/stackTrace/frame/frameContent';
+import {StackTraceViewStateProvider} from 'sentry/components/stackTrace/stackTraceContext';
+import {StackTraceFrames} from 'sentry/components/stackTrace/stackTraceFrames';
+import {StackTraceProvider} from 'sentry/components/stackTrace/stackTraceProvider';
 import {t} from 'sentry/locale';
 import type {Event, Frame} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
-import DeprecatedLine from './frame/deprecatedLine';
-
-type Props = {
-  data: Frame;
-  event: Event;
-};
+type Props = {data: Frame; event: Event};
 
 export function Template({data, event}: Props) {
   const entryIndex = event.entries.findIndex(entry => entry.type === EntryType.TEMPLATE);
   const meta = event._meta?.entries?.[entryIndex]?.data?.values;
   return (
-    <InterimSection title={t('Template')} type={SectionKey.TEMPLATE}>
-      <div className="traceback no-exception">
-        <ul>
-          <DeprecatedLine
-            data={data}
-            event={event}
-            registers={{}}
-            components={[]}
-            frameMeta={meta}
-            isExpanded
-          />
-        </ul>
-      </div>
-    </InterimSection>
+    <FoldSection title={t('Template')} sectionKey={SectionKey.TEMPLATE}>
+      <StackTraceViewStateProvider defaultView="full" platform={event.platform}>
+        <StackTraceProvider
+          event={event}
+          stacktrace={{
+            frames: [data],
+            framesOmitted: null,
+            hasSystemFrames: false,
+            registers: null,
+          }}
+          meta={{frames: [meta]}}
+        >
+          <StackTraceFrames frameContextComponent={FrameContent} />
+        </StackTraceProvider>
+      </StackTraceViewStateProvider>
+    </FoldSection>
   );
 }

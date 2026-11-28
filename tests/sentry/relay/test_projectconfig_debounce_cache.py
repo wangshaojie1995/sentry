@@ -1,10 +1,18 @@
+from typing import TypedDict
+
 from sentry.relay.projectconfig_debounce_cache.redis import RedisProjectConfigDebounceCache
 
 
-def test_key_lifecycle():
+class _DebounceKwargs(TypedDict):
+    public_key: str
+    project_id: None
+    organization_id: None
+
+
+def test_key_lifecycle() -> None:
     # This lifecycle checks and inserts in one operation.
     cache = RedisProjectConfigDebounceCache()
-    kwargs = {
+    kwargs: _DebounceKwargs = {
         "public_key": "abc",
         "project_id": None,
         "organization_id": None,
@@ -19,11 +27,11 @@ def test_key_lifecycle():
     assert not cache.is_debounced(**kwargs)
 
 
-def test_split_debounce_lifecycle():
+def test_split_debounce_lifecycle() -> None:
     # The lifecycle where checking and inserting is done separately like in the
     # sentry.tasks.relay.* tasks.
     cache = RedisProjectConfigDebounceCache()
-    kwargs = {
+    kwargs: _DebounceKwargs = {
         "public_key": "abc",
         "project_id": None,
         "organization_id": None,
@@ -46,9 +54,9 @@ def test_split_debounce_lifecycle():
     assert not cache.is_debounced(**kwargs)
 
 
-def test_default_prefix():
+def test_default_prefix() -> None:
     cache = RedisProjectConfigDebounceCache()
-    kwargs = {
+    kwargs: _DebounceKwargs = {
         "public_key": "abc",
         "project_id": None,
         "organization_id": None,
@@ -57,14 +65,14 @@ def test_default_prefix():
     cache.debounce(**kwargs)
 
     expected_key = "relayconfig-debounce:k:abc"
-    redis = cache._get_redis_client(expected_key)
+    redis = cache.cluster
 
-    assert redis.get(expected_key) == b"1"
+    assert redis.get(expected_key) == "1"
 
 
-def test_custom_prefix():
+def test_custom_prefix() -> None:
     cache = RedisProjectConfigDebounceCache(key_prefix="hello:world")
-    kwargs = {
+    kwargs: _DebounceKwargs = {
         "public_key": "abc",
         "project_id": None,
         "organization_id": None,
@@ -73,6 +81,6 @@ def test_custom_prefix():
     cache.debounce(**kwargs)
 
     expected_key = "hello:world:k:abc"
-    redis = cache._get_redis_client(expected_key)
+    redis = cache.cluster
 
-    assert redis.get(expected_key) == b"1"
+    assert redis.get(expected_key) == "1"

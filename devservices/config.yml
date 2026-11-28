@@ -3,6 +3,9 @@ x-sentry-service-config:
   version: 0.1
   service_name: sentry
   dependencies:
+    #########################################################
+    # Docker Compose Services
+    #########################################################
     snuba:
       description: Service that provides fast aggregation and query capabilities on top of Clickhouse
       remote:
@@ -10,6 +13,20 @@ x-sentry-service-config:
         branch: master
         repo_link: https://github.com/getsentry/snuba.git
         mode: containerized
+    snuba-profiling:
+      description: Service that provides fast aggregation and query capabilities on top of Clickhouse that includes profiling consumers
+      remote:
+        repo_name: snuba
+        branch: master
+        repo_link: https://github.com/getsentry/snuba.git
+        mode: containerized-profiles
+    snuba-metrics:
+      description: Service that provides fast aggregation and query capabilities on top of Clickhouse that includes metrics consumers
+      remote:
+        repo_name: snuba
+        branch: master
+        repo_link: https://github.com/getsentry/snuba.git
+        mode: containerized-metrics-dev
     relay:
       description: Service event forwarding and ingestion service
       remote:
@@ -18,7 +35,11 @@ x-sentry-service-config:
         repo_link: https://github.com/getsentry/relay.git
         mode: containerized
     postgres:
-      description: Database used to store Sentry data
+      description: Shared instance of postgres used by sentry services
+      remote:
+        repo_name: sentry-shared-postgres
+        branch: main
+        repo_link: https://github.com/getsentry/sentry-shared-postgres.git
     redis:
       description: Shared instance of redis used by sentry services
       remote:
@@ -32,6 +53,20 @@ x-sentry-service-config:
         branch: master
         repo_link: https://github.com/getsentry/symbolicator.git
         mode: default
+    launchpad:
+      description: Service for analyzing iOS and Android apps
+      remote:
+        repo_name: launchpad
+        branch: main
+        repo_link: https://github.com/getsentry/launchpad.git
+        mode: containerized
+    uptime-checker:
+      description: Service powering Sentry's uptime detection features
+      remote:
+        repo_name: uptime-checker
+        branch: main
+        repo_link: https://github.com/getsentry/uptime-checker.git
+        mode: containerized
     vroom:
       description: Sentry's profiling service, processing and deriving data about your profiles
       remote:
@@ -49,6 +84,9 @@ x-sentry-service-config:
         repo_name: chartcuterie
         branch: master
         repo_link: https://github.com/getsentry/chartcuterie.git
+    # Must stay a remote dependency (STREAM-1613): remote deps resolve to one
+    # container shared across all repos that depend on it, so this stays a
+    # single instance instead of colliding on port 50051 with e.g. Seer's.
     taskbroker:
       description: Service used to process asynchronous tasks
       remote:
@@ -56,67 +94,368 @@ x-sentry-service-config:
         branch: main
         repo_link: https://github.com/getsentry/taskbroker.git
         mode: containerized
-    rabbitmq:
-      description: Messaging and streaming broker
+    # Sentry's own taskbroker for tasks internal to Sentry, mostly raw-mode
+    # topics (ingest-profiles, subscription results, replay recordings).
+    # Local rather than remote since it needs a custom mounted config.
+    taskbroker-sentry:
+      description: Sentry's own taskbroker for tasks internal to Sentry, mostly raw-mode topics (ingest-profiles, subscription results, replay recordings)
     memcached:
       description: Memcached used for caching
+    spotlight:
+      description: Spotlight server for local debugging
+    # Local Relays used only by the `cell-routing` mode to exercise Relay's
+    # advertised-upstream routing without touching the relay repo or the default
+    # `relay` config. relay-cell replaces the plain `relay` in this mode.
+    relay-cell:
+      description: Processing Relay terminus that advertises an upstream (cell-routing only)
+    relay-edge:
+      description: Downstream Relay that routes on the advertised upstream (cell-routing only)
+    objectstore:
+      description: Storage for files and blobs
+      remote:
+        repo_name: objectstore
+        branch: main
+        repo_link: https://github.com/getsentry/objectstore.git
+        mode: containerized
+    synapse:
+      description: Cell routing services (proxy + ingest-router)
+      remote:
+        repo_name: synapse
+        branch: main
+        repo_link: https://github.com/getsentry/synapse.git
+        mode: default
+    conduit:
+      description: Real-time streaming delivery service (gateway, publish, cleanup)
+      remote:
+        repo_name: conduit
+        branch: main
+        repo_link: https://github.com/getsentry/conduit.git
+        mode: containerized
+    #########################################################
+    # Supervisor Programs
+    #########################################################
+    # Taskworker services
+    taskworker:
+      description: Workers that process tasks from the taskbroker
+    taskworker-sentry:
+      description: Workers that process tasks internal to Sentry (mostly raw-mode) from taskbroker-sentry
+    taskworker-scheduler:
+      description: Task scheduler that can spawn tasks based on their schedules
+    # Kafka consumer services for event ingestion
+    ingest-events:
+      description: Kafka consumer for processing ingested events
+    ingest-attachments:
+      description: Kafka consumer for processing ingested attachments
+    ingest-transactions:
+      description: Kafka consumer for processing ingested transactions
+    ingest-monitors:
+      description: Kafka consumer for processing monitor check-ins
+    ingest-occurrences:
+      description: Kafka consumer for processing issue occurrences
+    ingest-feedback-events:
+      description: Kafka consumer for processing user feedback events
+    # Monitor-related services
+    monitors-clock-tick:
+      description: Kafka consumer for monitor clock ticks
+    monitors-clock-tasks:
+      description: Kafka consumer for monitor clock tasks
+    monitors-incident-occurrences:
+      description: Kafka consumer for monitor incident occurrences
+    # Spans and performance monitoring
+    process-spans:
+      description: Kafka consumer for processing spans data
+    # Metrics-related consumers
+    ingest-metrics:
+      description: Kafka consumer for processing metrics data
+    # Post-processing forwarders
+    post-process-forwarder-errors:
+      description: Post-process forwarder for error events
+    post-process-forwarder-transactions:
+      description: Post-process forwarder for transaction events
+    post-process-forwarder-issue-platform:
+      description: Post-process forwarder for issue platform events
+    # Uptime monitoring
+    uptime-results:
+      description: Kafka consumer for uptime monitoring results
 
   modes:
-    default: [snuba, postgres, relay]
+    default: [snuba, postgres, relay, spotlight, objectstore]
     migrations: [postgres, redis]
     acceptance-ci: [postgres, snuba, chartcuterie]
-    taskbroker: [snuba, postgres, relay, taskbroker]
-    backend-ci: [snuba, postgres, redis, bigtable, redis-cluster, symbolicator]
-    rabbitmq: [postgres, snuba, rabbitmq]
-    symbolicator: [postgres, snuba, symbolicator]
-    memcached: [postgres, snuba, memcached]
-    profiling: [postgres, snuba, vroom]
-    minimal: [postgres, snuba]
-    full:
+    chartcuterie: [postgres, snuba, chartcuterie, spotlight]
+    launchpad:
+      [
+        snuba,
+        postgres,
+        launchpad,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+        objectstore,
+      ]
+    taskbroker: [snuba, postgres, relay, spotlight, taskbroker, taskbroker-sentry]
+    taskworker:
+      [
+        snuba,
+        postgres,
+        relay,
+        taskbroker,
+        taskbroker-sentry,
+        spotlight,
+        taskworker,
+        taskworker-sentry,
+        taskworker-scheduler,
+      ]
+    backend-ci:
+      [snuba, postgres, redis, bigtable, redis-cluster, symbolicator, objectstore]
+    symbolicator: [postgres, snuba, symbolicator, spotlight, objectstore]
+    memcached: [postgres, snuba, memcached, spotlight]
+    tracing:
+      [
+        postgres,
+        snuba-metrics,
+        relay,
+        spotlight,
+        ingest-events,
+        ingest-transactions,
+        ingest-metrics,
+        post-process-forwarder-errors,
+        post-process-forwarder-transactions,
+        post-process-forwarder-issue-platform,
+        process-spans,
+        ingest-occurrences,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+      ]
+    crons:
       [
         postgres,
         snuba,
         relay,
-        redis,
-        redis-cluster,
-        symbolicator,
+        spotlight,
+        ingest-monitors,
+        monitors-clock-tick,
+        monitors-clock-tasks,
+        monitors-incident-occurrences,
         taskbroker,
-        rabbitmq,
-        vroom,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
       ]
-
-services:
-  postgres:
-    image: ghcr.io/getsentry/image-mirror-library-postgres:14-alpine
-    environment:
-      POSTGRES_HOST_AUTH_METHOD: trust
-      POSTGRES_DB: sentry
-    command:
+    profiling:
       [
         postgres,
-        -c,
-        wal_level=logical,
-        -c,
-        max_replication_slots=1,
-        -c,
-        max_wal_senders=1,
+        snuba-profiling,
+        relay,
+        vroom,
+        spotlight,
+        ingest-events,
+        ingest-transactions,
+        ingest-occurrences,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+        post-process-forwarder-errors,
+        post-process-forwarder-transactions,
       ]
-    healthcheck:
-      test: pg_isready -U postgres
-      interval: 5s
-      timeout: 5s
-      retries: 3
-    networks:
-      - devservices
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    ports:
-      - 127.0.0.1:5432:5432
-    extra_hosts:
-      - host.docker.internal:host-gateway
-    labels:
-      - orchestrator=devservices
-    restart: unless-stopped
+    replay:
+      [
+        postgres,
+        snuba,
+        relay,
+        spotlight,
+        ingest-events,
+        ingest-transactions,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+      ]
+    ingest:
+      [
+        snuba,
+        postgres,
+        relay,
+        spotlight,
+        objectstore,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+        ingest-events,
+        ingest-transactions,
+        ingest-attachments,
+        post-process-forwarder-errors,
+        post-process-forwarder-transactions,
+        post-process-forwarder-issue-platform,
+      ]
+    evals:
+      [
+        snuba,
+        postgres,
+        relay,
+        spotlight,
+        objectstore,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+        ingest-events,
+        post-process-forwarder-errors,
+      ]
+    minimal: [postgres, snuba]
+    # Conduit real-time streaming stack (gateway, publish, cleanup) plus the
+    # taskworker stack needed to publish demo streams (sentry.conduit.tasks).
+    conduit:
+      [
+        postgres,
+        snuba,
+        redis,
+        conduit,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+      ]
+    cell-routing:
+      [
+        postgres,
+        snuba,
+        redis,
+        taskbroker,
+        taskbroker-sentry,
+        spotlight,
+        objectstore,
+        synapse,
+        taskworker,
+        taskworker-sentry,
+        taskworker-scheduler,
+        ingest-events,
+        post-process-forwarder-errors,
+        relay-cell,
+        relay-edge,
+      ]
+    # The minimal set of services Symbolicator needs to run
+    # Sentry integration tests.
+    symbolicator-tests: [postgres, snuba, objectstore]
+    uptime:
+      [
+        snuba,
+        postgres,
+        relay,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+        ingest-events,
+        ingest-transactions,
+        uptime-checker,
+        uptime-results,
+      ]
+    ingest-all:
+      [
+        ingest-attachments,
+        ingest-events,
+        ingest-feedback-events,
+        ingest-metrics,
+        ingest-monitors,
+        ingest-occurrences,
+        ingest-transactions,
+        monitors-clock-tasks,
+        monitors-clock-tick,
+        monitors-incident-occurrences,
+        post-process-forwarder-errors,
+        post-process-forwarder-issue-platform,
+        post-process-forwarder-transactions,
+        postgres,
+        process-spans,
+        relay,
+        symbolicator,
+        objectstore,
+        snuba,
+        spotlight,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+        vroom,
+      ]
+    full:
+      [
+        snuba,
+        postgres,
+        relay,
+        symbolicator,
+        spotlight,
+        vroom,
+        ingest-events,
+        ingest-attachments,
+        ingest-transactions,
+        ingest-monitors,
+        ingest-feedback-events,
+        monitors-clock-tick,
+        monitors-clock-tasks,
+        monitors-incident-occurrences,
+        ingest-occurrences,
+        objectstore,
+        process-spans,
+        ingest-metrics,
+        uptime-checker,
+        uptime-results,
+        post-process-forwarder-errors,
+        post-process-forwarder-transactions,
+        post-process-forwarder-issue-platform,
+        taskbroker,
+        taskbroker-sentry,
+        taskworker,
+        taskworker-sentry,
+        taskworker-scheduler,
+      ]
+
+x-programs:
+  devserver:
+    command: sentry devserver
+  taskworker:
+    command: sentry run taskworker --autoreload
+  taskworker-sentry:
+    command: sentry run taskworker --autoreload --rpc-host localhost:50052
+  taskworker-scheduler:
+    command: sentry run taskworker-scheduler
+  ingest-events:
+    command: sentry run consumer ingest-events --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  ingest-attachments:
+    command: sentry run consumer ingest-attachments --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  ingest-transactions:
+    command: sentry run consumer ingest-transactions --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  ingest-monitors:
+    command: sentry run consumer ingest-monitors --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  monitors-clock-tick:
+    command: sentry run consumer monitors-clock-tick --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  monitors-clock-tasks:
+    command: sentry run consumer monitors-clock-tasks --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  monitors-incident-occurrences:
+    command: sentry run consumer monitors-incident-occurrences --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  ingest-occurrences:
+    command: sentry run consumer ingest-occurrences --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  process-spans:
+    command: sentry run consumer process-spans --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  ingest-metrics:
+    command: sentry run consumer ingest-metrics --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  uptime-results:
+    command: sentry run consumer uptime-results --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  post-process-forwarder-errors:
+    command: sentry run consumer post-process-forwarder-errors --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  post-process-forwarder-transactions:
+    command: sentry run consumer post-process-forwarder-transactions --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  post-process-forwarder-issue-platform:
+    command: sentry run consumer post-process-forwarder-issue-platform --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+  ingest-feedback-events:
+    command: sentry run consumer ingest-feedback-events --consumer-group=sentry-consumer --auto-offset-reset=latest --no-strict-offset-reset
+services:
   bigtable:
     image: 'ghcr.io/getsentry/cbtemulator:d28ad6b63e461e8c05084b8c83f1c06627068c04'
     ports:
@@ -125,32 +464,37 @@ services:
       - devservices
     extra_hosts:
       - host.docker.internal:host-gateway
+    labels:
+      - orchestrator=devservices
   redis-cluster:
-    image: ghcr.io/getsentry/docker-redis-cluster:7.0.10
+    image: ghcr.io/getsentry/image-mirror-valkey-valkey:8.0.12
+    command:
+      - sh
+      - -c
+      - |
+        rm -f nodes-*.conf
+        for p in 7000 7001 7002; do
+          valkey-server --port $$p --protected-mode no --cluster-enabled yes \
+            --cluster-config-file nodes-$$p.conf --save '' &
+        done
+        for p in 7000 7001 7002; do until valkey-cli -p $$p ping >/dev/null 2>&1; do sleep 0.1; done; done
+        valkey-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-yes
+        wait
     ports:
       - '127.0.0.1:7000:7000'
       - '127.0.0.1:7001:7001'
       - '127.0.0.1:7002:7002'
-      - '127.0.0.1:7003:7003'
-      - '127.0.0.1:7004:7004'
-      - '127.0.0.1:7005:7005'
+    healthcheck:
+      test: ['CMD-SHELL', 'valkey-cli -p 7000 cluster info | grep -q cluster_state:ok']
+      interval: 1s
+      timeout: 3s
+      retries: 30
     networks:
       - devservices
     extra_hosts:
       - host.docker.internal:host-gateway
-    environment:
-      - IP=0.0.0.0
-  rabbitmq:
-    image: ghcr.io/getsentry/image-mirror-library-rabbitmq:3-management
-    ports:
-      - '127.0.0.1:5672:5672'
-      - '127.0.0.1:15672:15672'
-    networks:
-      - devservices
-    extra_hosts:
-      - host.docker.internal:host-gateway
-    environment:
-      - IP=0.0.0.0
+    labels:
+      - orchestrator=devservices
   memcached:
     image: ghcr.io/getsentry/image-mirror-library-memcached:1.5-alpine
     ports:
@@ -159,11 +503,85 @@ services:
       - devservices
     extra_hosts:
       - host.docker.internal:host-gateway
+    labels:
+      - orchestrator=devservices
+  spotlight:
+    image: ghcr.io/getsentry/spotlight:7640f9ff4be79a934e5cac8b255d2a2055ceeb28
+    healthcheck:
+      interval: 1s
+      timeout: 1s
+      retries: 3
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:8969:8969/tcp'
+    networks:
+      - devservices
+    labels:
+      - orchestrator=devservices
+  # Relay chain for the `cell-routing` mode. These exercise Relay's
+  # advertised-upstream routing entirely from sentry's devservices: the
+  # `advertised_upstream` value lives in relay-cell.yml (mounted only here), so
+  # the default `relay` service and its config are untouched. relay-cell is the
+  # processing terminus (replaces plain `relay` here); relay-edge forwards.
+  relay-cell:
+    image: ghcr.io/getsentry/relay:nightly
+    command: [run, --config, /etc/relay]
+    healthcheck:
+      test:
+        ['CMD', '/bin/relay', '--config', '/etc/relay', 'healthcheck', '--mode', 'live']
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    ports:
+      - 127.0.0.1:7900:7900
+    volumes:
+      - ./config/relay-cell.yml:/etc/relay/config.yml
+      - ./config/relay-cell-credentials.json:/etc/relay/credentials.json
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      - devservices
+    labels:
+      - orchestrator=devservices
+    restart: unless-stopped
+  relay-edge:
+    image: ghcr.io/getsentry/relay:nightly
+    command: [run, --config, /etc/relay]
+    healthcheck:
+      test:
+        ['CMD', '/bin/relay', '--config', '/etc/relay', 'healthcheck', '--mode', 'live']
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    ports:
+      - 127.0.0.1:7899:7899
+    volumes:
+      - ./config/relay-edge.yml:/etc/relay/config.yml
+      - ./config/relay-edge-credentials.json:/etc/relay/credentials.json
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      - devservices
+    labels:
+      - orchestrator=devservices
+    restart: unless-stopped
+  taskbroker-sentry:
+    image: ghcr.io/getsentry/taskbroker:nightly
+    command: ['/opt/taskbroker', '--config', '/etc/taskbroker/config.yml']
+    ports:
+      - '127.0.0.1:50052:50051'
+    volumes:
+      - ./config/taskbroker-sentry.yml:/etc/taskbroker/config.yml
+    networks:
+      - devservices
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    labels:
+      - orchestrator=devservices
+    restart: unless-stopped
+    platform: linux/amd64
 
 networks:
   devservices:
     name: devservices
     external: true
-
-volumes:
-  postgres-data:

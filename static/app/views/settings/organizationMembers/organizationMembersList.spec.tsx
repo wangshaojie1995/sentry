@@ -2,7 +2,6 @@ import {AuthProviderFixture} from 'sentry-fixture/authProvider';
 import {MemberFixture} from 'sentry-fixture/member';
 import {MembersFixture} from 'sentry-fixture/members';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 import {TeamFixture} from 'sentry-fixture/team';
 import {UserFixture} from 'sentry-fixture/user';
 
@@ -14,40 +13,27 @@ import {
   waitFor,
   within,
 } from 'sentry-test/reactTestingLibrary';
-import selectEvent from 'sentry-test/selectEvent';
+import {selectEvent} from 'sentry-test/selectEvent';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import ConfigStore from 'sentry/stores/configStore';
-import ModalStore from 'sentry/stores/modalStore';
-import OrganizationsStore from 'sentry/stores/organizationsStore';
+import {toast} from '@sentry/scraps/toast';
+
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationsStore} from 'sentry/stores/organizationsStore';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import OrganizationMembersList from 'sentry/views/settings/organizationMembers/organizationMembersList';
+import {isDemoModeActive} from 'sentry/utils/demoMode';
+
+import OrganizationMembersList from './organizationMembersList';
 
 jest.mock('sentry/utils/analytics');
-jest.mock('sentry/actionCreators/indicator');
+jest.mock('sentry/utils/demoMode');
 
 const roles = [
-  {
-    id: 'admin',
-    name: 'Admin',
-    desc: 'This is the admin role',
-    isAllowed: true,
-  },
-  {
-    id: 'member',
-    name: 'Member',
-    desc: 'This is the member role',
-    isAllowed: true,
-  },
-  {
-    id: 'owner',
-    name: 'Owner',
-    desc: 'This is the owner role',
-    isAllowed: true,
-  },
+  {id: 'admin', name: 'Admin', desc: 'This is the admin role', isAllowed: true},
+  {id: 'member', name: 'Member', desc: 'This is the member role', isAllowed: true},
+  {id: 'owner', name: 'Owner', desc: 'This is the owner role', isAllowed: true},
 ];
 
-describe('OrganizationMembersList', function () {
+describe('OrganizationMembersList', () => {
   const members = MembersFixture();
 
   const team = TeamFixture({slug: 'team'});
@@ -55,12 +41,7 @@ describe('OrganizationMembersList', function () {
     id: '5',
     email: 'member@sentry.io',
     teams: [team.slug],
-    teamRoles: [
-      {
-        teamSlug: team.slug,
-        role: null,
-      },
-    ],
+    teamRoles: [{teamSlug: team.slug, role: null}],
     flags: {
       'sso:linked': true,
       'idp:provisioned': false,
@@ -78,14 +59,12 @@ describe('OrganizationMembersList', function () {
   });
   const organization = OrganizationFixture({
     access: ['member:admin', 'org:admin', 'member:write'],
-    status: {
-      id: 'active',
-      name: 'active',
-    },
+    status: {id: 'active', name: 'active'},
   });
-  const router = RouterFixture();
 
-  beforeEach(function () {
+  beforeEach(() => {
+    jest.spyOn(toast, 'error').mockClear();
+    jest.spyOn(toast, 'success').mockClear();
     ConfigStore.set('user', currentUser.user!);
     MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
@@ -114,10 +93,7 @@ describe('OrganizationMembersList', function () {
             name: '',
             role: '',
             roleName: '',
-            user: {
-              id: '',
-              name: 'sentry@test.com',
-            },
+            user: {id: '', name: 'sentry@test.com'},
           },
           team: TeamFixture(),
         },
@@ -126,10 +102,7 @@ describe('OrganizationMembersList', function () {
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/auth-provider/',
       method: 'GET',
-      body: {
-        ...AuthProviderFixture(),
-        require_link: true,
-      },
+      body: {...AuthProviderFixture(), require_link: true},
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/teams/',
@@ -149,23 +122,19 @@ describe('OrganizationMembersList', function () {
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/prompts-activity/',
       method: 'GET',
-      body: {
-        dismissed_ts: undefined,
-        snoozed_ts: undefined,
-      },
+      body: {dismissed_ts: undefined, snoozed_ts: undefined},
     });
     OrganizationsStore.load([organization]);
-    ModalStore.init();
   });
 
-  it('can remove a member', async function () {
+  it('can remove a member', async () => {
     const deleteMock = MockApiClient.addMockResponse({
       url: `/organizations/org-slug/members/${members[0]!.id}/`,
       method: 'DELETE',
     });
 
-    render(<OrganizationMembersList />, {organization, router});
-    renderGlobalModal({router});
+    render(<OrganizationMembersList />, {organization});
+    renderGlobalModal();
 
     // The organization member row
     expect(await screen.findByTestId(members[0]!.email)).toBeInTheDocument();
@@ -175,22 +144,21 @@ describe('OrganizationMembersList', function () {
     );
     await userEvent.click(await screen.findByRole('button', {name: 'Confirm'}));
 
-    await waitFor(() => expect(addSuccessMessage).toHaveBeenCalled());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
 
     expect(deleteMock).toHaveBeenCalled();
-    expect(router.push).not.toHaveBeenCalled();
     expect(OrganizationsStore.getAll()).toEqual([organization]);
   });
 
-  it('displays error message when failing to remove member', async function () {
+  it('displays error message when failing to remove member', async () => {
     const deleteMock = MockApiClient.addMockResponse({
       url: `/organizations/org-slug/members/${members[0]!.id}/`,
       method: 'DELETE',
       statusCode: 500,
     });
 
-    render(<OrganizationMembersList />, {organization, router});
-    renderGlobalModal({router});
+    render(<OrganizationMembersList />, {organization});
+    renderGlobalModal();
 
     // The organization member row
     expect(await screen.findByTestId(members[0]!.email)).toBeInTheDocument();
@@ -200,89 +168,82 @@ describe('OrganizationMembersList', function () {
     );
     await userEvent.click(await screen.findByRole('button', {name: 'Confirm'}));
 
-    await waitFor(() => expect(addErrorMessage).toHaveBeenCalled());
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
 
     expect(deleteMock).toHaveBeenCalled();
-    expect(router.push).not.toHaveBeenCalled();
     expect(OrganizationsStore.getAll()).toEqual([organization]);
   });
 
-  it('can leave org', async function () {
+  it('can leave org', async () => {
     const deleteMock = MockApiClient.addMockResponse({
       url: `/organizations/org-slug/members/${members[1]!.id}/`,
       method: 'DELETE',
     });
 
-    render(<OrganizationMembersList />, {organization, router});
-    renderGlobalModal({router});
+    const {router} = render(<OrganizationMembersList />, {organization});
+    renderGlobalModal();
 
     await userEvent.click(await screen.findByRole('button', {name: 'Leave'}));
     await userEvent.click(await screen.findByRole('button', {name: 'Confirm'}));
 
-    await waitFor(() => expect(addSuccessMessage).toHaveBeenCalled());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
 
     expect(deleteMock).toHaveBeenCalled();
-    expect(router.push).toHaveBeenCalledTimes(1);
-    expect(router.push).toHaveBeenCalledWith({pathname: '/organizations/new/'});
+    await waitFor(() => {
+      expect(router.location.pathname).toBe('/organizations/new/');
+    });
   });
 
-  it('can redirect to remaining org after leaving', async function () {
+  it('can redirect to remaining org after leaving', async () => {
     const deleteMock = MockApiClient.addMockResponse({
       url: `/organizations/org-slug/members/${members[1]!.id}/`,
       method: 'DELETE',
     });
     const secondOrg = OrganizationFixture({
       slug: 'org-two',
-      status: {
-        id: 'active',
-        name: 'active',
-      },
+      status: {id: 'active', name: 'active'},
     });
     OrganizationsStore.addOrReplace(secondOrg);
 
-    render(<OrganizationMembersList />, {organization, router});
-    renderGlobalModal({router});
+    const {router} = render(<OrganizationMembersList />, {organization});
+    renderGlobalModal();
 
     await userEvent.click(await screen.findByRole('button', {name: 'Leave'}));
     await userEvent.click(screen.getByTestId('confirm-button'));
 
-    await waitFor(() => expect(addSuccessMessage).toHaveBeenCalled());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
 
     expect(deleteMock).toHaveBeenCalled();
-    expect(router.push).toHaveBeenCalledTimes(1);
-    expect(router.push).toHaveBeenCalledWith({
-      pathname: '/organizations/org-two/issues/',
+    await waitFor(() => {
+      expect(router.location.pathname).toBe('/organizations/org-two/issues/');
     });
     expect(OrganizationsStore.getAll()).toEqual([secondOrg]);
   });
 
-  it('displays error message when failing to leave org', async function () {
+  it('displays error message when failing to leave org', async () => {
     const deleteMock = MockApiClient.addMockResponse({
       url: `/organizations/org-slug/members/${members[1]!.id}/`,
       method: 'DELETE',
       statusCode: 500,
     });
 
-    render(<OrganizationMembersList />, {organization, router});
-    renderGlobalModal({router});
+    render(<OrganizationMembersList />, {organization});
+    renderGlobalModal();
 
     await userEvent.click(await screen.findByRole('button', {name: 'Leave'}));
     await userEvent.click(await screen.findByRole('button', {name: 'Confirm'}));
 
-    await waitFor(() => expect(addErrorMessage).toHaveBeenCalled());
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
 
     expect(deleteMock).toHaveBeenCalled();
-    expect(router.push).not.toHaveBeenCalled();
     expect(OrganizationsStore.getAll()).toEqual([organization]);
   });
 
-  it('can re-send SSO link to member', async function () {
+  it('can re-send SSO link to member', async () => {
     const inviteMock = MockApiClient.addMockResponse({
       url: `/organizations/org-slug/members/${members[0]!.id}/`,
       method: 'PUT',
-      body: {
-        id: '1234',
-      },
+      body: {id: '1234'},
     });
 
     render(<OrganizationMembersList />, {organization});
@@ -293,13 +254,11 @@ describe('OrganizationMembersList', function () {
     expect(inviteMock).toHaveBeenCalled();
   });
 
-  it('can re-send invite to member', async function () {
+  it('can re-send invite to member', async () => {
     const inviteMock = MockApiClient.addMockResponse({
       url: `/organizations/org-slug/members/${members[1]!.id}/`,
       method: 'PUT',
-      body: {
-        id: '1234',
-      },
+      body: {id: '1234'},
     });
 
     render(<OrganizationMembersList />, {organization});
@@ -310,62 +269,83 @@ describe('OrganizationMembersList', function () {
     expect(inviteMock).toHaveBeenCalled();
   });
 
-  it('can search organization members', async function () {
-    const filterRouter = RouterFixture();
+  it('can search organization members', async () => {
     const searchMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/members/',
       body: [],
     });
 
-    const {rerender} = render(<OrganizationMembersList />, {
-      router: filterRouter,
+    const {router, rerender} = render(<OrganizationMembersList />, {
+      organization,
+      initialRouterConfig: {
+        location: {pathname: `/settings/${organization.slug}/members/`},
+        route: '/settings/:orgId/members/',
+      },
     });
 
     await userEvent.type(await screen.findByPlaceholderText('Search Members'), 'member');
 
-    filterRouter.location.query = {query: 'member'};
+    router.navigate(`${router.location.pathname}?query=member`);
     rerender(<OrganizationMembersList />);
 
     expect(searchMock).toHaveBeenLastCalledWith(
       '/organizations/org-slug/members/',
-      expect.objectContaining({
-        method: 'GET',
-        query: {
-          query: 'member',
-        },
-      })
+      expect.objectContaining({method: 'GET', query: {query: 'member'}})
     );
 
     await userEvent.keyboard('{enter}');
 
     await waitFor(() => {
-      expect(filterRouter.push).toHaveBeenCalledTimes(1);
+      expect(router.location.query.query).toBe('member');
     });
   });
 
-  it('can filter members', async function () {
+  it('pushes the search query and drops the cursor when searching', async () => {
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/members/', body: []});
+
+    const {router} = render(<OrganizationMembersList />, {
+      organization,
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/members/`,
+          query: {cursor: '0:100:0'},
+        },
+        route: '/settings/:orgId/members/',
+      },
+    });
+
+    await userEvent.type(
+      await screen.findByPlaceholderText('Search Members'),
+      'member{enter}'
+    );
+
+    await waitFor(() => expect(router.location.query).toEqual({query: 'member'}));
+    expect(router.historyAction).toBe('PUSH');
+  });
+
+  it('can filter members', async () => {
     const searchMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/members/',
       body: [],
     });
 
-    const filterRouter = RouterFixture();
-    const {rerender} = render(<OrganizationMembersList />, {
-      router: filterRouter,
+    const {router, rerender} = render(<OrganizationMembersList />, {
+      organization,
+      initialRouterConfig: {
+        location: {pathname: `/settings/${organization.slug}/members/`},
+        route: '/settings/:orgId/members/',
+      },
     });
 
     await userEvent.click(await screen.findByRole('button', {name: 'Filter'}));
     await userEvent.click(screen.getByRole('option', {name: 'Member'}));
 
-    filterRouter.location.query = {query: 'role:member'};
+    router.navigate(`${router.location.pathname}?query=role:member`);
     rerender(<OrganizationMembersList />);
 
     expect(searchMock).toHaveBeenLastCalledWith(
       '/organizations/org-slug/members/',
-      expect.objectContaining({
-        method: 'GET',
-        query: {query: 'role:member'},
-      })
+      expect.objectContaining({method: 'GET', query: {query: 'role:member'}})
     );
 
     await userEvent.click(screen.getByRole('option', {name: 'Member'}));
@@ -376,47 +356,29 @@ describe('OrganizationMembersList', function () {
       ['ssoLinked', 'SSO Linked'],
     ]) {
       const filterSection = screen.getByRole('listbox', {name: label});
-      await userEvent.click(
-        within(filterSection).getByRole('option', {
-          name: 'True',
-        })
-      );
+      await userEvent.click(within(filterSection).getByRole('option', {name: 'True'}));
 
-      filterRouter.location.query = {query: `${filter}:true`};
+      router.navigate(`${router.location.pathname}?query=${filter}:true`);
       rerender(<OrganizationMembersList />);
       expect(searchMock).toHaveBeenLastCalledWith(
         '/organizations/org-slug/members/',
-        expect.objectContaining({
-          method: 'GET',
-          query: {query: `${filter}:true`},
-        })
+        expect.objectContaining({method: 'GET', query: {query: `${filter}:true`}})
       );
 
-      await userEvent.click(
-        within(filterSection).getByRole('option', {
-          name: 'False',
-        })
-      );
+      await userEvent.click(within(filterSection).getByRole('option', {name: 'False'}));
 
-      filterRouter.location.query = {query: `${filter}:false`};
+      router.navigate(`${router.location.pathname}?query=${filter}:false`);
       rerender(<OrganizationMembersList />);
       expect(searchMock).toHaveBeenLastCalledWith(
         '/organizations/org-slug/members/',
-        expect.objectContaining({
-          method: 'GET',
-          query: {query: `${filter}:false`},
-        })
+        expect.objectContaining({method: 'GET', query: {query: `${filter}:false`}})
       );
 
-      await userEvent.click(
-        within(filterSection).getByRole('option', {
-          name: 'All',
-        })
-      );
+      await userEvent.click(within(filterSection).getByRole('option', {name: 'All'}));
     }
   });
 
-  describe('OrganizationInviteRequests', function () {
+  describe('OrganizationInviteRequests', () => {
     const inviteRequest = MemberFixture({
       id: '123',
       user: null,
@@ -434,12 +396,51 @@ describe('OrganizationMembersList', function () {
       teams: [],
     });
 
-    it('disable buttons for no access', async function () {
+    it('disable buttons for no access', async () => {
+      const org = OrganizationFixture({status: {id: 'active', name: 'active'}});
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/invite-requests/',
+        method: 'GET',
+        body: [inviteRequest],
+      });
+      MockApiClient.addMockResponse({
+        url: `/organizations/org-slug/invite-requests/${inviteRequest.id}/`,
+        method: 'PUT',
+      });
+
+      render(<OrganizationMembersList />, {organization: org});
+
+      expect(await screen.findByText('Pending Members')).toBeInTheDocument();
+      expect(screen.getByRole('button', {name: 'Approve'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
+    });
+
+    it('names the pending and active member tables when there are invite requests', async () => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/invite-requests/',
+        method: 'GET',
+        body: [inviteRequest],
+      });
+
+      render(<OrganizationMembersList />, {organization});
+
+      const pendingTable = await screen.findByRole('table', {name: 'Pending Members'});
+      const membersTable = screen.getByRole('table', {name: 'Members'});
+
+      expect(
+        within(pendingTable).getByRole('columnheader', {name: 'Actions'})
+      ).toBeInTheDocument();
+      expect(
+        within(membersTable).getByRole('columnheader', {name: 'Actions'})
+      ).toBeInTheDocument();
+    });
+
+    it('can approve invite request and update', async () => {
       const org = OrganizationFixture({
-        status: {
-          id: 'active',
-          name: 'active',
-        },
+        access: ['member:admin', 'org:admin', 'member:write'],
+        status: {id: 'active', name: 'active'},
       });
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/invite-requests/',
@@ -454,34 +455,10 @@ describe('OrganizationMembersList', function () {
       render(<OrganizationMembersList />, {organization: org});
 
       expect(await screen.findByText('Pending Members')).toBeInTheDocument();
-      expect(screen.getByRole('button', {name: 'Approve'})).toBeDisabled();
-    });
-
-    it('can approve invite request and update', async function () {
-      const org = OrganizationFixture({
-        access: ['member:admin', 'org:admin', 'member:write'],
-        status: {
-          id: 'active',
-          name: 'active',
-        },
-      });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/invite-requests/',
-        method: 'GET',
-        body: [inviteRequest],
-      });
-      MockApiClient.addMockResponse({
-        url: `/organizations/org-slug/invite-requests/${inviteRequest.id}/`,
-        method: 'PUT',
-      });
-
-      render(<OrganizationMembersList />, {organization, router});
-
-      expect(await screen.findByText('Pending Members')).toBeInTheDocument();
 
       await userEvent.click(screen.getByRole('button', {name: 'Approve'}));
 
-      renderGlobalModal({router});
+      renderGlobalModal();
       await userEvent.click(screen.getByTestId('confirm-button'));
 
       expect(screen.queryByText('Pending Members')).not.toBeInTheDocument();
@@ -493,13 +470,10 @@ describe('OrganizationMembersList', function () {
       });
     });
 
-    it('can deny invite request and remove', async function () {
+    it('can deny invite request and remove', async () => {
       const org = OrganizationFixture({
         access: ['member:admin', 'org:admin', 'member:write'],
-        status: {
-          id: 'active',
-          name: 'active',
-        },
+        status: {id: 'active', name: 'active'},
       });
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/invite-requests/',
@@ -511,7 +485,7 @@ describe('OrganizationMembersList', function () {
         method: 'DELETE',
       });
 
-      render(<OrganizationMembersList />, {organization});
+      render(<OrganizationMembersList />, {organization: org});
 
       expect(await screen.findByText('Pending Members')).toBeInTheDocument();
 
@@ -526,13 +500,10 @@ describe('OrganizationMembersList', function () {
       });
     });
 
-    it('can update invite requests', async function () {
+    it('can update invite requests', async () => {
       const org = OrganizationFixture({
         access: ['member:admin', 'org:admin', 'member:write'],
-        status: {
-          id: 'active',
-          name: 'active',
-        },
+        status: {id: 'active', name: 'active'},
       });
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/invite-requests/',
@@ -545,16 +516,18 @@ describe('OrganizationMembersList', function () {
         method: 'PUT',
       });
 
-      render(<OrganizationMembersList />, {organization: org, router});
+      render(<OrganizationMembersList />, {organization: org});
 
       expect(await screen.findByText('Pending Members')).toBeInTheDocument();
-      await selectEvent.select(screen.getByRole('textbox', {name: 'Role: Member'}), [
-        'Admin',
-      ]);
+      await selectEvent.select(
+        screen.getByRole('textbox', {name: 'Role: Member'}),
+        ['Admin'],
+        {container: document.body}
+      );
 
       await userEvent.click(screen.getByRole('button', {name: 'Approve'}));
 
-      renderGlobalModal({router});
+      renderGlobalModal();
       await userEvent.click(screen.getByTestId('confirm-button'));
 
       expect(updateWithApprove).toHaveBeenCalledWith(
@@ -564,76 +537,62 @@ describe('OrganizationMembersList', function () {
     });
   });
 
-  describe('Org Access Requests', function () {
-    it('can invite member', async function () {
+  describe('Org Access Requests', () => {
+    it('can invite member', async () => {
       const inviteOrg = OrganizationFixture({
         features: ['invite-members'],
         access: ['member:admin', 'org:admin', 'member:write'],
-        status: {
-          id: 'active',
-          name: 'active',
-        },
+        status: {id: 'active', name: 'active'},
       });
 
-      render(<OrganizationMembersList />, {organization: inviteOrg, router});
-      renderGlobalModal({router});
+      render(<OrganizationMembersList />, {organization: inviteOrg});
+      renderGlobalModal();
 
       await userEvent.click(await screen.findByRole('button', {name: 'Invite Members'}));
       expect(screen.getByRole('dialog')).toBeInTheDocument();
     });
 
-    it('can not invite members without the invite-members feature', async function () {
+    it('can not invite members without the invite-members feature', async () => {
       const org = OrganizationFixture({
         features: [],
         access: ['member:admin', 'org:admin', 'member:write'],
-        status: {
-          id: 'active',
-          name: 'active',
-        },
+        status: {id: 'active', name: 'active'},
       });
 
-      render(<OrganizationMembersList />, {organization: org, router});
-      renderGlobalModal({router});
+      render(<OrganizationMembersList />, {organization: org});
 
       expect(await screen.findByRole('button', {name: 'Invite Members'})).toBeDisabled();
     });
 
-    it('cannot invite members if SSO is required', async function () {
+    it('cannot invite members if SSO is required', async () => {
       const org = OrganizationFixture({
         features: ['invite-members'],
         access: [],
-        status: {
-          id: 'active',
-          name: 'active',
-        },
+        status: {id: 'active', name: 'active'},
         requiresSso: true,
       });
 
-      render(<OrganizationMembersList />, {organization: org, router});
-      renderGlobalModal({router});
+      render(<OrganizationMembersList />, {organization: org});
 
       await userEvent.click(screen.getByRole('button', {name: 'Invite Members'}));
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
 
-    it('can invite without permissions', async function () {
+    it('can invite without permissions', async () => {
       const org = OrganizationFixture({
         features: ['invite-members'],
         access: [],
-        status: {
-          id: 'active',
-          name: 'active',
-        },
+        status: {id: 'active', name: 'active'},
       });
 
-      render(<OrganizationMembersList />, {organization: org, router});
-      renderGlobalModal({router});
+      render(<OrganizationMembersList />, {organization: org});
+      renderGlobalModal();
 
       await userEvent.click(await screen.findByRole('button', {name: 'Invite Members'}));
       expect(screen.getByRole('dialog')).toBeInTheDocument();
     });
 
-    it('renders member list', async function () {
+    it('renders member list', async () => {
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/members/',
         method: 'GET',
@@ -644,11 +603,95 @@ describe('OrganizationMembersList', function () {
         method: 'GET',
         body: {},
       });
-      render(<OrganizationMembersList />, {organization, router});
-      renderGlobalModal({router});
+      render(<OrganizationMembersList />, {organization});
+      renderGlobalModal();
 
-      expect(await screen.findByText('Members')).toBeInTheDocument();
-      expect(screen.getByText(member.name)).toBeInTheDocument();
+      expect(await screen.findByText(member.name)).toBeInTheDocument();
+    });
+
+    it('renders only current user in demo mode', async () => {
+      jest.mocked(isDemoModeActive).mockReturnValue(true);
+
+      render(<OrganizationMembersList />, {organization});
+      renderGlobalModal();
+
+      expect(await screen.findByText(currentUser.name)).toBeInTheDocument();
+      expect(screen.queryByText(member.name)).not.toBeInTheDocument();
+
+      jest.mocked(isDemoModeActive).mockReset();
+    });
+
+    it('allows you to leave as a member after searching', async () => {
+      const searchQuery = MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/members/',
+        method: 'GET',
+        body: [currentUser],
+        match: [MockApiClient.matchQuery({query: currentUser.name})],
+      });
+      const ownerQuery = MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/members/',
+        method: 'GET',
+        body: [members[2]],
+        match: [MockApiClient.matchQuery({query: 'role:owner isInvited:false'})],
+      });
+      render(<OrganizationMembersList />, {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${organization.slug}/members/`,
+            query: {query: currentUser.name},
+          },
+          route: '/settings/:orgId/members/',
+        },
+      });
+      renderGlobalModal();
+
+      const leaveButton = await screen.findByRole('button', {name: 'Leave'});
+      expect(searchQuery).toHaveBeenCalled();
+      expect(ownerQuery).toHaveBeenCalled();
+      expect(leaveButton).toBeEnabled();
+    });
+  });
+
+  describe('Members with null users (eventual consistency)', () => {
+    it('calculates isOnlyOwner correctly when owner member has null user', async () => {
+      const currentUserMember = MemberFixture({
+        id: '1',
+        email: 'currentUser@email.com',
+        name: 'Current User',
+        user: UserFixture({email: 'currentUser@email.com'}),
+        orgRole: 'owner',
+      });
+
+      // Another owner whose user was deleted
+      const deletedOwner = MemberFixture({
+        id: '2',
+        email: 'deleted-owner@sentry.io',
+        name: 'Deleted Owner',
+        user: null,
+        orgRole: 'owner',
+      });
+
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/members/',
+        method: 'GET',
+        body: [currentUserMember],
+      });
+
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/members/',
+        method: 'GET',
+        body: [currentUserMember, deletedOwner],
+        match: [MockApiClient.matchQuery({query: 'role:owner isInvited:false'})],
+      });
+
+      ConfigStore.set('user', currentUserMember.user!);
+
+      render(<OrganizationMembersList />, {organization});
+      renderGlobalModal();
+
+      const leaveButton = await screen.findByRole('button', {name: 'Leave'});
+      expect(leaveButton).toHaveAttribute('aria-disabled', 'true'); // Disabled because they're the only valid owner
     });
   });
 });

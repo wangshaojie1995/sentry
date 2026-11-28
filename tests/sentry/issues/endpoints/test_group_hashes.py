@@ -1,10 +1,17 @@
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from django.test import RequestFactory, override_settings
+from rest_framework.request import Request
+
+from sentry.api.serializers.models.event import FULL_PAYLOAD_MAX_PER_PAGE
 from sentry.eventstream.snuba import SnubaEventStream
+from sentry.issues.endpoints.group_hashes import GroupHashesEndpoint
 from sentry.models.grouphash import GroupHash
 from sentry.testutils.cases import APITestCase, SnubaTestCase
 from sentry.testutils.helpers.datetime import before_now
+from sentry.testutils.helpers.features import with_feature
+from sentry.viewer_context import Actor, ActorType, ViewerContext, encode_viewer_context
 
 
 class GroupHashesTest(APITestCase, SnubaTestCase):
@@ -37,7 +44,7 @@ class GroupHashesTest(APITestCase, SnubaTestCase):
 
         assert new_event.group_id == old_event.group_id
 
-        url = f"/api/0/issues/{new_event.group_id}/hashes/"
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{new_event.group_id}/hashes/"
         response = self.client.get(url, format="json")
 
         assert response.status_code == 200, response.content
@@ -72,12 +79,16 @@ class GroupHashesTest(APITestCase, SnubaTestCase):
 
         # Merge the events
         eventstream = SnubaEventStream()
-        state = eventstream.start_merge(self.project.id, [event2.group_id], event1.group_id)
+        target_group_id = event1.group_id
+        assert target_group_id is not None
+        merged_group_id = event2.group_id
+        assert merged_group_id is not None
+        state = eventstream.start_merge(self.project.id, [merged_group_id], target_group_id)
         assert state is not None
 
         eventstream.end_merge(state)
 
-        url = f"/api/0/issues/{event1.group_id}/hashes/"
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{event1.group_id}/hashes/"
         response = self.client.get(url, format="json")
 
         assert response.status_code == 200, response.content
@@ -85,6 +96,113 @@ class GroupHashesTest(APITestCase, SnubaTestCase):
 
         primary_hashes = [hash["id"] for hash in response.data]
         assert primary_hashes == [event2.get_primary_hash(), event1.get_primary_hash()]
+
+    def test_return_multiple_hashes_with_seer_match(self) -> None:
+        self.login_as(user=self.user)
+
+        min_ago = before_now(minutes=1).isoformat()
+        two_min_ago = before_now(minutes=2).isoformat()
+
+        event1 = self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "message",
+                "timestamp": two_min_ago,
+                "fingerprint": ["group-1"],
+            },
+            project_id=self.project.id,
+        )
+
+        event2 = self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "message": "message2",
+                "timestamp": min_ago,
+                "fingerprint": ["group-2"],
+            },
+            project_id=self.project.id,
+        )
+
+        # Merge the events
+        eventstream = SnubaEventStream()
+        target_group_id = event1.group_id
+        assert target_group_id is not None
+        merged_group_id = event2.group_id
+        assert merged_group_id is not None
+        state = eventstream.start_merge(self.project.id, [merged_group_id], target_group_id)
+        assert state is not None
+
+        eventstream.end_merge(state)
+
+        # Get the grouphashes for both events
+        hash1 = event1.get_primary_hash()
+        hash2 = event2.get_primary_hash()
+        grouphash1 = GroupHash.objects.get(project=self.project, hash=hash1)
+        grouphash2 = GroupHash.objects.get(project=self.project, hash=hash2)
+        assert grouphash2.metadata
+
+        # Manually update grouphash2 to point to the merged group (event1.group_id) and its metadata
+        # to reflect the Seer match
+        grouphash2.group = event1.group
+        grouphash2.metadata.seer_matched_grouphash = grouphash1
+        grouphash2.metadata.seer_match_distance = 0.01
+        grouphash2.save()
+        grouphash2.metadata.save()
+
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{event1.group_id}/hashes/"
+        response = self.client.get(url, format="json")
+
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 2
+
+        # Find the hash data for each hash
+        hash1_data = next(h for h in response.data if h["id"] == hash1)
+        hash2_data = next(h for h in response.data if h["id"] == hash2)
+
+        # hash1 should not be matched by seer (it's the parent)
+        assert hash1_data["mergedBySeer"] is False
+        assert hash1_data["seerMatchDistance"] is None
+
+        # hash2 should be matched by seer (it points to hash1)
+        assert hash2_data["mergedBySeer"] is True
+        assert hash2_data["seerMatchDistance"] == 0.01
+
+    def test_full_param(self) -> None:
+        self.login_as(user=self.user)
+
+        event = self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "message",
+                "timestamp": before_now(minutes=1).isoformat(),
+                "fingerprint": ["group-1"],
+            },
+            project_id=self.project.id,
+        )
+
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{event.group_id}/hashes/"
+
+        response = self.client.get(f"{url}?full=true", format="json")
+        assert response.status_code == 200, response.content
+        assert "entries" in response.data[0]["latestEvent"]
+
+        response = self.client.get(f"{url}?full=false", format="json")
+        assert response.status_code == 200, response.content
+        assert "entries" not in response.data[0]["latestEvent"]
+
+    def test_per_page_clamped_when_full(self) -> None:
+        endpoint = GroupHashesEndpoint()
+
+        def req(path: str) -> Request:
+            return Request(RequestFactory().get(path))
+
+        # full defaults to true on this endpoint, so an unqualified request clamps
+        assert endpoint.get_per_page(req("/")) == FULL_PAYLOAD_MAX_PER_PAGE
+        assert endpoint.get_per_page(req("/?per_page=100")) == FULL_PAYLOAD_MAX_PER_PAGE
+        # a smaller explicit page is honored
+        assert endpoint.get_per_page(req("/?per_page=5")) == 5
+        # opting out of full removes the clamp
+        assert endpoint.get_per_page(req("/?full=false&per_page=100")) == 100
 
     def test_unmerge(self) -> None:
         self.login_as(user=self.user)
@@ -101,7 +219,7 @@ class GroupHashesTest(APITestCase, SnubaTestCase):
 
         url = "?".join(
             [
-                f"/api/0/issues/{group.id}/hashes/",
+                f"/api/0/organizations/{self.organization.slug}/issues/{group.id}/hashes/",
                 urlencode({"id": [h.hash for h in hashes]}, True),
             ]
         )
@@ -133,7 +251,7 @@ class GroupHashesTest(APITestCase, SnubaTestCase):
 
         url = "?".join(
             [
-                f"/api/0/issues/{group.id}/hashes/",
+                f"/api/0/organizations/{self.organization.slug}/issues/{group.id}/hashes/",
                 urlencode({"id": [h.hash for h in hashes]}, True),
             ]
         )
@@ -148,6 +266,33 @@ class GroupHashesTest(APITestCase, SnubaTestCase):
                 tags={"platform": "javascript", "sdk": "sentry.javascript.nextjs"},
             )
 
+    @override_settings(SEER_API_SHARED_SECRET="service-account-secret")
+    @with_feature("organizations:service-accounts")
+    def test_unmerge_service_account(self) -> None:
+        group = self.create_group(platform="javascript")
+        GroupHash.objects.create(project=group.project, group=group, hash="a" * 32)
+        service_account = self.create_service_account(
+            organization=self.organization,
+            scope_list=["event:write"],
+            project_ids=[group.project.id],
+        )
+        viewer_context = encode_viewer_context(
+            ViewerContext(
+                actor=Actor(type=ActorType.SERVICE_ACCOUNT, actor_id=service_account.id),
+                organization_id=self.organization.id,
+            ),
+            key="service-account-secret",
+        )
+        url = "?".join(
+            [
+                f"/api/0/organizations/{self.organization.slug}/issues/{group.id}/hashes/",
+                urlencode({"id": ["a" * 32]}, True),
+            ]
+        )
+
+        response = self.client.put(url, format="json", HTTP_X_VIEWER_CONTEXT=viewer_context)
+        assert response.status_code == 202, response.content
+
     def test_unmerge_conflict(self) -> None:
         self.login_as(user=self.user)
 
@@ -160,7 +305,7 @@ class GroupHashesTest(APITestCase, SnubaTestCase):
 
         url = "?".join(
             [
-                f"/api/0/issues/{group.id}/hashes/",
+                f"/api/0/organizations/{self.organization.slug}/issues/{group.id}/hashes/",
                 urlencode({"id": [h.hash for h in hashes]}, True),
             ]
         )

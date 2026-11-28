@@ -1,5 +1,4 @@
-import KeyValueList from 'sentry/components/events/interfaces/keyValueList';
-import {ProfileEventEvidence} from 'sentry/components/events/profileEventEvidence';
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
 import type {Event} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
@@ -8,16 +7,28 @@ import {
   getConfigForIssueType,
   getIssueCategoryAndTypeFromOccurrenceType,
 } from 'sentry/utils/issueTypeConfig';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
-type EvidenceProps = {event: Event; project: Project; group?: Group};
+import {ProfileEventEvidence} from './profileEventEvidence';
+
+type EvidenceProps = {
+  event: Event;
+  project: Project;
+  disableCollapsePersistence?: boolean;
+  group?: Group;
+};
 
 /**
  * This component is rendered whenever an `event.occurrence.evidenceDisplay` is
  * present and the issue type config is set up to use evidenceDisplay.
  */
-export function EventEvidence({event, group, project}: EvidenceProps) {
+export function EventEvidence({
+  event,
+  group,
+  project,
+  disableCollapsePersistence,
+}: EvidenceProps) {
   if (!event.occurrence) {
     return null;
   }
@@ -36,19 +47,17 @@ export function EventEvidence({event, group, project}: EvidenceProps) {
   }
 
   return (
-    <InterimSection
-      type={SectionKey.EVIDENCE}
+    <FoldSection
+      sectionKey={SectionKey.EVIDENCE}
       title={config.title}
-      help={config.helpText}
+      disableCollapsePersistence={disableCollapsePersistence}
     >
-      <KeyValueList
-        data={evidenceDisplay.map(item => ({
-          subject: item.name,
-          key: item.name,
-          value: item.value,
+      <KeyValueTableCard
+        variant="label"
+        contentItems={evidenceDisplay.map(item => ({
+          item: {subject: item.name, key: item.name, value: item.value},
         }))}
-        shouldSort={false}
       />
-    </InterimSection>
+    </FoldSection>
   );
 }

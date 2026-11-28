@@ -1,5 +1,5 @@
 import {t} from 'sentry/locale';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 
 export enum ThreadStates {
   RUNNABLE = 'Runnable',
@@ -12,7 +12,7 @@ export enum ThreadStates {
 
 type ThreadStatesMap = Record<string, ThreadStates>;
 
-export const javaThreadStatesMap: ThreadStatesMap = {
+const javaThreadStatesMap: ThreadStatesMap = {
   RUNNABLE: ThreadStates.RUNNABLE,
   TIMED_WAITING: ThreadStates.TIMED_WAITING,
   BLOCKED: ThreadStates.BLOCKED,
@@ -50,7 +50,7 @@ export const javaThreadStatesMap: ThreadStatesMap = {
   Suspended: ThreadStates.RUNNABLE, // suspended by GC or debugger
 };
 
-export const THREAD_STATE_TERMS: Record<ThreadStates, string> = {
+const THREAD_STATE_TERMS: Record<ThreadStates, string> = {
   [ThreadStates.RUNNABLE]: t(
     'A thread executing in the Java virtual machine is in this state.'
   ),
@@ -68,7 +68,7 @@ export const THREAD_STATE_TERMS: Record<ThreadStates, string> = {
 };
 
 export function getThreadStateHelpText(state: keyof typeof THREAD_STATE_TERMS): string {
-  if (!THREAD_STATE_TERMS.hasOwnProperty(state)) {
+  if (!Object.hasOwn(THREAD_STATE_TERMS, state)) {
     return '';
   }
   return THREAD_STATE_TERMS[state];

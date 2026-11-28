@@ -2,17 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
-from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal, NamedTuple, NotRequired, Optional, Self, TypedDict, TypeVar, cast
 
-import sentry_sdk
 from django.utils.functional import cached_property
 
-from sentry import features
 from sentry.api import event_search
 from sentry.api.event_search import (
     AggregateFilter,
@@ -23,13 +19,11 @@ from sentry.api.event_search import (
     SearchKey,
     SearchValue,
 )
-from sentry.constants import DataCategory
 from sentry.discover.arithmetic import is_equation
 from sentry.exceptions import InvalidSearchQuery
 from sentry.models.organization import Organization
 from sentry.models.project import Project
 from sentry.models.transaction_threshold import ProjectTransactionThreshold, TransactionMetric
-from sentry.options.rollout import in_random_rollout
 from sentry.relay.types import RuleCondition
 from sentry.search.events import fields
 from sentry.search.events.builder.discover import UnresolvedQuery
@@ -38,20 +32,12 @@ from sentry.snuba.dataset import Dataset
 from sentry.snuba.metrics.naming_layer.mri import ParsedMRI, parse_mri
 from sentry.snuba.metrics.utils import MetricOperationType
 from sentry.utils import metrics
-from sentry.utils.hashlib import md5_text
 from sentry.utils.snuba import is_measurement, is_span_op_breakdown, resolve_column
 
 logger = logging.getLogger(__name__)
 
-SPEC_VERSION_TWO_FLAG = "organizations:on-demand-metrics-query-spec-version-two"
-# Certain functions will only be supported with certain feature flags
-OPS_REQUIRE_FEAT_FLAG = {
-    "count_unique": SPEC_VERSION_TWO_FLAG,
-    "user_misery": SPEC_VERSION_TWO_FLAG,
-}
-
-# Splits the bulk cache for on-demand resolution into N chunks
-WIDGET_QUERY_CACHE_MAX_CHUNKS = 6
+# Functions that are not allowed for on-demand metric querying.
+OPS_DISALLOWED: set[str] = {"count_unique", "user_misery"}
 
 
 # This helps us control the different spec versions
@@ -86,25 +72,23 @@ class OnDemandMetricSpecVersioning:
     ]
 
     @classmethod
-    def get_query_spec_version(cls: Any, organization_id: int) -> SpecVersion:
-        """Return spec version based on feature flag enabled for an organization."""
-        org = Organization.objects.get_from_cache(id=organization_id)
-        if features.has(SPEC_VERSION_TWO_FLAG, org):
-            return cls.spec_versions[1]
+    def get_query_spec_version(
+        cls: type[OnDemandMetricSpecVersioning], organization_id: int
+    ) -> SpecVersion:
         return cls.spec_versions[0]
 
     @classmethod
-    def get_spec_versions(cls: Any) -> Sequence[SpecVersion]:
+    def get_spec_versions(cls: type[OnDemandMetricSpecVersioning]) -> Sequence[SpecVersion]:
         """Get all spec versions."""
         return cls.spec_versions
 
     @classmethod
-    def get_default_spec_version(cls: Any) -> SpecVersion:
+    def get_default_spec_version(cls: type[OnDemandMetricSpecVersioning]) -> SpecVersion:
         return cls.spec_versions[0]
 
 
 # Name component of MRIs used for custom alert metrics.
-CUSTOM_ALERT_METRIC_NAME = "transactions/on_demand"
+CUSTOM_ALERT_METRIC_NAME = "spans/on_demand"
 QUERY_HASH_KEY = "query_hash"
 
 # Comparison operators used by Relay.
@@ -131,6 +115,8 @@ _SEARCH_TO_PROTOCOL_FIELDS = {
     # Top-level structures ("interfaces")
     # sentry_user is a special field added for on-demand metrics
     # https://github.com/getsentry/relay/pull/3122
+    # No longer emitted by Relay but kept here see:
+    # https://github.com/getsentry/sentry/pull/130901
     "user": "sentry_user",
     "user.email": "user.email",
     "user.id": "user.id",
@@ -422,7 +408,7 @@ def _transform_search_filter(search_filter: SearchFilter) -> SearchFilter:
     return search_filter
 
 
-def _transform_search_query(query: Sequence[QueryToken]) -> Sequence[QueryToken]:
+def _transform_search_query(query: Sequence[QueryToken]) -> list[QueryToken]:
     transformed_query: list[QueryToken] = []
 
     for token in query:
@@ -438,7 +424,7 @@ def _transform_search_query(query: Sequence[QueryToken]) -> Sequence[QueryToken]
 
 @metrics.wraps("metrics.extraction.parse_search_query")
 def parse_search_query(
-    query: str | None,
+    query: str,
     removed_blacklisted: bool = False,
     force_transaction_event_type: bool = False,
 ) -> Sequence[QueryToken]:
@@ -446,7 +432,7 @@ def parse_search_query(
     Parses a search query with the discover grammar and performs some transformations on the AST in order to account for
     edge cases.
     """
-    tokens = cast(Sequence[QueryToken], event_search.parse_search_query(query))
+    tokens = event_search.parse_search_query(query)
 
     # We might want to force the `event.type:transaction` to be in the query, as a validation step.
     if force_transaction_event_type:
@@ -462,7 +448,7 @@ def parse_search_query(
     return tokens
 
 
-def cleanup_search_query(tokens: Sequence[QueryToken]) -> Sequence[QueryToken]:
+def cleanup_search_query(tokens: Sequence[QueryToken]) -> list[QueryToken]:
     """
     Recreates a valid query from an original query that has had on demand search filters removed.
 
@@ -572,55 +558,41 @@ def should_use_on_demand_metrics_for_querying(organization: Organization, **kwar
         return False
     function, _ = components
 
-    # This helps us control which functions are allowed to use the new spec version.
-    if function in OPS_REQUIRE_FEAT_FLAG:
-        if not organization:
-            # We need to let devs writting tests that if they intend to use a function that requires a feature flag
-            # that the organization needs to be included in the test.
-            if os.environ.get("PYTEST_CURRENT_TEST"):
-                logger.error("Pass the organization to create the spec for this function.")
-            sentry_sdk.capture_message(
-                f"Organization is required for {function} on-demand metrics."
-            )
-            return False
-        feat_flag = OPS_REQUIRE_FEAT_FLAG[function]
-        if not features.has(feat_flag, organization):
-            if os.environ.get("PYTEST_CURRENT_TEST"):
-                # This will show up in the logs and help the developer understand why the test is failing
-                logger.error("Add the feature flag to create the spec for this function.")
-            return False
+    if function in OPS_DISALLOWED:
+        return False
 
     return should_use_on_demand_metrics(**kwargs)
 
 
-def _should_use_on_demand_metrics(
+def _query_supported_by(
     dataset: str | Dataset | None,
     aggregate: str,
-    query: str | None,
+    query: str,
     groupbys: Sequence[str] | None = None,
     prefilling: bool = False,
-) -> bool:
+    prefilling_for_deprecation: bool = False,
+) -> SupportedBy:
     """On-demand metrics are used if the aggregate and query are supported by on-demand metrics but not standard"""
     groupbys = groupbys or []
     supported_datasets = [Dataset.PerformanceMetrics]
     # In case we are running a prefill, we want to support also transactions, since our goal is to start extracting
     # metrics that will be needed after a query is converted from using transactions to metrics.
-    if prefilling:
+    if prefilling or prefilling_for_deprecation:
         supported_datasets.append(Dataset.Transactions)
 
     if not dataset or Dataset(dataset) not in supported_datasets:
-        return False
+        return SupportedBy(standard_metrics=False, on_demand_metrics=False)
 
     components = _extract_aggregate_components(aggregate)
     if components is None:
-        return False
+        return SupportedBy(standard_metrics=False, on_demand_metrics=False)
 
     function, args = components
 
     mri_aggregate = _extract_mri(args)
     if mri_aggregate is not None:
         # For now, we do not support MRIs in on demand metrics.
-        return False
+        return SupportedBy(standard_metrics=True, on_demand_metrics=False)
 
     aggregate_supported_by = _get_aggregate_supported_by(function, args)
     query_supported_by = _get_query_supported_by(query)
@@ -630,6 +602,30 @@ def _should_use_on_demand_metrics(
         aggregate_supported_by, query_supported_by, groupbys_supported_by
     )
 
+    return supported_by
+
+
+def _should_use_on_demand_metrics(
+    dataset: str | Dataset | None,
+    aggregate: str,
+    query: str,
+    groupbys: Sequence[str] | None = None,
+    prefilling: bool = False,
+    prefilling_for_deprecation: bool = False,
+) -> bool:
+    """On-demand metrics are used if the aggregate and query are supported by on-demand metrics but not standard"""
+    supported_by = _query_supported_by(
+        dataset,
+        aggregate,
+        query,
+        groupbys,
+        prefilling,
+        prefilling_for_deprecation=prefilling_for_deprecation,
+    )
+
+    if prefilling_for_deprecation:
+        return supported_by.on_demand_metrics
+
     return not supported_by.standard_metrics and supported_by.on_demand_metrics
 
 
@@ -637,42 +633,18 @@ def _should_use_on_demand_metrics(
 def should_use_on_demand_metrics(
     dataset: str | Dataset | None,
     aggregate: str,
-    query: str | None,
+    query: str,
     groupbys: Sequence[str] | None = None,
     prefilling: bool = False,
-    organization_bulk_query_cache: dict[int, dict[str, bool]] | None = None,
+    prefilling_for_deprecation: bool = False,
 ) -> bool:
-    if in_random_rollout("on_demand_metrics.cache_should_use_on_demand"):
-        if organization_bulk_query_cache is None:
-            organization_bulk_query_cache = defaultdict(dict)
-
-        dataset_str = dataset.value if isinstance(dataset, Enum) else str(dataset or "")
-        groupbys_str = ",".join(sorted(groupbys)) if groupbys else ""
-        local_cache_md5 = md5_text(
-            f"{dataset_str}-{aggregate}-{query or ''}-{groupbys_str}-prefilling={prefilling}"
-        )
-        local_cache_digest_chunk = local_cache_md5.digest()[0] % WIDGET_QUERY_CACHE_MAX_CHUNKS
-        local_cache_key = local_cache_md5.hexdigest()
-        cached_result = organization_bulk_query_cache.get(local_cache_digest_chunk, {}).get(
-            local_cache_key, None
-        )
-        if cached_result:
-            metrics.incr("on_demand_metrics.should_use_on_demand_metrics.cache_hit")
-            return cached_result
-        else:
-            result = _should_use_on_demand_metrics(
-                dataset=dataset,
-                aggregate=aggregate,
-                query=query,
-                groupbys=groupbys,
-                prefilling=prefilling,
-            )
-            metrics.incr("on_demand_metrics.should_use_on_demand_metrics.cache_miss")
-            organization_bulk_query_cache[local_cache_digest_chunk][local_cache_key] = result
-            return result
-
     return _should_use_on_demand_metrics(
-        dataset=dataset, aggregate=aggregate, query=query, groupbys=groupbys, prefilling=prefilling
+        dataset=dataset,
+        aggregate=aggregate,
+        query=query,
+        groupbys=groupbys,
+        prefilling=prefilling,
+        prefilling_for_deprecation=prefilling_for_deprecation,
     )
 
 
@@ -777,7 +749,7 @@ def _get_groupbys_support(groupbys: Sequence[str]) -> SupportedBy:
     return SupportedBy.combine(*[_get_field_support(groupby) for groupby in groupbys])
 
 
-def _get_query_supported_by(query: str | None) -> SupportedBy:
+def _get_query_supported_by(query: str) -> SupportedBy:
     try:
         parsed_query = parse_search_query(query=query, removed_blacklisted=False)
 
@@ -907,7 +879,7 @@ def to_standard_metrics_query(query: str) -> str:
     return query_tokens_to_string(cleaned_query)
 
 
-def to_standard_metrics_tokens(tokens: Sequence[QueryToken]) -> Sequence[QueryToken]:
+def to_standard_metrics_tokens(tokens: Sequence[QueryToken]) -> list[QueryToken]:
     """
     Converts a query in token form containing on-demand search fields to a query
     that has all on-demand filters removed and can be run using only standard metrics.
@@ -930,7 +902,7 @@ def query_tokens_to_string(tokens: Sequence[QueryToken]) -> str:
     return ret_val.strip()
 
 
-def _remove_on_demand_search_filters(tokens: Sequence[QueryToken]) -> Sequence[QueryToken]:
+def _remove_on_demand_search_filters(tokens: Sequence[QueryToken]) -> list[QueryToken]:
     """
     Removes tokens that contain filters that can only be handled by on demand metrics.
     """
@@ -947,7 +919,7 @@ def _remove_on_demand_search_filters(tokens: Sequence[QueryToken]) -> Sequence[Q
     return ret_val
 
 
-def _remove_blacklisted_search_filters(tokens: Sequence[QueryToken]) -> Sequence[QueryToken]:
+def _remove_blacklisted_search_filters(tokens: Sequence[QueryToken]) -> list[QueryToken]:
     """
     Removes tokens that contain filters that are blacklisted.
     """
@@ -983,33 +955,6 @@ def _deep_sorted(value: Any | dict[Any, Any]) -> Any | dict[Any, Any]:
         return {key: _deep_sorted(value) for key, value in sorted(value.items())}
     else:
         return value
-
-
-def are_specs_equal(spec_1: MetricSpec, spec_2: MetricSpec) -> bool:
-    equal = True
-    if spec_1.keys() != spec_2.keys():
-        equal = False
-
-    if equal:
-        for key, value in spec_1.items():
-            if key == "tags":
-                return _compare_lists(spec_1["tags"], spec_2["tags"])
-
-            elif spec_2.get(key) != value:
-                equal = False
-
-    return equal
-
-
-def _compare_lists(list_1: Sequence[Any], list_2: Sequence[Any]) -> bool:
-    if len(list_1) != len(list_2):
-        return False
-
-    for _, value in enumerate(list_1):
-        if value not in list_2:
-            return False
-
-    return True
 
 
 TagsSpecsGenerator = Callable[[Project, Optional[Sequence[str]]], list[TagSpec]]
@@ -1173,6 +1118,10 @@ class MetricSpecType(Enum):
     SIMPLE_QUERY = "simple_query"
     # Omits environment from the query hash, supports group-by on environment for dynamic switching between envs.
     DYNAMIC_QUERY = "dynamic_query"
+
+
+class OnDemandMetricSpecError(Exception):
+    pass
 
 
 @dataclass
@@ -1363,7 +1312,7 @@ class OnDemandMetricSpec:
             extended_tags_conditions.append(self._tag_for_field("environment"))
 
         metric_spec: MetricSpec = {
-            "category": DataCategory.TRANSACTION.api_name(),
+            "category": "transaction",
             "mri": self.mri,
             "field": self.field_to_extract,
             "tags": extended_tags_conditions,
@@ -1421,7 +1370,7 @@ class OnDemandMetricSpec:
         return rule_condition
 
     def _extend_parsed_query(self, parsed_query_result: QueryParsingResult) -> QueryParsingResult:
-        conditions = cast(list[QueryToken], parsed_query_result.conditions)
+        conditions = parsed_query_result.conditions
 
         new_conditions: list[QueryToken] = []
         if self.environment is not None:
@@ -1460,7 +1409,7 @@ class OnDemandMetricSpec:
             return None
 
         if len(parsed_field.arguments) == 0:
-            raise Exception(f"The operation {op} supports one or more parameters")
+            raise OnDemandMetricSpecError(f"The operation {op} supports one or more parameters")
 
         arguments = parsed_field.arguments
         return [_map_field_name(arguments[0])] if op not in _MULTIPLE_ARGS_METRICS else arguments
@@ -1478,7 +1427,7 @@ class OnDemandMetricSpec:
         if op is not None:
             return op
 
-        raise Exception(f"Unsupported aggregate function {function}")
+        raise OnDemandMetricSpecError(f"Unsupported aggregate function {function}")
 
     @staticmethod
     def _get_metric_type(function: str) -> str:
@@ -1486,7 +1435,7 @@ class OnDemandMetricSpec:
         if metric_type is not None:
             return metric_type
 
-        raise Exception(f"Unsupported aggregate function {function}")
+        raise OnDemandMetricSpecError(f"Unsupported aggregate function {function}")
 
     @staticmethod
     def _parse_field(value: str) -> FieldParsingResult:
@@ -1496,10 +1445,12 @@ class OnDemandMetricSpec:
                 return FieldParsingResult(function=function, arguments=arguments, alias=alias)
 
             # TODO: why is this here?
-            column = query_builder.resolve_column(value)
+            column = cast("FieldParsingResult", query_builder.resolve_column(value))
             return column
         except InvalidSearchQuery as e:
-            raise Exception(f"Unable to parse the field '{value}' in on demand spec: {e}")
+            raise OnDemandMetricSpecError(
+                f"Unable to parse the field '{value}' in on demand spec: {e}"
+            )
 
     @staticmethod
     def _parse_query(value: str) -> QueryParsingResult:
@@ -1515,7 +1466,7 @@ class OnDemandMetricSpec:
 
             return QueryParsingResult(conditions=conditions)
         except InvalidSearchQuery as e:
-            raise Exception(f"Invalid search query '{value}' in on demand spec: {e}")
+            raise OnDemandMetricSpecError(f"Invalid search query '{value}' in on demand spec: {e}")
 
 
 def fetch_on_demand_metric_spec(
@@ -1607,7 +1558,7 @@ def _get_satisfactory_metric(project: Project) -> str:
     if len(result) == 0:
         metric = TransactionMetric.DURATION.value
     else:
-        metric = result[0][0]
+        metric = cast(int, result[0][0])
 
     if metric == TransactionMetric.DURATION.value:
         metric_field = "transaction.duration"

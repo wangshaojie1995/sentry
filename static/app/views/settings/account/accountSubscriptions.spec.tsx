@@ -2,32 +2,23 @@ import {SubscriptionsFixture} from 'sentry-fixture/subscriptions';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import AccountSubscriptions from 'sentry/views/settings/account/accountSubscriptions';
+import AccountSubscriptions from './accountSubscriptions';
 
 const ENDPOINT = '/users/me/subscriptions/';
 
-describe('AccountSubscriptions', function () {
-  beforeEach(function () {
+describe('AccountSubscriptions', () => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('renders empty', function () {
-    MockApiClient.addMockResponse({
-      url: ENDPOINT,
-      body: [],
-    });
+  it('renders empty', () => {
+    MockApiClient.addMockResponse({url: ENDPOINT, body: []});
     render(<AccountSubscriptions />);
   });
 
-  it('renders list and can toggle', async function () {
-    MockApiClient.addMockResponse({
-      url: ENDPOINT,
-      body: SubscriptionsFixture(),
-    });
-    const mock = MockApiClient.addMockResponse({
-      url: ENDPOINT,
-      method: 'PUT',
-    });
+  it('renders list and can toggle', async () => {
+    MockApiClient.addMockResponse({url: ENDPOINT, body: SubscriptionsFixture()});
+    const mock = MockApiClient.addMockResponse({url: ENDPOINT, method: 'PUT'});
     render(<AccountSubscriptions />);
 
     expect(mock).not.toHaveBeenCalled();
@@ -42,15 +33,12 @@ describe('AccountSubscriptions', function () {
       ENDPOINT,
       expect.objectContaining({
         method: 'PUT',
-        data: expect.objectContaining({
-          listId: 2,
-          subscribed: false,
-        }),
+        data: expect.objectContaining({listId: 2, subscribed: false}),
       })
     );
   });
 
-  it('can handle multiple email addresses', async function () {
+  it('can handle multiple email addresses', async () => {
     MockApiClient.addMockResponse({
       url: ENDPOINT,
       body: [
@@ -58,10 +46,7 @@ describe('AccountSubscriptions', function () {
         ...SubscriptionsFixture().map(x => ({...x, email: 'b@2.com'})),
       ],
     });
-    const mock = MockApiClient.addMockResponse({
-      url: ENDPOINT,
-      method: 'PUT',
-    });
+    const mock = MockApiClient.addMockResponse({url: ENDPOINT, method: 'PUT'});
     render(<AccountSubscriptions />);
 
     // wait for the mock GET Request to resolve
@@ -76,10 +61,7 @@ describe('AccountSubscriptions', function () {
       ENDPOINT,
       expect.objectContaining({
         method: 'PUT',
-        data: expect.objectContaining({
-          listId: 1,
-          subscribed: true,
-        }),
+        data: expect.objectContaining({listId: 1, subscribed: true}),
       })
     );
   });

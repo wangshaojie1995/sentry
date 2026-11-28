@@ -1,5 +1,4 @@
-import errno
-import os
+from collections.abc import Callable
 from datetime import datetime, timezone
 from io import BytesIO
 from threading import Thread
@@ -8,11 +7,11 @@ from zipfile import ZipFile
 
 import pytest
 
-from sentry import options
 from sentry.models.distribution import Distribution
 from sentry.models.files.file import File
 from sentry.models.releasefile import (
     ARTIFACT_INDEX_FILENAME,
+    ArtifactIndex,
     ReleaseFile,
     _ArtifactIndexGuard,
     delete_from_artifact_index,
@@ -54,12 +53,12 @@ from sentry.utils import json
         pytest.param("app://[native_code]", ["app://[native_code]", "~"], id="invalid hostname"),
     ),
 )
-def test_normalize(s, expected):
+def test_normalize(s: str, expected: list[str]) -> None:
     assert ReleaseFile.normalize(s) == expected
 
 
 class ReleaseFileTestCase(TestCase):
-    def test_count_artifacts(self):
+    def test_count_artifacts(self) -> None:
         assert self.release.count_artifacts() == 0
         for count in (3, 1, None, 0):
             file = self.create_file(name=f"dummy-{count}.txt")
@@ -74,58 +73,13 @@ class ReleaseFileTestCase(TestCase):
         assert self.release.count_artifacts() == 5
 
 
-class ReleaseFileCacheTest(TestCase):
-    def test_getfile_fs_cache(self):
-        file_content = b"this is a test"
-
-        file = self.create_file(name="dummy.txt")
-        file.putfile(BytesIO(file_content))
-        release_file = self.create_release_file(file=file)
-
-        expected_path = os.path.join(
-            options.get("releasefile.cache-path"),
-            str(self.organization.id),
-            str(file.id),
-        )
-
-        # Set the threshold to zero to force caching on the file system
-        options.set("releasefile.cache-limit", 0)
-        with ReleaseFile.cache.getfile(release_file) as f:
-            assert f.read() == file_content
-            assert f.name == expected_path
-
-        # Check that the file was cached
-        os.stat(expected_path)
-
-    def test_getfile_streaming(self):
-        file_content = b"this is a test"
-
-        file = self.create_file(name="dummy.txt")
-        file.putfile(BytesIO(file_content))
-        release_file = self.create_release_file(file=file)
-
-        expected_path = os.path.join(
-            options.get("releasefile.cache-path"),
-            str(self.organization.id),
-            str(file.id),
-        )
-
-        # Set the threshold larger than the file size to force streaming
-        options.set("releasefile.cache-limit", 1024)
-        with ReleaseFile.cache.getfile(release_file) as f:
-            assert f.read() == file_content
-
-        # Check that the file was not cached
-        try:
-            os.stat(expected_path)
-        except OSError as e:
-            assert e.errno == errno.ENOENT
-        else:
-            assert False, "file should not exist"
-
-
 class ReleaseArchiveTestCase(TestCase):
-    def create_archive(self, fields, files, dist=None):
+    def create_archive(
+        self,
+        fields: dict[str, object],
+        files: dict[str, str],
+        dist: Distribution | None = None,
+    ) -> ReleaseFile | None:
         manifest = dict(
             fields, files={filename: {"url": f"fake://{filename}"} for filename in files}
         )
@@ -142,7 +96,7 @@ class ReleaseArchiveTestCase(TestCase):
 
         return update_artifact_index(self.release, dist, file_)
 
-    def test_multi_archive(self):
+    def test_multi_archive(self) -> None:
         assert read_artifact_index(self.release, None) is None
 
         # Delete does nothing
@@ -156,6 +110,7 @@ class ReleaseArchiveTestCase(TestCase):
                 "baz": "bazaa",
             },
         )
+        assert archive1 is not None
 
         assert read_artifact_index(self.release, None) == {
             "files": {
@@ -197,9 +152,10 @@ class ReleaseArchiveTestCase(TestCase):
                 "zap": "zapz",
             },
         )
+        assert archive2 is not None
 
         # Two files were overwritten, one was added
-        expected = {
+        expected: ArtifactIndex = {
             "files": {
                 "fake://bar": {
                     "archive_ident": archive2.ident,
@@ -239,7 +195,7 @@ class ReleaseArchiveTestCase(TestCase):
         expected["files"].pop("fake://foo")
         assert read_artifact_index(self.release, None) == expected
 
-    def test_same_sha(self):
+    def test_same_sha(self) -> None:
         """Stand-alone release file has same sha1 as one in manifest"""
         self.create_archive(fields={}, files={"foo": "bar"})
         file_ = File.objects.create()
@@ -255,16 +211,19 @@ class ReleaseArchiveTestCase(TestCase):
 class ArtifactIndexGuardTestCase(TransactionTestCase):
     tick = 0.1  # seconds
 
-    def _create_update_fn(self, initial_delay, locked_delay, files, create):
-        def f():
+    def _create_update_fn(
+        self, initial_delay: float, locked_delay: float, files: dict[str, object], create: bool
+    ) -> Callable[[], None]:
+        def f() -> None:
             sleep(initial_delay * self.tick)
             with _ArtifactIndexGuard(self.release, None).writable_data(create=create) as data:
+                assert data is not None
                 sleep(locked_delay * self.tick)
                 data.update_files(files)
 
         return f
 
-    def test_locking(self):
+    def test_locking(self) -> None:
         release = self.release
         dist = None
 
@@ -285,7 +244,7 @@ class ArtifactIndexGuardTestCase(TransactionTestCase):
         # Only one `File` was created:
         assert File.objects.filter(name=ARTIFACT_INDEX_FILENAME).count() == 1
 
-        def delete():
+        def delete() -> None:
             sleep(2 * self.tick)
             delete_from_artifact_index(release, dist, "foo")
 
@@ -302,11 +261,12 @@ class ArtifactIndexGuardTestCase(TransactionTestCase):
         assert index is not None
         assert index["files"].keys() == {"123", "abc"}
 
-    def test_lock_existing(self):
+    def test_lock_existing(self) -> None:
         release = self.release
         dist = None
 
         with _ArtifactIndexGuard(release, dist).writable_data(create=True) as data:
+            assert data is not None
             data.update_files({"0": 0})
 
         update1 = self._create_update_fn(0, 2, {"foo": "bar"}, create=False)
@@ -323,7 +283,7 @@ class ArtifactIndexGuardTestCase(TransactionTestCase):
         assert index is not None
         assert index["files"].keys() == {"0", "foo", "123"}
 
-        def delete():
+        def delete() -> None:
             sleep(2 * self.tick)
             delete_from_artifact_index(release, dist, "foo")
 

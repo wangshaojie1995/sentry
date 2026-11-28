@@ -1,116 +1,181 @@
-import {useMemo} from 'react';
-import isEqual from 'lodash/isEqual';
+import {useCallback, useMemo} from 'react';
 
-import {dedupeArray} from 'sentry/utils/dedupeArray';
-import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import usePrevious from 'sentry/utils/usePrevious';
-import {
-  useExploreDataset,
-  useExploreGroupBys,
-  useExploreMode,
-  useExploreSortBys,
-  useExploreVisualizes,
-} from 'sentry/views/explore/contexts/pageParamsContext';
-import {Mode} from 'sentry/views/explore/contexts/pageParamsContext/mode';
+import {MutableSearch} from 'sentry/components/searchSyntax/mutableSearch';
+import {determineSeriesSampleCountAndIsSampled} from 'sentry/utils/timeSeries/determineSeriesSampleCount';
+import {getTimeSeriesForQuery} from 'sentry/utils/timeSeries/getTimeSeriesForQuery';
+import {useChartInterval} from 'sentry/utils/useChartInterval';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {defaultAggregateSortBys} from 'sentry/views/explore/contexts/pageParamsContext/aggregateSortBys';
 import {formatSort} from 'sentry/views/explore/contexts/pageParamsContext/sortBys';
-import {useChartInterval} from 'sentry/views/explore/hooks/useChartInterval';
-import {useTopEvents} from 'sentry/views/explore/hooks/useTopEvents';
-import {useSortedTimeSeries} from 'sentry/views/insights/common/queries/useSortedTimeSeries';
+import {DEFAULT_VISUALIZATION} from 'sentry/views/explore/contexts/pageParamsContext/visualizes';
+import {
+  useQueryParamsAggregateSortBys,
+  useQueryParamsExtrapolate,
+  useQueryParamsGroupBys,
+  useQueryParamsVisualizes,
+} from 'sentry/views/explore/queryParams/context';
+import {
+  type Visualize,
+  VisualizeFunction,
+} from 'sentry/views/explore/queryParams/visualize';
+import {useSpansDataset} from 'sentry/views/explore/spans/spansQueryParams';
+import {areAllVisualizesInvalidConditionalFilters} from 'sentry/views/explore/utils/conditionalAggregate';
+import {getVisualizeTimeseriesQueries} from 'sentry/views/explore/utils/getVisualizeTimeseriesQueries';
+import {
+  useSortedTimeSeries,
+  type SortedTimeSeries,
+} from 'sentry/views/insights/common/queries/useSortedTimeSeries';
+
+import {useExploreQuerySpeed} from './useExploreQuerySpeed';
+import {useProgressiveQuery, type RPCQueryExtras} from './useProgressiveQuery';
+import {useTopEvents} from './useTopEvents';
 
 interface UseExploreTimeseriesOptions {
   enabled: boolean;
   query: string;
+  queryExtras?: RPCQueryExtras;
 }
 
 interface UseExploreTimeseriesResults {
-  canUsePreviousResults: boolean;
-  timeseriesResult: ReturnType<typeof useSortedTimeSeries>;
+  result: SortedTimeSeries;
 }
 
-export function useExploreTimeseries({
+export const useExploreTimeseries = ({
+  query,
+  enabled,
+  queryExtras,
+}: UseExploreTimeseriesOptions) => {
+  const visualizes = useQueryParamsVisualizes();
+  const extrapolate = useQueryParamsExtrapolate();
+  const {isReady: querySpeedReady, samplingMode} = useExploreQuerySpeed();
+  const topEvents = useTopEvents();
+  const isTopN = topEvents ? topEvents > 0 : false;
+
+  const canTriggerHighAccuracy = useCallback(
+    (result: ReturnType<typeof useExploreTimeseriesImpl>['result']) => {
+      return shouldTriggerHighAccuracy(result.data, visualizes, isTopN);
+    },
+    [visualizes, isTopN]
+  );
+
+  return useProgressiveQuery<typeof useExploreTimeseriesImpl>({
+    queryHookImplementation: useExploreTimeseriesImpl, // oxlint-disable-line react/hooks -- useProgressiveQuery takes the query hook as a value and calls it per accuracy tier.
+    queryHookArgs: {query, enabled: enabled && querySpeedReady, queryExtras},
+    queryOptions: {
+      canTriggerHighAccuracy,
+      disableExtrapolation: !extrapolate,
+      samplingMode,
+    },
+  });
+};
+
+function useExploreTimeseriesImpl({
   enabled,
   query,
+  queryExtras,
 }: UseExploreTimeseriesOptions): UseExploreTimeseriesResults {
-  const dataset = useExploreDataset();
-  const groupBys = useExploreGroupBys();
-  const mode = useExploreMode();
-  const sortBys = useExploreSortBys();
-  const visualizes = useExploreVisualizes();
+  const organization = useOrganization();
+  const transformationsEnabled = organization.features.includes(
+    'explore-interpolation-and-smoothing'
+  );
+  const dataset = useSpansDataset();
+  const groupBys = useQueryParamsGroupBys();
+  const sortBys = useQueryParamsAggregateSortBys();
+  const visualizes = useQueryParamsVisualizes({validate: true});
+  const unvalidatedVisualizes = useQueryParamsVisualizes();
   const [interval] = useChartInterval();
   const topEvents = useTopEvents();
 
-  const fields: string[] = useMemo(() => {
-    if (mode === Mode.SAMPLES) {
-      return [];
-    }
+  const validYAxes = useMemo(() => {
+    return visualizes.map(visualize => visualize.yAxis);
+  }, [visualizes]);
 
-    return [...groupBys, ...visualizes.flatMap(visualize => visualize.yAxes)].filter(
-      Boolean
-    );
-  }, [mode, groupBys, visualizes]);
+  const fields = useMemo(() => {
+    return [...groupBys, ...validYAxes].filter(Boolean);
+  }, [groupBys, validYAxes]);
 
+  // Drop orderbys for series removed by validation so the remaining query still works.
   const orderby: string | string[] | undefined = useMemo(() => {
     if (!sortBys.length) {
-      return undefined;
+      return;
     }
 
-    return sortBys.map(formatSort);
-  }, [sortBys]);
+    const allowedFields = new Set(fields);
+    const validSortBys = sortBys.filter(sort => allowedFields.has(sort.field));
+    if (validSortBys.length) {
+      return validSortBys.map(formatSort);
+    }
 
-  const yAxes = useMemo(() => {
-    const deduped = dedupeArray(visualizes.flatMap(visualize => visualize.yAxes));
-    deduped.sort();
-    return deduped;
-  }, [visualizes]);
+    return defaultAggregateSortBys(validYAxes).map(formatSort);
+  }, [fields, sortBys, validYAxes]);
+
+  const timeseriesQueries = useMemo(() => {
+    // injects DEFAULT_VISUALIZATION here as it can be used to populate the
+    // confidence footer as a fallback
+    return getVisualizeTimeseriesQueries(
+      [...visualizes, new VisualizeFunction(DEFAULT_VISUALIZATION)],
+      transformationsEnabled
+    ).sort((a, b) => (a.yAxis < b.yAxis ? -1 : a.yAxis > b.yAxis ? 1 : 0));
+  }, [visualizes, transformationsEnabled]);
+
+  const skippedForInvalidConditionalFilter = useMemo(
+    () => areAllVisualizesInvalidConditionalFilters(unvalidatedVisualizes),
+    [unvalidatedVisualizes]
+  );
 
   const options = useMemo(() => {
     const search = new MutableSearch(query);
 
-    // Filtering out all spans with op like 'ui.interaction*' which aren't
-    // embedded under transactions. The trace view does not support rendering
-    // such spans yet.
-    search.addFilterValues('!transaction.span_id', ['00']);
-
     return {
       search,
-      yAxis: yAxes,
+      yAxis: timeseriesQueries.map(timeseriesQuery => timeseriesQuery.yAxis),
+      transformations: transformationsEnabled
+        ? timeseriesQueries.map(timeseriesQuery => timeseriesQuery.transformations)
+        : undefined,
       interval,
       fields,
       orderby,
       topEvents,
-      enabled,
+      // Skip only when every series failed an `_if` filter. Invalid equations still
+      // query with DEFAULT_VISUALIZATION as a fallback (prior behavior).
+      enabled: enabled && !skippedForInvalidConditionalFilter,
+      ...queryExtras,
     };
-  }, [query, yAxes, interval, fields, orderby, topEvents, enabled]);
+  }, [
+    enabled,
+    fields,
+    interval,
+    orderby,
+    query,
+    queryExtras,
+    skippedForInvalidConditionalFilter,
+    topEvents,
+    timeseriesQueries,
+    transformationsEnabled,
+  ]);
 
-  const previousQuery = usePrevious(query);
-  const previousOptions = usePrevious(options);
-  const canUsePreviousResults = useMemo(() => {
-    if (!isEqual(query, previousQuery)) {
-      return false;
-    }
+  const timeseriesResult = useSortedTimeSeries(
+    options,
+    `api.explore.${dataset}-timeseries`,
+    dataset
+  );
 
-    if (!isEqual(options.interval, previousOptions.interval)) {
-      return false;
-    }
+  return {result: timeseriesResult};
+}
 
-    if (!isEqual(options.fields, previousOptions.fields)) {
-      return false;
-    }
-
-    if (!isEqual(options.orderby, previousOptions.orderby)) {
-      return false;
-    }
-
-    if (!isEqual(options.topEvents, previousOptions.topEvents)) {
-      return false;
-    }
-
-    // The query we're using has remained the same except for the y axis.
-    // This means we can  re-use the previous results to prevent a loading state.
-    return true;
-  }, [query, previousQuery, options, previousOptions]);
-
-  const timeseriesResult = useSortedTimeSeries(options, 'api.explorer.stats', dataset);
-
-  return {timeseriesResult, canUsePreviousResults};
+export function shouldTriggerHighAccuracy(
+  data: SortedTimeSeries['data'],
+  visualizes: readonly Visualize[],
+  isTopN: boolean
+) {
+  const samplingInfo = visualizes.map(visualize =>
+    determineSeriesSampleCountAndIsSampled(
+      getTimeSeriesForQuery(data, visualize.yAxis, visualize.transformations),
+      isTopN
+    )
+  );
+  return (
+    !samplingInfo.some(info => info.sampleCount > 0) &&
+    samplingInfo.some(info => info.dataScanned === 'partial')
+  );
 }

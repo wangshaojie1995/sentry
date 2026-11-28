@@ -1,32 +1,51 @@
 import {useCallback, useEffect, useState} from 'react';
-import type {MultiValueProps} from 'react-select';
 import type {Theme} from '@emotion/react';
 import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import type {StylesConfig} from 'sentry/components/forms/controls/selectControl';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import {useInviteMembersContext} from 'sentry/components/modals/inviteMembersModal/inviteMembersContext';
-import RoleSelectControl from 'sentry/components/roleSelectControl';
-import TeamSelector from 'sentry/components/teamSelector';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {SelectValue} from 'sentry/types/core';
-import type {Organization, OrgRole} from 'sentry/types/organization';
-import useOrganization from 'sentry/utils/useOrganization';
+import {Stack, Grid} from '@sentry/scraps/layout';
+import type {StylesConfig, SelectValue} from '@sentry/scraps/select';
+import {Select} from '@sentry/scraps/select';
 
-import EmailValue from './emailValue';
+import {RoleSelectControl} from 'sentry/components/roleSelectControl';
+import {TeamSelector} from 'sentry/components/teamSelector';
+import {t} from 'sentry/locale';
+import type {Organization, OrgRole} from 'sentry/types/organization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {EmailValue} from './emailValue';
+import {useInviteMembersContext} from './inviteMembersContext';
 import type {InviteStatus} from './types';
 
 type SelectOption = SelectValue<string>;
 
-type Props = {
-  roleDisabledUnallowed: boolean;
-  roleOptions: OrgRole[];
-};
+type Props = {roleDisabledUnallowed: boolean; roleOptions: OrgRole[]};
+
+// Address lists copied from mail clients look like `Jane Doe <jane@example.com>`.
+const EMAIL_PATTERN = /[^\s<>[\],;"()]+@[^\s<>[\],;"()]+/g;
+const SEPARATOR_PATTERN = /[\s,;<>]/;
+
+export function parseEmails(input: string): string[] {
+  const emails = input.replace(/mailto:/gi, '').match(EMAIL_PATTERN);
+  if (emails) {
+    return emails;
+  }
+  return input.split(/[\s,;]+/).filter(Boolean);
+}
 
 function mapToOptions(values: string[]): SelectOption[] {
   return values.map(value => ({value, label: value}));
+}
+
+function EmailMultiValueLabel({
+  option,
+  children,
+}: {
+  children: React.ReactNode;
+  option: SelectOption;
+}) {
+  const {inviteStatus} = useInviteMembersContext();
+  return <EmailValue status={inviteStatus[option.value]!}>{children}</EmailValue>;
 }
 
 // If Member Invites are enabled but Open Membership is disabled, only allow members to invite to teams they are a member of
@@ -39,18 +58,11 @@ function orgOnlyAllowsMemberInvitesWithinTeam(organization: Organization): boole
   return isMemberInvite && membersCanOnlyInviteMemberTeams;
 }
 
-function InviteRowControl({roleDisabledUnallowed, roleOptions}: Props) {
+export function InviteRowControl({roleDisabledUnallowed, roleOptions}: Props) {
   const organization = useOrganization();
   const filterByUserMembership = orgOnlyAllowsMemberInvitesWithinTeam(organization);
-  const {
-    inviteStatus,
-    isOverMemberLimit,
-    pendingInvites,
-    setEmails,
-    setRole,
-    setTeams,
-    reset,
-  } = useInviteMembersContext();
+  const {inviteStatus, isOverMemberLimit, pendingInvites, setEmails, setRole, setTeams} =
+    useInviteMembersContext();
   const emails = [...(pendingInvites.emails ?? [])];
   const role = pendingInvites.role ?? '';
   const teams = [...(pendingInvites.teams ?? [])];
@@ -82,6 +94,7 @@ function InviteRowControl({roleDisabledUnallowed, roleOptions}: Props) {
     switch (e.key) {
       case 'Enter':
       case ',':
+      case ';':
       case ' ':
         e.preventDefault();
         handleInput(inputValue);
@@ -93,7 +106,7 @@ function InviteRowControl({roleDisabledUnallowed, roleOptions}: Props) {
   };
 
   const handleInput = (input: string) => {
-    const newEmails = input.trim() ? input.trim().split(/[\s,]+/) : [];
+    const newEmails = parseEmails(input);
     if (newEmails.length > 0) {
       onChangeEmails([
         ...mapToOptions(emails),
@@ -110,43 +123,54 @@ function InviteRowControl({roleDisabledUnallowed, roleOptions}: Props) {
   }, [isOverMemberLimit, setRole, setTeams]);
 
   return (
-    <RowWrapper>
+    <Stack gap="lg">
       <div>
         <Heading htmlFor="email-addresses">{t('Email addresses')}</Heading>
-        <SelectControl
+        <Select
           id="email-addresses"
           aria-label={t('Email Addresses')}
           placeholder={t('Enter one or more emails')}
           inputValue={inputValue}
           value={emails}
-          components={{
-            MultiValue: (props: MultiValueProps<SelectOption>) => (
-              <EmailValue status={inviteStatus[props.data.value]!} valueProps={props} />
-            ),
-            DropdownIndicator: () => null,
-          }}
+          components={{MultiValueLabel: EmailMultiValueLabel}}
+          dropdownIndicator={null}
           options={mapToOptions(emails)}
-          onBlur={(e: React.ChangeEvent<HTMLInputElement>) => {
+          onBlur={(e: any) => {
             handleInput(e.target.value);
           }}
           styles={getStyles(theme, inviteStatus)}
-          onInputChange={setInputValue}
+          onInputChange={(value, reason) => {
+            // Typed separators are caught in onKeyDown, so one here means pasted text.
+            if (reason === 'input' && SEPARATOR_PATTERN.test(value)) {
+              handleInput(value);
+              setInputValue('');
+              return;
+            }
+            setInputValue(value);
+          }}
           onKeyDown={handleKeyDown}
           onChange={onChangeEmails}
           multiple
           creatable
           clearable
-          onClear={reset}
-          menuIsOpen={false}
+          isOpen={false}
         />
       </div>
-      <RoleTeamWrapper>
+      <Grid
+        align="start"
+        gap="lg"
+        columns={{zero: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))'}}
+      >
         <div>
           <Heading htmlFor="role">{t('Role')}</Heading>
           <RoleSelectControl
             id="role"
             aria-label={t('Role')}
             disabled={isOverMemberLimit}
+            // A search field opens the on-screen keyboard over the menu on
+            // touch devices, and there are only a handful of roles.
+            searchable={false}
+            maxMenuWidth="100%"
             value={role}
             roles={roleOptions}
             disableUnallowed={roleDisabledUnallowed}
@@ -173,8 +197,8 @@ function InviteRowControl({roleDisabledUnallowed, roleOptions}: Props) {
             clearable
           />
         </div>
-      </RoleTeamWrapper>
-    </RowWrapper>
+      </Grid>
+    </Stack>
   );
 }
 
@@ -182,37 +206,40 @@ function InviteRowControl({roleDisabledUnallowed, roleOptions}: Props) {
  * The email select control has custom selected item states as items
  * show their delivery status after the form is submitted.
  */
-function getStyles(theme: Theme, inviteStatus: InviteStatus): StylesConfig {
+function getStyles(theme: Theme, inviteStatus: InviteStatus): StylesConfig<string> {
   return {
-    multiValue: (provided, {data}: MultiValueProps<SelectOption>) => {
+    multiValue: (provided, {data}) => {
       const status = inviteStatus[data.value];
       return {
         ...provided,
         ...(status?.error
           ? {
-              color: theme.red400,
-              border: `1px solid ${theme.red300}`,
-              backgroundColor: theme.red100,
+              color: theme.colors.red500,
+              border: `1px solid ${theme.colors.red400}`,
+              backgroundColor: theme.colors.red100,
             }
           : {}),
       };
     },
-    multiValueLabel: (provided, {data}: MultiValueProps<SelectOption>) => {
+    multiValueLabel: (provided, {data}) => {
       const status = inviteStatus[data.value];
       return {
         ...provided,
         pointerEvents: 'all',
-        ...(status?.error ? {color: theme.red400} : {}),
+        ...(status?.error ? {color: theme.colors.red500} : {}),
       };
     },
-    multiValueRemove: (provided, {data}: MultiValueProps<SelectOption>) => {
+    multiValueRemove: (provided, {data}) => {
       const status = inviteStatus[data.value];
       return {
         ...provided,
         ...(status?.error
           ? {
-              borderLeft: `1px solid ${theme.red300}`,
-              ':hover': {backgroundColor: theme.red100, color: theme.red400},
+              borderLeft: `1px solid ${theme.colors.red400}`,
+              ':hover': {
+                backgroundColor: theme.colors.red100,
+                color: theme.colors.red500,
+              },
             }
           : {}),
       };
@@ -221,23 +248,8 @@ function getStyles(theme: Theme, inviteStatus: InviteStatus): StylesConfig {
 }
 
 const Heading = styled('label')`
-  margin-bottom: ${space(1)};
-  font-weight: ${p => p.theme.fontWeightBold};
+  margin-bottom: ${p => p.theme.space.md};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   text-transform: uppercase;
-  font-size: ${p => p.theme.fontSizeSmall};
+  font-size: ${p => p.theme.font.size.sm};
 `;
-
-const RowWrapper = styled('div')`
-  display: flex;
-  flex-direction: column;
-  gap: ${space(1.5)};
-`;
-
-const RoleTeamWrapper = styled('div')`
-  display: grid;
-  gap: ${space(1.5)};
-  grid-template-columns: 1fr 1fr;
-  align-items: start;
-`;
-
-export default InviteRowControl;

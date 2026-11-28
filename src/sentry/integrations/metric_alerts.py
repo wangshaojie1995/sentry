@@ -1,31 +1,126 @@
-from datetime import timedelta
+from __future__ import annotations
+
+from datetime import datetime
+from typing import NotRequired, TypedDict, get_args
 from urllib import parse
 
-from django.db.models import Max
 from django.urls import reverse
 from django.utils.translation import gettext as _
 
 from sentry import features
 from sentry.constants import CRASH_RATE_ALERT_AGGREGATE_ALIAS
-from sentry.incidents.logic import get_incident_aggregates
-from sentry.incidents.models.alert_rule import AlertRule, AlertRuleThresholdType
-from sentry.incidents.models.incident import (
-    INCIDENT_STATUS,
-    Incident,
-    IncidentStatus,
-    IncidentTrigger,
+from sentry.discover.arithmetic import (
+    ArithmeticError,
+    is_equation,
+    parse_arithmetic,
+    strip_equation,
 )
+from sentry.incidents.endpoints.serializers.utils import get_fake_id_from_object_id
+from sentry.incidents.models.incident import INCIDENT_STATUS, IncidentStatus
+from sentry.incidents.typings.metric_detector import AlertContext, MetricIssueContext
 from sentry.incidents.utils.format_duration import format_duration_idiomatic
+from sentry.models.organization import Organization
+from sentry.notifications.utils.links import create_link_to_workflow
+from sentry.search.eap.trace_metrics.definitions import TRACE_METRICS_DEFINITIONS
+from sentry.search.eap.trace_metrics.types import TraceMetricType
+from sentry.search.events.fields import is_function, parse_arguments
+from sentry.snuba.dataset import Dataset
 from sentry.snuba.metrics import format_mri_field, format_mri_field_value, is_mri_field
+from sentry.snuba.metrics.naming_layer.mri import parse_mri_field
+from sentry.snuba.models import SnubaQuery, SnubaQueryEventType
 from sentry.utils.assets import get_asset_url
 from sentry.utils.http import absolute_uri
+from sentry.workflow_engine.models.alertrule_detector import AlertRuleDetector
+from sentry.workflow_engine.models.incident_groupopenperiod import IncidentGroupOpenPeriod
 
-QUERY_AGGREGATION_DISPLAY = {
-    "count()": "events",
-    "count_unique(tags[sentry:user])": "users affected",
-    "percentage(sessions_crashed, sessions)": "% sessions crash free rate",
-    "percentage(users_crashed, users)": "% users crash free rate",
+# Stored forms of aggregates that users never see. The monitor form shows the key instead.
+_CRASH_FREE_RATE_AGGREGATES = {
+    "percentage(sessions_crashed, sessions)": "crash_free_rate(session)",
+    "percentage(users_crashed, users)": "crash_free_rate(user)",
 }
+_PERCENT_AGGREGATES = {"failure_rate()", *_CRASH_FREE_RATE_AGGREGATES.values()}
+
+
+def _format_trace_metric_function(function_call: str) -> str:
+    # Trace metric functions end with (value, metric name, metric type, metric unit), after any
+    # leading arguments such as count_if's filter. Users know the metric by its name alone.
+    match = is_function(function_call)
+    if match is None:
+        return function_call
+    function = match.group("function")
+    arguments = parse_arguments(function, match.group("columns"))
+    if len(arguments) < 4 or arguments[-2] not in get_args(TraceMetricType):
+        return function_call
+    return f"{function}({','.join([*arguments[:-4], arguments[-3]])})"
+
+
+def _format_trace_metric_aggregate(aggregate: str) -> str:
+    if not is_equation(aggregate):
+        return _format_trace_metric_function(aggregate)
+    equation = strip_equation(aggregate)
+    try:
+        _, _, function_calls = parse_arithmetic(equation, definitions=TRACE_METRICS_DEFINITIONS)
+    except ArithmeticError:
+        return equation
+    for function_call in function_calls:
+        equation = equation.replace(function_call, _format_trace_metric_function(function_call))
+    return equation
+
+
+def format_aggregate(aggregate: str, *, trace_metric: bool = False) -> str:
+    """The aggregate as the monitor form shows it, e.g. `count_unique(user)`."""
+    aggregate = aggregate.split(f"AS {CRASH_RATE_ALERT_AGGREGATE_ALIAS}")[0].strip()
+    if is_mri_field(aggregate):
+        return format_mri_field(aggregate)
+    if trace_metric:
+        return _format_trace_metric_aggregate(aggregate)
+    if is_equation(aggregate):
+        return strip_equation(aggregate)
+    aggregate = _CRASH_FREE_RATE_AGGREGATES.get(aggregate, aggregate)
+    return aggregate.replace("(tags[sentry:user])", "(user)")
+
+
+# Release health datasets hold session data; crash rate aggregates are computed from sessions.
+_DATASET_TELEMETRY = {
+    Dataset.Events: "errors",
+    Dataset.IssuePlatform: "issue occurrences",
+    Dataset.Transactions: "transactions",
+    Dataset.PerformanceMetrics: "transactions",
+    Dataset.Metrics: "sessions",
+    Dataset.Sessions: "sessions",
+}
+
+
+_TRACE_METRIC_TELEMETRY = "application metrics"
+
+
+def get_query_telemetry(snuba_query: SnubaQuery) -> str:
+    """The kind of telemetry a query measures, e.g. "logs" or "errors"."""
+    # An MRI names its own namespace, and one metrics dataset holds several.
+    if parsed_mri := parse_mri_field(snuba_query.aggregate):
+        namespace = parsed_mri.mri.namespace
+        return "custom metrics" if namespace == "custom" else namespace
+
+    dataset = Dataset(snuba_query.dataset)
+    if dataset == Dataset.EventsAnalyticsPlatform:
+        event_types = snuba_query.event_types
+        if SnubaQueryEventType.EventType.TRACE_ITEM_LOG in event_types:
+            return "logs"
+        if SnubaQueryEventType.EventType.TRACE_ITEM_METRIC in event_types:
+            return _TRACE_METRIC_TELEMETRY
+        return "spans"
+    return _DATASET_TELEMETRY.get(dataset, "events")
+
+
+def describe_query_metric(snuba_query: SnubaQuery) -> str:
+    """What a query measures, e.g. `count(message) of logs`."""
+    telemetry = get_query_telemetry(snuba_query)
+    aggregate = format_aggregate(
+        snuba_query.aggregate, trace_metric=telemetry == _TRACE_METRIC_TELEMETRY
+    )
+    return f"{aggregate} of {telemetry}"
+
+
 # These should be the same as the options in the frontend
 # COMPARISON_DELTA_OPTIONS
 TEXT_COMPARISON_DELTA = {
@@ -38,203 +133,152 @@ TEXT_COMPARISON_DELTA = {
 }
 
 
+class AttachmentInfo(TypedDict):
+    title_link: str
+    title: str
+    text: str
+    status: str
+    logo_url: str
+    date_started: NotRequired[datetime | None]
+
+
+class TitleLinkParams(TypedDict, total=False):
+    alert: str
+    referrer: str
+    detection_type: str
+    notification_uuid: str
+    project_id: int | None
+
+
 def logo_url() -> str:
     return absolute_uri(get_asset_url("sentry", "images/sentry-email-avatar.png"))
 
 
-def get_metric_count_from_incident(incident: Incident) -> float | None:
-    """Returns the current or last count of an incident aggregate."""
-    incident_trigger = (
-        IncidentTrigger.objects.filter(incident=incident).order_by("-date_modified").first()
-    )
-    if incident_trigger:
-        alert_rule_trigger = incident_trigger.alert_rule_trigger
-        # TODO: If we're relying on this and expecting possible delays between a
-        # trigger fired and this function running, then this could actually be
-        # incorrect if they changed the trigger's time window in this time period.
-        # Should we store it?
-        start = incident_trigger.date_modified - timedelta(
-            seconds=alert_rule_trigger.alert_rule.snuba_query.time_window
-        )
-        end = incident_trigger.date_modified
-    else:
-        start, end = None, None
-
-    return get_incident_aggregates(incident=incident, start=start, end=end).get("count")
-
-
-def get_incident_status_text(alert_rule: AlertRule, metric_value: str) -> str:
+def get_incident_status_text(
+    snuba_query: SnubaQuery,
+    comparison_delta: int | None,
+    metric_value: str,
+) -> str:
     """Returns a human readable current status of an incident"""
-    agg_display_key = alert_rule.snuba_query.aggregate
+    aggregate = format_aggregate(snuba_query.aggregate)
+    metric = describe_query_metric(snuba_query)
 
-    if CRASH_RATE_ALERT_AGGREGATE_ALIAS in alert_rule.snuba_query.aggregate:
-        agg_display_key = agg_display_key.split(f"AS {CRASH_RATE_ALERT_AGGREGATE_ALIAS}")[0].strip()
-
-    if is_mri_field(agg_display_key):
-        metric_value = format_mri_field_value(agg_display_key, metric_value)
-        agg_text = format_mri_field(agg_display_key)
-    else:
-        agg_text = QUERY_AGGREGATION_DISPLAY.get(agg_display_key, alert_rule.snuba_query.aggregate)
-
-    if agg_text.startswith("%"):
-        if metric_value is not None:
-            metric_and_agg_text = f"{metric_value}{agg_text}"
+    time_window = snuba_query.time_window // 60
+    # % change alerts have a comparison delta, and their values are the current value as a
+    # percentage of the comparison value (150 is 50% higher), not values in the aggregate's unit.
+    if comparison_delta:
+        change = float(metric_value) - 100
+        higher_or_lower = "higher" if change >= 0 else "lower"
+        if aggregate == "failure_rate()":
+            metric_value = f"{abs(change):.2f}%"
         else:
-            metric_and_agg_text = f"No{agg_text[1:]}"
-    else:
-        metric_and_agg_text = f"{metric_value} {agg_text}"
-
-    time_window = alert_rule.snuba_query.time_window // 60
-    # % change alerts have a comparison delta
-    if alert_rule.comparison_delta:
-        metric_and_agg_text = f"{agg_text.capitalize()} {int(float(metric_value))}%"
-        higher_or_lower = (
-            "higher" if alert_rule.threshold_type == AlertRuleThresholdType.ABOVE.value else "lower"
-        )
-        comparison_delta_minutes = alert_rule.comparison_delta // 60
+            metric_value = f"{round(abs(change))}%"
+        comparison_delta_minutes = comparison_delta // 60
         comparison_string = TEXT_COMPARISON_DELTA.get(
             comparison_delta_minutes, f"same time {comparison_delta_minutes} minutes ago"
         )
         return _(
-            f"{metric_and_agg_text} {higher_or_lower} in the last {format_duration_idiomatic(time_window)} "
+            f"{metric} was {metric_value} {higher_or_lower} in the last {format_duration_idiomatic(time_window)} "
             f"compared to the {comparison_string}"
         )
 
-    return _(f"{metric_and_agg_text} in the last {format_duration_idiomatic(time_window)}")
+    if is_mri_field(snuba_query.aggregate):
+        metric_value = format_mri_field_value(snuba_query.aggregate, metric_value)
+    elif aggregate == "failure_rate()":
+        metric_value = f"{float(metric_value) * 100:.2f}"
+    if aggregate in _PERCENT_AGGREGATES:
+        metric_value = f"{metric_value}%"
+
+    return _(f"{metric} was {metric_value} in the last {format_duration_idiomatic(time_window)}")
+
+
+def get_status_text(status: IncidentStatus) -> str:
+    return INCIDENT_STATUS[status]
+
+
+def get_title(status: str, name: str) -> str:
+    return f"{status}: {name}"
+
+
+def build_title_link(
+    identifier_id: int, organization: Organization, params: TitleLinkParams
+) -> str:
+    """Builds the URL for an alert rule with the given parameters."""
+    return organization.absolute_url(
+        reverse(
+            "sentry-metric-alert-details",
+            kwargs={
+                "organization_slug": organization.slug,
+                "alert_rule_id": identifier_id,
+            },
+        ),
+        query=parse.urlencode(params),
+    )
+
+
+def build_workflow_link(organization: Organization, workflow_id: int) -> str:
+    return organization.absolute_url(create_link_to_workflow(organization.slug, str(workflow_id)))
 
 
 def incident_attachment_info(
-    incident: Incident,
-    new_status: IncidentStatus,
-    metric_value=None,
-    notification_uuid=None,
-    referrer="metric_alert",
-):
-    alert_rule = incident.alert_rule
+    organization: Organization,
+    alert_context: AlertContext,
+    metric_issue_context: MetricIssueContext,
+    referrer: str = "metric_alert",
+    notification_uuid: str | None = None,
+) -> AttachmentInfo:
+    status = get_status_text(metric_issue_context.new_status)
 
-    status = INCIDENT_STATUS[new_status]
+    text = ""
+    if metric_issue_context.metric_value is not None:
+        text = get_incident_status_text(
+            metric_issue_context.snuba_query,
+            alert_context.comparison_delta,
+            str(metric_issue_context.metric_value),
+        )
 
-    if metric_value is None:
-        metric_value = get_metric_count_from_incident(incident)
+    if features.has("organizations:anomaly-detection-alerts", organization):
+        text += f"\nThreshold: {alert_context.detection_type.title()}"
 
-    text = get_incident_status_text(alert_rule, metric_value)
-    if features.has(
-        "organizations:anomaly-detection-alerts", incident.organization
-    ) and features.has("organizations:anomaly-detection-rollout", incident.organization):
-        text += f"\nThreshold: {alert_rule.detection_type.title()}"
+    title = get_title(status, alert_context.name)
 
-    title = f"{status}: {alert_rule.name}"
-
-    title_link_params = {
-        "alert": str(incident.identifier),
+    title_link_params: TitleLinkParams = {
+        "alert": str(metric_issue_context.open_period_identifier),
         "referrer": referrer,
-        "detection_type": alert_rule.detection_type,
+        "detection_type": alert_context.detection_type.value,
     }
     if notification_uuid:
         title_link_params["notification_uuid"] = notification_uuid
 
-    title_link = alert_rule.organization.absolute_url(
-        reverse(
-            "sentry-metric-alert-details",
-            kwargs={
-                "organization_slug": alert_rule.organization.slug,
-                "alert_rule_id": alert_rule.id,
-            },
-        ),
-        query=parse.urlencode(title_link_params),
+    try:
+        alert_rule_id = AlertRuleDetector.objects.values_list("alert_rule_id", flat=True).get(
+            detector_id=alert_context.action_identifier_id
+        )
+        if alert_rule_id is None:
+            raise ValueError("Alert rule id not found when querying for AlertRuleDetector")
+    except AlertRuleDetector.DoesNotExist:
+        # the corresponding metric detector was not dual written
+        alert_rule_id = get_fake_id_from_object_id(alert_context.action_identifier_id)
+
+    workflow_engine_params = title_link_params.copy()
+
+    try:
+        open_period_incident = IncidentGroupOpenPeriod.objects.get(
+            group_open_period_id=metric_issue_context.open_period_identifier
+        )
+        workflow_engine_params["alert"] = str(open_period_incident.incident_identifier)
+    except IncidentGroupOpenPeriod.DoesNotExist:
+        # the corresponding metric detector was not dual written
+        workflow_engine_params["alert"] = str(
+            get_fake_id_from_object_id(metric_issue_context.open_period_identifier)
+        )
+
+    title_link = build_title_link(alert_rule_id, organization, workflow_engine_params)
+
+    return AttachmentInfo(
+        title=title,
+        text=text,
+        logo_url=logo_url(),
+        status=status,
+        title_link=title_link,
     )
-
-    return {
-        "title": title,
-        "text": text,
-        "logo_url": logo_url(),
-        "status": status,
-        "ts": incident.date_started,
-        "title_link": title_link,
-    }
-
-
-def metric_alert_attachment_info(
-    alert_rule: AlertRule,
-    selected_incident: Incident | None = None,
-    new_status: IncidentStatus | None = None,
-    metric_value: float | None = None,
-):
-    latest_incident = None
-    if selected_incident is None:
-        try:
-            # Use .get() instead of .first() to avoid sorting table by id
-            latest_incident = Incident.objects.filter(
-                id__in=Incident.objects.filter(alert_rule=alert_rule)
-                .values("alert_rule_id")
-                .annotate(incident_id=Max("id"))
-                .values("incident_id")
-            ).get()
-        except Incident.DoesNotExist:
-            latest_incident = None
-
-    if new_status:
-        status = INCIDENT_STATUS[new_status]
-    elif selected_incident:
-        status = INCIDENT_STATUS[IncidentStatus(selected_incident.status)]
-    elif latest_incident:
-        status = INCIDENT_STATUS[IncidentStatus(latest_incident.status)]
-    else:
-        status = INCIDENT_STATUS[IncidentStatus.CLOSED]
-
-    url_query = {"detection_type": alert_rule.detection_type}
-    if selected_incident:
-        url_query["alert"] = str(selected_incident.identifier)
-
-    title = f"{status}: {alert_rule.name}"
-    title_link = alert_rule.organization.absolute_url(
-        reverse(
-            "sentry-metric-alert-details",
-            kwargs={
-                "organization_slug": alert_rule.organization.slug,
-                "alert_rule_id": alert_rule.id,
-            },
-        ),
-        query=parse.urlencode(url_query),
-    )
-
-    if metric_value is None:
-        if (
-            selected_incident is None
-            and latest_incident
-            and latest_incident.status != IncidentStatus.CLOSED
-        ):
-            # Without a selected incident, use latest incident if it is not resolved
-            incident_info = latest_incident
-        else:
-            incident_info = selected_incident
-
-        if incident_info:
-            metric_value = get_metric_count_from_incident(incident_info)
-
-    text = ""
-    if metric_value is not None and status != INCIDENT_STATUS[IncidentStatus.CLOSED]:
-        text = get_incident_status_text(alert_rule, metric_value)
-
-    if features.has(
-        "organizations:anomaly-detection-alerts", alert_rule.organization
-    ) and features.has("organizations:anomaly-detection-rollout", alert_rule.organization):
-        text += f"\nThreshold: {alert_rule.detection_type.title()}"
-
-    date_started = None
-    if selected_incident:
-        date_started = selected_incident.date_started
-
-    last_triggered_date = None
-    if latest_incident:
-        last_triggered_date = latest_incident.date_started
-
-    return {
-        "title": title,
-        "text": text,
-        "logo_url": logo_url(),
-        "status": status,
-        "date_started": date_started,
-        "last_triggered_date": last_triggered_date,
-        "title_link": title_link,
-    }

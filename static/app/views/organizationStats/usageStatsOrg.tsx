@@ -1,200 +1,389 @@
 import type {MouseEvent as ReactMouseEvent} from 'react';
-import {Fragment} from 'react';
+import React, {Fragment, useCallback, useMemo} from 'react';
 import styled from '@emotion/styled';
-import isEqual from 'lodash/isEqual';
+import {IconSettings} from '@sentry/icons/settings';
+import type {UseQueryResult} from '@tanstack/react-query';
+import {useQuery} from '@tanstack/react-query';
 import moment from 'moment-timezone';
 
+import {LinkButton} from '@sentry/scraps/button';
+import {InfoTip} from '@sentry/scraps/info';
+import {Container, Flex, Grid} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {Switch} from '@sentry/scraps/switch';
+
 import {navigateTo} from 'sentry/actionCreators/navigation';
-import {LinkButton} from 'sentry/components/button';
 import type {TooltipSubLabel} from 'sentry/components/charts/components/tooltip';
-import OptionSelector from 'sentry/components/charts/optionSelector';
+import {OptionSelector} from 'sentry/components/charts/optionSelector';
 import {InlineContainer, SectionHeading} from 'sentry/components/charts/styles';
 import type {DateTimeObject} from 'sentry/components/charts/utils';
 import {getSeriesApiInterval} from 'sentry/components/charts/utils';
-import {Flex} from 'sentry/components/container/flex';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import ExternalLink from 'sentry/components/links/externalLink';
-import NotAvailable from 'sentry/components/notAvailable';
-import QuestionTooltip from 'sentry/components/questionTooltip';
-import type {ScoreCardProps} from 'sentry/components/scoreCard';
-import ScoreCard from 'sentry/components/scoreCard';
-import SwitchButton from 'sentry/components/switchButton';
+import {NotAvailable} from 'sentry/components/notAvailable';
+import {ScoreCard} from 'sentry/components/scoreCard';
 import {DEFAULT_STATS_PERIOD} from 'sentry/constants';
-import {IconSettings} from 'sentry/icons';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {DataCategoryInfo, IntervalPeriod} from 'sentry/types/core';
-import type {WithRouterProps} from 'sentry/types/legacyReactRouter';
+import type {
+  DataCategory,
+  DataCategoryExact,
+  DataCategoryInfo,
+  IntervalPeriod,
+} from 'sentry/types/core';
 import type {Organization} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getUserTimezone, shouldUse24Hours} from 'sentry/utils/dates';
 import {parsePeriodToHours} from 'sentry/utils/duration/parsePeriodToHours';
 import {hasDynamicSamplingCustomFeature} from 'sentry/utils/dynamicSampling/features';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
 
 import {
   FORMAT_DATETIME_DAILY,
   FORMAT_DATETIME_HOURLY,
+  FORMAT_DATETIME_HOURLY_24H,
   getTooltipFormatter,
 } from './usageChart/utils';
 import {mapSeriesToChart} from './mapSeriesToChart';
 import type {UsageSeries} from './types';
 import type {ChartStats, UsageChartProps} from './usageChart';
-import UsageChart, {
+import {
   CHART_OPTIONS_DATA_TRANSFORM,
   ChartDataTransform,
   SeriesTypes,
+  UsageChart,
 } from './usageChart';
-import UsageStatsPerMin from './usageStatsPerMin';
+import {UsageStatsPerMin} from './usageStatsPerMin';
 import {isDisplayUtc} from './utils';
 
-export interface UsageStatsOrganizationProps extends WithRouterProps {
-  dataCategory: DataCategoryInfo['plural'];
-  dataCategoryApiName: DataCategoryInfo['apiName'];
-  dataCategoryName: string;
+type ChartData = {
+  cardStats: {
+    accepted?: string;
+    accepted_stored?: string;
+    clientDiscard?: string;
+    filtered?: string;
+    invalid?: string;
+    rateLimited?: string;
+    total?: string;
+  };
+  chartDateEnd: string;
+  chartDateEndDisplay: string;
+  chartDateInterval: IntervalPeriod;
+  chartDateStart: string;
+  chartDateStartDisplay: string;
+  chartDateTimezoneDisplay: string;
+  chartDateUtc: boolean;
+  chartStats: ChartStats;
+  chartSubLabels: TooltipSubLabel[];
+  chartTransform: ChartDataTransform;
+  dataError?: Error;
+};
+
+export function getEndpointQueryDatetime(dataDatetime: DateTimeObject) {
+  return dataDatetime.start && dataDatetime.end
+    ? {start: dataDatetime.start, end: dataDatetime.end, utc: dataDatetime.utc}
+    : {statsPeriod: dataDatetime.period || DEFAULT_STATS_PERIOD};
+}
+
+export function getEndpointQuery({
+  dataDatetime,
+  organization,
+  projectIds,
+  dataCategoryApiName,
+  endpointQueryDatetime,
+}: {
+  dataCategoryApiName: string;
   dataDatetime: DateTimeObject;
+  endpointQueryDatetime: DateTimeObject;
+  organization: Organization;
+  projectIds: number[];
+}) {
+  const queryDatetime = endpointQueryDatetime;
+
+  const groupBy = ['outcome', 'reason'];
+  const category: string[] = [dataCategoryApiName];
+
+  if (hasDynamicSamplingCustomFeature(organization) && dataCategoryApiName === 'span') {
+    groupBy.push('category');
+    category.push('span_indexed');
+  }
+
+  return {
+    ...queryDatetime,
+    interval: getSeriesApiInterval(dataDatetime),
+    groupBy,
+    project: projectIds,
+    field: ['sum(quantity)'],
+    category,
+  };
+}
+
+export function getChartProps({
+  chartData,
+  dataCategory,
+  clientDiscard,
+  handleChangeState,
+  error,
+  loading,
+  handleOnDocsClick,
+}: {
+  chartData: Pick<
+    ChartData,
+    | 'chartDateEnd'
+    | 'chartDateInterval'
+    | 'chartDateStart'
+    | 'chartDateUtc'
+    | 'chartStats'
+    | 'chartSubLabels'
+    | 'chartTransform'
+    | 'chartDateStartDisplay'
+    | 'chartDateTimezoneDisplay'
+    | 'chartDateEndDisplay'
+    | 'cardStats'
+  >;
+  dataCategory: DataCategory;
+  error: Error | null;
   handleChangeState: (state: {
     clientDiscard?: boolean;
-    dataCategory?: DataCategoryInfo['plural'];
+    dataCategory?: DataCategory;
     pagePeriod?: string | null;
     transform?: ChartDataTransform;
   }) => void;
-  isSingleProject: boolean;
+  handleOnDocsClick: (
+    source:
+      | 'card-accepted'
+      | 'card-filtered'
+      | 'card-rate-limited'
+      | 'card-invalid'
+      | 'chart-title'
+  ) => void;
+  loading: boolean;
+  clientDiscard?: boolean;
+}): UsageChartProps & {footer: React.ReactNode; title: React.ReactNode} {
+  const errors = error ? {error} : undefined;
+
+  return {
+    isLoading: loading,
+    isError: Boolean(error),
+    errors,
+    title: (
+      <Fragment>
+        {t('Project(s) Stats')}
+        <InfoTip
+          size="xs"
+          title={tct(
+            'You can find more information about each category in our [link:docs]',
+            {
+              link: (
+                <ExternalLink
+                  href="https://docs.sentry.io/product/stats/#usage-stats"
+                  onClick={() => handleOnDocsClick('chart-title')}
+                />
+              ),
+            }
+          )}
+        />
+      </Fragment>
+    ),
+    footer: (
+      <Footer>
+        <InlineContainer>
+          <FooterDate>
+            <SectionHeading>{t('Date Range:')}</SectionHeading>
+            <span>
+              {loading || error ? (
+                <NotAvailable />
+              ) : (
+                tct('[start] — [end] ([timezone] UTC, [interval] interval)', {
+                  start: chartData.chartDateStartDisplay,
+                  end: chartData.chartDateEndDisplay,
+                  timezone: chartData.chartDateTimezoneDisplay,
+                  interval: chartData.chartDateInterval,
+                })
+              )}
+            </span>
+          </FooterDate>
+        </InlineContainer>
+        <InlineContainer>
+          {(chartData.chartStats.clientDiscard ?? []).length > 0 && (
+            <Flex align="center" gap="md">
+              <strong>
+                {chartData.cardStats.clientDiscard
+                  ? tct('Show client-discarded data ([count]):', {
+                      count: chartData.cardStats.clientDiscard,
+                    })
+                  : t('Show client-discarded data:')}
+              </strong>
+              <Switch
+                onChange={() => {
+                  handleChangeState({clientDiscard: !clientDiscard});
+                }}
+                checked={clientDiscard}
+              />
+            </Flex>
+          )}
+        </InlineContainer>
+        <InlineContainer>
+          <OptionSelector
+            title={t('Type')}
+            selected={chartData.chartTransform}
+            options={CHART_OPTIONS_DATA_TRANSFORM}
+            onChange={(val: string) =>
+              handleChangeState({transform: val as ChartDataTransform})
+            }
+          />
+        </InlineContainer>
+      </Footer>
+    ),
+    dataCategory,
+    dataTransform: chartData.chartTransform,
+    usageDateStart: chartData.chartDateStart,
+    usageDateEnd: chartData.chartDateEnd,
+    usageDateShowUtc: chartData.chartDateUtc,
+    usageDateInterval: chartData.chartDateInterval,
+    usageStats: chartData.chartStats,
+    chartTooltip: {
+      subLabels: chartData.chartSubLabels,
+      skipZeroValuedSubLabels: true,
+      trigger: 'axis',
+      valueFormatter: getTooltipFormatter(dataCategory),
+    },
+    legendSelected: {[SeriesTypes.CLIENT_DISCARD]: !!clientDiscard},
+    onLegendSelectChanged: ({name, selected}) => {
+      if (name === SeriesTypes.CLIENT_DISCARD) {
+        handleChangeState({clientDiscard: selected[name]});
+      }
+    },
+  };
+}
+
+function ScoreCards({
+  cardMetadata,
+  loading,
+}: {
+  cardMetadata: CardMetadata;
+  loading: boolean;
+}) {
+  return Object.values(cardMetadata).map((card, i) => (
+    <StyledScoreCard
+      key={i}
+      title={card.title}
+      score={loading ? undefined : card.score}
+      help={card.help}
+      trend={card.trend}
+    />
+  ));
+}
+
+function ChartContainer({children}: {children: React.ReactNode}) {
+  return <Container column="1 / -1">{children}</Container>;
+}
+
+export interface UsageStatsOrganizationProps {
+  dataCategory: DataCategory;
+  dataCategoryApiName: DataCategoryExact;
+  dataCategoryName: DataCategoryInfo['titleName'];
+  dataDatetime: DateTimeObject;
+  handleChangeState: (state: {
+    clientDiscard?: boolean;
+    dataCategory?: DataCategory;
+    pagePeriod?: string | null;
+    transform?: ChartDataTransform;
+  }) => void;
   organization: Organization;
   projectIds: number[];
   chartTransform?: string;
+  children?: (props: {
+    cardMetadata: CardMetadata;
+    chartData: ChartData;
+    handleOnDocsClick: (
+      source:
+        | 'card-accepted'
+        | 'card-filtered'
+        | 'card-rate-limited'
+        | 'card-invalid'
+        | 'chart-title'
+    ) => void;
+    orgStats: UseQueryResult<UsageSeries | undefined>;
+    usageChart: React.ReactNode;
+  }) => React.ReactNode;
   clientDiscard?: boolean;
+  endpointQuery?: ReturnType<typeof getEndpointQuery>;
 }
 
-type UsageStatsOrganizationState = {
-  orgStats: UsageSeries | undefined;
-  metricOrgStats?: UsageSeries | undefined;
-} & DeprecatedAsyncComponent['state'];
-
-/**
- * This component is replaced by EnhancedUsageStatsOrganization in getsentry, which inherits
- * heavily from this one. Take care if changing any existing function signatures to ensure backwards
- * compatibility.
- */
-class UsageStatsOrganization<
-  P extends UsageStatsOrganizationProps = UsageStatsOrganizationProps,
-  S extends UsageStatsOrganizationState = UsageStatsOrganizationState,
-> extends DeprecatedAsyncComponent<P, S> {
-  componentDidUpdate(prevProps: UsageStatsOrganizationProps) {
-    const {
-      dataDatetime: prevDateTime,
-      projectIds: prevProjectIds,
-      dataCategoryApiName: prevDataCategoryApiName,
-    } = prevProps;
-    const {
-      dataDatetime: currDateTime,
-      projectIds: currProjectIds,
-      dataCategoryApiName: currentDataCategoryApiName,
-    } = this.props;
-
-    if (
-      prevDateTime.start !== currDateTime.start ||
-      prevDateTime.end !== currDateTime.end ||
-      prevDateTime.period !== currDateTime.period ||
-      prevDateTime.utc !== currDateTime.utc ||
-      prevDataCategoryApiName !== currentDataCategoryApiName ||
-      !isEqual(prevProjectIds, currProjectIds)
-    ) {
-      this.reloadData();
-    }
+type CardMetadata = Record<
+  'total' | 'accepted' | 'filtered' | 'rateLimited' | 'invalid',
+  {
+    title: React.ReactNode;
+    help?: React.ReactNode;
+    score?: string;
+    trend?: React.ReactNode;
   }
+>;
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    return [['orgStats', this.endpointPath, {query: this.endpointQuery}]];
-  }
+export function UsageStatsOrganization({
+  dataDatetime,
+  projectIds,
+  dataCategoryApiName,
+  organization,
+  dataCategory,
+  dataCategoryName,
+  clientDiscard,
+  handleChangeState,
+  chartTransform,
+  children,
+  endpointQuery,
+}: UsageStatsOrganizationProps) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const orgStatsQuery = useMemo(() => {
+    return (
+      endpointQuery ??
+      getEndpointQuery({
+        dataCategoryApiName,
+        dataDatetime,
+        organization,
+        projectIds,
+        endpointQueryDatetime: getEndpointQueryDatetime(dataDatetime),
+      })
+    );
+  }, [endpointQuery, dataCategoryApiName, dataDatetime, organization, projectIds]);
 
-  /** List of components to render on single-project view */
-  get projectDetails(): JSX.Element[] {
-    return [];
-  }
+  const orgStatsReponse = useQuery({
+    ...apiOptions.as<UsageSeries | undefined>()(
+      '/organizations/$organizationIdOrSlug/stats_v2/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: orgStatsQuery,
+        staleTime: Infinity,
+      }
+    ),
+    retry: false,
+  });
 
-  get endpointPath() {
-    const {organization} = this.props;
-    return `/organizations/${organization.slug}/stats_v2/`;
-  }
+  const handleOnDocsClick = useCallback(
+    (
+      source:
+        | 'card-accepted'
+        | 'card-filtered'
+        | 'card-rate-limited'
+        | 'card-invalid'
+        | 'chart-title'
+    ) => {
+      trackAnalytics('stats.docs_clicked', {organization, source, dataCategory});
+    },
+    [organization, dataCategory]
+  );
 
-  get endpointQueryDatetime() {
-    const {dataDatetime} = this.props;
-    const queryDatetime =
-      dataDatetime.start && dataDatetime.end
-        ? {
-            start: dataDatetime.start,
-            end: dataDatetime.end,
-            utc: dataDatetime.utc,
-          }
-        : {
-            statsPeriod: dataDatetime.period || DEFAULT_STATS_PERIOD,
-          };
-    return queryDatetime;
-  }
+  const navigateToInboundFilterSettings = useCallback(
+    (event: ReactMouseEvent) => {
+      event.preventDefault();
+      const url = `/settings/${organization.slug}/projects/:projectId/filters/data-filters/`;
+      navigateTo(url, navigate, location);
+    },
+    [navigate, location, organization]
+  );
 
-  get endpointQuery() {
-    const {dataDatetime, projectIds, dataCategoryApiName} = this.props;
-
-    const queryDatetime = this.endpointQueryDatetime;
-
-    const groupBy = ['outcome', 'reason'];
-    const category: string[] = [dataCategoryApiName];
-
-    if (
-      hasDynamicSamplingCustomFeature(this.props.organization) &&
-      dataCategoryApiName === 'span'
-    ) {
-      groupBy.push('category');
-      category.push('span_indexed');
-    }
-
-    return {
-      ...queryDatetime,
-      interval: getSeriesApiInterval(dataDatetime),
-      groupBy,
-      project: projectIds,
-      field: ['sum(quantity)'],
-      category,
-    };
-  }
-
-  get chartData(): {
-    cardStats: {
-      accepted?: string;
-      accepted_stored?: string;
-      filtered?: string;
-      invalid?: string;
-      rateLimited?: string;
-      total?: string;
-    };
-    chartDateEnd: string;
-    chartDateEndDisplay: string;
-    chartDateInterval: IntervalPeriod;
-    chartDateStart: string;
-    chartDateStartDisplay: string;
-    chartDateTimezoneDisplay: string;
-    chartDateUtc: boolean;
-    chartStats: ChartStats;
-    chartSubLabels: TooltipSubLabel[];
-    chartTransform: ChartDataTransform;
-    dataError?: Error;
-  } {
-    return {
-      ...mapSeriesToChart({
-        orgStats: this.state.orgStats,
-        chartDateInterval: this.chartDateRange.chartDateInterval,
-        chartDateUtc: this.chartDateRange.chartDateUtc,
-        dataCategory: this.props.dataCategory,
-        endpointQuery: this.endpointQuery,
-      }),
-      ...this.chartDateRange,
-      ...this.chartTransform,
-    };
-  }
-
-  get chartTransform(): {chartTransform: ChartDataTransform} {
-    const {chartTransform} = this.props;
-
+  const chartDataTransform = useMemo(() => {
     switch (chartTransform) {
       case ChartDataTransform.CUMULATIVE:
       case ChartDataTransform.PERIODIC:
@@ -202,24 +391,13 @@ class UsageStatsOrganization<
       default:
         return {chartTransform: ChartDataTransform.PERIODIC};
     }
-  }
+  }, [chartTransform]);
 
-  get chartDateRange(): {
-    chartDateEnd: string;
-    chartDateEndDisplay: string;
-    chartDateInterval: IntervalPeriod;
-    chartDateStart: string;
-    chartDateStartDisplay: string;
-    chartDateTimezoneDisplay: string;
-    chartDateUtc: boolean;
-  } {
-    const {orgStats} = this.state;
-    const {dataDatetime} = this.props;
-
+  const chartDateRange = useMemo(() => {
     const interval = getSeriesApiInterval(dataDatetime);
 
     // Use fillers as loading/error states will not display datetime at all
-    if (!orgStats || !orgStats.intervals) {
+    if (!orgStatsReponse.data?.intervals) {
       return {
         chartDateInterval: interval,
         chartDateStart: '',
@@ -231,7 +409,7 @@ class UsageStatsOrganization<
       };
     }
 
-    const {intervals} = orgStats;
+    const {intervals} = orgStatsReponse.data;
     const intervalHours = parsePeriodToHours(interval);
 
     // Keep datetime in UTC until we want to display it to users
@@ -244,13 +422,24 @@ class UsageStatsOrganization<
 
     // If interval is a day or more, use UTC to format date. Otherwise, the date
     // may shift ahead/behind when converting to the user's local time.
-    const FORMAT_DATETIME =
-      intervalHours >= 24 ? FORMAT_DATETIME_DAILY : FORMAT_DATETIME_HOURLY;
+    let FORMAT_DATETIME: string;
+    if (intervalHours >= 24) {
+      // Daily format doesn't have time, so no change needed
+      FORMAT_DATETIME = FORMAT_DATETIME_DAILY;
+    } else if (shouldUse24Hours()) {
+      FORMAT_DATETIME = FORMAT_DATETIME_HOURLY_24H;
+    } else {
+      FORMAT_DATETIME = FORMAT_DATETIME_HOURLY;
+    }
 
     const xAxisStart = moment(startTime);
     const xAxisEnd = moment(endTime);
-    const displayStart = useUtc ? moment(startTime).utc() : moment(startTime).local();
-    const displayEnd = useUtc ? moment(endTime).utc() : moment(endTime).local();
+    const displayStart = useUtc
+      ? moment(startTime).utc()
+      : moment(startTime).tz(getUserTimezone() ?? moment.tz.guess());
+    const displayEnd = useUtc
+      ? moment(endTime).utc()
+      : moment(endTime).tz(getUserTimezone() ?? moment.tz.guess());
 
     if (intervalHours < 24) {
       displayEnd.add(intervalHours, 'h');
@@ -265,111 +454,33 @@ class UsageStatsOrganization<
       chartDateEndDisplay: displayEnd.format(FORMAT_DATETIME),
       chartDateTimezoneDisplay: displayStart.format('Z'),
     };
-  }
+  }, [orgStatsReponse.data, dataDatetime]);
 
-  get chartProps(): UsageChartProps {
-    const {dataCategory, clientDiscard, handleChangeState} = this.props;
-    const {error, errors, loading} = this.state;
-    const {
-      chartStats,
-      dataError,
-      chartDateInterval,
-      chartDateStart,
-      chartDateEnd,
-      chartDateUtc,
-      chartTransform,
-      chartSubLabels,
-    } = this.chartData;
-
-    const hasError = error || !!dataError;
-    const chartErrors: any = dataError ? {...errors, data: dataError} : errors; // TODO(ts): AsyncComponent
-    const chartProps = {
-      isLoading: loading,
-      isError: hasError,
-      errors: chartErrors,
-      title: (
-        <Fragment>
-          {t('Project(s) Stats')}
-          <QuestionTooltip
-            size="xs"
-            title={tct(
-              'You can find more information about each category in our [link:docs]',
-              {
-                link: (
-                  <ExternalLink
-                    href="https://docs.sentry.io/product/stats/#usage-stats"
-                    onClick={() => this.handleOnDocsClick('chart-title')}
-                  />
-                ),
-              }
-            )}
-            isHoverable
-          />
-        </Fragment>
-      ),
-      footer: this.renderChartFooter(),
-      dataCategory,
-      dataTransform: chartTransform,
-      usageDateStart: chartDateStart,
-      usageDateEnd: chartDateEnd,
-      usageDateShowUtc: chartDateUtc,
-      usageDateInterval: chartDateInterval,
-      usageStats: chartStats,
-      chartTooltip: {
-        subLabels: chartSubLabels,
-        skipZeroValuedSubLabels: true,
-        trigger: 'axis',
-        valueFormatter: getTooltipFormatter(dataCategory),
-      },
-      legendSelected: {[SeriesTypes.CLIENT_DISCARD]: !!clientDiscard},
-      onLegendSelectChanged: ({name, selected}) => {
-        if (name === SeriesTypes.CLIENT_DISCARD) {
-          handleChangeState({clientDiscard: selected[name]});
-        }
-      },
-    } as UsageChartProps;
-
-    return chartProps;
-  }
-
-  handleOnDocsClick = (
-    source:
-      | 'card-accepted'
-      | 'card-filtered'
-      | 'card-rate-limited'
-      | 'card-invalid'
-      | 'chart-title'
-  ) => {
-    const {organization, dataCategory} = this.props;
-    trackAnalytics('stats.docs_clicked', {
-      organization,
-      source,
-      dataCategory,
-    });
-  };
-
-  get cardMetadata() {
-    const {
-      dataCategory,
-      dataCategoryName,
-      organization,
-      projectIds,
-      router,
-      dataCategoryApiName,
-    } = this.props;
-    const {total, accepted, accepted_stored, invalid, rateLimited, filtered} =
-      this.chartData.cardStats;
-    const dataCategoryNameLower = dataCategoryName.toLowerCase();
-
-    const navigateToInboundFilterSettings = (event: ReactMouseEvent) => {
-      event.preventDefault();
-      const url = `/settings/${organization.slug}/projects/:projectId/filters/data-filters/`;
-      if (router) {
-        navigateTo(url, router);
-      }
+  const chartData = useMemo(() => {
+    return {
+      ...mapSeriesToChart({
+        orgStats: orgStatsReponse.data,
+        chartDateInterval: chartDateRange.chartDateInterval,
+        chartDateUtc: chartDateRange.chartDateUtc,
+        dataCategory,
+        endpointQuery: orgStatsQuery,
+      }),
+      ...chartDateRange,
+      ...chartDataTransform,
     };
+  }, [
+    orgStatsReponse.data,
+    orgStatsQuery,
+    chartDateRange,
+    dataCategory,
+    chartDataTransform,
+  ]);
 
-    const cardMetadata: Record<string, ScoreCardProps> = {
+  const cardMetadata: CardMetadata = useMemo(() => {
+    const {total, accepted, accepted_stored, invalid, rateLimited, filtered} =
+      chartData.cardStats;
+
+    return {
       total: {
         title: tct('Total [dataCategory]', {dataCategory: dataCategoryName}),
         score: total,
@@ -379,11 +490,11 @@ class UsageStatsOrganization<
         help: tct(
           'Accepted [dataCategory] were successfully processed by Sentry. For more information, read our [docsLink:docs].',
           {
-            dataCategory: dataCategoryNameLower,
+            dataCategory: dataCategoryName,
             docsLink: (
               <ExternalLink
                 href="https://docs.sentry.io/product/stats/#accepted"
-                onClick={() => this.handleOnDocsClick('card-accepted')}
+                onClick={() => handleOnDocsClick('card-accepted')}
               />
             ),
           }
@@ -406,14 +517,14 @@ class UsageStatsOrganization<
         help: tct(
           'Filtered [dataCategory] were blocked due to your [filterSettings: inbound data filter] rules. For more information, read our [docsLink:docs].',
           {
-            dataCategory: dataCategoryNameLower,
+            dataCategory: dataCategoryName,
             filterSettings: (
               <a href="#" onClick={event => navigateToInboundFilterSettings(event)} />
             ),
             docsLink: (
               <ExternalLink
                 href="https://docs.sentry.io/product/stats/#filtered"
-                onClick={() => this.handleOnDocsClick('card-filtered')}
+                onClick={() => handleOnDocsClick('card-filtered')}
               />
             ),
           }
@@ -425,11 +536,11 @@ class UsageStatsOrganization<
         help: tct(
           'Rate Limited [dataCategory] were discarded due to rate limits or quota. For more information, read our [docsLink:docs].',
           {
-            dataCategory: dataCategoryNameLower,
+            dataCategory: dataCategoryName,
             docsLink: (
               <ExternalLink
                 href="https://docs.sentry.io/product/stats/#rate-limited"
-                onClick={() => this.handleOnDocsClick('card-rate-limited')}
+                onClick={() => handleOnDocsClick('card-rate-limited')}
               />
             ),
           }
@@ -441,11 +552,11 @@ class UsageStatsOrganization<
         help: tct(
           'Invalid [dataCategory] were sent by the SDK and were discarded because the data did not meet the basic schema requirements. For more information, read our [docsLink:docs].',
           {
-            dataCategory: dataCategoryNameLower,
+            dataCategory: dataCategoryName,
             docsLink: (
               <ExternalLink
                 href="https://docs.sentry.io/product/stats/#invalid"
-                onClick={() => this.handleOnDocsClick('card-invalid')}
+                onClick={() => handleOnDocsClick('card-invalid')}
               />
             ),
           }
@@ -453,135 +564,66 @@ class UsageStatsOrganization<
         score: invalid,
       },
     };
-    return cardMetadata;
-  }
+  }, [
+    handleOnDocsClick,
+    dataCategory,
+    dataCategoryName,
+    dataCategoryApiName,
+    organization,
+    projectIds,
+    chartData,
+    navigateToInboundFilterSettings,
+  ]);
 
-  renderCards() {
-    const {loading} = this.state;
+  const chartProps = useMemo(() => {
+    return getChartProps({
+      chartData,
+      clientDiscard,
+      dataCategory,
+      error: orgStatsReponse.error,
+      loading: orgStatsReponse.isPending,
+      handleChangeState,
+      handleOnDocsClick,
+    });
+  }, [
+    handleOnDocsClick,
+    chartData,
+    clientDiscard,
+    dataCategory,
+    orgStatsReponse.error,
+    orgStatsReponse.isPending,
+    handleChangeState,
+  ]);
 
-    const cardMetadata = Object.values(this.cardMetadata);
-
-    return cardMetadata.map((card, i) => (
-      <StyledScoreCard
-        key={i}
-        title={card.title}
-        score={loading ? undefined : card.score}
-        help={card.help}
-        trend={card.trend}
-        isTooltipHoverable
-      />
-    ));
-  }
-
-  renderChart() {
-    const {loading} = this.state;
-    return <UsageChart {...this.chartProps} isLoading={loading} />;
-  }
-
-  renderChartFooter = () => {
-    const {handleChangeState, clientDiscard} = this.props;
-    const {loading, error} = this.state;
-    const {
-      chartDateInterval,
-      chartTransform,
-      chartDateStartDisplay,
-      chartDateEndDisplay,
-      chartDateTimezoneDisplay,
-    } = this.chartData;
-
-    return (
-      <Footer>
-        <InlineContainer>
-          <FooterDate>
-            <SectionHeading>{t('Date Range:')}</SectionHeading>
-            <span>
-              {loading || error ? (
-                <NotAvailable />
-              ) : (
-                tct('[start] — [end] ([timezone] UTC, [interval] interval)', {
-                  start: chartDateStartDisplay,
-                  end: chartDateEndDisplay,
-                  timezone: chartDateTimezoneDisplay,
-                  interval: chartDateInterval,
-                })
-              )}
-            </span>
-          </FooterDate>
-        </InlineContainer>
-        <InlineContainer>
-          {(this.chartData.chartStats.clientDiscard ?? []).length > 0 && (
-            <Flex align="center" gap={space(1)}>
-              <strong>{t('Show client-discarded data:')}</strong>
-              <SwitchButton
-                toggle={() => {
-                  handleChangeState({clientDiscard: !clientDiscard});
-                }}
-                isActive={clientDiscard}
-              />
-            </Flex>
-          )}
-        </InlineContainer>
-        <InlineContainer>
-          <OptionSelector
-            title={t('Type')}
-            selected={chartTransform}
-            options={CHART_OPTIONS_DATA_TRANSFORM}
-            onChange={(val: string) =>
-              handleChangeState({transform: val as ChartDataTransform})
-            }
-          />
-        </InlineContainer>
-      </Footer>
-    );
-  };
-
-  renderProjectDetails() {
-    const {isSingleProject} = this.props;
-    const projectDetails = this.projectDetails.map((projectDetailComponent, i) => (
-      <ErrorBoundary mini key={i}>
-        {projectDetailComponent}
-      </ErrorBoundary>
-    ));
-    return isSingleProject ? projectDetails : null;
-  }
-
-  renderComponent() {
-    return (
-      <Fragment>
-        <PageGrid>
-          {this.renderCards()}
-          <ChartWrapper data-test-id="usage-stats-chart">
-            {this.renderChart()}
-          </ChartWrapper>
-        </PageGrid>
-        {this.renderProjectDetails()}
-      </Fragment>
-    );
-  }
+  return typeof children === 'function' ? (
+    children({
+      usageChart: <UsageChart {...chartProps} />,
+      cardMetadata,
+      orgStats: orgStatsReponse,
+      handleOnDocsClick,
+      chartData,
+    })
+  ) : (
+    <PageGrid>
+      <ScoreCards cardMetadata={cardMetadata} loading={orgStatsReponse.isPending} />
+      <ChartContainer>
+        <UsageChart {...chartProps} />
+      </ChartContainer>
+    </PageGrid>
+  );
 }
 
-export default UsageStatsOrganization;
-
-const PageGrid = styled('div')`
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: ${space(2)};
-
-  @media (min-width: ${p => p.theme.breakpoints.small}) {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  @media (min-width: ${p => p.theme.breakpoints.large}) {
-    grid-template-columns: repeat(5, 1fr);
-  }
-`;
+function PageGrid({children}: {children: React.ReactNode}) {
+  return (
+    <Grid columns={{zero: '1fr', sm: 'repeat(2, 1fr)', '4xl': 'repeat(5, 1fr)'}} gap="xl">
+      {children}
+    </Grid>
+  );
+}
 
 const StyledScoreCard = styled(ScoreCard)`
   grid-column: auto / span 1;
   margin: 0;
-`;
-
-const ChartWrapper = styled('div')`
-  grid-column: 1 / -1;
 `;
 
 const Footer = styled('div')`
@@ -589,56 +631,52 @@ const Footer = styled('div')`
   flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
-  gap: ${space(1.5)};
-  padding: ${space(1)} ${space(3)};
-  border-top: 1px solid ${p => p.theme.border};
+  gap: ${p => p.theme.space.lg};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space['2xl']};
+  border-top: 1px solid ${p => p.theme.tokens.border.primary};
   > *:first-child {
     flex-grow: 1;
   }
 `;
+
 const FooterDate = styled('div')`
   display: flex;
   flex-direction: row;
   align-items: center;
 
   > ${SectionHeading} {
-    margin-right: ${space(1.5)};
+    margin-right: ${p => p.theme.space.lg};
   }
 
   > span:last-child {
-    font-weight: ${p => p.theme.fontWeightNormal};
-    font-size: ${p => p.theme.fontSizeMedium};
+    font-weight: ${p => p.theme.font.weight.sans.regular};
+    font-size: ${p => p.theme.font.size.md};
   }
 `;
 
-type SpansStoredProps = {
-  acceptedStored: string;
-  organization: Organization;
-};
+type SpansStoredProps = {acceptedStored: string; organization: Organization};
 
 const StyledSettingsButton = styled(LinkButton)`
   top: 2px;
 `;
 
-const StyledTextWrapper = styled('div')`
-  min-height: 22px;
-`;
-
 function SpansStored({organization, acceptedStored}: SpansStoredProps) {
   return (
-    <StyledTextWrapper>
+    <Container minHeight="22px">
       {t('%s stored', acceptedStored)}{' '}
       {organization.access.includes('org:read') &&
         hasDynamicSamplingCustomFeature(organization) && (
           <StyledSettingsButton
-            borderless
+            variant="transparent"
             size="zero"
-            icon={<IconSettings color="subText" />}
-            title={t('Dynamic Sampling Settings')}
+            icon={<IconSettings variant="muted" />}
+            tooltipProps={{title: t('Dynamic Sampling Settings')}}
             aria-label={t('Dynamic Sampling Settings')}
             to={`/settings/${organization.slug}/dynamic-sampling/`}
           />
         )}
-    </StyledTextWrapper>
+    </Container>
   );
 }
+
+export const UsageStatsOrgComponents = {PageGrid, ChartContainer, ScoreCards};

@@ -1,11 +1,12 @@
-import {computePreviewConfigView} from 'sentry/components/profiling/flamegraph/flamegraphPreview';
 import {Flamegraph} from 'sentry/utils/profiling/flamegraph';
 import {SampledProfile} from 'sentry/utils/profiling/profile/sampledProfile';
 import {createFrameIndex} from 'sentry/utils/profiling/profile/utils';
 import {Rect} from 'sentry/utils/profiling/speedscope';
 
-describe('computePreviewConfigView', function () {
-  it('uses early exit with 0', function () {
+import {computePreviewConfigView} from './flamegraphPreview';
+
+describe('computePreviewConfigView', () => {
+  it('uses early exit with 0', () => {
     const rawProfile: Profiling.SampledProfile = {
       name: 'profile',
       startValue: 0,
@@ -44,7 +45,7 @@ describe('computePreviewConfigView', function () {
     expect(mode).toBe('anchorTop');
   });
 
-  it('uses max depth', function () {
+  it('uses max depth', () => {
     const rawProfile: Profiling.SampledProfile = {
       name: 'profile',
       startValue: 0,
@@ -84,7 +85,46 @@ describe('computePreviewConfigView', function () {
     expect(mode).toBe('anchorBottom');
   });
 
-  it('uses max depth in window', function () {
+  it('anchors at the root when asked to', () => {
+    const rawProfile: Profiling.SampledProfile = {
+      name: 'profile',
+      startValue: 0,
+      endValue: 1000,
+      unit: 'milliseconds',
+      threadID: 0,
+      type: 'sampled',
+      weights: [1, 1],
+      samples: [
+        [0, 1, 0],
+        [1, 0, 1],
+      ],
+    };
+
+    const profile = SampledProfile.FromProfile(
+      rawProfile,
+      createFrameIndex('mobile', [{name: 'f0'}, {name: 'f1'}]),
+      {type: 'flamechart'}
+    );
+
+    const flamegraph = new Flamegraph(profile, {});
+
+    // the same too-short view as 'uses max depth', which lands on y = 1
+    const configView = new Rect(0, 0, 2, 2);
+
+    const {configView: previewConfigView, mode} = computePreviewConfigView(
+      flamegraph,
+      configView,
+      0,
+      2,
+      {anchorAtRoot: true}
+    );
+
+    // ...but a whole-profile preview wants the wide root frames, not the leaves
+    expect(previewConfigView).toEqual(new Rect(0, 0, 2, 2));
+    expect(mode).toBe('anchorTop');
+  });
+
+  it('uses max depth in window', () => {
     const rawProfile: Profiling.SampledProfile = {
       name: 'profile',
       startValue: 0,
@@ -125,7 +165,7 @@ describe('computePreviewConfigView', function () {
     expect(mode).toBe('anchorBottom');
   });
 
-  it('uses 0 when view is taller than profile', function () {
+  it('uses 0 when view is taller than profile', () => {
     const rawProfile: Profiling.SampledProfile = {
       name: 'profile',
       startValue: 0,
@@ -164,7 +204,7 @@ describe('computePreviewConfigView', function () {
     expect(mode).toBe('anchorTop');
   });
 
-  it('uses parent frame depth', function () {
+  it('uses parent frame depth', () => {
     const rawProfile: Profiling.SampledProfile = {
       name: 'profile',
       startValue: 0,
@@ -202,7 +242,7 @@ describe('computePreviewConfigView', function () {
     expect(mode).toBe('anchorTop');
   });
 
-  it('uses max depth because there is room above parent to show more', function () {
+  it('uses max depth because there is room above parent to show more', () => {
     const rawProfile: Profiling.SampledProfile = {
       name: 'profile',
       startValue: 0,

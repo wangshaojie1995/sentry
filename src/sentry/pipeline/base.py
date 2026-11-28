@@ -2,17 +2,14 @@ from __future__ import annotations
 
 import abc
 import logging
-from collections.abc import Mapping, Sequence
-from types import LambdaType
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Protocol, Self
 
 from django.http.request import HttpRequest
 from django.http.response import HttpResponseBase
-from django.views import View
-from rest_framework.request import Request
 
 from sentry import analytics
-from sentry.db.models import Model
+from sentry.db.models.base import Model
 from sentry.organizations.services.organization import RpcOrganization, organization_service
 from sentry.organizations.services.organization.serial import serialize_rpc_organization
 from sentry.utils.hashlib import md5_text
@@ -20,14 +17,23 @@ from sentry.utils.sdk import bind_organization_context
 from sentry.web.helpers import render_to_response
 
 from ..models import Organization
-from . import PipelineProvider
 from .constants import PIPELINE_STATE_TTL
 from .store import PipelineSessionStore
-from .types import PipelineAnalyticsEntry, PipelineRequestState
+from .types import PipelineRequestState, PipelineStepAction, PipelineStepResult
+from .views.base import ApiPipelineEndpoint, ApiPipelineStep, ApiPipelineSteps, PipelineView
 from .views.nested import NestedPipelineView
 
+logger = logging.getLogger(__name__)
 
-class Pipeline(abc.ABC):
+ERR_MISMATCHED_USER = "Current user does not match user that started the pipeline."
+
+
+class _HasKey(Protocol):
+    @property
+    def key(self) -> str: ...
+
+
+class Pipeline[M: Model, S: PipelineSessionStore](abc.ABC):
     """
     Pipeline provides a mechanism to guide the user through a request
     'pipeline', where each view may be completed by calling the ``next_step``
@@ -36,10 +42,6 @@ class Pipeline(abc.ABC):
     The pipeline works with a PipelineProvider object which provides the
     pipeline views and is made available to the views through the passed in
     pipeline.
-
-    :provider_manager:
-    A class property that must be specified to allow for lookup of a provider
-    implementation object given it's key.
 
     :provider_model_cls:
     The Provider model object represents the instance of an object implementing
@@ -54,12 +56,11 @@ class Pipeline(abc.ABC):
     """
 
     pipeline_name: str
-    provider_manager: Any
-    provider_model_cls: type[Model]
-    session_store_cls = PipelineSessionStore
+    provider_model_cls: type[M] | None = None
+    session_store_cls: type[S] = PipelineSessionStore  # type: ignore[assignment]  # python/mypy#18812
 
     @classmethod
-    def get_for_request(cls, request: HttpRequest) -> Pipeline | None:
+    def get_for_request(cls, request: HttpRequest) -> Self | None:
         req_state = cls.unpack_state(request)
         if not req_state:
             return None
@@ -74,14 +75,18 @@ class Pipeline(abc.ABC):
         )
 
     @classmethod
-    def unpack_state(cls, request: HttpRequest) -> PipelineRequestState | None:
+    def unpack_state(cls, request: HttpRequest) -> PipelineRequestState[M, S] | None:
         state = cls.session_store_cls(request, cls.pipeline_name, ttl=PIPELINE_STATE_TTL)
         if not state.is_valid():
             return None
 
         provider_model = None
         if state.provider_model_id:
-            provider_model = cls.provider_model_cls.objects.get(id=state.provider_model_id)
+            assert cls.provider_model_cls is not None
+            try:
+                provider_model = cls.provider_model_cls.objects.get(id=state.provider_model_id)
+            except cls.provider_model_cls.DoesNotExist:
+                return None
 
         organization: RpcOrganization | None = None
         if state.org_id:
@@ -90,39 +95,35 @@ class Pipeline(abc.ABC):
             )
             if org_context:
                 organization = org_context.organization
+            else:
+                return None
 
         provider_key = state.provider_key
 
         return PipelineRequestState(state, provider_model, organization, provider_key)
 
-    def get_provider(self, provider_key: str, **kwargs) -> PipelineProvider:
-        provider: PipelineProvider = self.provider_manager.get(provider_key)
-        return provider
-
     def __init__(
         self,
-        request: Request | HttpRequest,
+        request: HttpRequest,
         provider_key: str,
         organization: Organization | RpcOrganization | None = None,
-        provider_model: Model | None = None,
+        provider_model: M | None = None,
         config: Mapping[str, Any] | None = None,
     ) -> None:
         if organization:
             bind_organization_context(organization)
 
         self.request = request
-        self.organization: RpcOrganization | None = (
+        self.organization = (
             serialize_rpc_organization(organization)
             if isinstance(organization, Organization)
             else organization
         )
         self.state = self.session_store_cls(request, self.pipeline_name, ttl=PIPELINE_STATE_TTL)
         self.provider_model = provider_model
-        self.provider = self.get_provider(provider_key, organization=organization)
+        self._provider_key = provider_key
 
         self.config = config or {}
-        self.provider.set_pipeline(self)
-        self.provider.update_config(self.config)
 
         self.pipeline_views = self.get_pipeline_views()
 
@@ -132,7 +133,14 @@ class Pipeline(abc.ABC):
         pipe_ids = [f"{type(v).__module__}.{type(v).__name__}" for v in self.pipeline_views]
         self.signature = md5_text(*pipe_ids).hexdigest()
 
-    def get_pipeline_views(self) -> Sequence[View]:
+    @property
+    @abc.abstractmethod
+    def provider(self) -> _HasKey:
+        """implement me with @cached_property please!"""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def get_pipeline_views(self) -> Sequence[PipelineView[Self] | Callable[[], PipelineView[Self]]]:
         """
         Retrieve the pipeline views from the provider.
 
@@ -140,24 +148,46 @@ class Pipeline(abc.ABC):
         providers should inherit, or customize the provider method called to
         retrieve the views.
         """
-        views: Sequence[View] = self.provider.get_pipeline_views()
-        return views
+        raise NotImplementedError
 
     def is_valid(self) -> bool:
-        _is_valid: bool = (
+        if not (
             self.state.is_valid()
             and self.state.signature == self.signature
             and self.state.step_index is not None
-        )
-        return _is_valid
+        ):
+            return False
+
+        if self.state.org_id != (self.organization.id if self.organization else None):
+            logger.warning(
+                "pipeline.org-mismatch",
+                extra={
+                    "pipeline_org_id": self.state.org_id,
+                    "request_org_id": self.organization.id if self.organization else None,
+                },
+            )
+            return False
+
+        if self.state.provider_model_id != (
+            self.provider_model.id if self.provider_model else None
+        ):
+            logger.warning(
+                "pipeline.provider-mismatch",
+                extra={
+                    "pipeline_provider_id": self.state.provider_model_id,
+                    "request_provider_id": self.provider_model.id if self.provider_model else None,
+                },
+            )
+            return False
+
+        return True
 
     def initialize(self) -> None:
         self.state.regenerate(self.get_initial_state())
 
     def get_initial_state(self) -> Mapping[str, Any]:
-        user: Any = self.request.user
         return {
-            "uid": user.id if user.is_authenticated else None,
+            "uid": self.request.user.id if self.request.user.is_authenticated else None,
             "provider_model_id": self.provider_model.id if self.provider_model else None,
             "provider_key": self.provider.key,
             "org_id": self.organization.id if self.organization else None,
@@ -174,6 +204,9 @@ class Pipeline(abc.ABC):
         """
         Render the current step.
         """
+        if self.state.uid is not None and self.state.uid != self.request.user.id:
+            return self.error(ERR_MISMATCHED_USER)
+
         step_index = self.step_index
 
         if step_index == len(self.pipeline_views):
@@ -182,18 +215,10 @@ class Pipeline(abc.ABC):
         step = self.pipeline_views[step_index]
 
         # support late binding steps
-        if isinstance(step, LambdaType):
+        if callable(step):
             step = step()
 
-        return self.dispatch_to(step)
-
-    def dispatch_to(self, step: View) -> HttpResponseBase:
-        """
-        Dispatch to a view expected by this pipeline.
-
-        A subclass may override this if its views take other parameters.
-        """
-        return step.dispatch(request=self.request, pipeline=self)
+        return step.dispatch(self.request, pipeline=self)
 
     def error(self, message: str) -> HttpResponseBase:
         self.get_logger().error(
@@ -220,22 +245,12 @@ class Pipeline(abc.ABC):
         """Render the next step."""
         self.state.step_index = self.step_index + step_size
 
-        analytics_entry = self.get_analytics_entry()
-        if analytics_entry and self.organization:
-            user: Any = self.request.user
-            analytics.record(
-                analytics_entry.event_type,
-                user_id=user.id,
-                organization_id=self.organization.id,
-                integration=self.provider.key,
-                step_index=self.step_index,
-                pipeline_type=analytics_entry.pipeline_type,
-            )
+        if self.organization and (event := self.get_analytics_event()):
+            analytics.record(event)
 
         return self.current_step()
 
-    def get_analytics_entry(self) -> PipelineAnalyticsEntry | None:
-        """Return analytics attributes for this pipeline."""
+    def get_analytics_event(self) -> analytics.Event | None:
         return None
 
     @abc.abstractmethod
@@ -259,6 +274,14 @@ class Pipeline(abc.ABC):
         return data if key is None else data.get(key)
 
     def fetch_state(self, key: str | None = None) -> Any | None:
+        # In API mode the pipeline drives its own steps and never runs the
+        # legacy nested views, so state always lives at the top level. Providers
+        # mid-migration may still expose a NestedPipelineView via
+        # get_pipeline_views() for the legacy flow; don't surface nested state
+        # for them here.
+        if self.is_api_mode:
+            return self._fetch_state(key)
+
         step_index = self.step_index
         if step_index >= len(self.pipeline_views):
             return self._fetch_state(key)
@@ -273,6 +296,78 @@ class Pipeline(abc.ABC):
             )
             return nested_pipeline.fetch_state(key)
         return self._fetch_state(key)
+
+    def get_pipeline_api_steps(self) -> ApiPipelineSteps[Self] | None:
+        """
+        Return API step objects for this pipeline, or None if API mode is not
+        supported. Steps may be callables for late binding (resolved when the
+        step is reached). Subclasses override this to enable API mode.
+        """
+        return None
+
+    def _resolve_api_step(self, step: ApiPipelineStep[Self]) -> ApiPipelineEndpoint[Self]:
+        return step() if callable(step) else step
+
+    def is_api_ready(self) -> bool:
+        """Returns True if this pipeline supports API mode."""
+        return self.get_pipeline_api_steps() is not None
+
+    @property
+    def is_api_mode(self) -> bool:
+        """Returns True if this pipeline session was initiated via the API."""
+        return bool(self._fetch_state("api_mode"))
+
+    def set_api_mode(self, enabled: bool = True) -> None:
+        self.bind_state("api_mode", enabled)
+
+    def _assert_user_authorization(self) -> None:
+        assert not (self.state.uid is not None and self.state.uid != self.request.user.id), (
+            ERR_MISMATCHED_USER
+        )
+
+    def get_current_step_info(self) -> dict[str, Any]:
+        """Returns structured data describing the current pipeline step for API consumers."""
+        self._assert_user_authorization()
+        api_steps = self.get_pipeline_api_steps()
+        assert api_steps is not None
+        step_index = self.step_index
+        api_step = self._resolve_api_step(api_steps[step_index])
+        return {
+            "step": api_step.step_name,
+            "stepIndex": step_index,
+            "totalSteps": len(api_steps),
+            "provider": self.provider.key,
+            "data": api_step.get_step_data(self, self.request),
+        }
+
+    def api_advance(self, request: HttpRequest, data: Mapping[str, Any]) -> PipelineStepResult:
+        """Validates and processes the current step in API mode, advancing the pipeline."""
+        self._assert_user_authorization()
+        api_steps = self.get_pipeline_api_steps()
+        assert api_steps is not None
+        step_index = self.step_index
+        api_step = self._resolve_api_step(api_steps[step_index])
+
+        serializer_cls = api_step.get_serializer_cls()
+        if serializer_cls is not None:
+            serializer = serializer_cls(data=data)
+            serializer.is_valid(raise_exception=True)
+            validated_data = serializer.validated_data
+        else:
+            validated_data = data
+
+        result = api_step.handle_post(validated_data, self, request)
+
+        if result.action == PipelineStepAction.ADVANCE:
+            self.state.step_index = step_index + 1
+            if self.step_index >= len(api_steps):
+                return self.api_finish_pipeline()
+
+        return result
+
+    def api_finish_pipeline(self) -> PipelineStepResult:
+        """Called when all pipeline steps complete in API mode. Subclasses must override."""
+        raise NotImplementedError
 
     def get_logger(self) -> logging.Logger:
         return logging.getLogger(f"sentry.integration.{self.provider.key}")

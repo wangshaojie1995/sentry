@@ -1,77 +1,40 @@
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import Panel from 'sentry/components/panels/panel';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import PanelItem from 'sentry/components/panels/panelItem';
-import {space} from 'sentry/styles/space';
+import {Container, type Responsive} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+
+import {Panel} from 'sentry/components/panels/panel';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 
 export const StyledPanel = styled(Panel)`
   margin-bottom: 0px;
-`;
-
-export const StyledPanelHeader = styled(PanelHeader)<{align: 'left' | 'right'}>`
-  white-space: nowrap;
-  justify-content: ${p => (p.align === 'left' ? 'flex-start' : 'flex-end')};
-`;
-
-export const TracePanelContent = styled('div')`
-  width: 100%;
-  display: grid;
-  grid-template-columns: 116px auto repeat(3, min-content) 95px;
-`;
-
-export const StyledPanelItem = styled(PanelItem)<{
-  align?: 'left' | 'center' | 'right';
-  overflow?: boolean;
-  span?: number;
-}>`
-  align-items: center;
-  padding: ${space(1)} ${space(2)};
-  ${p => (p.align === 'left' ? 'justify-content: flex-start;' : null)}
-  ${p => (p.align === 'right' ? 'justify-content: flex-end;' : null)}
-  ${p => (p.overflow ? p.theme.overflowEllipsis : null)};
-  ${p =>
-    p.align === 'center'
-      ? `
-  justify-content: space-around;`
-      : p.align === 'left' || p.align === 'right'
-        ? `text-align: ${p.align};`
-        : undefined}
-  ${p => p.span && `grid-column: auto / span ${p.span};`}
-  white-space: nowrap;
-`;
-
-export const MoreMatchingSpans = styled(StyledPanelItem)`
-  color: ${p => p.theme.gray300};
+  overflow: hidden;
 `;
 
 export const WrappingText = styled('div')`
   width: 100%;
-  ${p => p.theme.overflowEllipsis};
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 `;
 
-export const StyledSpanPanelItem = styled(StyledPanelItem)`
-  &:nth-child(10n + 1),
-  &:nth-child(10n + 2),
-  &:nth-child(10n + 3),
-  &:nth-child(10n + 4),
-  &:nth-child(10n + 5) {
-    background-color: ${p => p.theme.backgroundSecondary};
-  }
+export const SpanTableCell = styled(SimpleTable.FullWidthCell)`
+  background-color: ${p => p.theme.colors.gray100};
+  padding: ${p => p.theme.space.md};
 `;
 
-export const SpanTablePanelItem = styled(StyledPanelItem)`
-  background-color: ${p => p.theme.gray100};
-`;
-
-export const BreakdownPanelItem = styled(StyledPanelItem)<{highlightedSliceName: string}>`
+export const BreakdownCell = styled(SimpleTable.RowCell, {
+  shouldForwardProp: prop => prop !== 'highlightedSliceName',
+})<{highlightedSliceName: string}>`
   ${p =>
     p.highlightedSliceName
-      ? css`--highlightedSlice-${p.highlightedSliceName}-opacity: 1.0;
-         --highlightedSlice-${p.highlightedSliceName}-saturate: saturate(1.0) contrast(1.0);
-         --highlightedSlice-${p.highlightedSliceName}-transform: translateY(0px);
-       `
+      ? css`
+          --highlightedSlice-${p.highlightedSliceName}-opacity: 1;
+          --highlightedSlice-${p.highlightedSliceName}-saturate: saturate(1) contrast(1);
+          --highlightedSlice-${p.highlightedSliceName}-transform: translateY(0px);
+        `
       : null}
   ${p =>
     p.highlightedSliceName
@@ -87,20 +50,24 @@ export const BreakdownPanelItem = styled(StyledPanelItem)<{highlightedSliceName:
         `}
 `;
 
-export const EmptyStateText = styled('div')<{
-  size: 'fontSizeExtraLarge' | 'fontSizeMedium';
-}>`
-  color: ${p => p.theme.gray300};
-  font-size: ${p => p.theme[p.size]};
-  padding-bottom: ${space(1)};
-`;
+export function EmptyStateText({
+  children,
+  size,
+  textAlign,
+}: {
+  children: React.ReactNode;
+  size: 'xl' | 'md';
+  textAlign?: Responsive<'left' | 'center' | 'right' | 'justify'>;
+}) {
+  return (
+    <Container>
+      <Text as="div" size={size} align={textAlign} variant="muted">
+        {children}
+      </Text>
+    </Container>
+  );
+}
 
 export const EmptyValueContainer = styled('span')`
-  color: ${p => p.theme.gray300};
-`;
-
-export const SpanPanelContent = styled('div')`
-  width: 100%;
-  display: grid;
-  grid-template-columns: 100px auto repeat(1, min-content) 100px 75px;
+  color: ${p => p.theme.tokens.content.secondary};
 `;

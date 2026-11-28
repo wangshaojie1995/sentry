@@ -1,29 +1,37 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconUpgrade} from '@sentry/icons/upgrade';
+import {useQuery} from '@tanstack/react-query';
 import moment from 'moment-timezone';
 
-import {LinkButton} from 'sentry/components/button';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {IconUpgrade} from 'sentry/icons';
+import {LinkButton} from '@sentry/scraps/button';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t, tct} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import {space} from 'sentry/styles/space';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {BreadcrumbTitle} from 'sentry/views/settings/components/settingsBreadcrumb/breadcrumbTitle';
 
 type Data = {
   config: Array<[key: string, value: string]>;
-  environment: {
-    config: string;
-    start_date: string;
-  };
+  environment: {config: string; start_date: string};
   pythonVersion: string;
 };
 
 export default function AdminEnvironment() {
-  const {data, isPending, isError} = useApiQuery<Data>(['/internal/environment/'], {
-    staleTime: 0,
-  });
+  return (
+    <Fragment>
+      <BreadcrumbTitle title={t('Environment')} />
+      <AdminEnvironmentContent />
+    </Fragment>
+  );
+}
+
+function AdminEnvironmentContent() {
+  const {data, isPending, isError} = useQuery(
+    apiOptions.as<Data>()('/internal/environment/', {staleTime: 0})
+  );
 
   if (isError) {
     return <LoadingError />;
@@ -37,8 +45,6 @@ export default function AdminEnvironment() {
 
   return (
     <div>
-      <h3>{t('Environment')}</h3>
-
       {data?.environment ? (
         <dl className="vars">
           <VersionLabel>
@@ -105,6 +111,6 @@ export default function AdminEnvironment() {
 const VersionLabel = styled('dt')`
   display: inline-grid;
   grid-auto-flow: column;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   align-items: center;
 `;

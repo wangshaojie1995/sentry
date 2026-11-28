@@ -4,7 +4,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Union, cast
+from typing import Any, Union
 
 from snuba_sdk import (
     And,
@@ -13,7 +13,6 @@ from snuba_sdk import (
     Condition,
     CurriedFunction,
     Direction,
-    Entity,
     Formula,
     Metric,
     MetricsQuery,
@@ -24,14 +23,12 @@ from snuba_sdk import (
     Storage,
     Timeseries,
 )
-from snuba_sdk.formula import FormulaParameterGroup
 from snuba_sdk.mql.mql import parse_mql
 
 from sentry.exceptions import InvalidParams
 from sentry.sentry_metrics.use_case_id_registry import UseCaseID
 from sentry.sentry_metrics.utils import (
     bulk_reverse_resolve,
-    resolve_many_weak,
     resolve_weak,
     reverse_resolve_weak,
     string_to_use_case_id,
@@ -45,7 +42,7 @@ from sentry.utils.snuba import bulk_snuba_queries
 
 logger = logging.getLogger(__name__)
 
-FilterTypes = Union[Column, CurriedFunction, Condition, BooleanCondition, str, list]
+FilterTypes = Union[Column, CurriedFunction, Condition, BooleanCondition, str, list[Any]]
 
 
 ALLOWED_GRANULARITIES = [10, 60, 3600, 86400]
@@ -194,7 +191,7 @@ def _resolve_aggregate_aliases(exp: Timeseries | Formula) -> MetricsQuery:
         if not exp.parameters:
             return exp
 
-        aliased_parameters = cast(list[FormulaParameterGroup], exp.parameters)
+        aliased_parameters = exp.parameters
         for i, p in enumerate(aliased_parameters):
             if isinstance(p, (Timeseries, Formula)):
                 aliased_parameters[i] = _resolve_aggregate_aliases(p)
@@ -619,10 +616,6 @@ def _query_meta_table(
         )
 
     requests = [build_request(counters_query)]
-    for mtype in ["sets", "gauges", "distributions"]:
-        new_query = counters_query.set_match(Entity(f"generic_metrics_{mtype}_meta"))
-        new_request = build_request(new_query)
-        requests.append(new_request)
 
     results = bulk_snuba_queries(requests, f"generic_metrics_meta_{column_name}")
     indexed_ids = []
@@ -639,70 +632,3 @@ def _query_meta_table(
             grouped_results.setdefault(row["project_id"], list()).append(val)
 
     return grouped_results
-
-
-def fetch_metric_tag_values(
-    org_id: int,
-    project_ids: list[int],
-    use_case_id: UseCaseID,
-    mri: str,
-    tag_key: str,
-    tag_value_prefix: str = "",
-    app_id: str = "",
-) -> list[str]:
-    """
-    Find all the unique tag values for a given MRI and tag key. This will reverse resolve
-    all the values.
-    """
-    parsed_mri = parse_mri(mri)
-    if parsed_mri is None:
-        raise InvalidParams(f"'{mri}' is not a valid MRI")
-
-    metric_type = {
-        "c": "counters",
-        "d": "distributions",
-        "g": "gauges",
-        "s": "sets",
-    }[parsed_mri.entity]
-
-    resolved = resolve_many_weak(use_case_id, org_id, [mri, tag_key])
-    if len(resolved) != 2:
-        raise InvalidParams("Unknown metric or tag key")
-    metric_id, tag_key_id = resolved
-
-    conditions = [
-        Condition(Column("project_id"), Op.IN, project_ids),
-        Condition(Column("metric_id"), Op.EQ, metric_id),
-        Condition(Column("tag_key"), Op.EQ, tag_key_id),
-        Condition(Column("timestamp"), Op.GTE, datetime.now(UTC) - timedelta(days=90)),
-        Condition(Column("timestamp"), Op.LT, datetime.now(UTC) + timedelta(days=1)),
-    ]
-
-    if tag_value_prefix:
-        conditions.append(Condition(Column("tag_value"), Op.LIKE, f"{tag_value_prefix}%"))
-
-    tag_values_query = (
-        Query(Storage(f"generic_metrics_{metric_type}_meta_tag_values"))
-        .set_select([Column("tag_value")])
-        .set_groupby([Column("tag_value")])
-        .set_where(conditions)
-        .set_orderby([OrderBy(Column("tag_value"), Direction.ASC)])
-        .set_limit(1000)
-    )
-
-    request = Request(
-        dataset="generic_metrics",
-        app_id=use_case_id.value if app_id == "" else app_id,
-        query=tag_values_query,
-        tenant_ids={
-            "organization_id": org_id,
-            "referrer": "generic_metrics_meta_tag_values",
-        },
-    )
-
-    results = bulk_snuba_queries([request], "generic_metrics_meta_tag_values")
-    values = []
-    for result in results:
-        values.extend([row["tag_value"] for row in result["data"]])
-
-    return values

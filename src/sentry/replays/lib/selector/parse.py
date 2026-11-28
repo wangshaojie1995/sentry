@@ -9,7 +9,7 @@ SelectorType = Union[Attrib, Class, Element, Hash]
 
 
 class QueryType:
-    def __init__(self):
+    def __init__(self) -> None:
         self.alt: str | None = None
         self.aria_label: str | None = None
         self.classes: list[str] = []
@@ -80,13 +80,16 @@ def visit_attribute(query: QueryType, attribute: Attrib) -> None:
         query.alt = attribute.value
     elif attrib == "aria-label":
         query.aria_label = attribute.value
-    elif attrib == "data-sentry-component":
+    elif attrib == "data-sentry-component" or attrib == "component_name":  # Matches search bar
         query.component_name = attribute.value
     elif attrib == "role":
         query.role = attribute.value
-    elif attrib == "data-testid":
-        query.testid = attribute.value
-    elif attrib == "data-test-id":
+    elif (
+        attrib == "data-testid"
+        or attrib == "data-test-id"
+        # Matches search bar
+        or attrib == "testid"
+    ):
         query.testid = attribute.value
     elif attrib == "title":
         query.title = attribute.value

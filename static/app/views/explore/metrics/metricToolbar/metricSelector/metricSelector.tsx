@@ -1,0 +1,868 @@
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {createPortal} from 'react-dom';
+import {useTheme} from '@emotion/react';
+import styled from '@emotion/styled';
+import {useComboBox} from '@react-aria/combobox';
+import {FocusScope} from '@react-aria/focus';
+import {useKeyboard} from '@react-aria/interactions';
+import {mergeProps} from '@react-aria/utils';
+import {Item} from '@react-stately/collections';
+import {useComboBoxState} from '@react-stately/combobox';
+import {IconCheckmark} from '@sentry/icons/checkmark';
+import {IconSearch} from '@sentry/icons/search';
+import {useDebouncedValue} from '@tanstack/react-pacer';
+
+import {Tag} from '@sentry/scraps/badge';
+import {LeadWrap, ListWrap} from '@sentry/scraps/compactSelect';
+import {InputGroup} from '@sentry/scraps/input';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {ListItem} from '@sentry/scraps/menu';
+import {Overlay, PositionWrapper} from '@sentry/scraps/overlay';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {Text} from '@sentry/scraps/text';
+import {useOverlay} from '@sentry/scraps/useOverlay';
+
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {useVirtualRows} from 'sentry/components/tables/useVirtualRows';
+import {DEFAULT_DEBOUNCE_DURATION} from 'sentry/constants';
+import {t} from 'sentry/locale';
+import {usePrevious} from 'sentry/utils/usePrevious';
+import {useMetricOptions} from 'sentry/views/explore/hooks/useMetricOptions';
+import {NONE_UNIT} from 'sentry/views/explore/metrics/constants';
+import type {TraceMetric} from 'sentry/views/explore/metrics/metricQuery';
+import {MetricTypeBadge} from 'sentry/views/explore/metrics/metricToolbar/metricOptionLabel';
+import {
+  isTraceMetricTypeValue,
+  TraceMetricKnownFieldKey,
+  type TraceMetricTypeValue,
+} from 'sentry/views/explore/metrics/types';
+import {
+  hasDisplayMetricUnit,
+  makeMetricSelectValue,
+} from 'sentry/views/explore/metrics/utils';
+import type {VirtualTraceMetric} from 'sentry/views/explore/metrics/virtualMetrics';
+
+import {MetricDetailPanel} from './metricDetailPanel';
+import {MetricListBoxOption} from './metricListBoxOption';
+import {
+  isMetricSelectorOption,
+  type MetricSelectorItem,
+  type MetricSelectorOption,
+} from './types';
+
+const METRIC_SELECTOR_OPTION_HEIGHT = 42;
+const METRIC_SELECTOR_DROPDOWN_MAX_HEIGHT = 400;
+const METRIC_SELECTOR_DROPDOWN_MIN_HEIGHT = 0;
+const FIELD_OPTION_VALUE = '__field__';
+function maybePortal(element: React.ReactElement, portal?: boolean) {
+  return portal ? createPortal(element, document.body) : element;
+}
+
+function nextFrameCallback(cb: () => void) {
+  if ('requestAnimationFrame' in window) {
+    window.requestAnimationFrame(() => cb());
+  } else {
+    setTimeout(() => {
+      cb();
+    }, 1);
+  }
+}
+
+function MetricOptionTrailingItems({
+  metricType,
+  metricUnit,
+}: {
+  metricType: TraceMetricTypeValue;
+  metricUnit?: string;
+}) {
+  return (
+    <Fragment>
+      <MetricTypeBadge metricType={metricType} />
+      {hasDisplayMetricUnit(metricUnit) ? (
+        <Tag variant="promotion">{metricUnit}</Tag>
+      ) : null}
+    </Fragment>
+  );
+}
+
+export function MetricSelector({
+  traceMetric,
+  onChange,
+  projectIds,
+  environments,
+  usePortal,
+  fieldOption,
+  getDisabledOptionReason,
+  skipDefaultOption,
+  virtualMetrics,
+}: {
+  onChange: (traceMetric: TraceMetric) => void;
+  traceMetric: TraceMetric;
+  environments?: string[];
+  // A field option is a special option that is injected and used to select a field from the dataset.
+  fieldOption?: {isSelected: boolean; onSelect: () => void; disabledReason?: string};
+  // Returns a tooltip explaining why a metric option should be disabled, or
+  // undefined to leave it enabled. Lets callers constrain the selectable
+  // metrics to those their context supports (e.g. only distributions for heat
+  // maps). Omitting it leaves every option enabled.
+  getDisabledOptionReason?: (option: MetricSelectorOption) => string | undefined;
+  projectIds?: number[];
+  // Returns true for options that should not be picked as the default metric
+  // for an empty slot. They stay selectable in the list.
+  skipDefaultOption?: (option: MetricSelectorOption) => boolean;
+  usePortal?: boolean;
+  // Attributes offered as metrics of their own. Each is listed whenever its
+  // stored metric is.
+  virtualMetrics?: VirtualTraceMetric[];
+}) {
+  const theme = useTheme();
+  const triggerId = useId();
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listElementRef = useRef<HTMLUListElement>(null);
+  const scrollElementRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const sidePanelRef = useRef<HTMLDivElement>(null);
+
+  const [searchInputValue, setSearchInputValue] = useState('');
+  const [sidePanelAnchorOffset, setSidePanelAnchorOffset] = useState<number | null>(null);
+  const [debouncedSearch] = useDebouncedValue(searchInputValue, {
+    wait: DEFAULT_DEBOUNCE_DURATION,
+  });
+  const {data: metricOptionsData, isFetching} = useMetricOptions({
+    search: debouncedSearch,
+    projectIds,
+    environments,
+  });
+
+  const traceMetricDisplayUnit =
+    traceMetric.unit && traceMetric.unit !== '-' ? traceMetric.unit : NONE_UNIT;
+  const traceMetricSelectValue = makeMetricSelectValue({
+    name: traceMetric.name,
+    type: traceMetric.type,
+    unit: traceMetricDisplayUnit,
+  });
+  const traceMetricType = isTraceMetricTypeValue(traceMetric.type)
+    ? traceMetric.type
+    : null;
+
+  // Build an option object from the currently selected trace metric so it
+  // can be shown in the list even if the API response hasn't loaded yet or
+  // doesn't include it (e.g. it was filtered out by search).
+  const optionFromTraceMetric: MetricSelectorOption | null = useMemo(() => {
+    if (!traceMetricType) {
+      return null;
+    }
+
+    return {
+      kind: 'metric',
+      label: traceMetric.name,
+      value: traceMetricSelectValue,
+      metricType: traceMetricType,
+      metricUnit: traceMetric.unit,
+      metricName: traceMetric.name,
+      sourceMetric: virtualMetrics?.find(
+        virtual => virtual.name === traceMetric.name && virtual.type === traceMetric.type
+      )?.source,
+      trailingItems: () => (
+        <MetricOptionTrailingItems
+          metricType={traceMetricType}
+          metricUnit={traceMetricDisplayUnit}
+        />
+      ),
+    };
+  }, [
+    traceMetricSelectValue,
+    traceMetric.name,
+    traceMetric.type,
+    traceMetricType,
+    traceMetric.unit,
+    traceMetricDisplayUnit,
+    virtualMetrics,
+  ]);
+
+  // Always show the selected metric at the top of the list so it's easy to
+  // find when the dropdown is reopened. Filter it out of the API results to
+  // avoid duplication.
+  const metricOptions = useMemo((): MetricSelectorItem[] => {
+    const seenValues = new Set<string>();
+    const apiOptions: MetricSelectorOption[] =
+      metricOptionsData?.data?.flatMap(option => {
+        const metricName = option[TraceMetricKnownFieldKey.METRIC_NAME];
+
+        const metricType = option[TraceMetricKnownFieldKey.METRIC_TYPE];
+        const rawMetricUnit: unknown = option[TraceMetricKnownFieldKey.METRIC_UNIT];
+        const metricUnit =
+          rawMetricUnit && typeof rawMetricUnit === 'string' && rawMetricUnit !== '-'
+            ? rawMetricUnit
+            : NONE_UNIT;
+        const value = makeMetricSelectValue({
+          name: metricName,
+          type: metricType,
+          unit: metricUnit,
+        });
+
+        // Skip duplicate options. This can happen specifically for the edge case where
+        // the API returns both null and "none" units for the same metric name and type
+        // Since we treat them the same, we need to deduplicate them.
+        if (seenValues.has(value)) {
+          return [];
+        }
+        seenValues.add(value);
+
+        const countField = option[`count(${TraceMetricKnownFieldKey.METRIC_NAME})`];
+        const count =
+          typeof countField === 'number'
+            ? countField
+            : typeof countField === 'string'
+              ? Number(countField)
+              : undefined;
+        const lastSeen =
+          option[`max(${TraceMetricKnownFieldKey.TIMESTAMP_PRECISE})`] === undefined
+            ? undefined
+            : Number(option[`max(${TraceMetricKnownFieldKey.TIMESTAMP_PRECISE})`]) /
+              1_000_000;
+
+        return [
+          {
+            kind: 'metric',
+            label: metricName,
+            value,
+            metricType,
+            metricName,
+            metricUnit,
+            count,
+            lastSeen,
+            trailingItems: () => (
+              <MetricOptionTrailingItems
+                metricType={metricType}
+                metricUnit={metricUnit}
+              />
+            ),
+          },
+        ];
+      }) ?? [];
+
+    // A virtual metric is listed whenever its stored metric is, so it follows
+    // the search and the data. The merged list stays sorted by name.
+    const virtualOptions: MetricSelectorOption[] = (virtualMetrics ?? []).flatMap(
+      virtual => {
+        const source = apiOptions.find(
+          option =>
+            option.metricName === virtual.source.name &&
+            option.metricType === virtual.source.type
+        );
+        if (!source) {
+          return [];
+        }
+        return [
+          {
+            kind: 'metric',
+            label: virtual.name,
+            value: makeMetricSelectValue(virtual),
+            metricType: virtual.type,
+            metricName: virtual.name,
+            metricUnit: virtual.unit,
+            sourceMetric: virtual.source,
+            count: source.count,
+            lastSeen: source.lastSeen,
+            trailingItems: () => (
+              <MetricOptionTrailingItems
+                metricType={virtual.type}
+                metricUnit={virtual.unit}
+              />
+            ),
+          },
+        ];
+      }
+    );
+    const virtualValues = new Set(virtualOptions.map(option => option.value));
+    const allOptions = [
+      ...apiOptions.filter(option => !virtualValues.has(option.value)),
+      ...virtualOptions,
+    ].toSorted((a, b) => a.metricName.localeCompare(b.metricName));
+
+    let hasMatchedSelectedMetric = false;
+    const hasExactSelectedMetric = allOptions.some(
+      option => option.value === traceMetricSelectValue
+    );
+    const selectedApiOptions =
+      traceMetric.unit === undefined && !hasExactSelectedMetric
+        ? allOptions.map(option => {
+            if (
+              hasMatchedSelectedMetric ||
+              option.metricName !== traceMetric.name ||
+              option.metricType !== traceMetric.type
+            ) {
+              return option;
+            }
+
+            // oxlint-disable-next-line react/immutability
+            hasMatchedSelectedMetric = true;
+            return {...option, value: traceMetricSelectValue};
+          })
+        : allOptions;
+
+    // Prefer the API version of the selected metric (it has count/lastSeen),
+    // falling back to the bare optionFromTraceMetric when the API hasn't
+    // returned it (e.g. filtered by search or still loading).
+    const selectedOption = traceMetric.name
+      ? (selectedApiOptions.find(o => o.value === traceMetricSelectValue) ??
+        optionFromTraceMetric)
+      : null;
+
+    const options = [
+      ...(selectedOption ? [selectedOption] : []),
+      ...selectedApiOptions.filter(o => o.value !== selectedOption?.value),
+    ];
+
+    if (!fieldOption) {
+      return options;
+    }
+
+    return [
+      {
+        kind: 'field',
+        label: <em>{t('field')}</em>,
+        textValue: t('field'),
+        value: FIELD_OPTION_VALUE,
+        tooltip: fieldOption.disabledReason,
+        trailingItems: () => null,
+      },
+      ...options,
+    ];
+  }, [
+    fieldOption,
+    metricOptionsData,
+    optionFromTraceMetric,
+    traceMetric.name,
+    traceMetric.type,
+    traceMetric.unit,
+    traceMetricSelectValue,
+    virtualMetrics,
+  ]);
+
+  // Auto-select the first selectable metric when no metric is currently
+  // selected. This handles the initial load case where the URL has no metric
+  // param. Skip options the caller disables (e.g. counters for heat maps) so we
+  // don't default into an invalid selection. If every option is disabled, leave
+  // the slot empty rather than selecting a metric the caller marked invalid.
+  //
+  // TODO: This runs after paint, so when options are already cached the widget
+  // builder preview renders one frame with no metric selected — briefly flashing
+  // the "missing a metric" error before this fills it in. Worth resolving the
+  // default synchronously (or otherwise closing that gap) so the preview never
+  // flashes. See newWidgetBuilder's `isResolving`.
+  useEffect(() => {
+    if (traceMetric.name || fieldOption?.isSelected) {
+      return;
+    }
+    const firstSelectable = metricOptions.find(
+      (option): option is MetricSelectorOption =>
+        isMetricSelectorOption(option) &&
+        option.value !== FIELD_OPTION_VALUE &&
+        !getDisabledOptionReason?.(option) &&
+        !skipDefaultOption?.(option)
+    );
+    if (firstSelectable) {
+      onChange({
+        name: firstSelectable.metricName,
+        type: firstSelectable.metricType,
+        unit: firstSelectable.metricUnit,
+      });
+    }
+  }, [
+    fieldOption?.isSelected,
+    getDisabledOptionReason,
+    metricOptions,
+    onChange,
+    skipDefaultOption,
+    traceMetric.name,
+  ]);
+
+  // Show the previous options while a new search is loading so the list
+  // doesn't flash empty during debounced re-fetches.
+  const previousOptions = usePrevious(metricOptions);
+  const displayedOptions = useMemo(
+    () => (isFetching ? previousOptions : metricOptions),
+    [isFetching, previousOptions, metricOptions]
+  );
+
+  // Find the option with the longest label to render as a hidden element.
+  // This reserves enough width for the overlay so it doesn't resize as
+  // the user scrolls through the virtualized list.
+  const longestOption = useMemo(() => {
+    return displayedOptions.reduce<MetricSelectorItem | null>((longest, option) => {
+      if (typeof option.label !== 'string' || option.label.length === 0) {
+        return longest;
+      }
+
+      if (typeof longest?.label !== 'string') {
+        return option;
+      }
+
+      return option.label.length > longest?.label.length ? option : longest;
+    }, null);
+  }, [displayedOptions]);
+
+  // Attach a tooltip to options the caller disables, and collect their keys so
+  // the combobox renders them disabled. Both no-op without getDisabledOptionReason.
+  const displayedOptionsWithDisabledState = useMemo(() => {
+    return displayedOptions.map(option => {
+      if (!isMetricSelectorOption(option)) {
+        return option;
+      }
+      if (!getDisabledOptionReason) {
+        return option;
+      }
+      const reason = getDisabledOptionReason(option);
+      return reason ? {...option, tooltip: reason} : option;
+    });
+  }, [displayedOptions, getDisabledOptionReason]);
+
+  const disabledOptionKeys = useMemo(() => {
+    return new Set(
+      displayedOptions
+        .filter(option => {
+          if (!isMetricSelectorOption(option)) {
+            return Boolean(fieldOption?.disabledReason);
+          }
+          return Boolean(getDisabledOptionReason?.(option));
+        })
+        .map(option => option.value)
+    );
+  }, [displayedOptions, fieldOption?.disabledReason, getDisabledOptionReason]);
+
+  const displayedOptionsMap = useMemo(
+    () =>
+      new Map(displayedOptionsWithDisabledState.map(option => [option.value, option])),
+    [displayedOptionsWithDisabledState]
+  );
+
+  function handleOverlayOpenChange(open: boolean) {
+    if (open) {
+      nextFrameCallback(() => {
+        if (scrollElementRef.current) {
+          scrollElementRef.current.scrollTop = 0;
+        }
+        searchRef.current?.focus({preventScroll: true});
+      });
+      return;
+    }
+
+    setSearchInputValue('');
+    comboBoxState.selectionManager.setFocused(false);
+    comboBoxState.selectionManager.setFocusedKey(null);
+    nextFrameCallback(() => {
+      if (
+        document.activeElement === document.body ||
+        triggerRef.current?.contains(document.activeElement) ||
+        popoverRef.current?.contains(document.activeElement)
+      ) {
+        nextFrameCallback(() => {
+          triggerRef.current?.focus();
+        });
+      }
+    });
+  }
+
+  const comboBoxState = useComboBoxState<MetricSelectorItem>({
+    children: (item: MetricSelectorItem) => (
+      <Item key={item.value} textValue={item.textValue}>
+        {item.label}
+      </Item>
+    ),
+    items: displayedOptionsWithDisabledState,
+    disabledKeys: disabledOptionKeys,
+    allowsEmptyCollection: true,
+    shouldCloseOnBlur: false,
+    menuTrigger: 'manual',
+    defaultFilter: () => true,
+    inputValue: searchInputValue,
+    onInputChange: setSearchInputValue,
+    value: fieldOption?.isSelected
+      ? FIELD_OPTION_VALUE
+      : traceMetric.name
+        ? traceMetricSelectValue
+        : null,
+    // This intentionally uses the legacy callback because selecting the current metric
+    // still needs to normalize stale aggregate metadata. `onChange` only fires when the
+    // value changes.
+    onSelectionChange: key => {
+      if (!key) {
+        return;
+      }
+      if (String(key) === FIELD_OPTION_VALUE && fieldOption) {
+        fieldOption.onSelect();
+        comboBoxState.toggle();
+        return;
+      }
+      const selectedOption = displayedOptionsMap.get(String(key));
+      if (selectedOption && isMetricSelectorOption(selectedOption)) {
+        onChange({
+          name: selectedOption.metricName,
+          type: selectedOption.metricType,
+          unit: selectedOption.metricUnit,
+        });
+        // close() commits the previous controlled value, which calls
+        // onSelectionChange again with the stale key and reverts the selection.
+        comboBoxState.toggle();
+      }
+    },
+    onOpenChange: handleOverlayOpenChange,
+  });
+
+  const {
+    isOpen,
+    state: overlayState,
+    triggerProps,
+    overlayProps,
+    arrowProps: overlayArrowProps,
+    triggerRef,
+  } = useOverlay({
+    type: 'listbox',
+    position: 'bottom-start',
+    offset: 6,
+    isOpen: comboBoxState.isOpen,
+    isKeyboardDismissDisabled: true,
+    disableTrigger: isFetching && !traceMetric.name,
+    onOpenChange: open => {
+      if (open === comboBoxState.isOpen) {
+        return;
+      }
+
+      if (open) {
+        comboBoxState.open();
+      } else {
+        // close() commits the controlled value before dismissing, which calls
+        // onSelectionChange again even though no item was selected.
+        comboBoxState.toggle();
+      }
+    },
+  });
+
+  const {inputProps: comboBoxInputProps, listBoxProps} = useComboBox<MetricSelectorItem>(
+    {
+      'aria-labelledby': triggerId,
+      listBoxRef: listElementRef,
+      inputRef: searchRef,
+      popoverRef,
+      shouldFocusWrap: true,
+    },
+    comboBoxState
+  );
+
+  const collectionItems = useMemo(
+    () => [...comboBoxState.collection],
+    [comboBoxState.collection]
+  );
+  const focusedKey = comboBoxState.selectionManager.focusedKey;
+
+  const {totalSize, virtualItems, virtualizer} = useVirtualRows({
+    count: collectionItems.length,
+    getScrollElement: () => scrollElementRef.current,
+    estimateSize: () => METRIC_SELECTOR_OPTION_HEIGHT,
+    overscan: 20,
+  });
+
+  const focusedOption = focusedKey ? displayedOptionsMap.get(String(focusedKey)) : null;
+  const highlightedOption =
+    focusedOption && isMetricSelectorOption(focusedOption) ? focusedOption : null;
+
+  const {keyboardProps: triggerKeyboardProps} = useKeyboard({
+    onKeyDown: e => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        overlayState.open();
+      } else {
+        e.continuePropagation();
+      }
+    },
+  });
+
+  const mergedTriggerProps = mergeProps(triggerProps, triggerKeyboardProps, {
+    id: triggerId,
+  });
+
+  const isOverlayAboveTrigger = overlayArrowProps.placement?.startsWith('top') ?? false;
+  const activeOptionIndex = focusedKey
+    ? collectionItems.findIndex(item => item.key === focusedKey)
+    : -1;
+
+  const updateSidePanelAnchorOffset = useCallback(() => {
+    const optionElement = listElementRef.current?.querySelector<HTMLElement>(
+      `[data-index="${activeOptionIndex}"]`
+    );
+    const popoverElement = popoverRef.current;
+
+    if (!isOpen || !optionElement || !popoverElement) {
+      setSidePanelAnchorOffset(null);
+      return;
+    }
+
+    const optionRect = optionElement.getBoundingClientRect();
+    const popoverRect = popoverElement.getBoundingClientRect();
+    const sidePanelRect = sidePanelRef.current?.getBoundingClientRect();
+    const optionCenter = optionRect.top + optionRect.height / 2;
+    const sidePanelHeight = sidePanelRect?.height ?? 0;
+    const offset = isOverlayAboveTrigger
+      ? popoverRect.bottom - optionCenter - sidePanelHeight / 2
+      : optionCenter - popoverRect.top - sidePanelHeight / 2;
+    const maxOffset = Math.max(0, popoverRect.height - sidePanelHeight);
+
+    setSidePanelAnchorOffset(Math.min(Math.max(0, offset), maxOffset));
+  }, [activeOptionIndex, isOpen, isOverlayAboveTrigger]);
+
+  // Measure after commits that change the focused option, the open state, or the
+  // placement. That also covers the panel mounting, since it only needs an offset
+  // while an option is focused. The offset isn't an input here, so applying it
+  // can't trigger another measurement.
+  useLayoutEffect(() => {
+    updateSidePanelAnchorOffset();
+  }, [updateSidePanelAnchorOffset]);
+
+  // Fall back to rendering all items when the virtualizer can't measure
+  // the scroll container (e.g. in tests where the DOM has no layout).
+  const itemsToRender =
+    virtualItems.length > 0 || collectionItems.length === 0
+      ? virtualItems
+      : collectionItems.map((_, index) => ({
+          index,
+          key: index,
+          start: 0,
+          end: 0,
+          size: METRIC_SELECTOR_OPTION_HEIGHT,
+          lane: 0,
+        }));
+
+  const sidePanelAnchorPosition =
+    sidePanelAnchorOffset === null ? '0px' : (`${sidePanelAnchorOffset}px` as const);
+  const hasSelectedMetric =
+    Boolean(highlightedOption) ||
+    (!focusedOption && Boolean(traceMetric.name) && !fieldOption?.isSelected);
+
+  return (
+    <Container width="100%" position="relative">
+      <OverlayTrigger.Button
+        {...mergedTriggerProps}
+        style={{width: '100%', fontWeight: 'bold', textAlign: 'left'}}
+        disabled={isFetching && !traceMetric.name}
+        tooltipProps={{
+          title: fieldOption?.isSelected ? t('field') : traceMetric.name || t('None'),
+        }}
+      >
+        {fieldOption?.isSelected ? (
+          <Text ellipsis italic>
+            {t('field')}
+          </Text>
+        ) : (
+          <Text ellipsis>{traceMetric.name || t('None')}</Text>
+        )}
+      </OverlayTrigger.Button>
+      {maybePortal(
+        <PositionWrapper
+          zIndex={
+            usePortal ? theme.zIndex.widgetBuilderDrawer + 1 : theme.zIndex.dropdown
+          }
+          {...overlayProps}
+          style={{...overlayProps.style, display: isOpen ? 'block' : 'none'}}
+        >
+          {isOpen ? (
+            <MetricSelectorOverlay
+              ref={popoverRef}
+              style={{display: 'flex', flexDirection: 'column'}}
+            >
+              <FocusScope contain>
+                <Flex
+                  minHeight="0"
+                  direction={{
+                    'screen:xs': isOverlayAboveTrigger ? 'column-reverse' : 'column',
+                    'screen:md': 'row',
+                  }}
+                >
+                  <Stack
+                    minWidth="400px"
+                    minHeight={`${METRIC_SELECTOR_DROPDOWN_MIN_HEIGHT}px`}
+                    maxHeight={`${METRIC_SELECTOR_DROPDOWN_MAX_HEIGHT}px`}
+                    borderBottom={
+                      isOverlayAboveTrigger
+                        ? undefined
+                        : {'screen:xs': 'primary', 'screen:md': undefined}
+                    }
+                    borderTop={
+                      isOverlayAboveTrigger
+                        ? {'screen:xs': 'primary', 'screen:md': undefined}
+                        : undefined
+                    }
+                    width="100%"
+                  >
+                    <Flex align="center" justify="between" padding="sm lg">
+                      <Text size="sm" bold wrap="nowrap">
+                        {t('Application Metrics')}
+                      </Text>
+                      {isFetching ? (
+                        <LoadingIndicator size={12} style={{margin: 0}} />
+                      ) : null}
+                    </Flex>
+                    <Container padding="0 xs">
+                      <InputGroup>
+                        <InputGroup.LeadingItems disablePointerEvents>
+                          <Flex
+                            paddingLeft="2xs"
+                            align="center"
+                            justify="center"
+                            style={{transform: 'translateY(1px) translateX(1px)'}}
+                          >
+                            <IconSearch size="xs" variant="muted" />
+                          </Flex>
+                        </InputGroup.LeadingItems>
+                        <InputGroup.Input
+                          {...comboBoxInputProps}
+                          placeholder={t('Search application metrics\u2026')}
+                          size="xs"
+                          ref={searchRef}
+                        />
+                      </InputGroup>
+                    </Container>
+                    <Container
+                      ref={scrollElementRef}
+                      overflowY="auto"
+                      flex="1"
+                      minHeight="0"
+                      padding="xs 0"
+                      onScroll={updateSidePanelAnchorOffset}
+                    >
+                      {/* Hidden element that reserves width based on the longest option label */}
+                      {longestOption ? (
+                        <Container
+                          aria-hidden
+                          visibility="hidden"
+                          height={0}
+                          overflow="hidden"
+                        >
+                          <ListItem
+                            as="div"
+                            size="md"
+                            label={longestOption.label}
+                            leadingItems={
+                              <Fragment>
+                                <LeadWrap>
+                                  <IconCheckmark size="sm" />
+                                </LeadWrap>
+                              </Fragment>
+                            }
+                            trailingItems={longestOption.trailingItems}
+                          />
+                        </Container>
+                      ) : null}
+                      {collectionItems.length === 0 ? (
+                        <Flex align="center" justify="center" padding="xl">
+                          <Text variant="muted" size="sm">
+                            {t('No application metrics found')}
+                          </Text>
+                        </Flex>
+                      ) : (
+                        <Container
+                          width="100%"
+                          position="relative"
+                          style={{height: `${totalSize}px`}}
+                        >
+                          <Container
+                            width="100%"
+                            position="absolute"
+                            top={0}
+                            left={0}
+                            style={{
+                              transform: `translateY(${itemsToRender[0]?.start ?? 0}px)`,
+                            }}
+                          >
+                            <ListWrap
+                              id={listBoxProps.id}
+                              aria-label={listBoxProps['aria-label']}
+                              aria-labelledby={listBoxProps['aria-labelledby']}
+                              role="listbox"
+                              style={{padding: 0}}
+                              ref={listElementRef}
+                            >
+                              {itemsToRender.map(virtualRow => {
+                                const item = collectionItems[virtualRow.index];
+                                if (item?.type !== 'item') {
+                                  return null;
+                                }
+
+                                return (
+                                  <MetricListBoxOption
+                                    key={item.key}
+                                    item={item}
+                                    listState={comboBoxState}
+                                    size="md"
+                                    dataIndex={virtualRow.index}
+                                    measureRef={virtualizer.measureElement}
+                                  />
+                                );
+                              })}
+                            </ListWrap>
+                          </Container>
+                        </Container>
+                      )}
+                    </Container>
+                  </Stack>
+                  {hasSelectedMetric ? (
+                    <SidePanel
+                      ref={sidePanelRef}
+                      top={
+                        isOverlayAboveTrigger
+                          ? undefined
+                          : {'screen:xs': 'auto', 'screen:md': sidePanelAnchorPosition}
+                      }
+                      bottom={
+                        isOverlayAboveTrigger
+                          ? {'screen:xs': 'auto', 'screen:md': sidePanelAnchorPosition}
+                          : undefined
+                      }
+                      width={{'screen:xs': '100%', 'screen:md': '280px'}}
+                      padding="lg"
+                      minHeight="0"
+                    >
+                      <MetricDetailPanel
+                        metric={highlightedOption ?? optionFromTraceMetric}
+                      />
+                    </SidePanel>
+                  ) : null}
+                </Flex>
+              </FocusScope>
+            </MetricSelectorOverlay>
+          ) : null}
+        </PositionWrapper>,
+        usePortal
+      )}
+    </Container>
+  );
+}
+
+const MetricSelectorOverlay = styled(Overlay)`
+  @media (min-width: ${p => p.theme.breakpoints.md}) {
+    overflow: visible;
+  }
+`;
+
+const SidePanel = styled(Container)`
+  @media (min-width: ${p => p.theme.breakpoints.md}) {
+    position: absolute;
+    left: 100%;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+    background: ${p => p.theme.tokens.background.primary};
+    border: 1px solid ${p => p.theme.tokens.border.primary};
+    border-radius: ${p => p.theme.radius.md};
+  }
+`;

@@ -1,39 +1,44 @@
 import {useCallback} from 'react';
 import type {Location} from 'history';
 
-import Count from 'sentry/components/count';
-import {DateTime} from 'sentry/components/dateTime';
-import type {GridColumnOrder, GridColumnSortBy} from 'sentry/components/gridEditable';
-import GridEditable, {COL_WIDTH_UNDEFINED} from 'sentry/components/gridEditable';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {Link} from '@sentry/scraps/link';
+import {COL_WIDTH_UNDEFINED} from '@sentry/scraps/table';
+
+import {Count} from 'sentry/components/count';
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
-import Link from 'sentry/components/links/link';
-import PerformanceDuration from 'sentry/components/performanceDuration';
-import UserMisery from 'sentry/components/userMisery';
-import Version from 'sentry/components/version';
+import {PerformanceDuration} from 'sentry/components/performanceDuration';
+import {
+  DataGrid,
+  type GridColumnOrder,
+  type GridColumnSortBy,
+} from 'sentry/components/tables/dataGrid';
+import {UserMisery} from 'sentry/components/userMisery';
+import {Version} from 'sentry/components/version';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {getTimeStampFromTableDateField} from 'sentry/utils/dates';
-import EventView from 'sentry/utils/discover/eventView';
-import {DURATION_UNITS} from 'sentry/utils/discover/fieldRenderers';
+import {defined} from 'sentry/utils/defined';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {DURATION_UNITS} from 'sentry/utils/discover/fieldUnits';
 import {Container, NumberContainer} from 'sentry/utils/discover/styles';
 import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
 import {getShortEventId} from 'sentry/utils/events';
 import type {EventsResults} from 'sentry/utils/profiling/hooks/types';
 import {generateProfileFlamechartRoute} from 'sentry/utils/profiling/routes';
-import {renderTableHead} from 'sentry/utils/profiling/tableRenderer';
+import {getTableColumnSort} from 'sentry/utils/profiling/tableRenderer';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 import {QuickContextHoverWrapper} from 'sentry/views/discover/table/quickContext/quickContextWrapper';
 import {ContextType} from 'sentry/views/discover/table/quickContext/utils';
 import {
-  type DomainView,
   useDomainViewFilters,
+  type DomainView,
 } from 'sentry/views/insights/pages/useFilters';
-import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/utils';
+import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/traceUrl';
 import {profilesRouteWithQuery} from 'sentry/views/performance/transactionSummary/transactionProfiles/utils';
 
 interface ProfileEventsTableProps<F extends FieldType> {
@@ -61,33 +66,31 @@ export function ProfileEventsTable<F extends FieldType>(
       }
       return {
         ...location,
-        query: {
-          ...location.query,
-          sort: dir === 'asc' ? column : `-${column}`,
-        },
+        query: {...location.query, sort: dir === 'asc' ? column : `-${column}`},
       };
     },
     [location, props.sort]
   );
 
   return (
-    <GridEditable
+    <DataGrid
       isLoading={props.isLoading}
       error={props.error}
       data={props.data?.data ?? []}
-      columnOrder={props.columns.map(field => getColumnOrder<F>(field))}
-      columnSortBy={[props.sort]}
+      columnOrder={props.columns.map(field => getColumnOrder(field))}
       grid={{
-        renderHeadCell: renderTableHead<F>({
+        getColumnSort: getTableColumnSort<F>({
           currentSort: props.sort,
           generateSortLink,
           rightAlignedColumns: getRightAlignedColumns(props.columns),
           sortableColumns: props.sortableColumns,
         }),
-        renderBodyCell: renderTableBody(
-          props.data?.meta ?? ({fields: {}, units: {}} as EventsResults<F>['meta']),
-          {location, organization, projects, view: domainViewFilters?.view}
-        ),
+        renderBodyCell: renderTableBody(props.data?.meta ?? {fields: {}, units: {}}, {
+          location,
+          organization,
+          projects,
+          view: domainViewFilters?.view,
+        }),
       }}
     />
   );
@@ -129,9 +132,7 @@ interface ProfileEventsCellProps<F extends FieldType> {
   baggage: RenderBagger;
   column: GridColumnOrder<F>;
   columnIndex: number;
-  dataRow: {
-    [key: string]: any;
-  };
+  dataRow: Record<string, any>;
   meta: EventsResults<F>['meta'];
   rowIndex: number;
 }
@@ -151,7 +152,7 @@ function ProfileEventsCell<F extends FieldType>(props: ProfileEventsCellProps<F>
     }
 
     const flamegraphTarget = generateProfileFlamechartRoute({
-      orgSlug: props.baggage.organization.slug,
+      organization: props.baggage.organization,
       projectSlug: project.slug,
       profileId: value,
     });
@@ -202,12 +203,10 @@ function ProfileEventsCell<F extends FieldType>(props: ProfileEventsCellProps<F>
       <Container>
         <Link
           to={generateLinkToEventInTraceView({
-            projectSlug: project.slug,
             eventId: props.dataRow[key],
             traceSlug: props.dataRow.trace,
             timestamp: props.dataRow.timestamp,
             location: props.baggage.location,
-            transactionName: props.dataRow.transaction,
             organization: props.baggage.organization,
           })}
         >
@@ -248,9 +247,8 @@ function ProfileEventsCell<F extends FieldType>(props: ProfileEventsCellProps<F>
           <Link
             to={linkToSummary}
             onClick={() =>
-              trackAnalytics('profiling_views.go_to_transaction', {
+              trackAnalytics('profiling_views.landing.tab.transaction_click', {
                 organization: props.baggage.organization,
-                source: 'profiling.landing.transaction_table',
               })
             }
           >
@@ -300,7 +298,7 @@ function ProfileEventsCell<F extends FieldType>(props: ProfileEventsCellProps<F>
       );
     case 'duration': {
       // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-      const multiplier = columnUnit ? DURATION_UNITS[columnUnit as string] ?? 1 : 1;
+      const multiplier = columnUnit ? (DURATION_UNITS[columnUnit as string] ?? 1) : 1;
       return (
         <NumberContainer>
           <PerformanceDuration milliseconds={value * multiplier} abbreviation />
@@ -310,7 +308,7 @@ function ProfileEventsCell<F extends FieldType>(props: ProfileEventsCellProps<F>
     case 'date':
       return (
         <Container>
-          <DateTime date={value} year seconds timeZone />
+          <DateTime date={value} precision="second" year="always" showTimezone />
         </Container>
       );
     default:
@@ -322,7 +320,7 @@ function getProjectForRow<F extends FieldType>(
   baggage: ProfileEventsCellProps<F>['baggage'],
   dataRow: ProfileEventsCellProps<F>['dataRow']
 ) {
-  let project: Project | undefined = undefined;
+  let project: Project | undefined;
 
   if (defined(dataRow['project.id'])) {
     const projectId = dataRow['project.id'].toString();
@@ -385,41 +383,17 @@ const RIGHT_ALIGNED_FIELDS = new Set<FieldType>([
 
 // TODO: add all the columns here
 const COLUMN_ORDERS: Record<FieldType, GridColumnOrder<FieldType>> = {
-  id: {
-    key: 'id',
-    name: t('Profile ID'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'profile.id': {
-    key: 'profile.id',
-    name: t('Profile ID'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'profiler.id': {
-    key: 'profiler.id',
-    name: t('Profiler ID'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'thread.id': {
-    key: 'thread.id',
-    name: t('Thread ID'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  transaction: {
-    key: 'transaction',
-    name: t('Transaction'),
-    width: COL_WIDTH_UNDEFINED,
-  },
+  id: {key: 'id', name: t('Profile ID'), width: COL_WIDTH_UNDEFINED},
+  'profile.id': {key: 'profile.id', name: t('Profile ID'), width: COL_WIDTH_UNDEFINED},
+  'profiler.id': {key: 'profiler.id', name: t('Profiler ID'), width: COL_WIDTH_UNDEFINED},
+  'thread.id': {key: 'thread.id', name: t('Thread ID'), width: COL_WIDTH_UNDEFINED},
+  transaction: {key: 'transaction', name: t('Transaction'), width: COL_WIDTH_UNDEFINED},
   'transaction.duration': {
     key: 'transaction.duration',
     name: t('Duration'),
     width: COL_WIDTH_UNDEFINED,
   },
-  trace: {
-    key: 'trace',
-    name: t('Trace ID'),
-    width: COL_WIDTH_UNDEFINED,
-  },
+  trace: {key: 'trace', name: t('Trace ID'), width: COL_WIDTH_UNDEFINED},
   'trace.transaction': {
     key: 'trace.transaction',
     name: t('Transaction ID'),
@@ -440,36 +414,12 @@ const COLUMN_ORDERS: Record<FieldType, GridColumnOrder<FieldType>> = {
     name: t('Duration'),
     width: COL_WIDTH_UNDEFINED,
   },
-  project: {
-    key: 'project',
-    name: t('Project'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'project.id': {
-    key: 'project.id',
-    name: t('Project'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'project.name': {
-    key: 'project.name',
-    name: t('Project'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  environment: {
-    key: 'environment',
-    name: t('Environment'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  timestamp: {
-    key: 'timestamp',
-    name: t('Timestamp'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  release: {
-    key: 'release',
-    name: t('Release'),
-    width: COL_WIDTH_UNDEFINED,
-  },
+  project: {key: 'project', name: t('Project'), width: COL_WIDTH_UNDEFINED},
+  'project.id': {key: 'project.id', name: t('Project'), width: COL_WIDTH_UNDEFINED},
+  'project.name': {key: 'project.name', name: t('Project'), width: COL_WIDTH_UNDEFINED},
+  environment: {key: 'environment', name: t('Environment'), width: COL_WIDTH_UNDEFINED},
+  timestamp: {key: 'timestamp', name: t('Timestamp'), width: COL_WIDTH_UNDEFINED},
+  release: {key: 'release', name: t('Release'), width: COL_WIDTH_UNDEFINED},
   'platform.name': {
     key: 'platform.name',
     name: t('Platform'),
@@ -500,56 +450,16 @@ const COLUMN_ORDERS: Record<FieldType, GridColumnOrder<FieldType>> = {
     name: t('Device Model'),
     width: COL_WIDTH_UNDEFINED,
   },
-  'os.build': {
-    key: 'os.build',
-    name: t('OS Build'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'os.name': {
-    key: 'os.name',
-    name: t('OS Name'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'os.version': {
-    key: 'os.version',
-    name: t('OS Version'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'last_seen()': {
-    key: 'last_seen()',
-    name: t('Last Seen'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'p50()': {
-    key: 'p50()',
-    name: t('P50()'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'p75()': {
-    key: 'p75()',
-    name: t('P75()'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'p95()': {
-    key: 'p95()',
-    name: t('P95()'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'p99()': {
-    key: 'p99()',
-    name: t('P99()'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'count()': {
-    key: 'count()',
-    name: t('Count()'),
-    width: COL_WIDTH_UNDEFINED,
-  },
-  'user_misery()': {
-    key: 'user_misery()',
-    name: t('User Misery'),
-    width: 110,
-  },
+  'os.build': {key: 'os.build', name: t('OS Build'), width: COL_WIDTH_UNDEFINED},
+  'os.name': {key: 'os.name', name: t('OS Name'), width: COL_WIDTH_UNDEFINED},
+  'os.version': {key: 'os.version', name: t('OS Version'), width: COL_WIDTH_UNDEFINED},
+  'last_seen()': {key: 'last_seen()', name: t('Last Seen'), width: COL_WIDTH_UNDEFINED},
+  'p50()': {key: 'p50()', name: t('P50()'), width: COL_WIDTH_UNDEFINED},
+  'p75()': {key: 'p75()', name: t('P75()'), width: COL_WIDTH_UNDEFINED},
+  'p95()': {key: 'p95()', name: t('P95()'), width: COL_WIDTH_UNDEFINED},
+  'p99()': {key: 'p99()', name: t('P99()'), width: COL_WIDTH_UNDEFINED},
+  'count()': {key: 'count()', name: t('Count()'), width: COL_WIDTH_UNDEFINED},
+  'user_misery()': {key: 'user_misery()', name: t('User Misery'), width: 110},
 };
 
 function getColumnOrder<F extends FieldType>(field: F): GridColumnOrder<F> {
@@ -559,11 +469,7 @@ function getColumnOrder<F extends FieldType>(field: F): GridColumnOrder<F> {
     return COLUMN_ORDERS[field as string] as GridColumnOrder<F>;
   }
 
-  return {
-    key: field,
-    name: field,
-    width: COL_WIDTH_UNDEFINED,
-  };
+  return {key: field, name: field, width: COL_WIDTH_UNDEFINED};
 }
 
 function getRightAlignedColumns<F extends FieldType>(columns: readonly F[]): Set<F> {

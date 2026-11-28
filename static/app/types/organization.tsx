@@ -1,3 +1,4 @@
+import type {AutofixStoppingPoint} from 'sentry/components/events/autofix/types';
 import type {AggregationOutputType} from 'sentry/utils/discover/fields';
 import type {
   DatasetSource,
@@ -5,13 +6,15 @@ import type {
   SavedQueryDatasets,
 } from 'sentry/utils/discover/types';
 import type {WidgetType} from 'sentry/views/dashboards/types';
+import type {ReadableSavedQuery} from 'sentry/views/explore/hooks/useGetSavedQueries';
 
 import type {Actor, Avatar, ObjectStatus, Scope} from './core';
-import type {OrgExperiments} from './experiments';
 import type {ExternalTeam} from './integrations';
 import type {OnboardingTaskStatus} from './onboarding';
 import type {Project} from './project';
 import type {Relay} from './relay';
+import type {BaseRole, OrgRole, TeamRole} from './roles';
+import type {CodeReviewTrigger} from './seer';
 import type {User} from './user';
 
 /**
@@ -19,29 +22,17 @@ import type {User} from './user';
  */
 export interface OrganizationSummary {
   avatar: Avatar;
-  codecovAccess: boolean;
   dateCreated: string;
-  features: string[];
-  githubNudgeInvite: boolean;
-  githubOpenPRBot: boolean;
-  githubPRBot: boolean;
   hideAiFeatures: boolean;
   id: string;
   isEarlyAdopter: boolean;
   issueAlertsThreadFlag: boolean;
-  links: {
-    organizationUrl: string;
-    regionUrl: string;
-  };
+  links: {organizationUrl: string; regionUrl: string};
   metricAlertsThreadFlag: boolean;
   name: string;
   require2FA: boolean;
   slug: string;
-  status: {
-    id: ObjectStatus;
-    name: string;
-  };
-  uptimeAutodetection?: boolean;
+  status: {id: ObjectStatus; name: string};
 }
 
 /**
@@ -57,16 +48,22 @@ export interface Organization extends OrganizationSummary {
   allowSharedIssues: boolean;
   allowSuperuserAccess: boolean;
   attachmentsRole: string;
+  autoEnableCodeReview: boolean;
+  autoOpenPrs: boolean;
   /** @deprecated use orgRoleList instead. */
   availableRoles: Array<{id: string; name: string}>;
   dataScrubber: boolean;
   dataScrubberDefaults: boolean;
   debugFilesRole: string;
+  defaultAutomatedRunStoppingPoint: AutofixStoppingPoint;
+  defaultCodeReviewTriggers: CodeReviewTrigger[];
+  defaultCodingAgent: string | null;
+  defaultCodingAgentIntegrationId: string | number | null;
   defaultRole: string;
   enhancedPrivacy: boolean;
   eventsMemberAdmin: boolean;
-  experiments: Partial<OrgExperiments>;
-  genAIConsent: boolean;
+  features: string[];
+  hasGranularReplayPermissions: boolean;
   isDefault: boolean;
   isDynamicallySampled: boolean;
   onboardingTasks: OnboardingTaskStatus[];
@@ -84,6 +81,7 @@ export interface Organization extends OrganizationSummary {
     projectLimit: number | null;
   };
   relayPiiConfig: string | null;
+  replayAccessMembers: number[];
   requiresSso: boolean;
   safeFields: string[];
   samplingMode: 'organization' | 'project';
@@ -94,26 +92,33 @@ export interface Organization extends OrganizationSummary {
   streamlineOnly: boolean | null;
   targetSampleRate: number;
   teamRoleList: TeamRole[];
-  trustedRelays: Relay[];
+  consoleSdkInviteQuota?: number;
+  dashboardsAsyncQueueParallelLimit?: number;
+  defaultAutofixAutomationTuning?:
+    | 'off'
+    | 'super_low'
+    | 'low'
+    | 'medium'
+    | 'high'
+    | 'always'
+    | null;
+  defaultSeerScannerAutomation?: boolean;
   desiredSampleRate?: number | null;
-  effectiveSampleRate?: number | null;
-  extraOptions?: {
-    traces: {
-      checkSpanExtractionDate: boolean;
-      spansExtractionDate: number;
-    };
-  };
+  enableSeerCoding?: boolean;
+  enabledConsolePlatforms?: string[];
+  experiments?: Record<string, string>;
+  ingestThroughTrustedRelaysOnly?: 'enabled' | 'disabled';
   orgRole?: string;
   planSampleRate?: number | null;
+  relayDsnEndpoint?: string | null;
+  trustedRelays?: Relay[];
 }
 
 export interface Team {
   access: Scope[];
   avatar: Avatar;
   externalTeams: ExternalTeam[];
-  flags: {
-    'idp:provisioned': boolean;
-  };
+  flags: {'idp:provisioned': boolean};
   hasAccess: boolean;
   id: string;
   isMember: boolean;
@@ -128,25 +133,7 @@ export interface DetailedTeam extends Team {
   projects: Project[];
 }
 
-export interface BaseRole {
-  desc: string;
-  id: string;
-  name: string;
-  isAllowed?: boolean;
-  isRetired?: boolean;
-  isTeamRolesAllowed?: boolean;
-}
-export interface OrgRole extends BaseRole {
-  minimumTeamRole: string;
-  isGlobal?: boolean;
-  /**
-   * @deprecated use isGlobal
-   */
-  is_global?: boolean;
-}
-export interface TeamRole extends BaseRole {
-  isMinimumRoleFor: string;
-}
+export type {BaseRole, OrgRole, TeamRole};
 
 /**
  * Returned from /organizations/org/users/
@@ -165,7 +152,6 @@ export interface Member {
   };
   id: string;
   inviteStatus: 'approved' | 'requested_to_be_invited' | 'requested_to_join';
-  invite_link: string | null;
   inviterName: string | null;
   isOnlyOwner: boolean;
   name: string;
@@ -185,10 +171,7 @@ export interface Member {
   teamRoleList: TeamRole[];
 
   // TODO: Move to global store
-  teamRoles: Array<{
-    role: string | null;
-    teamSlug: string;
-  }>;
+  teamRoles: Array<{role: string | null; teamSlug: string}>;
   /**
    * @deprecated use teamRoles
    */
@@ -220,13 +203,11 @@ export interface MissingMember {
 }
 
 /**
- * Minimal organization shape used on shared issue views.
+ * Minimal organization shape from SharedProjectSerializer.
+ * Backend provides {slug, name}. Features is added client-side
+ * for compatibility with OrganizationContext.
  */
-export type SharedViewOrganization = {
-  slug: string;
-  features?: string[];
-  id?: string;
-};
+export type SharedViewOrganization = {slug: string; features?: string[]; name?: string};
 
 export type AuditLog = {
   actor: User;
@@ -244,11 +225,7 @@ export type AccessRequest = {
   id: string;
   member: Member;
   team: Team;
-  requester?: Partial<{
-    email: string;
-    name: string;
-    username: string;
-  }>;
+  requester?: Partial<{email: string; name: string; username: string}>;
 };
 
 /**
@@ -267,8 +244,10 @@ export interface NewQuery {
   end?: string | Date;
   environment?: readonly string[];
   expired?: boolean;
+  exploreQuery?: Partial<ReadableSavedQuery>;
   id?: string;
   interval?: string;
+  multiSort?: boolean;
   orderby?: string | string[];
   projects?: readonly number[];
   query?: string;
@@ -288,24 +267,22 @@ export interface SavedQuery extends NewQuery {
   id: string;
 }
 
-export type SavedQueryState = {
-  hasError: boolean;
-  isLoading: boolean;
-  savedQueries: SavedQuery[];
-};
-
 export type Confidence = 'high' | 'low' | null;
 
 export type EventsStatsData = Array<
   [number, Array<{count: number; comparisonCount?: number}>]
 >;
 
-export type ConfidenceStatsData = Array<[number, Array<{count: Confidence}>]>;
+type ConfidenceStatsData = Array<[number, Array<{count: Confidence}>]>;
+
+type AccuracyStatsItem<T> = {timestamp: number; value: T};
+
+type AccuracyStats<T> = Array<AccuracyStatsItem<T>>;
 
 // API response for a single Discover timeseries
 export type EventsStats = {
   data: EventsStatsData;
-  confidence?: ConfidenceStatsData;
+  confidence?: ConfidenceStatsData; // deprecated
   end?: number;
   isExtrapolatedData?: boolean;
   isMetricsData?: boolean;
@@ -315,6 +292,13 @@ export type EventsStats = {
     isMetricsData: boolean;
     tips: {columns?: string; query?: string};
     units: Record<string, string | null>;
+    accuracy?: {
+      confidence?: AccuracyStats<Confidence>;
+      sampleCount?: AccuracyStats<number>;
+      // 0 sample count can result in null sampling rate
+      samplingRate?: AccuracyStats<number | null>;
+    };
+    dataScanned?: 'full' | 'partial';
     dataset?: string;
     datasetReason?: string;
     discoverSplitDecision?: WidgetType;
@@ -326,29 +310,17 @@ export type EventsStats = {
 };
 
 // API response for a top N Discover series or a multi-axis Discover series
-export type MultiSeriesEventsStats = {
-  [groupOrSeriesName: string]: EventsStats;
-};
+export type MultiSeriesEventsStats = Record<string, EventsStats>;
 
 // API response for a grouped top N Discover series
-export type GroupedMultiSeriesEventsStats = {
-  [groupName: string]: {
-    [seriesName: string]: EventsStats | number;
-    order: number;
-  };
-};
+export type GroupedMultiSeriesEventsStats = Record<
+  string,
+  {[seriesName: string]: EventsStats | number; order: number}
+>;
 
 export type EventsStatsSeries<F extends string> = {
-  data: Array<{
-    axis: F;
-    values: number[];
-    label?: string;
-  }>;
-  meta: {
-    dataset: string;
-    end: number;
-    start: number;
-  };
+  data: Array<{axis: F; values: number[]; label?: string}>;
+  meta: {dataset: string; end: number; start: number};
   timestamps: number[];
 };
 
@@ -383,5 +355,6 @@ export enum SessionStatus {
   HEALTHY = 'healthy',
   ABNORMAL = 'abnormal',
   ERRORED = 'errored',
+  UNHANDLED = 'unhandled',
   CRASHED = 'crashed',
 }

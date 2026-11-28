@@ -7,16 +7,16 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import Endpoint, region_silo_endpoint
+from sentry.api.base import Endpoint, internal_cell_silo_endpoint
 from sentry.api.permissions import SuperuserOrStaffFeatureFlaggedPermission
 from sentry.models.project import Project
 from sentry.models.projectkey import ProjectKey
 from sentry.relay import projectconfig_cache
-from sentry.relay.config import ProjectConfig, get_project_config
+from sentry.relay.config import get_project_config
 from sentry.tasks.relay import schedule_invalidate_project_config
 
 
-@region_silo_endpoint
+@internal_cell_silo_endpoint
 class AdminRelayProjectConfigsEndpoint(Endpoint):
     owner = ApiOwner.OWNERS_INGEST
     publish_status = {
@@ -57,7 +57,7 @@ class AdminRelayProjectConfigsEndpoint(Endpoint):
 
         project_keys = self._get_project_keys(project, supplied_project_key)
 
-        configs: MutableMapping[str, MutableMapping[str, Any] | ProjectConfig | None] = {}
+        configs: MutableMapping[str, MutableMapping[str, Any] | None] = {}
         uncached_keys = []
         for project_key in project_keys:
             if isinstance(project_key, ProjectKey) and project_key.public_key is not None:
@@ -80,6 +80,7 @@ class AdminRelayProjectConfigsEndpoint(Endpoint):
 
             for key, config in generated_configs.items():
                 configs[key] = config
+            projectconfig_cache.backend.set_many(configs)
 
         return Response({"configs": configs}, status=200)
 

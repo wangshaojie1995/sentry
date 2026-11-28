@@ -1,7 +1,7 @@
-import {getContextKeys} from 'sentry/components/events/contexts/utils';
+import {getContextKeys} from 'sentry/components/events/contexts/dataUtils';
 import {t} from 'sentry/locale';
 import type {KeyValueListData} from 'sentry/types/group';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 
 enum UserContextKeys {
   ID = 'id',
@@ -30,7 +30,7 @@ enum UserContextGeoKeys {
   REGION = 'region',
 }
 
-const EMAIL_REGEX = /[^@]+@[^\.]+\..+/;
+export const EMAIL_REGEX = /[^@]+@[^.]+\..+/;
 
 function formatGeo(geoData: UserContext['geo'] = {}): string | undefined {
   if (!geoData) {
@@ -55,7 +55,7 @@ function formatGeo(geoData: UserContext['geo'] = {}): string | undefined {
     );
   }
 
-  return geoStringArray.join(', ');
+  return geoStringArray.length > 0 ? geoStringArray.join(', ') : undefined;
 }
 
 export function getUserContextData({
@@ -70,29 +70,13 @@ export function getUserContextData({
       .map(ctxKey => {
         switch (ctxKey) {
           case UserContextKeys.NAME:
-            return {
-              key: ctxKey,
-              subject: t('Name'),
-              value: data.name,
-            };
+            return {key: ctxKey, subject: t('Name'), value: data.name};
           case UserContextKeys.USERNAME:
-            return {
-              key: ctxKey,
-              subject: t('Username'),
-              value: data.username,
-            };
+            return {key: ctxKey, subject: t('Username'), value: data.username};
           case UserContextKeys.ID:
-            return {
-              key: ctxKey,
-              subject: t('ID'),
-              value: data.id,
-            };
+            return {key: ctxKey, subject: t('ID'), value: data.id};
           case UserContextKeys.IP_ADDRESS:
-            return {
-              key: ctxKey,
-              subject: t('IP Address'),
-              value: data.ip_address,
-            };
+            return {key: ctxKey, subject: t('IP Address'), value: data.ip_address};
           case UserContextKeys.EMAIL:
             return {
               key: ctxKey,
@@ -106,22 +90,19 @@ export function getUserContextData({
               },
             };
           case UserContextKeys.GEO:
-            return {
-              key: ctxKey,
-              subject: t('Geography'),
-              value: formatGeo(data.geo),
-            };
+            return {key: ctxKey, subject: t('Geography'), value: formatGeo(data.geo)};
           default:
             return {
               key: ctxKey,
-              subject: ctxKey,
+              subject: `data.${ctxKey}`,
               value: data[ctxKey],
               meta: meta?.[ctxKey]?.[''],
             };
         }
       })
-      // Since user context is generated separately from the rest, it has all known keys with those
-      // unset appearing as `null`. We want to omit those unless they have annotations.
-      .filter(item => defined(item.value) || defined(meta?.[item.key]))
+      // User context includes all known keys even when unset (`null`). Omit those unless the
+      // field has a root-level meta annotation (the `['']` key), which indicates scrubbing or
+      // validation applied directly to this field — not to nested sub-fields (e.g. geo.city).
+      .filter(item => defined(item.value) || defined(meta?.[item.key]?.['']))
   );
 }

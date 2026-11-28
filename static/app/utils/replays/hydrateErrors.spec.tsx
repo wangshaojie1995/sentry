@@ -1,7 +1,7 @@
 import {RawReplayErrorFixture} from 'sentry-fixture/replay/error';
 import {ReplayRecordFixture} from 'sentry-fixture/replayRecord';
 
-import hydrateErrors from 'sentry/utils/replays/hydrateErrors';
+import {hydrateErrors} from './hydrateErrors';
 
 const ONE_DAY_MS = 60 * 60 * 24 * 1000;
 
@@ -25,6 +25,7 @@ describe('hydrateErrors', () => {
             groupShortId: 'JS-374',
             label: '',
             labels: [],
+            level: 'Error',
             projectSlug: 'javascript',
           },
           message: 'A Redirect with :orgId param on customer domain',
@@ -41,6 +42,7 @@ describe('hydrateErrors', () => {
             groupShortId: 'JS-374',
             label: '',
             labels: [],
+            level: 'Error',
             projectSlug: 'javascript',
           },
           message: 'A Redirect with :orgId param on customer domain',
@@ -57,6 +59,7 @@ describe('hydrateErrors', () => {
             groupShortId: 'JS-374',
             label: '',
             labels: [],
+            level: 'Error',
             projectSlug: 'javascript',
           },
           message: 'A Redirect with :orgId param on customer domain',

@@ -1,12 +1,19 @@
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, ClassVar, NotRequired, Self, TypedDict
 
 from sentry.models.grouphash import GroupHash
-from sentry.utils.json import apply_key_filter
 
 logger = logging.getLogger(__name__)
+
+
+class GroupingVersion(StrEnum):
+    """Model version for similarity grouping."""
+
+    V1 = "v1"
+    V2_1 = "v2.1"
 
 
 class IncompleteSeerDataError(Exception):
@@ -31,7 +38,10 @@ class SimilarIssuesEmbeddingsRequest(TypedDict):
     read_only: NotRequired[bool]
     event_id: NotRequired[str]
     referrer: NotRequired[str]
-    use_reranking: NotRequired[bool]
+    model: NotRequired[GroupingVersion]  # Send explicitly; Seer's default may differ during deploys
+    training_mode: NotRequired[bool]  # Populate embeddings without returning grouping suggestions
+    platform: NotRequired[str]
+    skip_fallback: NotRequired[bool]
 
 
 class RawSeerSimilarIssueData(TypedDict):
@@ -42,6 +52,7 @@ class RawSeerSimilarIssueData(TypedDict):
 
 class SimilarIssuesEmbeddingsResponse(TypedDict):
     responses: list[RawSeerSimilarIssueData]
+    model_used: NotRequired[str]
 
 
 # Like the data that comes back from seer, but guaranteed to have an existing parent hash
@@ -59,7 +70,7 @@ class SeerSimilarIssueData:
         "should_group",
         "parent_hash",
     }
-    optional_incoming_keys: ClassVar = {}
+    optional_incoming_keys: ClassVar[set[str]] = set()
     expected_incoming_keys: ClassVar = {*required_incoming_keys, *optional_incoming_keys}
 
     @classmethod
@@ -77,9 +88,9 @@ class SeerSimilarIssueData:
         """
 
         # Filter out any data we're not expecting, and then make sure what's left isn't missing anything
-        raw_similar_issue_data = apply_key_filter(
-            raw_similar_issue_data, keep_keys=cls.expected_incoming_keys
-        )
+        raw_similar_issue_data = {
+            k: v for k, v in raw_similar_issue_data.items() if k in cls.expected_incoming_keys
+        }
         missing_keys = cls.required_incoming_keys - raw_similar_issue_data.keys()
         if missing_keys:
             raise IncompleteSeerDataError(
@@ -94,15 +105,13 @@ class SeerSimilarIssueData:
                 project_id=project_id, hash=raw_similar_issue_data["parent_hash"]
             )
             .exclude(state=GroupHash.State.LOCKED_IN_MIGRATION)
-            .first()
+            .first()  # noqa: S035
         )
 
         if not parent_grouphash:
-            # TODO: Report back to seer that the hash has been deleted.
             raise SimilarHashNotFoundError("Similar hash suggested by Seer does not exist")
 
         if not parent_grouphash.group_id:
-            # TODO: Report back to seer that the hash has been deleted.
             raise SimilarHashMissingGroupError("Similar hash suggested by Seer missing group id")
 
         # TODO: The `Any` casting here isn't great, but Python currently has no way to

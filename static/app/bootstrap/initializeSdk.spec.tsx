@@ -7,6 +7,7 @@ import {
   initializeSdk,
   isEventWithFileUrl,
   isFilteredRequestErrorEvent,
+  isWalletProviderError,
 } from './initializeSdk';
 
 const ERROR_MAP: Record<number, string | undefined> = {
@@ -17,10 +18,7 @@ const ERROR_MAP: Record<number, string | undefined> = {
 
 describe('initializeSdk', () => {
   beforeAll(() => {
-    window.__initialData = {
-      ...window.__initialData,
-      customerDomain: null,
-    };
+    window.__initialData = {...window.__initialData, customerDomain: null};
   });
 
   // This is a regression test for Sentry incident inc-433
@@ -39,16 +37,66 @@ describe('initializeSdk', () => {
     });
 
     expect(Sentry.init).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tracePropagationTargets: expect.arrayContaining([/^\//]),
-      })
+      expect.objectContaining({tracePropagationTargets: expect.arrayContaining([/^\//])})
     );
+  });
+
+  it('drops unhandled rejections from crypto wallet extensions', () => {
+    initializeSdk({
+      ...window.__initialData,
+      apmSampling: 1,
+      sentryConfig: {allowUrls: [], dsn: '', release: '', tracePropagationTargets: []},
+    });
+
+    const beforeSend = jest.mocked(Sentry.init).mock.lastCall?.[0]?.beforeSend;
+    const event = {
+      type: undefined,
+      exception: {
+        values: [
+          {
+            type: 'UnhandledRejection',
+            value: 'Object captured as promise rejection with keys: code, message',
+          },
+        ],
+      },
+    };
+
+    expect(
+      beforeSend?.(event, {
+        originalException: {
+          code: 4900,
+          message: 'The provider is disconnected from all chains.',
+        },
+      })
+    ).toBeNull();
+  });
+});
+
+describe('isWalletProviderError', () => {
+  it.each([
+    {code: 4001, message: 'User rejected the request.'},
+    {code: 4900, message: 'The provider is disconnected from all chains.'},
+    {code: -32603, message: 'Internal JSON-RPC error.'},
+    {code: -32000, message: 'execution reverted', data: '0x'},
+  ])('recognizes provider error $code', error => {
+    expect(isWalletProviderError(error)).toBe(true);
+  });
+
+  it.each([
+    ['Error instances', Object.assign(new Error('Disconnected'), {code: 4900})],
+    ['HTTP status codes', {code: 404, message: 'Not Found'}],
+    ['string codes', {code: 'ECONNRESET', message: 'socket hang up'}],
+    ['objects without a message', {code: 4001}],
+    ['strings', 'User rejected the request.'],
+    ['undefined', undefined],
+  ])('rejects %s', (_, error) => {
+    expect(isWalletProviderError(error)).toBe(false);
   });
 });
 
 describe('isFilteredRequestErrorEvent', () => {
   const methods = ['GET', 'POST', 'PUT', 'DELETE'];
-  const stati = [200, 400, 401, 403, 404, 429];
+  const stati = [200, 400, 401, 402, 403, 404, 429];
 
   describe('matching error type, matching message', () => {
     for (const method of methods) {
@@ -128,8 +176,49 @@ describe('isFilteredRequestErrorEvent', () => {
     }
   });
 
+  describe('requests that never got a response', () => {
+    for (const method of [...methods, 'PATCH']) {
+      it(`recognizes ${method} RequestErrors without a status`, () => {
+        const event = {
+          exception: {values: [{type: 'RequestError', value: `${method} /assistant/`}]},
+        };
+
+        expect(isFilteredRequestErrorEvent(event)).toBeTruthy();
+      });
+    }
+
+    it('recognizes RequestErrors without a status as causes', () => {
+      const event = {
+        exception: {
+          values: [
+            {type: 'RequestError', value: 'GET /assistant/'},
+            {type: 'InsufficientTreatsError', value: 'Not enough treats!'},
+          ],
+        },
+      };
+
+      expect(isFilteredRequestErrorEvent(event)).toBeTruthy();
+    });
+
+    it('rejects RequestErrors with a non-numeric status', () => {
+      const event = {
+        exception: {values: [{type: 'RequestError', value: 'GET /assistant/ n/a'}]},
+      };
+
+      expect(isFilteredRequestErrorEvent(event)).toBeFalsy();
+    });
+
+    it('rejects other error types without a status', () => {
+      const event = {
+        exception: {values: [{type: 'InternalServerError', value: 'GET /assistant/'}]},
+      };
+
+      expect(isFilteredRequestErrorEvent(event)).toBeFalsy();
+    });
+  });
+
   describe('non-matching error type, non-matching message', () => {
-    it(`rejects other errors`, () => {
+    it('rejects other errors', () => {
       const event = {
         exception: {
           values: [{type: 'UncaughtSquirrelError', value: 'Squirrel was not caught'}],
@@ -139,7 +228,7 @@ describe('isFilteredRequestErrorEvent', () => {
       expect(isFilteredRequestErrorEvent(event)).toBeFalsy();
     });
 
-    it(`rejects other errors as causes`, () => {
+    it('rejects other errors as causes', () => {
       const event = {
         exception: {
           values: [
@@ -177,17 +266,13 @@ describe('isEventWithFileUrl', () => {
 describe('addEndpointTagToRequestError', () => {
   it('adds `endpoint` tag to events with matching message`', () => {
     const event = {
-      exception: {
-        values: [{type: 'RequestError', value: 'GET /dogs/are/great/ 500'}],
-      },
+      exception: {values: [{type: 'RequestError', value: 'GET /dogs/are/great/ 500'}]},
       tags: {},
     };
 
     addEndpointTagToRequestError(event);
 
-    expect(event.tags).toEqual({
-      endpoint: 'GET /dogs/are/great/',
-    });
+    expect(event.tags).toEqual({endpoint: 'GET /dogs/are/great/'});
   });
 
   it("doesn't add `endpoint` tag to events with non-matching message", () => {
@@ -198,12 +283,7 @@ describe('addEndpointTagToRequestError', () => {
     ];
 
     for (const msg of nonmatchingMessages) {
-      const event = {
-        exception: {
-          values: [{type: 'RequestError', value: msg}],
-        },
-        tags: {},
-      };
+      const event = {exception: {values: [{type: 'RequestError', value: msg}]}, tags: {}};
 
       addEndpointTagToRequestError(event);
 
@@ -212,9 +292,7 @@ describe('addEndpointTagToRequestError', () => {
   });
 
   it("doesn't add `endpoint` tag to events with no exception", () => {
-    const event = {
-      tags: {},
-    };
+    const event = {tags: {}};
 
     addEndpointTagToRequestError(event);
 

@@ -1,35 +1,89 @@
+import {useMemo} from 'react';
 import styled from '@emotion/styled';
+import {mergeProps} from '@react-aria/utils';
+import * as Sentry from '@sentry/react';
 
-import Feature from 'sentry/components/acl/feature';
-import {Button} from 'sentry/components/button';
-import {DropdownMenu, type MenuItemProps} from 'sentry/components/dropdownMenu';
+import {DropdownMenu, type MenuItemProps} from '@sentry/scraps/dropdownMenu';
+import {Container} from '@sentry/scraps/layout';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {toast} from '@sentry/scraps/toast';
+
+import {openSaveQueryModal} from 'sentry/actionCreators/modal';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import {t} from 'sentry/locale';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {dedupeArray} from 'sentry/utils/dedupeArray';
+import {defined} from 'sentry/utils/defined';
 import {parseFunction, prettifyParsedFunction} from 'sentry/utils/discover/fields';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import useProjects from 'sentry/utils/useProjects';
+import {valueIsEqual} from 'sentry/utils/object/valueIsEqual';
+import {encodeSort} from 'sentry/utils/queryString';
+import {useChartInterval} from 'sentry/utils/useChartInterval';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 import {Dataset} from 'sentry/views/alerts/rules/metric/types';
-import {
-  useExploreQuery,
-  useExploreVisualizes,
-} from 'sentry/views/explore/contexts/pageParamsContext';
+import {useAlwaysMatchesCaseDetails} from 'sentry/views/explore/caseInsensitivityDefault';
+import {ToolbarSection} from 'sentry/views/explore/components/toolbar/styles';
 import {useAddToDashboard} from 'sentry/views/explore/hooks/useAddToDashboard';
-import {useChartInterval} from 'sentry/views/explore/hooks/useChartInterval';
-import {ToolbarSection} from 'sentry/views/explore/toolbar/styles';
+import {useGetSavedQuery} from 'sentry/views/explore/hooks/useGetSavedQueries';
+import {useSpansSaveQuery} from 'sentry/views/explore/hooks/useSaveQuery';
+import {
+  useQueryParamsAggregateSortBys,
+  useQueryParamsCrossEvents,
+  useQueryParamsFields,
+  useQueryParamsGroupBys,
+  useQueryParamsHasTransformations,
+  useQueryParamsId,
+  useQueryParamsMode,
+  useQueryParamsQuery,
+  useQueryParamsSortBys,
+  useQueryParamsVisualizes,
+} from 'sentry/views/explore/queryParams/context';
+import {Mode} from 'sentry/views/explore/queryParams/mode';
+import {
+  isVisualizeFunction,
+  serializeVisualizes,
+} from 'sentry/views/explore/queryParams/visualize';
+import {TraceItemDataset} from 'sentry/views/explore/types';
+import {
+  hasConditionalAggregateFilter,
+  withReadableConditionalFilter,
+} from 'sentry/views/explore/utils/conditionalAggregate';
+import {isHeatMapAggregate} from 'sentry/views/explore/utils/heatMapAggregate';
+import {getSaveAsAlertMenuItem} from 'sentry/views/explore/utils/saveAsAlertMenuItem';
 import {getAlertsUrl} from 'sentry/views/insights/common/utils/getAlertsUrl';
 
 export function ToolbarSaveAs() {
   const {addToDashboard} = useAddToDashboard();
+  const {updateQuery, saveQuery} = useSpansSaveQuery();
   const organization = useOrganization();
 
   const {projects} = useProjects();
   const pageFilters = usePageFilters();
 
-  const query = useExploreQuery();
-  const visualizes = useExploreVisualizes();
-  const visualizeYAxes = visualizes.flatMap(v => v.yAxes);
+  const query = useQueryParamsQuery();
+  const groupBys = useQueryParamsGroupBys();
+  const visualizes = useQueryParamsVisualizes();
+  const hasTransformations = useQueryParamsHasTransformations();
+  const fields = useQueryParamsFields();
+  const sampleSortBys = useQueryParamsSortBys();
+  const aggregateSortBys = useQueryParamsAggregateSortBys();
+  const crossEvents = useQueryParamsCrossEvents();
+  const mode = useQueryParamsMode();
+  const id = useQueryParamsId();
+
+  const visualizeFunctions = useMemo(
+    () => visualizes.filter(isVisualizeFunction),
+    [visualizes]
+  );
+  const visualizeYAxes = useMemo(
+    () => dedupeArray(visualizeFunctions.map(v => v.yAxis)),
+    [visualizeFunctions]
+  );
+  const yAxes = visualizes.map(visualize => visualize.yAxis);
+  const {alert: alertCaseDetails, dashboard: dashboardCaseDetails} =
+    useAlwaysMatchesCaseDetails({query, yAxes, groupBys, mode});
+
+  const sortBys = mode === Mode.SAMPLES ? sampleSortBys : aggregateSortBys;
 
   const [interval] = useChartInterval();
 
@@ -38,57 +92,96 @@ export function ToolbarSaveAs() {
       ? projects[0]
       : projects.find(p => p.id === `${pageFilters.selection.projects[0]}`);
 
-  const alertsUrls = visualizeYAxes.map((yAxis, index) => ({
-    key: `${yAxis}-${index}`,
-    label: yAxis,
-    to: getAlertsUrl({
-      project,
-      query,
-      pageFilters: pageFilters.selection,
-      aggregate: yAxis,
-      orgSlug: organization.slug,
-      dataset: Dataset.EVENTS_ANALYTICS_PLATFORM,
-      interval,
-    }),
-    onAction: () => {
-      trackAnalytics('trace_explorer.save_as', {
-        save_type: 'alert',
-        ui_source: 'toolbar',
+  const {data: savedQuery, isLoading: isLoadingSavedQuery} = useGetSavedQuery(id);
+
+  const alertsUrls = visualizeYAxes.map((yAxis, index) => {
+    const func = parseFunction(withReadableConditionalFilter(yAxis));
+    const label = func ? prettifyParsedFunction(func) : yAxis;
+    return {
+      key: `${yAxis}-${index}`,
+      label,
+      // The monitor form has no way to express an `_if` filter and silently falls back
+      // to its default aggregate when given one, so don't offer a monitor that would
+      // not match the series.
+      disabled: hasConditionalAggregateFilter(yAxis) || isHeatMapAggregate(yAxis),
+      to: getAlertsUrl({
+        project,
+        query,
+        pageFilters: pageFilters.selection,
+        aggregate: yAxis,
         organization,
-      });
-    },
-  }));
+        dataset: Dataset.EVENTS_ANALYTICS_PLATFORM,
+        interval,
+      }),
+      onAction: () => {
+        trackAnalytics('trace_explorer.save_as', {
+          save_type: 'alert',
+          ui_source: 'toolbar',
+          organization,
+        });
+      },
+    };
+  });
 
   const items: MenuItemProps[] = [];
 
-  if (organization.features.includes('alerts-eap')) {
+  // Explicitly check for false to account for loading state
+  if (defined(id) && savedQuery?.isPrebuilt === false) {
     items.push({
-      key: 'create-alert',
-      label: t('An Alert for'),
-      children: alertsUrls ?? [],
-      disabled: !alertsUrls || alertsUrls.length === 0,
-      isSubmenu: true,
+      key: 'update-query',
+      textValue: t('Existing Query'),
+      label: <span>{t('Existing Query')}</span>,
+      onAction: async () => {
+        try {
+          toast.loading(t('Updating query...'));
+          await updateQuery();
+          toast.success(t('Query updated successfully'));
+          trackAnalytics('trace_explorer.save_as', {
+            save_type: 'update_query',
+            ui_source: 'toolbar',
+            organization,
+          });
+        } catch (error) {
+          toast.error(t('Failed to update query'));
+          Sentry.captureException(error);
+        }
+      },
     });
   }
-
-  if (organization.features.includes('dashboards-eap')) {
-    const disableAddToDashboard = !organization.features.includes('dashboards-edit');
-
-    const chartOptions = visualizes.map((chart, index) => {
-      const dedupedYAxes = dedupeArray(chart.yAxes);
-      const formattedYAxes = dedupedYAxes.map(yaxis => {
-        const func = parseFunction(yaxis);
-        return func ? prettifyParsedFunction(func) : undefined;
+  items.push({
+    key: 'save-query',
+    label: <span>{t('New Query')}</span>,
+    textValue: t('New Query'),
+    onAction: () => {
+      trackAnalytics('trace_explorer.save_query_modal', {
+        action: 'open',
+        save_type: 'save_new_query',
+        ui_source: 'toolbar',
+        organization,
       });
+      openSaveQueryModal({
+        organization,
+        saveQuery,
+        source: 'toolbar',
+        traceItemDataset: TraceItemDataset.SPANS,
+      });
+    },
+  });
+
+  items.push({
+    ...getSaveAsAlertMenuItem({alertsUrls, submenu: true, disabled: hasTransformations}),
+    details: alertCaseDetails,
+  });
+
+  const chartOptions = useMemo(() => {
+    return visualizes.map((visualize, index) => {
+      const func = parseFunction(withReadableConditionalFilter(visualize.yAxis));
 
       return {
-        key: chart.label,
-        label: t('%s - %s', chart.label, formattedYAxes.filter(Boolean).join(', ')),
+        key: String(index),
+        label: func ? prettifyParsedFunction(func) : visualize.yAxis,
+        disabled: isHeatMapAggregate(visualize.yAxis),
         onAction: () => {
-          if (disableAddToDashboard) {
-            return undefined;
-          }
-
           trackAnalytics('trace_explorer.save_as', {
             save_type: 'dashboard',
             ui_source: 'toolbar',
@@ -98,67 +191,104 @@ export function ToolbarSaveAs() {
         },
       };
     });
-    items.push({
-      key: 'add-to-dashboard',
-      textValue: t('A Dashboard widget'),
-      isSubmenu: chartOptions.length > 1 ? true : false,
-      label: (
-        <Feature
-          hookName="feature-disabled:dashboards-edit"
-          features="organizations:dashboards-edit"
-          renderDisabled={() => <DisabledText>{t('A Dashboard widget')}</DisabledText>}
-        >
-          {t('A Dashboard widget')}
-        </Feature>
-      ),
-      disabled: disableAddToDashboard,
-      children: chartOptions.length > 1 ? chartOptions : undefined,
-      onAction: () => {
-        if (disableAddToDashboard || chartOptions.length > 1) {
-          return undefined;
-        }
+  }, [addToDashboard, organization, visualizes]);
 
-        trackAnalytics('trace_explorer.save_as', {
-          save_type: 'dashboard',
-          ui_source: 'toolbar',
-          organization,
-        });
-        return addToDashboard(0);
-      },
-    });
-  }
+  items.push({
+    key: 'add-to-dashboard',
+    textValue: t('Dashboard widget'),
+    details: dashboardCaseDetails,
+    submenu: chartOptions.length > 1 ? true : false,
+    disabled: chartOptions.length === 1 && chartOptions[0]!.disabled,
+    label: t('Dashboard widget'),
+    children: chartOptions.length > 1 ? chartOptions : undefined,
+    onAction: () => {
+      if (chartOptions.length > 1) {
+        return;
+      }
+
+      trackAnalytics('trace_explorer.save_as', {
+        save_type: 'dashboard',
+        ui_source: 'toolbar',
+        organization,
+      });
+      return addToDashboard(0);
+    },
+  });
+
+  const shouldHighlightSaveButton = useMemo(() => {
+    if (isLoadingSavedQuery || !savedQuery || savedQuery.isPrebuilt) {
+      return false;
+    }
+    // The non comparison trace explorer view only supports a single query
+    const singleQuery = savedQuery?.query[0];
+    const locationSortByString = sortBys[0] ? encodeSort(sortBys[0]) : undefined;
+
+    // Compares editable fields from saved query with location params to check for changes
+    const hasChangesArray = [
+      !valueIsEqual(query, singleQuery?.query),
+      !valueIsEqual(
+        groupBys,
+        (singleQuery?.groupby?.length ?? 0) === 0 ? [''] : singleQuery?.groupby
+      ),
+      !valueIsEqual(locationSortByString, singleQuery?.orderby),
+      !valueIsEqual(fields, singleQuery?.fields),
+      !valueIsEqual(serializeVisualizes(visualizes), singleQuery?.visualize, true),
+      !valueIsEqual(savedQuery.crossEvents ?? [], crossEvents ?? [], true),
+      !valueIsEqual(savedQuery.projects, pageFilters.selection.projects),
+      !valueIsEqual(savedQuery.environment, pageFilters.selection.environments),
+      (defined(savedQuery.start) ? new Date(savedQuery.start).getTime() : null) !==
+        (pageFilters.selection.datetime.start
+          ? new Date(pageFilters.selection.datetime.start).getTime()
+          : null),
+      (defined(savedQuery.end) ? new Date(savedQuery.end).getTime() : null) !==
+        (pageFilters.selection.datetime.end
+          ? new Date(pageFilters.selection.datetime.end).getTime()
+          : null),
+      (savedQuery.statsPeriod ?? null) !== pageFilters.selection.datetime.period,
+    ];
+    return hasChangesArray.some(Boolean);
+  }, [
+    isLoadingSavedQuery,
+    savedQuery,
+    query,
+    groupBys,
+    sortBys,
+    fields,
+    visualizes,
+    crossEvents,
+    pageFilters.selection.datetime.start,
+    pageFilters.selection.datetime.end,
+    pageFilters.selection.datetime.period,
+    pageFilters.selection.projects,
+    pageFilters.selection.environments,
+  ]);
 
   if (items.length === 0) {
     return null;
   }
 
   return (
-    <ToolbarSection data-test-id="section-save-as">
-      <DropdownMenu
-        items={items}
-        trigger={triggerProps => (
-          <SaveAsButton
-            {...triggerProps}
-            aria-label={t('Save as')}
-            onClick={e => {
-              e.stopPropagation();
-              e.preventDefault();
-
-              triggerProps.onClick?.(e);
-            }}
-          >
-            {`${t('Save as')}\u2026`}
-          </SaveAsButton>
-        )}
-      />
-    </ToolbarSection>
+    <DropdownMenu
+      items={items}
+      trigger={triggerProps => (
+        <Container width={{zero: '100%', sm: 'auto'}}>
+          {containerProps => (
+            <OverlayTrigger.Button
+              {...mergeProps(triggerProps, containerProps)}
+              showChevron={false}
+              variant="primary"
+              aria-label={t('Save as')}
+            >
+              {shouldHighlightSaveButton ? t('Save') : t('Save as')}
+            </OverlayTrigger.Button>
+          )}
+        </Container>
+      )}
+    />
   );
 }
 
-const DisabledText = styled('span')`
-  color: ${p => p.theme.disabled};
-`;
-
-const SaveAsButton = styled(Button)`
-  width: 100%;
+export const SaveStyledToolbarSection = styled(ToolbarSection)`
+  border-top: 1px solid ${p => p.theme.tokens.border.primary};
+  padding-top: ${p => p.theme.space['2xl']};
 `;

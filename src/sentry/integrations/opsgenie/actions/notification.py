@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import logging
-from typing import cast
+from collections.abc import Generator, Sequence
+from typing import Any
 
 import sentry_sdk
 
-from sentry.integrations.opsgenie.actions import OpsgenieNotifyTeamForm
-from sentry.integrations.opsgenie.client import OPSGENIE_DEFAULT_PRIORITY, OpsgeniePriority
+from sentry.integrations.opsgenie.client import (
+    OPSGENIE_DEFAULT_PRIORITY,
+    OpsgenieClient,
+)
 from sentry.integrations.opsgenie.utils import get_team
 from sentry.integrations.services.integration import integration_service
+from sentry.integrations.types import IntegrationProviderSlug
+from sentry.notifications.types import RuleFuture
 from sentry.rules.actions import IntegrationEventAction
+from sentry.rules.base import CallbackFuture
+from sentry.services.eventstore.models import GroupEvent
 from sentry.shared_integrations.exceptions import ApiError
 
 logger = logging.getLogger("sentry.integrations.opsgenie")
@@ -17,15 +24,14 @@ logger = logging.getLogger("sentry.integrations.opsgenie")
 
 class OpsgenieNotifyTeamAction(IntegrationEventAction):
     id = "sentry.integrations.opsgenie.notify_action.OpsgenieNotifyTeamAction"
-    form_cls = OpsgenieNotifyTeamForm
     label = (
         "Send a notification to Opsgenie account {account} and team {team} with {priority} priority"
     )
     prompt = "Send an Opsgenie notification"
-    provider = "opsgenie"
+    provider = IntegrationProviderSlug.OPSGENIE.value
     integration_key = "account"
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.form_fields = {
             "account": {
@@ -39,44 +45,48 @@ class OpsgenieNotifyTeamAction(IntegrationEventAction):
             },
         }
 
-    def after(self, event, notification_uuid: str | None = None):
+    def after(
+        self, event: GroupEvent, notification_uuid: str | None = None
+    ) -> Generator[CallbackFuture]:
         integration = self.get_integration()
         if not integration:
-            logger.error("Integration removed, but the rule still refers to it")
+            logger.warning("Integration removed, but the rule still refers to it")
             return
 
         org_integration = self.get_organization_integration()
         if not org_integration:
-            logger.error("No associated org integration.")
+            logger.warning("No associated org integration.")
             return
 
         team = get_team(self.get_option("team"), org_integration)
 
-        priority = cast(
-            OpsgeniePriority, self.get_option("priority", default=OPSGENIE_DEFAULT_PRIORITY)
-        )
+        priority = self.get_option("priority", default=OPSGENIE_DEFAULT_PRIORITY)
 
         if not team:
-            logger.error(
+            logger.warning(
                 "The Opsgenie team no longer exists, or the team does not belong to the selected account."
             )
             return
 
-        def send_notification(event, futures):
+        def send_notification(event: GroupEvent, futures: Sequence[RuleFuture]) -> None:
             installation = integration.get_installation(self.project.organization_id)
             try:
-                client = installation.get_keyring_client(self.get_option("team"))
+                client: OpsgenieClient = installation.get_keyring_client(self.get_option("team"))
             except Exception as e:
                 sentry_sdk.capture_exception(e)
                 return
             try:
-                rules = [f.rule for f in futures]
-                resp = client.send_notification(
+                contexts = [future.context for future in futures]
+                rules = [context.origin for context in contexts]
+                payload = client.build_issue_alert_payload(
                     data=event,
-                    priority=priority,
                     rules=rules,
+                    event=event,
+                    group=event.group,
+                    priority=priority,
                     notification_uuid=notification_uuid,
                 )
+                resp = client.send_notification(data=payload)
             except ApiError as e:
                 logger.info(
                     "rule.fail.opsgenie_notification",
@@ -100,8 +110,8 @@ class OpsgenieNotifyTeamAction(IntegrationEventAction):
                     "team_id": team["id"],
                 },
             )
-            rule = rules[0] if rules else None
-            self.record_notification_sent(event, team["id"], rule, notification_uuid)
+            context = contexts[0] if contexts else None
+            self.record_notification_sent(event, team["id"], context, notification_uuid)
 
         key = f"opsgenie:{integration.id}:{team['id']}:{priority}"
         yield self.future(send_notification, key=key)
@@ -125,12 +135,4 @@ class OpsgenieNotifyTeamAction(IntegrationEventAction):
 
         return self.label.format(
             account=self.get_integration_name(), team=team_name, priority=priority
-        )
-
-    def get_form_instance(self):
-        return self.form_cls(
-            self.data,
-            org_id=self.project.organization_id,
-            integrations=self.get_integrations(),
-            teams=self.get_teams(),
         )

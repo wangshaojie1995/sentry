@@ -1,33 +1,29 @@
 import {t} from 'sentry/locale';
-import type {IssueCategoryConfigMapping} from 'sentry/utils/issueTypeConfig/types';
 import {Tab} from 'sentry/views/issueDetails/types';
 
-const cronConfig: IssueCategoryConfigMapping = {
+import type {IssueCategoryConfigMapping} from './types';
+
+export const cronConfig: IssueCategoryConfigMapping = {
   _categoryDefaults: {
     actions: {
       archiveUntilOccurrence: {enabled: true},
-      delete: {
-        enabled: false,
-        disabledReason: t('Not yet supported for cron issues'),
-      },
+      delete: {enabled: false, disabledReason: t('Not yet supported for cron issues')},
       deleteAndDiscard: {
         enabled: false,
         disabledReason: t('Not yet supported for cron issues'),
       },
-      merge: {
-        enabled: false,
-        disabledReason: t('Not yet supported for cron issues'),
-      },
+      merge: {enabled: false, disabledReason: t('Not yet supported for cron issues')},
       ignore: {enabled: true},
       resolve: {enabled: false},
       resolveInRelease: {enabled: false},
       share: {enabled: true},
     },
     header: {
-      filterBar: {enabled: false, fixedEnvironment: true},
-      graph: {enabled: false, type: 'checkin-timeline'},
+      filterBar: {enabled: true},
+      graph: {enabled: true, type: 'cron-checks'},
+      eventNavigation: {enabled: true},
       tagDistribution: {enabled: false},
-      occurrenceSummary: {enabled: false},
+      occurrenceSummary: {enabled: true},
     },
     detector: {
       enabled: true,
@@ -38,7 +34,8 @@ const cronConfig: IssueCategoryConfigMapping = {
       landingPage: Tab.DETAILS,
       events: {enabled: true},
       openPeriods: {enabled: false},
-      checkIns: {enabled: false},
+      uptimeChecks: {enabled: false},
+      checkIns: {enabled: true},
       attachments: {enabled: false},
       userFeedback: {enabled: false},
       replays: {enabled: false},
@@ -51,5 +48,3 @@ const cronConfig: IssueCategoryConfigMapping = {
     issueSummary: {enabled: false},
   },
 };
-
-export default cronConfig;

@@ -1,7 +1,5 @@
-import styled from '@emotion/styled';
+import {Container, type ContainerProps} from '@sentry/scraps/layout';
 
-import {space} from 'sentry/styles/space';
-
-export const ActionWrapper = styled('div')`
-  padding: ${space(2)};
-`;
+export function ActionWrapper(props: ContainerProps) {
+  return <Container padding="md 0 0 0" {...props} />;
+}

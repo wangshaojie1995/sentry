@@ -1,92 +1,46 @@
 import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
-import type {
-  BarSeriesOption,
-  LegendComponentOption,
-  SeriesOption,
-  TooltipComponentOption,
-} from 'echarts';
+import {IconWarning} from '@sentry/icons/warning';
+import type {BarSeriesOption, LegendComponentOption, SeriesOption} from 'echarts';
 
-import BaseChart, {type BaseChartProps} from 'sentry/components/charts/baseChart';
-import Legend from 'sentry/components/charts/components/legend';
-import xAxis from 'sentry/components/charts/components/xAxis';
-import barSeries from 'sentry/components/charts/series/barSeries';
+import type {SelectValue} from '@sentry/scraps/select';
+import type {Theme} from '@sentry/scraps/theme';
+
+import type {BaseChartProps} from 'sentry/components/charts/baseChart';
+import {BaseChart} from 'sentry/components/charts/baseChart';
+import {legend as makeLegend} from 'sentry/components/charts/components/legend';
+import {createXAxisOptions} from 'sentry/components/charts/components/xAxis';
+import {createBarSeries} from 'sentry/components/charts/series/barSeries';
 import {ChartContainer, HeaderTitleLegend} from 'sentry/components/charts/styles';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import Placeholder from 'sentry/components/placeholder';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {Placeholder} from 'sentry/components/placeholder';
 import {DATA_CATEGORY_INFO} from 'sentry/constants';
-import {IconWarning} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {DataCategoryInfo, IntervalPeriod, SelectValue} from 'sentry/types/core';
-import {Outcome} from 'sentry/types/core';
+import type {DataCategory, IntervalPeriod} from 'sentry/types/core';
 import {parsePeriodToHours} from 'sentry/utils/duration/parsePeriodToHours';
 import {statsPeriodToDays} from 'sentry/utils/duration/statsPeriodToDays';
-
-import {formatUsageWithUnits} from '../utils';
+import {formatUsageWithUnits} from 'sentry/views/organizationStats/utils';
 
 import {getTooltipFormatter, getXAxisDates, getXAxisLabelVisibility} from './utils';
 
-const GIGABYTE = 10 ** 9;
-
-export type CategoryOption = {
+type CategoryOption = {
   /**
    * Scale of y-axis with no usage data.
    */
   yAxisMinInterval: number;
-} & SelectValue<DataCategoryInfo['plural']>;
+} & SelectValue<DataCategory>;
 
-export const CHART_OPTIONS_DATACATEGORY: CategoryOption[] = [
-  {
-    label: DATA_CATEGORY_INFO.error.titleName,
-    value: DATA_CATEGORY_INFO.error.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.transaction.titleName,
-    value: DATA_CATEGORY_INFO.transaction.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.replay.titleName,
-    value: DATA_CATEGORY_INFO.replay.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.attachment.titleName,
-    value: DATA_CATEGORY_INFO.attachment.plural,
-    disabled: false,
-    yAxisMinInterval: 0.5 * GIGABYTE,
-  },
-  {
-    label: DATA_CATEGORY_INFO.profile.titleName,
-    value: DATA_CATEGORY_INFO.profile.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.monitor.titleName,
-    value: DATA_CATEGORY_INFO.monitor.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.span.titleName,
-    value: DATA_CATEGORY_INFO.span.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.profileDuration.titleName,
-    value: DATA_CATEGORY_INFO.profileDuration.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-];
+export const CHART_OPTIONS_DATACATEGORY = [
+  ...Object.values(DATA_CATEGORY_INFO)
+    .filter(categoryInfo => categoryInfo.statsInfo.showExternalStats)
+    .map(categoryInfo => ({
+      label: categoryInfo.titleName,
+      value: categoryInfo.plural,
+      disabled: false,
+      yAxisMinInterval: categoryInfo.statsInfo.yAxisMinInterval,
+    })),
+] satisfies CategoryOption[];
 
 export enum ChartDataTransform {
   CUMULATIVE = 'cumulative',
@@ -94,16 +48,8 @@ export enum ChartDataTransform {
 }
 
 export const CHART_OPTIONS_DATA_TRANSFORM: Array<SelectValue<ChartDataTransform>> = [
-  {
-    label: t('Cumulative'),
-    value: ChartDataTransform.CUMULATIVE,
-    disabled: false,
-  },
-  {
-    label: t('Periodic'),
-    value: ChartDataTransform.PERIODIC,
-    disabled: false,
-  },
+  {label: t('Cumulative'), value: ChartDataTransform.CUMULATIVE, disabled: false},
+  {label: t('Periodic'), value: ChartDataTransform.PERIODIC, disabled: false},
 ];
 
 export const enum SeriesTypes {
@@ -117,7 +63,7 @@ export const enum SeriesTypes {
 }
 
 export type UsageChartProps = {
-  dataCategory: DataCategoryInfo['plural'];
+  dataCategory: DataCategory;
   dataTransform: ChartDataTransform;
   usageDateEnd: string;
   usageDateStart: string;
@@ -125,10 +71,6 @@ export type UsageChartProps = {
    * Usage data to draw on chart
    */
   usageStats: ChartStats;
-  /**
-   * Override chart colors for each outcome
-   */
-  categoryColors?: string[];
   /**
    * Config for category dropdown options
    */
@@ -140,7 +82,7 @@ export type UsageChartProps = {
   /**
    * Replace default tooltip
    */
-  chartTooltip?: TooltipComponentOption;
+  chartTooltip?: BaseChartProps['tooltip'];
   errors?: Record<string, Error>;
   /**
    * Modify the usageStats using the transformation method selected.
@@ -197,10 +139,7 @@ const cumulativeTotalDataTransformation: UsageChartProps['handleDataTransformati
       const [x, y] = stat.value;
       count = isCumulative ? count + y : y;
 
-      return {
-        ...stat,
-        value: [x, count],
-      };
+      return {...stat, value: [x, count]};
     });
   });
 
@@ -209,10 +148,7 @@ const cumulativeTotalDataTransformation: UsageChartProps['handleDataTransformati
 
 const getUnitYaxisFormatter =
   (dataCategory: UsageChartProps['dataCategory']) => (val: number) =>
-    formatUsageWithUnits(val, dataCategory, {
-      isAbbreviated: true,
-      useUnitScaling: true,
-    });
+    formatUsageWithUnits(val, dataCategory, {isAbbreviated: true, useUnitScaling: true});
 
 export type ChartStats = {
   accepted: NonNullable<BarSeriesOption['data']>;
@@ -264,9 +200,7 @@ function chartMetadata({
   }
 
   // Do not assume that handleDataTransformation is a pure function
-  const chartData: ChartStats = {
-    ...handleDataTransformation(usageStats, dataTransform),
-  };
+  const chartData: ChartStats = {...handleDataTransformation(usageStats, dataTransform)};
 
   Object.keys(chartData).forEach(k => {
     const isProjected = k === SeriesTypes.PROJECTED;
@@ -316,6 +250,10 @@ function chartMetadata({
   };
 }
 
+const outputChartColors = (theme: Theme) => {
+  return theme.chart.getColorPalette(5);
+};
+
 function UsageChartBody({
   usageDateStart,
   usageDateEnd,
@@ -324,7 +262,6 @@ function UsageChartBody({
   dataTransform,
   chartSeries,
   chartTooltip,
-  categoryColors,
   isLoading,
   isError,
   errors,
@@ -415,38 +352,27 @@ function UsageChartBody({
     return legend;
   }
 
-  const colors = categoryColors?.length
-    ? categoryColors
-    : [
-        theme.outcome[Outcome.ACCEPTED],
-        theme.outcome[Outcome.FILTERED],
-        theme.outcome[Outcome.RATE_LIMITED],
-        theme.outcome[Outcome.INVALID],
-        theme.outcome[Outcome.CLIENT_DISCARD],
-        theme.chartOther, // Projected
-      ];
+  const colors = outputChartColors(theme);
 
   const series: SeriesOption[] = [
-    barSeries({
+    createBarSeries({
       name: SeriesTypes.ACCEPTED,
       data: chartData.accepted,
-      barMinHeight: 1,
       stack: 'usage',
       legendHoverLink: false,
     }),
     ...(chartData.accepted_stored
       ? [
-          barSeries({
+          createBarSeries({
             name: SeriesTypes.ACCEPTED,
             data: chartData.accepted_stored,
-            barMinHeight: 1,
             barGap: '-100%',
             z: 3,
             silent: true,
             tooltip: {show: false},
             itemStyle: {
               decal: {
-                color: 'rgba(255, 255, 255, 0.2)',
+                color: theme.tokens.content.secondary,
                 dashArrayX: [1, 0],
                 dashArrayY: [3, 5],
                 rotation: -Math.PI / 4,
@@ -456,36 +382,33 @@ function UsageChartBody({
           }),
         ]
       : []),
-    barSeries({
+    createBarSeries({
       name: SeriesTypes.FILTERED,
       data: chartData.filtered,
-      barMinHeight: 1,
       stack: 'usage',
       legendHoverLink: false,
     }),
-    barSeries({
+    createBarSeries({
       name: SeriesTypes.RATE_LIMITED,
       data: chartData.rateLimited,
-      barMinHeight: 1,
       stack: 'usage',
       legendHoverLink: false,
     }),
-    barSeries({
+    createBarSeries({
       name: SeriesTypes.INVALID,
       data: chartData.invalid,
       stack: 'usage',
       legendHoverLink: false,
     }),
-    barSeries({
+    createBarSeries({
       name: SeriesTypes.CLIENT_DISCARD,
       data: chartData.clientDiscard,
       stack: 'usage',
       legendHoverLink: false,
     }),
-    barSeries({
+    createBarSeries({
       name: SeriesTypes.PROJECTED,
       data: chartData.projected,
-      barMinHeight: 1,
       stack: 'usage',
       legendHoverLink: false,
     }),
@@ -496,22 +419,14 @@ function UsageChartBody({
   return (
     <BaseChart
       colors={colors}
-      options={{
-        aria: {
-          decal: {
-            show: true,
-          },
-        },
-      }}
+      options={{aria: {decal: {show: true}}}}
       grid={{bottom: '3px', left: '3px', right: '10px', top: '40px'}}
-      xAxis={xAxis({
+      xAxis={createXAxisOptions({
         show: true,
         type: 'category',
         name: 'Date',
         data: xAxisData,
-        axisTick: {
-          alignWithLabel: true,
-        },
+        axisTick: {alignWithLabel: true},
         axisLabel: {
           interval: function (index: number) {
             return xAxisLabelVisibility[index]!;
@@ -525,7 +440,7 @@ function UsageChartBody({
         minInterval: yAxisMinInterval,
         axisLabel: {
           formatter: yAxisLabelFormatter,
-          color: theme.chartLabel,
+          color: theme.tokens.content.secondary,
         },
       }}
       series={series}
@@ -540,7 +455,7 @@ function UsageChartBody({
             }
       }
       onLegendSelectChanged={onLegendSelectChanged}
-      legend={Legend({
+      legend={makeLegend({
         right: 10,
         top: 5,
         data: chartLegendData(),
@@ -556,7 +471,7 @@ interface UsageChartPanelProps extends UsageChartProps {
   title?: React.ReactNode;
 }
 
-function UsageChart({title, footer, ...props}: UsageChartPanelProps) {
+export function UsageChart({title, footer, ...props}: UsageChartPanelProps) {
   return (
     <Panel id="usage-chart" data-test-id="usage-chart">
       <ChartContainer>
@@ -568,12 +483,10 @@ function UsageChart({title, footer, ...props}: UsageChartPanelProps) {
   );
 }
 
-export default UsageChart;
-
 const ErrorMessages = styled('div')`
   display: flex;
   flex-direction: column;
 
-  margin-top: ${space(1)};
-  font-size: ${p => p.theme.fontSizeSmall};
+  margin-top: ${p => p.theme.space.md};
+  font-size: ${p => p.theme.font.size.sm};
 `;

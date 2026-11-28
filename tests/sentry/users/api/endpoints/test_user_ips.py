@@ -1,19 +1,20 @@
 from datetime import datetime, timezone
 
 from sentry.testutils.cases import APITestCase
+from sentry.testutils.helpers.options import override_options
 from sentry.testutils.silo import control_silo_test
 from sentry.users.models.userip import UserIP
 
 
 @control_silo_test
-class UserEmailsTest(APITestCase):
+class UserIPsTest(APITestCase):
     endpoint = "sentry-api-0-user-ips"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(self.user)
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         UserIP.objects.create(
             user=self.user,
             ip_address="127.0.0.2",
@@ -34,3 +35,8 @@ class UserEmailsTest(APITestCase):
 
         assert response.data[0]["ipAddress"] == "127.0.0.1"
         assert response.data[1]["ipAddress"] == "127.0.0.2"
+
+    def test_demo_user(self) -> None:
+        with override_options({"demo-mode.enabled": True, "demo-mode.users": [self.user.id]}):
+            response = self.get_response("me")
+            assert response.status_code == 403

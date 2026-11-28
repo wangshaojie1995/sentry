@@ -1,15 +1,16 @@
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import {getUtcDateString} from 'sentry/utils/dates';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {useFetchIssueTags} from 'sentry/views/issueList/utils/useFetchIssueTags';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {useFetchIssueTags} from './useFetchIssueTags';
 
 export function useIssueListFilterKeys() {
   const organization = useOrganization();
   const {selection: pageFilters} = usePageFilters();
+
   const {tags: issueTags} = useFetchIssueTags({
     org: organization,
     projectIds: pageFilters.projects.map(id => id.toString()),
-    keepPreviousData: true,
     start: pageFilters.datetime.start
       ? getUtcDateString(pageFilters.datetime.start)
       : undefined,

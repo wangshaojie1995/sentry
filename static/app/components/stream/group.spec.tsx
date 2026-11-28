@@ -1,44 +1,37 @@
+import type {ComponentProps} from 'react';
 import {GroupFixture} from 'sentry-fixture/group';
-import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
-import {
-  act,
-  render,
-  screen,
-  userEvent,
-  waitFor,
-  within,
-} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, within} from 'sentry-test/reactTestingLibrary';
 
-import StreamGroup from 'sentry/components/stream/group';
-import GroupStore from 'sentry/stores/groupStore';
-import GuideStore from 'sentry/stores/guideStore';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {GuideStore} from 'sentry/stores/guideStore';
 import {EventOrGroupType} from 'sentry/types/event';
-import type {Group, GroupStatusResolution, MarkReviewed} from 'sentry/types/group';
+import type {Group} from 'sentry/types/group';
 import {GroupStatus, PriorityLevel} from 'sentry/types/group';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import {IssueSelectionProvider} from 'sentry/views/issueList/issueSelectionContext';
+
+import {StreamGroup} from './group';
 
 jest.mock('sentry/utils/analytics');
 
-describe('StreamGroup', function () {
+function StreamGroupInTable(props: ComponentProps<typeof StreamGroup>) {
+  return (
+    <SimpleTable>
+      <StreamGroup {...props} />
+    </SimpleTable>
+  );
+}
+
+describe('StreamGroup', () => {
   let group1!: Group;
 
-  beforeEach(function () {
+  beforeEach(() => {
     group1 = GroupFixture({
       id: '1337',
-      project: ProjectFixture({
-        id: '13',
-        slug: 'foo-project',
-      }),
+      project: ProjectFixture({id: '13', slug: 'foo-project'}),
       type: EventOrGroupType.ERROR,
-      inbox: {
-        date_added: '2020-11-24T13:17:42.248751Z',
-        reason: 0,
-        reason_details: null,
-      },
       lifetime: {
         firstSeen: '2017-10-10T02:41:20.000Z',
         lastSeen: '2017-10-16T02:41:20.000Z',
@@ -51,66 +44,21 @@ describe('StreamGroup', function () {
       url: '/organizations/org-slug/projects/',
       body: [ProjectFixture({slug: 'foo-project'})],
     });
-    GroupStore.loadInitialData([group1]);
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/users/', body: []});
   });
 
-  afterEach(function () {
+  afterEach(() => {
     jest.mocked(trackAnalytics).mockClear();
-    GroupStore.reset();
   });
 
-  it('renders with anchors', async function () {
-    const {router, organization} = initializeOrg();
-    render(<StreamGroup id="1337" hasGuideAnchor />, {
-      router,
-      organization,
-    });
+  it('registers the issue stream guide anchor', async () => {
+    render(<StreamGroupInTable group={group1} hasGuideAnchor />);
 
     expect(await screen.findByTestId('group')).toBeInTheDocument();
-    expect(GuideStore.state.anchors).toEqual(new Set(['dynamic_counts', 'issue_stream']));
+    expect(GuideStore.getState().anchors).toEqual(new Set(['issue_stream']));
   });
 
-  it('marks as reviewed', async function () {
-    const {router, organization} = initializeOrg();
-    render(
-      <StreamGroup
-        id="1337"
-        query="is:unresolved is:for_review assigned_or_suggested:[me, none]"
-      />,
-      {router, organization}
-    );
-
-    expect(await screen.findByTestId('group')).toHaveAttribute(
-      'data-test-reviewed',
-      'false'
-    );
-    const data: MarkReviewed = {inbox: false};
-    act(() => GroupStore.onUpdate('1337', undefined, data));
-    act(() => GroupStore.onUpdateSuccess('1337', undefined, data));
-
-    // Reviewed only applies styles, difficult to select with RTL
-    expect(screen.getByTestId('group')).toHaveAttribute('data-test-reviewed', 'true');
-  });
-
-  it('marks as resolved', async function () {
-    const {router, organization} = initializeOrg();
-    render(<StreamGroup id="1337" query="is:unresolved" />, {
-      router,
-      organization,
-    });
-
-    expect(await screen.findByTestId('group')).toBeInTheDocument();
-    expect(screen.queryByTestId('resolved-issue')).not.toBeInTheDocument();
-    const data: GroupStatusResolution = {
-      status: GroupStatus.RESOLVED,
-      statusDetails: {},
-    };
-    act(() => GroupStore.onUpdate('1337', undefined, data));
-    act(() => GroupStore.onUpdateSuccess('1337', undefined, data));
-    expect(screen.getByTestId('resolved-issue')).toBeInTheDocument();
-  });
-
-  it('can change priority', async function () {
+  it('can change priority', async () => {
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/prompts-activity/',
       body: {data: {dismissed_ts: null}},
@@ -121,40 +69,31 @@ describe('StreamGroup', function () {
       body: {priority: PriorityLevel.HIGH},
     });
 
-    render(<StreamGroup id="1337" query="is:unresolved" />);
+    render(<StreamGroupInTable group={group1} query="is:unresolved" />);
 
     const priorityDropdown = screen.getByRole('button', {name: 'Modify issue priority'});
     expect(within(priorityDropdown).getByText('Med')).toBeInTheDocument();
     await userEvent.click(priorityDropdown);
     await userEvent.click(screen.getByRole('menuitemradio', {name: 'High'}));
-    expect(within(priorityDropdown).getByText('High')).toBeInTheDocument();
     expect(mockModifyGroup).toHaveBeenCalledWith(
       '/organizations/org-slug/issues/',
-      expect.objectContaining({
-        data: expect.objectContaining({
-          priority: 'high',
-        }),
-      })
+      expect.objectContaining({data: expect.objectContaining({priority: 'high'})})
     );
   });
 
-  it('tracks clicks from issues stream', async function () {
-    const {router, organization} = initializeOrg();
-    render(
-      <StreamGroup
-        id="1337"
-        query="is:unresolved is:for_review assigned_or_suggested:[me, none]"
-      />,
-      {router, organization}
-    );
+  it('tracks clicks from issues stream', async () => {
+    render(<StreamGroupInTable group={group1} query="is:unresolved" />);
 
     // skipHover - Prevent stacktrace preview from being rendered
     await userEvent.click(screen.getByText('RequestError'), {skipHover: true});
   });
 
-  it('can select row', async function () {
-    const {router, organization} = initializeOrg();
-    render(<StreamGroup id="1337" query="is:unresolved" />, {router, organization});
+  it('can select row', async () => {
+    render(
+      <IssueSelectionProvider visibleGroupIds={['1337']}>
+        <StreamGroupInTable group={group1} query="is:unresolved" />
+      </IssueSelectionProvider>
+    );
 
     expect(await screen.findByTestId('group')).toBeInTheDocument();
     const checkbox = screen.getByRole('checkbox', {name: 'Select Issue'});
@@ -165,65 +104,54 @@ describe('StreamGroup', function () {
     expect(checkbox).not.toBeChecked();
   });
 
-  it('does not error when group is not in GroupStore', function () {
-    const {router, organization} = initializeOrg();
-    GroupStore.reset();
-    const {container} = render(
-      <StreamGroup
-        id="1337"
-        query="is:unresolved is:for_review assigned_or_suggested:[me, none]"
-      />,
-      {router, organization}
-    );
-
-    expect(container).toBeEmptyDOMElement();
-  });
-
-  it('shows first and last seen columns', function () {
+  it('shows first/last seen column', () => {
     render(
-      <StreamGroup
-        id="1337"
-        query="is:unresolved is:for_review assigned_or_suggested:[me, none]"
+      <StreamGroupInTable
+        group={group1}
+        query="is:unresolved"
         withColumns={['firstSeen', 'lastSeen']}
-      />,
-      {
-        organization: OrganizationFixture({
-          features: ['issue-stream-table-layout'],
-        }),
-      }
+      />
     );
 
     expect(screen.getByRole('time', {name: 'First Seen'})).toHaveTextContent('1w');
     expect(screen.getByRole('time', {name: 'Last Seen'})).toHaveTextContent('1d');
   });
 
-  it('navigates to issue with correct params when clicked', async function () {
-    const router = RouterFixture();
-    render(
-      <StreamGroup
-        id="1337"
-        query="is:unresolved is:for_review assigned_or_suggested:[me, none]"
-      />,
-      {
-        router,
-        organization: OrganizationFixture({
-          features: ['issue-stream-table-layout'],
-        }),
-      }
-    );
+  it('navigates to issue with correct params when clicked', async () => {
+    const {router} = render(<StreamGroupInTable group={group1} query="is:unresolved" />);
 
     await userEvent.click(screen.getByTestId('group'));
 
-    await waitFor(() => {
-      expect(router.push).toHaveBeenCalledWith({
-        pathname: '/organizations/org-slug/issues/1337/',
-        query: {
-          _allp: 1,
-          query: 'is:unresolved is:for_review assigned_or_suggested:[me, none]',
-          referrer: 'issue-stream',
-          stream_index: undefined,
-        },
-      });
+    expect(router.location.pathname).toBe('/organizations/org-slug/issues/1337/');
+    expect(router.location.query).toEqual({
+      _allp: '1',
+      project: '13',
+      query: 'is:unresolved',
+      referrer: 'issue-stream',
     });
+  });
+
+  it('displays unread indicator when issue is unread', async () => {
+    const unreadGroup = GroupFixture({id: '1337', hasSeen: false});
+
+    render(
+      <IssueSelectionProvider visibleGroupIds={['1337']}>
+        <StreamGroupInTable group={unreadGroup} query="is:unresolved" />
+      </IssueSelectionProvider>
+    );
+
+    expect(await screen.findByTestId('unread-issue-indicator')).toBeInTheDocument();
+  });
+
+  it('displays resolved status', async () => {
+    const resolvedGroup = GroupFixture({
+      id: '1337',
+      status: GroupStatus.RESOLVED,
+      statusDetails: {},
+    });
+
+    render(<StreamGroupInTable group={resolvedGroup} query="is:unresolved" />);
+
+    expect(await screen.findByTestId('resolved-issue')).toBeInTheDocument();
   });
 });

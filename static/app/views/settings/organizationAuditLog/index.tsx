@@ -1,115 +1,97 @@
-import {Fragment, useCallback, useEffect, useState} from 'react';
-import * as Sentry from '@sentry/react';
-import type {Location} from 'history';
+import {Fragment, useEffect} from 'react';
+import {useQuery} from '@tanstack/react-query';
+import {parseAsBoolean, parseAsString, useQueryStates} from 'nuqs';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import type {CursorHandler} from 'sentry/components/pagination';
+import type {CursorHandler} from '@sentry/scraps/pagination';
+import {toast} from '@sentry/scraps/toast';
+
+import {normalizeDateTimeString} from 'sentry/components/pageFilters/parse';
+import type {ChangeData} from 'sentry/components/timeRangeSelector';
 import type {AuditLog} from 'sentry/types/organization';
-import {browserHistory} from 'sentry/utils/browserHistory';
+import {apiOptions, selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {getDateWithTimezoneInUtc, getUserTimezone} from 'sentry/utils/dates';
 import {isActiveSuperuser} from 'sentry/utils/isActiveSuperuser';
-import {decodeScalar} from 'sentry/utils/queryString';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
-import PermissionAlert from 'sentry/views/settings/organization/permissionAlert';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {OrganizationPermissionAlert} from 'sentry/views/settings/organization/organizationPermissionAlert';
 
-import AuditLogList from './auditLogList';
+import {AuditLogList} from './auditLogList';
 
-type Props = {
-  location: Location;
-};
+type AuditLogResponse = {options: string[]; rows: AuditLog[]};
 
-type State = {
-  entryList: AuditLog[] | null;
-  entryListPageLinks: string | null;
-  eventType: string | undefined;
-  eventTypes: string[] | null;
-  isLoading: boolean;
-  currentCursor?: string;
-};
-
-function OrganizationAuditLog({location}: Props) {
-  const [state, setState] = useState<State>({
-    entryList: [],
-    entryListPageLinks: null,
-    eventType: decodeScalar(location.query.event),
-    eventTypes: [],
-    isLoading: true,
-  });
+function OrganizationAuditLog() {
   const organization = useOrganization();
-  const api = useApi();
 
   const hasPermission = organization.access.includes('org:write') || isActiveSuperuser();
 
+  const [queryParams, setQueryParams] = useQueryStates(
+    {
+      cursor: parseAsString,
+      event: parseAsString,
+      start: parseAsString,
+      end: parseAsString,
+      statsPeriod: parseAsString,
+      utc: parseAsBoolean,
+    },
+    // Each filter or page change is a step the back button should undo
+    {history: 'push'}
+  );
+  const cursor = queryParams.cursor ?? undefined;
+  const eventType = queryParams.event ?? undefined;
+  const start = queryParams.start ?? undefined;
+  const end = queryParams.end ?? undefined;
+  const statsPeriod = queryParams.statsPeriod ?? undefined;
+  const utc = queryParams.utc === true || getUserTimezone() === 'UTC';
+
+  const {data, isPending, isError} = useQuery({
+    ...apiOptions.as<AuditLogResponse>()(
+      '/organizations/$organizationIdOrSlug/audit-logs/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: {cursor, event: eventType, start, end, statsPeriod, utc},
+        staleTime: 0,
+      }
+    ),
+    select: selectJsonWithHeaders,
+    enabled: hasPermission,
+  });
+
+  useEffect(() => {
+    if (isError) {
+      toast.error('Unable to load audit logs.');
+    }
+  }, [isError]);
+
   const handleCursor: CursorHandler = resultsCursor => {
-    setState(prevState => ({
-      ...prevState,
-      currentCursor: resultsCursor,
-    }));
+    setQueryParams({cursor: resultsCursor ?? null});
   };
 
-  useEffect(() => {
-    // Watch the location for changes so we can re-fetch data.
-    const eventType = decodeScalar(location.query.event);
-    setState(prevState => ({...prevState, eventType}));
-  }, [location.query]);
+  const handleEventSelect = (value: string | null) => {
+    setQueryParams({event: value, cursor: null});
+  };
 
-  const fetchAuditLogData = useCallback(async () => {
-    if (!hasPermission) {
-      return;
+  const handleDateSelect = (changeData: ChangeData) => {
+    let formattedStart: string | null = null;
+    let formattedEnd: string | null = null;
+
+    if (changeData.start && changeData.end) {
+      // Convert to UTC because endpoint only takes in UTC timestamps
+      const startUtc = getDateWithTimezoneInUtc(changeData.start, changeData.utc);
+      const endUtc = getDateWithTimezoneInUtc(changeData.end, changeData.utc);
+      formattedStart = normalizeDateTimeString(startUtc) ?? null;
+      formattedEnd = normalizeDateTimeString(endUtc) ?? null;
     }
 
-    setState(prevState => ({...prevState, isLoading: true}));
+    const formattedStatsPeriod =
+      changeData.relative === 'allTime' ? null : changeData.relative;
 
-    try {
-      const payload = {cursor: state.currentCursor, event: state.eventType};
-      if (!payload.cursor) {
-        delete payload.cursor;
-      }
-      if (!payload.event) {
-        delete payload.event;
-      }
-      setState(prevState => ({...prevState, isLoading: true}));
-      const [data, _, response] = await api.requestPromise(
-        `/organizations/${organization.slug}/audit-logs/`,
-        {
-          method: 'GET',
-          includeAllArgs: true,
-          query: payload,
-        }
-      );
-      setState(prevState => ({
-        ...prevState,
-        entryList: data.rows,
-        eventTypes: data.options,
-        isLoading: false,
-        entryListPageLinks: response?.getResponseHeader('Link') ?? null,
-      }));
-    } catch (err) {
-      if (err.status !== 401 && err.status !== 403) {
-        Sentry.captureException(err);
-      }
-      setState(prevState => ({
-        ...prevState,
-        isLoading: false,
-      }));
-      if (err.status !== 403) {
-        addErrorMessage('Unable to load audit logs.');
-      }
-    }
-  }, [api, organization.slug, state.currentCursor, state.eventType, hasPermission]);
-
-  useEffect(() => {
-    fetchAuditLogData();
-  }, [fetchAuditLogData]);
-
-  const handleEventSelect = (value: string) => {
-    setState(prevState => ({
-      ...prevState,
-      eventType: value,
-    }));
-    browserHistory.push({
-      pathname: location.pathname,
-      query: {...location.query, event: value},
+    // Reset cursor to avoid stale pagination. Only include UTC if it's been
+    // explicitly set; nuqs would write an undefined value as the string "undefined".
+    setQueryParams({
+      start: formattedStart,
+      end: formattedEnd,
+      statsPeriod: formattedStatsPeriod ?? null,
+      cursor: null,
+      ...(changeData.utc === undefined ? {} : {utc: Boolean(changeData.utc)}),
     });
   };
 
@@ -117,16 +99,21 @@ function OrganizationAuditLog({location}: Props) {
     <Fragment>
       {hasPermission ? (
         <AuditLogList
-          entries={state.entryList}
-          pageLinks={state.entryListPageLinks}
-          eventType={state.eventType}
-          eventTypes={state.eventTypes}
+          entries={data?.json.rows ?? null}
+          pageLinks={data?.headers.Link ?? null}
+          eventType={eventType}
+          eventTypes={data?.json.options ?? null}
           onEventSelect={handleEventSelect}
-          isLoading={state.isLoading}
+          onDateSelect={handleDateSelect}
+          isLoading={isPending}
           onCursor={handleCursor}
+          start={start}
+          end={end}
+          statsPeriod={statsPeriod ?? null}
+          utc={utc}
         />
       ) : (
-        <PermissionAlert />
+        <OrganizationPermissionAlert />
       )}
     </Fragment>
   );

@@ -1,28 +1,36 @@
 import {Fragment} from 'react';
-import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import JSXNode from 'sentry/components/stories/jsxNode';
-import storyBook from 'sentry/stories/storyBook';
-import {space} from 'sentry/styles/space';
+import * as Storybook from 'sentry/stories';
 
 import {ScrollCarousel} from './scrollCarousel';
 
-export default storyBook('ScrollCarousel', story => {
+export default Storybook.story('ScrollCarousel', story => {
   story('Default', () => (
     <Fragment>
       <p>
-        <JSXNode name="ScrollCarousel" /> will detect if the content overflows and show
-        arrows to scroll left and right. Native scrollbars are hidden.
+        <Storybook.JSXNode name="ScrollCarousel" /> will detect if the content overflows
+        and show arrows to scroll left and right. Native scrollbars are hidden.
       </p>
       <div style={{width: '375px', display: 'block'}}>
-        <ScrollCarousel
-          aria-label="example"
-          css={css`
-            gap: ${space(1)};
-          `}
-        >
+        <ScrollCarousel aria-label="example">
           {['one', 'two', 'three', 'four', 'five', 'six'].map(item => (
+            <ExampleItem key={item}>{item}</ExampleItem>
+          ))}
+        </ScrollCarousel>
+      </div>
+    </Fragment>
+  ));
+
+  story('Vertical', () => (
+    <Fragment>
+      <p>
+        Vertical lists are also supported with{' '}
+        <Storybook.JSXProperty name="orientation" value="vertical" />.
+      </p>
+      <div style={{width: '240px', height: '160px', display: 'block'}}>
+        <ScrollCarousel aria-label="vertical-example" orientation="vertical">
+          {['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta'].map(item => (
             <ExampleItem key={item}>{item}</ExampleItem>
           ))}
         </ScrollCarousel>
@@ -33,15 +41,15 @@ export default storyBook('ScrollCarousel', story => {
 
 const ExampleItem = styled('div')`
   min-width: 100px;
-  height: 30px;
+  min-height: 30px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid ${p => p.theme.border};
-  border-radius: ${p => p.theme.borderRadius};
-  background-color: ${p => p.theme.backgroundSecondary};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  border-radius: ${p => p.theme.radius.md};
+  background-color: ${p => p.theme.tokens.background.secondary};
 
   &:hover {
-    background-color: ${p => p.theme.backgroundTertiary};
+    background-color: ${p => p.theme.tokens.background.tertiary};
   }
 `;

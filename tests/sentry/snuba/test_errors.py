@@ -23,7 +23,7 @@ ARRAY_COLUMNS = ["measurements", "span_op_breakdowns"]
 
 
 class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.environment = self.create_environment(self.project, name="prod")
         self.release = self.create_release(self.project, version="first-release")
@@ -47,13 +47,13 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         )
 
         # transaction event
-        data = load_data("transaction", timestamp=self.event_time)
-        data["transaction"] = "a" * 32
-        data["user"] = {"id": "99", "email": "bruce@example.com", "username": "brucew"}
-        data["release"] = "first-release"
-        data["environment"] = self.environment.name
-        data["tags"] = [["key1", "value1"]]
-        self.store_event(data=data, project_id=self.project.id)
+        event_data = load_data("transaction", timestamp=self.event_time)
+        event_data["transaction"] = "a" * 32
+        event_data["user"] = {"id": "99", "email": "bruce@example.com", "username": "brucew"}
+        event_data["release"] = "first-release"
+        event_data["environment"] = self.environment.name
+        event_data["tags"] = [["key1", "value1"]]
+        self.store_event(data=event_data, project_id=self.project.id)
 
         self.snuba_params = SnubaParams(
             organization=self.organization,
@@ -62,7 +62,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             end=self.now,
         )
 
-    def test_errors_query(self):
+    def test_errors_query(self) -> None:
         result = errors.query(
             selected_columns=["transaction"],
             query="",
@@ -73,7 +73,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert len(data) == 1
         assert data[0] == {"transaction": ""}
 
-    def test_project_mapping(self):
+    def test_project_mapping(self) -> None:
         other_project = self.create_project(organization=self.organization)
         self.snuba_params.projects = [other_project]
         self.store_event(
@@ -93,11 +93,13 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert len(data) == 1
         assert data[0]["project"] == other_project.slug
 
-    def test_issue_short_id_mapping(self):
+    def test_issue_short_id_mapping(self) -> None:
+        group = self.event.group
+        assert group is not None
         tests = [
-            ("issue", f"issue:{self.event.group.qualified_short_id}"),
+            ("issue", f"issue:{group.qualified_short_id}"),
             ("issue", f"issue.id:{self.event.group_id}"),
-            ("issue.id", f"issue:{self.event.group.qualified_short_id}"),
+            ("issue.id", f"issue:{group.qualified_short_id}"),
             ("issue.id", f"issue.id:{self.event.group_id}"),
         ]
 
@@ -114,11 +116,13 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             # is required to insert the `issue` column.
             assert [item["issue.id"] for item in data] == [self.event.group_id]
 
-    def test_issue_filters(self):
+    def test_issue_filters(self) -> None:
+        group = self.event.group
+        assert group is not None
         tests = [
             "has:issue",
             "has:issue.id",
-            f"issue:[{self.event.group.qualified_short_id}]",
+            f"issue:[{group.qualified_short_id}]",
             f"issue.id:[{self.event.group_id}]",
         ]
 
@@ -135,7 +139,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             # is required to insert the `issue` column.
             assert [item["issue.id"] for item in data] == [self.event.group_id]
 
-    def test_tags_orderby(self):
+    def test_tags_orderby(self) -> None:
         self.event = self.store_event(
             data={
                 "message": "oh no",
@@ -168,7 +172,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == len(expected)
             assert [item[column] for item in data] == expected
 
-    def test_tags_filter(self):
+    def test_tags_filter(self) -> None:
         self.event = self.store_event(
             data={
                 "message": "oh no",
@@ -216,7 +220,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == len(expected), (column, query, expected)
             assert [item[column] for item in data] == expected
 
-    def test_tags_colliding_with_fields(self):
+    def test_tags_colliding_with_fields(self) -> None:
         event = self.store_event(
             data={
                 "message": "oh no",
@@ -249,7 +253,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == len(expected), (query, expected)
             assert [item[column] for item in data] == expected
 
-    def test_reverse_sorting_issue(self):
+    def test_reverse_sorting_issue(self) -> None:
         other_event = self.store_event(
             data={
                 "message": "whoopsies",
@@ -284,7 +288,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
                     expected.reverse()
                 assert [item["issue.id"] for item in data] == expected
 
-    def test_timestamp_rounding_fields(self):
+    def test_timestamp_rounding_fields(self) -> None:
         result = errors.query(
             selected_columns=["timestamp.to_hour", "timestamp.to_day"],
             query="",
@@ -299,7 +303,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert [item["timestamp.to_hour"] for item in data] == [hour.isoformat()]
         assert [item["timestamp.to_day"] for item in data] == [day.isoformat()]
 
-    def test_timestamp_rounding_filters(self):
+    def test_timestamp_rounding_filters(self) -> None:
         one_day_ago = before_now(days=1)
         two_day_ago = before_now(days=2)
         three_day_ago = before_now(days=3)
@@ -331,7 +335,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert [item["timestamp.to_hour"] for item in data] == [hour.isoformat()]
         assert [item["timestamp.to_day"] for item in data] == [day.isoformat()]
 
-    def test_user_display(self):
+    def test_user_display(self) -> None:
         # `user.display` should give `username`
         self.store_event(
             data={
@@ -386,7 +390,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             "127.0.0.1",
         }
 
-    def test_user_display_filter(self):
+    def test_user_display_filter(self) -> None:
         # `user.display` should give `username`
         self.store_event(
             data={
@@ -410,7 +414,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert len(data) == 1
         assert [item["user.display"] for item in data] == ["bruce@example.com"]
 
-    def test_message_orderby(self):
+    def test_message_orderby(self) -> None:
         self.event = self.store_event(
             data={
                 "message": "oh yeah",
@@ -441,7 +445,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == 2
             assert [item["message"] for item in data] == expected
 
-    def test_message_filter(self):
+    def test_message_filter(self) -> None:
         self.event = self.store_event(
             data={
                 "message": "oh yeah",
@@ -479,24 +483,24 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == len(expected)
             assert [item["message"] for item in data] == expected
 
-    def test_to_other_function(self):
+    def test_to_other_function(self) -> None:
         project = self.create_project()
 
         for i in range(3):
-            data = load_data("javascript", timestamp=before_now(minutes=5))
-            data["transaction"] = f"/to_other/{i}"
-            data["release"] = "aaaa"
-            self.store_event(data, project_id=project.id)
+            event_data = load_data("javascript", timestamp=before_now(minutes=5))
+            event_data["transaction"] = f"/to_other/{i}"
+            event_data["release"] = "aaaa"
+            self.store_event(event_data, project_id=project.id)
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["transaction"] = "/to_other/y"
-        data["release"] = "yyyy"
-        self.store_event(data, project_id=project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["transaction"] = "/to_other/y"
+        event_data["release"] = "yyyy"
+        self.store_event(event_data, project_id=project.id)
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["transaction"] = "/to_other/z"
-        data["release"] = "zzzz"
-        self.store_event(data, project_id=project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["transaction"] = "/to_other/z"
+        event_data["release"] = "zzzz"
+        self.store_event(event_data, project_id=project.id)
 
         columns1 = ["transaction", 'to_other(release,"aaaa")']
         columns2 = ["transaction", 'to_other(release,"aaaa",old,new)']
@@ -523,19 +527,19 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == len(expected)
             assert [x[alias] for x in data] == expected
 
-    def test_count_if_function(self):
+    def test_count_if_function(self) -> None:
         for i in range(3):
-            data = load_data("javascript", timestamp=before_now(minutes=5))
-            data["release"] = "aaaa"
-            self.store_event(data, project_id=self.project.id)
+            event_data = load_data("javascript", timestamp=before_now(minutes=5))
+            event_data["release"] = "aaaa"
+            self.store_event(event_data, project_id=self.project.id)
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["release"] = "bbbb"
-        self.store_event(data, project_id=self.project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["release"] = "bbbb"
+        self.store_event(event_data, project_id=self.project.id)
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["release"] = "cccc"
-        self.store_event(data, project_id=self.project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["release"] = "cccc"
+        self.store_event(event_data, project_id=self.project.id)
 
         columns1 = ["count()", "count_if(release,equals,aaaa)", "count_if(release,notEquals,aaaa)"]
         columns2 = ["count()", "count_if(release,less,bbbb)", "count_if(release,lessOrEquals,bbbb)"]
@@ -577,17 +581,17 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == 1
             assert data[0] == expected
 
-    def test_count_if_function_with_unicode(self):
+    def test_count_if_function_with_unicode(self) -> None:
         unicode_phrase1 = "\u716e\u6211\u66f4\u591a\u7684\u98df\u7269\uff0c\u6211\u9913\u4e86"
         unicode_phrase2 = "\u53cd\u6b63\u611b\u60c5\u4e0d\u5c31\u90a3\u6837"
         for i in range(3):
-            data = load_data("javascript", timestamp=before_now(minutes=5))
-            data["release"] = unicode_phrase1
-            self.store_event(data, project_id=self.project.id)
+            event_data = load_data("javascript", timestamp=before_now(minutes=5))
+            event_data["release"] = unicode_phrase1
+            self.store_event(event_data, project_id=self.project.id)
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["release"] = unicode_phrase2
-        self.store_event(data, project_id=self.project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["release"] = unicode_phrase2
+        self.store_event(event_data, project_id=self.project.id)
 
         columns1 = [
             "count()",
@@ -623,20 +627,20 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == 1
             assert data[0] == expected
 
-    def test_last_seen(self):
+    def test_last_seen(self) -> None:
         project = self.create_project()
 
         expected_timestamp = before_now(minutes=3)
         string_condition_timestamp = before_now(minutes=4).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
-        data = load_data("javascript", timestamp=expected_timestamp)
-        data["transaction"] = "/last_seen"
-        self.store_event(data, project_id=project.id)
+        event_data = load_data("javascript", timestamp=expected_timestamp)
+        event_data["transaction"] = "/last_seen"
+        self.store_event(event_data, project_id=project.id)
 
         for i in range(6):
-            data = load_data("javascript", timestamp=before_now(minutes=i + 4))
-            data["transaction"] = "/last_seen"
-            self.store_event(data, project_id=project.id)
+            event_data = load_data("javascript", timestamp=before_now(minutes=i + 4))
+            event_data["transaction"] = "/last_seen"
+            self.store_event(event_data, project_id=project.id)
 
         queries = [
             ("", 1, True),
@@ -662,18 +666,18 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == expected_length
             assert data[0]["last_seen"] == expected_timestamp.strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
-    def test_latest_event(self):
+    def test_latest_event(self) -> None:
         project = self.create_project()
 
         expected_timestamp = before_now(minutes=3)
-        data = load_data("javascript", timestamp=expected_timestamp)
-        data["transaction"] = "/latest_event"
-        stored_event = self.store_event(data, project_id=project.id)
+        event_data = load_data("javascript", timestamp=expected_timestamp)
+        event_data["transaction"] = "/latest_event"
+        stored_event = self.store_event(event_data, project_id=project.id)
 
         for i in range(6):
-            data = load_data("javascript", timestamp=before_now(minutes=i + 4))
-            data["transaction"] = "/latest_event"
-            self.store_event(data, project_id=project.id)
+            event_data = load_data("javascript", timestamp=before_now(minutes=i + 4))
+            event_data["transaction"] = "/latest_event"
+            self.store_event(event_data, project_id=project.id)
 
         result = errors.query(
             selected_columns=["transaction", "latest_event()"],
@@ -692,16 +696,16 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert len(data) == 1
         assert data[0]["latest_event"] == stored_event.event_id
 
-    def test_eps(self):
+    def test_eps(self) -> None:
         project = self.create_project()
 
         for _ in range(6):
-            data = load_data(
+            event_data = load_data(
                 "javascript",
                 timestamp=before_now(minutes=3),
             )
-            data["transaction"] = "/eps"
-            self.store_event(data, project_id=project.id)
+            event_data["transaction"] = "/eps"
+            self.store_event(event_data, project_id=project.id)
 
         queries = [
             ("", 1, True),
@@ -745,16 +749,16 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
                 assert data[0]["tps_10"] == 0.6
                 assert data[0]["tps_60"] == 0.1
 
-    def test_epm(self):
+    def test_epm(self) -> None:
         project = self.create_project()
 
         for _ in range(6):
-            data = load_data(
+            event_data = load_data(
                 "javascript",
                 timestamp=before_now(minutes=3),
             )
-            data["transaction"] = "/epm"
-            self.store_event(data, project_id=project.id)
+            event_data["transaction"] = "/epm"
+            self.store_event(event_data, project_id=project.id)
 
         queries = [
             ("", 1, True),
@@ -798,19 +802,19 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
                 assert data[0]["tpm_10"] == 36.0
                 assert data[0]["tpm_60"] == 6
 
-    def test_error_handled_alias(self):
-        data = load_data("android-ndk", timestamp=before_now(minutes=10))
+    def test_error_handled_alias(self) -> None:
+        event_data = load_data("android-ndk", timestamp=before_now(minutes=10))
         events = (
             ("a" * 32, "not handled", False),
             ("b" * 32, "is handled", True),
             ("c" * 32, "undefined", None),
         )
         for event in events:
-            data["event_id"] = event[0]
-            data["logentry"] = {"formatted": event[1]}
-            data["exception"]["values"][0]["value"] = event[1]
-            data["exception"]["values"][0]["mechanism"]["handled"] = event[2]
-            self.store_event(data=data, project_id=self.project.id)
+            event_data["event_id"] = event[0]
+            event_data["logentry"] = {"formatted": event[1]}
+            event_data["exception"]["values"][0]["value"] = event[1]
+            event_data["exception"]["values"][0]["mechanism"]["handled"] = event[2]
+            self.store_event(data=event_data, project_id=self.project.id)
 
         queries: list[tuple[str, list[int]]] = [
             ("", [0, 1, 1]),
@@ -841,19 +845,19 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == len(expected_data)
             assert [item["error.handled"] for item in data] == expected_data
 
-    def test_error_unhandled_alias(self):
-        data = load_data("android-ndk", timestamp=before_now(minutes=10))
+    def test_error_unhandled_alias(self) -> None:
+        event_data = load_data("android-ndk", timestamp=before_now(minutes=10))
         events = (
             ("a" * 32, "not handled", False),
             ("b" * 32, "is handled", True),
             ("c" * 32, "undefined", None),
         )
         for event in events:
-            data["event_id"] = event[0]
-            data["logentry"] = {"formatted": event[1]}
-            data["exception"]["values"][0]["value"] = event[1]
-            data["exception"]["values"][0]["mechanism"]["handled"] = event[2]
-            self.store_event(data=data, project_id=self.project.id)
+            event_data["event_id"] = event[0]
+            event_data["logentry"] = {"formatted": event[1]}
+            event_data["exception"]["values"][0]["value"] = event[1]
+            event_data["exception"]["values"][0]["mechanism"]["handled"] = event[2]
+            self.store_event(data=event_data, project_id=self.project.id)
 
         queries: list[tuple[str, list[str], list[int]]] = [
             ("error.unhandled:true", ["a" * 32], [1]),
@@ -882,10 +886,10 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             assert len(data) == len(expected_events)
             assert [item["error.unhandled"] for item in data] == error_handled
 
-    def test_array_fields(self):
-        data = load_data("javascript")
-        data["timestamp"] = before_now(minutes=10).isoformat()
-        self.store_event(data=data, project_id=self.project.id)
+    def test_array_fields(self) -> None:
+        event_data = load_data("javascript")
+        event_data["timestamp"] = before_now(minutes=10).isoformat()
+        self.store_event(data=event_data, project_id=self.project.id)
 
         expected_filenames = [
             "../../sentry/scripts/views.js",
@@ -939,20 +943,20 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert len(data[0]["stack.filename"]) == len(expected_filenames)
         assert sorted(data[0]["stack.filename"]) == expected_filenames
 
-    def test_orderby_field_alias(self):
-        data = load_data("android-ndk", timestamp=before_now(minutes=10))
+    def test_orderby_field_alias(self) -> None:
+        event_data = load_data("android-ndk", timestamp=before_now(minutes=10))
         events = (
             ("a" * 32, "not handled", False),
             ("b" * 32, "is handled", True),
             ("c" * 32, "undefined", None),
         )
         for event in events:
-            data["event_id"] = event[0]
-            data["transaction"] = event[0]
-            data["logentry"] = {"formatted": event[1]}
-            data["exception"]["values"][0]["value"] = event[1]
-            data["exception"]["values"][0]["mechanism"]["handled"] = event[2]
-            self.store_event(data=data, project_id=self.project.id)
+            event_data["event_id"] = event[0]
+            event_data["transaction"] = event[0]
+            event_data["logentry"] = {"formatted": event[1]}
+            event_data["exception"]["values"][0]["value"] = event[1]
+            event_data["exception"]["values"][0]["mechanism"]["handled"] = event[2]
+            self.store_event(data=event_data, project_id=self.project.id)
 
         queries = [
             (["error.unhandled"], [0, 0, 1]),
@@ -978,25 +982,25 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             data = result["data"]
             assert [x["error.unhandled"] for x in data] == expected
 
-    def test_orderby_aggregate_function(self):
+    def test_orderby_aggregate_function(self) -> None:
         project = self.create_project()
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["transaction"] = "/count/1"
-        self.store_event(data, project_id=project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["transaction"] = "/count/1"
+        self.store_event(event_data, project_id=project.id)
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["transaction"] = "/count/2"
-        self.store_event(data, project_id=project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["transaction"] = "/count/2"
+        self.store_event(event_data, project_id=project.id)
 
         for i in range(6):
-            data = load_data("javascript", timestamp=before_now(minutes=5))
-            data["transaction"] = f"/count/{i}"
-            self.store_event(data, project_id=project.id)
+            event_data = load_data("javascript", timestamp=before_now(minutes=5))
+            event_data["transaction"] = f"/count/{i}"
+            self.store_event(event_data, project_id=project.id)
 
-        data = load_data("javascript", timestamp=before_now(minutes=5))
-        data["transaction"] = "/count/1"
-        self.store_event(data, project_id=project.id)
+        event_data = load_data("javascript", timestamp=before_now(minutes=5))
+        event_data["transaction"] = "/count/1"
+        self.store_event(event_data, project_id=project.id)
 
         orderbys = [
             (["count"], [1, 1, 1, 1, 2, 3]),
@@ -1020,7 +1024,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             data = result["data"]
             assert [x["count"] for x in data] == expected
 
-    def test_field_aliasing_in_selected_columns(self):
+    def test_field_aliasing_in_selected_columns(self) -> None:
         result = errors.query(
             selected_columns=["project.id", "user", "release", "timestamp.to_hour"],
             query="",
@@ -1044,7 +1048,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             "timestamp.to_hour": "date",
         }
 
-    def test_field_alias_with_component(self):
+    def test_field_alias_with_component(self) -> None:
         result = errors.query(
             selected_columns=["project.id", "user", "user.email"],
             query="",
@@ -1064,7 +1068,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             "user.email": "string",
         }
 
-    def test_field_aliasing_in_aggregate_functions_and_groupby(self):
+    def test_field_aliasing_in_aggregate_functions_and_groupby(self) -> None:
         result = errors.query(
             selected_columns=["project.id", "count_unique(user.email)"],
             query="",
@@ -1077,7 +1081,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["project.id"] == self.project.id
         assert data[0]["count_unique_user_email"] == 1
 
-    def test_field_aliasing_in_conditions(self):
+    def test_field_aliasing_in_conditions(self) -> None:
         result = errors.query(
             selected_columns=["project.id", "user.email"],
             query="user.email:bruce@example.com",
@@ -1090,7 +1094,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["project.id"] == self.project.id
         assert data[0]["user.email"] == "bruce@example.com"
 
-    def test_auto_fields_simple_fields(self):
+    def test_auto_fields_simple_fields(self) -> None:
         result = errors.query(
             selected_columns=["user.email", "release"],
             referrer="errors",
@@ -1113,7 +1117,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             "project.name": "string",
         }
 
-    def test_auto_fields_aggregates(self):
+    def test_auto_fields_aggregates(self) -> None:
         result = errors.query(
             selected_columns=["count_unique(user.email)"],
             referrer="errors",
@@ -1125,7 +1129,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert len(data) == 1
         assert data[0]["count_unique_user_email"] == 1
 
-    def test_release_condition(self):
+    def test_release_condition(self) -> None:
         result = errors.query(
             selected_columns=["id", "message"],
             query=f"release:{self.create_release(self.project).version}",
@@ -1146,7 +1150,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["message"] == self.event.message
         assert "event_id" not in data[0]
 
-    def test_semver_condition(self):
+    def test_semver_condition(self) -> None:
         release_1 = self.create_release(version="test@1.2.3")
         release_2 = self.create_release(version="test@1.2.4")
         release_3 = self.create_release(version="test@1.2.5")
@@ -1223,7 +1227,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             release_3_e_2,
         }
 
-    def test_release_stage_condition(self):
+    def test_release_stage_condition(self) -> None:
         replaced_release = self.create_release(
             version="replaced_release",
             environments=[self.environment],
@@ -1308,7 +1312,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             replaced_release_e_2,
         }
 
-    def test_semver_package_condition(self):
+    def test_semver_package_condition(self) -> None:
         release_1 = self.create_release(version="test@1.2.3")
         release_2 = self.create_release(version="test2@1.2.4")
 
@@ -1345,7 +1349,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             release_2_e_1,
         }
 
-    def test_semver_build_condition(self):
+    def test_semver_build_condition(self) -> None:
         release_1 = self.create_release(version="test@1.2.3+123")
         release_2 = self.create_release(version="test2@1.2.4+124")
 
@@ -1389,7 +1393,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         )
         assert {r["id"] for r in result["data"]} == {release_1_e_1, release_1_e_2, release_2_e_1}
 
-    def test_latest_release_condition(self):
+    def test_latest_release_condition(self) -> None:
         result = errors.query(
             selected_columns=["id", "message"],
             query="release:latest",
@@ -1402,7 +1406,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["message"] == self.event.message
         assert "event_id" not in data[0]
 
-    def test_environment_condition(self):
+    def test_environment_condition(self) -> None:
         result = errors.query(
             selected_columns=["id", "message"],
             query=f"environment:{self.create_environment(self.project).name}",
@@ -1422,7 +1426,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["id"] == self.event.event_id
         assert data[0]["message"] == self.event.message
 
-    def test_conditional_filter(self):
+    def test_conditional_filter(self) -> None:
         project2 = self.create_project(organization=self.organization)
         project3 = self.create_project(organization=self.organization)
 
@@ -1452,7 +1456,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["project"] == project2.slug
         assert data[1]["project"] == self.project.slug
 
-    def test_nested_conditional_filter(self):
+    def test_nested_conditional_filter(self) -> None:
         project2 = self.create_project(organization=self.organization)
         self.store_event(
             data={"release": "a" * 32, "timestamp": self.one_min_ago.isoformat()},
@@ -1490,14 +1494,14 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["release"] == "a" * 32
         assert data[1]["release"] == "b" * 32
 
-    def test_conditions_with_special_columns(self):
+    def test_conditions_with_special_columns(self) -> None:
         for val in ["a", "b", "c"]:
-            data = load_data("javascript")
-            data["timestamp"] = self.one_min_ago.isoformat()
-            data["transaction"] = val * 32
-            data["logentry"] = {"formatted": val * 32}
-            data["tags"] = {"sub_customer.is-Enterprise-42": val * 32}
-            self.store_event(data=data, project_id=self.project.id)
+            event_data = load_data("javascript")
+            event_data["timestamp"] = self.one_min_ago.isoformat()
+            event_data["transaction"] = val * 32
+            event_data["logentry"] = {"formatted": val * 32}
+            event_data["tags"] = {"sub_customer.is-Enterprise-42": val * 32}
+            self.store_event(data=event_data, project_id=self.project.id)
 
         result = errors.query(
             selected_columns=["transaction", "message"],
@@ -1535,17 +1539,17 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["transaction"] == "a" * 32
         assert data[0]["sub_customer.is-Enterprise-42"] == "a" * 32
 
-    def test_conditions_with_nested_aggregates(self):
+    def test_conditions_with_nested_aggregates(self) -> None:
         events = [("a", 2), ("b", 3), ("c", 4)]
         for ev in events:
             val = ev[0] * 32
             for i in range(ev[1]):
-                data = load_data("javascript")
-                data["timestamp"] = self.one_min_ago.isoformat()
-                data["transaction"] = f"{val}-{i}"
-                data["logentry"] = {"formatted": val}
-                data["tags"] = {"trek": val}
-                self.store_event(data=data, project_id=self.project.id)
+                event_data = load_data("javascript")
+                event_data["timestamp"] = self.one_min_ago.isoformat()
+                event_data["transaction"] = f"{val}-{i}"
+                event_data["logentry"] = {"formatted": val}
+                event_data["tags"] = {"trek": val}
+                self.store_event(data=event_data, project_id=self.project.id)
 
         result = errors.query(
             selected_columns=["trek", "count()"],
@@ -1584,21 +1588,20 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             )
         assert "used in a condition but is not a selected column" in str(err)
 
-    def test_conditions_with_timestamps(self):
+    def test_conditions_with_timestamps(self) -> None:
         events = [("a", 1), ("b", 2), ("c", 3)]
         for t, ev in enumerate(events):
             val = ev[0] * 32
             for i in range(ev[1]):
-                data = load_data("javascript", timestamp=self.now - timedelta(seconds=3 * t + 1))
-                data["transaction"] = f"{val}"
-                self.store_event(data=data, project_id=self.project.id)
+                event_data = load_data(
+                    "javascript", timestamp=self.now - timedelta(seconds=3 * t + 1)
+                )
+                event_data["transaction"] = f"{val}"
+                self.store_event(data=event_data, project_id=self.project.id)
 
         results = errors.query(
             selected_columns=["transaction", "count()"],
-            query="event.type:error AND (timestamp:<{} OR timestamp:>{})".format(
-                (self.now - timedelta(seconds=5)).isoformat(),
-                (self.now - timedelta(seconds=3)).isoformat(),
-            ),
+            query=f"event.type:error AND (timestamp:<{(self.now - timedelta(seconds=5)).isoformat()} OR timestamp:>{(self.now - timedelta(seconds=3)).isoformat()})",
             snuba_params=SnubaParams(
                 projects=[self.project],
                 start=self.two_min_ago,
@@ -1616,7 +1619,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[1]["transaction"] == "c" * 32
         assert data[1]["count"] == 3
 
-    def test_timestamp_rollup_filter(self):
+    def test_timestamp_rollup_filter(self) -> None:
         event_hour = self.event_time.replace(minute=0, second=0)
         result = errors.query(
             selected_columns=["project.id", "user", "release"],
@@ -1637,10 +1640,10 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
             "release": "string",
         }
 
-    def test_count_with_or(self):
-        data = load_data("javascript", timestamp=before_now(seconds=3))
-        data["transaction"] = "a" * 32
-        self.store_event(data=data, project_id=self.project.id)
+    def test_count_with_or(self) -> None:
+        event_data = load_data("javascript", timestamp=before_now(seconds=3))
+        event_data["transaction"] = "a" * 32
+        self.store_event(data=event_data, project_id=self.project.id)
 
         results = errors.query(
             selected_columns=["transaction", "count()"],
@@ -1656,7 +1659,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["transaction"] == "a" * 32
         assert data[0]["count"] == 1
 
-    def test_access_to_private_functions(self):
+    def test_access_to_private_functions(self) -> None:
         # using private functions directly without access should error
         with pytest.raises(InvalidSearchQuery, match="array_join: no access to private function"):
             errors.query(
@@ -1702,10 +1705,10 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
                     use_aggregate_conditions=True,
                 )
 
-    def test_any_function(self):
-        data = load_data("javascript", timestamp=before_now(seconds=3))
-        data["transaction"] = "a" * 32
-        self.store_event(data=data, project_id=self.project.id)
+    def test_any_function(self) -> None:
+        event_data = load_data("javascript", timestamp=before_now(seconds=3))
+        event_data["transaction"] = "a" * 32
+        self.store_event(data=event_data, project_id=self.project.id)
 
         results = errors.query(
             selected_columns=["count()", "any(transaction)", "any(user.id)"],
@@ -1724,7 +1727,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
         assert data[0]["any_user_id"] == "1"
         assert data[0]["count"] == 1
 
-    def test_offsets(self):
+    def test_offsets(self) -> None:
         self.store_event(
             data={"message": "hello1", "timestamp": self.one_min_ago.isoformat()},
             project_id=self.project.id,
@@ -1751,7 +1754,7 @@ class ErrorsQueryIntegrationTest(SnubaTestCase, TestCase):
 
 
 class ErrorsArithmeticTest(SnubaTestCase, TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
 
         self.day_ago = before_now(days=1).replace(hour=10, minute=0, second=0, microsecond=0)
@@ -1766,7 +1769,7 @@ class ErrorsArithmeticTest(SnubaTestCase, TestCase):
         )
         self.query = ""
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         results = errors.query(
             selected_columns=[
                 "count()",

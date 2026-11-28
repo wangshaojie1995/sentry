@@ -21,9 +21,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-import userEvent from '@testing-library/user-event'; // eslint-disable-line no-restricted-imports
+import {userEvent} from '@testing-library/user-event'; // eslint-disable-line no-restricted-imports
 
-import {type Matcher, waitFor, within} from 'sentry-test/reactTestingLibrary';
+import {waitFor, within, type Matcher} from 'sentry-test/reactTestingLibrary';
 
 /**
  * Find the react-select container from its input field
@@ -34,9 +34,7 @@ function getReactSelectContainerFromInput(input: HTMLElement): HTMLElement {
 
 type User = ReturnType<typeof userEvent.setup> | typeof userEvent;
 
-type UserEventOptions = {
-  user?: User;
-};
+type UserEventOptions = {user?: User};
 
 /**
  * Open the select's dropdown menu.
@@ -183,5 +181,4 @@ const clearAll = async (
   await clear(clearAllButton, {user});
 };
 
-const selectEvent = {select, create, clearFirst, clearAll, openMenu};
-export default selectEvent;
+export const selectEvent = {select, create, clearFirst, clearAll, openMenu};

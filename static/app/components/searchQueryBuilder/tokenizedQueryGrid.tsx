@@ -1,4 +1,4 @@
-import {useLayoutEffect, useRef} from 'react';
+import {useEffect, useLayoutEffect, useRef} from 'react';
 import styled from '@emotion/styled';
 import type {AriaGridListOptions} from '@react-aria/gridlist';
 import {Item} from '@react-stately/collections';
@@ -6,34 +6,54 @@ import type {ListState} from '@react-stately/list';
 import {useListState} from '@react-stately/list';
 import type {CollectionChildren} from '@react-types/shared';
 
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import {KeyboardSelection} from 'sentry/components/searchQueryBuilder/hooks/useKeyboardSelection';
-import {useQueryBuilderGrid} from 'sentry/components/searchQueryBuilder/hooks/useQueryBuilderGrid';
-import {useSelectOnDrag} from 'sentry/components/searchQueryBuilder/hooks/useSelectOnDrag';
-import {useUndoStack} from 'sentry/components/searchQueryBuilder/hooks/useUndoStack';
-import {SelectionKeyHandler} from 'sentry/components/searchQueryBuilder/selectionKeyHandler';
-import {SearchQueryBuilderBoolean} from 'sentry/components/searchQueryBuilder/tokens/boolean';
-import {SearchQueryBuilderFilter} from 'sentry/components/searchQueryBuilder/tokens/filter/filter';
-import {SearchQueryBuilderFreeText} from 'sentry/components/searchQueryBuilder/tokens/freeText';
-import {SearchQueryBuilderParen} from 'sentry/components/searchQueryBuilder/tokens/paren';
-import {makeTokenKey} from 'sentry/components/searchQueryBuilder/utils';
-import {type ParseResultToken, Token} from 'sentry/components/searchSyntax/parser';
+import {Token, type ParseResultToken} from 'sentry/components/searchSyntax/parser';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+
+import {KeyboardSelection} from './hooks/useKeyboardSelection';
+import {useQueryBuilderGrid} from './hooks/useQueryBuilderGrid';
+import {useSelectOnDrag} from './hooks/useSelectOnDrag';
+import {useUndoStack} from './hooks/useUndoStack';
+import {SearchQueryBuilderBoolean} from './tokens/boolean';
+import {SearchQueryBuilderFilter} from './tokens/filter/filter';
+import {SearchQueryBuilderFreeText} from './tokens/freeText';
+import {SearchQueryBuilderParen} from './tokens/paren';
+import {useSearchQueryBuilderLayout, useSearchQueryBuilderState} from './context';
+import {SelectionKeyHandler} from './selectionKeyHandler';
+import {makeTokenKey} from './utils';
 
 interface TokenizedQueryGridProps {
   actionBarWidth: number;
+  autoFocus: boolean;
+  hideSearchIcon?: boolean;
   label?: string;
 }
 
 interface GridProps extends AriaGridListOptions<ParseResultToken> {
   actionBarWidth: number;
+  autoFocus: boolean;
   children: CollectionChildren<ParseResultToken>;
   items: ParseResultToken[];
+  hideSearchIcon?: boolean;
+}
+
+function useAutoFocus(autoFocus: boolean, state: ListState<ParseResultToken>) {
+  const {dispatch} = useSearchQueryBuilderState();
+  const autoFocused = useRef(!autoFocus);
+
+  useEffect(() => {
+    if (autoFocused.current) {
+      return; // already focused
+    }
+
+    state.selectionManager.setFocused(true);
+    state.selectionManager.setFocusedKey(state.collection.getLastKey());
+    autoFocused.current = true;
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
+  }, [dispatch, state.collection, state.selectionManager]);
 }
 
 function useApplyFocusOverride(state: ListState<ParseResultToken>) {
-  const {focusOverride, dispatch} = useSearchQueryBuilder();
+  const {focusOverride, dispatch} = useSearchQueryBuilderState();
 
   useLayoutEffect(() => {
     if (focusOverride && !focusOverride.part) {
@@ -49,10 +69,11 @@ function useApplyFocusOverride(state: ListState<ParseResultToken>) {
   }, [dispatch, focusOverride, state.collection, state.selectionManager]);
 }
 
-function Grid(props: GridProps) {
+function Grid({hideSearchIcon, ...props}: GridProps) {
   const ref = useRef<HTMLDivElement>(null);
   const selectionKeyHandlerRef = useRef<HTMLInputElement>(null);
-  const {size} = useSearchQueryBuilder();
+  const {dispatch} = useSearchQueryBuilderState();
+  const {size, menuPresentation} = useSearchQueryBuilderLayout();
   const state = useListState<ParseResultToken>({
     ...props,
     selectionBehavior: 'replace',
@@ -74,6 +95,7 @@ function Grid(props: GridProps) {
     selectionKeyHandlerRef,
     undo,
   });
+  useAutoFocus(props.autoFocus, state);
   useApplyFocusOverride(state);
   useSelectOnDrag(state);
 
@@ -81,11 +103,24 @@ function Grid(props: GridProps) {
     <SearchQueryGridWrapper
       {...gridProps}
       ref={ref}
-      size={size}
+      $hideSearchIcon={hideSearchIcon}
+      $menuPresentation={menuPresentation}
       style={size === 'small' ? undefined : {paddingRight: props.actionBarWidth + 12}}
+      onBlur={e => {
+        if (ref.current?.contains(e.relatedTarget)) {
+          return;
+        }
+
+        dispatch({type: 'COMMIT_QUERY'});
+      }}
     >
-      <SelectionKeyHandler ref={selectionKeyHandlerRef} state={state} undo={undo} />
-      {[...state.collection].map(item => {
+      <SelectionKeyHandler
+        ref={selectionKeyHandlerRef}
+        state={state}
+        undo={undo}
+        gridRef={ref}
+      />
+      {Array.from(state.collection, item => {
         const token = item.value;
 
         switch (token?.type) {
@@ -135,8 +170,13 @@ function Grid(props: GridProps) {
   );
 }
 
-export function TokenizedQueryGrid({label, actionBarWidth}: TokenizedQueryGridProps) {
-  const {parsedQuery} = useSearchQueryBuilder();
+export function TokenizedQueryGrid({
+  autoFocus,
+  label,
+  actionBarWidth,
+  hideSearchIcon,
+}: TokenizedQueryGridProps) {
+  const {parsedQuery} = useSearchQueryBuilderState();
 
   // Shouldn't ever get here since we will render the plain text input instead
   if (!parsedQuery) {
@@ -146,10 +186,12 @@ export function TokenizedQueryGrid({label, actionBarWidth}: TokenizedQueryGridPr
   return (
     <KeyboardSelection>
       <Grid
+        autoFocus={autoFocus}
         aria-label={label ?? t('Create a search query')}
         items={parsedQuery}
         selectionMode="multiple"
         actionBarWidth={actionBarWidth}
+        hideSearchIcon={hideSearchIcon}
       >
         {item => (
           <Item key={makeTokenKey(item, parsedQuery)}>
@@ -161,14 +203,35 @@ export function TokenizedQueryGrid({label, actionBarWidth}: TokenizedQueryGridPr
   );
 }
 
-const SearchQueryGridWrapper = styled('div')<{size: 'small' | 'normal'}>`
-  padding-top: ${space(0.75)};
-  padding-bottom: ${space(0.75)};
-  padding-left: ${p => (p.size === 'small' ? space(0.75) : '32px')};
-  padding-right: ${space(0.75)};
+function getGridPaddingLeft(
+  hideSearchIcon: boolean | undefined,
+  menuPresentation: 'floating' | 'panel' | undefined,
+  space: {lg: string; sm: string}
+) {
+  if (!hideSearchIcon) {
+    return '32px';
+  }
+  if (menuPresentation === 'panel') {
+    return `calc(${space.lg} - 1px)`;
+  }
+  return space.sm;
+}
+
+const SearchQueryGridWrapper = styled('div')<{
+  $hideSearchIcon?: boolean;
+  $menuPresentation?: 'floating' | 'panel';
+}>`
+  /* calc + 1px to account for the border */
+  padding-top: calc(${p => p.theme.space.xs} + 1px);
+  padding-bottom: calc(${p => p.theme.space.xs} + 1px);
+  /* Reserves room for the leading search icon unless it is hidden. Panel mode
+   * matches suggestion offset (space.lg minus this field's 1px border). */
+  padding-left: ${p =>
+    getGridPaddingLeft(p.$hideSearchIcon, p.$menuPresentation, p.theme.space)};
+  padding-right: ${p => p.theme.space.sm};
   display: flex;
   align-items: stretch;
-  row-gap: ${space(0.5)};
+  row-gap: ${p => p.theme.space.xs};
   flex-wrap: wrap;
 
   &:focus {

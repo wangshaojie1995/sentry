@@ -10,16 +10,25 @@ inputs:
   python-version:
     description: 'python version to install'
     required: false
-    default: '3.13.1'
+    default: '3.13.18'
   mode:
     description: 'Mode to bring up by new devservices'
     required: false
     default: 'default'
+  skip-devservices:
+    description: 'Skip bringing up devservices'
+    required: false
+    default: 'false'
+  devservices-timeout-minutes:
+    description: 'Maximum minutes for devservices up'
+    required: false
+    default: '10'
+  early-devservices:
+    description: 'Start devservices before the venv setup, so the two overlap (see devservices-bg.py)'
+    required: false
+    default: 'false'
 
 outputs:
-  yarn-cache-dir:
-    description: 'Path to yarn cache'
-    value: ${{ steps.config.outputs.yarn-cache-dir }}
   matrix-instance-number:
     description: 'The matrix instance number (starting at 1)'
     value: ${{ steps.config.outputs.matrix-instance-number }}
@@ -40,10 +49,12 @@ runs:
         # If you have other things like python-version: [foo, bar, baz] then the sharding logic
         # isn't right because job-total will be 3x larger and you'd never run 2/3 of the tests.
         # MATRIX_INSTANCE_TOTAL: ${{ strategy.job-total }}
-      run: |
+      run: | # zizmor: ignore[github-env] -- fixed CI defaults, no PR or event data
+        echo "SENTRY_SKIP_SERVICE_VALIDATION=1" >> $GITHUB_ENV
+
+        # for actions/setup-python which always runs pip install
         echo "PIP_DISABLE_PIP_VERSION_CHECK=on" >> $GITHUB_ENV
         echo "PIP_INDEX_URL=https://pypi.devinfra.sentry.io/simple" >> $GITHUB_ENV
-        echo "SENTRY_SKIP_BACKEND_VALIDATION=1" >> $GITHUB_ENV
 
         ### node configuration ###
         echo "NODE_ENV=development" >> $GITHUB_ENV
@@ -51,7 +62,6 @@ runs:
         ### pytest configuration ###
         echo "PY_COLORS=1" >> "$GITHUB_ENV"
         echo "PYTEST_ADDOPTS=--reruns=5 --durations=10 --fail-slow=60s" >> $GITHUB_ENV
-        echo "COVERAGE_CORE=sysmon" >> "$GITHUB_ENV"
 
         ### pytest-sentry configuration ###
         if [ "$GITHUB_REPOSITORY" = "getsentry/sentry" ]; then
@@ -82,11 +92,39 @@ runs:
           echo "TOTAL_TEST_GROUPS=$MATRIX_INSTANCE_TOTAL" >> $GITHUB_ENV
         fi
 
-    - uses: getsentry/action-setup-venv@a133e6fd5fa6abd3f590a1c106abda344f5df69f # v2.1.0
+    - name: Clear Python cache
+      shell: bash --noprofile --norc -eo pipefail -ux {0}
+      env:
+        WORKDIR: ${{ inputs.workdir }}
+      run: |
+        cd "$WORKDIR"
+        find . -not -path './.venv/*' -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+        find . -not -path './.venv/*' -type f -name "*.pyc" -delete 2>/dev/null || true
+
+    - uses: astral-sh/setup-uv@884ad927a57e558e7a70b92f2bccf9198a4be546 # v6
+      with:
+        version: '0.13.7'
+        # we just cache the venv-dir directly in action-setup-venv
+        enable-cache: false
+
+    - name: Start devservices in the background
+      if: ${{ inputs.early-devservices == 'true' && inputs.skip-devservices != 'true' }}
+      shell: bash --noprofile --norc -eo pipefail -ux {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ENABLE_AUTORUN_MIGRATION_SEARCH_ISSUES: '1'
+        DEVSERVICES_WORKDIR: ${{ inputs.workdir }}
+        DEVSERVICES_LOCKFILE: ${{ inputs.workdir }}/uv.lock
+        DEVSERVICES_TIMEOUT: ${{ inputs.devservices-timeout-minutes }}
+        DEVSERVICES_MODE: ${{ inputs.mode }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: python3 "$ACTION_PATH/devservices-bg.py" start
+
+    - uses: getsentry/action-setup-venv@3a832a9604b3e1a4202ae559248f26867b467cc7 # v2.1.1
       with:
         python-version: ${{ inputs.python-version }}
-        cache-dependency-path: ${{ inputs.workdir }}/requirements-dev-frozen.txt
-        install-cmd: cd ${{ inputs.workdir }} && pip install -r requirements-dev-frozen.txt
+        cache-dependency-path: ${{ inputs.workdir }}/uv.lock
+        install-cmd: cd ${{ inputs.workdir }} && uv sync --frozen --active
 
     - name: Set up outputs
       id: config
@@ -94,33 +132,49 @@ runs:
         MATRIX_INSTANCE: ${{ matrix.instance }}
       shell: bash --noprofile --norc -eo pipefail -ux {0}
       run: |
-        echo "yarn-cache-dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
         echo "matrix-instance-number=$(($MATRIX_INSTANCE+1))" >> "$GITHUB_OUTPUT"
         echo "matrix-instance-total=$((${MATRIX_INSTANCE_TOTAL:-}))" >> "$GITHUB_OUTPUT"
 
-    - name: Install python dependencies
+    # We need to install editable otherwise things like check migration will fail.
+    - name: Install sentry
       shell: bash --noprofile --norc -eo pipefail -ux {0}
-      env:
-        # This is necessary when other repositories (e.g. relay) want to take advantage of this workflow
-        # without needing to fork it. The path needed is the one where setup.py is located
-        WORKDIR: ${{ inputs.workdir }}
-      run: |
-        cd "$WORKDIR"
-        # We need to install editable otherwise things like check migration will fail.
-        python3 -m tools.fast_editable --path .
+      # This is necessary when other repositories (e.g. relay) want to take advantage of this workflow
+      # without needing to fork it. The path needed is the one where pyproject.toml is located
+      working-directory: ${{ inputs.workdir }}
+      run: uv pip install --no-deps -e .
 
     - name: Start new devservices
+      if: ${{ inputs.skip-devservices != 'true' }}
       shell: bash --noprofile --norc -eo pipefail -ux {0}
       env:
+        ACTION_PATH: ${{ github.action_path }}
+        EARLY_DEVSERVICES: ${{ inputs.early-devservices }}
         WORKDIR: ${{ inputs.workdir }}
         ENABLE_AUTORUN_MIGRATION_SEARCH_ISSUES: '1'
-      run: |
+        DEVSERVICES_TIMEOUT: ${{ inputs.devservices-timeout-minutes }}
+        DEVSERVICES_MODE: ${{ inputs.mode }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: | # zizmor: ignore[github-env] -- fixed CI defaults, no PR or event data
         sentry init
 
-        # This is necessary to bring up devservices with appropriate sentry config
-        cd "$WORKDIR"
+        if [ "$EARLY_DEVSERVICES" = true ]; then
+          python3 "$ACTION_PATH/devservices-bg.py" wait
+        else
+          # Prevent git from spawning background gc/maintenance processes during
+          # dependency clones, which races with shutil.copytree (git 2.54 regression).
+          git config --global gc.auto 0
+          git config --global maintenance.auto 0
+          git config --global fetch.writeCommitGraph false
 
-        devservices up --mode ${{ inputs.mode }}
+          # This is necessary to bring up devservices with appropriate sentry config
+          cd "$WORKDIR"
+
+          timeout "${DEVSERVICES_TIMEOUT}m" devservices up --mode "$DEVSERVICES_MODE"
+
+          git config --global --unset gc.auto
+          git config --global --unset maintenance.auto
+          git config --global --unset fetch.writeCommitGraph
+        fi
 
         # have tests listen on the docker gateway ip so loopback can occur
         echo "DJANGO_LIVE_TEST_SERVER_ADDRESS=$(docker network inspect bridge --format='{{(index .IPAM.Config 0).Gateway}}')" >> "$GITHUB_ENV"

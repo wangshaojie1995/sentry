@@ -11,7 +11,7 @@ import {
 } from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import {SourceMapsList} from 'sentry/views/settings/projectSourceMaps/sourceMapsList';
+import {SourceMapsList} from './sourceMapsList';
 
 function renderReleaseBundlesMockRequests({
   orgSlug,
@@ -36,6 +36,8 @@ function renderReleaseBundlesMockRequests({
           }),
         ],
   });
+
+  MockApiClient.addMockResponse({url: `/organizations/${orgSlug}/releases/`, body: []});
 
   return {sourceMaps};
 }
@@ -62,10 +64,10 @@ function renderDebugIdBundlesMockRequests({
   return {artifactBundles, artifactBundlesDeletion};
 }
 
-describe('ProjectSourceMaps', function () {
-  describe('Artifact Bundles', function () {
-    it('renders default state', async function () {
-      const {organization, project, router, routerProps} = initializeOrg({
+describe('ProjectSourceMaps', () => {
+  describe('Artifact Bundles', () => {
+    it('renders default state', async () => {
+      const {organization, project, routerProps} = initializeOrg({
         router: {
           location: {
             query: {},
@@ -87,16 +89,8 @@ describe('ProjectSourceMaps', function () {
         projectSlug: project.slug,
       });
 
-      render(<SourceMapsList project={project} {...routerProps} />, {
-        router,
-        organization,
-      });
+      render(<SourceMapsList project={project} {...routerProps} />, {organization});
       expect(mockRequests.artifactBundles).toHaveBeenCalledTimes(1);
-
-      // Title
-      expect(
-        screen.getByRole('heading', {name: 'Source Map Uploads'})
-      ).toBeInTheDocument();
 
       // Search bar
       expect(
@@ -142,8 +136,32 @@ describe('ProjectSourceMaps', function () {
       });
     });
 
-    it('renders empty state', async function () {
-      const {organization, project, routerProps, router} = initializeOrg({
+    it('links unsupported project platforms to the JavaScript source maps docs', async () => {
+      const {organization, project, routerProps} = initializeOrg({
+        project: {platform: 'python'},
+      });
+
+      renderReleaseBundlesMockRequests({
+        orgSlug: organization.slug,
+        projectSlug: project.slug,
+        empty: true,
+      });
+      renderDebugIdBundlesMockRequests({
+        orgSlug: organization.slug,
+        projectSlug: project.slug,
+        empty: true,
+      });
+
+      render(<SourceMapsList project={project} {...routerProps} />, {organization});
+
+      expect(await screen.findByRole('link', {name: /read the docs/i})).toHaveAttribute(
+        'href',
+        'https://docs.sentry.io/platforms/javascript/sourcemaps/'
+      );
+    });
+
+    it('renders empty state', async () => {
+      const {organization, project, routerProps} = initializeOrg({
         router: {
           location: {
             query: {},
@@ -166,12 +184,42 @@ describe('ProjectSourceMaps', function () {
         empty: true,
       });
 
-      render(<SourceMapsList project={project} {...routerProps} />, {
-        router,
-        organization,
+      render(<SourceMapsList project={project} {...routerProps} />, {organization});
+
+      expect(await screen.findByText('No source maps uploaded')).toBeInTheDocument();
+    });
+
+    it('pushes the search and drops the cursor when searching', async () => {
+      const {organization, project} = initializeOrg();
+      renderReleaseBundlesMockRequests({
+        orgSlug: organization.slug,
+        projectSlug: project.slug,
+        empty: true,
+      });
+      renderDebugIdBundlesMockRequests({
+        orgSlug: organization.slug,
+        projectSlug: project.slug,
+        empty: true,
       });
 
-      expect(await screen.findByText('No source map uploads found')).toBeInTheDocument();
+      const {router} = render(<SourceMapsList project={project} />, {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${organization.slug}/projects/${project.slug}/source-maps/`,
+            query: {cursor: '0:100:0'},
+          },
+        },
+      });
+      const searchBar = screen.getByPlaceholderText('Filter by Debug ID or Upload ID');
+
+      await userEvent.type(searchBar, 'abc{enter}');
+      await waitFor(() => expect(router.location.query).toEqual({query: 'abc'}));
+      expect(router.historyAction).toBe('PUSH');
+
+      await userEvent.clear(searchBar);
+      await userEvent.keyboard('{enter}');
+      await waitFor(() => expect(router.location.query).toEqual({query: ''}));
     });
   });
 });

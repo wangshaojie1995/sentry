@@ -5,6 +5,7 @@
 
 from abc import abstractmethod
 from collections.abc import Callable
+from typing import Any, cast
 
 from django.db.models.base import Model
 
@@ -27,13 +28,13 @@ DEFAULT_IMPORT_FLAGS = RpcImportFlags.into_rpc(ImportFlags())
 class ImportExportService(RpcService):
     """
     A service for bulk importing and exporting models to and from JSON. All import/export operations
-    must be triggered from either a REGION or MONOLITH silo, but never from the CONTROL silo.
+    must be triggered from either a CELL or MONOLITH silo, but never from the CONTROL silo.
 
     Unlike most other RPC services, the `..._by_model` methods in this service select their
     implementations (local vs remote) based on their inputs. Specifically, they choose whether or
-    not to perform the underlying operation in the REGION (where all import/export operations must
+    not to perform the underlying operation in the CELL (where all import/export operations must
     start) or the CONTROL silo depending on the model being imported (aka the `model_name`
-    argument): if the model is a REGION model, the operation proceeds locally, whereas for CONTROL
+    argument): if the model is a CELL model, the operation proceeds locally, whereas for CONTROL
     models, an RPC call is made into the CONTROL silo.
 
     In cases where Sentry is running in MONOLITH mode, the local implementation is always used,
@@ -71,7 +72,7 @@ class ImportExportService(RpcService):
     @staticmethod
     def get_importer_for_model(
         model: type[Model],
-    ) -> Callable:
+    ) -> Callable[..., Any]:
         """
         Called should resolve their implementation of `export_by_model` by calling this method
         first, rather than calling `export_by_model` directly. See this class' comment for more
@@ -80,7 +81,10 @@ class ImportExportService(RpcService):
 
         if SiloMode.CONTROL in model._meta.silo_limit.modes:  # type: ignore[attr-defined]
             return import_export_service.import_by_model
-        return ImportExportService.get_local_implementation().import_by_model  # type: ignore[attr-defined]
+        return cast(
+            "Callable[..., Any]",
+            ImportExportService.get_local_implementation().import_by_model,  # type: ignore[attr-defined]
+        )
 
     @rpc_method
     @abstractmethod
@@ -103,7 +107,7 @@ class ImportExportService(RpcService):
     @staticmethod
     def get_exporter_for_model(
         model: type[Model],
-    ) -> Callable:
+    ) -> Callable[..., Any]:
         """
         Called should resolve their implementation of `export_by_model` by calling this method
         first, rather than calling `export_by_model` directly. See this class' comment for more
@@ -112,7 +116,10 @@ class ImportExportService(RpcService):
 
         if SiloMode.CONTROL in model._meta.silo_limit.modes:  # type: ignore[attr-defined]
             return import_export_service.export_by_model
-        return ImportExportService.get_local_implementation().export_by_model  # type: ignore[attr-defined]
+        return cast(
+            "Callable[..., Any]",
+            ImportExportService.get_local_implementation().export_by_model,  # type: ignore[attr-defined]
+        )
 
     @rpc_method
     @abstractmethod

@@ -1,12 +1,8 @@
-import {LocationFixture} from 'sentry-fixture/locationFixture';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
+import {useParams as useReactRouterParams} from 'react-router';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import type {RouteContextInterface} from 'sentry/types/legacyReactRouter';
-import {useParams} from 'sentry/utils/useParams';
-import {useTestRouteContext} from 'sentry/utils/useRouteContext';
-import {TestRouteContext} from 'sentry/views/routeContext';
+import {useParams} from './useParams';
 
 const mockUsingCustomerDomain = jest.fn();
 const mockCustomerDomain = jest.fn();
@@ -35,18 +31,9 @@ describe('useParams', () => {
         return null;
       }
 
-      const routeContext: RouteContextInterface = {
-        location: LocationFixture(),
-        params: {},
-        router: RouterFixture(),
-        routes: [],
-      };
-
-      render(
-        <TestRouteContext.Provider value={routeContext}>
-          <HomePage />
-        </TestRouteContext.Provider>
-      );
+      render(<HomePage />, {
+        initialRouterConfig: {route: '/issues/', location: {pathname: '/issues/'}},
+      });
 
       expect(params).toEqual({});
     });
@@ -60,99 +47,67 @@ describe('useParams', () => {
         return null;
       }
 
-      const routeContext: RouteContextInterface = {
-        location: LocationFixture(),
-        params: {slug: 'sentry'},
-        router: RouterFixture(),
-        routes: [],
-      };
-
-      render(
-        <TestRouteContext.Provider value={routeContext}>
-          <HomePage />
-        </TestRouteContext.Provider>
-      );
+      render(<HomePage />, {
+        initialRouterConfig: {
+          route: '/organizations/:slug/',
+          location: {pathname: '/organizations/sentry/'},
+        },
+      });
       expect(params).toEqual({slug: 'sentry'});
     });
   });
 
-  describe('customer domains', function () {
-    afterEach(function () {
+  describe('customer domains', () => {
+    afterEach(() => {
       jest.resetAllMocks();
     });
 
-    it('populates orgId when customer domain is being used', function () {
+    it('populates orgId when customer domain is being used', () => {
       mockUsingCustomerDomain.mockReturnValue(true);
       mockCustomerDomain.mockReturnValue('albertos-apples');
 
       let originalParams: any;
-      let useParamsValue: any;
+      let paramsValue: any;
 
       function Component() {
-        const {params} = useTestRouteContext()!;
-        originalParams = params;
-        useParamsValue = useParams();
-        return (
-          <div>rendered component for org: {useParamsValue.orgId ?? 'no org id'}</div>
-        );
+        originalParams = useReactRouterParams();
+        paramsValue = useParams();
+        return <div>rendered component for org: {paramsValue.orgId ?? 'no org id'}</div>;
       }
 
-      const routeContext: RouteContextInterface = {
-        location: LocationFixture(),
-        params: {},
-        router: RouterFixture(),
-        routes: [],
-      };
-
-      render(
-        <TestRouteContext.Provider value={routeContext}>
-          <Component />
-        </TestRouteContext.Provider>
-      );
+      render(<Component />, {
+        initialRouterConfig: {route: '/issues/', location: {pathname: '/issues/'}},
+      });
 
       expect(
         screen.getByText('rendered component for org: albertos-apples')
       ).toBeInTheDocument();
       expect(originalParams).toEqual({});
-      expect(useParamsValue).toEqual({
-        orgId: 'albertos-apples',
-      });
+      expect(paramsValue).toEqual({orgId: 'albertos-apples'});
     });
 
-    it('does not populate orgId when customer domain is not being used', function () {
+    it('does not populate orgId when customer domain is not being used', () => {
       mockUsingCustomerDomain.mockReturnValue(false);
       mockCustomerDomain.mockReturnValue(undefined);
 
       let originalParams: any;
-      let useParamsValue: any;
+      let paramsValue: any;
 
       function Component() {
-        const {params} = useTestRouteContext()!;
-        originalParams = params;
-        useParamsValue = useParams();
-        return (
-          <div>rendered component for org: {useParamsValue.orgId ?? 'no org id'}</div>
-        );
+        originalParams = useReactRouterParams();
+        paramsValue = useParams();
+        return <div>rendered component for org: {paramsValue.orgId ?? 'no org id'}</div>;
       }
 
-      const routeContext: RouteContextInterface = {
-        location: LocationFixture(),
-        params: {},
-        router: RouterFixture(),
-        routes: [],
-      };
-
-      render(
-        <TestRouteContext.Provider value={routeContext}>
-          <Component />
-        </TestRouteContext.Provider>
-      );
+      render(<Component />, {
+        initialRouterConfig: {route: '/issues/', location: {pathname: '/issues/'}},
+      });
 
       expect(
         screen.getByText('rendered component for org: no org id')
       ).toBeInTheDocument();
       expect(originalParams).toEqual({});
-      expect(useParamsValue).toEqual({});
+      expect(paramsValue).toEqual({});
     });
   });
 });

@@ -1,22 +1,21 @@
 import {Fragment, useCallback, useMemo, useState} from 'react';
-import styled from '@emotion/styled';
+import {useMutation} from '@tanstack/react-query';
 
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  addSuccessMessage,
-} from 'sentry/actionCreators/indicator';
-import {Button} from 'sentry/components/button';
-import Switch from 'sentry/components/switchButton';
+import {Button} from '@sentry/scraps/button';
+import {Switch} from '@sentry/scraps/switch';
+import {Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {
   OrganizationIntegration,
   ServerlessFunction,
 } from 'sentry/types/integrations';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 interface IntegrationServerlessRowProps {
   integration: OrganizationIntegration;
@@ -29,10 +28,20 @@ export function IntegrationServerlessRow({
   onUpdate,
   serverlessFunction,
 }: IntegrationServerlessRowProps) {
-  const api = useApi();
   const organization = useOrganization();
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const endpoint = `/organizations/${organization.slug}/integrations/${integration.id}/serverless-functions/`;
+
+  const {mutateAsync: updateServerlessFunction} = useMutation({
+    mutationFn: (data: {action: string; target: string}) =>
+      fetchMutation<ServerlessFunction>({
+        url: getApiUrl(
+          '/organizations/$organizationIdOrSlug/integrations/$integrationId/serverless-functions/',
+          {path: {organizationIdOrSlug: organization.slug, integrationId: integration.id}}
+        ),
+        method: 'POST',
+        data,
+      }),
+  });
 
   const {version} = serverlessFunction;
   // during optimistic update, we might be enabled without a version
@@ -54,141 +63,77 @@ export function IntegrationServerlessRow({
   );
 
   const handleUpdate = useCallback(async () => {
-    const data = {
-      action: 'updateVersion',
-      target: serverlessFunction.name,
-    };
+    const data = {action: 'updateVersion', target: serverlessFunction.name};
     try {
       setIsSubmitting(true);
       // don't know the latest version but at least optimistically remove the update button
       onUpdate({outOfDate: false});
-      addLoadingMessage();
+      toast.loading(t('Saving changes...'));
       recordAction('updateVersion');
-      const resp = await api.requestPromise(endpoint, {
-        method: 'POST',
-        data,
-      });
+      const resp = await updateServerlessFunction(data);
       // update remaining after response
       onUpdate(resp);
-      addSuccessMessage(t('Success'));
-    } catch (err) {
+      toast.success(t('Success'));
+    } catch (err: any) {
       // restore original on failure
       onUpdate(serverlessFunction);
-      addErrorMessage(err.responseJSON?.detail ?? t('Error occurred'));
+      const detail: unknown = err.responseJSON?.detail;
+      toast.error(typeof detail === 'string' ? detail : t('Error occurred'));
     }
     setIsSubmitting(false);
-  }, [api, endpoint, onUpdate, recordAction, serverlessFunction]);
+  }, [onUpdate, recordAction, serverlessFunction, updateServerlessFunction]);
 
-  const handleToggle = useCallback(async () => {
+  const handleToggle = async () => {
     const action = serverlessFunction.enabled ? 'disable' : 'enable';
-    const data = {
-      action,
-      target: serverlessFunction.name,
-    };
+    const data = {action, target: serverlessFunction.name};
     try {
-      addLoadingMessage();
+      toast.loading(t('Saving changes...'));
       setIsSubmitting(true);
       // optimistically update enable state
       onUpdate({enabled: !serverlessFunction.enabled});
       recordAction(action);
-      const resp = await api.requestPromise(endpoint, {
-        method: 'POST',
-        data,
-      });
+      const resp = await updateServerlessFunction(data);
       // update remaining after response
       onUpdate(resp);
-      addSuccessMessage(t('Success'));
-    } catch (err) {
+      toast.success(t('Success'));
+    } catch (err: any) {
       // restore original on failure
       onUpdate(serverlessFunction);
-      addErrorMessage(err.responseJSON?.detail ?? t('Error occurred'));
+      const detail: unknown = err.responseJSON?.detail;
+      toast.error(typeof detail === 'string' ? detail : t('Error occurred'));
     }
     setIsSubmitting(false);
-  }, [api, endpoint, onUpdate, recordAction, serverlessFunction]);
+  };
 
   const layerStatus = useMemo(() => {
     if (!serverlessFunction.outOfDate) {
       return serverlessFunction.enabled ? t('Latest') : t('Disabled');
     }
     return (
-      <UpdateButton size="sm" priority="primary" onClick={handleUpdate}>
+      <Button size="sm" variant="primary" onClick={handleUpdate}>
         {t('Update')}
-      </UpdateButton>
+      </Button>
     );
   }, [serverlessFunction.outOfDate, serverlessFunction.enabled, handleUpdate]);
 
   return (
-    <Item>
-      <NameWrapper>
-        <NameRuntimeVersionWrapper>
-          <Name>{serverlessFunction.name}</Name>
-          <RuntimeAndVersion>
-            <DetailWrapper>{serverlessFunction.runtime}</DetailWrapper>
-            <DetailWrapper>{versionText}</DetailWrapper>
-          </RuntimeAndVersion>
-        </NameRuntimeVersionWrapper>
-      </NameWrapper>
-      <LayerStatusWrapper>{layerStatus}</LayerStatusWrapper>
-      <StyledSwitch
-        isActive={serverlessFunction.enabled}
-        isDisabled={isSubmitting}
-        size="sm"
-        toggle={handleToggle}
-      />
-    </Item>
+    <SimpleTable.Row>
+      <SimpleTable.RowCell direction="column" align="start" gap="md">
+        <Text wordBreak="break-word">{serverlessFunction.name}</Text>
+        <Text variant="muted">
+          {serverlessFunction.runtime}
+          {versionText}
+        </Text>
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell>{layerStatus}</SimpleTable.RowCell>
+      <SimpleTable.RowCell>
+        <Switch
+          aria-label={t('Enable %s', serverlessFunction.name)}
+          checked={serverlessFunction.enabled}
+          disabled={isSubmitting}
+          onChange={handleToggle}
+        />
+      </SimpleTable.RowCell>
+    </SimpleTable.Row>
   );
 }
-
-const Item = styled('div')`
-  padding: ${space(2)};
-
-  &:not(:last-child) {
-    border-bottom: 1px solid ${p => p.theme.innerBorder};
-  }
-
-  display: grid;
-  grid-column-gap: ${space(1)};
-  align-items: center;
-  grid-template-columns: 2fr 1fr 0.5fr;
-  grid-template-areas: 'function-name layer-status enable-switch';
-`;
-
-const ItemWrapper = styled('span')`
-  height: 32px;
-  vertical-align: middle;
-  display: flex;
-  align-items: center;
-`;
-
-const NameWrapper = styled(ItemWrapper)`
-  grid-area: function-name;
-`;
-
-const LayerStatusWrapper = styled(ItemWrapper)`
-  grid-area: layer-status;
-`;
-
-const StyledSwitch = styled(Switch)`
-  grid-area: enable-switch;
-`;
-
-const UpdateButton = styled(Button)``;
-
-const NameRuntimeVersionWrapper = styled('div')`
-  display: flex;
-  flex-direction: column;
-`;
-
-const Name = styled(`span`)`
-  padding-bottom: ${space(1)};
-`;
-
-const RuntimeAndVersion = styled('div')`
-  display: flex;
-  flex-direction: row;
-  color: ${p => p.theme.gray300};
-`;
-
-const DetailWrapper = styled('div')`
-  line-height: 1.2;
-`;

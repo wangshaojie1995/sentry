@@ -1,17 +1,26 @@
-__all__ = ("Stacktrace",)
-
 import math
+from collections.abc import Iterator, Mapping, Sequence
+from enum import Enum
+from typing import Any, Self
 
 from django.utils.translation import gettext as _
 
 from sentry.app import env
-from sentry.interfaces.base import DataPath, Interface
+from sentry.interfaces.base import Interface
 from sentry.users.services.user_option import get_option_from_list, user_option_service
 from sentry.utils.json import prune_empty_keys
 from sentry.web.helpers import render_to_string
 
+__all__ = ("Stacktrace",)
 
-def max_addr(cur, addr):
+
+class StacktraceOrder(str, Enum):
+    DEFAULT = "-1"  # Equivalent to `MOST_RECENT_FIRST`
+    MOST_RECENT_LAST = "1"
+    MOST_RECENT_FIRST = "2"
+
+
+def max_addr(cur: int | None, addr: str | None) -> int | None:
     if addr is None:
         return cur
     length = len(addr) - 2
@@ -20,13 +29,13 @@ def max_addr(cur, addr):
     return cur
 
 
-def pad_hex_addr(addr, length):
+def pad_hex_addr(addr: str | None, length: int | None) -> str | None:
     if length is None or addr is None:
         return addr
     return "0x" + addr[2:].rjust(length, "0")
 
 
-def trim_package(pkg):
+def trim_package(pkg: str | None) -> str:
     if not pkg:
         return "?"
     pkg = pkg.split("/")[-1]
@@ -35,7 +44,7 @@ def trim_package(pkg):
     return pkg
 
 
-def to_hex_addr(addr):
+def to_hex_addr(addr: int | str | None) -> str | None:
     if addr is None:
         return None
     elif isinstance(addr, int):
@@ -51,7 +60,12 @@ def to_hex_addr(addr):
     return rv
 
 
-def get_context(lineno, context_line, pre_context=None, post_context=None):
+def get_context(
+    lineno: int | None,
+    context_line: str | None,
+    pre_context: Sequence[str] | None = None,
+    post_context: Sequence[str] | None = None,
+) -> list[tuple[int, str | None]]:
     if lineno is None:
         return []
 
@@ -59,7 +73,7 @@ def get_context(lineno, context_line, pre_context=None, post_context=None):
         return []
 
     lineno = int(lineno)
-    context = []
+    context: list[tuple[int, str | None]] = []
     start_lineno = lineno - len(pre_context or [])
     if pre_context:
         start_lineno = lineno - len(pre_context)
@@ -85,7 +99,12 @@ def get_context(lineno, context_line, pre_context=None, post_context=None):
     return context
 
 
-def is_newest_frame_first(event):
+def is_newest_frame_first(event: Any) -> bool:
+    # TODO: Investigate if we should keep this special-casing for python, since we don't special
+    # case it anywhere else we check stacktrace order. If we do remove it, we might consider
+    # ditching this helper altogether, and just checking and using the option value directly in the
+    # one spot this helper is used.
+    # (See https://github.com/getsentry/sentry/pull/96719 for more context.)
     newest_first = event.platform not in ("python", None)
 
     if env.request and env.request.user.is_authenticated:
@@ -93,19 +112,19 @@ def is_newest_frame_first(event):
             filter=dict(user_ids=[env.request.user.id], keys=["stacktrace_order"])
         )
         display = get_option_from_list(options, default=None)
-        if display == "1":
+        if display == StacktraceOrder.MOST_RECENT_LAST:
             newest_first = False
-        elif display == "2":
+        elif display == StacktraceOrder.MOST_RECENT_FIRST:
             newest_first = True
 
     return newest_first
 
 
-def is_url(filename):
+def is_url(filename: str) -> bool:
     return filename.startswith(("file:", "http:", "https:", "applewebdata:"))
 
 
-def validate_bool(value, required=True):
+def validate_bool(value: bool | None, required: bool = True) -> bool | None:
     if required:
         assert value in (True, False)
     else:
@@ -113,7 +132,7 @@ def validate_bool(value, required=True):
     return value
 
 
-def handle_nan(value):
+def handle_nan(value: float) -> str | float:
     "Remove nan values that can't be json encoded"
     if isinstance(value, float):
         if value == float("inf"):
@@ -129,13 +148,14 @@ class Frame(Interface):
     grouping_variants = ["system", "app"]
 
     @classmethod
-    def to_python(cls, data, **kwargs):
+    def to_python(cls, data: dict[str, Any]) -> Self | None:
         for key in (
             "abs_path",
             "colno",
             "context_line",
             "data",
             "errors",
+            "file_revision",
             "filename",
             "function",
             "raw_function",
@@ -146,6 +166,8 @@ class Frame(Interface):
             "lineno",
             "module",
             "package",
+            "parent_index",
+            "sample_count",
             "platform",
             "post_context",
             "pre_context",
@@ -158,9 +180,9 @@ class Frame(Interface):
         ):
             data.setdefault(key, None)
 
-        return super().to_python(data, **kwargs)
+        return super().to_python(data)
 
-    def to_json(self):
+    def to_json(self) -> dict[str, Any]:
         return prune_empty_keys(
             {
                 "abs_path": self.abs_path or None,
@@ -185,12 +207,20 @@ class Frame(Interface):
                 "errors": self.errors or None,
                 "lineno": self.lineno,
                 "colno": self.colno,
+                "parent_index": self.parent_index,
+                "sample_count": self.sample_count,
                 "lock": self.lock,
+                "file_revision": self.file_revision or None,
                 "source_link": self.source_link or None,
             }
         )
 
-    def get_api_context(self, is_public=False, platform=None, pad_addr=None):
+    def get_api_context(
+        self,
+        is_public: bool = False,
+        platform: str | None = None,
+        pad_addr: int | None = None,
+    ) -> dict[str, Any]:
         from sentry.stacktraces.functions import (
             get_function_name_for_frame,
             get_source_link_for_frame,
@@ -198,7 +228,7 @@ class Frame(Interface):
 
         function = get_function_name_for_frame(self, platform)
         source_link = get_source_link_for_frame(self)
-        data = {
+        data: dict[str, Any] = {
             "filename": self.filename,
             "absPath": self.abs_path,
             "module": self.module,
@@ -217,10 +247,13 @@ class Frame(Interface):
             ),
             "lineNo": self.lineno,
             "colNo": self.colno,
+            "parentIndex": self.parent_index,
+            "sampleCount": self.sample_count,
             "inApp": self.in_app,
             "trust": self.trust,
             "errors": self.errors,
             "lock": self.lock,
+            "fileRevision": self.file_revision,
             "sourceLink": source_link,
         }
 
@@ -253,9 +286,14 @@ class Frame(Interface):
 
         return data
 
-    def get_meta_context(self, meta, is_public=False, platform=None):
+    def get_meta_context(
+        self,
+        meta: Mapping[str, Any],
+        is_public: bool = False,
+        platform: str | None = None,
+    ) -> Mapping[str, Any] | None:
         if not meta:
-            return
+            return None
 
         return {
             "filename": meta.get("filename"),
@@ -275,14 +313,17 @@ class Frame(Interface):
             ),
             "lineNo": meta.get("lineno"),
             "colNo": meta.get("colno"),
+            "parentIndex": meta.get("parent_index"),
+            "sampleCount": meta.get("sample_count"),
             "inApp": meta.get("in_app"),
             "trust": meta.get("trust"),
             "errors": meta.get("errors"),
             "lock": meta.get("lock"),
+            "fileRevision": meta.get("file_revision"),
             "sourceLink": meta.get("source_link"),
         }
 
-    def is_url(self):
+    def is_url(self) -> bool:
         if not self.abs_path:
             return False
         # URLs can be generated such that they are:
@@ -292,13 +333,13 @@ class Frame(Interface):
             return True
         return is_url(self.abs_path)
 
-    def is_caused_by(self):
+    def is_caused_by(self) -> bool:
         # XXX(dcramer): don't compute hash using frames containing the 'Caused by'
         # text as it contains an exception value which may may contain dynamic
         # values (see raven-java#125)
         return self.filename.startswith("Caused by: ")
 
-    def is_unhashable_module(self, platform):
+    def is_unhashable_module(self, platform: str | None) -> bool:
         # Fix for the case where module is a partial copy of the URL
         # and should not be hashed
         if (
@@ -312,13 +353,13 @@ class Frame(Interface):
             return True
         return False
 
-    def is_unhashable_function(self):
+    def is_unhashable_function(self) -> bool:
         # TODO(dcramer): lambda$ is Java specific
         # TODO(dcramer): [Anonymous is PHP specific (used for things like SQL
         # queries and JSON data)
         return self.function.startswith(("lambda$", "[Anonymous"))
 
-    def to_string(self, event) -> str:
+    def to_string(self, event: Any) -> str:
         if event.platform is not None:
             choices = [event.platform]
         else:
@@ -442,26 +483,24 @@ class Stacktrace(Interface):
     score = 1950
     grouping_variants = ["system", "app"]
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Frame]:
         return iter(self.frames)
 
     @classmethod
-    def to_python(cls, data, datapath: DataPath | None = None, **kwargs):
+    def to_python(cls, data: Mapping[str, Any]) -> Self | None:
         data = dict(data)
         frame_list = []
         for i, f in enumerate(data.get("frames") or []):
             # XXX(dcramer): handle PHP sending an empty array for a frame
-            frame_list.append(
-                Frame.to_python(f or {}, datapath=datapath + ["frames", i] if datapath else None)
-            )
+            frame_list.append(Frame.to_python(f or {}))
 
         data["frames"] = frame_list
         data.setdefault("registers", None)
         data.setdefault("frames_omitted", None)
 
-        return super().to_python(data, datapath=datapath, **kwargs)
+        return super().to_python(data)
 
-    def get_has_system_frames(self):
+    def get_has_system_frames(self) -> bool:
         # This is a simplified logic from how the normalizer works.
         # Because this always works on normalized data we do not have to
         # consider the "all frames are in_app" case.  The normalizer lives
@@ -469,14 +508,16 @@ class Stacktrace(Interface):
         # care of that.
         return any(frame.in_app for frame in self.frames)
 
-    def get_longest_address(self):
+    def get_longest_address(self) -> int | None:
         rv = None
         for frame in self.frames:
             rv = max_addr(rv, frame.instruction_addr)
             rv = max_addr(rv, frame.symbol_addr)
         return rv
 
-    def get_api_context(self, is_public=False, platform=None):
+    def get_api_context(
+        self, is_public: bool = False, platform: str | None = None
+    ) -> Mapping[str, Any]:
         longest_addr = self.get_longest_address()
 
         frame_list = [
@@ -491,7 +532,12 @@ class Stacktrace(Interface):
             "hasSystemFrames": self.get_has_system_frames(),
         }
 
-    def get_api_meta(self, meta, is_public=False, platform=None):
+    def get_api_meta(
+        self,
+        meta: Mapping[str, Any],
+        is_public: bool = False,
+        platform: str | None = None,
+    ) -> Mapping[str, Any] | None:
         if not meta:
             return meta
 
@@ -509,7 +555,7 @@ class Stacktrace(Interface):
             "registers": meta.get("registers"),
         }
 
-    def to_json(self):
+    def to_json(self) -> dict[str, Any]:
         return prune_empty_keys(
             {
                 "frames": [f and f.to_json() for f in self.frames] or None,
@@ -518,12 +564,17 @@ class Stacktrace(Interface):
             }
         )
 
-    def to_string(self, event) -> str:
+    def to_string(self, event: Any) -> str:
         return self.get_stacktrace(event, system_frames=False, max_frames=10)
 
     def get_stacktrace(
-        self, event, system_frames=True, newest_first=None, max_frames=None, header=True
-    ):
+        self,
+        event: Any,
+        system_frames: bool = True,
+        newest_first: bool | None = None,
+        max_frames: int | None = None,
+        header: bool = True,
+    ) -> str:
         if newest_first is None:
             newest_first = is_newest_frame_first(event)
 

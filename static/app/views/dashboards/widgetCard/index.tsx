@@ -1,265 +1,484 @@
-import {useContext, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import styled from '@emotion/styled';
 import type {LegendComponentOption} from 'echarts';
-import type {Location} from 'history';
+import {parseAsString, useQueryStates} from 'nuqs';
 
-import type {Client} from 'sentry/api';
-import type {BadgeProps} from 'sentry/components/badge/badge';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import {isWidgetViewerPath} from 'sentry/components/modals/widgetViewerModal/utils';
-import PanelAlert from 'sentry/components/panels/panelAlert';
-import Placeholder from 'sentry/components/placeholder';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {DateTime} from '@sentry/scraps/dateTime';
+
+import {openWidgetViewerModal} from 'sentry/actionCreators/modal';
+import {ChartLayersControl} from 'sentry/components/charts/chartLayersControl';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {
+  isWidgetViewerPath,
+  WidgetViewerQueryField,
+} from 'sentry/components/modals/widgetViewerModal/utils';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {PanelAlert} from 'sentry/components/panels/panelAlert';
+import {parseQueryBuilderValue} from 'sentry/components/searchQueryBuilder/utils';
+import {Token} from 'sentry/components/searchSyntax/parser';
+import {t, tct} from 'sentry/locale';
+import {getOverride} from 'sentry/overrideRegistry';
 import type {PageFilters} from 'sentry/types/core';
-import type {Series} from 'sentry/types/echarts';
-import type {WithRouterProps} from 'sentry/types/legacyReactRouter';
-import type {Confidence, Organization} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
-import {getFormattedDate} from 'sentry/utils/dates';
+import type {Confidence} from 'sentry/types/organization';
+import {CAN_MARK} from 'sentry/utils/analytics';
 import type {TableDataWithTitle} from 'sentry/utils/discover/discoverQuery';
-import type {AggregationOutputType} from 'sentry/utils/discover/fields';
+import type {Sort} from 'sentry/utils/discover/fields';
 import {statsPeriodToDays} from 'sentry/utils/duration/statsPeriodToDays';
-import {hasOnDemandMetricWidgetFeature} from 'sentry/utils/onDemandMetrics/features';
-import {useExtractionStatus} from 'sentry/utils/performance/contexts/metricsEnhancedPerformanceDataContext';
+import {getFieldDefinition} from 'sentry/utils/fields';
 import {VisuallyCompleteWithData} from 'sentry/utils/performanceForSentry';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import withApi from 'sentry/utils/withApi';
-import withOrganization from 'sentry/utils/withOrganization';
-import withPageFilters from 'sentry/utils/withPageFilters';
-// eslint-disable-next-line no-restricted-imports
-import withSentryRouter from 'sentry/utils/withSentryRouter';
-import {DASHBOARD_CHART_GROUP} from 'sentry/views/dashboards/dashboard';
-import {useDiscoverSplitAlert} from 'sentry/views/dashboards/discoverSplitAlert';
-import {MetricWidgetCard} from 'sentry/views/dashboards/metrics/widgetCard';
-import WidgetCardChartContainer from 'sentry/views/dashboards/widgetCard/widgetCardChartContainer';
+import {isSeerExplorerEnabled} from 'sentry/utils/seer/isSeerExplorerEnabled';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import * as qs from 'sentry/utils/url/qs';
+import {copyToClipboard} from 'sentry/utils/useCopyToClipboard';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {DASHBOARD_CHART_GROUP} from 'sentry/views/dashboards/constants';
+import {useDashboardQueryPriority} from 'sentry/views/dashboards/hooks/useDashboardQueryPriority';
+import type {DashboardFilters, Widget as TWidget} from 'sentry/views/dashboards/types';
+import {
+  DashboardFilterKeys,
+  DisplayType,
+  WidgetType,
+} from 'sentry/views/dashboards/types';
+import {getWidgetConfigError} from 'sentry/views/dashboards/utils/getWidgetConfigError';
+import type {WidgetTimeSeries} from 'sentry/views/dashboards/utils/transformTimeSeriesResponse';
+import {widgetCanUseTimeSeriesVisualization} from 'sentry/views/dashboards/utils/widgetCanUseTimeSeriesVisualization';
+import type {WidgetLegendSelectionState} from 'sentry/views/dashboards/widgetLegendSelectionState';
+import type {
+  LegendSelection,
+  TabularColumn,
+} from 'sentry/views/dashboards/widgets/common/types';
+import {Widget} from 'sentry/views/dashboards/widgets/widget/widget';
+import {useLLMContext} from 'sentry/views/seerExplorer/contexts/llmContext';
+import {registerLLMContext} from 'sentry/views/seerExplorer/contexts/registerLLMContext';
+import {useSeerExplorerContext} from 'sentry/views/seerExplorer/useSeerExplorerContext';
 
-import type {DashboardFilters, Widget} from '../types';
-import {DisplayType, OnDemandExtractionState, WidgetType} from '../types';
-import {DEFAULT_RESULTS_LIMIT} from '../widgetBuilder/utils';
-import type WidgetLegendSelectionState from '../widgetLegendSelectionState';
-import {BigNumberWidget} from '../widgets/bigNumberWidget/bigNumberWidget';
-import type {Meta} from '../widgets/common/types';
-import {WidgetFrame} from '../widgets/common/widgetFrame';
-import {WidgetViewerContext} from '../widgetViewer/widgetViewerContext';
+import {BreakdownTotal} from './breakdownTotal';
+import {useWidgetChartLayers} from './useWidgetChartLayers';
+import {VisualizationWidget} from './visualizationWidget';
+import {WidgetCardChartContainer} from './widgetCardChartContainer';
+import {
+  getMenuOptions,
+  useDroppedColumnsWarning,
+  useTransactionsDeprecationWarning,
+  withMenuActionCallback,
+} from './widgetCardContextMenu';
+import {WidgetFrame} from './widgetFrame';
+import {readableConditions} from './widgetLLMContext';
 
-import {useDashboardsMEPContext} from './dashboardsMEPContext';
-import {getMenuOptions, useIndexedEventsWarning} from './widgetCardContextMenu';
-import {WidgetCardDataLoader} from './widgetCardDataLoader';
+export type OnDataFetchedParams = {
+  tableResults?: TableDataWithTitle[];
+  timeseriesResults?: WidgetTimeSeries[];
+};
+
+const DAYS_TO_MS = 24 * 60 * 60 * 1000;
 
 const SESSION_DURATION_INGESTION_STOP_DATE = new Date('2023-01-12');
 
-export const SESSION_DURATION_ALERT_TEXT = t(
-  'session.duration is no longer being recorded as of %s. Data in this widget may be incomplete.',
-  getFormattedDate(SESSION_DURATION_INGESTION_STOP_DATE, 'MMM D, YYYY')
+const SESSION_DURATION_ALERT_TEXT = tct(
+  'session.duration is no longer being recorded as of [date]. Data in this widget may be incomplete.',
+  {
+    date: (
+      <DateTime date={SESSION_DURATION_INGESTION_STOP_DATE} mode="date" year="always" />
+    ),
+  }
 );
 
 export const SESSION_DURATION_ALERT = (
-  <PanelAlert type="warning">{SESSION_DURATION_ALERT_TEXT}</PanelAlert>
+  <PanelAlert variant="warning">{SESSION_DURATION_ALERT_TEXT}</PanelAlert>
 );
 
-type Props = WithRouterProps & {
-  api: Client;
-  isEditingDashboard: boolean;
-  location: Location;
-  organization: Organization;
-  selection: PageFilters;
-  widget: Widget;
+type Props = {
+  widget: TWidget;
   widgetLegendState: WidgetLegendSelectionState;
   widgetLimitReached: boolean;
   borderless?: boolean;
   dashboardFilters?: DashboardFilters;
   disableFullscreen?: boolean;
+  disableTableActions?: boolean;
+  disableZoom?: boolean;
   forceDescriptionTooltip?: boolean;
   hasEditAccess?: boolean;
   index?: string;
-  isEditingWidget?: boolean;
   isMobile?: boolean;
+  isPrebuiltDashboard?: boolean;
   isPreview?: boolean;
-  isWidgetInvalid?: boolean;
   legendOptions?: LegendComponentOption;
-  minTableColumnWidth?: string;
-  onDataFetched?: (results: TableDataWithTitle[]) => void;
+  minTableColumnWidth?: number;
+  /**
+   * Called with the item key whenever a context menu item is selected.
+   */
+  onContextMenuAction?: (key: string) => void;
+  onDataFetched?: (results: OnDataFetchedParams) => void;
   onDelete?: () => void;
   onDuplicate?: () => void;
   onEdit?: () => void;
   onLegendSelectChanged?: () => void;
-  onSetTransactionsDataset?: () => void;
-  onUpdate?: (widget: Widget | null) => void;
-  onWidgetSplitDecision?: (splitDecision: WidgetType) => void;
-  renderErrorMessage?: (errorMessage?: string) => React.ReactNode;
+  onWidgetTableResizeColumn?: (columns: TabularColumn[]) => void;
+  onWidgetTableSort?: (sort: Sort) => void;
+  selection?: PageFilters;
   shouldResize?: boolean;
   showConfidenceWarning?: boolean;
   showContextMenu?: boolean;
-  showStoredAlert?: boolean;
+  showLoadingText?: boolean;
   tableItemLimit?: number;
+  widgetInterval?: string;
   windowWidth?: number;
 };
 
+const widgetViewerParsers = Object.fromEntries(
+  Object.values(WidgetViewerQueryField).map(field => [field, parseAsString])
+);
+
 type Data = {
+  breakdownTotal?: number | null;
   confidence?: Confidence;
+  dataScanned?: 'full' | 'partial';
+  isSampled?: boolean | null;
   pageLinks?: string;
+  sampleCount?: number;
   tableResults?: TableDataWithTitle[];
-  timeseriesResults?: Series[];
-  timeseriesResultsTypes?: Record<string, AggregationOutputType>;
-  totalIssuesCount?: string;
+  timeseriesResults?: WidgetTimeSeries[];
 };
 
 function WidgetCard(props: Props) {
+  const organization = useOrganization();
   const [data, setData] = useState<Data>();
-  const {setData: setWidgetViewerData} = useContext(WidgetViewerContext);
+  const [isLoadingTextVisible, setIsLoadingTextVisible] = useState(false);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [, setWidgetViewerParams] = useQueryStates(widgetViewerParsers, {
+    history: 'replace',
+  });
+  const {dashboardId: currentDashboardId} = useParams<{dashboardId: string}>();
+  const {priority: dashboardQueryPriority} = useDashboardQueryPriority();
+  const timeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  const onDataFetched = (newData: Data) => {
-    if (props.onDataFetched && newData.tableResults) {
-      props.onDataFetched(newData.tableResults);
-    }
+  // Resolve TOP_N → AREA before capturing context (the render body mutates
+  // this later, but useLLMContext needs the resolved value on first render).
+  const resolvedDisplayType =
+    props.widget.displayType === DisplayType.TOP_N
+      ? DisplayType.AREA
+      : props.widget.displayType;
 
-    setData(prevData => ({...prevData, ...newData}));
+  const widgetQueryError = getWidgetConfigError(props.widget);
+
+  // Push widget metadata into the LLM context tree for Seer Explorer. The same
+  // object is the context when "Ask Seer" asks about this widget.
+  const widgetLLMContext = {
+    title: props.widget.title,
+    displayType: resolvedDisplayType,
+    widgetType: props.widget.widgetType,
+    queries: props.widget.queries.map(q => ({
+      name: q.name,
+      conditions: readableConditions(q.conditions),
+      aggregates: q.aggregates,
+      columns: q.columns,
+      orderby: q.orderby,
+    })),
+    ...(widgetQueryError && {error: widgetQueryError}),
   };
+  useLLMContext(widgetLLMContext);
+
+  const {openChatPrompt} = useSeerExplorerContext();
+  const askSeer = () =>
+    openChatPrompt({
+      prompt: props.widget.title
+        ? t('What would you like to know about the "%s" widget?', props.widget.title)
+        : t('What would you like to know about this widget?'),
+      context: widgetLLMContext,
+    });
+  const canAskSeer =
+    organization.features.includes('seer-explorer-chat-prompts') &&
+    isSeerExplorerEnabled(organization);
+
+  const {selection: globalSelection} = usePageFilters();
+  const selection = props.selection ?? globalSelection;
 
   const {
-    api,
-    organization,
-    selection,
     widget,
     isMobile,
-    renderErrorMessage,
     tableItemLimit,
     windowWidth,
     dashboardFilters,
-    isWidgetInvalid,
-    location,
-    onWidgetSplitDecision,
     shouldResize,
     onLegendSelectChanged,
-    onSetTransactionsDataset,
     legendOptions,
     widgetLegendState,
     disableFullscreen,
     showConfidenceWarning,
     minTableColumnWidth,
+    disableZoom,
+    showLoadingText,
+    onWidgetTableSort,
+    onWidgetTableResizeColumn,
+    disableTableActions,
+    widgetInterval,
+    onDataFetched,
   } = props;
 
+  const handleDataFetched = useCallback(
+    (newData: Data) => {
+      if (onDataFetched) {
+        onDataFetched({
+          tableResults: newData.tableResults,
+          timeseriesResults: newData.timeseriesResults,
+        });
+      }
+
+      setData(prevData => ({...prevData, ...newData}));
+
+      if (timeoutRef.current) {
+        clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
+      setIsLoadingTextVisible(false);
+    },
+    [onDataFetched]
+  );
+
   if (widget.displayType === DisplayType.TOP_N) {
-    const queries = widget.queries.map(query => ({
-      ...query,
-      // Use the last aggregate because that's where the y-axis is stored
-      aggregates: query.aggregates.length
-        ? [query.aggregates[query.aggregates.length - 1]!]
-        : [],
-    }));
-    widget.queries = queries;
-    widget.limit = DEFAULT_RESULTS_LIMIT;
+    // oxlint-disable-next-line react/immutability
+    widget.displayType = DisplayType.AREA;
   }
 
   const hasSessionDuration = widget.queries.some(query =>
-    query.aggregates.some(aggregate => aggregate.includes('session.duration'))
+    (query.aggregates ?? []).some(aggregate => aggregate.includes('session.duration'))
   );
 
-  const {isMetricsData} = useDashboardsMEPContext();
-  const extractionStatus = useExtractionStatus({queryKey: widget});
-  const indexedEventsWarning = useIndexedEventsWarning();
-  const onDemandWarning = useOnDemandWarning({widget});
-  const discoverSplitAlert = useDiscoverSplitAlert({widget, onSetTransactionsDataset});
+  const transactionsDeprecationWarning = useTransactionsDeprecationWarning({
+    widget,
+    selection,
+  });
+  const droppedColumnsWarning = useDroppedColumnsWarning(widget);
   const sessionDurationWarning = hasSessionDuration ? SESSION_DURATION_ALERT_TEXT : null;
   const spanTimeRangeWarning = useTimeRangeWarning({widget});
+  const conflictingFilterWarning = useConflictingFilterWarning({
+    widget,
+    dashboardFilters,
+  });
 
-  if (widget.widgetType === WidgetType.METRICS) {
-    return (
-      <MetricWidgetCard
-        index={props.index}
-        isEditingDashboard={props.isEditingDashboard}
-        onEdit={props.onEdit}
-        onDelete={props.onDelete}
-        onDuplicate={props.onDuplicate}
-        router={props.router}
-        location={props.location}
-        organization={organization}
-        selection={selection}
-        widget={widget}
-        dashboardFilters={dashboardFilters}
-        renderErrorMessage={renderErrorMessage}
-        showContextMenu={props.showContextMenu}
-      />
-    );
-  }
+  const canUseTimeseriesVisualization = widgetCanUseTimeSeriesVisualization(widget);
+  const chartLayers = useWidgetChartLayers({
+    widget,
+    interval: widgetInterval,
+    enabled: canUseTimeseriesVisualization,
+    // disableFullscreen is true while creating or editing a widget.
+    hidden: disableFullscreen,
+  });
+
+  const onDataFetchStart = useCallback(() => {
+    // Hide the previous period's total until the new one loads.
+    setData(prevData => prevData && {...prevData, breakdownTotal: undefined});
+
+    if (timeoutRef.current) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+
+    setIsLoadingTextVisible(false);
+    timeoutRef.current = setTimeout(() => {
+      setIsLoadingTextVisible(true);
+    }, 3000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (timeoutRef.current) {
+        clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
+    };
+  }, [timeoutRef]);
+
+  const onCopyUrlClick =
+    currentDashboardId && props.index !== undefined
+      ? () => {
+          const pathname = normalizeUrl(
+            `/organizations/${organization.slug}/dashboard/${currentDashboardId}/widget/${props.index}/`
+          );
+          const params = qs.parse(location.search);
+          if (!params.interval && widgetInterval) {
+            params.interval = widgetInterval;
+          }
+          const query = qs.stringify(params);
+          const widgetUrl = `${window.location.origin}${pathname}${
+            query ? `?${query}` : ''
+          }`;
+          copyToClipboard(widgetUrl, {
+            successMessage: t('Widget URL copied to clipboard'),
+          });
+        }
+      : undefined;
 
   const onFullScreenViewClick = () => {
-    if (!isWidgetViewerPath(location.pathname)) {
-      setWidgetViewerData({
-        pageLinks: data?.pageLinks,
-        seriesData: data?.timeseriesResults,
-        tableData: data?.tableResults,
-        seriesResultsType: data?.timeseriesResultsTypes,
-        totalIssuesCount: data?.totalIssuesCount,
-        confidence: data?.confidence,
-      });
-
-      props.router.push({
-        pathname: `${location.pathname}${
-          location.pathname.endsWith('/') ? '' : '/'
-        }widget/${props.index}/`,
-        query: location.query,
+    if (isWidgetViewerPath(location.pathname)) {
+      return;
+    }
+    if (currentDashboardId) {
+      if (CAN_MARK) {
+        performance.mark('dashboard.widget.fullScreenViewClick');
+      }
+      navigate(
+        normalizeUrl({
+          pathname: `/organizations/${organization.slug}/dashboard/${currentDashboardId}/widget/${props.index}/`,
+          query: {
+            ...location.query,
+            sort:
+              widget.displayType === DisplayType.TABLE
+                ? widget.queries[0]?.orderby
+                : location.query.sort,
+          },
+        }),
+        {preventScrollReset: true}
+      );
+    } else {
+      openWidgetViewerModal({
+        organization,
+        widget,
+        widgetLegendState,
+        dashboardFilters,
+        queryPriority: dashboardQueryPriority,
+        widgetInterval,
+        onClose: () => {
+          // Filter out Widget Viewer Modal query params when exiting the Modal
+          setWidgetViewerParams(null);
+        },
       });
     }
   };
 
-  const onDemandExtractionBadge: BadgeProps | undefined =
-    extractionStatus === 'extracted'
-      ? {
-          text: t('Extracted'),
-        }
-      : extractionStatus === 'not-extracted'
-        ? {
-            text: t('Not Extracted'),
-          }
-        : undefined;
-
-  const indexedDataBadge: BadgeProps | undefined = indexedEventsWarning
-    ? {
-        text: t('Indexed'),
-      }
-    : undefined;
-
-  const badges = [indexedDataBadge, onDemandExtractionBadge].filter(
-    Boolean
-  ) as BadgeProps[];
-
   const warnings = [
-    onDemandWarning,
-    discoverSplitAlert,
     sessionDurationWarning,
     spanTimeRangeWarning,
-  ].filter(Boolean) as string[];
+    transactionsDeprecationWarning,
+    droppedColumnsWarning,
+    conflictingFilterWarning,
+  ].filter(Boolean);
 
   const actionsDisabled = Boolean(props.isPreview);
   const actionsMessage = actionsDisabled
     ? t('This is a preview only. To edit, you must add this dashboard.')
     : undefined;
 
-  const actions = props.showContextMenu
+  const menuOptions = props.showContextMenu
     ? getMenuOptions(
+        dashboardFilters,
         organization,
         selection,
         widget,
-        Boolean(isMetricsData),
         props.widgetLimitReached,
         props.hasEditAccess,
+        props.isPrebuiltDashboard,
+        location,
         props.onDelete,
         props.onDuplicate,
-        props.onEdit
+        props.onEdit,
+        data?.timeseriesResults,
+        canAskSeer ? askSeer : undefined,
+        dashboardQueryPriority
       )
     : [];
+  const actions = props.onContextMenuAction
+    ? withMenuActionCallback(menuOptions, props.onContextMenuAction)
+    : menuOptions;
 
-  const widgetQueryError = isWidgetInvalid
-    ? t('Widget query condition is invalid.')
-    : undefined;
+  const errorBoundaryHandler = () => {
+    return (
+      <Widget
+        Title={<Widget.WidgetTitle title={widget.title} />}
+        Visualization={
+          <Widget.WidgetError
+            error={t("Something went wrong with this widget, we're looking into it!")}
+          />
+        }
+        noVisualizationPadding
+      />
+    );
+  };
+
+  const breakdownTotalAggregate = widget.queries[0]?.aggregates[0];
+  const breakdownTotalMeta = data?.timeseriesResults?.[0]?.timeSeries.meta;
+  const breakdownTotal =
+    data?.breakdownTotal !== undefined &&
+    breakdownTotalAggregate &&
+    breakdownTotalMeta ? (
+      <BreakdownTotal
+        aggregate={breakdownTotalAggregate}
+        meta={breakdownTotalMeta}
+        selection={selection}
+        value={data.breakdownTotal}
+      />
+    ) : undefined;
+
+  if (canUseTimeseriesVisualization) {
+    // Legend state requires a stable widget ID to persist to the URL.
+    // Unsaved widgets (no ID yet, e.g. in the widget builder preview) skip this.
+    const legendSelectionForWidget = widget.id
+      ? widgetLegendState.getWidgetSelectionState(widget)
+      : undefined;
+
+    const handleLegendSelectionChange = widget.id
+      ? (legendState: LegendSelection) => {
+          widgetLegendState.setWidgetSelectionState(legendState, widget);
+          onLegendSelectChanged?.();
+        }
+      : undefined;
+
+    return (
+      <ErrorBoundary customComponent={errorBoundaryHandler}>
+        <VisuallyCompleteWithData
+          id="DashboardList-FirstWidgetCard"
+          hasData={
+            ((data?.tableResults?.length || data?.timeseriesResults?.length) ?? 0) > 0
+          }
+          disabled={Number(props.index) !== 0}
+        >
+          <WidgetFrame
+            title={widget.title}
+            description={widget.description}
+            warnings={warnings}
+            actionsDisabled={actionsDisabled}
+            error={widgetQueryError}
+            actionsMessage={actionsMessage}
+            actions={actions}
+            noVisualizationPadding={canUseTimeseriesVisualization}
+            onCopyUrlClick={onCopyUrlClick}
+            onFullScreenViewClick={disableFullscreen ? undefined : onFullScreenViewClick}
+            borderless={props.borderless}
+            revealTooltip={props.forceDescriptionTooltip ? 'always' : undefined}
+            headerActions={
+              chartLayers.layerControl && (
+                <ChartLayersControl triggerLabel="icon" {...chartLayers.layerControl} />
+              )
+            }
+            titleSummary={breakdownTotal}
+          >
+            <VisualizationWidget
+              widget={widget}
+              selection={selection}
+              dashboardFilters={dashboardFilters}
+              onDataFetched={handleDataFetched}
+              onDataFetchStart={onDataFetchStart}
+              tableItemLimit={tableItemLimit}
+              widgetInterval={widgetInterval}
+              showConfidenceWarning={showConfidenceWarning}
+              legendSelection={legendSelectionForWidget}
+              onLegendSelectionChange={handleLegendSelectionChange}
+              showReleases={chartLayers.showReleases}
+              droppedData={chartLayers.droppedData.band}
+              isDroppedDataLoading={chartLayers.droppedData.isLoading}
+            />
+          </WidgetFrame>
+        </VisuallyCompleteWithData>
+      </ErrorBoundary>
+    );
+  }
 
   return (
-    <ErrorBoundary
-      customComponent={<ErrorCard>{t('Error loading widget data')}</ErrorCard>}
-    >
+    <ErrorBoundary customComponent={errorBoundaryHandler}>
       <VisuallyCompleteWithData
         id="DashboardList-FirstWidgetCard"
         hasData={
@@ -267,177 +486,141 @@ function WidgetCard(props: Props) {
         }
         disabled={Number(props.index) !== 0}
       >
-        {widget.displayType === DisplayType.BIG_NUMBER ? (
-          <WidgetCardDataLoader
-            widget={widget}
+        <WidgetFrame
+          title={widget.title}
+          description={
+            widget.displayType === DisplayType.TEXT ? undefined : widget.description
+          }
+          warnings={warnings}
+          actionsDisabled={actionsDisabled}
+          error={widgetQueryError}
+          actionsMessage={actionsMessage}
+          actions={actions}
+          onCopyUrlClick={onCopyUrlClick}
+          onFullScreenViewClick={disableFullscreen ? undefined : onFullScreenViewClick}
+          borderless={props.borderless}
+          revealTooltip={props.forceDescriptionTooltip ? 'always' : undefined}
+          noVisualizationPadding
+        >
+          <WidgetCardChartContainer
             selection={selection}
-            dashboardFilters={dashboardFilters}
-            onDataFetched={onDataFetched}
-            onWidgetSplitDecision={onWidgetSplitDecision}
+            widget={widget}
+            isMobile={isMobile}
             tableItemLimit={tableItemLimit}
-          >
-            {({loading, errorMessage, tableResults}) => {
-              // Big Number widgets only support one query, so we take the first query's results and meta
-              const tableData = tableResults?.[0]?.data;
-              const tableMeta = tableResults?.[0]?.meta as Meta | undefined;
-              const fields = Object.keys(tableMeta?.fields ?? {});
-
-              let field = fields[0]!;
-              let selectedField = field;
-
-              if (defined(widget.queries[0]!.selectedAggregate)) {
-                const index = widget.queries[0]!.selectedAggregate;
-                selectedField = widget.queries[0]!.aggregates[index]!;
-                if (fields.includes(selectedField)) {
-                  field = selectedField;
-                }
-              }
-
-              const value = tableData?.[0]?.[selectedField];
-
-              return (
-                <BigNumberWidget
-                  title={widget.title}
-                  description={widget.description}
-                  badgeProps={badges}
-                  warnings={warnings}
-                  actionsDisabled={actionsDisabled}
-                  actionsMessage={actionsMessage}
-                  actions={actions}
-                  onFullScreenViewClick={
-                    disableFullscreen ? undefined : onFullScreenViewClick
-                  }
-                  isLoading={loading}
-                  thresholds={widget.thresholds ?? undefined}
-                  value={value}
-                  field={field}
-                  meta={tableMeta}
-                  error={widgetQueryError || errorMessage || undefined}
-                  preferredPolarity="-"
-                  borderless={props.borderless}
-                  forceDescriptionTooltip={props.forceDescriptionTooltip}
-                />
-              );
-            }}
-          </WidgetCardDataLoader>
-        ) : (
-          <WidgetFrame
-            title={widget.title}
-            description={widget.description}
-            badgeProps={badges}
-            warnings={warnings}
-            actionsDisabled={actionsDisabled}
-            error={widgetQueryError}
-            actionsMessage={actionsMessage}
-            actions={actions}
-            onFullScreenViewClick={disableFullscreen ? undefined : onFullScreenViewClick}
-            borderless={props.borderless}
-            forceDescriptionTooltip={props.forceDescriptionTooltip}
-          >
-            <WidgetCardChartContainer
-              location={location}
-              api={api}
-              organization={organization}
-              selection={selection}
-              widget={widget}
-              isMobile={isMobile}
-              renderErrorMessage={renderErrorMessage}
-              tableItemLimit={tableItemLimit}
-              windowWidth={windowWidth}
-              onDataFetched={onDataFetched}
-              dashboardFilters={dashboardFilters}
-              chartGroup={DASHBOARD_CHART_GROUP}
-              onWidgetSplitDecision={onWidgetSplitDecision}
-              shouldResize={shouldResize}
-              onLegendSelectChanged={onLegendSelectChanged}
-              legendOptions={legendOptions}
-              widgetLegendState={widgetLegendState}
-              showConfidenceWarning={showConfidenceWarning}
-              minTableColumnWidth={minTableColumnWidth}
-            />
-          </WidgetFrame>
-        )}
+            windowWidth={windowWidth}
+            onDataFetched={handleDataFetched}
+            dashboardFilters={dashboardFilters}
+            chartGroup={DASHBOARD_CHART_GROUP}
+            shouldResize={shouldResize}
+            onLegendSelectChanged={onLegendSelectChanged}
+            legendOptions={legendOptions}
+            widgetLegendState={widgetLegendState}
+            showConfidenceWarning={showConfidenceWarning}
+            minTableColumnWidth={minTableColumnWidth}
+            disableZoom={disableZoom}
+            onDataFetchStart={onDataFetchStart}
+            showLoadingText={showLoadingText && isLoadingTextVisible}
+            onWidgetTableSort={onWidgetTableSort}
+            onWidgetTableResizeColumn={onWidgetTableResizeColumn}
+            disableTableActions={disableTableActions}
+          />
+        </WidgetFrame>
       </VisuallyCompleteWithData>
     </ErrorBoundary>
   );
 }
 
-export default withApi(withOrganization(withPageFilters(withSentryRouter(WidgetCard))));
+export default registerLLMContext('widget', WidgetCard);
 
-function useOnDemandWarning(props: {widget: Widget}): string | null {
-  const organization = useOrganization();
-
-  if (!hasOnDemandMetricWidgetFeature(organization)) {
-    return null;
-  }
-  // prettier-ignore
-  const widgetContainsHighCardinality = props.widget.queries.some(
-    wq =>
-      wq.onDemand?.some(
-        d => d.extractionState === OnDemandExtractionState.DISABLED_HIGH_CARDINALITY
-      )
-  );
-  // prettier-ignore
-  const widgetReachedSpecLimit = props.widget.queries.some(
-    wq =>
-      wq.onDemand?.some(
-        d => d.extractionState === OnDemandExtractionState.DISABLED_SPEC_LIMIT
-      )
-  );
-
-  if (widgetContainsHighCardinality) {
-    return t(
-      'This widget is using indexed data because it has a column with too many unique values.'
-    );
-  }
-
-  if (widgetReachedSpecLimit) {
-    return t(
-      "This widget is using indexed data because you've reached your organization limit for dynamically extracted metrics."
-    );
-  }
-
-  return null;
-}
-
-function useTimeRangeWarning(props: {widget: Widget}) {
+function useTimeRangeWarning({widget}: {widget: TWidget}) {
   const {
     selection: {datetime},
   } = usePageFilters();
+  const useRetentionLimit =
+    getOverride('react-hook:use-dashboard-dataset-retention-limit') ?? (() => null);
+  // oxlint-disable-next-line react/hooks -- Hook comes from the override registry, which is populated before React renders.
+  const retentionLimitDays = useRetentionLimit({
+    dataset: widget.widgetType ?? WidgetType.ERRORS,
+  });
+  // Capture now once per mount instead of reading it during render
+  const [now] = useState(() => Date.now());
 
-  if (props.widget.widgetType !== WidgetType.SPANS) {
+  if (!retentionLimitDays) {
     return null;
   }
 
-  if (statsPeriodToDays(datetime.period, datetime.start, datetime.end) > 30) {
-    // This message applies if the user has selected a time range >30d because we truncate the
-    // snuba response to 30 days to reduce load on the system.
-    return t(
-      "Spans-based widgets have been truncated to 30 days of data. We're working on ramping this up."
+  // Number of days from now using the stats period
+  const statsPeriodDaysFromNow = statsPeriodToDays(
+    datetime.period,
+    datetime.start,
+    datetime.end
+  );
+
+  // Convert the number of days to ms so we can get an end date to check if the
+  // widget is querying more than its retention allows
+  const statsPeriodToEnd = new Date(now - statsPeriodDaysFromNow * DAYS_TO_MS);
+  const retentionLimitDate = new Date(now - retentionLimitDays * DAYS_TO_MS);
+  if (
+    (retentionLimitDate && datetime.end && retentionLimitDate > datetime.end) ||
+    (retentionLimitDate && statsPeriodToEnd && retentionLimitDate > statsPeriodToEnd)
+  ) {
+    return tct(
+      "You've selected a time range longer than the retention period for some datasets. Data older than [numDays] days may be unavailable.",
+      {numDays: retentionLimitDays}
     );
   }
 
   return null;
 }
 
-const ErrorCard = styled(Placeholder)`
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background-color: ${p => p.theme.alert.error.backgroundLight};
-  border: 1px solid ${p => p.theme.alert.error.border};
-  color: ${p => p.theme.alert.error.textLight};
-  border-radius: ${p => p.theme.borderRadius};
-  margin-bottom: ${space(2)};
-`;
+// Displays a warning message if there is a conflict between widget and global filters
+function useConflictingFilterWarning({
+  widget,
+  dashboardFilters,
+}: {
+  dashboardFilters: DashboardFilters | undefined;
+  widget: TWidget;
+}) {
+  const conflictingFilterKeys = useMemo(() => {
+    if (!dashboardFilters) {
+      return [];
+    }
 
-export const WidgetTitleRow = styled('span')`
-  display: flex;
-  align-items: center;
-  gap: ${space(0.75)};
-`;
+    const widgetFilterKeys = widget.queries.flatMap(query => {
+      const parseResult = parseQueryBuilderValue(query.conditions, key =>
+        getFieldDefinition(key)
+      );
+      if (!parseResult) {
+        return [];
+      }
+      return parseResult
+        .filter(token => token.type === Token.FILTER)
+        .map(token => token.key.text);
+    });
+    const globalFilterKeys =
+      dashboardFilters?.[DashboardFilterKeys.GLOBAL_FILTER]
+        ?.filter(filter => filter.dataset === widget.widgetType && filter.value !== '')
+        .map(filter => filter.tag.key) ?? [];
+
+    const widgetFilterKeySet = new Set(widgetFilterKeys);
+    return globalFilterKeys.filter(key => widgetFilterKeySet.has(key));
+  }, [widget.queries, widget.widgetType, dashboardFilters]);
+
+  if (conflictingFilterKeys.length > 0) {
+    return tct('[strong:Filter conflicts:] [filters]', {
+      strong: <strong />,
+      filters: conflictingFilterKeys.join(', '),
+    });
+  }
+
+  return null;
+}
 
 export const WidgetDescription = styled('small')`
-  ${p => p.theme.overflowEllipsis}
-  color: ${p => p.theme.gray300};
+  display: block;
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: ${p => p.theme.tokens.content.secondary};
 `;

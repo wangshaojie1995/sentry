@@ -4,30 +4,28 @@ import abc
 import logging
 import sys
 from collections.abc import Mapping, MutableMapping, Sequence
-from enum import Enum, StrEnum
+from enum import StrEnum
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, NotRequired, TypedDict
 
+import sentry_sdk
+from django.http.request import HttpRequest
 from rest_framework.exceptions import NotFound
-from rest_framework.request import Request
 
-from sentry import audit_log, features
-from sentry.constants import ObjectStatus
+from sentry import audit_log
 from sentry.exceptions import InvalidIdentity
-from sentry.identity.services.identity import identity_service
-from sentry.identity.services.identity.model import RpcIdentity
+from sentry.integrations.errors import OrganizationIntegrationNotFound
 from sentry.integrations.models.external_actor import ExternalActor
 from sentry.integrations.models.integration import Integration
-from sentry.integrations.notify_disable import notify_disable
-from sentry.integrations.request_buffer import IntegrationRequestBuffer
+from sentry.integrations.types import HaltReason, IntegrationProviderSlug
 from sentry.models.team import Team
 from sentry.organizations.services.organization import (
     RpcOrganization,
     RpcOrganizationSummary,
     organization_service,
 )
-from sentry.pipeline import PipelineProvider
-from sentry.pipeline.views.base import PipelineView
+from sentry.pipeline.provider import PipelineProvider
+from sentry.pipeline.views.base import ApiPipelineSteps, PipelineView
 from sentry.shared_integrations.constants import (
     ERR_INTERNAL,
     ERR_UNAUTHORIZED,
@@ -43,14 +41,18 @@ from sentry.shared_integrations.exceptions import (
     UnsupportedResponseType,
 )
 from sentry.users.models.identity import Identity
-from sentry.utils.audit import create_audit_entry, create_system_audit_entry
-from sentry.utils.sdk import Scope
+from sentry.utils.audit import create_audit_entry
 
 if TYPE_CHECKING:
     from django.utils.functional import _StrPromise
 
+    from sentry.auth.principal import RequestPrincipal
+    from sentry.identity.services.identity.model import RpcIdentity
+    from sentry.integrations.pipeline import IntegrationPipeline  # noqa: F401
     from sentry.integrations.services.integration import RpcOrganizationIntegration
     from sentry.integrations.services.integration.model import RpcIntegration
+    from sentry.models.organization import Organization
+
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +98,7 @@ class IntegrationMetadata(NamedTuple):
         return metadata
 
 
-class IntegrationFeatures(Enum):
+class IntegrationFeatures(StrEnum):
     """
     IntegrationFeatures are used for marking supported features on an
     integration. Features are marked on the IntegrationProvider itself, as well
@@ -119,6 +121,12 @@ class IntegrationFeatures(Enum):
     TICKET_RULES = "ticket-rules"
     STACKTRACE_LINK = "stacktrace-link"
     CODEOWNERS = "codeowners"
+    USER_MAPPING = "user-mapping"
+    CODING_AGENT = "coding-agent"
+    # Adding this to IntegrationProvider.features lists the provider on Seer's
+    # connectors page, which is intended for infrastructure telemetry (e.g. Datadog
+    # and GCP).
+    SEER_CONTEXT = "seer-context"
 
     # features currently only existing on plugins:
     DATA_FORWARDING = "data-forwarding"
@@ -133,22 +141,7 @@ class IntegrationDomain(StrEnum):
     SOURCE_CODE_MANAGEMENT = "source_code_management"
     ON_CALL_SCHEDULING = "on_call_scheduling"
     IDENTITY = "identity"  # for identity pipelines
-
-
-class IntegrationProviderSlug(StrEnum):
-    SLACK = "slack"
-    DISCORD = "discord"
-    MSTEAMS = "msteams"
-    JIRA = "jira"
-    JIRA_SERVER = "jira_server"
-    AZURE_DEVOPS = "vsts"
-    GITHUB = "github"
-    GITHUB_ENTERPRISE = "github_enterprise"
-    GITLAB = "gitlab"
-    BITBUCKET = "bitbucket"
-    BITBUCKET_SERVER = "bitbucket_server"
-    PAGERDUTY = "pagerduty"
-    OPSGENIE = "opsgenie"
+    GENERAL = "general"  # for processes that span multiple integration domains
 
 
 INTEGRATION_TYPE_TO_PROVIDER = {
@@ -168,6 +161,8 @@ INTEGRATION_TYPE_TO_PROVIDER = {
         IntegrationProviderSlug.BITBUCKET,
         IntegrationProviderSlug.BITBUCKET_SERVER,
         IntegrationProviderSlug.AZURE_DEVOPS,
+        IntegrationProviderSlug.PERFORCE,
+        IntegrationProviderSlug.CURSOR_ORIGIN,
     ],
     IntegrationDomain.ON_CALL_SCHEDULING: [
         IntegrationProviderSlug.PAGERDUTY,
@@ -176,7 +171,26 @@ INTEGRATION_TYPE_TO_PROVIDER = {
 }
 
 
-class IntegrationProvider(PipelineProvider, abc.ABC):
+class _UserIdentity(TypedDict):
+    type: str
+    external_id: str
+    data: dict[str, str]
+    scopes: list[str]
+
+
+class IntegrationData(TypedDict):
+    external_id: str
+    name: NotRequired[str]
+    metadata: NotRequired[dict[str, Any]]
+    post_install_data: NotRequired[dict[str, Any]]
+    expect_exists: NotRequired[bool]
+    idp_external_id: NotRequired[str]
+    idp_config: NotRequired[dict[str, Any]]
+    user_identity: NotRequired[_UserIdentity]
+    provider: NotRequired[str]  # maybe unused ???
+
+
+class IntegrationProvider(PipelineProvider["IntegrationPipeline"], abc.ABC):
     """
     An integration provider describes a third party that can be registered within Sentry.
 
@@ -194,7 +208,8 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
     """
     a unique identifier to use when creating the ``Integration`` object.
     Only needed when you want to create the above object with something other
-    than ``key``. See: VstsExtensionIntegrationProvider.
+    than ``key`` (e.g. a provider variant that stores its ``Integration`` under
+    a shared provider key).
     """
 
     visible = True
@@ -212,11 +227,31 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
     integration_cls: type[IntegrationInstallation] | None = None
     """an Integration class that will manage the functionality once installed"""
 
-    setup_dialog_config = {"width": 600, "height": 600}
     """configuration for the setup dialog"""
 
     can_add = True
     """whether or not the integration installation be initiated from Sentry"""
+
+    can_add_externally = False
+    """
+    Marks providers whose install is initiated from the third party's app
+    directory or marketplace (e.g. Discord's App Directory, the GitHub App
+    listing, the Teams Marketplace) and completed through the pipeline modal.
+
+    For providers that also set `can_add = False`, hiding the in-app install
+    button because the install can only start from the third party, this is
+    what lets the pipeline endpoint accept the externally-initiated install.
+    """
+
+    allow_multiple = True
+    """whether multiple installations of this integration are allowed per organization"""
+
+    overwrite_existing_integration = True
+    """
+    whether installation refreshes an existing Integration's global fields. When
+    False, fields are still refreshed if no organization has the integration
+    installed, e.g. when reinstalling after an uninstall.
+    """
 
     can_disable = False
     """
@@ -231,10 +266,9 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
     the installer's identity to the organization integration
     """
 
-    is_region_restricted: bool = False
+    reject_pending_deletion_reinstall = False
     """
-    Returns True if each integration installation can only be connected on one region of Sentry at a
-    time. It will raise an error if any organization from another region attempts to install it.
+    Reject an installation when its existing organization link is pending deletion.
     """
 
     features: frozenset[IntegrationFeatures] = frozenset()
@@ -242,6 +276,9 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
 
     requires_feature_flag = False
     """if this is hidden without the feature flag"""
+
+    feature_flag_name: str | None = None
+    """override the feature flag checked when requires_feature_flag is True"""
 
     @classmethod
     def get_installation(
@@ -254,7 +291,7 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
         return cls.integration_cls(model, organization_id, **kwargs)
 
     @property
-    def integration_key(self) -> str | None:
+    def integration_key(self) -> str:
         return self._integration_key or self.key
 
     def get_logger(self) -> logging.Logger:
@@ -263,8 +300,9 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
     def post_install(
         self,
         integration: Integration,
-        organization: RpcOrganizationSummary,
-        extra: Any | None = None,
+        organization: RpcOrganization,
+        *,
+        extra: dict[str, Any],
     ) -> None:
         pass
 
@@ -272,7 +310,7 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
         self,
         integration: Integration,
         organization: RpcOrganizationSummary,
-        request: Request,
+        request: HttpRequest,
         action: str,
         extra: Any | None = None,
     ) -> None:
@@ -288,17 +326,25 @@ class IntegrationProvider(PipelineProvider, abc.ABC):
                 data={"provider": integration.provider, "name": integration.name},
             )
 
-    def get_pipeline_views(self) -> Sequence[PipelineView]:
+    def get_pipeline_views(self) -> Sequence[PipelineView[IntegrationPipeline]]:
         """
-        Return a list of ``View`` instances describing this integration's
-        configuration pipeline.
-
-        >>> def get_pipeline_views(self):
-        >>>    return []
+        Do NOT override this for an integration. Integrations install through
+        the API-driven pipeline (``get_pipeline_api_steps``) and have no
+        server-rendered pipeline views -- the legacy web-view setup flow has
+        been removed. This empty implementation exists only to satisfy the
+        abstract ``PipelineProvider`` interface for every integration provider.
         """
-        raise NotImplementedError
+        return []
 
-    def build_integration(self, state: Mapping[str, Any]) -> Mapping[str, Any]:
+    def get_pipeline_api_steps(self) -> ApiPipelineSteps[IntegrationPipeline] | None:
+        """
+        Return API step objects for this provider's pipeline, or None if API
+        mode is not supported. Override to enable the pipeline API for this
+        integration.
+        """
+        return None
+
+    def build_integration(self, state: Mapping[str, Any]) -> IntegrationData:
         """
         Given state captured during the setup pipeline, return a dictionary
         of configuration and metadata to store with this integration.
@@ -353,25 +399,28 @@ class IntegrationInstallation(abc.ABC):
 
     logger = logging.getLogger("sentry.integrations")
 
+    def is_broken_integration_error(self, exc: Exception) -> HaltReason | None:
+        return None
+
     def __init__(self, model: RpcIntegration | Integration, organization_id: int) -> None:
         self.model = model
         self.organization_id = organization_id
-        self._org_integration: RpcOrganizationIntegration | None
 
-    @property
-    def org_integration(self) -> RpcOrganizationIntegration | None:
+    @cached_property
+    def org_integration(self) -> RpcOrganizationIntegration:
         from sentry.integrations.services.integration import integration_service
 
-        if not hasattr(self, "_org_integration"):
-            self._org_integration = integration_service.get_organization_integration(
-                integration_id=self.model.id,
-                organization_id=self.organization_id,
-            )
-        return self._org_integration
-
-    @org_integration.setter
-    def org_integration(self, org_integration: RpcOrganizationIntegration) -> None:
-        self._org_integration = org_integration
+        integration = integration_service.get_organization_integration(
+            integration_id=self.model.id,
+            organization_id=self.organization_id,
+        )
+        if integration is None:
+            sentry_sdk.set_tag("integration_id", self.model.id)
+            sentry_sdk.set_attribute("integration_id", self.model.id)
+            sentry_sdk.set_tag("organization_id", self.organization_id)
+            sentry_sdk.set_attribute("organization_id", self.organization_id)
+            raise OrganizationIntegrationNotFound("missing org_integration")
+        return integration
 
     @cached_property
     def organization(self) -> RpcOrganization:
@@ -390,29 +439,59 @@ class IntegrationInstallation(abc.ABC):
         """
         return []
 
-    def update_organization_config(self, data: MutableMapping[str, Any]) -> None:
+    def update_organization_config(
+        self, data: MutableMapping[str, Any]
+    ) -> Mapping[str, Any] | None:
         """
         Update the configuration field for an organization integration.
+
+        May return per-config-field detail for the caller to record on an audit log entry,
+        keyed by the config field it describes. `None` means there is nothing extra to record.
         """
         from sentry.integrations.services.integration import integration_service
 
         if not self.org_integration:
-            return
+            return None
 
         config = self.org_integration.config
         config.update(data)
-        self.org_integration = integration_service.update_organization_integration(
+        org_integration = integration_service.update_organization_integration(
             org_integration_id=self.org_integration.id,
             config=config,
         )
+        if org_integration is not None:
+            self.org_integration = org_integration
 
-    def get_config_data(self) -> Mapping[str, str]:
+        return None
+
+    def get_config_data(self) -> Mapping[str, Any]:
         if not self.org_integration:
             return {}
         return self.org_integration.config
 
     def get_dynamic_display_information(self) -> Mapping[str, Any] | None:
         return None
+
+    def _get_debug_metadata_keys(self) -> list[str]:
+        """
+        Override this method in integration subclasses to expose additional
+        non-sensitive metadata fields via admin endpoints and logging.
+
+        Returns:
+            A list of keys that are safe to expose for debugging purposes.
+        """
+        return []
+
+    def get_debug_metadata(self) -> dict[str, Any]:
+        """
+        Returns a dictionary containing key value pairs of metadata useful for
+        debugging. These fields should be safe to log.
+
+        Returns:
+            A dictionary containing only the allowlisted metadata fields.
+        """
+        allowed_keys = self._get_debug_metadata_keys()
+        return {key: self.model.metadata.get(key) for key in allowed_keys}
 
     @abc.abstractmethod
     def get_client(self) -> Any:
@@ -433,18 +512,26 @@ class IntegrationInstallation(abc.ABC):
         """
         raise NotImplementedError
 
-    def get_default_identity(self) -> RpcIdentity:
+    @cached_property
+    def default_identity(self) -> RpcIdentity:
         """For Integrations that rely solely on user auth for authentication."""
-        if self.org_integration is None or self.org_integration.default_auth_id is None:
+        from sentry.identity.services.identity import identity_service
+
+        try:
+            org_integration = self.org_integration
+        except OrganizationIntegrationNotFound:
             raise Identity.DoesNotExist
-        identity = identity_service.get_identity(
-            filter={"id": self.org_integration.default_auth_id}
-        )
+        else:
+            if org_integration.default_auth_id is None:
+                raise Identity.DoesNotExist
+        identity = identity_service.get_identity(filter={"id": org_integration.default_auth_id})
         if identity is None:
-            scope = Scope.get_isolation_scope()
-            scope.set_tag("integration_provider", self.model.get_provider().name)
-            scope.set_tag("org_integration_id", self.org_integration.id)
-            scope.set_tag("default_auth_id", self.org_integration.default_auth_id)
+            sentry_sdk.set_tag("integration_provider", self.model.get_provider().name)
+            sentry_sdk.set_attribute("integration_provider", self.model.get_provider().name)
+            sentry_sdk.set_tag("org_integration_id", org_integration.id)
+            sentry_sdk.set_attribute("org_integration_id", org_integration.id)
+            sentry_sdk.set_tag("default_auth_id", org_integration.default_auth_id)
+            sentry_sdk.set_attribute("default_auth_id", org_integration.default_auth_id)
             raise Identity.DoesNotExist
         return identity
 
@@ -469,7 +556,7 @@ class IntegrationInstallation(abc.ABC):
         elif isinstance(exc, UnsupportedResponseType):
             return ERR_UNSUPPORTED_RESPONSE_TYPE.format(content_type=exc.content_type)
         elif isinstance(exc, ApiError):
-            if exc.json:
+            if exc.json and isinstance(exc.json, dict):
                 msg = self.error_message_from_json(exc.json) or "unknown error"
             else:
                 msg = "unknown error"
@@ -492,11 +579,10 @@ class IntegrationInstallation(abc.ABC):
         elif isinstance(exc, IntegrationError):
             raise
         else:
-            self.logger.exception(str(exc))
             raise IntegrationError(self.message_from_error(exc)).with_traceback(sys.exc_info()[2])
 
-    def is_rate_limited_error(self, exc: Exception) -> bool:
-        raise NotImplementedError
+    def is_rate_limited_error(self, exc: ApiError) -> bool:
+        return False
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -527,69 +613,24 @@ def is_response_error(resp: Any) -> bool:
     return resp.status_code >= 400 and resp.status_code != 429 and resp.status_code < 500
 
 
-def disable_integration(
-    buffer: IntegrationRequestBuffer, redis_key: str, integration_id: int | None = None
-) -> None:
-    from sentry.integrations.services.integration import integration_service
-
-    result = integration_service.organization_contexts(integration_id=integration_id)
-    rpc_integration = result.integration
-    rpc_org_integrations = result.organization_integrations
-    if rpc_integration and rpc_integration.status == ObjectStatus.DISABLED:
-        return None
-
-    org = None
-    if len(rpc_org_integrations) > 0:
-        org_context = organization_service.get_organization_by_id(
-            id=rpc_org_integrations[0].organization_id,
-            include_projects=False,
-            include_teams=False,
-        )
-        if org_context:
-            org = org_context.organization
-
-    extra = {
-        "integration_id": integration_id,
-        "buffer_record": buffer._get_all_from_buffer(),
-    }
-    extra["provider"] = "unknown" if rpc_integration is None else rpc_integration.provider
-    extra["organization_id"] = (
-        "unknown" if len(rpc_org_integrations) == 0 else rpc_org_integrations[0].organization_id
-    )
-
-    logger.info(
-        "integration.disabled",
-        extra=extra,
-    )
-
-    if not rpc_integration:
-        return None
-
-    if org and (
-        (rpc_integration.provider == "slack" and buffer.is_integration_fatal_broken())
-        or (rpc_integration.provider == "github")
-        or (
-            features.has("organizations:gitlab-disable-on-broken", org)
-            and rpc_integration.provider == "gitlab"
-        )
-    ):
-        integration_service.update_integration(
-            integration_id=rpc_integration.id, status=ObjectStatus.DISABLED
-        )
-        notify_disable(org, rpc_integration.provider, redis_key)
-        buffer.clear()
-        create_system_audit_entry(
-            organization_id=org.id,
-            target_object=org.id,
-            event=audit_log.get_event_id("INTEGRATION_DISABLED"),
-            data={"provider": rpc_integration.provider},
-        )
-    return None
-
-
-def get_integration_types(provider: str):
+def get_integration_types(provider: str) -> list[IntegrationDomain]:
     types = []
     for integration_type, providers in INTEGRATION_TYPE_TO_PROVIDER.items():
         if provider in providers:
             types.append(integration_type)
     return types
+
+
+def is_provider_enabled(
+    provider: IntegrationProvider,
+    organization: Organization | RpcOrganization,
+    actor: RequestPrincipal | None = None,
+) -> bool:
+    from sentry import features
+
+    if not provider.requires_feature_flag:
+        return True
+    flag = provider.feature_flag_name or "organizations:integrations-%s" % provider.key.replace(
+        "_", "-"
+    )
+    return features.has(flag, organization, actor=actor)

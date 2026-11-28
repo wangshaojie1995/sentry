@@ -1,13 +1,20 @@
 import {EventFixture} from 'sentry-fixture/event';
-import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {render, screen, within} from 'sentry-test/reactTestingLibrary';
+import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import DeprecatedLine from 'sentry/components/events/interfaces/frame/deprecatedLine';
 import type {Frame} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
 
-describe('Frame - Line', function () {
+import {DeprecatedLine} from './deprecatedLine';
+
+describe('Frame - Line', () => {
+  beforeEach(() => {
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/sentry-app-components/',
+      body: [],
+    });
+  });
+
   const event = EventFixture();
 
   const data: Frame = {
@@ -29,19 +36,35 @@ describe('Frame - Line', function () {
     vars: null,
   };
 
-  describe('renderOriginalSourceInfo()', function () {
-    it('should render the source map information as a HTML string', function () {
+  const defaultProps = {
+    platform: 'javascript',
+    emptySourceNotation: false,
+    hiddenFrameCount: 0,
+    frameMeta: {},
+    hideSourceMapDebugger: false,
+    isHoverPreviewed: false,
+    lockAddress: undefined,
+    nextFrame: undefined,
+    frameSourceResolutionResults: undefined,
+    timesRepeated: 0,
+    isANR: false,
+    threadId: undefined,
+    registers: {},
+  } satisfies Partial<React.ComponentProps<typeof DeprecatedLine>>;
+
+  describe('renderOriginalSourceInfo()', () => {
+    it('should render the source map information as a HTML string', () => {
       render(
         <DeprecatedLine
+          {...defaultProps}
           data={{
             origAbsPath: 'https://beta.getsentry.com/_static/sentry/dist/vendor.js',
             mapUrl: 'https://beta.getsentry.com/_static/sentry/dist/vendor.js.map',
             map: 'vendor.js.map',
             ...data,
           }}
-          registers={{}}
-          components={[]}
           event={event}
+          isExpanded={false}
         />
       );
     });
@@ -51,6 +74,7 @@ describe('Frame - Line', function () {
     it('should render context lines', () => {
       render(
         <DeprecatedLine
+          {...defaultProps}
           data={{
             ...data,
             context: [
@@ -62,8 +86,6 @@ describe('Frame - Line', function () {
               [213, "    crashed_thread['crashed'] = True"],
             ],
           }}
-          registers={{}}
-          components={[]}
           event={event}
           isExpanded
         />
@@ -73,6 +95,7 @@ describe('Frame - Line', function () {
     it('should render register values', () => {
       render(
         <DeprecatedLine
+          {...defaultProps}
           data={data}
           registers={{
             r10: '0x00007fff9300bf70',
@@ -93,7 +116,6 @@ describe('Frame - Line', function () {
             rsi: '0x0000000000000300',
             rsp: '0x00007ffedfdff7c0',
           }}
-          components={[]}
           event={event}
           isExpanded
         />
@@ -102,15 +124,7 @@ describe('Frame - Line', function () {
     });
 
     it('should not render empty registers', () => {
-      render(
-        <DeprecatedLine
-          data={data}
-          registers={{}}
-          components={[]}
-          event={event}
-          isExpanded
-        />
-      );
+      render(<DeprecatedLine {...defaultProps} data={data} event={event} isExpanded />);
 
       expect(screen.queryByText('Registers')).not.toBeInTheDocument();
     });
@@ -129,37 +143,25 @@ describe('Frame - Line', function () {
 
       render(
         <DeprecatedLine
+          {...defaultProps}
           data={{...data, vars}}
-          registers={{}}
-          components={[]}
           event={event}
           isExpanded
         />
       );
 
       for (const [key, value] of Object.entries(vars)) {
-        const row = screen.getByText(key).closest('tr');
-        expect(row).toBeTruthy();
+        expect(screen.getByText(key)).toBeInTheDocument();
 
-        if (!row) {
-          return;
+        if (typeof value === 'string') {
+          expect(screen.getByText(value)).toBeInTheDocument();
         }
-
-        const utils = within(row);
-        expect(utils.getByText(key)).toBeInTheDocument();
-
-        if (typeof value !== 'string') {
-          return;
-        }
-
-        expect(utils.getByText(value)).toBeInTheDocument();
       }
     });
   });
 
   describe('ANR suspect frame', () => {
     it('should render suspect frame', () => {
-      const org = {...OrganizationFixture(), features: ['anr-analyze-frames']};
       const eventWithThreads = EventFixture({
         entries: [
           {
@@ -201,15 +203,13 @@ describe('Frame - Line', function () {
 
       render(
         <DeprecatedLine
+          {...defaultProps}
           data={suspectFrame}
-          registers={{}}
-          components={[]}
           event={eventWithThreads}
           threadId={13920}
           isANR
           isExpanded
-        />,
-        {organization: org}
+        />
       );
       expect(screen.getByText('Suspect Frame')).toBeInTheDocument();
     });

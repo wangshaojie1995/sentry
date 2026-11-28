@@ -8,14 +8,10 @@ from django.db.models import Q
 from sentry_kafka_schemas.schema_types.monitors_clock_tasks_v1 import MarkMissing
 
 from sentry.constants import ObjectStatus
+from sentry.monitors.logic.checkin_config import get_checkin_config_id
 from sentry.monitors.logic.mark_failed import mark_failed
-from sentry.monitors.models import (
-    CheckInStatus,
-    MonitorCheckIn,
-    MonitorEnvironment,
-    MonitorStatus,
-    MonitorType,
-)
+from sentry.monitors.logic.monitor_environment import update_monitor_environment
+from sentry.monitors.models import CheckInStatus, MonitorCheckIn, MonitorEnvironment, MonitorStatus
 from sentry.monitors.schedule import get_prev_schedule
 from sentry.utils import metrics
 
@@ -47,7 +43,7 @@ IGNORE_MONITORS = ~Q(
 )
 
 
-def dispatch_check_missing(ts: datetime):
+def dispatch_check_missing(ts: datetime) -> None:
     """
     Given a clock tick timestamp determine which monitor environments are past
     their next_checkin_latest, indicating they haven't checked-in when they
@@ -58,7 +54,6 @@ def dispatch_check_missing(ts: datetime):
     missed_envs = list(
         MonitorEnvironment.objects.filter(
             IGNORE_MONITORS,
-            monitor__type__in=[MonitorType.CRON_JOB],
             next_checkin_latest__lte=ts,
         ).values("id")[:MONITOR_LIMIT]
     )
@@ -87,7 +82,7 @@ def dispatch_check_missing(ts: datetime):
         produce_task(payload)
 
 
-def mark_environment_missing(monitor_environment_id: int, ts: datetime):
+def mark_environment_missing(monitor_environment_id: int, ts: datetime) -> None:
     logger.info("mark_missing", extra={"monitor_environment_id": monitor_environment_id})
 
     try:
@@ -104,7 +99,7 @@ def mark_environment_missing(monitor_environment_id: int, ts: datetime):
     except MonitorEnvironment.DoesNotExist:
         # Nothing to do. We already handled this miss in an earlier tasks
         # (or the environment was deleted)
-        return
+        return None
 
     monitor = monitor_environment.monitor
     # next_checkin must be set, since detecting this monitor as missed means
@@ -118,13 +113,13 @@ def mark_environment_missing(monitor_environment_id: int, ts: datetime):
     # check-in correctly reflects the time of when the checkin SHOULD
     # have happened. It is the same as the expected_time.
     checkin = MonitorCheckIn.objects.create(
-        project_id=monitor_environment.monitor.project_id,
-        monitor=monitor_environment.monitor,
         monitor_environment=monitor_environment,
         status=CheckInStatus.MISSED,
         date_added=expected_time,
+        date_updated=expected_time,
+        date_clock=ts,
         expected_time=expected_time,
-        monitor_config=monitor.get_validated_config(),
+        checkin_config_id=get_checkin_config_id(monitor.get_validated_config()),
     )
 
     # Compute when the check-in *should* have happened given the current
@@ -161,6 +156,13 @@ def mark_environment_missing(monitor_environment_id: int, ts: datetime):
         monitor.schedule,
     )
 
+    # Pass `monitor_environment.last_checkin` as last_checkin here, so that we don't
+    # change monitor_environment.last_checkin, and therefore do not advance the
+    # last_checkin for this enivronment (since this is a synthetic checkin, we don't
+    # want the UI to reflect that this was an actual checkin.)
+    update_monitor_environment(
+        monitor_environment, monitor_environment.last_checkin, most_recent_expected_ts
+    )
     mark_failed(
         checkin,
         failed_at=most_recent_expected_ts,

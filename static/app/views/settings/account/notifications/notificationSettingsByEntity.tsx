@@ -1,26 +1,33 @@
-import {useState} from 'react';
+import {Fragment, useState} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconAdd} from '@sentry/icons/add';
+import {IconDelete} from '@sentry/icons/delete';
+import {skipToken, useQuery} from '@tanstack/react-query';
 import keyBy from 'lodash/keyBy';
+import {parseAsString, useQueryState} from 'nuqs';
 
-import {Button} from 'sentry/components/button';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import IdBadge from 'sentry/components/idBadge';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import {IconAdd, IconDelete} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {Container} from '@sentry/scraps/layout';
+import {Select} from '@sentry/scraps/select';
+
+import {EmptyStateWarning} from 'sentry/components/emptyStateWarning';
+import {IdBadge} from 'sentry/components/idBadge';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
 import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import {space} from 'sentry/styles/space';
-import type {Organization} from 'sentry/types/organization';
+import {ConfigStore} from 'sentry/stores/configStore';
+import type {OrganizationSummary} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import useRouter from 'sentry/utils/useRouter';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
 
-import type {NotificationOptionsObject} from './constants';
-import {NOTIFICATION_SETTING_FIELDS} from './fields2';
+import type {NotificationOptionsObject, NotificationSettingsType} from './constants';
+import {NOTIFICATION_SETTING_FIELDS} from './fields';
 import {OrganizationSelectHeader} from './organizationSelectHeader';
 
 type Value = 'always' | 'never' | 'subscribe_only' | 'committed_only';
@@ -34,10 +41,10 @@ interface NotificationSettingsByEntityProps {
   handleRemoveNotificationOption: (id: string) => void;
   notificationOptions: NotificationOptionsObject[];
   notificationType: string;
-  organizations: Organization[];
+  organizations: readonly OrganizationSummary[];
 }
 
-function NotificationSettingsByEntity({
+export function NotificationSettingsByEntity({
   entityType,
   handleAddNotificationOption,
   handleEditNotificationOption,
@@ -46,7 +53,10 @@ function NotificationSettingsByEntity({
   notificationType,
   organizations,
 }: NotificationSettingsByEntityProps) {
-  const router = useRouter();
+  const theme = useTheme();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [organizationIdParam] = useQueryState('organizationId', parseAsString);
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
   const [selectedValue, setSelectedValue] = useState<Value | null>(null);
 
@@ -56,13 +66,14 @@ function NotificationSettingsByEntity({
   )?.id;
 
   const orgId =
-    router.location?.query?.organizationId ?? orgFromSubdomain ?? organizations[0]?.id;
+    organizationIdParam ??
+    orgFromSubdomain ??
+    (organizations.length === 1 ? organizations[0]?.id : undefined);
   let organization = organizations.find(({id}) => id === orgId);
-  if (!organization) {
-    organization = organizations[0]!;
-  }
-  const orgSlug = organization.slug;
 
+  if (!organization && organizations.length === 1) {
+    organization = organizations[0];
+  }
   // loads all the projects for an org
   const {
     data: projects,
@@ -70,30 +81,22 @@ function NotificationSettingsByEntity({
     isSuccess,
     isError,
     refetch,
-  } = useApiQuery<Project[]>(
-    [
-      `/organizations/${orgSlug}/projects/`,
-      {
-        host: organization.links.regionUrl,
-        query: {
-          all_projects: '1',
-          collapse: ['latestDeploys', 'unusedFeatures'],
-        },
-      },
-    ],
-    {staleTime: Infinity}
-  );
+  } = useQuery({
+    ...apiOptions.as<Project[]>()('/organizations/$organizationIdOrSlug/projects/', {
+      path: organization ? {organizationIdOrSlug: organization.slug} : skipToken,
+      host: organization?.links?.regionUrl,
+      query: {all_projects: '1', collapse: ['latestDeploys', 'unusedFeatures']},
+      staleTime: Infinity,
+    }),
+  });
 
   // always loading all projects even though we only need it sometimes
   const entities = entityType === 'project' ? projects || [] : organizations;
   // create maps by the project id for constant time lookups
-  const entityById = keyBy<Organization | Project>(entities, 'id');
+  const entityById = keyBy<OrganizationSummary | Project>(entities, 'id');
 
   const handleOrgChange = (organizationId: string) => {
-    router.replace({
-      ...router.location,
-      query: {organizationId},
-    });
+    navigate({...location, query: {organizationId}}, {replace: true});
   };
 
   const handleAdd = () => {
@@ -112,14 +115,17 @@ function NotificationSettingsByEntity({
     handleAddNotificationOption(data);
   };
 
-  const valueOptions = NOTIFICATION_SETTING_FIELDS[notificationType]!.choices;
+  const valueOptions = (
+    NOTIFICATION_SETTING_FIELDS[notificationType as NotificationSettingsType].choices ??
+    []
+  ).map(([value, label]) => ({value, label}));
 
   const renderOverrides = () => {
     const matchedOptions = notificationOptions.filter(
       option => option.type === notificationType && option.scopeType === entityType
     );
     return matchedOptions.map(option => {
-      const entity = entityById[`${option.scopeIdentifier}`];
+      const entity = entityById[option.scopeIdentifier];
       if (!entity) {
         return null;
       }
@@ -127,11 +133,11 @@ function NotificationSettingsByEntity({
       const idBadgeProps =
         entityType === 'project'
           ? {project: entity as Project}
-          : {organization: entity as Organization};
+          : {organization: entity as OrganizationSummary};
 
       return (
         <Item key={entity.id}>
-          <div style={{marginLeft: space(2)}}>
+          <div style={{marginLeft: theme.space.xl}}>
             <IdBadge
               {...idBadgeProps}
               avatarSize={20}
@@ -140,27 +146,24 @@ function NotificationSettingsByEntity({
               disableLink
             />
           </div>
-          <SelectControl
+          <Select
             placeholder={t('Value\u2026')}
             value={option.value}
             name={`${entity.id}-value`}
-            choices={valueOptions}
+            options={valueOptions}
             onChange={({value}: {value: string}) => {
-              handleEditNotificationOption({
-                ...option,
-                value: value as Value,
-              });
+              handleEditNotificationOption({...option, value: value as Value});
             }}
           />
-          <RemoveButtonWrapper>
+          <Container margin="0 xs">
             <Button
               aria-label={t('Delete')}
               size="sm"
-              priority="default"
+              variant="secondary"
               icon={<IconDelete />}
               onClick={() => handleRemoveNotificationOption(option.id)}
             />
-          </RemoveButtonWrapper>
+          </Container>
         </Item>
       );
     });
@@ -181,7 +184,7 @@ function NotificationSettingsByEntity({
       const idBadgeProps =
         entityType === 'project'
           ? {project: entity as Project}
-          : {organization: entity as Organization};
+          : {organization: entity as OrganizationSummary};
 
       return {
         label: entityType === 'project' ? obj.slug : obj.name,
@@ -219,7 +222,7 @@ function NotificationSettingsByEntity({
       : entityOptions;
 
   return (
-    <MinHeight>
+    <Container minHeight="400px">
       <Panel>
         <StyledPanelHeader>
           {entityType === 'project' ? (
@@ -232,63 +235,69 @@ function NotificationSettingsByEntity({
             t('Settings for Organizations')
           )}
         </StyledPanelHeader>
-        <ControlItem>
-          {/* TODO: enable search for sentry projects */}
-          <SelectControl
-            placeholder={
-              entityType === 'project'
-                ? t('Project\u2026')
-                : t('Sentry Organization\u2026')
-            }
-            name={entityType}
-            options={groupedEntityOptions}
-            onChange={({value}: {value: string}) => {
-              setSelectedEntityId(value);
-            }}
-            value={selectedEntityId}
-          />
-          <SelectControl
-            placeholder={t('Value\u2026')}
-            value={selectedValue}
-            name="value"
-            choices={valueOptions}
-            onChange={({value}: {value: string}) => {
-              setSelectedValue(value as Value);
-            }}
-          />
-          <Button
-            disabled={!selectedEntityId || !selectedValue}
-            priority="primary"
-            onClick={handleAdd}
-            icon={<IconAdd />}
-            aria-label={t('Add override')}
-          />
-        </ControlItem>
-        {isPending && (
+        {!organization && entityType === 'project' ? (
           <PanelBody>
-            <LoadingIndicator />
+            <EmptyStateWarning withIcon={false}>
+              {t('Select an organization to continue')}
+            </EmptyStateWarning>
           </PanelBody>
+        ) : (
+          <Fragment>
+            <ControlItem>
+              {/* TODO: enable search for sentry projects */}
+              <Select
+                placeholder={
+                  entityType === 'project'
+                    ? t('Project\u2026')
+                    : t('Sentry Organization\u2026')
+                }
+                name={entityType}
+                options={groupedEntityOptions}
+                onChange={({value}: {value: string}) => {
+                  setSelectedEntityId(value);
+                }}
+                value={selectedEntityId}
+              />
+              <Select
+                placeholder={t('Value\u2026')}
+                value={selectedValue}
+                name="value"
+                options={valueOptions}
+                onChange={({value}: {value: string}) => {
+                  setSelectedValue(value as Value);
+                }}
+              />
+              <Button
+                disabled={!selectedEntityId || !selectedValue}
+                variant="primary"
+                onClick={handleAdd}
+                icon={<IconAdd />}
+                aria-label={t('Add override')}
+              />
+            </ControlItem>
+            {isPending && entityType === 'project' && (
+              <PanelBody>
+                <LoadingIndicator />
+              </PanelBody>
+            )}
+            {isError && entityType === 'project' && (
+              <PanelBody>
+                <LoadingError onRetry={refetch} />
+              </PanelBody>
+            )}
+            {(isSuccess || entityType === 'organization') && (
+              <StyledPanelBody>{renderOverrides()}</StyledPanelBody>
+            )}
+          </Fragment>
         )}
-        {isError && (
-          <PanelBody>
-            <LoadingError onRetry={refetch} />
-          </PanelBody>
-        )}
-        {isSuccess && <StyledPanelBody>{renderOverrides()}</StyledPanelBody>}
       </Panel>
-    </MinHeight>
+    </Container>
   );
 }
 
-export default NotificationSettingsByEntity;
-
-const MinHeight = styled('div')`
-  min-height: 400px;
-`;
-
 const StyledPanelHeader = styled(PanelHeader)`
   flex-wrap: wrap;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   & > form:last-child {
     flex-grow: 1;
   }
@@ -296,22 +305,18 @@ const StyledPanelHeader = styled(PanelHeader)`
 
 const StyledPanelBody = styled(PanelBody)`
   & > div:not(:last-child) {
-    border-bottom: 1px solid ${p => p.theme.innerBorder};
+    border-bottom: 1px solid ${p => p.theme.tokens.border.secondary};
   }
 `;
 
 const Item = styled('div')`
   display: grid;
-  grid-column-gap: ${space(1)};
+  grid-column-gap: ${p => p.theme.space.md};
   grid-template-columns: 2.5fr 1fr min-content;
   align-items: center;
-  padding: ${space(1.5)} ${space(2)};
+  padding: ${p => p.theme.space.lg} ${p => p.theme.space.xl};
 `;
 
 const ControlItem = styled(Item)`
-  border-bottom: 1px solid ${p => p.theme.innerBorder};
-`;
-
-const RemoveButtonWrapper = styled('div')`
-  margin: 0 ${space(0.5)};
+  border-bottom: 1px solid ${p => p.theme.tokens.border.secondary};
 `;

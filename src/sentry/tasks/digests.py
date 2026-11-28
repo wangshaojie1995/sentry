@@ -1,6 +1,8 @@
 import logging
 import time
-from datetime import datetime
+from typing import cast
+
+from taskbroker_client.retry import Retry
 
 from sentry.digests import get_option_key
 from sentry.digests.backends.base import InvalidState
@@ -10,15 +12,17 @@ from sentry.models.options.project_option import ProjectOption
 from sentry.models.project import Project
 from sentry.silo.base import SiloMode
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import digests_tasks
 from sentry.utils import snuba
+from sentry.utils.locking import UnableToAcquireLock
 
 logger = logging.getLogger(__name__)
 
 
 @instrumented_task(
     name="sentry.tasks.digests.schedule_digests",
-    queue="digests.scheduling",
-    silo_mode=SiloMode.REGION,
+    namespace=digests_tasks,
+    silo_mode=SiloMode.CELL,
 )
 def schedule_digests() -> None:
     from sentry import digests
@@ -42,12 +46,14 @@ def schedule_digests() -> None:
 
 @instrumented_task(
     name="sentry.tasks.digests.deliver_digest",
-    queue="digests.delivery",
-    silo_mode=SiloMode.REGION,
+    namespace=digests_tasks,
+    processing_deadline_duration=20 * 60,
+    retry=Retry(on=(UnableToAcquireLock,), times=3, delay=5),
+    silo_mode=SiloMode.CELL,
 )
 def deliver_digest(
     key: str,
-    schedule_timestamp: datetime | None = None,
+    schedule_timestamp: float | None = None,
     notification_uuid: str | None = None,
 ) -> None:
     from sentry import digests
@@ -80,7 +86,7 @@ def deliver_digest(
                 project,
                 digest,
                 target_type,
-                target_identifier,
+                cast("int | None", target_identifier),
                 fallthrough_choice=fallthrough_choice,
                 notification_uuid=notification_uuid,
             )

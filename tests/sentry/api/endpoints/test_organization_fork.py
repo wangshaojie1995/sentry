@@ -1,8 +1,8 @@
 from unittest.mock import Mock, patch
-from uuid import UUID
 
+from sentry.analytics.events.relocation_forked import RelocationForkedEvent
 from sentry.api.endpoints.organization_fork import (
-    ERR_CANNOT_FORK_FROM_REGION,
+    ERR_CANNOT_FORK_FROM_LOCALITY,
     ERR_CANNOT_FORK_INTO_SAME_REGION,
     ERR_DUPLICATE_ORGANIZATION_FORK,
     ERR_ORGANIZATION_INACTIVE,
@@ -10,25 +10,26 @@ from sentry.api.endpoints.organization_fork import (
 )
 from sentry.models.organization import OrganizationStatus
 from sentry.models.organizationmapping import OrganizationMapping
-from sentry.models.relocation import Relocation, RelocationFile
+from sentry.relocation.models.relocation import Relocation, RelocationFile
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import APITestCase
+from sentry.testutils.helpers.analytics import assert_last_analytics_event
 from sentry.testutils.helpers.options import override_options
-from sentry.testutils.silo import assume_test_silo_mode, create_test_regions, region_silo_test
+from sentry.testutils.silo import assume_test_silo_mode, cell_silo_test, create_test_cells
 
 REQUESTING_TEST_REGION = "requesting"
 EXPORTING_TEST_REGION = "exporting"
-SAAS_TO_SAAS_TEST_REGIONS = create_test_regions(REQUESTING_TEST_REGION, EXPORTING_TEST_REGION)
+SAAS_TO_SAAS_TEST_REGIONS = create_test_cells(REQUESTING_TEST_REGION, EXPORTING_TEST_REGION)
 
 
 @patch("sentry.analytics.record")
-@patch("sentry.tasks.relocation.uploading_start.apply_async")
-@region_silo_test(regions=SAAS_TO_SAAS_TEST_REGIONS)
+@patch("sentry.relocation.tasks.process.uploading_start.apply_async")
+@cell_silo_test(cells=SAAS_TO_SAAS_TEST_REGIONS)
 class OrganizationForkTest(APITestCase):
     endpoint = "sentry-api-0-organization-fork"
     method = "POST"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.superuser = self.create_user(is_superuser=True)
         self.staff_user = self.create_user(is_staff=True)
@@ -43,16 +44,16 @@ class OrganizationForkTest(APITestCase):
         self.existing_org = self.create_organization(
             name=self.requested_org_slug,
             owner=self.existing_org_owner,
-            region=EXPORTING_TEST_REGION,
+            cell=EXPORTING_TEST_REGION,
         )
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_simple(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -78,27 +79,29 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_simple_using_organization_id(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -117,18 +120,20 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
     @override_options(
@@ -138,12 +143,12 @@ class OrganizationForkTest(APITestCase):
             "relocation.autopause.saas-to-saas": "IMPORTING",
         }
     )
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_with_valid_autopause_option(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
 
         response = self.get_success_response(self.existing_org.slug)
@@ -155,18 +160,20 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
     @override_options(
@@ -176,12 +183,12 @@ class OrganizationForkTest(APITestCase):
             "relocation.autopause.self-hosted": "IMPORTING",
         }
     )
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_with_untriggered_autopause_option(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
 
         response = self.get_success_response(self.existing_org.slug)
@@ -193,29 +200,31 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
     @override_options(
         {"relocation.enabled": False, "relocation.daily-limit.small": 1, "staff.ga-rollout": True}
     )
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_staff_when_feature_disabled(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.staff_user, staff=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -241,27 +250,29 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
     @override_options({"relocation.enabled": False, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_superuser_when_feature_disabled(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -287,27 +298,29 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_bad_organization_not_found(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -323,12 +336,12 @@ class OrganizationForkTest(APITestCase):
         assert RelocationFile.objects.count() == relocation_file_count
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_bad_organization_mapping_not_found(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -346,12 +359,12 @@ class OrganizationForkTest(APITestCase):
         assert RelocationFile.objects.count() == relocation_file_count
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_bad_cannot_fork_deleted_organization(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
 
         self.existing_org.status = OrganizationStatus.DELETION_IN_PROGRESS
@@ -378,15 +391,16 @@ class OrganizationForkTest(APITestCase):
         assert RelocationFile.objects.count() == relocation_file_count
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     @patch(
-        "sentry.api.endpoints.organization_fork.CANNOT_FORK_FROM_REGION", {EXPORTING_TEST_REGION}
+        "sentry.api.endpoints.organization_fork.CANNOT_FORK_FROM_LOCALITY",
+        {EXPORTING_TEST_REGION},
     )
     def test_bad_organization_in_forbidden_region(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -394,8 +408,8 @@ class OrganizationForkTest(APITestCase):
         response = self.get_error_response(self.existing_org.slug, status_code=403)
 
         assert response.data.get("detail") is not None
-        assert response.data.get("detail") == ERR_CANNOT_FORK_FROM_REGION.substitute(
-            region=EXPORTING_TEST_REGION,
+        assert response.data.get("detail") == ERR_CANNOT_FORK_FROM_LOCALITY.substitute(
+            locality=EXPORTING_TEST_REGION,
         )
         assert uploading_start_mock.call_count == 0
         assert analytics_record_mock.call_count == 0
@@ -404,12 +418,12 @@ class OrganizationForkTest(APITestCase):
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
     # Note that for this test we've changed this to `EXPORTING_TEST_REGION`
-    @assume_test_silo_mode(SiloMode.REGION, region_name=EXPORTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=EXPORTING_TEST_REGION)
     def test_bad_organization_already_in_region(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -431,13 +445,13 @@ class OrganizationForkTest(APITestCase):
     ]:
 
         @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-        @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+        @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
         def test_good_completed_relocation_for_same_organization(
             self,
             uploading_start_mock: Mock,
             analytics_record_mock: Mock,
-            stat=stat,
-        ):
+            stat: Relocation.Status = stat,
+        ) -> None:
             self.login_as(user=self.superuser, superuser=True)
             Relocation.objects.create(
                 creator_id=self.superuser.id,
@@ -466,18 +480,20 @@ class OrganizationForkTest(APITestCase):
 
             assert uploading_start_mock.call_count == 1
             uploading_start_mock.assert_called_with(
-                args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+                args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
             )
 
             assert analytics_record_mock.call_count == 1
-            analytics_record_mock.assert_called_with(
-                "relocation.forked",
-                creator_id=int(response.data["creator"]["id"]),
-                owner_id=int(response.data["owner"]["id"]),
-                uuid=response.data["uuid"],
-                from_org_slug=self.requested_org_slug,
-                requesting_region_name=REQUESTING_TEST_REGION,
-                replying_region_name=EXPORTING_TEST_REGION,
+            assert_last_analytics_event(
+                analytics_record_mock,
+                RelocationForkedEvent(
+                    creator_id=int(response.data["creator"]["id"]),
+                    owner_id=int(response.data["owner"]["id"]),
+                    uuid=response.data["uuid"],
+                    from_org_slug=self.requested_org_slug,
+                    requesting_region_name=REQUESTING_TEST_REGION,
+                    replying_region_name=EXPORTING_TEST_REGION,
+                ),
             )
 
     for stat in [
@@ -486,13 +502,13 @@ class OrganizationForkTest(APITestCase):
     ]:
 
         @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-        @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+        @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
         def test_bad_active_relocation_for_same_organization(
             self,
             uploading_start_mock: Mock,
             analytics_record_mock: Mock,
-            stat=stat,
-        ):
+            stat: Relocation.Status = stat,
+        ) -> None:
             self.login_as(user=self.superuser, superuser=True)
             existing_relocation = Relocation.objects.create(
                 creator_id=self.superuser.id,
@@ -515,12 +531,12 @@ class OrganizationForkTest(APITestCase):
     @override_options(
         {"relocation.enabled": True, "relocation.daily-limit.small": 1, "staff.ga-rollout": True}
     )
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_no_throttle_for_staff(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.staff_user, staff=True)
         Relocation.objects.create(
             creator_id=self.superuser.id,
@@ -549,27 +565,29 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_good_no_throttle_for_superuser(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=True)
         Relocation.objects.create(
             creator_id=self.superuser.id,
@@ -598,26 +616,28 @@ class OrganizationForkTest(APITestCase):
 
         assert uploading_start_mock.call_count == 1
         uploading_start_mock.assert_called_with(
-            args=[UUID(response.data["uuid"]), EXPORTING_TEST_REGION, self.requested_org_slug]
+            args=[response.data["uuid"], EXPORTING_TEST_REGION, self.requested_org_slug]
         )
 
         assert analytics_record_mock.call_count == 1
-        analytics_record_mock.assert_called_with(
-            "relocation.forked",
-            creator_id=int(response.data["creator"]["id"]),
-            owner_id=int(response.data["owner"]["id"]),
-            uuid=response.data["uuid"],
-            from_org_slug=self.requested_org_slug,
-            requesting_region_name=REQUESTING_TEST_REGION,
-            replying_region_name=EXPORTING_TEST_REGION,
+        assert_last_analytics_event(
+            analytics_record_mock,
+            RelocationForkedEvent(
+                creator_id=int(response.data["creator"]["id"]),
+                owner_id=int(response.data["owner"]["id"]),
+                uuid=response.data["uuid"],
+                from_org_slug=self.requested_org_slug,
+                requesting_region_name=REQUESTING_TEST_REGION,
+                replying_region_name=EXPORTING_TEST_REGION,
+            ),
         )
 
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_bad_without_superuser_or_staff(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.existing_org_owner, superuser=False, staff=False)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -629,12 +649,12 @@ class OrganizationForkTest(APITestCase):
         assert Relocation.objects.count() == relocation_count
         assert RelocationFile.objects.count() == relocation_file_count
 
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_bad_superuser_not_active(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         self.login_as(user=self.superuser, superuser=False)
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
@@ -647,12 +667,12 @@ class OrganizationForkTest(APITestCase):
         assert RelocationFile.objects.count() == relocation_file_count
 
     @override_options({"relocation.enabled": True, "relocation.daily-limit.small": 1})
-    @assume_test_silo_mode(SiloMode.REGION, region_name=REQUESTING_TEST_REGION)
+    @assume_test_silo_mode(SiloMode.CELL, cell_name=REQUESTING_TEST_REGION)
     def test_bad_no_auth(
         self,
         uploading_start_mock: Mock,
         analytics_record_mock: Mock,
-    ):
+    ) -> None:
         relocation_count = Relocation.objects.count()
         relocation_file_count = RelocationFile.objects.count()
 

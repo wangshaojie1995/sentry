@@ -1,14 +1,15 @@
 import {lazy} from 'react';
 
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import {ReplayClipSection} from 'sentry/components/events/eventReplay/replayClipSection';
-import LazyLoad from 'sentry/components/lazyLoad';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {LazyLoad} from 'sentry/components/lazyLoad';
 import type {Event} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
-import useEventCanShowReplayUpsell from 'sentry/utils/event/useEventCanShowReplayUpsell';
+import {useEventCanShowReplayUpsell} from 'sentry/utils/event/useEventCanShowReplayUpsell';
 import {getReplayIdFromEvent} from 'sentry/utils/replays/getReplayIdFromEvent';
 import {useHaveSelectedProjectsSentAnyReplayEvents} from 'sentry/utils/replays/hooks/useReplayOnboarding';
 import {useIsSampleEvent} from 'sentry/views/issueDetails/utils';
+
+import {ReplayClipSection} from './replayClipSection';
 
 interface Props {
   event: Event;
@@ -18,7 +19,7 @@ interface Props {
 
 const ReplayOnboardingPanel = lazy(() => import('./replayInlineOnboardingPanel'));
 
-export default function EventReplay({event, group, projectSlug}: Props) {
+export function EventReplay({event, group, projectSlug}: Props) {
   const replayId = getReplayIdFromEvent(event);
   const {hasSentOneReplay} = useHaveSelectedProjectsSentAnyReplayEvents();
   const {canShowUpsell, upsellPlatform, upsellProjectId} = useEventCanShowReplayUpsell({

@@ -1,53 +1,69 @@
-import PanelAlert from 'sentry/components/panels/panelAlert';
-import {dedupeArray} from 'sentry/utils/dedupeArray';
-import type {TableDataWithTitle} from 'sentry/utils/discover/discoverQuery';
+import {useState} from 'react';
+
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {Placeholder} from 'sentry/components/placeholder';
+import {type Sort} from 'sentry/utils/discover/fields';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import useRouter from 'sentry/utils/useRouter';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useDashboardChartInterval} from 'sentry/views/dashboards/hooks/useDashboardChartInterval';
 import {
-  type DashboardDetails,
-  type DashboardFilters,
   DisplayType,
   WidgetType,
+  type DashboardDetails,
+  type DashboardFilters,
 } from 'sentry/views/dashboards/types';
 import {useWidgetBuilderContext} from 'sentry/views/dashboards/widgetBuilder/contexts/widgetBuilderContext';
+import {BuilderStateAction} from 'sentry/views/dashboards/widgetBuilder/hooks/useWidgetBuilderState';
 import {convertBuilderStateToWidget} from 'sentry/views/dashboards/widgetBuilder/utils/convertBuilderStateToWidget';
+import type {OnDataFetchedParams} from 'sentry/views/dashboards/widgetCard';
 import WidgetCard from 'sentry/views/dashboards/widgetCard';
-import WidgetLegendNameEncoderDecoder from 'sentry/views/dashboards/widgetLegendNameEncoderDecoder';
-import WidgetLegendSelectionState from 'sentry/views/dashboards/widgetLegendSelectionState';
+import {WidgetLegendNameEncoderDecoder} from 'sentry/views/dashboards/widgetLegendNameEncoderDecoder';
+import {WidgetLegendSelectionState} from 'sentry/views/dashboards/widgetLegendSelectionState';
+import type {TabularColumn} from 'sentry/views/dashboards/widgets/common/types';
+import {Widget} from 'sentry/views/dashboards/widgets/widget/widget';
+
+export type WidgetPreviewStatus =
+  | {status: 'loading'}
+  | {message: string; status: 'invalid'}
+  | {status: 'ready'};
 
 interface WidgetPreviewProps {
   dashboard: DashboardDetails;
   dashboardFilters: DashboardFilters;
-  isWidgetInvalid?: boolean;
-  onDataFetched?: (tableData: TableDataWithTitle[]) => void;
+  onDataFetched?: (results: OnDataFetchedParams) => void;
+  previewStatus?: WidgetPreviewStatus;
   shouldForceDescriptionTooltip?: boolean;
+  widgetInterval?: string;
 }
 
-const MIN_TABLE_COLUMN_WIDTH = '125px';
+const MIN_TABLE_COLUMN_WIDTH_PX = 125;
 
-function WidgetPreview({
+export function WidgetPreview({
   dashboard,
   dashboardFilters,
-  isWidgetInvalid,
   onDataFetched,
+  previewStatus = {status: 'ready'},
   shouldForceDescriptionTooltip,
+  widgetInterval,
 }: WidgetPreviewProps) {
   const organization = useOrganization();
   const location = useLocation();
-  const router = useRouter();
+  const navigate = useNavigate();
   const pageFilters = usePageFilters();
+  const [fallbackChartInterval] = useDashboardChartInterval();
+  const chartInterval = widgetInterval ?? fallbackChartInterval;
 
-  const {state} = useWidgetBuilderContext();
+  const {state, dispatch} = useWidgetBuilderContext();
+  const [tableWidths, setTableWidths] = useState<number[]>();
 
-  const widget = convertBuilderStateToWidget(state);
+  const widget = {...convertBuilderStateToWidget(state), tableWidths};
 
   const widgetLegendState = new WidgetLegendSelectionState({
     location,
     organization,
     dashboard,
-    router,
+    navigate,
   });
 
   // TODO: The way we create the widget here does not propagate a widget ID
@@ -57,23 +73,34 @@ function WidgetPreview({
       false,
   };
 
-  const isChart =
-    widget.displayType !== DisplayType.TABLE &&
-    widget.displayType !== DisplayType.BIG_NUMBER;
+  function handleWidgetTableSort(sort: Sort) {
+    dispatch({payload: [sort], type: BuilderStateAction.SET_SORT});
+  }
 
-  // the spans dataset doesn't handle timeseries for duplicate yAxes/aggregates
-  // automatically, so we need to dedupe them
-  const widgetWithDedupedYAxes = {
-    ...widget,
-    queries: widget.queries.map(query => {
-      const dedupedAggregates = dedupeArray(query.aggregates);
+  function handleWidgetTableResizeColumn(columns: TabularColumn[]) {
+    const widths = columns.map(column => column.width!);
+    setTableWidths(widths);
+  }
 
-      return {
-        ...query,
-        aggregates: dedupedAggregates,
-      };
-    }),
-  };
+  if (previewStatus.status === 'loading') {
+    return (
+      <Widget
+        Title={<Widget.WidgetTitle title={widget.title} />}
+        Visualization={<Placeholder height="100%" />}
+        noVisualizationPadding
+      />
+    );
+  }
+
+  if (previewStatus.status === 'invalid') {
+    return (
+      <Widget
+        Title={<Widget.WidgetTitle title={widget.title} />}
+        Visualization={<Widget.WidgetError error={previewStatus.message} />}
+        noVisualizationPadding
+      />
+    );
+  }
 
   return (
     <WidgetCard
@@ -81,24 +108,13 @@ function WidgetPreview({
       borderless
       // need to pass in undefined to avoid tooltip not showing up on hover
       forceDescriptionTooltip={shouldForceDescriptionTooltip ? true : undefined}
-      isWidgetInvalid={isWidgetInvalid}
       shouldResize={state.displayType !== DisplayType.TABLE}
-      organization={organization}
       selection={pageFilters.selection}
-      widget={
-        widget.widgetType === WidgetType.SPANS && isChart
-          ? widgetWithDedupedYAxes
-          : widget
-      }
+      widget={widget}
       dashboardFilters={dashboardFilters}
-      isEditingDashboard={false}
       widgetLimitReached={false}
       showContextMenu={false}
-      renderErrorMessage={errorMessage =>
-        typeof errorMessage === 'string' && (
-          <PanelAlert type="error">{errorMessage}</PanelAlert>
-        )
-      }
+      widgetInterval={chartInterval}
       onLegendSelectChanged={() => {}}
       legendOptions={
         widgetLegendState.widgetRequiresLegendUnselection(widget)
@@ -107,16 +123,19 @@ function WidgetPreview({
       }
       widgetLegendState={widgetLegendState}
       onDataFetched={onDataFetched}
-      // TODO: This requires the current widget ID and a helper to update the
-      // dashboard state to be added
-      onWidgetSplitDecision={() => {}}
-      // onWidgetSplitDecision={onWidgetSplitDecision}
-
-      showConfidenceWarning={widget.widgetType === WidgetType.SPANS}
+      tableItemLimit={widget.limit ?? undefined}
+      showConfidenceWarning={
+        widget.widgetType === WidgetType.SPANS ||
+        widget.widgetType === WidgetType.TRACEMETRICS ||
+        widget.widgetType === WidgetType.LOGS
+      }
       // ensure table columns are at least a certain width (helps with lack of truncation on large fields)
-      minTableColumnWidth={MIN_TABLE_COLUMN_WIDTH}
+      minTableColumnWidth={MIN_TABLE_COLUMN_WIDTH_PX}
+      disableZoom
+      showLoadingText
+      onWidgetTableSort={handleWidgetTableSort}
+      onWidgetTableResizeColumn={handleWidgetTableResizeColumn}
+      disableTableActions
     />
   );
 }
-
-export default WidgetPreview;

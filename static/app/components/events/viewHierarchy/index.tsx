@@ -1,29 +1,35 @@
 import {Fragment, useCallback, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
 
-import EmptyStateWarning from 'sentry/components/emptyStateWarning';
-import {Node} from 'sentry/components/events/viewHierarchy/node';
-import {Wireframe} from 'sentry/components/events/viewHierarchy/wireframe';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
+import {Container, Flex} from '@sentry/scraps/layout';
+
+import {EmptyStateWarning} from 'sentry/components/emptyStateWarning';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import {defined} from 'sentry/utils/defined';
 import type {UseVirtualizedTreeProps} from 'sentry/utils/profiling/hooks/useVirtualizedTree/useVirtualizedTree';
 import {useVirtualizedTree} from 'sentry/utils/profiling/hooks/useVirtualizedTree/useVirtualizedTree';
 import type {VirtualizedTreeRenderedRow} from 'sentry/utils/profiling/hooks/useVirtualizedTree/virtualizedTreeUtils';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useHasStreamlinedUI} from 'sentry/views/issueDetails/utils';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 import {DetailsPanel} from './detailsPanel';
+import {Node} from './node';
 import {RenderingSystem} from './renderingSystem';
+import {Wireframe} from './wireframe';
 
-function getNodeLabel({identifier, type}: ViewHierarchyWindow) {
-  return identifier ? `${type} - ${identifier}` : type;
+function getNodeLabel({
+  node,
+  nodeField,
+}: {
+  node: ViewHierarchyWindow;
+  nodeField: ViewHierarchyNodeField;
+}) {
+  const label = node[nodeField] ?? 'type';
+  const {identifier} = node;
+  return identifier ? `${label} - ${identifier}` : label;
 }
 
 function onScrollToNode(
-  node: VirtualizedTreeRenderedRow<ViewHierarchyWindow>,
+  node: VirtualizedTreeRenderedRow<ViewHierarchyWindow> | undefined,
   scrollContainer: HTMLElement | HTMLElement[] | null,
   coordinates: {depth: number; top: number} | undefined
 ) {
@@ -31,10 +37,7 @@ function onScrollToNode(
     // When a user keyboard navigates to a node that's rendered in the "overscroll"
     const lastCell = node.ref?.lastChild as HTMLElement | null | undefined;
     if (lastCell) {
-      lastCell.scrollIntoView({
-        block: 'nearest',
-        inline: 'nearest',
-      });
+      lastCell.scrollIntoView({block: 'nearest', inline: 'nearest'});
     }
   } else if (coordinates) {
     // When a user clicks on a wireframe node that's not rendered in the "overscroll"
@@ -42,54 +45,61 @@ function onScrollToNode(
     const left = coordinates.depth * 16;
     if (Array.isArray(scrollContainer)) {
       scrollContainer.forEach(container => {
-        container.scrollBy({
-          left,
-        });
+        container.scrollBy({left});
       });
     } else if (scrollContainer) {
-      scrollContainer.scrollBy({
-        left,
-      });
+      scrollContainer.scrollBy({left});
     }
   }
 }
 
+// there can be many other properties, but we only care about a few
 export type ViewHierarchyWindow = {
-  alpha: number;
-  height: number;
-  type: string;
-  visible: boolean;
-  width: number;
-  x: number;
-  y: number;
+  alpha?: number;
   children?: ViewHierarchyWindow[];
   depth?: number;
+  height?: number;
   identifier?: string;
+  name?: string;
+  type?: string;
+  visible?: boolean;
+  width?: number;
+  x?: number;
+  y?: number;
 };
 
 export type ViewHierarchyData = {
   rendering_system: string;
-  windows: ViewHierarchyWindow[];
+  positioning?: 'absolute' | 'relative';
+  windows?: ViewHierarchyWindow[];
 };
+
+export type ViewHierarchyNodeField = 'type' | 'name';
 
 type ViewHierarchyProps = {
-  project: Project;
-  viewHierarchy: ViewHierarchyData;
+  emptyMessage: string;
+  nodeField: ViewHierarchyNodeField;
+  showWireframe: boolean;
+  viewHierarchy: ViewHierarchyData | null;
+  platform?: string;
 };
 
-function ViewHierarchy({viewHierarchy, project}: ViewHierarchyProps) {
+function ViewHierarchy({
+  viewHierarchy,
+  emptyMessage,
+  showWireframe,
+  platform,
+  nodeField,
+}: ViewHierarchyProps) {
   const organization = useOrganization();
-  const hasStreamlinedUI = useHasStreamlinedUI();
   const [scrollContainerRef, setScrollContainerRef] = useState<HTMLDivElement | null>(
     null
   );
-  const [selectedNode, setSelectedNode] = useState<ViewHierarchyWindow | undefined>(
-    viewHierarchy.windows[0]
-  );
+  const [selectedNode, setSelectedNode] = useState(viewHierarchy?.windows?.[0]);
   const [userHasSelected, setUserHasSelected] = useState(false);
   const hierarchy = useMemo(() => {
-    return viewHierarchy.windows;
-  }, [viewHierarchy.windows]);
+    return viewHierarchy?.windows ?? [];
+  }, [viewHierarchy?.windows]);
 
   const renderRow: UseVirtualizedTreeProps<ViewHierarchyWindow>['renderRow'] = (
     r,
@@ -125,7 +135,7 @@ function ViewHierarchy({viewHierarchy, project}: ViewHierarchyProps) {
           handleRowClick(e);
           trackAnalytics('issue_details.view_hierarchy.select_from_tree', {
             organization,
-            platform: project.platform,
+            platform,
             user_org_role: organization.orgRole,
           });
         }}
@@ -133,7 +143,7 @@ function ViewHierarchy({viewHierarchy, project}: ViewHierarchyProps) {
         {r.item.depth !== 0 && <DepthMarker depth={r.item.depth} />}
         <Node
           id={key}
-          label={getNodeLabel(r.item.node)}
+          label={getNodeLabel({node: r.item.node, nodeField})}
           onExpandClick={() =>
             handleExpandTreeNode(r.item, !r.item.expanded, {expandChildren: false})
           }
@@ -171,45 +181,45 @@ function ViewHierarchy({viewHierarchy, project}: ViewHierarchyProps) {
       handleScrollTo(item => item === node);
       trackAnalytics('issue_details.view_hierarchy.select_from_wireframe', {
         organization,
-        platform: project.platform,
+        platform,
         user_org_role: organization.orgRole,
       });
     },
-    [handleScrollTo, organization, project.platform]
+    [handleScrollTo, organization, platform]
   );
-
-  const showWireframe = project?.platform !== 'unity';
 
   if (!hierarchy.length) {
     return (
       <EmptyStateContainer>
-        <EmptyStateWarning small>
-          {t('There is no view hierarchy data to visualize')}
-        </EmptyStateWarning>
+        <EmptyStateWarning small>{emptyMessage}</EmptyStateWarning>
       </EmptyStateContainer>
     );
   }
 
   const viewHierarchyContent = (
     <Fragment>
-      <RenderingSystem
-        platform={project?.platform}
-        system={viewHierarchy.rendering_system}
-      />
-      <Content>
+      <RenderingSystem platform={platform} system={viewHierarchy?.rendering_system} />
+      <Flex gap="md" height="700px">
         <Left hasRight={showWireframe}>
           <TreeContainer>
             <div ref={hoveredGhostRowRef} />
             <div ref={clickedGhostRowRef} />
-            <ScrollContainer ref={setScrollContainerRef} style={scrollContainerStyles}>
-              <RenderedItemsContainer style={containerStyles}>
+            <Container
+              padding="0 lg lg lg"
+              ref={setScrollContainerRef}
+              style={scrollContainerStyles}
+            >
+              <Container position="relative" style={containerStyles}>
                 {renderedItems}
-              </RenderedItemsContainer>
-            </ScrollContainer>
+              </Container>
+            </Container>
           </TreeContainer>
           {defined(selectedNode) && (
             <DetailsContainer>
-              <DetailsPanel data={selectedNode} getTitle={getNodeLabel} />
+              <DetailsPanel
+                data={selectedNode}
+                getTitle={node => getNodeLabel({node, nodeField})}
+              />
             </DetailsContainer>
           )}
         </Left>
@@ -219,46 +229,35 @@ function ViewHierarchy({viewHierarchy, project}: ViewHierarchyProps) {
               hierarchy={hierarchy}
               selectedNode={userHasSelected ? selectedNode : undefined}
               onNodeSelect={onWireframeNodeSelect}
-              project={project}
+              platform={platform}
+              positioning={viewHierarchy?.positioning}
             />
           </Right>
         )}
-      </Content>
+      </Flex>
     </Fragment>
   );
 
-  return hasStreamlinedUI ? (
-    <Container>{viewHierarchyContent}</Container>
-  ) : (
-    viewHierarchyContent
+  return (
+    <Container marginLeft="xl" position="relative">
+      {viewHierarchyContent}
+    </Container>
   );
 }
 
 export {ViewHierarchy};
 
-const Container = styled('div')`
-  position: relative;
-  margin-left: ${space(2)};
-`;
-
-const Content = styled('div')`
-  display: flex;
-  flex-direction: row;
-  gap: ${space(1)};
-  height: 700px;
-`;
-
 const Left = styled('div')<{hasRight?: boolean}>`
   width: ${p => (p.hasRight ? '40%' : '100%')};
   display: flex;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   flex-direction: column;
 `;
 
 const Right = styled('div')`
   width: 60%;
-  border: 1px solid ${p => p.theme.gray100};
-  border-radius: ${p => p.theme.borderRadius};
+  border: 1px solid ${p => p.theme.colors.gray100};
+  border-radius: ${p => p.theme.radius.md};
   overflow: hidden;
 `;
 
@@ -266,25 +265,17 @@ const TreeContainer = styled('div')`
   position: relative;
   height: 70%;
   overflow: hidden;
-  background-color: ${p => p.theme.background};
-  border: 1px solid ${p => p.theme.gray100};
-  border-radius: ${p => p.theme.borderRadius};
+  background-color: ${p => p.theme.tokens.background.primary};
+  border: 1px solid ${p => p.theme.colors.gray100};
+  border-radius: ${p => p.theme.radius.md};
   border-top-left-radius: 0;
 `;
 
 const DetailsContainer = styled('div')`
   max-height: 30%;
-  border: 1px solid ${p => p.theme.gray100};
-  border-radius: ${p => p.theme.borderRadius};
+  border: 1px solid ${p => p.theme.colors.gray100};
+  border-radius: ${p => p.theme.radius.md};
   overflow: auto;
-`;
-
-const ScrollContainer = styled('div')`
-  padding: 0 ${space(1.5)} ${space(1.5)} ${space(1.5)};
-`;
-
-const RenderedItemsContainer = styled('div')`
-  position: relative;
 `;
 
 const TreeItem = styled('div')`
@@ -299,18 +290,18 @@ const TreeItem = styled('div')`
 
 // Draw a 1px wide gray marker every 15px
 const DepthMarker = styled('div')<{depth: number}>`
-  padding-left: calc(${space(2)} * ${p => p.depth});
+  padding-left: calc(${p => p.theme.space.xl} * ${p => p.depth});
 
   background-image: repeating-linear-gradient(
     90deg,
-    ${p => p.theme.gray200} 5px,
-    ${p => p.theme.gray200} 6px,
+    ${p => p.theme.colors.gray200} 5px,
+    ${p => p.theme.colors.gray200} 6px,
     transparent 6px,
     transparent 21px
   );
 `;
 
 const EmptyStateContainer = styled('div')`
-  border: 1px solid ${p => p.theme.gray100};
-  border-radius: ${p => p.theme.borderRadius};
+  border: 1px solid ${p => p.theme.colors.gray100};
+  border-radius: ${p => p.theme.radius.md};
 `;

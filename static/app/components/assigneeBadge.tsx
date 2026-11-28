@@ -1,83 +1,230 @@
 import {Fragment} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
 
-import ActorAvatar from 'sentry/components/avatar/actorAvatar';
-import Tag from 'sentry/components/badge/tag';
-import {Chevron} from 'sentry/components/chevron';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Placeholder from 'sentry/components/placeholder';
-import {Tooltip} from 'sentry/components/tooltip';
+import {ActorAvatar, UserAvatar} from '@sentry/scraps/avatar';
+import {Tag} from '@sentry/scraps/badge';
+import {Stack} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Actor} from 'sentry/types/core';
-import type {SuggestedOwnerReason} from 'sentry/types/group';
-import {lightTheme as theme} from 'sentry/utils/theme';
+import type {User} from 'sentry/types/user';
+
+import {LoadingIndicator} from './loadingIndicator';
+import {Placeholder} from './placeholder';
+
+type AssignmentSource =
+  | 'codeowners'
+  | 'ownershipRule'
+  | 'projectOwnership'
+  | 'seerSuggested'
+  | 'suspectCommit'
+  | 'suspectCommitter';
+
+export type AssignmentDetails = {
+  actorLabel?: string;
+  isSelfAssigned?: boolean;
+  source?: AssignmentSource;
+};
 
 type AssigneeBadgeProps = {
   assignedTo?: Actor | undefined;
-  assignmentReason?: SuggestedOwnerReason;
+  assignedUser?: User | undefined;
+  assignmentDetails?: AssignmentDetails;
   chevronDirection?: 'up' | 'down';
-  isTooltipDisabled?: boolean;
   loading?: boolean;
   showLabel?: boolean;
 };
 
 const AVATAR_SIZE = 16;
+const ASSIGNED_TOOLTIP_MAX_WIDTH = 300;
 
 export function AssigneeBadge({
   assignedTo,
-  assignmentReason,
+  assignedUser,
+  assignmentDetails,
   showLabel = false,
   chevronDirection = 'down',
   loading = false,
-  isTooltipDisabled,
 }: AssigneeBadgeProps) {
-  const suggestedReasons: Record<SuggestedOwnerReason, React.ReactNode> = {
-    suspectCommit: tct('Based on [commit:commit data]', {
-      commit: (
-        <TooltipSubExternalLink href="https://docs.sentry.io/product/sentry-basics/integrate-frontend/configure-scms/" />
-      ),
-    }),
-    ownershipRule: t('Matching Issue Owners Rule'),
-    projectOwnership: t('Matching Issue Owners Rule'),
-    codeowners: t('Matching Codeowners Rule'),
-  };
-
-  const makeAssignedIcon = (actor: Actor) => {
+  if (loading) {
     return (
-      <Fragment>
-        <ActorAvatar
-          actor={actor}
-          className="avatar"
-          size={AVATAR_SIZE}
-          hasTooltip={false}
-          data-test-id="assigned-avatar"
-          // Team avatars need extra left margin since the
-          // square team avatar is being fit into a rounded borders
-          style={{
-            marginLeft: actor.type === 'team' ? space(0.5) : '0',
-          }}
-        />
-        {showLabel && (
-          <div
-            style={{color: theme.textColor}}
-          >{`${actor.type === 'team' ? '#' : ''}${actor.name}`}</div>
-        )}
-        <Chevron light color="subText" direction={chevronDirection} size="small" />
-      </Fragment>
+      <StyledTag
+        icon={<LoadingIcon showLabel={showLabel} chevronDirection={chevronDirection} />}
+        variant="muted"
+      />
     );
-  };
+  }
 
-  const loadingIcon = (
+  if (assignedTo) {
+    return (
+      <Tooltip
+        maxWidth={ASSIGNED_TOOLTIP_MAX_WIDTH}
+        title={
+          <AssignedTooltip
+            assignedTo={assignedTo}
+            assignmentDetails={assignmentDetails}
+          />
+        }
+        skipWrapper
+      >
+        <StyledTag
+          icon={
+            <AssignedIcon
+              assignedTo={assignedTo}
+              assignedUser={assignedUser}
+              chevronDirection={chevronDirection}
+              showLabel={showLabel}
+            />
+          }
+          variant="muted"
+        />
+      </Tooltip>
+    );
+  }
+
+  return (
+    <Tooltip title={<UnassignedTooltip />} skipWrapper>
+      <UnassignedTag
+        icon={
+          <UnassignedIcon showLabel={showLabel} chevronDirection={chevronDirection} />
+        }
+        variant="muted"
+      />
+    </Tooltip>
+  );
+}
+
+function getActorLabel(actor: Actor) {
+  return `${actor.type === 'team' ? '#' : ''}${actor.name}`;
+}
+
+function getAssignmentSourceLabel(source: AssignmentDetails['source']) {
+  switch (source) {
+    case 'codeowners':
+      return t('Matching Codeowners Rule');
+    case 'ownershipRule':
+    case 'projectOwnership':
+      return t('Matching Issue Owners Rule');
+    case 'suspectCommit':
+    case 'suspectCommitter':
+      return t('Based on commit data');
+    case 'seerSuggested':
+      return t('Seer Suggestion');
+    default:
+      return null;
+  }
+}
+
+function LoadingIcon({
+  showLabel,
+  chevronDirection,
+}: {
+  chevronDirection: NonNullable<AssigneeBadgeProps['chevronDirection']>;
+  showLabel: boolean;
+}) {
+  return (
     <Fragment>
-      <StyledLoadingIndicator mini hideMessage relative size={AVATAR_SIZE} />
+      <StyledLoadingIndicator mini relative size={AVATAR_SIZE} />
       {showLabel && 'Loading...'}
-      <Chevron light color="subText" direction={chevronDirection} size="small" />
+      <IconChevron variant="muted" direction={chevronDirection} size="xs" />
     </Fragment>
   );
+}
 
-  const unassignedIcon = (
+function AssignedIcon({
+  assignedTo,
+  assignedUser,
+  chevronDirection,
+  showLabel,
+}: {
+  assignedTo: Actor;
+  chevronDirection: NonNullable<AssigneeBadgeProps['chevronDirection']>;
+  showLabel: boolean;
+  assignedUser?: User;
+}) {
+  const theme = useTheme();
+
+  const avatar =
+    assignedTo.type === 'user' ? (
+      <UserAvatar
+        user={assignedUser ?? assignedTo}
+        className="avatar"
+        size={AVATAR_SIZE}
+        hasTooltip={false}
+        data-test-id="assigned-avatar"
+      />
+    ) : (
+      <ActorAvatar
+        actor={assignedTo}
+        className="avatar"
+        size={AVATAR_SIZE}
+        hasTooltip={false}
+        data-test-id="assigned-avatar"
+        style={{marginLeft: theme.space.xs}}
+      />
+    );
+
+  return (
+    <Fragment>
+      {avatar}
+      {showLabel && <AssigneeLabel ellipsis>{getActorLabel(assignedTo)}</AssigneeLabel>}
+      <IconChevron variant="muted" direction={chevronDirection} size="xs" />
+    </Fragment>
+  );
+}
+
+export function AssignedTooltip({
+  assignedTo,
+  assignmentDetails,
+}: {
+  assignedTo: Actor;
+  assignmentDetails?: AssignmentDetails;
+}) {
+  const assignedToLabel = getActorLabel(assignedTo);
+  const sourceLabel = getAssignmentSourceLabel(assignmentDetails?.source);
+
+  if (assignmentDetails?.actorLabel || sourceLabel) {
+    return (
+      <Stack gap="xs">
+        <Text as="div" align="left" wrap="nowrap">
+          {tct('Assigned to [name]', {name: assignedToLabel})}
+        </Text>
+        {assignmentDetails?.actorLabel && (
+          <Text as="div" align="left" variant="muted" wrap="nowrap">
+            {assignmentDetails.isSelfAssigned
+              ? t('Self-assigned')
+              : tct('By [actor]', {actor: assignmentDetails.actorLabel})}
+          </Text>
+        )}
+        {sourceLabel && (
+          <Text as="div" align="left" variant="muted">
+            {sourceLabel}
+          </Text>
+        )}
+      </Stack>
+    );
+  }
+
+  return (
+    <Text as="div" align="center" wrap="nowrap">
+      {tct('Assigned to [name]', {name: assignedToLabel})}
+    </Text>
+  );
+}
+
+function UnassignedIcon({
+  showLabel,
+  chevronDirection,
+}: {
+  chevronDirection: NonNullable<AssigneeBadgeProps['chevronDirection']>;
+  showLabel: boolean;
+}) {
+  return (
     <Fragment>
       <Placeholder
         shape="circle"
@@ -86,50 +233,25 @@ export function AssigneeBadge({
         height={`${AVATAR_SIZE}px`}
       />
       {showLabel && <Fragment>Unassigned</Fragment>}
-      <Chevron light color="subText" direction={chevronDirection} size="small" />
+      <IconChevron variant="muted" direction={chevronDirection} size="xs" />
     </Fragment>
   );
+}
 
-  return loading ? (
-    <StyledTag icon={loadingIcon} />
-  ) : assignedTo ? (
-    <Tooltip
-      isHoverable
-      disabled={isTooltipDisabled}
-      title={
-        <TooltipWrapper>
-          {t('Assigned to ')}
-          {assignedTo.type === 'team' ? `#${assignedTo.name}` : assignedTo.name}
-          {assignmentReason && (
-            <TooltipSubtext>{suggestedReasons[assignmentReason]}</TooltipSubtext>
-          )}
-        </TooltipWrapper>
-      }
-    >
-      <StyledTag icon={makeAssignedIcon(assignedTo)} />
-    </Tooltip>
-  ) : (
-    <Tooltip
-      isHoverable
-      disabled={isTooltipDisabled}
-      title={
-        <TooltipWrapper>
-          <div>{t('Unassigned')}</div>
-          <TooltipSubtext>
-            {tct(
-              'You can auto-assign issues by adding [issueOwners:Issue Owner rules].',
-              {
-                issueOwners: (
-                  <TooltipSubExternalLink href="https://docs.sentry.io/product/error-monitoring/issue-owners/" />
-                ),
-              }
-            )}
-          </TooltipSubtext>
-        </TooltipWrapper>
-      }
-    >
-      <StyledTag icon={unassignedIcon} borderStyle="dashed" />
-    </Tooltip>
+export function UnassignedTooltip() {
+  return (
+    <Stack gap="xs">
+      <Text as="div" align="left">
+        {t('Unassigned')}
+      </Text>
+      <Text as="div" align="left" variant="muted">
+        {tct('You can auto-assign issues by adding [issueOwners:Issue Owner rules].', {
+          issueOwners: (
+            <TooltipSubExternalLink href="https://docs.sentry.io/product/error-monitoring/issue-owners/" />
+          ),
+        })}
+      </Text>
+    </Stack>
   );
 }
 
@@ -138,33 +260,28 @@ const StyledLoadingIndicator = styled(LoadingIndicator)`
   align-items: center;
 `;
 
-const TooltipWrapper = styled('div')`
-  text-align: left;
+const AssigneeLabel = styled(Text)`
+  max-width: 114px;
 `;
 
 const StyledTag = styled(Tag)`
-  span {
-    display: flex;
-    align-items: center;
-    gap: ${space(0.5)};
-  }
-  & > div {
-    height: 24px;
-    padding: ${space(0.5)};
-    padding-right: ${space(0.25)};
-  }
-  color: ${p => p.theme.subText};
+  gap: ${p => p.theme.space.xs};
+  height: 24px;
+  padding: ${p => p.theme.space.xs};
+  padding-right: ${p => p.theme.space['2xs']};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
-const TooltipSubtext = styled('div')`
-  color: ${p => p.theme.subText};
+const UnassignedTag = styled(StyledTag)`
+  border: 1px dashed ${p => p.theme.tokens.border.primary};
+  background-color: transparent;
 `;
 
 const TooltipSubExternalLink = styled(ExternalLink)`
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
   text-decoration: underline;
 
   :hover {
-    color: ${p => p.theme.subText};
+    color: ${p => p.theme.tokens.content.secondary};
   }
 `;

@@ -2,26 +2,24 @@ import {useMemo} from 'react';
 import startCase from 'lodash/startCase';
 import moment from 'moment-timezone';
 
-import type {ErrorMessage} from 'sentry/components/events/interfaces/crashContent/exception/actionableItems';
-import {getErrorMessage} from 'sentry/components/events/interfaces/crashContent/exception/actionableItems';
+import {InfoTip} from '@sentry/scraps/info';
+import {Flex} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+
 import {
-  shouldErrorBeShown,
-  useFetchProguardMappingFiles,
-} from 'sentry/components/events/interfaces/crashContent/exception/actionableItemsUtils';
-import {useActionableItems} from 'sentry/components/events/interfaces/crashContent/exception/useActionableItems';
-import KeyValueData from 'sentry/components/keyValueData';
-import {t} from 'sentry/locale';
+  KeyValueTableCard,
+  KeyValueTableCardGrid,
+} from 'sentry/components/tables/keyValueTable';
+import {t, tct} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import type {Project} from 'sentry/types/project';
-import useOrganization from 'sentry/utils/useOrganization';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
-type Props = {
-  event: Event;
-  isShare: boolean;
-  project: Project;
-};
+import type {ErrorMessage} from './interfaces/crashContent/exception/actionableItems';
+import {useActionableItemsWithProguardErrors} from './interfaces/crashContent/exception/useActionableItems';
+
+type Props = {event: Event; isShare: boolean; project: Project};
 
 const keyMapping = {
   image_uuid: 'Debug ID',
@@ -29,7 +27,13 @@ const keyMapping = {
   image_path: 'File Path',
 };
 
-export default function EventErrorCard({
+export const DOCS_URLS: Record<string, string> = {
+  release: 'https://docs.sentry.io/cli/releases/#creating-releases',
+  environment:
+    'https://docs.sentry.io/concepts/key-terms/environments/#environment-naming-requirements',
+};
+
+function EventErrorCard({
   title,
   data,
 }: {
@@ -39,7 +43,31 @@ export default function EventErrorCard({
   const contentItems = data.map(datum => {
     return {item: datum};
   });
-  return <KeyValueData.Card contentItems={contentItems} title={<div>{title}</div>} />;
+
+  // Find the first item that has a corresponding documentation URL
+  const docLink = data
+    .map(d => {
+      const value = String(d.value || '').toLowerCase();
+      return DOCS_URLS[value];
+    })
+    .find(Boolean);
+
+  const titleElement = docLink ? (
+    <Flex gap="md" align="center">
+      {title}
+      <InfoTip
+        title={tct('Learn more about this error in our [docLink:documentation]', {
+          docLink: <ExternalLink href={docLink} />,
+        })}
+        size="sm"
+        position="top"
+      />
+    </Flex>
+  ) : (
+    <div>{title}</div>
+  );
+
+  return <KeyValueTableCard contentItems={contentItems} title={titleElement} />;
 }
 
 function EventErrorDescription({error}: {error: ErrorMessage}) {
@@ -49,6 +77,7 @@ function EventErrorDescription({error}: {error: ErrorMessage}) {
     const data = errorData || {};
     if (data.message === 'None') {
       // Python ensures a message string, but "None" doesn't make sense here
+      // oxlint-disable-next-line react/immutability
       delete data.message;
     }
 
@@ -56,11 +85,14 @@ function EventErrorDescription({error}: {error: ErrorMessage}) {
       // Separate the image name for readability
       const separator = /^([a-z]:\\|\\\\)/i.test(data.image_path) ? '\\' : '/';
       const path = data.image_path.split(separator);
+      // oxlint-disable-next-line react/immutability
       data.image_name = path.splice(-1, 1)[0];
+      // oxlint-disable-next-line react/immutability
       data.image_path = path.length ? path.join(separator) + separator : '';
     }
 
     if (typeof data.server_time === 'string' && typeof data.sdk_time === 'string') {
+      // oxlint-disable-next-line react/immutability
       data.message = t(
         'Adjusted timestamps by %s',
         moment
@@ -88,47 +120,22 @@ function EventErrorDescription({error}: {error: ErrorMessage}) {
 }
 
 export function EventProcessingErrors({event, project, isShare}: Props) {
-  const organization = useOrganization();
-  const {data: actionableItems} = useActionableItems({
-    eventId: event.id,
-    orgSlug: organization.slug,
-    projectSlug: project.slug,
-  });
+  const errors = useActionableItemsWithProguardErrors({event, project, isShare});
 
-  const {proguardErrors} = useFetchProguardMappingFiles({
-    event,
-    project,
-    isShare,
-  });
-
-  if (!actionableItems || actionableItems.errors.length === 0 || !proguardErrors) {
-    return null;
-  }
-
-  const {_meta} = event;
-  const errors = [...actionableItems.errors, ...proguardErrors]
-    .filter(error => shouldErrorBeShown(error, event))
-    .flatMap((error, errorIdx) =>
-      getErrorMessage(error, _meta?.errors?.[errorIdx]).map(message => ({
-        ...message,
-        type: error.type,
-      }))
-    );
-
-  if (!errors.length) {
+  if (!errors || errors.length === 0) {
     return null;
   }
 
   return (
-    <InterimSection
+    <FoldSection
+      sectionKey={SectionKey.PROCESSING_ERROR}
       title={t('Event Processing Errors')}
-      type={SectionKey.PROCESSING_ERROR}
     >
-      <KeyValueData.Container>
+      <KeyValueTableCardGrid>
         {errors.map((error, idx) => {
           return <EventErrorDescription key={idx} error={error} />;
         })}
-      </KeyValueData.Container>
-    </InterimSection>
+      </KeyValueTableCardGrid>
+    </FoldSection>
   );
 }

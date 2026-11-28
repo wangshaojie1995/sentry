@@ -5,8 +5,7 @@ import {ProjectFixture} from 'sentry-fixture/project';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import HookStore from 'sentry/stores/hookStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import {EventOrGroupType} from 'sentry/types/event';
 import type {StacktraceType} from 'sentry/types/stacktrace';
 import * as analytics from 'sentry/utils/analytics';
@@ -14,9 +13,7 @@ import * as analytics from 'sentry/utils/analytics';
 import {StacktraceBanners} from './stacktraceBanners';
 
 describe('StacktraceBanners', () => {
-  const org = OrganizationFixture({
-    features: ['codecov-integration'],
-  });
+  const org = OrganizationFixture();
   const project = ProjectFixture();
 
   const eventEntryStacktrace = EventEntryStacktraceFixture();
@@ -46,15 +43,12 @@ describe('StacktraceBanners', () => {
       method: 'PUT',
     });
     ProjectsStore.loadInitialData([project]);
-    HookStore.init?.();
   });
 
   it('renders nothing with no in app frames', () => {
     const {container} = render(
       <StacktraceBanners stacktrace={EventEntryStacktraceFixture().data} event={event} />,
-      {
-        organization: org,
-      }
+      {organization: org}
     );
     expect(container).toBeEmptyDOMElement();
   });
@@ -66,9 +60,7 @@ describe('StacktraceBanners', () => {
     });
     const {container} = render(
       <StacktraceBanners stacktrace={stacktrace} event={event} />,
-      {
-        organization: org,
-      }
+      {organization: org}
     );
     expect(await screen.findByText('Connect with Git Providers')).toBeInTheDocument();
     expect(stacktraceLinkMock).toHaveBeenCalledTimes(1);
@@ -90,11 +82,7 @@ describe('StacktraceBanners', () => {
     expect(promptActivity).toHaveBeenCalledWith(
       `/organizations/${org.slug}/prompts-activity/`,
       expect.objectContaining({
-        query: {
-          feature: 'stacktrace_link',
-          organization_id: org.id,
-          project_id: project.id,
-        },
+        query: {feature: 'stacktrace_link', project_id: project.id},
       })
     );
 

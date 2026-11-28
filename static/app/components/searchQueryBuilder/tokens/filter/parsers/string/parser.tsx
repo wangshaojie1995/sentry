@@ -1,10 +1,9 @@
+import {parse} from 'sentry/components/searchQueryBuilder/tokens/filter/parsers/grammar.pegjs';
 import {
-  type Token,
   TokenConverter,
+  type Token,
   type TokenResult,
 } from 'sentry/components/searchSyntax/parser';
-
-import grammar from './grammar.pegjs';
 
 /**
  * Parses the user input value of a multi select filter.
@@ -17,7 +16,7 @@ export function parseMultiSelectFilterValue(
   value: string
 ): TokenResult<Token.VALUE_TEXT_LIST> | null {
   try {
-    return grammar.parse(value, {TokenConverter});
+    return parse(value, {TokenConverter, startRule: 'text_in_list'});
   } catch (e) {
     return null;
   }

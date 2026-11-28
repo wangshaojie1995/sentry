@@ -1,39 +1,34 @@
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
+import {Alert} from '@sentry/scraps/alert';
+
 import {t} from 'sentry/locale';
 
-type Props = {
-  className?: string;
-  message?: React.ReactNode;
-  onRetry?: () => void;
-};
+type Props = {className?: string; message?: React.ReactNode; onRetry?: () => void};
 
 /**
  * Renders an Alert box of type "error". Renders a "Retry" button only if a
  * `onRetry` callback is defined.
  */
-function LoadingError({
+export function LoadingError({
   className,
   onRetry,
   message = t('There was an error loading data.'),
 }: Props) {
   return (
-    <Alert
-      type="error"
-      data-test-id="loading-error"
-      showIcon
-      className={className}
-      trailingItems={
-        onRetry && (
-          <Button onClick={onRetry} priority="default" size="sm">
-            {t('Retry')}
-          </Button>
-        )
-      }
-    >
-      {message}
-    </Alert>
+    <Alert.Container>
+      <Alert
+        variant="danger"
+        data-test-id="loading-error"
+        className={className}
+        trailingItems={
+          onRetry && (
+            <Alert.Button onClick={onRetry} variant="secondary">
+              {t('Retry')}
+            </Alert.Button>
+          )
+        }
+      >
+        {message}
+      </Alert>
+    </Alert.Container>
   );
 }
-
-export default LoadingError;

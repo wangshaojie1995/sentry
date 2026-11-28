@@ -12,10 +12,7 @@ interface SortableItemProps extends QueryFieldProps {
 export function SortableQueryField({dragId, ...props}: SortableItemProps) {
   const theme = useTheme();
   const {listeners, setNodeRef, transform, transition, attributes, isDragging} =
-    useSortable({
-      id: dragId,
-      transition: null,
-    });
+    useSortable({id: dragId, transition: null});
 
   let style = {
     transform: CSS.Transform.toString(transform),
@@ -28,14 +25,14 @@ export function SortableQueryField({dragId, ...props}: SortableItemProps) {
       ...style,
       zIndex: 100,
       height: theme.form.md.height,
-      border: `2px dashed ${theme.border}`,
-      borderRadius: theme.borderRadius,
+      border: `2px dashed ${theme.tokens.border.primary}`,
+      borderRadius: theme.radius.md,
     };
   }
 
   return (
     <QueryField
-      forwardRef={setNodeRef}
+      ref={setNodeRef}
       listeners={listeners}
       attributes={attributes}
       isDragging={isDragging}

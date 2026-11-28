@@ -1,3 +1,5 @@
+from typing import Any
+
 from django.db import router, transaction
 from rest_framework import serializers, status
 from rest_framework.exceptions import ParseError
@@ -5,10 +7,13 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases import ProjectTransactionThresholdOverridePermission
-from sentry.api.bases.organization_events import OrganizationEventsV2EndpointBase
+from sentry.api.bases.organization_events import OrganizationEventsEndpointBase
 from sentry.api.serializers import serialize
+from sentry.auth.principal import acting_user_id
+from sentry.models.organization import Organization
+from sentry.models.project import Project
 from sentry.models.transaction_threshold import (
     TRANSACTION_METRICS,
     ProjectTransactionThresholdOverride,
@@ -23,20 +28,20 @@ class ProjectTransactionThresholdOverrideSerializer(serializers.Serializer):
     threshold = serializers.IntegerField(required=True, max_value=MAX_VALUE)
     metric = serializers.CharField(required=True)
 
-    def validate_metric(self, metric):
+    def validate_metric(self, metric: str) -> int:
         for key, value in TRANSACTION_METRICS.items():
             if value == metric:
                 return key
 
         raise serializers.ValidationError(f"Invalid transaction metric - {metric}")
 
-    def validate_threshold(self, threshold):
+    def validate_threshold(self, threshold: int) -> int:
         if threshold % 100:
             raise serializers.ValidationError("Invalid threshold - specify a multiple of 100")
 
         return threshold
 
-    def validate(self, data):
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
         data = super().validate(data)
         organization = self.context.get("organization")
         project = self.context.get("project")
@@ -55,8 +60,14 @@ class ProjectTransactionThresholdOverrideSerializer(serializers.Serializer):
         return data
 
 
-@region_silo_endpoint
-class ProjectTransactionThresholdOverrideEndpoint(OrganizationEventsV2EndpointBase):
+@cell_silo_endpoint
+class ProjectTransactionThresholdOverrideEndpoint(OrganizationEventsEndpointBase):
+    """
+    Legacy: per-transaction Apdex/User Misery threshold overrides only apply to the
+    transactions dataset used by the AM1 performance pages. On EAP, `apdex` and `user_misery`
+    take the threshold as an explicit argument, so this endpoint is intentionally kept private.
+    """
+
     publish_status = {
         "DELETE": ApiPublishStatus.PRIVATE,
         "GET": ApiPublishStatus.PRIVATE,
@@ -64,17 +75,14 @@ class ProjectTransactionThresholdOverrideEndpoint(OrganizationEventsV2EndpointBa
     }
     permission_classes = (ProjectTransactionThresholdOverridePermission,)
 
-    def get_project(self, request: Request, organization):
+    def get_project(self, request: Request, organization: Organization) -> Project:
         projects = self.get_projects(request, organization)
         if len(projects) != 1:
             raise ParseError("Only 1 project per transaction threshold")
 
         return projects[0]
 
-    def get(self, request: Request, organization) -> Response:
-        if not self.has_feature(organization, request):
-            return self.respond(status=status.HTTP_404_NOT_FOUND)
-
+    def get(self, request: Request, organization: Organization) -> Response:
         project = self.get_project(request, organization)
 
         try:
@@ -94,10 +102,7 @@ class ProjectTransactionThresholdOverrideEndpoint(OrganizationEventsV2EndpointBa
             status.HTTP_200_OK,
         )
 
-    def post(self, request: Request, organization) -> Response:
-        if not self.has_feature(organization, request):
-            return self.respond(status=status.HTTP_404_NOT_FOUND)
-
+    def post(self, request: Request, organization: Organization) -> Response:
         project = self.get_project(request, organization)
         serializer = ProjectTransactionThresholdOverrideSerializer(
             data=request.data,
@@ -123,7 +128,7 @@ class ProjectTransactionThresholdOverrideEndpoint(OrganizationEventsV2EndpointBa
                 defaults={
                     "threshold": data["threshold"],
                     "metric": data["metric"],
-                    "edited_by_id": request.user.id,
+                    "edited_by_id": acting_user_id(request.user),
                 },
             )
 
@@ -135,10 +140,7 @@ class ProjectTransactionThresholdOverrideEndpoint(OrganizationEventsV2EndpointBa
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
-    def delete(self, request: Request, organization) -> Response:
-        if not self.has_feature(organization, request):
-            return self.respond(status=status.HTTP_404_NOT_FOUND)
-
+    def delete(self, request: Request, organization: Organization) -> Response:
         project = self.get_project(request, organization)
         transaction = request.data.get("transaction")
         if not transaction:

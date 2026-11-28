@@ -12,11 +12,11 @@ from tests.sentry.issues.test_utils import OccurrenceTestMixin
 
 
 class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.min_ago = before_now(minutes=1).isoformat()
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -53,14 +53,47 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
         response = self.client.get(url, {"statsPeriod": "14d"}, format="json")
         assert response.status_code == 200, response.content
         data = response.data
-        data.sort(key=lambda val: val["totalValues"], reverse=True)
+        data.sort(key=lambda val: (-val["totalValues"], val["key"]))
         assert data == [
+            {"name": "Interface Type", "key": "interface_type", "totalValues": 4},
             {"name": "Level", "key": "level", "totalValues": 4},
             {"name": "Fruit", "key": "fruit", "totalValues": 3},
             {"name": "Some Tag", "key": "some_tag", "totalValues": 1},
         ]
 
-    def test_simple_flags(self):
+    def test_environment(self) -> None:
+        self.login_as(user=self.user)
+        project = self.create_project()
+        self.store_event(
+            data={
+                "tags": {"fruit": "apple"},
+                "environment": "Production",
+                "timestamp": self.min_ago,
+            },
+            project_id=project.id,
+        )
+        self.store_event(
+            data={
+                "tags": {"some_tag": "some_value"},
+                "environment": "staging",
+                "timestamp": self.min_ago,
+            },
+            project_id=project.id,
+        )
+
+        url = reverse(
+            "sentry-api-0-organization-tags",
+            kwargs={"organization_id_or_slug": project.organization.slug},
+        )
+        response = self.client.get(
+            url, {"statsPeriod": "14d", "environment": "Production"}, format="json"
+        )
+        assert response.status_code == 200, response.content
+        keys = {tag["key"] for tag in response.data}
+        assert "fruit" in keys
+        assert "some_tag" not in keys
+
+    def test_simple_flags(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -101,12 +134,11 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
             "sentry-api-0-organization-tags", kwargs={"organization_id_or_slug": org.slug}
         )
 
-        with self.feature({"organizations:feature-flag-autocomplete": True}):
-            response = self.client.get(
-                url,
-                {"statsPeriod": "14d", "useFlagsBackend": "1", "dataset": "events"},
-                format="json",
-            )
+        response = self.client.get(
+            url,
+            {"statsPeriod": "14d", "useFlagsBackend": "1", "dataset": "events"},
+            format="json",
+        )
         assert response.status_code == 200, response.content
         data = response.data
         data.sort(key=lambda val: val["totalValues"], reverse=True)
@@ -115,7 +147,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
             {"key": "def", "name": "Def", "totalValues": 1},
         ]
 
-    def test_dataset_events(self):
+    def test_dataset_events(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -140,10 +172,11 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
         data.sort(key=lambda val: val["name"])
         assert data == [
             {"name": "Berry", "key": "berry", "totalValues": 1},
+            {"name": "Interface Type", "key": "interface_type", "totalValues": 1},
             {"name": "Level", "key": "level", "totalValues": 1},
         ]
 
-    def test_dataset_discover(self):
+    def test_dataset_discover(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -179,7 +212,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
         # Other tags are added by default, just check that the one we added exists
         assert {"name": "Apple", "key": "apple", "totalValues": 1} in discoverResponse.data
 
-    def test_dataset_issue_platform(self):
+    def test_dataset_issue_platform(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -218,11 +251,12 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
         data = response.data
         data.sort(key=lambda val: val["name"])
         assert data == [
+            {"name": "Interface Type", "key": "interface_type", "totalValues": 1},
             {"name": "Level", "key": "level", "totalValues": 1},
             {"name": "Stone Fruit", "key": "stone_fruit", "totalValues": 1},
         ]
 
-    def test_dataset_combination(self):
+    def test_dataset_combination(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -273,6 +307,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
         eventsData.sort(key=lambda val: val["name"])
         assert eventsData == [
             {"name": "Berry", "key": "berry", "totalValues": 1},
+            {"name": "Interface Type", "key": "interface_type", "totalValues": 1},
             {"name": "Level", "key": "level", "totalValues": 1},
         ]
 
@@ -289,11 +324,12 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
         issuePlatformData = issuePlatformResponse.data
         issuePlatformData.sort(key=lambda val: val["name"])
         assert issuePlatformData == [
+            {"name": "Interface Type", "key": "interface_type", "totalValues": 1},
             {"name": "Level", "key": "level", "totalValues": 1},
             {"name": "Stone Fruit", "key": "stone_fruit", "totalValues": 1},
         ]
 
-    def test_invalid_dataset(self):
+    def test_invalid_dataset(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -318,7 +354,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
             "detail": ErrorDetail(string="Invalid dataset parameter", code="parse_error")
         }
 
-    def test_no_projects(self):
+    def test_no_projects(self) -> None:
         user = self.create_user()
         org = self.create_organization(owner=user)
         self.login_as(user=user)
@@ -332,7 +368,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
         assert response.data == []
 
     @mock.patch("sentry.utils.snuba.query", return_value={})
-    def test_tag_caching(self, mock_snuba_query):
+    def test_tag_caching(self, mock_snuba_query: mock.MagicMock) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -354,7 +390,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
             assert mock_snuba_query.call_count == 1
 
     @mock.patch("sentry.utils.snuba.query", return_value={})
-    def test_different_statsperiod_caching(self, mock_snuba_query):
+    def test_different_statsperiod_caching(self, mock_snuba_query: mock.MagicMock) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -377,7 +413,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
             assert mock_snuba_query.call_count == 2
 
     @mock.patch("sentry.utils.snuba.query", return_value={})
-    def test_different_times_caching(self, mock_snuba_query):
+    def test_different_times_caching(self, mock_snuba_query: mock.MagicMock) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -406,7 +442,7 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
             assert response.status_code == 200, response.content
             assert mock_snuba_query.call_count == 2
 
-    def test_different_times_retrieves_cache(self):
+    def test_different_times_retrieves_cache(self) -> None:
         user = self.create_user()
         org = self.create_organization()
         team = self.create_team(organization=org)
@@ -442,9 +478,43 @@ class OrganizationTagsTest(APITestCase, OccurrenceTestMixin, SnubaTestCase):
 
             assert original_data == cached_data
 
+    def test_overlapping_tag(self) -> None:
+        user = self.create_user()
+        org = self.create_organization()
+        team = self.create_team(organization=org)
+        self.create_member(organization=org, user=user, teams=[team])
+
+        self.login_as(user=user)
+
+        project = self.create_project(organization=org, teams=[team])
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "tags": {"status": "404", "project": "test"},
+                "timestamp": self.min_ago,
+            },
+            project_id=project.id,
+        )
+
+        url = reverse(
+            "sentry-api-0-organization-tags", kwargs={"organization_id_or_slug": org.slug}
+        )
+
+        response = self.client.get(url, {"statsPeriod": "14d", "dataset": "events"}, format="json")
+
+        assert response.status_code == 200, response.content
+        data = response.data
+        data.sort(key=lambda val: val["name"])
+        assert data == [
+            {"name": "Interface Type", "key": "interface_type", "totalValues": 1},
+            {"name": "Level", "key": "level", "totalValues": 1},
+            {"key": "project", "name": "Project", "totalValues": 1},
+            {"name": "Tags[Status]", "key": "tags[status]", "totalValues": 1},
+        ]
+
 
 class ReplayOrganizationTagsTest(APITestCase, ReplaysSnubaTestCase):
-    def test_dataset_replays(self):
+    def test_dataset_replays(self) -> None:
         self.login_as(user=self.user)
         replay1_id = uuid.uuid4().hex
         replay2_id = uuid.uuid4().hex

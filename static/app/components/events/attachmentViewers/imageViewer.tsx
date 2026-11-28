@@ -1,8 +1,7 @@
-import styled from '@emotion/styled';
+import {resolveHostname} from 'sentry/utils/api/resolveHostname';
 
-import type {ViewerProps} from 'sentry/components/events/attachmentViewers/utils';
-import {getAttachmentUrl} from 'sentry/components/events/attachmentViewers/utils';
-import PanelItem from 'sentry/components/panels/panelItem';
+import type {ViewerProps} from './utils';
+import {getAttachmentUrl} from './utils';
 
 type Props = Omit<ViewerProps, 'attachment'> & {
   attachment: ViewerProps['attachment'];
@@ -10,21 +9,14 @@ type Props = Omit<ViewerProps, 'attachment'> & {
   onLoad?: React.ReactEventHandler<HTMLImageElement>;
 };
 
-function ImageViewer({className, onLoad, onError, ...props}: Props) {
+export function ImageViewer({onLoad, onError, className, ...props}: Props) {
   return (
-    <Container className={className}>
-      <img
-        data-test-id="image-viewer"
-        src={getAttachmentUrl(props, true)}
-        onLoad={onLoad}
-        onError={onError}
-      />
-    </Container>
+    <img
+      className={className}
+      data-test-id="image-viewer"
+      src={resolveHostname(`/api/0${getAttachmentUrl(props)}?download`)}
+      onLoad={onLoad}
+      onError={onError}
+    />
   );
 }
-
-export default ImageViewer;
-
-const Container = styled(PanelItem)`
-  justify-content: center;
-`;

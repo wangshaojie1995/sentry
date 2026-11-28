@@ -3,12 +3,9 @@ import {useMemo} from 'react';
 import type {SerializedStyles, Theme} from '@emotion/react';
 import styled from '@emotion/styled';
 
-type TextProps = {
-  theme: Theme;
-  textCss?: Props['textCss'];
-};
+type TextProps = {theme: Theme; textCss?: Props['textCss']};
 
-type Props = React.HTMLAttributes<SVGSVGElement> & {
+type Props = {
   backgroundColors: readonly string[];
   segmentColors: readonly string[];
   text: React.ReactNode;
@@ -23,10 +20,6 @@ type Props = React.HTMLAttributes<SVGSVGElement> & {
    */
   barWidth?: number;
   onUnhover?: () => void;
-  /**
-   * Endcaps on the progress bar
-   */
-  progressEndcaps?: React.SVGAttributes<SVGCircleElement>['strokeLinecap'];
   size?: number;
   /**
    * The css to apply to the center text. A function may be provided to compute
@@ -46,13 +39,13 @@ const Text = styled('div')<Omit<TextProps, 'theme'>>`
   justify-content: center;
   height: 100%;
   width: 100%;
-  color: ${p => p.theme.chartLabel};
-  font-size: ${p => p.theme.fontSizeExtraSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.xs};
   transition: color 300ms;
   ${p => p.textCss?.(p)}
 `;
 
-function PerformanceScoreRing({
+export function PerformanceScoreRing({
   values,
   size = 20,
   barWidth = 3,
@@ -60,7 +53,6 @@ function PerformanceScoreRing({
   textCss,
   segmentColors,
   backgroundColors,
-  progressEndcaps,
   onUnhover,
   ...p
 }: Props) {
@@ -90,6 +82,7 @@ function PerformanceScoreRing({
         : 0;
       const rotate = currentRotate;
       if (sumMaxValues) {
+        // oxlint-disable-next-line react/immutability
         currentRotate += (360 * maxValue) / sumMaxValues;
       }
       const cx = radius + barWidth / 2;
@@ -111,10 +104,9 @@ function PerformanceScoreRing({
         <RingBar
           key={`ring-bar-${key}`}
           strokeDashoffset={progressOffset}
-          strokeLinecap={progressEndcaps}
-          circumference={circumference}
           r={radius}
           barWidth={barWidth}
+          circumference={circumference}
           cx={cx}
           cy={cx}
           color={segmentColors[index]!}
@@ -129,7 +121,6 @@ function PerformanceScoreRing({
     barWidth,
     circumference,
     onUnhover,
-    progressEndcaps,
     radius,
     segmentColors,
     values,
@@ -149,7 +140,7 @@ function PerformanceScoreRing({
         x={foreignObjectOffset}
         y={foreignObjectOffset}
       >
-        {text !== undefined ? <Text {...{textCss}}>{text}</Text> : null}
+        {text === undefined ? null : <Text {...{textCss}}>{text}</Text>}
       </foreignObject>
     </RingSvg>
   );
@@ -190,8 +181,3 @@ const RingBar = styled('circle')<{
     stroke-dashoffset 300ms,
     stroke 300ms;
 `;
-
-export default PerformanceScoreRing;
-
-// We export components to allow for css selectors
-export {RingBackground, RingBar, Text as RingText};

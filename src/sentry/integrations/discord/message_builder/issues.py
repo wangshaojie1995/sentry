@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import logging
+from collections.abc import Sequence
+
 from sentry import tagstore
-from sentry.eventstore.models import GroupEvent
 from sentry.integrations.discord.message_builder import LEVEL_TO_COLOR
-from sentry.integrations.discord.message_builder.base.base import DiscordMessageBuilder
+from sentry.integrations.discord.message_builder.base.base import (
+    DiscordMessage,
+    DiscordMessageBuilder,
+)
 from sentry.integrations.discord.message_builder.base.component.action_row import DiscordActionRow
 from sentry.integrations.discord.message_builder.base.component.base import DiscordMessageComponent
 from sentry.integrations.discord.message_builder.base.component.button import DiscordButton
@@ -20,10 +25,14 @@ from sentry.integrations.messaging.message_builder import (
 from sentry.integrations.types import ExternalProviders
 from sentry.models.group import Group, GroupStatus
 from sentry.models.project import Project
-from sentry.models.rule import Rule
 from sentry.notifications.notifications.base import ProjectNotification
+from sentry.notifications.platform.tracking import NotificationLinkDecorator
+from sentry.notifications.types import NotificationOrigin
+from sentry.services.eventstore.models import GroupEvent
 
 from ..message_builder.base.component import DiscordComponentCustomIds as CustomIds
+
+logger = logging.getLogger(__name__)
 
 
 class DiscordIssuesMessageBuilder(DiscordMessageBuilder):
@@ -32,10 +41,11 @@ class DiscordIssuesMessageBuilder(DiscordMessageBuilder):
         group: Group,
         event: GroupEvent | None = None,
         tags: set[str] | None = None,
-        rules: list[Rule] | None = None,
+        rules: Sequence[NotificationOrigin] | None = None,
         link_to_event: bool = False,
         issue_details: bool = False,
         notification: ProjectNotification | None = None,
+        link_decorator: NotificationLinkDecorator | None = None,
     ) -> None:
         self.group = group
         self.event = event
@@ -44,36 +54,56 @@ class DiscordIssuesMessageBuilder(DiscordMessageBuilder):
         self.link_to_event = link_to_event
         self.issue_details = issue_details
         self.notification = notification
+        self.link_decorator = link_decorator
 
-    def build(self, notification_uuid: str | None = None) -> dict[str, object]:
+    def build(self, notification_uuid: str | None = None) -> DiscordMessage:
         project = Project.objects.get_from_cache(id=self.group.project_id)
         event_for_tags = self.event or self.group.get_latest_event()
         timestamp = (
             max(self.group.last_seen, self.event.datetime) if self.event else self.group.last_seen
         )
         obj: Group | GroupEvent = self.event if self.event is not None else self.group
-        rule_id = None
-        if self.rules:
-            rule_id = self.rules[0].id
+        url = None
+        origin = self.rules[0] if self.rules else None
+        if origin is not None and (origin.workflow_id is not None or origin.is_test_notification()):
+            url = get_title_link(
+                self.group,
+                self.event,
+                self.link_to_event,
+                self.issue_details,
+                self.notification,
+                ExternalProviders.DISCORD,
+                None if origin.is_test_notification() else origin.workflow_id,
+                origin.environment_id,
+                notification_uuid=notification_uuid,
+            )
+        else:
+            logger.error(
+                "discord.issue_alert.missing_workflow_id",
+                extra={
+                    "legacy_rule_id": origin.legacy_rule_id if origin is not None else None,
+                    "group_id": self.group.id,
+                    "project_id": self.group.project_id,
+                    "organization_id": project.organization_id,
+                },
+            )
+        if url is not None and self.link_decorator is not None:
+            url = self.link_decorator.decorate_url(url)
 
         embeds = [
             DiscordMessageEmbed(
                 title=build_attachment_title(obj),
                 description=build_attachment_text(self.group, self.event) or None,
-                url=get_title_link(
-                    self.group,
-                    self.event,
-                    self.link_to_event,
-                    self.issue_details,
-                    self.notification,
-                    ExternalProviders.DISCORD,
-                    rule_id,
-                    notification_uuid=notification_uuid,
-                ),
+                url=url,
                 color=LEVEL_TO_COLOR[get_color(event_for_tags, self.notification, self.group)],
                 # We can't embed urls in Discord embed footers.
                 footer=DiscordMessageEmbedFooter(
-                    build_footer(self.group, project, self.rules, "{text}")
+                    build_footer(
+                        group=self.group,
+                        project=project,
+                        url_format="{text}",
+                        rules=self.rules,
+                    )
                 ),
                 fields=build_tag_fields(event_for_tags, self.tags),
                 timestamp=timestamp,
@@ -97,6 +127,7 @@ def build_tag_fields(
                 continue
 
             labeled_value = tagstore.backend.get_tag_value_label(key, value)
+            assert labeled_value is not None
             fields.append(
                 DiscordMessageEmbedField(
                     std_key,
@@ -111,7 +142,6 @@ def build_components(
     group: Group,
     project: Project,
 ) -> list[DiscordMessageComponent]:
-
     archive_button = DiscordButton(
         custom_id=f"{CustomIds.ARCHIVE}:{group.id}",
         label="Archive",

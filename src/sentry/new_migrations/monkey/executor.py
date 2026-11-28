@@ -1,11 +1,16 @@
 import difflib
 import logging
 import os
+from collections.abc import Mapping, Sequence
+from typing import Protocol, cast
 
+from django.apps import apps
 from django.contrib.contenttypes.management import RenameContentType
+from django.contrib.postgres.operations import CreateExtension
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.migration import Migration
 from django.db.migrations.operations import AlterField, SeparateDatabaseAndState
+from django.db.migrations.operations.base import Operation
 from django.db.migrations.operations.fields import FieldOperation
 from django.db.migrations.operations.models import IndexOperation, ModelOperation
 from django.db.migrations.state import ProjectState
@@ -13,6 +18,10 @@ from django.db.migrations.state import ProjectState
 from bitfield.models import BitField
 
 logger = logging.getLogger(__name__)
+
+
+class OperationWithHints(Protocol):
+    hints: Mapping[str, object]
 
 
 class MissingDatabaseRoutingInfo(Exception):
@@ -27,7 +36,7 @@ def _check_bitfield_flags(name: str, old: list[str], new: list[str]) -> None:
     if deleted:
         raise ValueError(
             f"migration `{name}` alters a BitField in an unsafe way!\n\n"
-            f'the following flags were removed: {", ".join(sorted(deleted))}\n\n'
+            f"the following flags were removed: {', '.join(sorted(deleted))}\n\n"
             f"unused flags must remain to preserve padding for future flags"
         )
 
@@ -37,7 +46,7 @@ def _check_bitfield_flags(name: str, old: list[str], new: list[str]) -> None:
     if inserted:
         raise ValueError(
             f"migration `{name}` alters a BitField in an unsafe way!\n\n"
-            f'the following flags were inserted between old flags: {", ".join(sorted(inserted))}\n\n'
+            f"the following flags were inserted between old flags: {', '.join(sorted(inserted))}\n\n"
             f"new flags must be added at the end or flags will change meaning"
         )
 
@@ -65,25 +74,36 @@ class SentryMigrationExecutor(MigrationExecutor):
         See: getsentry/db/router.py#L38-L53
 
         - FieldOperation, ModelOperation operations are bound to a model
-        - RunSQL, RunPython need to provide hints['tables']
+        - SafeRunSQL and RunPython need to provide hints['tables']
         """
 
-        if migration.app_label not in {"sentry", "getsentry"}:
+        app_config = apps.get_app_config(migration.app_label)
+        for prefix in ["sentry", "getsentry"]:
+            if app_config.name.startswith(prefix):
+                break
+        else:
             return
 
-        def _check_operations(operations):
+        def _check_operations(operations: Sequence[Operation]) -> list[Operation]:
             failed_ops = []
             for operation in operations:
                 if isinstance(
-                    operation, (FieldOperation, ModelOperation, RenameContentType, IndexOperation)
+                    operation,
+                    (
+                        FieldOperation,
+                        ModelOperation,
+                        RenameContentType,
+                        IndexOperation,
+                        CreateExtension,
+                    ),
                 ):
                     continue
                 elif isinstance(operation, SeparateDatabaseAndState):
                     failed_ops.extend(_check_operations(operation.database_operations))
                     continue
                 else:
-                    # Check all the other operation types (RunSQL, RunPython, unknown)
-                    if operation.hints.get("tables"):
+                    # Check all the other operation types (SafeRunSQL, RunPython, unknown)
+                    if cast(OperationWithHints, operation).hints.get("tables"):
                         continue
                     else:
                         failed_ops.append(operation)

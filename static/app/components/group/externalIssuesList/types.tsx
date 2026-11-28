@@ -5,16 +5,8 @@ import type {
   GroupIntegration,
   PlatformExternalIssue,
   SentryAppComponent,
-  SentryAppInstallation,
 } from 'sentry/types/integrations';
 import type {Organization} from 'sentry/types/organization';
-import type {Project} from 'sentry/types/project';
-
-export type ExternalIssueType =
-  | 'sentry-app-issue'
-  | 'integration-issue'
-  | 'plugin-issue'
-  | 'plugin-action';
 
 interface BaseIssueComponent {
   key: string;
@@ -31,7 +23,7 @@ export interface SentryAppIssueComponent extends BaseIssueComponent {
     organization: Organization;
     sentryApp: SentryAppComponent['sentryApp'];
     sentryAppComponent: SentryAppComponent;
-    sentryAppInstallation: SentryAppInstallation;
+    sentryAppInstallationUuid: string;
   };
   type: 'sentry-app-issue';
 }
@@ -46,24 +38,4 @@ export interface IntegrationComponent extends BaseIssueComponent {
   type: 'integration-issue';
 }
 
-export interface PluginIssueComponent extends BaseIssueComponent {
-  props: {
-    group: Group;
-    plugin: Group['pluginIssues'][number];
-    project: Project;
-  };
-  type: 'plugin-issue';
-}
-
-export interface PluginActionComponent extends BaseIssueComponent {
-  props: {
-    plugin: Group['pluginActions'][number];
-  };
-  type: 'plugin-action';
-}
-
-export type ExternalIssueComponent =
-  | SentryAppIssueComponent
-  | IntegrationComponent
-  | PluginIssueComponent
-  | PluginActionComponent;
+export type ExternalIssueComponent = SentryAppIssueComponent | IntegrationComponent;

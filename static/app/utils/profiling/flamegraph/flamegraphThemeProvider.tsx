@@ -1,13 +1,12 @@
 import {createContext, useCallback, useMemo, useState} from 'react';
+import {useTheme} from '@emotion/react';
 import cloneDeep from 'lodash/cloneDeep';
+import {useStore} from 'zustand';
 
-import ConfigStore from 'sentry/stores/configStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import type {FlamegraphTheme} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
-import {
-  DarkFlamegraphTheme,
-  LightFlamegraphTheme,
-} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
+import {ConfigStore} from 'sentry/stores/configStore';
+
+import type {FlamegraphTheme} from './flamegraphTheme';
+import {makeDarkFlamegraphTheme, makeLightFlamegraphTheme} from './flamegraphTheme';
 
 export const FlamegraphThemeContext = createContext<FlamegraphTheme | null>(null);
 
@@ -16,7 +15,7 @@ type FlamegraphThemeMutationCallback = (
   colorMode?: 'light' | 'dark'
 ) => FlamegraphTheme;
 
-export const FlamegraphThemeMutationContext = createContext<
+const FlamegraphThemeMutationContext = createContext<
   ((cb: FlamegraphThemeMutationCallback) => void) | null
 >(null);
 
@@ -27,8 +26,8 @@ interface FlamegraphThemeProviderProps {
 function FlamegraphThemeProvider(
   props: FlamegraphThemeProviderProps
 ): React.ReactElement {
-  const {theme: colorMode} = useLegacyStore(ConfigStore);
-
+  const theme = useTheme();
+  const colorMode = useStore(ConfigStore, state => state.theme);
   const [mutation, setMutation] = useState<FlamegraphThemeMutationCallback | null>(null);
 
   const addModifier = useCallback((cb: FlamegraphThemeMutationCallback) => {
@@ -37,20 +36,23 @@ function FlamegraphThemeProvider(
 
   const activeFlamegraphTheme = useMemo(() => {
     const flamegraphTheme =
-      colorMode === 'light' ? LightFlamegraphTheme : DarkFlamegraphTheme;
+      colorMode === 'light'
+        ? makeLightFlamegraphTheme(theme)
+        : makeDarkFlamegraphTheme(theme);
+
     if (!mutation) {
       return flamegraphTheme;
     }
     const clonedTheme = cloneDeep(flamegraphTheme);
     return mutation(clonedTheme, colorMode);
-  }, [mutation, colorMode]);
+  }, [mutation, colorMode, theme]);
 
   return (
-    <FlamegraphThemeMutationContext.Provider value={addModifier}>
-      <FlamegraphThemeContext.Provider value={activeFlamegraphTheme}>
+    <FlamegraphThemeMutationContext value={addModifier}>
+      <FlamegraphThemeContext value={activeFlamegraphTheme}>
         {props.children}
-      </FlamegraphThemeContext.Provider>
-    </FlamegraphThemeMutationContext.Provider>
+      </FlamegraphThemeContext>
+    </FlamegraphThemeMutationContext>
   );
 }
 

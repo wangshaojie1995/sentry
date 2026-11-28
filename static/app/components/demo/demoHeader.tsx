@@ -1,117 +1,105 @@
 import {useEffect} from 'react';
 import styled from '@emotion/styled';
 
-import {Button, LinkButton} from 'sentry/components/button';
-import LogoSentry from 'sentry/components/logoSentry';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Container, Flex} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+
+import {logout} from 'sentry/actionCreators/account';
+import {LogoSentry} from 'sentry/components/logoSentry';
 import {t} from 'sentry/locale';
-import PreferencesStore from 'sentry/stores/preferencesStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import {space} from 'sentry/styles/space';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {
   extraQueryParameter,
   extraQueryParameterWithEmail,
-  isDemoModeEnabled,
-  openDemoEmailModal,
+  isDemoModeActive,
   urlAttachQueryParams,
 } from 'sentry/utils/demoMode';
+import {initDemoMode} from 'sentry/utils/demoMode/utils';
+import {useApi} from 'sentry/utils/useApi';
 
-export default function DemoHeader() {
-  const collapsed = !!useLegacyStore(PreferencesStore).collapsed;
+export function DemoHeader() {
+  const api = useApi();
 
   useEffect(() => {
-    openDemoEmailModal();
-  }, []);
+    initDemoMode(api);
+  }, [api]);
 
-  if (!isDemoModeEnabled()) {
+  if (!isDemoModeActive()) {
     return null;
   }
 
-  // if the user came from a SaaS org, we should send them back to upgrade when they leave the sandbox
   const extraSearchParams = extraQueryParameter();
 
-  const docsBtn = (
-    <DocsDemoBtn
-      onClick={() => trackAnalytics('growth.demo_click_docs', {organization: null})}
-      href={urlAttachQueryParams('https://docs.sentry.io/', extraSearchParams)}
-      external
-    >
-      {t('Documentation')}
-    </DocsDemoBtn>
-  );
-
-  const reqDemoBtn = (
-    <NewRequestDemoBtn
-      onClick={() =>
-        trackAnalytics('growth.demo_click_request_demo', {
-          organization: null,
-        })
-      }
-      href={urlAttachQueryParams('https://sentry.io/_/demo/', extraSearchParams)}
-      external
-    >
-      {t('Request a Demo')}
-    </NewRequestDemoBtn>
-  );
-
-  const signUpBtn = (
-    <FreeTrial
-      onClick={() => {
-        const url = urlAttachQueryParams(
-          'https://sentry.io/signup/',
-          extraQueryParameterWithEmail()
-        );
-
-        // Using window.open instead of href={} because we need to read `email`
-        // from localStorage when the user clicks the button.
-        window.open(url, '_blank');
-
-        trackAnalytics('growth.demo_click_get_started', {
-          cta: undefined,
-          organization: null,
-        });
-      }}
-    >
-      <FreeTrialTextLong>{t('Start Free Trial')}</FreeTrialTextLong>
-      <FreeTrialTextShort>{t('Sign Up')}</FreeTrialTextShort>
-    </FreeTrial>
-  );
-
   return (
-    <Wrapper collapsed={collapsed}>
+    <Wrapper
+      height="53px"
+      justify="between"
+      align="center"
+      paddingRight="xl"
+      gap="md"
+      background="primary"
+      whiteSpace="nowrap"
+      borderBottom="primary"
+    >
       <StyledLogoSentry />
-      {docsBtn}
-      {reqDemoBtn}
-      {signUpBtn}
+      <Container display={{zero: 'none', xl: 'contents'}}>
+        <LinkButton
+          onClick={() => trackAnalytics('growth.demo_click_docs', {organization: null})}
+          href={urlAttachQueryParams('https://docs.sentry.io/', extraSearchParams)}
+          external
+        >
+          {t('Documentation')}
+        </LinkButton>
+        <LinkButton
+          onClick={() =>
+            trackAnalytics('growth.demo_click_request_demo', {organization: null})
+          }
+          href={urlAttachQueryParams('https://sentry.io/_/demo/', extraSearchParams)}
+          external
+        >
+          {t('Request demo')}
+        </LinkButton>
+      </Container>
+      <Button
+        onClick={() => {
+          logout(api);
+        }}
+      >
+        {t('Exit Sandbox')}
+      </Button>
+      <Button
+        variant="primary"
+        onClick={() => {
+          const url = urlAttachQueryParams(
+            'https://sentry.io/signup/',
+            extraQueryParameterWithEmail()
+          );
+
+          trackAnalytics('growth.demo_click_sign_up', {organization: null});
+
+          // Using window.open instead of href={} because we need to read `email`
+          // from localStorage when the user clicks the button.
+          window.open(url, '_blank');
+          // log out the demo user to prevent linking the newly created account to sandbox demo user
+          logout(api);
+        }}
+      >
+        <Text as="span" variant="inherit" display={{zero: 'none', xl: 'inline'}}>
+          {t('Start free trial')}
+        </Text>
+        <Text as="span" variant="inherit" display={{zero: 'inline', xl: 'none'}}>
+          {t('Start trial')}
+        </Text>
+      </Button>
     </Wrapper>
   );
 }
 
 // Note many of the colors don't come from the theme as they come from the marketing site
-const Wrapper = styled('div')<{collapsed: boolean}>`
-  padding-right: ${space(3)};
-  background-color: ${p => p.theme.white};
-  height: ${p => p.theme.demo.headerSize};
-  display: flex;
-  justify-content: space-between;
-  text-transform: uppercase;
-  align-items: center;
-  white-space: nowrap;
-  gap: ${space(4)};
-
-  margin-left: calc(
-    -1 * ${p => (p.collapsed ? p.theme.sidebar.collapsedWidth : p.theme.sidebar.expandedWidth)}
-  );
-
-  position: fixed;
-  width: 100%;
-  border-bottom: 1px solid ${p => p.theme.border};
-  z-index: ${p => p.theme.zIndex.settingsSidebarNav};
-
-  @media (max-width: ${p => p.theme.breakpoints.medium}) {
-    height: ${p => p.theme.sidebar.mobileHeight};
-    margin-left: 0;
-  }
+const Wrapper = styled(Flex)`
+  z-index: ${p => p.theme.zIndex.sidebarPanel - 1};
+  box-shadow: 0px 10px 15px -3px rgba(0, 0, 0, 0.05);
 `;
 
 const StyledLogoSentry = styled(LogoSentry)`
@@ -121,43 +109,5 @@ const StyledLogoSentry = styled(LogoSentry)`
   margin-right: auto;
   width: 130px;
   height: 30px;
-  color: ${p => p.theme.textColor};
-`;
-
-const FreeTrialTextShort = styled('span')`
-  display: none;
-`;
-
-const FreeTrialTextLong = styled('span')``;
-
-const NewRequestDemoBtn = styled(LinkButton)`
-  text-transform: uppercase;
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: none;
-  }
-`;
-
-const DocsDemoBtn = styled(LinkButton)`
-  text-transform: uppercase;
-  @media (max-width: 500px) {
-    display: none;
-  }
-`;
-
-const FreeTrial = styled(Button)`
-  text-transform: uppercase;
-  border-color: transparent;
-  background-color: #6c5fc7;
-  color: #fff;
-  .short-text {
-    display: none;
-  }
-  @media (max-width: 650px) {
-    ${FreeTrialTextLong} {
-      display: none;
-    }
-    ${FreeTrialTextShort} {
-      display: inline;
-    }
-  }
+  fill: ${p => p.theme.tokens.graphics.neutral.vibrant};
 `;

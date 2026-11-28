@@ -2,15 +2,10 @@ import {PureComponent} from 'react';
 import isEqual from 'lodash/isEqual';
 import omitBy from 'lodash/omitBy';
 
+import {toast} from '@sentry/scraps/toast';
+
 import {doEventsRequest} from 'sentry/actionCreators/events';
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
 import type {Client} from 'sentry/api';
-import LoadingPanel from 'sentry/components/charts/loadingPanel';
-import {
-  canIncludePreviousPeriod,
-  getPreviousSeriesName,
-  isMultiSeriesStats,
-} from 'sentry/components/charts/utils';
 import {t} from 'sentry/locale';
 import type {DateString} from 'sentry/types/core';
 import type {Series, SeriesDataUnit} from 'sentry/types/echarts';
@@ -20,24 +15,32 @@ import type {
   MultiSeriesEventsStats,
   OrganizationSummary,
 } from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
-import {DURATION_UNITS, SIZE_UNITS} from 'sentry/utils/discover/fieldRenderers';
-import type {AggregationOutputType} from 'sentry/utils/discover/fields';
+import {defined} from 'sentry/utils/defined';
+import type {AggregationOutputType, DataUnit} from 'sentry/utils/discover/fields';
 import {getAggregateAlias, stripEquationPrefix} from 'sentry/utils/discover/fields';
+import {DURATION_UNITS, SIZE_UNITS} from 'sentry/utils/discover/fieldUnits';
 import type {DiscoverDatasets} from 'sentry/utils/discover/types';
-import type {QueryBatching} from 'sentry/utils/performance/contexts/genericQueryBatcher';
+import type {SamplingMode} from 'sentry/views/explore/hooks/useProgressiveQuery';
 
-export type TimeSeriesData = {
+import {LoadingPanel} from './loadingPanel';
+import {
+  canIncludePreviousPeriod,
+  getPreviousSeriesName,
+  isMultiSeriesStats,
+} from './utils';
+
+type TimeSeriesData = {
   allTimeseriesData?: EventsStatsData;
   comparisonTimeseriesData?: Series[];
   originalPreviousTimeseriesData?: EventsStatsData | null;
   originalTimeseriesData?: EventsStatsData;
   previousTimeseriesData?: Series[] | null;
-  timeAggregatedData?: Series | {};
+  timeAggregatedData?: Series | Record<string, unknown>;
   timeframe?: {end: number; start: number};
   // timeseries data
   timeseriesData?: Series[];
   timeseriesResultsTypes?: Record<string, AggregationOutputType>;
+  timeseriesResultsUnits?: Record<string, DataUnit>;
   timeseriesTotals?: {count: number};
   yAxis?: string | string[];
 };
@@ -65,6 +68,7 @@ export type RenderProps = LoadingStatus &
   };
 
 type DefaultProps = {
+  includeAllArgs: false;
   /**
    * Include data for previous period
    */
@@ -150,6 +154,10 @@ type EventsRequestPartialProps = {
    */
   expired?: boolean;
   /**
+   * The extrapolation mode to apply to the EAP
+   */
+  extrapolationMode?: string;
+  /**
    * List of fields to group with when doing a topEvents request.
    */
   field?: string[];
@@ -183,10 +191,6 @@ type EventsRequestPartialProps = {
    */
   project?: readonly number[];
   /**
-   * A container for query batching data and functions.
-   */
-  queryBatching?: QueryBatching;
-  /**
    * Extra query parameters to be added.
    */
   queryExtras?: Record<string, string | boolean | number>;
@@ -198,6 +202,10 @@ type EventsRequestPartialProps = {
    * Sample rate used for data extrapolation in OnDemandMetricsRequest
    */
   sampleRate?: number;
+  /**
+   * The type of sampling mode used for EAP dataset requests
+   */
+  sampling?: SamplingMode;
   /**
    * Should loading be shown.
    */
@@ -217,14 +225,6 @@ type EventsRequestPartialProps = {
    */
   useOnDemandMetrics?: boolean;
   /**
-   * Whether or not to use RPCs instead of SnQL requests in the backend.
-   */
-  useRpc?: boolean;
-  /**
-   * Whether or not to zerofill results
-   */
-  withoutZerofill?: boolean;
-  /**
    * The yAxis being plotted. If multiple yAxis are requested,
    * the child render function will be called with `results`
    */
@@ -232,15 +232,13 @@ type EventsRequestPartialProps = {
 };
 
 interface EventsRequestPropsWithTimeAggregation
-  extends DefaultProps,
-    EventsRequestPartialProps {
+  extends DefaultProps, EventsRequestPartialProps {
   includeTimeAggregation: true;
   timeAggregationSeriesName: string;
 }
 
 interface EventsRequestPropsWithoutTimeAggregation
-  extends DefaultProps,
-    EventsRequestPartialProps {
+  extends DefaultProps, EventsRequestPartialProps {
   includeTimeAggregation?: false;
   timeAggregationSeriesName?: undefined;
 }
@@ -262,13 +260,12 @@ const propNamesToIgnore = [
   'children',
   'organization',
   'loading',
-  'queryBatching',
   'generatePathname',
 ];
 const omitIgnoredProps = (props: EventsRequestProps) =>
   omitBy(props, (_value, key) => propNamesToIgnore.includes(key));
 
-class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState> {
+export class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState> {
   static defaultProps: DefaultProps = {
     period: undefined,
     start: null,
@@ -277,6 +274,7 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
     comparisonDelta: undefined,
     limit: 15,
     query: '',
+    includeAllArgs: false,
     includePrevious: true,
     includeTransformedData: true,
   };
@@ -303,7 +301,7 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
     this.unmounting = true;
   }
 
-  private unmounting: boolean = false;
+  private unmounting = false;
 
   fetchData = async () => {
     const {api, confirmedQuery, onError, expired, name, hideError, ...props} = this.props;
@@ -325,32 +323,26 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
         '%s has an invalid date range. Please try a more recent date range.',
         name
       );
-      addErrorMessage(errorMessage, {append: true});
+      toast.error(errorMessage);
 
-      this.setState({
-        errored: true,
-        errorMessage,
-      });
+      this.setState({errored: true, errorMessage});
     } else {
       try {
         api.clear();
-        timeseriesData = await doEventsRequest(api, props);
-      } catch (resp) {
-        if (resp?.responseJSON?.detail) {
+        timeseriesData = await doEventsRequest<false>(api, props);
+      } catch (resp: any) {
+        if (typeof resp?.responseJSON?.detail === 'string') {
           errorMessage = resp.responseJSON.detail;
         } else {
           errorMessage = t('Error loading chart data');
         }
         if (!hideError) {
-          addErrorMessage(errorMessage);
+          toast.error(errorMessage);
         }
         if (onError) {
           onError(errorMessage);
         }
-        this.setState({
-          errored: true,
-          errorMessage,
-        });
+        this.setState({errored: true, errorMessage});
       }
     }
 
@@ -434,61 +426,11 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
   /**
    * Aggregate all counts for each time stamp
    */
-  transformAggregatedTimeseries(data: EventsStatsData, seriesName: string = ''): Series {
-    return {
-      seriesName,
-      data: this.calculateTotalsPerTimestamp(data),
-    };
+  transformAggregatedTimeseries(data: EventsStatsData, seriesName = ''): Series {
+    return {seriesName, data: this.calculateTotalsPerTimestamp(data)};
   }
 
-  /**
-   * Transforms query response into timeseries data to be used in a chart
-   */
-  transformTimeseriesData(
-    data: EventsStatsData,
-    meta: EventsStats['meta'],
-    seriesName?: string
-  ): Series[] {
-    let scale = 1;
-    if (seriesName) {
-      const unit = meta?.units?.[getAggregateAlias(seriesName)];
-      // Scale series values to milliseconds or bytes depending on units from meta
-      scale =
-        ((unit &&
-          (DURATION_UNITS[unit as keyof typeof DURATION_UNITS] ??
-            SIZE_UNITS[unit as keyof typeof SIZE_UNITS])) as number) ?? 1;
-    }
-
-    return [
-      {
-        seriesName: seriesName || 'Current',
-        data: data.map(([timestamp, countsForTimestamp]) => ({
-          name: timestamp * 1000,
-          value: countsForTimestamp.reduce((acc, {count}) => acc + count, 0) * scale,
-        })),
-      },
-    ];
-  }
-
-  /**
-   * Transforms comparisonCount in query response into timeseries data to be used in a comparison chart for change alerts
-   */
-  transformComparisonTimeseriesData(data: EventsStatsData): Series[] {
-    return [
-      {
-        seriesName: 'comparisonCount()',
-        data: data.map(([timestamp, countsForTimestamp]) => ({
-          name: timestamp * 1000,
-          value: countsForTimestamp.reduce(
-            (acc, {comparisonCount}) => acc + (comparisonCount ?? 0),
-            0
-          ),
-        })),
-      },
-    ];
-  }
-
-  processData(response: EventsStats, seriesIndex: number = 0, seriesName?: string) {
+  processData(response: EventsStats, seriesIndex = 0, seriesName?: string) {
     const {data, isMetricsData, totals, meta, isExtrapolatedData} = response;
     const {
       includeTransformedData,
@@ -500,7 +442,7 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
     } = this.props;
     const {current, previous} = this.getData(data);
     const transformedData = includeTransformedData
-      ? this.transformTimeseriesData(
+      ? transformTimeseriesData(
           current,
           meta,
           seriesName ?? currentSeriesNames?.[seriesIndex]
@@ -508,7 +450,7 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
       : [];
     const transformedComparisonData =
       includeTransformedData && comparisonDelta
-        ? this.transformComparisonTimeseriesData(current)
+        ? transformComparisonTimeseriesData(current)
         : [];
     const previousData = includeTransformedData
       ? this.transformPreviousPeriodData(
@@ -523,16 +465,13 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
       : {};
     const timeframe =
       response.start && response.end
-        ? !previous
+        ? previous
           ? {
-              start: response.start * 1000,
-              end: response.end * 1000,
-            }
-          : {
               // Find the midpoint of start & end since previous includes 2x data
               start: (response.start + response.end) * 500,
               end: response.end * 1000,
             }
+          : {start: response.start * 1000, end: response.end * 1000}
         : undefined;
 
     const processedData = {
@@ -568,7 +507,7 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
       // Convert the timeseries data into a multi-series result set.
       // As the server will have replied with a map like:
       // {[titleString: string]: EventsStats}
-      let timeframe: {end: number; start: number} | undefined = undefined;
+      let timeframe: {end: number; start: number} | undefined;
       const seriesAdditionalInfo: Record<string, AdditionalSeriesInfo> = {};
       const sortedTimeseriesData = Object.keys(timeseriesData)
         .map(
@@ -576,7 +515,7 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
             seriesName: string,
             index: number
           ): [number, Series, Series | null, AdditionalSeriesInfo] => {
-            const seriesData: EventsStats = timeseriesData[seriesName]!;
+            const seriesData = timeseriesData[seriesName]!;
             const processedData = this.processData(
               seriesData,
               index,
@@ -600,21 +539,27 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
         )
         .sort((a, b) => a[0] - b[0]);
       const timeseriesResultsTypes: Record<string, AggregationOutputType> = {};
+      const timeseriesResultsUnits: Record<string, DataUnit> = {};
       Object.keys(timeseriesData).forEach(key => {
-        const fieldsMeta = timeseriesData[key]!.meta?.fields[getAggregateAlias(key)];
+        const alias = getAggregateAlias(key);
+        const fieldsMeta =
+          timeseriesData[key]!.meta?.fields?.[key] ??
+          timeseriesData[key]!.meta?.fields?.[alias];
         if (fieldsMeta) {
           timeseriesResultsTypes[key] = fieldsMeta;
+        }
+        const unitsMeta = timeseriesData[key]!.meta?.units?.[alias];
+        if (unitsMeta) {
+          timeseriesResultsUnits[key] = unitsMeta as DataUnit;
         }
       });
       const results: Series[] = sortedTimeseriesData.map(item => {
         return item[1];
       });
-      const previousTimeseriesData: Series[] | undefined = sortedTimeseriesData.some(
-        item => item[2] === null
-      )
+      const previousTimeseriesData = sortedTimeseriesData.some(item => item[2] === null)
         ? undefined
         : sortedTimeseriesData.map(item => {
-            return item[2] as Series;
+            return item[2]!;
           });
 
       return children({
@@ -627,6 +572,7 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
         previousTimeseriesData,
         seriesAdditionalInfo,
         timeseriesResultsTypes,
+        timeseriesResultsUnits,
         // sometimes we want to reference props that were given to EventsRequest
         ...props,
       });
@@ -634,10 +580,19 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
     if (timeseriesData) {
       const yAxisKey = yAxis && (typeof yAxis === 'string' ? yAxis : yAxis[0]);
       const yAxisFieldType =
-        yAxisKey && timeseriesData.meta?.fields[getAggregateAlias(yAxisKey)];
+        yAxisKey &&
+        (timeseriesData.meta?.fields[getAggregateAlias(yAxisKey)] ||
+          timeseriesData.meta?.fields[yAxisKey]);
       const timeseriesResultsTypes = yAxisFieldType
         ? {[yAxisKey]: yAxisFieldType}
         : undefined;
+      const yAxisAlias = yAxisKey && getAggregateAlias(yAxisKey);
+      const yAxisUnit =
+        yAxisAlias &&
+        (timeseriesData.meta?.units?.[yAxisAlias] ??
+          timeseriesData.meta?.units?.[yAxisKey]);
+      const timeseriesResultsUnits =
+        yAxisKey && yAxisUnit ? {[yAxisKey]: yAxisUnit as DataUnit} : undefined;
       const {
         data: transformedTimeseriesData,
         comparisonData: transformedComparisonTimeseriesData,
@@ -679,17 +634,59 @@ class EventsRequest extends PureComponent<EventsRequestProps, EventsRequestState
         timeAggregatedData,
         timeframe,
         timeseriesResultsTypes,
+        timeseriesResultsUnits,
         // sometimes we want to reference props that were given to EventsRequest
         ...props,
       });
     }
-    return children({
-      loading,
-      reloading,
-      errored,
-      errorMessage,
-      ...props,
-    });
+    return children({loading, reloading, errored, errorMessage, ...props});
   }
 }
-export default EventsRequest;
+
+/**
+ * Transforms query response into timeseries data to be used in a chart
+ */
+function transformTimeseriesData(
+  data: EventsStatsData,
+  meta: EventsStats['meta'],
+  seriesName?: string
+): Series[] {
+  let scale = 1;
+  if (seriesName) {
+    const unit =
+      meta?.units?.[seriesName] ?? meta?.units?.[getAggregateAlias(seriesName)];
+    // Scale series values to milliseconds or bytes depending on units from meta
+    scale =
+      ((unit &&
+        (DURATION_UNITS[unit as keyof typeof DURATION_UNITS] ??
+          SIZE_UNITS[unit as keyof typeof SIZE_UNITS])) as number) ?? 1;
+  }
+
+  return [
+    {
+      seriesName: seriesName || 'Current',
+      data: data.map(([timestamp, countsForTimestamp]) => ({
+        name: timestamp * 1000,
+        value: countsForTimestamp.reduce((acc, {count}) => acc + count, 0) * scale,
+      })),
+    },
+  ];
+}
+
+/**
+ * Transforms comparisonCount in query response into timeseries data to be used in a comparison chart for change alerts
+ */
+function transformComparisonTimeseriesData(data: EventsStatsData): Series[] {
+  return [
+    {
+      seriesName: 'comparisonCount()',
+      data: data.map(([timestamp, countsForTimestamp]) => ({
+        name: timestamp * 1000,
+        value: countsForTimestamp.reduce(
+          (acc, {comparisonCount}) => acc + (comparisonCount ?? 0),
+          0
+        ),
+      })),
+    },
+  ];
+}

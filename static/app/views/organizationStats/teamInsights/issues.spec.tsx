@@ -4,21 +4,19 @@ import {TeamFixture} from 'sentry-fixture/team';
 import {TeamIssuesBreakdownFixture} from 'sentry-fixture/teamIssuesBreakdown';
 import {TeamResolutionTimeFixture} from 'sentry-fixture/teamResolutionTime';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
-import TeamStore from 'sentry/stores/teamStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 import type {Team} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import {isActiveSuperuser} from 'sentry/utils/isActiveSuperuser';
-import localStorage from 'sentry/utils/localStorage';
-import TeamStatsIssues from 'sentry/views/organizationStats/teamInsights/issues';
+import {localStorageWrapper} from 'sentry/utils/localStorage';
+
+import TeamStatsIssues from './issues';
 
 jest.mock('sentry/utils/localStorage');
-jest.mock('sentry/utils/isActiveSuperuser', () => ({
-  isActiveSuperuser: jest.fn(),
-}));
+jest.mock('sentry/utils/isActiveSuperuser', () => ({isActiveSuperuser: jest.fn()}));
 
 describe('TeamStatsIssues', () => {
   const env1 = 'prod';
@@ -56,14 +54,13 @@ describe('TeamStatsIssues', () => {
     projects: [],
     isMember: false,
   });
-  const {routerProps, router} = initializeOrg();
 
   beforeEach(() => {
     TeamStore.reset();
 
     MockApiClient.addMockResponse({
       method: 'GET',
-      url: `/organizations/org-slug/projects/`,
+      url: '/organizations/org-slug/projects/',
       body: [],
     });
     MockApiClient.addMockResponse({
@@ -73,10 +70,6 @@ describe('TeamStatsIssues', () => {
     MockApiClient.addMockResponse({
       url: `/teams/org-slug/${team1.slug}/issue-breakdown/`,
       body: TeamIssuesBreakdownFixture(),
-    });
-    MockApiClient.addMockResponse({
-      url: `/teams/org-slug/${team2.slug}/alerts-triggered-index/`,
-      body: [],
     });
     MockApiClient.addMockResponse({
       url: `/teams/org-slug/${team2.slug}/time-to-resolution/`,
@@ -114,15 +107,11 @@ describe('TeamStatsIssues', () => {
     };
     MockApiClient.addMockResponse({
       url: `/teams/org-slug/${team1.slug}/all-unresolved-issues/`,
-      body: {
-        2: unresolvedStats,
-      },
+      body: {2: unresolvedStats},
     });
     MockApiClient.addMockResponse({
       url: `/teams/org-slug/${team2.slug}/all-unresolved-issues/`,
-      body: {
-        3: unresolvedStats,
-      },
+      body: {3: unresolvedStats},
     });
   });
 
@@ -146,7 +135,7 @@ describe('TeamStatsIssues', () => {
 
     TeamStore.loadInitialData(teams, false, null);
 
-    return render(<TeamStatsIssues {...routerProps} />, {organization});
+    return render(<TeamStatsIssues />, {organization});
   }
 
   it('defaults to first team', async () => {
@@ -157,7 +146,15 @@ describe('TeamStatsIssues', () => {
   });
 
   it('allows team switching as non-owner', async () => {
-    createWrapper({isOrgOwner: false});
+    MockApiClient.addMockResponse({
+      url: `/teams/org-slug/${team1.slug}/issues/old/`,
+      body: [],
+    });
+    MockApiClient.addMockResponse({
+      url: `/teams/org-slug/${team1.slug}/unresolved-issue-age/`,
+      body: [],
+    });
+    const {router} = createWrapper({isOrgOwner: false});
 
     expect(screen.getByText('#backend')).toBeInTheDocument();
     await userEvent.type(screen.getByText('#backend'), '{mouseDown}');
@@ -165,17 +162,15 @@ describe('TeamStatsIssues', () => {
     // Teams user is not a member of are hidden
     expect(screen.queryByText('#internal')).not.toBeInTheDocument();
     await userEvent.click(screen.getByText('#frontend'));
-    expect(router.push).toHaveBeenCalledWith(
-      expect.objectContaining({query: {team: team1.id}})
-    );
-    expect(localStorage.setItem).toHaveBeenCalledWith(
+    expect(router.location).toEqual(expect.objectContaining({query: {team: team1.id}}));
+    expect(localStorageWrapper.setItem).toHaveBeenCalledWith(
       'teamInsightsSelectedTeamId:org-slug',
       team1.id
     );
   });
 
   it('allows team switching as owner', async () => {
-    createWrapper();
+    const {router} = createWrapper();
 
     expect(screen.getByText('#backend')).toBeInTheDocument();
     await userEvent.type(screen.getByText('#backend'), '{mouseDown}');
@@ -183,24 +178,23 @@ describe('TeamStatsIssues', () => {
     // Org owners can see all teams including ones they are not members of
     expect(screen.getByText('#internal')).toBeInTheDocument();
     await userEvent.click(screen.getByText('#internal'));
-    expect(router.push).toHaveBeenCalledWith(
-      expect.objectContaining({query: {team: team3.id}})
-    );
-    expect(localStorage.setItem).toHaveBeenCalledWith(
+    expect(router.location).toEqual(expect.objectContaining({query: {team: team3.id}}));
+    expect(localStorageWrapper.setItem).toHaveBeenCalledWith(
       'teamInsightsSelectedTeamId:org-slug',
       team3.id
     );
   });
 
   it('can filter by environment', async () => {
-    createWrapper();
+    const {router} = createWrapper();
 
-    // For some reason the "Environment:" is rendered via css :before
+    expect(screen.getByText('Team:')).toBeInTheDocument();
+    expect(screen.getByText('Environment:')).toBeInTheDocument();
     expect(screen.getByText('All')).toBeInTheDocument();
     await userEvent.type(screen.getByText('All'), '{mouseDown}');
     expect(screen.getByText(env1)).toBeInTheDocument();
     await userEvent.click(screen.getByText(env1));
-    expect(router.push).toHaveBeenCalledWith(
+    expect(router.location).toEqual(
       expect.objectContaining({query: {environment: 'prod'}})
     );
   });
@@ -217,10 +211,7 @@ describe('TeamStatsIssues', () => {
   });
 
   it('shows users with no teams the join team button', () => {
-    createWrapper({
-      projects: [{...project1, isMember: false}],
-      teams: [],
-    });
+    createWrapper({projects: [{...project1, isMember: false}], teams: []});
 
     expect(screen.getByText('Join a Team')).toBeInTheDocument();
   });

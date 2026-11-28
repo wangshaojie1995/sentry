@@ -2,16 +2,13 @@ import {useState} from 'react';
 import styled from '@emotion/styled';
 
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 
-import {nullableValue} from './fieldRenderers';
+import {nullableValue} from './emptyFieldValues';
 
-type Props = {
-  value: Array<string | null>;
-};
+type Props = {value: Array<string | null>};
 
-function ArrayValue(props: Props) {
-  const [expanded, setExpanded] = useState<boolean>(false);
+export function ArrayValue(props: Props) {
+  const [expanded, setExpanded] = useState(false);
   const {value} = props;
 
   const handleToggle = () => {
@@ -22,7 +19,7 @@ function ArrayValue(props: Props) {
     <ArrayContainer expanded={expanded}>
       {expanded &&
         value
-          .slice(0, value.length - 1)
+          .slice(0, -1)
           .map((item, i) => (
             <ArrayItem key={`${i}:${item}`}>{nullableValue(item)}</ArrayItem>
           ))}
@@ -48,8 +45,8 @@ const ArrayContainer = styled('div')<{expanded: boolean}>`
     outline: none;
     padding: 0;
     cursor: pointer;
-    color: ${p => p.theme.linkColor};
-    margin-left: ${space(0.5)};
+    color: ${p => p.theme.tokens.interactive.link.accent.rest};
+    margin-left: ${p => p.theme.space.xs};
   }
 `;
 
@@ -57,12 +54,12 @@ const ArrayItem = styled('span')`
   flex-shrink: 1;
   display: block;
 
-  ${p => p.theme.overflowEllipsis};
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   width: unset;
 `;
 
 const ButtonContainer = styled('div')`
   white-space: nowrap;
 `;
-
-export default ArrayValue;

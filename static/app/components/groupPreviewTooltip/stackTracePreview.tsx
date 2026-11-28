@@ -1,24 +1,27 @@
 import {useEffect, useMemo} from 'react';
 import styled from '@emotion/styled';
 
-import StackTraceContent from 'sentry/components/events/interfaces/crashContent/stackTrace/content';
+import {Flex} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+
+import {Content as StackTraceContent} from 'sentry/components/events/interfaces/crashContent/stackTrace/content';
 import {NativeContent} from 'sentry/components/events/interfaces/crashContent/stackTrace/nativeContent';
-import findBestThread from 'sentry/components/events/interfaces/threads/threadSelector/findBestThread';
-import getThreadStacktrace from 'sentry/components/events/interfaces/threads/threadSelector/getThreadStacktrace';
+import {findBestThread} from 'sentry/components/events/interfaces/threads/threadSelector/findBestThread';
+import {getThreadStacktrace} from 'sentry/components/events/interfaces/threads/threadSelector/getThreadStacktrace';
 import {isStacktraceNewestFirst} from 'sentry/components/events/interfaces/utils';
-import {GroupPreviewHovercard} from 'sentry/components/groupPreviewTooltip/groupPreviewHovercard';
-import {
-  useDelayedLoadingState,
-  usePreviewEvent,
-} from 'sentry/components/groupPreviewTooltip/utils';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {IssueStackTracePreview} from 'sentry/components/stackTrace/issueStackTrace/issueStackTracePreview';
+import {NativeStackTracePreview} from 'sentry/components/stackTrace/native/nativeStackTracePreview';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Event} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
 import type {StacktraceType} from 'sentry/types/stacktrace';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import {isNativePlatform} from 'sentry/utils/platform';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {GroupPreviewHovercard} from './groupPreviewHovercard';
+import {useDelayedLoadingState, usePreviewEvent} from './utils';
 
 export function getStacktrace(event: Event): StacktraceType | null {
   const exceptionsWithStacktrace =
@@ -60,6 +63,7 @@ export function StackTracePreviewContent({
   stacktrace: StacktraceType;
   groupingCurrentLevel?: number;
 }) {
+  const organization = useOrganization();
   const includeSystemFrames = useMemo(() => {
     return stacktrace?.frames?.every(frame => !frame.inApp) ?? false;
   }, [stacktrace]);
@@ -75,35 +79,39 @@ export function StackTracePreviewContent({
     newestFirst,
     event,
     isHoverPreviewed: true,
-  };
+  } satisfies
+    | Partial<React.ComponentProps<typeof NativeContent>>
+    | Partial<React.ComponentProps<typeof StackTraceContent>>;
 
   if (isNativePlatform(platform)) {
-    return (
-      <NativeContent
-        {...commonProps}
-        groupingCurrentLevel={groupingCurrentLevel}
-        hideIcon
-      />
-    );
+    if (organization.features.includes('issue-details-native-stack-trace')) {
+      return (
+        <NativeStackTracePreview
+          event={event}
+          stacktrace={stacktrace}
+          platform={platform}
+          groupingCurrentLevel={groupingCurrentLevel}
+        />
+      );
+    }
+
+    return <NativeContent {...commonProps} groupingCurrentLevel={groupingCurrentLevel} />;
   }
 
-  return <StackTraceContent {...commonProps} expandFirstFrame={false} hideIcon />;
+  return <IssueStackTracePreview event={event} stacktrace={stacktrace} />;
 }
 
 type StackTracePreviewProps = {
-  children: React.ReactChild;
+  children: React.ReactNode;
   groupId: string;
-  eventId?: string;
   groupingCurrentLevel?: number;
-  projectSlug?: string;
   query?: string;
 };
 
-interface StackTracePreviewBodyProps
-  extends Pick<
-    StackTracePreviewProps,
-    'groupId' | 'eventId' | 'groupingCurrentLevel' | 'projectSlug' | 'query'
-  > {
+interface StackTracePreviewBodyProps extends Pick<
+  StackTracePreviewProps,
+  'groupId' | 'groupingCurrentLevel' | 'query'
+> {
   onRequestBegin: () => void;
   onRequestEnd: () => void;
   onUnmount: () => void;
@@ -133,14 +141,14 @@ function StackTracePreviewBody({
 
   if (isPending) {
     return (
-      <NoStackTraceWrapper>
-        <LoadingIndicator hideMessage size={32} />
-      </NoStackTraceWrapper>
+      <NoStackTraceMessage>
+        <LoadingIndicator size={32} />
+      </NoStackTraceMessage>
     );
   }
 
   if (isError) {
-    return <NoStackTraceWrapper>{t('Failed to load stack trace.')}</NoStackTraceWrapper>;
+    return <NoStackTraceMessage>{t('Failed to load stack trace.')}</NoStackTraceMessage>;
   }
 
   if (stacktrace && data) {
@@ -156,9 +164,9 @@ function StackTracePreviewBody({
   }
 
   return (
-    <NoStackTraceWrapper>
+    <NoStackTraceMessage>
       {t('There is no stack trace available for this issue.')}
-    </NoStackTraceWrapper>
+    </NoStackTraceMessage>
   );
 }
 
@@ -196,12 +204,12 @@ const StackTracePreviewWrapper = styled('div')`
   }
 `;
 
-const NoStackTraceWrapper = styled('div')`
-  color: ${p => p.theme.subText};
-  padding: ${space(1.5)};
-  font-size: ${p => p.theme.fontSizeMedium};
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 56px;
-`;
+function NoStackTraceMessage({children}: {children: React.ReactNode}) {
+  return (
+    <Flex align="center" justify="center" padding="lg" minHeight="56px">
+      <Text as="div" size="md" variant="muted">
+        {children}
+      </Text>
+    </Flex>
+  );
+}

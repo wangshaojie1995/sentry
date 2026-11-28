@@ -1,22 +1,18 @@
-import type {ComponentProps} from 'react';
 import styled from '@emotion/styled';
 
-import Alert from 'sentry/components/alert';
-import FluidHeight from 'sentry/views/replays/detail/layout/fluidHeight';
+import {Alert} from '@sentry/scraps/alert';
 
-interface Props extends ComponentProps<typeof FluidHeight> {
-  error: string;
-}
+import {FluidHeight} from 'sentry/views/explore/replays/detail/layout/fluidHeight';
 
-const FeedbackErrorDetails = styled(({error, ...props}: Props) => (
+type Props = React.ComponentProps<typeof FluidHeight> & {error: string};
+
+export const FeedbackErrorDetails = styled(({error, ...props}: Props) => (
   <FluidHeight {...props}>
-    <Alert type="error" showIcon>
-      {error}
-    </Alert>
+    <Alert.Container>
+      <Alert variant="danger">{error}</Alert>
+    </Alert.Container>
   </FluidHeight>
 ))`
   display: grid;
   place-items: center;
 `;
-
-export default FeedbackErrorDetails;

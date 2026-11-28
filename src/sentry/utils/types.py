@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import typing
+from typing import Any as TAny
 from typing import TypeGuard
 
 from yaml.parser import ParserError
@@ -8,7 +9,17 @@ from yaml.scanner import ScannerError
 
 from sentry.utils.yaml import safe_load
 
-__all__ = ("InvalidTypeError", "Any", "Bool", "Int", "Float", "String", "Dict", "Sequence")
+__all__ = (
+    "InvalidTypeError",
+    "Any",
+    "Bool",
+    "Int",
+    "NonNegativeInt",
+    "Float",
+    "String",
+    "Dict",
+    "Sequence",
+)
 
 T = typing.TypeVar("T")
 
@@ -41,7 +52,7 @@ class Type(typing.Generic[T]):
                 return rv
         raise InvalidTypeError(f"{value!r} is not a valid {self!r}")
 
-    def convert(self, value):
+    def convert(self, value: TAny) -> T | None:
         return value
 
     def _default(self) -> T:
@@ -66,12 +77,13 @@ class AnyType(Type[typing.Any]):
 
 class BoolType(Type[bool]):
     "Coerce a boolean from a string"
+
     name = "boolean"
     default = False
     expected_types = (bool,)
     compatible_types = (str, int)
 
-    def convert(self, value):
+    def convert(self, value: TAny) -> bool | None:
         if isinstance(value, int):
             return bool(value)
         value = value.lower()
@@ -90,11 +102,20 @@ class IntType(Type[int]):
     default = 0
     expected_types = (int,)
 
-    def convert(self, value):
+    def convert(self, value: TAny) -> int | None:
         try:
             return int(value)
         except ValueError:
             return None
+
+
+class NonNegativeIntType(IntType):
+    """Coerce an integer from a string, rejecting negative values"""
+
+    name = "non-negative integer"
+
+    def test(self, value: object) -> TypeGuard[int]:
+        return isinstance(value, int) and value >= 0
 
 
 class FloatType(Type[float]):
@@ -105,7 +126,7 @@ class FloatType(Type[float]):
     expected_types = (float,)
     compatible_types = (str, int, float)
 
-    def convert(self, value):
+    def convert(self, value: TAny) -> float | None:
         try:
             return float(value)
         except ValueError:
@@ -121,35 +142,36 @@ class StringType(Type[str]):
     compatible_types = (str,)
 
 
-class DictType(Type[dict]):
+class DictType(Type[dict[str, TAny]]):
     """Coerce a dict out of a json/yaml string"""
 
     name = "dictionary"
     expected_types = (dict,)
 
-    def _default(self) -> dict[str, typing.Any]:
+    def _default(self) -> dict[str, TAny]:
         # make sure we create a fresh dict each time
         return {}
 
-    def convert(self, value):
+    def convert(self, value: TAny) -> dict[str, TAny] | None:
         try:
-            return safe_load(value)
+            data = safe_load(value)
         except (AttributeError, ParserError, ScannerError):
             return None
+        return data
 
 
-class SequenceType(Type[list]):
+class SequenceType(Type[list[TAny]]):
     """Coerce a list out of a json/yaml string or a list"""
 
     name = "sequence"
     expected_types = (list,)
     compatible_types = (str, tuple, list)
 
-    def _default(self) -> list[typing.Any]:
+    def _default(self) -> list[TAny]:
         # make sure we create a fresh list each time
         return []
 
-    def convert(self, value):
+    def convert(self, value: TAny) -> list[TAny] | None:
         if isinstance(value, str):
             try:
                 value = safe_load(value)
@@ -164,13 +186,14 @@ class SequenceType(Type[list]):
 Any = AnyType()
 Bool = BoolType()
 Int = IntType()
+NonNegativeInt = NonNegativeIntType()
 Float = FloatType()
 String = StringType()
 Dict = DictType()
 Sequence = SequenceType()
 
 # Mapping for basic types into what their Type is
-_type_mapping: dict[type[object], Type] = {
+_type_mapping: dict[type[object], Type[TAny]] = {
     bool: Bool,
     int: Int,
     float: Float,
@@ -202,14 +225,18 @@ def type_from_value(value: str) -> StringType: ...
 
 
 @typing.overload
-def type_from_value(value: dict) -> DictType: ...
+def type_from_value(value: dict[TAny, TAny]) -> DictType: ...
 
 
 @typing.overload
-def type_from_value(value: list) -> SequenceType: ...
+def type_from_value(value: list[TAny]) -> SequenceType: ...
 
 
-def type_from_value(value):
+@typing.overload
+def type_from_value(value: object) -> Type[TAny]: ...
+
+
+def type_from_value(value: object) -> Type[TAny]:
     """Fetch Type based on a primitive value"""
     return _type_mapping[type(value)]
 

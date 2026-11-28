@@ -1,5 +1,10 @@
-import type {fullSnapshotEvent, incrementalSnapshotEvent, serializedNodeWithId} from 'sentry/utils/replays/types';
-import {EventType, NodeType, RecordingFrame} from 'sentry/utils/replays/types';
+import type {
+  fullSnapshotEvent,
+  incrementalSnapshotEvent,
+  RecordingFrame,
+  serializedNodeWithId,
+} from 'sentry/utils/replays/types';
+import {EventType, NodeType} from 'sentry/utils/replays/types';
 
 interface FullSnapshotEvent extends fullSnapshotEvent {
   timestamp: number;
@@ -77,14 +82,10 @@ export function RRWebIncrementalSnapshotFrameEventFixture({
   timestamp,
   data,
 }: {
-  timestamp: Date;
   data: incrementalSnapshotEvent['data'];
+  timestamp: Date;
 }): IncrementalSnapshotEvent {
-  return {
-    type: EventType.IncrementalSnapshot,
-    timestamp: timestamp.getTime(),
-    data,
-  }
+  return {type: EventType.IncrementalSnapshot, timestamp: timestamp.getTime(), data};
 }
 
 export function RRWebDOMFrameFixture({
@@ -110,11 +111,7 @@ export function RRWebDOMFrameFixture({
       childNodes: childNodes ?? [],
     };
   }
-  return {
-    type: NodeType.Text,
-    id,
-    textContent: textContent ?? '',
-  };
+  return {type: NodeType.Text, id, textContent: textContent ?? ''};
 }
 
 export function RRWebHelloWorldFrameFixture() {
@@ -124,11 +121,7 @@ export function RRWebHelloWorldFrameFixture() {
       RRWebDOMFrameFixture({
         tagName: 'h1',
         attributes: {style: 'text-align: center;'},
-        childNodes: [
-          RRWebDOMFrameFixture({
-            textContent: 'Hello World',
-          }),
-        ],
+        childNodes: [RRWebDOMFrameFixture({textContent: 'Hello World'})],
       }),
     ],
   });

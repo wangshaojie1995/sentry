@@ -1,15 +1,20 @@
+import {useQuery} from '@tanstack/react-query';
+
+import {Button} from '@sentry/scraps/button';
+import {Container} from '@sentry/scraps/layout';
+
 import {shouldFetchPreviousPeriod} from 'sentry/components/charts/utils';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import {parseStatsPeriod} from 'sentry/components/timeRangeSelector/utils';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {DEFAULT_STATS_PERIOD} from 'sentry/constants';
 import {t} from 'sentry/locale';
 import type {PageFilters} from 'sentry/types/core';
 import type {Organization} from 'sentry/types/organization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
 import {getPeriod} from 'sentry/utils/duration/getPeriod';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import {BigNumberWidget} from 'sentry/views/dashboards/widgets/bigNumberWidget/bigNumberWidget';
-import {WidgetFrame} from 'sentry/views/dashboards/widgets/common/widgetFrame';
-
-import MissingReleasesButtons from '../missingFeatureButtons/missingReleasesButtons';
+import {BigNumberWidgetVisualization} from 'sentry/views/dashboards/widgets/bigNumberWidget/bigNumberWidgetVisualization';
+import {Widget} from 'sentry/views/dashboards/widgets/widget/widget';
+import {MissingReleasesButtons} from 'sentry/views/projectDetail/missingFeatureButtons/missingReleasesButtons';
 
 import {ActionWrapper} from './actionWrapper';
 
@@ -24,34 +29,24 @@ const useReleaseCount = (props: Props) => {
   const {projects, environments, datetime} = selection;
   const {period} = datetime;
 
-  const {start: previousStart} = parseStatsPeriod(
-    getPeriod({period, start: undefined, end: undefined}, {shouldDoublePeriod: true})
-      .statsPeriod!
-  );
+  const doubledPeriod = getPeriod(
+    {period, start: undefined, end: undefined},
+    {shouldDoublePeriod: true}
+  ).statsPeriod;
 
-  const {start: previousEnd} = parseStatsPeriod(
-    getPeriod({period, start: undefined, end: undefined}, {shouldDoublePeriod: false})
-      .statsPeriod!
-  );
+  const commonQuery = {environment: environments, project: projects[0], query};
 
-  const commonQuery = {
-    environment: environments,
-    project: projects[0],
-    query,
-  };
-
-  const currentQuery = useApiQuery<Release[]>(
-    [
-      `/organizations/${organization.slug}/releases/stats/`,
+  const currentQuery = useQuery({
+    ...apiOptions.as<Release[]>()(
+      '/organizations/$organizationIdOrSlug/releases/stats/',
       {
-        query: {
-          ...commonQuery,
-          ...normalizeDateTimeParams(datetime),
-        },
-      },
-    ],
-    {staleTime: Infinity, enabled: isEnabled}
-  );
+        path: {organizationIdOrSlug: organization.slug},
+        query: {...commonQuery, ...normalizeDateTimeParams(datetime)},
+        staleTime: Infinity,
+      }
+    ),
+    enabled: isEnabled,
+  });
 
   const isPreviousPeriodEnabled = shouldFetchPreviousPeriod({
     start: datetime.start,
@@ -59,22 +54,21 @@ const useReleaseCount = (props: Props) => {
     period: datetime.period,
   });
 
-  const previousQuery = useApiQuery<Release[]>(
-    [
-      `/organizations/${organization.slug}/releases/stats/`,
+  const previousQuery = useQuery({
+    ...apiOptions.as<Release[]>()(
+      '/organizations/$organizationIdOrSlug/releases/stats/',
       {
+        path: {organizationIdOrSlug: organization.slug},
         query: {
           ...commonQuery,
-          start: previousStart,
-          end: previousEnd,
+          statsPeriodStart: doubledPeriod,
+          statsPeriodEnd: period ?? DEFAULT_STATS_PERIOD,
         },
-      },
-    ],
-    {
-      staleTime: Infinity,
-      enabled: isEnabled && isPreviousPeriodEnabled,
-    }
-  );
+        staleTime: Infinity,
+      }
+    ),
+    enabled: isEnabled && isPreviousPeriodEnabled,
+  });
 
   const allReleases = [...(currentQuery.data ?? []), ...(previousQuery.data ?? [])];
 
@@ -85,22 +79,17 @@ const useReleaseCount = (props: Props) => {
     !previousQuery.error &&
     allReleases.length === 0;
 
-  const allTimeQuery = useApiQuery<Release[]>(
-    [
-      `/organizations/${organization.slug}/releases/stats/`,
+  const allTimeQuery = useQuery({
+    ...apiOptions.as<Release[]>()(
+      '/organizations/$organizationIdOrSlug/releases/stats/',
       {
-        query: {
-          ...commonQuery,
-          statsPeriod: '90d',
-          per_page: 1,
-        },
-      },
-    ],
-    {
-      staleTime: Infinity,
-      enabled: isEnabled && isAllTimePeriodEnabled,
-    }
-  );
+        path: {organizationIdOrSlug: organization.slug},
+        query: {...commonQuery, statsPeriod: '90d', per_page: 1},
+        staleTime: Infinity,
+      }
+    ),
+    enabled: isEnabled && isAllTimePeriodEnabled,
+  });
 
   return {
     data: currentQuery.data,
@@ -126,7 +115,7 @@ type Props = {
   query?: string;
 };
 
-function ProjectVelocityScoreCard(props: Props) {
+export function ProjectVelocityScoreCard(props: Props) {
   const {organization} = props;
 
   const {
@@ -146,35 +135,74 @@ function ProjectVelocityScoreCard(props: Props) {
 
   const cardHelp = t('The number of releases for this project.');
 
+  const Title = <Widget.WidgetTitle title={cardTitle} />;
+
   if (!isLoading && noReleaseEver) {
     return (
-      <WidgetFrame title={cardTitle} description={cardHelp}>
-        <ActionWrapper>
-          <MissingReleasesButtons organization={organization} />
-        </ActionWrapper>
-      </WidgetFrame>
+      <Widget
+        Title={<Widget.WidgetTitle title={cardTitle} />}
+        Actions={
+          <Widget.WidgetToolbar>
+            <Widget.WidgetDescription description={cardHelp} />
+          </Widget.WidgetToolbar>
+        }
+        Visualization={
+          <ActionWrapper>
+            <MissingReleasesButtons organization={organization} />
+          </ActionWrapper>
+        }
+      />
+    );
+  }
+
+  if (isLoading || !defined(currentReleases)) {
+    return (
+      <Widget
+        Title={Title}
+        Visualization={<BigNumberWidgetVisualization.LoadingPlaceholder />}
+      />
+    );
+  }
+
+  if (error) {
+    return (
+      <Widget
+        Title={Title}
+        Actions={
+          <Widget.WidgetToolbar>
+            <Button size="xs" onClick={refetch}>
+              {t('Retry')}
+            </Button>
+          </Widget.WidgetToolbar>
+        }
+        Visualization={
+          <Container position="absolute" inset={0}>
+            <Widget.WidgetError error={error} />
+          </Container>
+        }
+      />
     );
   }
 
   return (
-    <BigNumberWidget
-      title={cardTitle}
-      description={cardHelp}
-      value={currentReleases?.length}
-      previousPeriodValue={previousReleases?.length}
-      field="count()"
-      maximumValue={API_LIMIT}
-      meta={{
-        fields: {
-          'count()': 'number',
-        },
-      }}
-      preferredPolarity="+"
-      isLoading={isLoading}
-      error={error ?? undefined}
-      onRetry={refetch}
+    <Widget
+      Title={Title}
+      Actions={
+        <Widget.WidgetToolbar>
+          <Widget.WidgetDescription description={cardHelp} />
+        </Widget.WidgetToolbar>
+      }
+      Visualization={
+        <BigNumberWidgetVisualization
+          value={currentReleases?.length}
+          previousPeriodValue={previousReleases?.length}
+          field="count()"
+          maximumValue={API_LIMIT}
+          type="number"
+          unit={null}
+          preferredPolarity="+"
+        />
+      }
     />
   );
 }
-
-export default ProjectVelocityScoreCard;

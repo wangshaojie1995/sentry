@@ -4,10 +4,10 @@ import {OrganizationFixture} from 'sentry-fixture/organization';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import type {SearchBarProps} from 'sentry/components/performance/searchBar';
-import SearchBar from 'sentry/components/performance/searchBar';
-import EventView from 'sentry/utils/discover/eventView';
-import {MutableSearch} from 'sentry/utils/tokenizeSearch';
+import {EventView} from 'sentry/utils/discover/eventView';
+
+import type {SearchBarProps} from './searchBar';
+import {SearchBar} from './searchBar';
 
 describe('SearchBar', () => {
   let eventsMock: any;
@@ -36,35 +36,38 @@ describe('SearchBar', () => {
     });
   });
 
-  it('Sends user input as a transaction search and shows the results', async () => {
-    eventsMock = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/events/`,
-      body: {
-        data: [{transaction: 'clients.call'}, {transaction: 'clients.fetch'}],
-      },
-    });
+  it.isKnownFlake(
+    'Sends user input as a transaction search and shows the results',
+    async () => {
+      eventsMock = MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/events/`,
+        body: {data: [{transaction: 'clients.call'}, {transaction: 'clients.fetch'}]},
+      });
 
-    render(<SearchBar {...testProps} />);
+      render(<SearchBar {...testProps} />);
 
-    await userEvent.click(screen.getByRole('textbox'));
-    await userEvent.paste('proje');
-    expect(screen.getByRole('textbox')).toHaveValue('proje');
+      await userEvent.click(screen.getByRole('textbox'));
+      await userEvent.paste('proje');
+      expect(screen.getByRole('textbox')).toHaveValue('proje');
 
-    expect(eventsMock).toHaveBeenCalledTimes(1);
-    expect(eventsMock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events/',
-      expect.objectContaining({
-        query: expect.objectContaining({
-          query: 'transaction:*proje* event.type:transaction',
-        }),
-      })
-    );
+      expect(eventsMock).toHaveBeenCalledTimes(1);
+      expect(eventsMock).toHaveBeenCalledWith(
+        '/organizations/org-slug/events/',
+        expect.objectContaining({
+          query: expect.objectContaining({
+            query: 'transaction:*proje* event.type:transaction',
+          }),
+        })
+      );
 
-    expect(screen.getByText(textWithMarkupMatcher('clients.call'))).toBeInTheDocument();
-    expect(screen.getByText(textWithMarkupMatcher('clients.fetch'))).toBeInTheDocument();
-  });
+      expect(screen.getByText(textWithMarkupMatcher('clients.call'))).toBeInTheDocument();
+      expect(
+        screen.getByText(textWithMarkupMatcher('clients.fetch'))
+      ).toBeInTheDocument();
+    }
+  );
 
-  it('Responds to keyboard navigation', async () => {
+  it.isKnownFlake('Responds to keyboard navigation', async () => {
     const onSearch = jest.fn();
     eventsMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
@@ -150,9 +153,7 @@ describe('SearchBar', () => {
     const onSearch = jest.fn();
     eventsMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
-      body: {
-        data: [{transaction: 'GET /my-endpoint'}],
-      },
+      body: {data: [{transaction: 'GET /my-endpoint'}]},
     });
 
     render(<SearchBar {...testProps} onSearch={onSearch} />);
@@ -170,17 +171,10 @@ describe('SearchBar', () => {
   it('appends additional filters', async () => {
     eventsMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
-      body: {
-        data: [{transaction: 'clients.call'}, {transaction: 'clients.fetch'}],
-      },
+      body: {data: [{transaction: 'clients.call'}, {transaction: 'clients.fetch'}]},
     });
 
-    render(
-      <SearchBar
-        {...testProps}
-        additionalConditions={new MutableSearch(['transaction.op:ui.load'])}
-      />
-    );
+    render(<SearchBar {...testProps} />);
 
     await userEvent.click(screen.getByRole('textbox'));
     await userEvent.paste('proje');
@@ -191,7 +185,7 @@ describe('SearchBar', () => {
       '/organizations/org-slug/events/',
       expect.objectContaining({
         query: expect.objectContaining({
-          query: 'transaction.op:ui.load transaction:*proje* event.type:transaction',
+          query: 'transaction:*proje* event.type:transaction',
         }),
       })
     );

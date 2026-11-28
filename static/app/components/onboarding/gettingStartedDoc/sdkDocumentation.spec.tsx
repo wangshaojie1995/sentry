@@ -1,15 +1,16 @@
+import {OrganizationFixture} from 'sentry-fixture/organization';
+import {ProjectFixture} from 'sentry-fixture/project';
 import {ProjectKeysFixture} from 'sentry-fixture/projectKeys';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
-import {render, screen} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
 import {OnboardingContextProvider} from 'sentry/components/onboarding/onboardingContext';
-
-const PROJECT_KEY = ProjectKeysFixture()[0];
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 
 import {SdkDocumentation} from './sdkDocumentation';
+
+const PROJECT_KEY = ProjectKeysFixture()[0];
 
 function renderMockRequests({
   project,
@@ -29,21 +30,17 @@ function renderMockRequests({
   });
 
   MockApiClient.addMockResponse({
-    url: `/organizations/${orgSlug}/sdks/`,
+    url: `/projects/${orgSlug}/${project.slug}/keys/${PROJECT_KEY?.id}/`,
+    method: 'PUT',
   });
+
+  MockApiClient.addMockResponse({url: `/organizations/${orgSlug}/sdks/`});
 }
 
-describe('Renders SDK Documentation corretly based on platform id and language', function () {
-  it('Native QT', async function () {
-    const {organization, project} = initializeOrg({
-      projects: [
-        {
-          ...initializeOrg().project,
-          slug: 'native-qt',
-          platform: 'native-qt',
-        },
-      ],
-    });
+describe('Renders SDK Documentation corretly based on platform id and language', () => {
+  it('Native QT', async () => {
+    const organization = OrganizationFixture();
+    const project = ProjectFixture({slug: 'native-qt', platform: 'native-qt'});
 
     renderMockRequests({project, orgSlug: organization.slug});
 
@@ -57,12 +54,12 @@ describe('Renders SDK Documentation corretly based on platform id and language',
             language: 'native',
             link: 'https://docs.sentry.io/platforms/native/guides/qt/',
           }}
-          projectSlug={project.slug}
-          projectId={project.id}
+          project={project}
           organization={organization}
           activeProductSelection={[]}
         />
-      </OnboardingContextProvider>
+      </OnboardingContextProvider>,
+      {organization}
     );
 
     // Renders main headings
@@ -71,23 +68,9 @@ describe('Renders SDK Documentation corretly based on platform id and language',
     expect(screen.getByRole('heading', {name: 'Verify'})).toBeInTheDocument();
   });
 
-  it('JavaScript', async function () {
-    const {organization, project, router} = initializeOrg({
-      projects: [
-        {
-          ...initializeOrg().project,
-          slug: 'javascript',
-          platform: 'javascript',
-        },
-      ],
-      router: {
-        location: {
-          query: {
-            installationMode: 'manual',
-          },
-        },
-      },
-    });
+  it('JavaScript', async () => {
+    const organization = OrganizationFixture();
+    const project = ProjectFixture({slug: 'javascript', platform: 'javascript'});
 
     renderMockRequests({project, orgSlug: organization.slug});
 
@@ -101,14 +84,16 @@ describe('Renders SDK Documentation corretly based on platform id and language',
             language: 'javascript',
             link: 'https://docs.sentry.io/platforms/javascript/',
           }}
-          projectSlug={project.slug}
-          projectId={project.id}
+          project={project}
           organization={organization}
           activeProductSelection={[]}
         />
       </OnboardingContextProvider>,
       {
-        router,
+        organization,
+        initialRouterConfig: {
+          location: {pathname: '/', query: {installationMode: 'manual'}},
+        },
       }
     );
 
@@ -116,5 +101,55 @@ describe('Renders SDK Documentation corretly based on platform id and language',
     expect(await screen.findByRole('heading', {name: 'Install'})).toBeInTheDocument();
     expect(screen.getByRole('heading', {name: 'Configure SDK'})).toBeInTheDocument();
     expect(screen.getByRole('heading', {name: 'Verify'})).toBeInTheDocument();
+  });
+
+  it('shows a retryable Client Keys error when the keys request fails', async () => {
+    const organization = OrganizationFixture();
+    const project = ProjectFixture({slug: 'javascript', platform: 'javascript'});
+
+    renderMockRequests({project, orgSlug: organization.slug});
+    const keysRequest = MockApiClient.addMockResponse({
+      url: `/projects/${organization.slug}/${project.slug}/keys/`,
+      statusCode: 500,
+      body: {},
+    });
+
+    render(
+      <OnboardingContextProvider>
+        <SdkDocumentation
+          platform={{
+            id: 'javascript',
+            name: 'Browser JavaScript',
+            type: 'language',
+            language: 'javascript',
+            link: 'https://docs.sentry.io/platforms/javascript/',
+          }}
+          project={project}
+          organization={organization}
+          activeProductSelection={[]}
+        />
+      </OnboardingContextProvider>,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {pathname: '/', query: {installationMode: 'manual'}},
+        },
+      }
+    );
+
+    expect(
+      await screen.findByText(
+        'We encountered an issue while loading Client Keys for this getting started documentation.'
+      )
+    ).toBeInTheDocument();
+    expect(keysRequest).toHaveBeenCalledTimes(1);
+
+    MockApiClient.addMockResponse({
+      url: `/projects/${organization.slug}/${project.slug}/keys/`,
+      body: [PROJECT_KEY],
+    });
+    await userEvent.click(screen.getByRole('button', {name: 'Retry'}));
+
+    expect(await screen.findByRole('heading', {name: 'Install'})).toBeInTheDocument();
   });
 });

@@ -7,17 +7,13 @@ import {textWithMarkupMatcher} from 'sentry-test/utils';
 import {Csp} from 'sentry/components/events/interfaces/csp';
 import {EntryType} from 'sentry/types/event';
 
-describe('Csp report entry', function () {
-  it('display redacted data', async function () {
+describe('Csp report entry', () => {
+  it('display redacted data', async () => {
     const event = EventFixture({
       entries: [{type: EntryType.CSP, data: {effective_directive: ''}}],
       _meta: {
         entries: {
-          0: {
-            data: {
-              effective_directive: {'': {rem: [['organization:1', 'x']]}},
-            },
-          },
+          0: {data: {effective_directive: {'': {rem: [['organization:1', 'x']]}}}},
         },
       },
     });

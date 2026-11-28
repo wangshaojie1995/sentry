@@ -2,49 +2,118 @@ name: jest balancer
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 0 1,15 * *'
+    - cron: '0 0 * * 0'
+
+permissions:
+  contents: read
+
 jobs:
-  jest-balance:
-    # Buckle up, this may take a while
-    timeout-minutes: 60
-    # Make sure this matches the runner that runs frontend tests
+  jest-config:
+    name: Configure Jest
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jest_test_matrix: ${{ steps.jest_test_config.outputs.jest_test_matrix }}
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         name: Checkout sentry
-
-      - uses: actions/setup-node@1e60f620b9541d16bece96c5465dc8ee9832be0b # v4
-        id: setup-node
         with:
-          node-version-file: '.volta.json'
+          persist-credentials: false
 
-      - name: node_modules cache
-        uses: actions/cache@v4.2.0
-        id: nodemodulescache
-        with:
-          path: node_modules
-          key: ${{ runner.os }}-node-modules-${{ hashFiles('yarn.lock', 'api-docs/yarn.lock', '.volta.json') }}
+      - uses: $/.github/actions/setup-node-pnpm
 
-      - name: Install Javascript Dependencies
-        if: steps.nodemodulescache.outputs.cache-hit != 'true'
-        run: yarn install --frozen-lockfile
+      - name: Test workspace CI runner
+        run: node --test scripts/testCi.test.ts
 
-      - name: jest balancer
+      - name: Jest Test Config
+        id: jest_test_config
         env:
+          FRONTEND_ALL_FILES: ''
+        run: ./.github/workflows/scripts/jest-test-config.sh
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # 4.6.2
+        name: Upload jest test file list
+        with:
+          name: jest-test-files
+          path: jest-test-files.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+  jest-balance:
+    needs: jest-config
+    timeout-minutes: 60
+    # Make sure this matches the runner that runs frontend tests
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.jest-config.outputs.jest_test_matrix) }}
+    permissions:
+      contents: read
+      # dawidd6/action-download-artifact reads jest-balance.json from an earlier run
+      actions: read
+    steps:
+      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        name: Checkout sentry
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-node-pnpm
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        name: Download jest-test-files.json
+        with:
+          name: jest-test-files
+          path: .
+
+      - name: Download jest-balance.json
+        uses: dawidd6/action-download-artifact@ac66b43f0e6a346234dd65d4d0c8fbb31cb316e5 # v11
+        with:
+          workflow: 38531594 # jest-balancer.yml
+          workflow_conclusion: success
+          branch: master
+          name: jest-balance.json
+          name_is_regexp: false
+          path: tests/js/test-balancer/
+          search_artifacts: true
+          if_no_artifact_found: warn
+
+      - name: jest balancer (shard ${{ matrix.index }}/${{ matrix.total }})
+        continue-on-error: true
+        env:
+          SENTRY_DSN: ${{ secrets.SENTRY_JEST_DSN }}
+
+          CI_NODE_TOTAL: ${{ matrix.total }}
+          CI_NODE_INDEX: ${{ matrix.index }}
+
           GITHUB_PR_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GITHUB_PR_REF: ${{ github.event.pull_request.head.ref || github.ref }}
-        run: JEST_TEST_BALANCER=1 yarn test-ci
+        run: pnpm run test-ci --forceExit --testResultsProcessor ./tests/js/test-balancer/resultsProcessor.ts
 
-      - name: Create Pull Request
-        uses: peter-evans/create-pull-request@b4d51739f96fca8047ad065eccef63442d8e99f7 # v4.2.0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # 4.6.2
         with:
-          token: ${{ secrets.BUMP_SENTRY_TOKEN }}
-          add-paths: |
-            tests/js/test-balancer/jest-balance.json
-          commit-message: 'ci(jest): regenerate jest-balance.json'
-          branch: 'ci/jest/rebalance-tests'
-          delete-branch: true
-          base: master
-          title: 'ci(jest): regenerate jest-balance.json'
-          body: |
-            This PR was auto-generated - it updates the \`jest-balance.json\` file with new test run data from CI.
+          name: jest-balance-${{ matrix.index }}
+          path: .artifacts/jest-balance/*.json
+          include-hidden-files: true
+
+  combine-balance:
+    needs: jest-balance
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-node-pnpm
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          pattern: jest-balance-*
+
+      - name: Combine balance files
+        run: node tests/js/test-balancer/combine.ts artifacts
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # 4.6.2
+        with:
+          name: jest-balance.json
+          path: jest-balance.json

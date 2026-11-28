@@ -1,67 +1,59 @@
-import type {CSSProperties} from 'react';
 import styled from '@emotion/styled';
+import {IconChat} from '@sentry/icons/chat';
+import {IconFatal} from '@sentry/icons/fatal';
+import {IconPlay} from '@sentry/icons/play';
+import {parseAsString, useQueryState} from 'nuqs';
 
-import ActorAvatar from 'sentry/components/avatar/actorAvatar';
-import Checkbox from 'sentry/components/checkbox';
-import {Flex} from 'sentry/components/container/flex';
-import IssueTrackingSignals from 'sentry/components/feedback/list/issueTrackingSignals';
+import {ActorAvatar} from '@sentry/scraps/avatar';
+import {Container, Flex, Grid} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
-import InteractionStateLayer from 'sentry/components/interactionStateLayer';
-import Link from 'sentry/components/links/link';
-import TextOverflow from 'sentry/components/textOverflow';
-import TimeSince from 'sentry/components/timeSince';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconChat, IconCircleFill, IconFatal, IconImage, IconPlay} from 'sentry/icons';
+import {InteractionStateLayer} from 'sentry/components/interactionStateLayer';
+import {TextOverflow} from 'sentry/components/textOverflow';
+import {TimeSince} from 'sentry/components/timeSince';
+import {UnreadIndicator} from 'sentry/components/unreadIndicator';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Group} from 'sentry/types/group';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import type {FeedbackIssueListItem} from 'sentry/utils/feedback/types';
-import {decodeScalar} from 'sentry/utils/queryString';
-import useReplayCountForFeedbacks from 'sentry/utils/replayCount/useReplayCountForFeedbacks';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useLocationQuery from 'sentry/utils/url/useLocationQuery';
+import {feedbackHasLinkedError} from 'sentry/utils/feedback/hasLinkedError';
+import {type FeedbackIssueListItem} from 'sentry/utils/feedback/types';
+import {ListItemSelectCheckbox} from 'sentry/utils/list/listItemSelectCheckbox';
+import {useReplayCountForFeedbacks} from 'sentry/utils/replayCount/useReplayCountForFeedbacks';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {makeFeedbackPathname} from 'sentry/views/feedback/pathnames';
+
+import {IssueTrackingSignals} from './issueTrackingSignals';
 
 interface Props {
   feedbackItem: FeedbackIssueListItem;
-  isSelected: 'all-selected' | boolean;
-  onSelect: (isSelected: boolean) => void;
-  style?: CSSProperties;
+  onItemSelect: () => void;
 }
 
 function useIsSelectedFeedback({feedbackItem}: {feedbackItem: FeedbackIssueListItem}) {
-  const {feedbackSlug} = useLocationQuery({
-    fields: {feedbackSlug: decodeScalar},
-  });
+  const [feedbackSlug] = useQueryState('feedbackSlug', parseAsString.withDefault(''));
   const [, feedbackId] = feedbackSlug.split(':') ?? [];
   return feedbackId === feedbackItem.id;
 }
 
-export default function FeedbackListItem({
-  feedbackItem,
-  isSelected,
-  onSelect,
-  style,
-}: Props) {
+export function FeedbackListItem({feedbackItem, onItemSelect}: Props) {
   const organization = useOrganization();
   const isOpen = useIsSelectedFeedback({feedbackItem});
   const {feedbackHasReplay} = useReplayCountForFeedbacks();
   const hasReplayId = feedbackHasReplay(feedbackItem.id);
   const location = useLocation();
 
-  const isCrashReport = feedbackItem.metadata.source === 'crash_report_embed_form';
-  const isUserReportWithError = feedbackItem.metadata.source === 'user_report_envelope';
-  const hasAttachments = feedbackItem.latestEventHasAttachments;
+  const hasLinkedError = feedbackHasLinkedError(feedbackItem);
   const hasComments = feedbackItem.numComments > 0;
 
   return (
-    <CardSpacing style={style}>
+    <Container padding="xs xs 0 xs">
       <LinkedFeedbackCard
         data-selected={isOpen}
         to={{
-          pathname: normalizeUrl(`/organizations/${organization.slug}/feedback/`),
+          pathname: makeFeedbackPathname({path: '/', organization}),
           query: {
             ...location.query,
             referrer: 'feedback_list_page',
@@ -70,22 +62,20 @@ export default function FeedbackListItem({
         }}
         onClick={() => {
           trackAnalytics('feedback.list-item-selected', {organization});
+          onItemSelect();
         }}
       >
         <InteractionStateLayer />
 
         <Row
-          style={{gridArea: 'checkbox'}}
+          area="checkbox"
           onClick={e => {
             e.stopPropagation();
           }}
         >
-          <Checkbox
-            disabled={isSelected === 'all-selected'}
-            checked={isSelected !== false}
-            onChange={e => {
-              onSelect(e.target.checked);
-            }}
+          <ListItemSelectCheckbox
+            htmlPrefix="feedback-list-select"
+            value={feedbackItem.id}
           />
         </Row>
 
@@ -98,23 +88,22 @@ export default function FeedbackListItem({
         <StyledTimeSince date={feedbackItem.firstSeen} />
 
         {feedbackItem.hasSeen ? null : (
-          <DotRow style={{gridArea: 'unread'}}>
-            <IconCircleFill size="xs" color="purple400" />
-          </DotRow>
+          <Row area="unread" justify="center">
+            <UnreadIndicator />
+          </Row>
         )}
 
-        <PreviewRow
-          align="flex-start"
-          justify="flex-start"
-          style={{
-            gridArea: 'message',
-          }}
-        >
+        <PreviewRow align="start" justify="start" area="message">
           <StyledTextOverflow>{feedbackItem.metadata.message}</StyledTextOverflow>
         </PreviewRow>
 
-        <BottomGrid style={{gridArea: 'bottom'}}>
-          <Row justify="flex-start" gap={space(0.75)}>
+        <Grid
+          gap="md"
+          overflow="hidden"
+          columns="auto max-content"
+          style={{gridArea: 'bottom'}}
+        >
+          <Row justify="start" gap="sm">
             {feedbackItem.project ? (
               <StyledProjectBadge
                 disableLink
@@ -127,30 +116,24 @@ export default function FeedbackListItem({
             <ShortId>{feedbackItem.shortId}</ShortId>
           </Row>
 
-          <Row justify="flex-end" gap={space(1)}>
+          <Row justify="end" gap="md">
             <IssueTrackingSignals group={feedbackItem as unknown as Group} />
 
             {hasComments && (
               <Tooltip title={t('Has Activity')} containerDisplayMode="flex">
-                <IconChat color="gray500" size="sm" />
+                <IconChat variant="muted" size="xs" />
               </Tooltip>
             )}
 
-            {(isCrashReport || isUserReportWithError) && (
+            {hasLinkedError && (
               <Tooltip title={t('Linked Error')} containerDisplayMode="flex">
-                <IconFatal color="red400" size="xs" />
+                <IconFatal variant="danger" size="xs" />
               </Tooltip>
             )}
 
             {hasReplayId && (
               <Tooltip title={t('Linked Replay')} containerDisplayMode="flex">
-                <IconPlay size="xs" />
-              </Tooltip>
-            )}
-
-            {hasAttachments && (
-              <Tooltip title={t('Has Screenshot')} containerDisplayMode="flex">
-                <IconImage size="xs" />
+                <IconPlay size="xs" variant="muted" />
               </Tooltip>
             )}
 
@@ -162,27 +145,29 @@ export default function FeedbackListItem({
               />
             )}
           </Row>
-        </BottomGrid>
+        </Grid>
       </LinkedFeedbackCard>
-    </CardSpacing>
+    </Container>
   );
 }
 
 const LinkedFeedbackCard = styled(Link)`
   position: relative;
-  padding: ${space(1)} ${space(3)} ${space(1)} ${space(1.5)};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space['2xl']} ${p => p.theme.space.md}
+    ${p => p.theme.space.lg};
   border: 1px solid transparent;
-  border-radius: ${space(0.75)};
+  border-radius: ${p => p.theme.radius.md};
 
-  color: ${p => p.theme.textColor};
+  color: ${p => p.theme.tokens.content.primary};
   &:hover {
-    color: ${p => p.theme.textColor};
+    color: ${p => p.theme.tokens.content.primary};
   }
   &[data-selected='true'] {
-    background: ${p => p.theme.purple100};
-    border: 1px solid ${p => p.theme.purple200};
-    border-radius: ${space(0.75)};
-    color: ${p => p.theme.purple300};
+    background: ${p =>
+      p.theme.tokens.interactive.transparent.accent.selected.background.rest};
+    border: 1px solid ${p => p.theme.tokens.border.transparent.accent.muted};
+    border-radius: ${p => p.theme.radius.md};
+    color: ${p => p.theme.tokens.interactive.transparent.accent.content.primary};
   }
 
   display: grid;
@@ -192,21 +177,13 @@ const LinkedFeedbackCard = styled(Link)`
     'checkbox user time'
     'unread message message'
     '. bottom bottom';
-  gap: ${space(0.5)} ${space(1)};
+  gap: ${p => p.theme.space.xs} ${p => p.theme.space.md};
   place-items: stretch;
   align-items: center;
 `;
 
 const Row = styled(Flex)`
   place-items: center;
-`;
-
-const BottomGrid = styled('div')`
-  display: grid;
-  grid-template-columns: auto max-content;
-  gap: ${space(1)};
-
-  overflow: hidden;
 `;
 
 const StyledProjectBadge = styled(ProjectBadge)`
@@ -217,14 +194,8 @@ const StyledProjectBadge = styled(ProjectBadge)`
 
 const PreviewRow = styled(Row)`
   align-items: flex-start;
-  font-size: ${p => p.theme.fontSizeSmall};
-  padding-bottom: ${space(0.75)};
-`;
-
-const DotRow = styled(Row)`
-  height: 1.1em;
-  align-items: flex-start;
-  justify-content: center;
+  font-size: ${p => p.theme.font.size.sm};
+  padding-bottom: ${p => p.theme.space.sm};
 `;
 
 const StyledTextOverflow = styled(TextOverflow)`
@@ -233,25 +204,21 @@ const StyledTextOverflow = styled(TextOverflow)`
   -webkit-line-clamp: 1;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  line-height: ${p => p.theme.text.lineHeightBody};
+  line-height: ${p => p.theme.font.lineHeight.comfortable};
 `;
 
 const ContactRow = styled(TextOverflow)`
-  font-size: ${p => p.theme.fontSizeMedium};
+  font-size: ${p => p.theme.font.size.md};
   grid-area: 'user';
   font-weight: bold;
 `;
 
 const ShortId = styled(TextOverflow)`
-  font-size: ${p => p.theme.fontSizeSmall};
-  color: ${p => p.theme.gray300};
+  font-size: ${p => p.theme.font.size.sm};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const StyledTimeSince = styled(TimeSince)`
-  font-size: ${p => p.theme.fontSizeSmall};
+  font-size: ${p => p.theme.font.size.sm};
   grid-area: 'time';
-`;
-
-const CardSpacing = styled('div')`
-  padding: ${space(0.5)} ${space(0.5)} 0 ${space(0.5)};
 `;

@@ -1,7 +1,5 @@
 ---
-created: '2024-11-08T22:03:16.826883+00:00'
-creator: sentry
-source: tests/sentry/grouping/test_fingerprinting.py
+source: tests/sentry/grouping/test_fingerprinting.py::test_event_hash_variant
 ---
 config:
   rules:
@@ -15,8 +13,8 @@ config:
       - DatabaseUnavailable
     - - module
       - io.sentry.example.*
-    text: type:"DatabaseUnavailable" module:"io.sentry.example.*" -> "database-unavailable{{
-      transaction }}" title="DatabaseUnavailable ({{ transaction }})"
+    text: type:"DatabaseUnavailable" module:"io.sentry.example.*" -> "database-unavailable",
+      "{{ transaction }}" title="DatabaseUnavailable ({{ transaction }})"
   version: 1
 fingerprint:
 - database-unavailable
@@ -26,11 +24,17 @@ variants:
   app:
     component:
       contributes: false
-      hint: custom fingerprint takes precedence
+      hint: ignored because custom server fingerprint takes precedence
+    contributes: false
+    hint: ignored because custom server fingerprint takes precedence
+    key: app_exception_message
     type: component
-  custom_fingerprint:
-    matched_rule: type:"DatabaseUnavailable" module:"io.sentry.example.*" -> "database-unavailable{{
-      transaction }}" title="DatabaseUnavailable ({{ transaction }})"
+  custom_server_fingerprint:
+    contributes: true
+    hint: null
+    key: custom_server_fingerprint
+    matched_rule: type:"DatabaseUnavailable" module:"io.sentry.example.*" -> "database-unavailable",
+      "{{ transaction }}" title="DatabaseUnavailable ({{ transaction }})"
     type: custom_fingerprint
     values:
     - database-unavailable
@@ -38,5 +42,8 @@ variants:
   system:
     component:
       contributes: false
-      hint: custom fingerprint takes precedence
+      hint: ignored because custom server fingerprint takes precedence
+    contributes: false
+    hint: ignored because custom server fingerprint takes precedence
+    key: system_exception_message
     type: component

@@ -1,30 +1,27 @@
 import {useRef} from 'react';
-import {css} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconArrow} from '@sentry/icons/arrow';
 
-import {Flex} from 'sentry/components/container/flex';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import FeedbackActions from 'sentry/components/feedback/feedbackItem/feedbackActions';
-import FeedbackShortId from 'sentry/components/feedback/feedbackItem/feedbackShortId';
-import IssueTrackingSection from 'sentry/components/feedback/feedbackItem/issueTrackingSection';
-import {space} from 'sentry/styles/space';
+import {Button} from '@sentry/scraps/button';
+import {Container, Flex} from '@sentry/scraps/layout';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {ExternalIssueList} from 'sentry/components/group/externalIssuesList';
+import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
 import type {FeedbackIssue} from 'sentry/utils/feedback/types';
 import {useDimensions} from 'sentry/utils/useDimensions';
 
+import {FeedbackActions} from './feedbackActions';
+import {FeedbackShortId} from './feedbackShortId';
+import {FeedbackViewers} from './feedbackViewers';
+
 interface Props {
   eventData: Event | undefined;
   feedbackItem: FeedbackIssue;
+  onBackToList?: () => void;
 }
-
-const fixIssueLinkSpacing = css`
-  gap: ${space(1)} ${space(2)};
-
-  & > span > div {
-    margin-bottom: 0;
-  }
-`;
 
 type Dimensions = ReturnType<typeof useDimensions>;
 function dimensionsToSize({width}: Dimensions) {
@@ -37,14 +34,27 @@ function dimensionsToSize({width}: Dimensions) {
   return 'large';
 }
 
-export default function FeedbackItemHeader({eventData, feedbackItem}: Props) {
+export function FeedbackItemHeader({eventData, feedbackItem, onBackToList}: Props) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const dimensions = useDimensions({elementRef: wrapperRef});
 
   return (
     <VerticalSpacing ref={wrapperRef}>
-      <Flex wrap="wrap" flex="1 1 auto" gap={space(1)} justify="space-between">
-        <FeedbackShortId feedbackItem={feedbackItem} />
+      <Flex wrap="wrap" flex="1 1 auto" gap="md" justify="between">
+        <Flex gap="md" align="center">
+          {onBackToList && (
+            <Container display={{zero: 'block', '3xl': 'none'}}>
+              <Button
+                variant="primary"
+                icon={<IconArrow direction="left" size="xs" />}
+                onClick={onBackToList}
+                size="zero"
+                aria-label={t('Back to list')}
+              />
+            </Container>
+          )}
+          <FeedbackShortId feedbackItem={feedbackItem} />
+        </Flex>
         <FeedbackActions
           eventData={eventData}
           feedbackItem={feedbackItem}
@@ -54,15 +64,24 @@ export default function FeedbackItemHeader({eventData, feedbackItem}: Props) {
       </Flex>
 
       {eventData && feedbackItem.project ? (
-        <Flex wrap="wrap" justify="flex-start" css={fixIssueLinkSpacing}>
-          <ErrorBoundary mini>
-            <IssueTrackingSection
-              group={feedbackItem as unknown as Group}
-              project={feedbackItem.project}
-              event={eventData}
-            />
-          </ErrorBoundary>
-        </Flex>
+        <ErrorBoundary mini>
+          <Flex wrap="wrap" justify="between" align="center" gap="md">
+            <Flex direction="row" gap="md" flex="1 1 auto">
+              <ExternalIssueList
+                group={feedbackItem as unknown as Group}
+                event={eventData}
+              />
+            </Flex>
+            {feedbackItem.seenBy.length ? (
+              <Flex justify="end">
+                <Flex gap="md" align="center">
+                  <SeenBy>{t('Seen by')}</SeenBy>
+                  <FeedbackViewers feedbackItem={feedbackItem} />
+                </Flex>
+              </Flex>
+            ) : null}
+          </Flex>
+        </ErrorBoundary>
       ) : null}
     </VerticalSpacing>
   );
@@ -71,7 +90,12 @@ export default function FeedbackItemHeader({eventData, feedbackItem}: Props) {
 const VerticalSpacing = styled('div')`
   display: flex;
   flex-direction: column;
-  gap: ${space(1)};
-  padding: ${space(1)} ${space(2)};
-  border-bottom: 1px solid ${p => p.theme.innerBorder};
+  gap: ${p => p.theme.space.md};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space.xl};
+  border-bottom: 1px solid ${p => p.theme.tokens.border.secondary};
+`;
+
+const SeenBy = styled('span')`
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;

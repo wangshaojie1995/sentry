@@ -1,9 +1,8 @@
-from typing import Any
-
 from sentry.sentry_apps.services.app_request.model import RpcSentryAppRequest
+from sentry.utils.sentry_apps.request_buffer import SentryAppRequest
 
 
-def serialize_rpc_sentry_app_request(request: dict[str, Any]) -> RpcSentryAppRequest:
+def serialize_rpc_sentry_app_request(request: SentryAppRequest) -> RpcSentryAppRequest:
     return RpcSentryAppRequest(
         date=request.get("date"),
         response_code=request.get("response_code"),
@@ -15,4 +14,8 @@ def serialize_rpc_sentry_app_request(request: dict[str, Any]) -> RpcSentryAppReq
         request_body=request.get("request_body"),
         request_headers=request.get("request_headers"),
         response_body=request.get("response_body"),
+        request_id=request.get("request_id"),
+        subject_id=request.get("subject_id"),
+        subject_type=request.get("subject_type"),
+        duration_ms=request.get("duration_ms"),
     )

@@ -1,11 +1,24 @@
-import {Fragment, useCallback, useState} from 'react';
+import {Fragment, useCallback, useMemo, useState} from 'react';
 import {createPortal} from 'react-dom';
 
-import {CodeSnippet} from 'sentry/components/codeSnippet';
-import {AuthTokenGenerator} from 'sentry/components/onboarding/gettingStartedDoc/authTokenGenerator';
+import {CodeBlock} from '@sentry/scraps/codeBlock';
 
-interface OnboardingCodeSnippetProps
-  extends Omit<React.ComponentProps<typeof CodeSnippet>, 'onAfterHighlight'> {}
+import {PACKAGE_LOADING_PLACEHOLDER} from 'sentry/utils/gettingStartedDocs/getPackageVersion';
+import {useFormattedCode} from 'sentry/utils/useFormattedCode';
+
+import {AuthTokenGenerator} from './authTokenGenerator';
+import {useRegisteredTabSelection} from './selectedCodeTabContext';
+
+interface OnboardingCodeSnippetProps extends Omit<
+  React.ComponentProps<typeof CodeBlock>,
+  'onAfterHighlight'
+> {}
+
+const JAVASCRIPT_FORMAT_OPTIONS = {
+  indent_size: 2,
+  e4x: true,
+  brace_style: 'preserve-inline',
+} as const;
 
 /**
  * Replaces tokens in a DOM element with a span element.
@@ -20,24 +33,81 @@ export function replaceTokensWithSpan(element: HTMLElement) {
   );
 
   return Array.from<HTMLSpanElement>(
-    element.querySelectorAll(`[data-token="___ORG_AUTH_TOKEN___"]`)
+    element.querySelectorAll('[data-token="___ORG_AUTH_TOKEN___"]')
   );
 }
 
 /**
  * Code snippet component that replaces `___ORG_AUTH_TOKEN___` inside snippets with AuthTokenGenerator.
  */
-export function OnboardingCodeSnippet(props: OnboardingCodeSnippetProps) {
+export function OnboardingCodeSnippet({
+  children,
+  language,
+  ...props
+}: OnboardingCodeSnippetProps) {
   const [authTokenNodes, setAuthTokenNodes] = useState<HTMLSpanElement[]>([]);
 
   const handleAfterHighlight = useCallback((element: HTMLElement) => {
     setAuthTokenNodes(replaceTokensWithSpan(element));
   }, []);
 
+  const partialLoading = useMemo(
+    () => children.includes(PACKAGE_LOADING_PLACEHOLDER),
+    [children]
+  );
+
+  const {formattedCode} = useFormattedCode({
+    code: children,
+    language: language === 'javascript' ? 'javascript' : null,
+    options: JAVASCRIPT_FORMAT_OPTIONS,
+  });
+
   return (
     <Fragment>
-      <CodeSnippet {...props} onAfterHighlight={handleAfterHighlight} />
+      <CodeBlock
+        dark
+        language={language}
+        hideCopyButton={partialLoading}
+        disableUserSelection={partialLoading}
+        {...props}
+        onAfterHighlight={handleAfterHighlight}
+      >
+        {formattedCode}
+      </CodeBlock>
       {authTokenNodes.map(node => createPortal(<AuthTokenGenerator />, node))}
     </Fragment>
+  );
+}
+
+export interface CodeSnippetTab {
+  code: string;
+  label: string;
+  language: string;
+  value: string;
+  filename?: string;
+}
+
+interface TabbedCodeSnippetProps {
+  /**
+   * An array of tabs to be displayed
+   */
+  tabs: CodeSnippetTab[];
+}
+
+export function TabbedCodeSnippet({tabs}: TabbedCodeSnippetProps) {
+  const [selectedTabValue, setSelectedTabValue] = useRegisteredTabSelection(tabs);
+  const resolvedTab = tabs.find(tab => tab.value === selectedTabValue) ?? tabs[0]!;
+  const {code, language, filename} = resolvedTab;
+
+  return (
+    <OnboardingCodeSnippet
+      language={language}
+      tabs={tabs}
+      selectedTab={selectedTabValue}
+      onTabClick={setSelectedTabValue}
+      filename={filename}
+    >
+      {code}
+    </OnboardingCodeSnippet>
   );
 }

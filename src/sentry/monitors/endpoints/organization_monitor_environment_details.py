@@ -6,7 +6,7 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.apidocs.constants import (
     RESPONSE_ACCEPTED,
     RESPONSE_BAD_REQUEST,
@@ -15,13 +15,16 @@ from sentry.apidocs.constants import (
     RESPONSE_UNAUTHORIZED,
 )
 from sentry.apidocs.parameters import GlobalParams, MonitorParams
+from sentry.models.organization import Organization
+from sentry.models.project import Project
+from sentry.monitors.models import Monitor, MonitorEnvironment
 from sentry.monitors.serializers import MonitorSerializer
 
 from .base import MonitorEndpoint
 from .base_monitor_environment_details import MonitorEnvironmentDetailsMixin
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Crons"])
 class OrganizationMonitorEnvironmentDetailsEndpoint(
     MonitorEndpoint, MonitorEnvironmentDetailsMixin
@@ -48,7 +51,12 @@ class OrganizationMonitorEnvironmentDetailsEndpoint(
         },
     )
     def put(
-        self, request: Request, organization, project, monitor, monitor_environment
+        self,
+        request: Request,
+        organization: Organization,
+        project: Project,
+        monitor: Monitor,
+        monitor_environment: MonitorEnvironment,
     ) -> Response:
         """
         Update a monitor environment.
@@ -70,6 +78,11 @@ class OrganizationMonitorEnvironmentDetailsEndpoint(
         },
     )
     def delete(
-        self, request: Request, organization, project, monitor, monitor_environment
+        self,
+        request: Request,
+        organization: Organization,
+        project: Project,
+        monitor: Monitor,
+        monitor_environment: MonitorEnvironment,
     ) -> Response:
         return self.delete_monitor_environment(request, project, monitor, monitor_environment)

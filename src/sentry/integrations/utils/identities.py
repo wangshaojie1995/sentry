@@ -35,14 +35,14 @@ def get_identity_or_404(
         _logger.info("provider is not part of supported external providers", extra=logger_metadata)
         raise Http404
 
-    integration = Integration.objects.filter(id=integration_id).first()
+    integration = Integration.objects.get_or_none(id=integration_id)
     if integration is None:
         _logger.info("failed to find an integration", extra=logger_metadata)
         raise Http404
 
     idp = IdentityProvider.objects.filter(
-        external_id=integration.external_id, type=EXTERNAL_PROVIDERS[provider]
-    ).first()
+        external_id=integration.external_id, type=integration.provider
+    ).first()  # noqa: S035
     logger_metadata["external_id"] = integration.external_id
     if idp is None:
         _logger.info("failed to find an identity provider", extra=logger_metadata)
@@ -65,6 +65,9 @@ def get_identity_or_404(
     selected_organization_id = (
         organization_id if organization_id is not None else valid_organization_ids[0]
     )
+    if selected_organization_id not in valid_organization_ids:
+        raise Http404
+
     context = organization_service.get_organization_by_id(
         id=selected_organization_id,
         user_id=user.id,

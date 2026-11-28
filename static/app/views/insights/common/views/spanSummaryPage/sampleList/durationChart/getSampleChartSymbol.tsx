@@ -1,31 +1,20 @@
 import type {Theme} from '@emotion/react';
 
-import {isNearAverage as areAlmostEqual} from 'sentry/views/insights/common/components/samplesTable/common';
-import {
-  crossIconPath,
-  downwardPlayIconPath,
-  upwardPlayIconPath,
-} from 'sentry/views/insights/common/views/spanSummaryPage/sampleList/durationChart/symbol';
+import {areNumbersAlmostEqual} from 'sentry/utils/number/areNumbersAlmostEqual';
+import {NEAR_AVERAGE_THRESHOLD_PERCENTAGE} from 'sentry/views/insights/settings';
+
+import {crossIconPath, downwardPlayIconPath, upwardPlayIconPath} from './symbol';
 
 export function getSampleChartSymbol(
   value: number,
   baseline: number,
   theme: Theme
 ): {color: string; symbol: string} {
-  if (areAlmostEqual(value, baseline)) {
-    return {
-      symbol: crossIconPath,
-      color: theme.gray500,
-    };
+  if (areNumbersAlmostEqual(value, baseline, NEAR_AVERAGE_THRESHOLD_PERCENTAGE)) {
+    return {symbol: crossIconPath, color: theme.colors.gray800};
   }
 
   return value > baseline
-    ? {
-        symbol: upwardPlayIconPath,
-        color: theme.red300,
-      }
-    : {
-        symbol: downwardPlayIconPath,
-        color: theme.green300,
-      };
+    ? {symbol: upwardPlayIconPath, color: theme.colors.red400}
+    : {symbol: downwardPlayIconPath, color: theme.colors.green400};
 }

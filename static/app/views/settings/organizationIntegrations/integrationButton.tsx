@@ -1,29 +1,39 @@
 import {useContext} from 'react';
+import {IconOpen} from '@sentry/icons/open';
 
-import {LinkButton} from 'sentry/components/button';
-import {IconOpen} from 'sentry/icons';
+import {LinkButton} from '@sentry/scraps/button';
+
 import type {Integration} from 'sentry/types/integrations';
-import useOrganization from 'sentry/utils/useOrganization';
-import {AddIntegrationButton} from 'sentry/views/settings/organizationIntegrations/addIntegrationButton';
-import {IntegrationContext} from 'sentry/views/settings/organizationIntegrations/integrationContext';
-import RequestIntegrationButton from 'sentry/views/settings/organizationIntegrations/integrationRequest/RequestIntegrationButton';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {RequestIntegrationButton} from './integrationRequest/RequestIntegrationButton';
+import {AddIntegrationButton} from './addIntegrationButton';
+import {DirectEnableButton} from './directEnableButton';
+import {IntegrationContext} from './integrationContext';
 
 type Props = {
-  buttonProps: ButtonProps;
+  /**
+   * This could accept most props from AddIntegrationButton, but we are
+   * selectively picking the ones that we are actively using
+   */
+  buttonProps: Pick<
+    React.ComponentProps<typeof AddIntegrationButton>,
+    | 'size'
+    | 'variant'
+    | 'disabled'
+    | 'style'
+    | 'data-test-id'
+    | 'icon'
+    | 'buttonText'
+    | 'aria-label'
+  >;
   onAddIntegration: (integration: Integration) => void;
   onExternalClick: () => void;
   userHasAccess: boolean;
   externalInstallText?: string;
 };
 
-type ButtonProps = {
-  disabled?: any;
-  priority?: any;
-  size?: any;
-  style?: any;
-} | null;
-
-function IntegrationButton({
+export function IntegrationButton({
   userHasAccess,
   onAddIntegration,
   onExternalClick,
@@ -31,8 +41,14 @@ function IntegrationButton({
   buttonProps,
 }: Props) {
   const organization = useOrganization();
-  const {provider, type, installStatus, analyticsParams, modalParams} =
-    useContext(IntegrationContext) ?? {};
+  const {
+    provider,
+    type,
+    installStatus,
+    analyticsParams,
+    suppressSuccessMessage,
+    modalParams,
+  } = useContext(IntegrationContext) ?? {};
   if (!provider || !type) {
     return null;
   }
@@ -43,6 +59,15 @@ function IntegrationButton({
       <RequestIntegrationButton name={provider.name} slug={provider.slug} type={type} />
     );
   }
+  if (metadata.aspects.directEnable) {
+    return provider.canAdd ? (
+      <DirectEnableButton
+        providerSlug={provider.slug}
+        buttonProps={buttonProps}
+        userHasAccess={userHasAccess}
+      />
+    ) : null;
+  }
   if (provider.canAdd) {
     return (
       <AddIntegrationButton
@@ -50,9 +75,10 @@ function IntegrationButton({
         onAddIntegration={onAddIntegration}
         installStatus={installStatus}
         analyticsParams={analyticsParams}
+        suppressSuccessMessage={suppressSuccessMessage}
         modalParams={modalParams}
-        organization={organization}
         {...buttonProps}
+        organization={organization}
       />
     );
   }
@@ -73,5 +99,3 @@ function IntegrationButton({
   }
   return null;
 }
-
-export default IntegrationButton;

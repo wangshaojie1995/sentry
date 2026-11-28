@@ -5,15 +5,16 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
 
-import orjson
 from rest_framework import status
 from rest_framework.request import Request
 from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import Endpoint, region_silo_endpoint
+from sentry.api.base import Endpoint, cell_silo_endpoint
+from sentry.constants import ObjectStatus
 from sentry.integrations.messaging.message_builder import format_actor_options_slack
+from sentry.integrations.services.integration import integration_service
 from sentry.integrations.slack.requests.base import SlackRequestError
 from sentry.integrations.slack.requests.options_load import SlackOptionsLoadRequest
 from sentry.models.group import Group
@@ -26,9 +27,9 @@ class OptionGroup(TypedDict):
     options: Sequence[Mapping[str, Any]]
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class SlackOptionsLoadEndpoint(Endpoint):
-    owner = ApiOwner.ECOSYSTEM
+    owner = ApiOwner.MESSAGING_INTEGRATIONS
     publish_status = {
         "POST": ApiPublishStatus.PRIVATE,
     }
@@ -36,10 +37,9 @@ class SlackOptionsLoadEndpoint(Endpoint):
     permission_classes = ()
     slack_request_class = SlackOptionsLoadRequest
 
-    def is_substring(self, string, substring):
+    def is_substring(self, string: str, substring: str) -> bool:
         # in case either have special characters, we want to preserve the strings
         # as is, so we escape both before applying re.match
-        string = re.escape(string)
         substring = re.escape(substring)
         return bool(re.match(substring, string, re.I))
 
@@ -97,15 +97,22 @@ class SlackOptionsLoadEndpoint(Endpoint):
         group = (
             Group.objects.select_related("project__organization")
             .filter(id=slack_request.group_id)
-            .first()
+            .get_or_none()
         )
 
+        if group and not integration_service.get_organization_integrations(
+            organization_id=group.project.organization_id,
+            integration_id=slack_request.integration.id,
+            status=ObjectStatus.ACTIVE,
+            limit=1,
+        ):
+            group = None
+
         if not group:
-            _logger.error(
+            _logger.warning(
                 "slack.options_load.request-error",
                 extra={
                     "group_id": slack_request.group_id,
-                    "request_data": orjson.dumps(slack_request.data).decode(),
                 },
             )
             return self.respond(status=status.HTTP_400_BAD_REQUEST)

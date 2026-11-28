@@ -1,37 +1,36 @@
 import {useCallback, useEffect, useMemo, useState} from 'react';
+import {css} from '@emotion/react';
 import styled from '@emotion/styled';
-import {Observer} from 'mobx-react';
+import {Observer} from 'mobx-react-lite';
 
-import type {ButtonProps} from 'sentry/components/button';
-import {Button} from 'sentry/components/button';
-import FormContext from 'sentry/components/forms/formContext';
-import type {FormOptions} from 'sentry/components/forms/model';
-import FormModel, {fieldIsRequiredMessage} from 'sentry/components/forms/model';
-import type {Data, OnSubmitCallback} from 'sentry/components/forms/types';
-import Panel from 'sentry/components/panels/panel';
+import type {ButtonProps} from '@sentry/scraps/button';
+import {Button} from '@sentry/scraps/button';
+
+import {Panel} from 'sentry/components/panels/panel';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {isRenderFunc} from 'sentry/utils/isRenderFunc';
 
-type RenderProps = {
-  model: FormModel;
-};
+import {FormContext} from './formContext';
+import type {FormOptions} from './model';
+import {fieldIsRequiredMessage, FormModel} from './model';
+import type {Data, OnSubmitCallback} from './types';
+
+type RenderProps = {model: FormModel};
 
 type RenderFunc = (props: RenderProps) => React.ReactNode;
 
-export interface FormProps
-  extends Pick<
-    FormOptions,
-    | 'allowUndo'
-    | 'resetOnError'
-    | 'saveOnBlur'
-    | 'apiEndpoint'
-    | 'apiMethod'
-    | 'onFieldChange'
-    | 'onSubmitError'
-    | 'onSubmitSuccess'
-  > {
-  additionalFieldProps?: {[key: string]: any};
+export interface FormProps extends Pick<
+  FormOptions,
+  | 'allowUndo'
+  | 'resetOnError'
+  | 'saveOnBlur'
+  | 'apiEndpoint'
+  | 'apiMethod'
+  | 'onFieldChange'
+  | 'onSubmitError'
+  | 'onSubmitSuccess'
+  | 'mapFormErrors'
+> {
+  additionalFieldProps?: Record<string, any>;
   cancelLabel?: string;
   children?: React.ReactNode | RenderFunc;
   className?: string;
@@ -77,16 +76,16 @@ export interface FormProps
    */
   submitDisabled?: boolean;
   submitLabel?: string;
-  submitPriority?: ButtonProps['priority'];
+  submitVariant?: ButtonProps['variant'];
 }
 
-function getSubmitButtonTitle(form: FormModel) {
+export function getSubmitButtonTitle(form: FormModel) {
   if (form.isFormIncomplete) {
     return t('Required fields must be filled out');
   }
 
   if (!form.isError) {
-    return undefined;
+    return;
   }
 
   const errors = form.getErrors();
@@ -109,7 +108,7 @@ function getSubmitButtonTitle(form: FormModel) {
   return t('Fields must contain valid inputs');
 }
 
-function Form({
+export function Form({
   'data-test-id': dataTestId,
   allowUndo,
   apiEndpoint,
@@ -122,6 +121,7 @@ function Form({
   footerStyle,
   hideFooter,
   initialData,
+  mapFormErrors,
   model,
   onCancel,
   onFieldChange,
@@ -136,7 +136,7 @@ function Form({
   skipPreventDefault,
   submitDisabled,
   submitLabel,
-  submitPriority,
+  submitVariant,
 }: FormProps) {
   const [formModel] = useState(() => {
     const resolvedModel = model ?? new FormModel();
@@ -159,6 +159,7 @@ function Form({
       saveOnBlur,
       apiEndpoint,
       apiMethod,
+      mapFormErrors,
     });
 
     return resolvedModel;
@@ -195,50 +196,34 @@ function Form({
     [formModel, onSubmitError]
   );
 
-  const handleSubmit = useCallback(
-    (e: any) => {
-      if (!skipPreventDefault) {
-        e.preventDefault();
-      }
-      if (formModel.isSaving) {
-        return;
-      }
+  const handleSubmit = (e: any) => {
+    if (!skipPreventDefault) {
+      e.preventDefault();
+    }
+    if (formModel.isSaving) {
+      return;
+    }
 
-      onPreSubmit?.();
+    onPreSubmit?.();
 
-      onSubmit?.(
-        formModel.getData(),
-        handleSubmitSuccess,
-        handleSubmitError,
-        e,
-        formModel
-      );
+    onSubmit?.(formModel.getData(), handleSubmitSuccess, handleSubmitError, e, formModel);
 
-      if (!onSubmit) {
-        formModel.saveForm();
-      }
-    },
-    [
-      formModel,
-      handleSubmitError,
-      handleSubmitSuccess,
-      onPreSubmit,
-      onSubmit,
-      skipPreventDefault,
-    ]
-  );
+    if (!onSubmit) {
+      formModel.saveForm();
+    }
+  };
 
-  const shouldShowFooter = typeof hideFooter !== 'undefined' ? !hideFooter : !saveOnBlur;
+  const shouldShowFooter = hideFooter === undefined ? !saveOnBlur : !hideFooter;
 
   return (
-    <FormContext.Provider value={contextData}>
+    <FormContext value={contextData}>
       <form
         onSubmit={handleSubmit}
         className={className ?? 'form-stacked'}
         data-test-id={dataTestId}
       >
         <div>
-          {isRenderFunc<RenderFunc>(children) ? children({model: formModel}) : children}
+          {typeof children === 'function' ? children({model: formModel}) : children}
         </div>
 
         {shouldShowFooter && (
@@ -266,9 +251,9 @@ function Form({
               <Observer>
                 {() => (
                   <Button
-                    title={getSubmitButtonTitle(formModel)}
+                    tooltipProps={{title: getSubmitButtonTitle(formModel)}}
                     data-test-id="form-submit"
-                    priority={submitPriority ?? 'primary'}
+                    variant={submitVariant ?? 'primary'}
                     disabled={
                       formModel.isFormIncomplete ||
                       formModel.isError ||
@@ -286,44 +271,42 @@ function Form({
           </StyledFooter>
         )}
       </form>
-    </FormContext.Provider>
+    </FormContext>
   );
 }
-
-export default Form;
 
 const StyledFooter = styled('div')<{saveOnBlur?: boolean}>`
   display: flex;
   justify-content: flex-end;
   margin-top: 25px;
-  border-top: 1px solid ${p => p.theme.innerBorder};
+  border-top: 1px solid ${p => p.theme.tokens.border.secondary};
   background: none;
   padding: 16px 0 0;
   margin-bottom: 16px;
 
   ${p =>
     !p.saveOnBlur &&
-    `
-  ${Panel} & {
-    margin-top: 0;
-    padding-right: ${space(2)}
-  }
+    css`
+      ${Panel} & {
+        margin-top: 0;
+        padding-right: ${p.theme.space.xl};
+      }
 
-  /* Better padding with form inside of a modal */
-  [role='document'] & {
-    padding-right: 30px;
-    margin-left: -30px;
-    margin-right: -30px;
-    margin-bottom: -30px;
-    margin-top: 16px;
-    padding-bottom: 16px;
-  }
-  `};
+      /* Better padding with form inside of a modal */
+      [role='document'] & {
+        padding-right: 30px;
+        margin-left: -30px;
+        margin-right: -30px;
+        margin-bottom: -30px;
+        margin-top: 16px;
+        padding-bottom: 16px;
+      }
+    `}
 `;
 
 const DefaultButtons = styled('div')`
   display: grid;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   grid-auto-flow: column;
   justify-content: flex-end;
   flex: 1;

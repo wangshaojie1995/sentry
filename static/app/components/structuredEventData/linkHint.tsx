@@ -1,35 +1,42 @@
 import styled from '@emotion/styled';
+import {IconOpen} from '@sentry/icons/open';
+
+import {ExternalLink} from '@sentry/scraps/link';
 
 import {openNavigateToExternalLinkModal} from 'sentry/actionCreators/modal';
-import ExternalLink from 'sentry/components/links/externalLink';
-import {IconOpen} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import {defined} from 'sentry/utils';
-import {isUrl} from 'sentry/utils/string/isUrl';
+import {defined} from 'sentry/utils/defined';
+import {isValidUrl} from 'sentry/utils/string/isValidUrl';
 
 interface Props {
   value: string;
   meta?: Record<any, any>;
 }
 
-export default function LinkHint({meta, value}: Props) {
-  if (!isUrl(value) || defined(meta)) {
+export function LinkHint({meta, value}: Props) {
+  if (!isValidUrl(value) || defined(meta)) {
     return null;
   }
 
   return (
-    <ExternalLink
+    <StyledExternalLink
       onClick={e => {
         e.preventDefault();
         openNavigateToExternalLinkModal({linkText: value});
       }}
       role="link"
-      className="external-icon"
     >
       <StyledIconOpen size="xs" aria-label={t('Open link')} />
-    </ExternalLink>
+    </StyledExternalLink>
   );
 }
+
+const StyledExternalLink = styled(ExternalLink)`
+  margin: 0 ${p => p.theme.space.xs};
+  font-size: ${p => p.theme.font.size.xs};
+  line-height: 1;
+  vertical-align: middle;
+`;
 
 const StyledIconOpen = styled(IconOpen)`
   position: relative;

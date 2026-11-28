@@ -1,4 +1,4 @@
-import * as qs from 'query-string';
+import * as qs from 'sentry/utils/url/qs';
 
 const trackableParams = [/^GCLID$/, /^promo_name$/, /^utm_.+$/];
 const trackableParamsRegExp = new RegExp(
@@ -13,14 +13,14 @@ const toFirstTouchKey = (utm: string) => `ft_${utm}__c`;
 const toLastTouchKey = (utm: string) => `lt_${utm}__c`;
 
 type UTMState = {
-  data: {[key: string]: string};
-  touches: {[key: string]: string};
-  trackableQuery: {[key: string]: string};
+  data: Record<string, string>;
+  touches: Record<string, string>;
+  trackableQuery: Record<string, string>;
 };
 
 export function getUTMState(): UTMState {
   const query = qs.parse(window.location.search);
-  const trackableQuery: {[key: string]: string} = Object.keys(query).reduce((a, k) => {
+  const trackableQuery: Record<string, string> = Object.keys(query).reduce((a, k) => {
     return trackableParamsRegExp.test(k) && !!query[k] ? {...a, [k]: query[k]} : a;
   }, {});
 
@@ -32,7 +32,7 @@ export function getUTMState(): UTMState {
   }, {});
 
   // Add the saved touch data to the form payload
-  let touches: {[key: string]: string} = {};
+  let touches: Record<string, string> = {};
   try {
     const saved = localStorage.getItem(lsKey);
     if (saved) {
@@ -45,52 +45,24 @@ export function getUTMState(): UTMState {
     ...extraData,
     ...Object.keys(trackableQuery)
       .filter(isUTM)
-      .reduce(
-        (a, utm) => {
-          // Send the first touch as the saved first touch or this one.
-          const ftk = toFirstTouchKey(utm);
-          const firstTouch = touches[ftk] || trackableQuery[utm];
+      .reduce<Record<string, string>>((a, utm) => {
+        // Send the first touch as the saved first touch or this one.
+        const ftk = toFirstTouchKey(utm);
+        const firstTouch = touches[ftk] || trackableQuery[utm];
 
-          if (!firstTouch) {
-            return a;
-          }
-
-          a[ftk] = firstTouch;
-
-          // If a last touch is safed, send it.
-          const ltk = toLastTouchKey(utm);
-          if (touches[ltk]) {
-            a[ltk] = touches[ltk];
-          }
+        if (!firstTouch) {
           return a;
-        },
-        {} as {[key: string]: string}
-      ),
-  };
-  return {
-    data: extraData,
-    trackableQuery,
-    touches,
-  };
-}
+        }
 
-export function updateTouches(state: UTMState) {
-  // Update our list of touches if the form was successful.
-  const newTouches = Object.keys(state.trackableQuery)
-    .filter(isUTM)
-    .reduce((a, utm) => {
-      const ftk = toFirstTouchKey(utm);
-      const ltk = toLastTouchKey(utm);
-      const value = state.trackableQuery[utm];
-      return value
-        ? {
-            ...a,
-            // First touch is either what we already stored or the current value
-            [ftk]: state.touches[ftk] || value,
-            // Last touch is the current value
-            [ltk]: value,
-          }
-        : a;
-    }, {});
-  localStorage.setItem(lsKey, JSON.stringify(newTouches));
+        a[ftk] = firstTouch;
+
+        // If a last touch is safed, send it.
+        const ltk = toLastTouchKey(utm);
+        if (touches[ltk]) {
+          a[ltk] = touches[ltk];
+        }
+        return a;
+      }, {}),
+  };
+  return {data: extraData, trackableQuery, touches};
 }

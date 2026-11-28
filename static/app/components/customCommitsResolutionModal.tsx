@@ -1,23 +1,45 @@
-import {useState} from 'react';
-import {css} from '@emotion/react';
+import {queryOptions} from '@tanstack/react-query';
+import {z} from 'zod';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
-import SelectAsyncField from 'sentry/components/deprecatedforms/selectAsyncField';
-import TimeSince from 'sentry/components/timeSince';
-import Version from 'sentry/components/version';
+import {Button} from '@sentry/scraps/button';
+import {defaultFormOptions, useScrapsForm} from '@sentry/scraps/form';
+import {Flex} from '@sentry/scraps/layout';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {ResolvedStatusDetails} from 'sentry/types/group';
-import type {Commit} from 'sentry/types/integrations';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getShortCommitHash} from 'sentry/utils/git/getShortCommitHash';
+
+import {formatCommitMessage} from './commitRow';
+import {TimeSince} from './timeSince';
 
 interface CustomCommitsResolutionModalProps extends ModalRenderProps {
   onSelected: (x: ResolvedStatusDetails) => void;
   orgSlug: string;
-  projectSlug?: string;
+  projectSlug: string;
 }
 
-function CustomCommitsResolutionModal({
+const DETAILS_SEPARATOR = ' \u00B7 ';
+
+const commitSchema = z.object({
+  commit: z
+    .looseObject({
+      id: z.string(),
+      message: z.string().nullable().optional(),
+      author: z.looseObject({name: z.string().nullable().optional()}).optional(),
+      repository: z.looseObject({name: z.string()}),
+      dateCreated: z.string(),
+    })
+    .nullable()
+    .refine(val => val !== null, t('Please select a commit')),
+});
+
+const defaultValues: z.input<typeof commitSchema> = {commit: null};
+
+type Commit = z.output<typeof commitSchema>['commit'];
+
+export function CustomCommitsResolutionModal({
   onSelected,
   orgSlug,
   projectSlug,
@@ -26,72 +48,71 @@ function CustomCommitsResolutionModal({
   Body,
   Footer,
 }: CustomCommitsResolutionModalProps) {
-  const [commit, setCommit] = useState<Commit | undefined>();
-  const [commits, setCommits] = useState<Commit[] | undefined>();
-
-  const onChange = (value: string | number | boolean) => {
-    setCommit(commits?.find(result => result.id === value));
-  };
-
-  const onAsyncFieldResults = (results: Commit[]) => {
-    setCommits(results);
-    return results.map(c => ({
-      value: c.id,
-      label: <Version version={c.id} anchor={false} />,
-      details: (
-        <span>
-          {t('Created')} <TimeSince date={c.dateCreated} />
-        </span>
-      ),
-      c,
-    }));
-  };
-
-  const onSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    onSelected({
-      inCommit: {
-        commit: commit?.id,
-        repository: commit?.repository?.name,
-      },
-    });
-    closeModal();
-  };
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues,
+    validators: {onDynamic: commitSchema},
+    onSubmit: ({value}) => {
+      onSelected({
+        inCommit: {commit: value.commit?.id, repository: value.commit?.repository?.name},
+      });
+      closeModal();
+    },
+  });
 
   return (
-    <form onSubmit={onSubmit}>
+    <form.AppForm form={form}>
       <Header>
         <h4>{t('Resolved In')}</h4>
       </Header>
       <Body>
-        <SelectAsyncField
-          label={t('Commit')}
-          id="commit"
-          name="commit"
-          onChange={onChange}
-          placeholder={t('e.g. d86b832')}
-          url={`/projects/${orgSlug}/${projectSlug}/commits/`}
-          onResults={onAsyncFieldResults}
-          onQuery={(query: any) => ({
-            query,
-          })}
-        />
+        <form.AppField name="commit">
+          {field => (
+            <field.Layout.Stack label={t('Commit')} required>
+              <field.SelectAsync
+                value={field.state.value}
+                onChange={field.handleChange}
+                queryOptions={debouncedInput => {
+                  return queryOptions({
+                    ...apiOptions.as<Commit[]>()(
+                      '/projects/$organizationIdOrSlug/$projectIdOrSlug/commits/',
+                      {
+                        path: {
+                          organizationIdOrSlug: orgSlug,
+                          projectIdOrSlug: projectSlug,
+                        },
+                        query: {query: debouncedInput},
+                        staleTime: 30_000,
+                      }
+                    ),
+                    select: ({json: commits}) =>
+                      commits.map(c => ({
+                        value: c,
+                        textValue: c.id,
+                        label: formatCommitMessage(c.message ?? null),
+                        details: (
+                          <span>
+                            {[getShortCommitHash(c.id), c.repository.name, c.author?.name]
+                              .filter(Boolean)
+                              .map(part => `${part}${DETAILS_SEPARATOR}`)}
+                            <TimeSince date={c.dateCreated} />
+                          </span>
+                        ),
+                      })),
+                  });
+                }}
+                placeholder={t('e.g. d86b832')}
+              />
+            </field.Layout.Stack>
+          )}
+        </form.AppField>
       </Body>
       <Footer>
-        <Button
-          css={css`
-            margin-right: ${space(1.5)};
-          `}
-          onClick={closeModal}
-        >
-          {t('Cancel')}
-        </Button>
-        <Button type="submit" priority="primary">
-          {t('Resolve')}
-        </Button>
+        <Flex gap="sm" justify="end">
+          <Button onClick={closeModal}>{t('Cancel')}</Button>
+          <form.SubmitButton>{t('Resolve')}</form.SubmitButton>
+        </Flex>
       </Footer>
-    </form>
+    </form.AppForm>
   );
 }
-
-export default CustomCommitsResolutionModal;

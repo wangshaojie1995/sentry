@@ -2,25 +2,31 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import random
 import uuid
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, overload
 
 import orjson
+import psycopg2.errors
 import sentry_sdk
 from django.conf import settings
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, OperationalError, connection, router, transaction
-from django.db.models import Max
-from django.db.models.signals import post_save
+from django.db.models import Max, Q
 from django.utils.encoding import force_str
+from sentry_sdk import traces
+from urllib3.connectionpool import HTTPConnectionPool
 from urllib3.exceptions import MaxRetryError, TimeoutError
+from urllib3.response import BaseHTTPResponse
 from usageaccountant import UsageUnit
 
 from sentry import (
+    analytics,
+    audit_log,
     eventstore,
     eventstream,
     eventtypes,
@@ -28,23 +34,23 @@ from sentry import (
     options,
     quotas,
     reprocessing2,
-    tsdb,
 )
-from sentry.attachments import CachedAttachment, MissingAttachmentChunks, attachment_cache
+from sentry.analytics.events.event_processing_error_recorded import EventProcessingErrorRecorded
+from sentry.attachments import CachedAttachment, MissingAttachmentChunks
 from sentry.constants import (
     DEFAULT_STORE_NORMALIZER_ARGS,
-    INSIGHT_MODULE_FILTERS,
-    LOG_LEVELS_MAP,
     MAX_TAG_VALUE_LENGTH,
     PLACEHOLDER_EVENT_TITLES,
+    VALID_PLATFORMS,
     DataCategory,
     InsightModules,
+    parse_log_level,
 )
 from sentry.culprit import generate_culprit
-from sentry.dynamic_sampling import LatestReleaseBias, LatestReleaseParams
-from sentry.eventstore.processing import event_processing_store
+from sentry.dynamic_sampling import record_latest_release
+from sentry.event_manager_auto_tags import get_enabled_derivers
 from sentry.eventstream.base import GroupState
-from sentry.eventtypes import EventType
+from sentry.eventtypes.base import BaseEvent as EventType
 from sentry.eventtypes.transaction import TransactionEvent
 from sentry.exceptions import HashDiscarded
 from sentry.grouping.api import (
@@ -53,43 +59,66 @@ from sentry.grouping.api import (
     GroupingConfig,
     get_grouping_config_dict_for_project,
 )
+from sentry.grouping.enhancer import get_enhancements_version
 from sentry.grouping.grouptype import ErrorGroupType
-from sentry.grouping.ingest.config import is_in_transition, update_grouping_config_if_needed
+from sentry.grouping.ingest.config import is_in_transition, update_or_set_grouping_config_if_needed
 from sentry.grouping.ingest.hashing import (
     find_grouphash_with_group,
     get_or_create_grouphashes,
-    maybe_run_background_grouping,
     maybe_run_secondary_grouping,
     run_primary_grouping,
 )
 from sentry.grouping.ingest.metrics import record_hash_calculation_metrics, record_new_group_metrics
-from sentry.grouping.ingest.seer import maybe_check_seer_for_matching_grouphash
+from sentry.grouping.ingest.seer import (
+    maybe_check_seer_for_matching_grouphash,
+    maybe_send_seer_for_new_model_training,
+)
 from sentry.grouping.ingest.utils import (
     add_group_id_to_grouphashes,
     check_for_group_creation_load_shed,
     is_non_error_type_group,
 )
 from sentry.grouping.variants import BaseVariant
+from sentry.hybridcloud.models.outbox import outbox_context
 from sentry.ingest.inbound_filters import FilterStatKeys
 from sentry.ingest.transaction_clusterer.datasource.redis import (
     record_transaction_name as record_transaction_name_for_clustering,
 )
+from sentry.insights import FilterSpan
+from sentry.insights import modules as insights_modules
 from sentry.integrations.tasks.kick_off_status_syncs import kick_off_status_syncs
+from sentry.issue_detection.performance_detection import detect_performance_problems
+from sentry.issue_detection.performance_problem import PerformanceProblem
+from sentry.issues.action_log import (
+    SYSTEM_ACTOR,
+    ActionSource,
+    action_context_scope,
+    publish_action,
+)
+from sentry.issues.action_log.types import FirstSeenAction, first_seen_idempotency_key
 from sentry.issues.issue_occurrence import IssueOccurrence
 from sentry.issues.producer import PayloadType, produce_occurrence_to_kafka
 from sentry.killswitches import killswitch_matches_context
 from sentry.lang.native.utils import STORE_CRASH_REPORTS_ALL, convert_crashreport_count
+from sentry.metrics.base import TagValue
 from sentry.models.activity import Activity
 from sentry.models.environment import Environment
 from sentry.models.event import EventDict
-from sentry.models.eventattachment import CRASH_REPORT_TYPES, EventAttachment, get_crashreport_key
+from sentry.models.eventattachment import (
+    CRASH_REPORT_TYPES,
+    EventAttachment,
+    PendingEventAttachment,
+    get_crashreport_key,
+)
 from sentry.models.group import Group, GroupStatus
 from sentry.models.groupenvironment import GroupEnvironment
 from sentry.models.grouphash import GroupHash
 from sentry.models.grouphistory import GroupHistoryStatus, record_group_history
 from sentry.models.grouplink import GroupLink
+from sentry.models.groupopenperiod import create_open_period
 from sentry.models.grouprelease import GroupRelease
 from sentry.models.groupresolution import GroupResolution
+from sentry.models.metric_tags import DATA_ACCESS_TAG, DataAccessTagValues
 from sentry.models.organization import Organization
 from sentry.models.project import Project
 from sentry.models.projectkey import ProjectKey
@@ -100,12 +129,13 @@ from sentry.models.releaseenvironment import ReleaseEnvironment
 from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
 from sentry.models.releases.release_project import ReleaseProject
 from sentry.net.http import connection_from_url
-from sentry.plugins.base import plugins
 from sentry.quotas.base import index_data_category
 from sentry.receivers.features import record_event_processed
 from sentry.receivers.onboarding import record_release_received
+from sentry.releases.auto_creation import should_auto_create_releases
 from sentry.reprocessing2 import is_reprocessed_event
-from sentry.seer.signed_seer_api import make_signed_seer_api_request
+from sentry.seer.signed_seer_api import SeerViewerContext, make_signed_seer_api_request
+from sentry.services.eventstore.processing import event_processing_store
 from sentry.signals import (
     first_event_received,
     first_event_with_minified_stack_trace_received,
@@ -114,13 +144,11 @@ from sentry.signals import (
     issue_unresolved,
 )
 from sentry.tasks.process_buffer import buffer_incr
-from sentry.tasks.relay import schedule_invalidate_project_config
-from sentry.tsdb.base import TSDBModel
 from sentry.types.activity import ActivityType
 from sentry.types.group import GroupSubStatus, PriorityLevel
 from sentry.usage_accountant import record
 from sentry.utils import metrics
-from sentry.utils.cache import cache_key_for_event
+from sentry.utils.audit import create_system_audit_entry
 from sentry.utils.circuit_breaker import (
     ERROR_COUNT_CACHE_KEY,
     CircuitBreakerPassthrough,
@@ -130,19 +158,23 @@ from sentry.utils.dates import to_datetime
 from sentry.utils.event import has_event_minified_stack_trace, has_stacktrace, is_handled
 from sentry.utils.eventuser import EventUser
 from sentry.utils.metrics import MutableTags
-from sentry.utils.outcomes import Outcome, track_outcome
-from sentry.utils.performance_issues.performance_detection import detect_performance_problems
-from sentry.utils.performance_issues.performance_problem import PerformanceProblem
+from sentry.utils.outcomes import Outcome, OutcomeAggregator, track_outcome
+from sentry.utils.projectflags import set_project_flag_and_signal
 from sentry.utils.safe import get_path, safe_execute, setdefault_path, trim
-from sentry.utils.sdk import set_measurement
 from sentry.utils.tag_normalization import normalized_sdk_tag_from_event
+from sentry.workflow_engine.processors.detector import (
+    associate_new_group_with_detector,
+    ensure_association_with_detector,
+)
 
 from .utils.event_tracker import TransactionStageStatus, track_sampled_event
 
 if TYPE_CHECKING:
-    from sentry.eventstore.models import BaseEvent, Event
+    from sentry.services.eventstore.models import BaseEvent, Event
 
 logger = logging.getLogger("sentry.events")
+
+outcome_aggregator = OutcomeAggregator()
 
 SECURITY_REPORT_INTERFACES = ("csp", "hpkp", "expectct", "expectstaple", "nel")
 
@@ -155,6 +187,10 @@ HIGH_SEVERITY_THRESHOLD = 0.1
 SEER_ERROR_COUNT_KEY = ERROR_COUNT_CACHE_KEY("sentry.seer.severity-failures")
 
 
+# How long attachments may live if their corresponding event is not ingested.
+PENDING_ATTACHMENT_TTL = timedelta(hours=1)
+
+
 @dataclass
 class GroupInfo:
     group: Group
@@ -164,14 +200,14 @@ class GroupInfo:
     is_new_group_environment: bool = False
 
 
-def pop_tag(data: dict[str, Any], key: str) -> None:
+def pop_tag(data: MutableMapping[str, Any], key: str) -> None:
     if "tags" not in data:
         return
 
     data["tags"] = [kv for kv in data["tags"] if kv is None or kv[0] != key]
 
 
-def set_tag(data: dict[str, Any], key: str, value: Any) -> None:
+def set_tag(data: MutableMapping[str, Any], key: str, value: Any) -> None:
     pop_tag(data, key)
     if value is not None:
         data.setdefault("tags", []).append((key, trim(value, MAX_TAG_VALUE_LENGTH)))
@@ -206,36 +242,6 @@ def sdk_metadata_from_event(event: Event) -> Mapping[str, Any]:
     except Exception:
         logger.warning("failed to set normalized SDK name", exc_info=True)
         return {}
-
-
-def plugin_is_regression(group: Group, event: BaseEvent) -> bool:
-    project = event.project
-    for plugin in plugins.for_project(project):
-        result = safe_execute(plugin.is_regression, group, event, version=1)
-        if result is not None:
-            return bool(result)
-    return True
-
-
-def get_project_insight_flag(project: Project, module: InsightModules):
-    if module == InsightModules.HTTP:
-        return project.flags.has_insights_http
-    elif module == InsightModules.DB:
-        return project.flags.has_insights_db
-    elif module == InsightModules.ASSETS:
-        return project.flags.has_insights_assets
-    elif module == InsightModules.APP_START:
-        return project.flags.has_insights_app_start
-    elif module == InsightModules.SCREEN_LOAD:
-        return project.flags.has_insights_screen_load
-    elif module == InsightModules.VITAL:
-        return project.flags.has_insights_vitals
-    elif module == InsightModules.CACHE:
-        return project.flags.has_insights_caches
-    elif module == InsightModules.QUEUE:
-        return project.flags.has_insights_queues
-    elif module == InsightModules.LLM_MONITORING:
-        return project.flags.has_insights_llm_monitoring
 
 
 def has_pending_commit_resolution(group: Group) -> bool:
@@ -306,12 +312,59 @@ def get_stored_crashreports(cache_key: str | None, event: Event, max_crashreport
     # We don't need the actual number, but just whether it's more or equal to
     # the currently allowed maximum.
     query = EventAttachment.objects.filter(group_id=event.group_id, type__in=CRASH_REPORT_TYPES)
-    return query[:max_crashreports].count()
+    stored_reports = query[:max_crashreports].count()
+
+    # The count came from the database. If the limit is reached, remember it so that
+    # the cache is refilled after it expires, instead of querying the database for
+    # every crash report. This is only done for counts coming from the database, so
+    # that groups whose crash reports have since expired can drop below the limit.
+    if cache_key is not None and crashreports_exceeded(stored_reports, max_crashreports):
+        cache.set(cache_key, max_crashreports, CRASH_REPORT_TIMEOUT)
+
+    return stored_reports
+
+
+def increment_group_tombstone_hit_counter(tombstone_id: int | None, event: Event) -> None:
+    if tombstone_id is None:
+        return
+    try:
+        from sentry.models.grouptombstone import GroupTombstone
+
+        group_tombstone = GroupTombstone.objects.get(id=tombstone_id)
+        buffer_incr(
+            GroupTombstone,
+            {"times_seen": 1},
+            {"id": tombstone_id},
+            {
+                "last_seen": (
+                    max(event.datetime, group_tombstone.last_seen)
+                    if group_tombstone.last_seen
+                    else event.datetime
+                )
+            },
+        )
+    except GroupTombstone.DoesNotExist:
+        # This can happen due to a race condition with deletion.
+        pass
+    except Exception:
+        logger.exception("Failed to update GroupTombstone count for id: %s", tombstone_id)
 
 
 ProjectsMapping = Mapping[int, Project]
 
 Job = MutableMapping[str, Any]
+
+
+def _event_from_job(job: Job) -> Event:
+    return job["event"]
+
+
+def resolve_project(project_id: int) -> Project:
+    project = Project.objects.get_from_cache(id=project_id)
+    project.set_cached_field_value(
+        "organization", Organization.objects.get_from_cache(id=project.organization_id)
+    )
+    return project
 
 
 class EventManager:
@@ -391,6 +444,7 @@ class EventManager:
 
         pre_normalize_type = self._data.get("type")
         self._data = rust_normalizer.normalize_event(dict(self._data), json_loads=orjson.loads)
+
         # XXX: This is a hack to make generic events work (for now?). I'm not sure whether we should
         # include this in the rust normalizer, since we don't want people sending us these via the
         # sdk.
@@ -400,16 +454,18 @@ class EventManager:
     def get_data(self) -> MutableMapping[str, Any]:
         return self._data
 
-    @sentry_sdk.tracing.trace
+    @traces.trace
     def save(
         self,
-        project_id: int | None,
+        project_id: int | None = None,
+        project: Project | None = None,
         raw: bool = False,
         assume_normalized: bool = False,
         start_time: float | None = None,
         cache_key: str | None = None,
         skip_send_first_transaction: bool = False,
-        has_attachments: bool = False,
+        attachments: list[CachedAttachment] | None = None,
+        unprocessed: MutableMapping[str, Any] | None = None,
     ) -> Event:
         """
         After normalizing and processing an event, save adjacent models such as
@@ -429,50 +485,42 @@ class EventManager:
         (that do not hit cache first).
         """
 
+        if project is None:
+            assert project_id is not None
+            project = resolve_project(project_id)
+        projects = {project.id: project}
+
         # Normalize if needed
         if not self._normalized:
             if not assume_normalized:
-                self.normalize(project_id=project_id)
+                self.normalize(project_id=project.id)
             self._normalized = True
-
-        project = Project.objects.get_from_cache(id=project_id)
-        project.set_cached_field_value(
-            "organization", Organization.objects.get_from_cache(id=project.organization_id)
-        )
-
-        projects = {project.id: project}
 
         job: dict[str, Any] = {
             "data": self._data,
             "project_id": project.id,
             "raw": raw,
             "start_time": start_time,
+            "unprocessed": unprocessed,
+            "cache_key": cache_key,
         }
 
         # After calling _pull_out_data we get some keys in the job like the platform
         _pull_out_data([job], projects)
 
+        # Sometimes projects get created without a platform (e.g. through the API), in which case we
+        # attempt to set it based on the first event
+        _set_project_platform_if_needed(project, job["event"])
+
         event_type = self._data.get("type")
         if event_type == "transaction":
             job["data"]["project"] = project.id
-            jobs = save_transaction_events([job], projects)
-
-            if not project.flags.has_transactions and not skip_send_first_transaction:
-                first_transaction_received.send_robust(
-                    project=project, event=jobs[0]["event"], sender=Project
-                )
-
-            for module, is_module in INSIGHT_MODULE_FILTERS.items():
-                if not get_project_insight_flag(project, module) and is_module(job["data"]):
-                    first_insight_span_received.send_robust(
-                        project=project, module=module, sender=Project
-                    )
-            return jobs[0]["event"]
+            jobs = save_transaction_events([job], projects, skip_send_first_transaction)
+            return _event_from_job(jobs[0])
         elif event_type == "generic":
             job["data"]["project"] = project.id
             jobs = save_generic_events([job], projects)
-
-            return jobs[0]["event"]
+            return _event_from_job(jobs[0])
         else:
             project = job["event"].project
             job["in_grouping_transition"] = is_in_transition(project)
@@ -480,30 +528,25 @@ class EventManager:
                 "platform": job["event"].platform or "unknown",
                 "sdk": normalized_sdk_tag_from_event(job["event"].data),
                 "in_transition": job["in_grouping_transition"],
+                "split_enhancements": get_enhancements_version(project) == 3,
             }
             # This metric allows differentiating from all calls to the `event_manager.save` metric
             # and adds support for differentiating based on platforms
             with metrics.timer("event_manager.save_error_events", tags=metric_tags):
                 return self.save_error_events(
-                    project,
-                    job,
-                    projects,
-                    metric_tags,
-                    raw,
-                    cache_key,
-                    has_attachments=has_attachments,
+                    project, job, projects, metric_tags, attachments or [], raw, cache_key
                 )
 
-    @sentry_sdk.tracing.trace
+    @traces.trace
     def save_error_events(
         self,
         project: Project,
         job: Job,
         projects: ProjectsMapping,
         metric_tags: MutableTags,
+        attachments: list[CachedAttachment],
         raw: bool = False,
         cache_key: str | None = None,
-        has_attachments: bool = False,
     ) -> Event:
         jobs = [job]
 
@@ -519,27 +562,20 @@ class EventManager:
             except ProjectKey.DoesNotExist:
                 pass
 
-        _derive_plugin_tags_many(jobs, projects)
+        _derive_tags_many(jobs, projects)
         _derive_interface_tags_many(jobs)
-
-        # Load attachments first, but persist them at the very last after
-        # posting to eventstream to make sure all counters and eventstream are
-        # incremented for sure. Also wait for grouping to remove attachments
-        # based on the group counter.
-        if has_attachments:
-            attachments = get_attachments(cache_key, job)
-        else:
-            attachments = []
+        _derive_client_error_sampling_rate(jobs, projects)
 
         try:
             group_info = assign_event_to_group(event=job["event"], job=job, metric_tags=metric_tags)
 
-        except HashDiscarded:
+        except HashDiscarded as e:
+            increment_group_tombstone_hit_counter(getattr(e, "tombstone_id", None), job["event"])
             discard_event(job, attachments)
             raise
 
         if not group_info:
-            return job["event"]
+            return _event_from_job(job)
 
         # store a reference to the group id to guarantee validation of isolation
         # XXX(markus): No clue what this does
@@ -550,7 +586,6 @@ class EventManager:
         _get_or_create_release_associated_models(jobs, projects)
         _increment_release_associated_counts_many(jobs, projects)
         _get_or_create_group_release_many(jobs)
-        _tsdb_record_all_metrics(jobs)
 
         if attachments:
             attachments = filter_attachments_for_group(attachments, job)
@@ -572,12 +607,12 @@ class EventManager:
                     project=project, event=job["event"], sender=Project
                 )
 
-            if (
-                has_event_minified_stack_trace(job["event"])
-                and not project.flags.has_minified_stack_trace
-            ):
-                first_event_with_minified_stack_trace_received.send_robust(
-                    project=project, event=job["event"], sender=Project
+            if has_event_minified_stack_trace(job["event"]):
+                set_project_flag_and_signal(
+                    project,
+                    "has_minified_stack_trace",
+                    first_event_with_minified_stack_trace_received,
+                    event=job["event"],
                 )
 
         if is_reprocessed:
@@ -602,6 +637,21 @@ class EventManager:
         if not is_reprocessed and attachments:
             save_attachments(cache_key, attachments, job)
 
+        # Attachments that were ingested before this event became a pending attachment;
+        # now that the event exists, they can be promoted to real attachments.
+        #
+        # NOTE: this might work with is_reprocessed, but let's be conservative for now.
+        # Reprocessed events keep their existing attachments and have their `group_id`
+        # fixed up in `post_process_group` instead.
+        if not is_reprocessed:
+            safe_execute(
+                save_pending_attachments,
+                project=project,
+                event_id=job["event"].event_id,
+                group_id=group_info.group.id,
+                source="event_manager",
+            )
+
         metric_tags = {"from_relay": str("_relay_processed" in job["data"])}
 
         metrics.timing(
@@ -622,10 +672,10 @@ class EventManager:
 
         self._data = job["event"].data.data
 
-        return job["event"]
+        return _event_from_job(job)
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def _pull_out_data(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
     """
     Update every job in the list with required information and store it in the nodestore.
@@ -684,103 +734,98 @@ def _pull_out_data(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
         job["groups"] = []
 
 
-@sentry_sdk.tracing.trace
-def _get_or_create_release_many(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
-    jobs_with_releases: dict[tuple[int, str], list[Job]] = {}
-    release_date_added: dict[tuple[int, str], datetime] = {}
+def _set_project_platform_if_needed(project: Project, event: Event) -> None:
+    if project.platform:
+        return
 
-    for job in jobs:
-        if not job["release"]:
-            continue
+    if event.platform not in VALID_PLATFORMS or event.get_tag("sample_event") == "yes":
+        return
 
-        release_key = (job["project_id"], job["release"])
-        jobs_with_releases.setdefault(release_key, []).append(job)
-        new_datetime = job["event"].datetime
-        old_datetime = release_date_added.get(release_key)
-        if old_datetime is None or new_datetime > old_datetime:
-            release_date_added[release_key] = new_datetime
+    try:
+        updated = Project.objects.filter(
+            Q(id=project.id) & (Q(platform__isnull=True) | Q(platform=""))
+        ).update(platform=event.platform)
 
-    for (project_id, version), jobs_to_update in jobs_with_releases.items():
-        try:
-            release = Release.get_or_create(
-                project=projects[project_id],
-                version=version,
-                date_added=release_date_added[(project_id, version)],
+        if updated:
+            create_system_audit_entry(
+                organization=project.organization,
+                target_object=project.id,
+                event=audit_log.get_event_id("PROJECT_EDIT"),
+                data={**project.get_audit_log_data(), "platform": event.platform},
             )
-        except ValidationError:
-            release = None
-            logger.exception(
-                "Failed creating Release due to ValidationError",
-                extra={
-                    "project": projects[project_id],
-                    "version": version,
+            metrics.incr(
+                "issues.infer_project_platform.success",
+                sample_rate=1.0,
+                tags={
+                    "reason": "new_project" if not project.first_event else "backfill",
+                    "platform": event.platform,
                 },
             )
 
-        if release:
-            for job in jobs_to_update:
-                # Don't allow a conflicting 'release' tag
-                data = job["data"]
-                pop_tag(data, "release")
-                set_tag(data, "sentry:release", release.version)
-
-                job["release"] = release
-
-                if job["dist"]:
-                    job["dist"] = job["release"].add_dist(job["dist"], job["event"].datetime)
-
-                    # don't allow a conflicting 'dist' tag
-                    pop_tag(job["data"], "dist")
-                    set_tag(job["data"], "sentry:dist", job["dist"].name)
-
-                # Dynamic Sampling - Boosting latest release functionality
-                if (
-                    features.has(
-                        "organizations:dynamic-sampling", projects[project_id].organization
-                    )
-                    and data.get("type") == "transaction"
-                ):
-                    with sentry_sdk.start_span(
-                        op="event_manager.dynamic_sampling_observe_latest_release"
-                    ) as span:
-                        try:
-                            latest_release_params = LatestReleaseParams(
-                                release=release,
-                                project=projects[project_id],
-                                environment=_get_environment_from_transaction(data),
-                            )
-
-                            def on_release_boosted() -> None:
-                                span.set_tag(
-                                    "dynamic_sampling.observe_release_status",
-                                    "(release, environment) pair observed and boosted",
-                                )
-                                span.set_data("release", latest_release_params.release.id)
-                                span.set_data("environment", latest_release_params.environment)
-
-                                schedule_invalidate_project_config(
-                                    project_id=project_id,
-                                    trigger="dynamic_sampling:boost_release",
-                                )
-
-                            LatestReleaseBias(
-                                latest_release_params=latest_release_params
-                            ).observe_release(on_boosted_release_added=on_release_boosted)
-                        except Exception:
-                            sentry_sdk.capture_exception()
+    except Exception:
+        logger.exception("Failed to infer and set project platform")
 
 
-def _get_environment_from_transaction(data: EventDict) -> str | None:
-    environment = data.get("environment", None)
-    # We handle the case in which the users sets the empty string as environment, for us that
-    # is equal to having no environment at all.
-    if environment == "":
-        environment = None
+# How often each cache-fronted model lookup on the save path reached Postgres.
+# `data_access` is set by the model: cache_hit, db_read, db_create, or db_update.
+def _record_resolve_model(model: str, tags: Mapping[str, TagValue]) -> None:
+    metrics.incr(
+        "save_event.resolve_model",
+        tags={
+            "model": model,
+            DATA_ACCESS_TAG: tags.get(DATA_ACCESS_TAG, DataAccessTagValues.UNKNOWN.value),
+        },
+    )
 
-    return environment
+
+@traces.trace
+def _get_or_create_release_many(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
+    for job in jobs:
+        data = job["data"]
+        if not data.get("release"):
+            continue
+
+        project = projects[job["project_id"]]
+        date = job["event"].datetime
+
+        create_release = should_auto_create_releases(project)
+
+        try:
+            resolve_tags: dict[str, TagValue] = {}
+            release = Release.get_or_create(
+                project=project,
+                version=data["release"],
+                date_added=date,
+                create=create_release,
+                metrics_tags=resolve_tags,
+            )
+            _record_resolve_model("release", resolve_tags)
+        except ValidationError:
+            logger.exception(
+                "Failed creating Release due to ValidationError",
+                extra={"project": project, "version": data["release"]},
+            )
+            release = None
+
+        job["release"] = release
+        if not release:
+            if not create_release:
+                metrics.incr("event_manager.release_autocreation_skipped")
+            continue
+
+        # Don't allow a conflicting 'release' tag
+        pop_tag(data, "release")
+        set_tag(data, "sentry:release", release.version)
+
+        if data.get("dist"):
+            job["dist"] = release.add_dist(data["dist"], date)
+
+            # don't allow a conflicting 'dist' tag
+            pop_tag(job["data"], "dist")
+            set_tag(job["data"], "sentry:dist", job["dist"].name)
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def _get_event_user_many(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
     for job in jobs:
         data = job["data"]
@@ -793,20 +838,18 @@ def _get_event_user_many(jobs: Sequence[Job], projects: ProjectsMapping) -> None
         job["user"] = user
 
 
-@sentry_sdk.tracing.trace
-def _derive_plugin_tags_many(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
-    # XXX: We ought to inline or remove this one for sure
-    plugins_for_projects = {p.id: plugins.for_project(p, version=None) for p in projects.values()}
-
+@traces.trace
+def _derive_tags_many(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
+    derivers = get_enabled_derivers()
     for job in jobs:
-        for plugin in plugins_for_projects[job["project_id"]]:
-            added_tags = safe_execute(plugin.get_tags, job["event"])
-            if added_tags:
-                data = job["data"]
-                # plugins should not override user provided tags
-                for key, value in added_tags:
+        data = job["data"]
+        for deriver in derivers:
+            try:
+                for key, value in deriver.get_tags(job["event"]):
                     if get_tag(data, key) is None:
                         set_tag(data, key, value)
+            except Exception:
+                logger.exception("auto_tag.derive_error")
 
 
 def _derive_interface_tags_many(jobs: Sequence[Job]) -> None:
@@ -820,6 +863,33 @@ def _derive_interface_tags_many(jobs: Sequence[Job]) -> None:
             # Get rid of ephemeral interface data
             if iface.ephemeral:
                 data.pop(iface.path, None)
+
+
+def _derive_client_error_sampling_rate(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
+    for job in jobs:
+        if job["project_id"] in options.get("issues.client_error_sampling.project_allowlist"):
+            try:
+                client_sample_rate = (
+                    job["data"]
+                    .get("contexts", {})
+                    .get("error_sampling", {})
+                    .get("client_sample_rate")
+                )
+
+                if client_sample_rate is not None and isinstance(client_sample_rate, (int, float)):
+                    if 0 < client_sample_rate <= 1:
+                        job["data"]["sample_rate"] = client_sample_rate
+                    else:
+                        logger.warning(
+                            "Client sent invalid error sample_rate outside valid range (0-1)",
+                            extra={
+                                "project_id": job["project_id"],
+                                "client_sample_rate": client_sample_rate,
+                            },
+                        )
+                        metrics.incr("issues.client_error_sampling.invalid_range")
+            except (KeyError, TypeError, AttributeError):
+                pass
 
 
 def _materialize_metadata_many(jobs: Sequence[Job]) -> None:
@@ -871,7 +941,7 @@ def _get_group_processing_kwargs(job: Job) -> dict[str, Any]:
         "platform": job["platform"],
         "message": job["event"].search_message,
         "logger": job["logger_name"],
-        "level": LOG_LEVELS_MAP.get(job["level"]),
+        "level": parse_log_level(job["level"]),
         "last_seen": job["event"].datetime,
         "first_seen": job["event"].datetime,
         "active_at": job["event"].datetime,
@@ -884,29 +954,44 @@ def _get_group_processing_kwargs(job: Job) -> dict[str, Any]:
     return kwargs
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def _get_or_create_environment_many(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
     for job in jobs:
+        resolve_tags: dict[str, str] = {}
+        envproj_tags: dict[str, str] = {}
         job["environment"] = Environment.get_or_create(
-            project=projects[job["project_id"]], name=job["environment"]
+            project=projects[job["project_id"]],
+            name=job["environment"],
+            metrics_tags=resolve_tags,
+            project_metrics_tags=envproj_tags,
+        )
+        _record_resolve_model("environment", resolve_tags)
+        _record_resolve_model("environmentproject", envproj_tags)
+
+
+@traces.trace
+def _get_or_create_group_environment_many(jobs: Sequence[Job]) -> None:
+    for job in jobs:
+        _get_or_create_group_environment(
+            job["environment"], job["release"], job["groups"], job["event"].datetime
         )
 
 
-@sentry_sdk.tracing.trace
-def _get_or_create_group_environment_many(jobs: Sequence[Job]) -> None:
-    for job in jobs:
-        _get_or_create_group_environment(job["environment"], job["release"], job["groups"])
-
-
 def _get_or_create_group_environment(
-    environment: Environment, release: Release | None, groups: Sequence[GroupInfo]
+    environment: Environment,
+    release: Release | None,
+    groups: Sequence[GroupInfo],
+    event_datetime: datetime,
 ) -> None:
     for group_info in groups:
+        resolve_tags: dict[str, str | int] = {}
         group_info.is_new_group_environment = GroupEnvironment.get_or_create(
             group_id=group_info.group.id,
             environment_id=environment.id,
-            defaults={"first_release": release or None},
+            defaults={"first_release": release or None, "first_seen": event_datetime},
+            metrics_tags=resolve_tags,
         )[1]
+        _record_resolve_model("groupenvironment", resolve_tags)
 
 
 def _get_or_create_release_associated_models(
@@ -924,13 +1009,25 @@ def _get_or_create_release_associated_models(
         environment = job["environment"]
         date = job["event"].datetime
 
+        release_env_tags: MutableTags = {}
         ReleaseEnvironment.get_or_create(
-            project=project, release=release, environment=environment, datetime=date
+            project=project,
+            release=release,
+            environment=environment,
+            datetime=date,
+            metrics_tags=release_env_tags,
         )
+        _record_resolve_model("releaseenvironment", release_env_tags)
 
+        release_project_env_tags: MutableTags = {}
         ReleaseProjectEnvironment.get_or_create(
-            project=project, release=release, environment=environment, datetime=date
+            project=project,
+            release=release,
+            environment=environment,
+            datetime=date,
+            metrics_tags=release_project_env_tags,
         )
+        _record_resolve_model("releaseprojectenvironment", release_project_env_tags)
 
 
 def _increment_release_associated_counts_many(
@@ -991,70 +1088,15 @@ def _get_or_create_group_release(
 ) -> None:
     if release:
         for group_info in groups:
+            resolve_tags: dict[str, str | int | float | None] = {}
             group_info.group_release = GroupRelease.get_or_create(
                 group=group_info.group,
                 release=release,
                 environment=environment,
                 datetime=event.datetime,
+                metrics_tags=resolve_tags,
             )
-
-
-def _tsdb_record_all_metrics(jobs: Sequence[Job]) -> None:
-    """
-    Do all tsdb-related things for save_event in here s.t. we can potentially
-    put everything in a single redis pipeline someday.
-    """
-
-    # XXX: validate whether anybody actually uses those metrics
-
-    for job in jobs:
-        incrs = []
-        frequencies = []
-        records = []
-        incrs.append((TSDBModel.project, job["project_id"]))
-        event = job["event"]
-        release = job["release"]
-        environment = job["environment"]
-        user = job["user"]
-
-        for group_info in job["groups"]:
-            incrs.append((TSDBModel.group, group_info.group.id))
-            frequencies.append(
-                (
-                    TSDBModel.frequent_environments_by_group,
-                    {group_info.group.id: {environment.id: 1}},
-                )
-            )
-
-            if group_info.group_release:
-                frequencies.append(
-                    (
-                        TSDBModel.frequent_releases_by_group,
-                        {group_info.group.id: {group_info.group_release.id: 1}},
-                    )
-                )
-            if user:
-                records.append(
-                    (TSDBModel.users_affected_by_group, group_info.group.id, (user.tag_value,))
-                )
-
-        if release:
-            incrs.append((TSDBModel.release, release.id))
-
-        if user:
-            project_id = job["project_id"]
-            records.append((TSDBModel.users_affected_by_project, project_id, (user.tag_value,)))
-
-        if incrs:
-            tsdb.backend.incr_multi(incrs, timestamp=event.datetime, environment_id=environment.id)
-
-        if records:
-            tsdb.backend.record_multi(
-                records, timestamp=event.datetime, environment_id=environment.id
-            )
-
-        if frequencies:
-            tsdb.backend.record_frequency_multi(frequencies, timestamp=event.datetime)
+            _record_resolve_model("grouprelease", resolve_tags)
 
 
 def _nodestore_save_many(jobs: Sequence[Job], app_feature: str) -> None:
@@ -1066,12 +1108,21 @@ def _nodestore_save_many(jobs: Sequence[Job], app_feature: str) -> None:
         event = job["event"]
         # We only care about `unprocessed` for error events
         if event.get_event_type() not in ("transaction", "generic") and job["groups"]:
-            unprocessed = event_processing_store.get(
-                cache_key_for_event({"project": event.project_id, "event_id": event.event_id}),
-                unprocessed=True,
-            )
+            unprocessed = job.get("unprocessed")
+            unprocessed_source = "inline"
+            # Clean up after `store.enable-inline-payloads` is 1.0 and
+            # `store.disable-processing-store` is `True`
+            cache_key = job.get("cache_key")
+            if unprocessed is None and cache_key:
+                unprocessed_source = "processing_store"
+                unprocessed = event_processing_store.get(cache_key, unprocessed=True)
             if unprocessed is not None:
                 subkeys["unprocessed"] = unprocessed
+                metrics.incr(
+                    "events.unprocessed_copy.promoted",
+                    tags={"source": unprocessed_source},
+                    sample_rate=1.0,
+                )
 
         if app_feature:
             event_size = 0
@@ -1090,12 +1141,46 @@ def _nodestore_save_many(jobs: Sequence[Job], app_feature: str) -> None:
 
 def _eventstream_insert_many(jobs: Sequence[Job]) -> None:
     for job in jobs:
-
         if job["event"].project_id == settings.SENTRY_PROJECT:
             metrics.incr(
                 "internal.captured.eventstream_insert",
                 tags={"event_type": job["event"].data.get("type") or "null"},
             )
+
+        # Record processing errors to analytics. Sample at 100% for orgs <30 days old
+        # so new-customer cohorts are fully observable; 1% otherwise.
+        processing_errors = job["data"].get("errors", [])
+        event = job["event"]
+        if processing_errors:
+            org_age = datetime.now(timezone.utc) - event.project.organization.date_added
+            sample_rate = 1.0 if org_age < timedelta(days=30) else 0.01
+            if random.random() < sample_rate:
+                group_id = job["groups"][0].group.id if job["groups"] else None
+                for error in processing_errors:
+                    try:
+                        error_type = error.get("type", "unknown")
+                        error_name = error.get("name")
+                        error_value = error.get("value")
+                        # Convert non-string values to JSON and truncate
+                        if error_value is not None:
+                            if not isinstance(error_value, str):
+                                error_value = orjson.dumps(error_value).decode()
+                            error_value = error_value[:256]
+                        analytics.record(
+                            EventProcessingErrorRecorded(
+                                organization_id=event.project.organization_id,
+                                project_id=event.project_id,
+                                event_id=event.event_id,
+                                group_id=group_id,
+                                error_type=error_type,
+                                platform=job["data"].get("platform"),
+                                sample_rate=sample_rate,
+                                name=error_name,
+                                value=error_value,
+                            )
+                        )
+                    except Exception:
+                        logger.warning("Failed to save EventProcessingErrorRecorded", exc_info=True)
 
         # XXX: Temporary hack so that we keep this group info working for error issues. We'll need
         # to change the format of eventstream to be able to handle data for multiple groups
@@ -1149,22 +1234,22 @@ def _track_outcome_accepted_many(jobs: Sequence[Job]) -> None:
     for job in jobs:
         event = job["event"]
 
-        track_outcome(
+        outcome_aggregator.track_outcome_aggregated(
             org_id=event.project.organization_id,
             project_id=job["project_id"],
             key_id=job["key_id"],
             outcome=Outcome.ACCEPTED,
             reason=None,
             timestamp=to_datetime(job["start_time"]),
-            event_id=event.event_id,
             category=job["category"],
+            quantity=1,
         )
 
 
 def _get_event_instance(data: MutableMapping[str, Any], project_id: int) -> Event:
     return eventstore.backend.create_event(
         project_id=project_id,
-        event_id=data.get("event_id"),
+        event_id=data["event_id"],
         group_id=None,
         data=EventDict(data, skip_renormalization=True),
     )
@@ -1257,7 +1342,7 @@ def get_culprit(data: Mapping[str, Any]) -> str:
     )
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def assign_event_to_group(
     event: Event,
     job: Job,
@@ -1273,6 +1358,7 @@ def assign_event_to_group(
     if primary.existing_grouphash:
         group_info = handle_existing_grouphash(job, primary.existing_grouphash, primary.grouphashes)
         result = "found_primary"
+        maybe_send_seer_for_new_model_training(event, primary.existing_grouphash, primary.variants)
     # If we haven't, try again using the secondary config. (If there is no secondary config, or
     # we're out of the transition period, we'll get back the empty `NULL_GROUPHASH_INFO`.)
     else:
@@ -1284,10 +1370,14 @@ def assign_event_to_group(
                 job, secondary.existing_grouphash, all_grouphashes
             )
             result = "found_secondary"
-        # If we still haven't found a group, ask Seer for a match (if enabled for the project)
+            maybe_send_seer_for_new_model_training(
+                event, secondary.existing_grouphash, secondary.variants
+            )
+
+        # If we still haven't found a group, ask Seer for a match (if enabled for the event's platform)
         else:
             seer_matched_grouphash = maybe_check_seer_for_matching_grouphash(
-                event, primary.variants, all_grouphashes
+                event, primary.grouphashes[0], primary.variants, all_grouphashes
             )
 
             if seer_matched_grouphash:
@@ -1299,20 +1389,15 @@ def assign_event_to_group(
 
     # From here on out, we're just doing housekeeping
 
-    # Background grouping is a way for us to get performance metrics for a new
-    # config without having it actually affect on how events are grouped. It runs
-    # either before or after the main grouping logic, depending on the option value.
-    maybe_run_background_grouping(project, job)
-
     record_hash_calculation_metrics(
         project, primary.config, primary.hashes, secondary.config, secondary.hashes, result
     )
 
     # Now that we've used the current and possibly secondary grouping config(s) to calculate the
     # hashes, we're free to perform a config update if needed. Future events will use the new
-    # config, but will also be grandfathered into the current config for a week, so as not to
+    # config, but will also be grandfathered into the current config for a set period, so as not to
     # erroneously create new groups.
-    update_grouping_config_if_needed(project, "ingest")
+    update_or_set_grouping_config_if_needed(project, "ingest")
 
     # The only way there won't be group info is we matched to a performance, cron, replay, or
     # other-non-error-type group because of a hash collision - exceedingly unlikely, and not
@@ -1324,6 +1409,7 @@ def assign_event_to_group(
     return group_info
 
 
+@traces.trace
 def get_hashes_and_grouphashes(
     job: Job,
     hash_calculation_function: Callable[
@@ -1358,6 +1444,7 @@ def get_hashes_and_grouphashes(
         return NULL_GROUPHASH_INFO
 
 
+@traces.trace
 def handle_existing_grouphash(
     job: Job,
     existing_grouphash: GroupHash,
@@ -1386,7 +1473,7 @@ def handle_existing_grouphash(
     # this function had races around group creation which made this race
     # more user visible. For more context, see 84c6f75a and d0e22787, as
     # well as GH-5085.
-    group = Group.objects.get(id=existing_grouphash.group_id)
+    group = Group.objects.get_from_cache(id=existing_grouphash.group_id, use_replica=False)
 
     # As far as we know this has never happened, but in theory at least, the error event hashing
     # algorithm and other event hashing algorithms could come up with the same hash value in the
@@ -1410,6 +1497,9 @@ def handle_existing_grouphash(
         release=job["release"],
     )
 
+    # Ensure the group has a DetectorGroup association for existing groups
+    ensure_association_with_detector(group)
+
     return GroupInfo(group=group, is_new=False, is_regression=is_regression)
 
 
@@ -1429,13 +1519,16 @@ def create_group_with_grouphashes(job: Job, grouphashes: list[GroupHash]) -> Gro
     check_for_group_creation_load_shed(project, event)
 
     with (
-        sentry_sdk.start_span(op="event_manager.create_group_transaction") as span,
+        traces.start_span(
+            name="event_manager.create_group_transaction",
+            attributes={"sentry.op": "event_manager.create_group_transaction"},
+        ) as span,
         metrics.timer("event_manager.create_group_transaction") as metrics_timer_tags,
         transaction.atomic(router.db_for_write(GroupHash)),
     ):
         # These values will get overridden with whatever happens inside the lock if we do manage to
         # acquire it, so it should only end up with `wait-for-lock` if we don't
-        span.set_tag("outcome", "wait_for_lock")
+        span.set_attribute("outcome", "wait_for_lock")
         metrics_timer_tags["outcome"] = "wait_for_lock"
 
         # If we're in this branch, we checked our grouphashes and didn't find one with a group
@@ -1463,21 +1556,23 @@ def create_group_with_grouphashes(job: Job, grouphashes: list[GroupHash]) -> Gro
         # If we still haven't found a matching grouphash, we're now safe to go ahead and create
         # the group.
         if existing_grouphash is None:
-            span.set_tag("outcome", "new_group")
+            span.set_attribute("outcome", "new_group")
             metrics_timer_tags["outcome"] = "new_group"
             record_new_group_metrics(event)
 
             group = _create_group(project, event, **_get_group_processing_kwargs(job))
+            associate_new_group_with_detector(group)
             add_group_id_to_grouphashes(group, grouphashes)
 
             return GroupInfo(group=group, is_new=True, is_regression=False)
 
-        # On the other hand, if we did in fact end up on the losing end of a race condition, treat
-        # this the same way we would if we'd found a grouphash to begin with (and never landed in
-        # this function at all)
-        else:
-            # TODO: should we be setting tags here, too?
-            return handle_existing_grouphash(job, existing_grouphash, grouphashes)
+    # On the other hand, if we did in fact end up on the losing end of a race condition, treat this
+    # the same way we would if we'd found a grouphash to begin with (and never landed in this
+    # function at all). We do this after the transaction ends, so that the row locks are released
+    # and so that the Redis buffer call in `handle_existing_grouphash` does not run inside the
+    # transaction.
+    # TODO: should we be setting tags here, too?
+    return handle_existing_grouphash(job, existing_grouphash, grouphashes)
 
 
 def _create_group(
@@ -1487,14 +1582,13 @@ def _create_group(
     first_release: Release | None = None,
     **group_creation_kwargs: Any,
 ) -> Group:
-
     short_id = _get_next_short_id(project)
 
     # it's possible the release was deleted between
     # when we queried for the release and now, so
     # make sure it still exists
     group_creation_kwargs["first_release_id"] = (
-        Release.objects.filter(id=first_release.id).values_list("id", flat=True).first()
+        Release.objects.filter(id=first_release.id).values_list("id", flat=True).get_or_none()
         if first_release
         else None
     )
@@ -1526,6 +1620,13 @@ def _create_group(
     group_creation_kwargs["priority"] = priority
     group_data["metadata"]["initial_priority"] = priority
     group_creation_kwargs["data"] = group_data
+
+    # Set initial times_seen
+    group_creation_kwargs["times_seen"] = 1
+
+    # If the project is in the allowlist, use the client sample rate to weight the times_seen
+    if project.id in options.get("issues.client_error_sampling.project_allowlist"):
+        group_creation_kwargs["times_seen"] = _get_error_weighted_times_seen(event)
 
     try:
         with transaction.atomic(router.db_for_write(Group)):
@@ -1562,25 +1663,41 @@ def _create_group(
             logger.exception("Error after unsticking project counter")
             raise
 
+    create_open_period(group=group, start_time=group.first_seen, event_id=event.event_id)
+
+    if not options.get("issues.action_log.first_seen_on_create.killswitch"):
+        # Group creation is on the ingest hot path, so leave the outbox for the periodic
+        # drain rather than flushing on commit.
+        with outbox_context(flush=False):
+            publish_action(
+                FirstSeenAction(first_seen=group.first_seen),
+                source=ActionSource.SYSTEM,
+                group_id=group.id,
+                project=project,
+                idempotency_key=first_seen_idempotency_key(group.id),
+            )
+
     return group
+
+
+def _get_error_weighted_times_seen(event: BaseEvent) -> int:
+    if event.get_event_type() in ("error", "default"):
+        error_sample_rate = event.data.get("sample_rate")
+        if error_sample_rate is not None and error_sample_rate > 0:
+            return int(1 / error_sample_rate)
+    return 1
 
 
 def _is_stuck_counter_error(err: Exception, project: Project, short_id: int) -> bool:
     """Decide if this is `UniqueViolation` error on the `Group` table's project and short id values."""
 
-    error_message = err.args[0]
-
-    if not error_message.startswith("UniqueViolation"):
-        return False
-
-    for substring in [
-        f"Key (project_id, short_id)=({project.id}, {short_id}) already exists.",
-        'duplicate key value violates unique constraint "sentry_groupedmessage_project_id_short_id',
-    ]:
-        if substring in error_message:
-            return True
-
-    return False
+    return isinstance(err.__cause__, psycopg2.errors.UniqueViolation) and any(
+        s in err.args[0]
+        for s in (
+            f"Key (project_id, short_id)=({project.id}, {short_id}) already exists.",
+            'duplicate key value violates unique constraint "sentry_groupedmessage_project_id_short_id',
+        )
+    )
 
 
 def _handle_stuck_project_counter(project: Project, current_short_id: int) -> int:
@@ -1632,7 +1749,12 @@ def _get_next_short_id(project: Project, delta: int = 1) -> int:
     return short_id
 
 
-def _handle_regression(group: Group, event: BaseEvent, release: Release | None) -> bool | None:
+def _handle_regression(
+    group: Group,
+    event: BaseEvent,
+    release: Release | None,
+    incoming_group_values: Mapping[str, Any] | None = None,
+) -> bool | None:
     if not group.is_resolved():
         return None
 
@@ -1644,9 +1766,6 @@ def _handle_regression(group: Group, event: BaseEvent, release: Release | None) 
     elif has_pending_commit_resolution(group):
         return None
 
-    if not plugin_is_regression(group, event):
-        return None
-
     # we now think its a regression, rely on the database to validate that
     # no one beat us to this
     date = max(event.datetime, group.last_seen)
@@ -1655,17 +1774,14 @@ def _handle_regression(group: Group, event: BaseEvent, release: Release | None) 
             id=group.id,
             # ensure we can't update things if the status has been set to
             # ignored
-            status__in=[GroupStatus.RESOLVED, GroupStatus.UNRESOLVED],
+            status=GroupStatus.RESOLVED,
         )
         .exclude(
             # add to the regression window to account for races here
-            active_at__gte=date
-            - timedelta(seconds=5)
+            active_at__gte=date - timedelta(seconds=5)
         )
         .update(
             active_at=date,
-            # explicitly set last_seen here as ``is_resolved()`` looks
-            # at the value
             last_seen=date,
             status=GroupStatus.UNRESOLVED,
             substatus=GroupSubStatus.REGRESSED,
@@ -1685,13 +1801,6 @@ def _handle_regression(group: Group, event: BaseEvent, release: Release | None) 
             transition_type="automatic",
             sender="handle_regression",
         )
-        if not options.get("groups.enable-post-update-signal"):
-            post_save.send(
-                sender=Group,
-                instance=group,
-                created=False,
-                update_fields=["last_seen", "active_at", "status", "substatus"],
-            )
 
     follows_semver = False
     resolved_in_activity = None
@@ -1746,10 +1855,15 @@ def _handle_regression(group: Group, event: BaseEvent, release: Release | None) 
             )
 
     if is_regression:
-        activity_data: dict[str, str | bool] = {
+        activity_data: dict[str, Any] = {
             "event_id": event.event_id,
             "version": release.version if release else "",
         }
+        if incoming_group_values:
+            event_data = incoming_group_values.get("data", {})
+            activity_data["event_metadata"] = event_data.get("metadata", {})
+            activity_data["event_title"] = event_data.get("title", "")
+            activity_data["event_type"] = event_data.get("type", "default")
         if resolved_in_activity and release:
             activity_data.update(
                 {
@@ -1760,7 +1874,7 @@ def _handle_regression(group: Group, event: BaseEvent, release: Release | None) 
                 }
             )
 
-        Activity.objects.create_group_activity(
+        activity = Activity.objects.create_group_activity(
             group,
             ActivityType.SET_REGRESSION,
             data=activity_data,
@@ -1770,19 +1884,23 @@ def _handle_regression(group: Group, event: BaseEvent, release: Release | None) 
         kick_off_status_syncs.apply_async(
             kwargs={"project_id": group.project_id, "group_id": group.id}
         )
+        create_open_period(group, activity.datetime, event.event_id)
 
     return is_regression
 
 
-def _is_placeholder_title(title):
+def _is_placeholder_title(title: str | None) -> bool:
     return title in PLACEHOLDER_EVENT_TITLES
 
 
-def _is_real_title(title):
+def _is_real_title(title: str | None) -> bool:
     return bool(title) and title not in PLACEHOLDER_EVENT_TITLES
 
 
-def _get_updated_group_title(existing_container, incoming_container):
+def _get_updated_group_title(
+    existing_container: Mapping[str, str | None],
+    incoming_container: Mapping[str, str | None],
+) -> str | None:
     """
     Given either `group.data` or `group.data["metadata"]`, in both existing and incoming forms, pick
     the correct title to use when updating the group. Uses the incoming title (or `None` if there
@@ -1803,8 +1921,8 @@ def _get_updated_group_title(existing_container, incoming_container):
 
     return (
         incoming_title
+        # Real titles beat both placeholder and non-existent titles
         if (
-            # Real titles beat both placeholder and non-existent titles
             _is_real_title(incoming_title)
             or
             # Conversely, placeholder titles lose to both real titles and lack of a title (the
@@ -1846,7 +1964,8 @@ def _process_existing_aggregate(
     if group.first_seen > event.datetime:
         updated_group_values["first_seen"] = event.datetime
 
-    is_regression = _handle_regression(group, event, release)
+    with action_context_scope(source=ActionSource.SYSTEM, actor=SYSTEM_ACTOR):
+        is_regression = _handle_regression(group, event, release, incoming_group_values)
 
     existing_data = group.data
     existing_metadata = group.data.get("metadata", {})
@@ -1867,19 +1986,57 @@ def _process_existing_aggregate(
         **incoming_metadata,
         "title": _get_updated_group_title(existing_metadata, incoming_metadata),
     }
+    initial_priority = updated_group_values["data"]["metadata"].get("initial_priority")
+    if initial_priority is not None:
+        # cast to an int, as we don't want to pickle enums into task args.
+        updated_group_values["data"]["metadata"]["initial_priority"] = int(initial_priority)
 
     # We pass `times_seen` separately from all of the other columns so that `buffer_inr` knows to
     # increment rather than overwrite the existing value
-    buffer_incr(Group, {"times_seen": 1}, {"id": group.id}, updated_group_values)
+    times_seen = 1
+    if group.project_id in options.get("issues.client_error_sampling.project_allowlist"):
+        times_seen = _get_error_weighted_times_seen(event)
+
+    buffer_incr(Group, {"times_seen": times_seen}, {"id": group.id}, updated_group_values)
 
     return bool(is_regression)
 
 
 severity_connection_pool = connection_from_url(
-    settings.SEER_SEVERITY_URL,
+    settings.SEER_SUMMARIZATION_URL,
     retries=settings.SEER_SEVERITY_RETRIES,
-    timeout=settings.SEER_SEVERITY_TIMEOUT,  # Defaults to 300 milliseconds
+    timeout=settings.SEER_SEVERITY_TIMEOUT,
 )
+
+
+class SeverityScoreRequest(TypedDict):
+    message: str
+    has_stacktrace: int
+    handled: bool | None
+    org_id: int
+    project_id: int
+    trigger_timeout: NotRequired[bool]
+    trigger_error: NotRequired[bool]
+
+
+def make_severity_score_request(
+    body: SeverityScoreRequest,
+    connection_pool: HTTPConnectionPool | None = None,
+    timeout: int | float | None = None,
+    viewer_context: SeerViewerContext | None = None,
+) -> BaseHTTPResponse:
+    payload: SeverityScoreRequest = {**body}
+    if options.get("processing.severity-backlog-test.timeout"):
+        payload["trigger_timeout"] = True
+    if options.get("processing.severity-backlog-test.error"):
+        payload["trigger_error"] = True
+    return make_signed_seer_api_request(
+        connection_pool or severity_connection_pool,
+        "/v0/issues/severity-score",
+        body=orjson.dumps(payload),
+        timeout=timeout,
+        viewer_context=viewer_context,
+    )
 
 
 def _get_severity_metadata_for_group(
@@ -1893,7 +2050,7 @@ def _get_severity_metadata_for_group(
 
     Returns {} if conditions aren't met or on exception.
     """
-    from sentry.receivers.rules import PLATFORMS_WITH_PRIORITY_ALERTS
+    PLATFORMS_WITH_PRIORITY_ALERTS = ["python", "javascript"]
 
     if killswitch_matches_context(
         "issues.severity.skip-seer-requests", {"project_id": event.project_id}
@@ -2028,7 +2185,7 @@ def _get_priority_for_group(severity: Mapping[str, Any], kwargs: Mapping[str, An
         return PriorityLevel.MEDIUM
 
 
-def update_severity_error_count(reset=False) -> None:
+def update_severity_error_count(reset: bool = False) -> None:
     timeout = 60 * 60  # 1 hour
     if reset:
         cache.set(SEER_ERROR_COUNT_KEY, 0, timeout=timeout)
@@ -2043,10 +2200,10 @@ def update_severity_error_count(reset=False) -> None:
 
 def _get_severity_score(event: Event) -> tuple[float, str]:
     # Short circuit the severity value if we know the event is fatal or info/debug
-    level = str(event.data.get("level", "error"))
-    if LOG_LEVELS_MAP[level] == logging.FATAL:
+    level_value = parse_log_level(str(event.data.get("level", "error")))
+    if level_value == logging.FATAL:
         return 1.0, "log_level_fatal"
-    if LOG_LEVELS_MAP[level] <= logging.INFO:
+    if level_value is not None and level_value <= logging.INFO:
         return 0.0, "log_level_info"
 
     op = "event_manager._get_severity_score"
@@ -2082,31 +2239,29 @@ def _get_severity_score(event: Event) -> tuple[float, str]:
         )
         return 0.0, "bad_title"
 
-    payload = {
+    payload: SeverityScoreRequest = {
         "message": title,
         "has_stacktrace": int(has_stacktrace(event.data)),
         "handled": is_handled(event.data),
+        "org_id": event.project.organization_id,
+        "project_id": event.project_id,
     }
-
-    if options.get("processing.severity-backlog-test.timeout"):
-        payload["trigger_timeout"] = True
-    if options.get("processing.severity-backlog-test.error"):
-        payload["trigger_error"] = True
 
     logger_data["payload"] = payload
 
-    with sentry_sdk.start_span(op=op):
+    with traces.start_span(name=op, attributes=({"sentry.op": op})):
         try:
             with metrics.timer(op):
                 timeout = options.get(
-                    "issues.severity.seer-timout",
-                    settings.SEER_SEVERITY_TIMEOUT / 1000,
+                    "issues.severity.seer-timeout",
+                    settings.SEER_SEVERITY_TIMEOUT,
                 )
-                response = make_signed_seer_api_request(
-                    severity_connection_pool,
-                    "/v0/issues/severity-score",
-                    body=orjson.dumps(payload),
+                viewer_context = SeerViewerContext(organization_id=event.project.organization_id)
+                response = make_severity_score_request(
+                    payload,
+                    connection_pool=severity_connection_pool,
                     timeout=timeout,
+                    viewer_context=viewer_context,
                 )
                 severity = orjson.loads(response.data).get("severity")
                 reason = "ml"
@@ -2135,7 +2290,7 @@ def _get_severity_score(event: Event) -> tuple[float, str]:
 Attachment = CachedAttachment
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def discard_event(job: Job, attachments: Sequence[Attachment]) -> None:
     """
     Refunds consumed quotas for an event and its attachments.
@@ -2204,33 +2359,7 @@ def discard_event(job: Job, attachments: Sequence[Attachment]) -> None:
     )
 
 
-@sentry_sdk.tracing.trace
-def get_attachments(cache_key: str | None, job: Job) -> list[Attachment]:
-    """
-    Retrieves the list of attachments for this event.
-
-    This method skips attachments that have been marked for rate limiting by
-    earlier ingestion pipeline.
-
-    :param cache_key: The cache key at which the event payload is stored in the
-                      cache. This is used to retrieve attachments.
-    :param job:       The job context container.
-    """
-    if cache_key is None:
-        return []
-
-    project = job["event"].project
-    if not features.has("organizations:event-attachments", project.organization, actor=None):
-        return []
-
-    attachments = list(attachment_cache.get(cache_key))
-    if not attachments:
-        return []
-
-    return [attachment for attachment in attachments if not attachment.rate_limited]
-
-
-@sentry_sdk.tracing.trace
+@traces.trace
 def filter_attachments_for_group(attachments: list[Attachment], job: Job) -> list[Attachment]:
     """
     Removes crash reports exceeding the group-limit.
@@ -2244,9 +2373,6 @@ def filter_attachments_for_group(attachments: list[Attachment], job: Job) -> lis
     :param attachments: The full list of attachments to filter.
     :param job:         The job context container.
     """
-    if not attachments:
-        return attachments
-
     event = job["event"]
     project = event.project
 
@@ -2298,6 +2424,9 @@ def filter_attachments_for_group(attachments: list[Attachment], job: Job) -> lis
 
                 # Quotas are counted with at least ``1`` for attachments.
                 refund_quantity += attachment.size or 1
+                # this instructs the attachment to be removed from storage:
+                attachment.rate_limited = True
+
                 continue
             stored_reports += 1
 
@@ -2322,7 +2451,7 @@ def filter_attachments_for_group(attachments: list[Attachment], job: Job) -> lis
     return filtered
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def save_attachment(
     cache_key: str | None,
     attachment: Attachment,
@@ -2331,6 +2460,7 @@ def save_attachment(
     key_id: int | None = None,
     group_id: int | None = None,
     start_time: float | None = None,
+    is_pending: bool = False,
 ) -> None:
     """
     Persists a cached event attachments into the file store.
@@ -2358,7 +2488,7 @@ def save_attachment(
         timestamp = datetime.now(timezone.utc)
 
     try:
-        attachment.data
+        attachment.stored_id or attachment.load_data(project)
     except MissingAttachmentChunks:
         track_outcome(
             org_id=project.organization_id,
@@ -2371,45 +2501,49 @@ def save_attachment(
             category=DataCategory.ATTACHMENT,
         )
 
-        logger.exception("Missing chunks for cache_key=%s", cache_key)
+        logger.exception("Missing chunks for cache_key=%s", attachment.key)
         return
-    from sentry import ratelimits as ratelimiter
+    # Rate limits protect against filestore write abuse. When stored_id is set,
+    # the payload is already in objectstore and putfile will read from there —
+    # no filestore write occurs, so there is nothing to limit.
+    if not attachment.stored_id:
+        from sentry import ratelimits as ratelimiter
 
-    is_limited, _, _ = ratelimiter.backend.is_limited_with_value(
-        key="event_attachment.save_per_sec",
-        limit=options.get("sentry.save-event-attachments.project-per-sec-limit"),
-        project=project,
-        window=1,
-    )
-    rate_limit_tag = "per_sec"
-    if not is_limited:
         is_limited, _, _ = ratelimiter.backend.is_limited_with_value(
-            key="event_attachment.save_5_min",
-            limit=options.get("sentry.save-event-attachments.project-per-5-minute-limit"),
+            key="event_attachment.save_per_sec",
+            limit=options.get("sentry.save-event-attachments.project-per-sec-limit"),
             project=project,
-            window=5 * 60,
+            window=1,
         )
-        rate_limit_tag = "per_five_min"
-    if is_limited:
-        metrics.incr(
-            "event_manager.attachments.rate_limited", tags={"rate_limit_type": rate_limit_tag}
-        )
-        track_outcome(
-            org_id=project.organization_id,
-            project_id=project.id,
-            key_id=key_id,
-            outcome=Outcome.RATE_LIMITED,
-            reason="rate_limited",
-            timestamp=timestamp,
-            event_id=event_id,
-            category=DataCategory.ATTACHMENT,
-            quantity=attachment.size or 1,
-        )
-        return
+        rate_limit_tag = "per_sec"
+        if not is_limited:
+            is_limited, _, _ = ratelimiter.backend.is_limited_with_value(
+                key="event_attachment.save_5_min",
+                limit=options.get("sentry.save-event-attachments.project-per-5-minute-limit"),
+                project=project,
+                window=5 * 60,
+            )
+            rate_limit_tag = "per_five_min"
+        if is_limited:
+            metrics.incr(
+                "event_manager.attachments.rate_limited", tags={"rate_limit_type": rate_limit_tag}
+            )
+            track_outcome(
+                org_id=project.organization_id,
+                project_id=project.id,
+                key_id=key_id,
+                outcome=Outcome.RATE_LIMITED,
+                reason="rate_limited",
+                timestamp=timestamp,
+                event_id=event_id,
+                category=DataCategory.ATTACHMENT,
+                quantity=attachment.size or 1,
+            )
+            return
 
     file = EventAttachment.putfile(project.id, attachment)
 
-    EventAttachment.objects.create(
+    db_fields = dict(
         # lookup:
         project_id=project.id,
         group_id=group_id,
@@ -2421,9 +2555,28 @@ def save_attachment(
         size=file.size,
         sha1=file.sha1,
         # storage:
-        file_id=file.file_id,
         blob_path=file.blob_path,
+        date_expires=datetime.now(timezone.utc) + timedelta(days=attachment.retention_days),
     )
+
+    if is_pending:
+        if group_id is not None:
+            logger.warning("group_id %s with is_pending=True", group_id)
+
+        # The event this attachment belongs to has not been ingested (yet), so we do not
+        # know whether it will be accepted at all. Park the attachment in
+        # `PendingEventAttachment` with a short TTL; `save_pending_attachments` promotes it
+        # to an `EventAttachment` (and emits the ACCEPTED outcome) once the event is saved.
+        # A row that is never promoted records INVALID(missing_event) when it is deleted.
+        metrics.incr("attachments.pending.create")
+        db_fields.pop("group_id")
+        db_fields["date_expires_retention"] = db_fields["date_expires"]
+        db_fields["date_expires"] = datetime.now(timezone.utc) + PENDING_ATTACHMENT_TTL
+        PendingEventAttachment.objects.create(**db_fields)
+
+        return
+
+    EventAttachment.objects.create(**db_fields)
 
     track_outcome(
         org_id=project.organization_id,
@@ -2461,10 +2614,112 @@ def save_attachments(cache_key: str | None, attachments: list[Attachment], job: 
             key_id=job["key_id"],
             group_id=event.group_id,
             start_time=job["start_time"],
+            is_pending=False,  # we have an event
         )
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
+def save_pending_attachments(
+    *, project: Project, event_id: str, group_id: int | None, source: str
+) -> None:
+    """
+    Promote any :class:`PendingEventAttachment` rows for ``event_id`` into real
+    :class:`EventAttachment` rows, now that the event they belong to has been saved.
+
+    Pending attachments are written by the standalone attachment consumer when the
+    attachment arrives before its event (see :func:`save_attachment`). They carry a
+    short TTL in ``date_expires`` and the real retention date in
+    ``date_expires_retention``; promoting them restores the retention date and
+    attaches the ``group_id``.
+
+    The ACCEPTED outcome is emitted here, on promotion: an attachment whose event never
+    arrives expires without ever being accepted, and records INVALID(missing_event) when
+    it is deleted instead (see :meth:`PendingEventAttachment.track_dropped_outcome`).
+    That is what keeps the race described in
+    :func:`sentry.tasks.post_process.update_existing_attachments` from costing the
+    customer money -- an attachment we drop is an attachment we never billed for.
+
+    Safe to call more than once for the same event, and called from two places for
+    exactly that reason: once when the event is saved, and again in post-processing.
+    ``source`` tags the metric so the two can be told apart.
+    """
+
+    # This runs for every error event of a flagged project, and almost none of them have
+    # a pending attachment. Probe outside a transaction so the common case stays a single
+    # unlocked SELECT rather than a BEGIN/COMMIT round trip.
+    if not PendingEventAttachment.objects.filter(project_id=project.id, event_id=event_id).exists():
+        return
+
+    with transaction.atomic(router.db_for_write(EventAttachment)):
+        # Claim the rows under lock. The insert and the delete below are in the same
+        # transaction, so a concurrent promoter -- a duplicate `event_id`, or a sweep over
+        # rows the ingest-time promotion missed -- re-checks under the lock and finds them
+        # gone instead of inserting a second copy and billing the customer twice.
+        #
+        # The row locks live until this block commits, not for as long as the queryset
+        # object does, so materializing the queryset here is precisely what takes them.
+        # Leaving it lazy would take no locks at all.
+        #
+        # `order_by("id")` keeps the lock order deterministic between two callers claiming
+        # overlapping sets of rows.
+        pending_attachments = list(
+            PendingEventAttachment.objects.filter(project_id=project.id, event_id=event_id)
+            .order_by("id")
+            .select_for_update()
+        )
+        if not pending_attachments:
+            return
+
+        # Pair this against `attachments.pending.create` to see how many pending
+        # attachments are actually making it back out of the table, and split it by
+        # `source` to see how many only got there on the second attempt.
+        metrics.incr(
+            "attachments.pending.persist",
+            amount=len(pending_attachments),
+            tags={"source": source},
+        )
+
+        EventAttachment.objects.bulk_create(
+            EventAttachment(
+                project_id=pending.project_id,
+                group_id=group_id,
+                event_id=pending.event_id,
+                type=pending.type,
+                name=pending.name,
+                content_type=pending.content_type,
+                size=pending.size,
+                sha1=pending.sha1,
+                blob_path=pending.blob_path,
+                date_added=pending.date_added,
+                date_expires=pending.date_expires_retention,
+            )
+            for pending in pending_attachments
+        )
+        # NOTE: A queryset delete does not run `Model.delete`, so the blobs referenced by
+        # these rows survive. That is intentional: the `EventAttachment` rows created above
+        # have taken ownership of them.
+        PendingEventAttachment.objects.filter(
+            id__in=[pending.id for pending in pending_attachments]
+        ).delete()
+
+    for pending in pending_attachments:
+        track_outcome(
+            org_id=project.organization_id,
+            project_id=project.id,
+            # NOTE: the standalone attachment consumer does not know the DSN that was used,
+            # so pending attachments are never attributed to a key.
+            key_id=None,
+            outcome=Outcome.ACCEPTED,
+            reason=None,
+            # Bill the attachment at the time it was ingested, not at promotion time.
+            timestamp=pending.date_added,
+            event_id=event_id,
+            category=DataCategory.ATTACHMENT,
+            quantity=pending.size or 1,
+        )
+
+
+@traces.trace
 def _materialize_event_metrics(jobs: Sequence[Job]) -> None:
     for job in jobs:
         # Ensure the _metrics key exists. This is usually created during
@@ -2484,7 +2739,7 @@ def _materialize_event_metrics(jobs: Sequence[Job]) -> None:
         job["event_metrics"] = event_metrics
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def _calculate_span_grouping(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
     for job in jobs:
         # Make sure this snippet doesn't crash ingestion
@@ -2508,37 +2763,69 @@ def _calculate_span_grouping(jobs: Sequence[Job], projects: ProjectsMapping) -> 
             sentry_sdk.capture_exception()
 
 
-@sentry_sdk.tracing.trace
-def _detect_performance_problems(
-    jobs: Sequence[Job], projects: ProjectsMapping, is_standalone_spans: bool = False
-) -> None:
+@traces.trace
+def _detect_performance_problems(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
     for job in jobs:
-        job["performance_problems"] = detect_performance_problems(
-            job["data"], projects[job["project_id"]], is_standalone_spans=is_standalone_spans
-        )
+        if job["data"].get("_performance_issues_spans"):
+            job["performance_problems"] = []
+        else:
+            job["performance_problems"] = detect_performance_problems(
+                job["data"], projects[job["project_id"]]
+            )
 
 
-@sentry_sdk.tracing.trace
-def _record_transaction_info(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
-    """
-    this function does what we do in post_process for transactions. if this option is
-    turned on, we do the actions here instead of in post_process, with the goal
-    eventually being to not run transactions through post_process
-    """
+INSIGHT_MODULE_TO_PROJECT_FLAG_NAME: dict[InsightModules, str] = {
+    InsightModules.HTTP: "has_insights_http",
+    InsightModules.DB: "has_insights_db",
+    InsightModules.ASSETS: "has_insights_assets",
+    InsightModules.APP_START: "has_insights_app_start",
+    InsightModules.SCREEN_LOAD: "has_insights_screen_load",
+    InsightModules.VITAL: "has_insights_vitals",
+    InsightModules.CACHE: "has_insights_caches",
+    InsightModules.QUEUE: "has_insights_queues",
+    InsightModules.AGENTS: "has_insights_agent_monitoring",
+    InsightModules.MCP: "has_insights_mcp",
+}
+
+
+@traces.trace
+def _record_transaction_info(
+    jobs: Sequence[Job], projects: ProjectsMapping, skip_send_first_transaction: bool
+) -> None:
     for job in jobs:
         try:
             event = job["event"]
 
             project = event.project
-            with sentry_sdk.start_span(op="event_manager.record_transaction_name_for_clustering"):
+            with traces.start_span(
+                name="event_manager.record_transaction_name_for_clustering",
+                attributes={"sentry.op": "event_manager.record_transaction_name_for_clustering"},
+            ):
                 record_transaction_name_for_clustering(project, event.data)
 
-            # these are what the "transaction_processed" signal hooked into
-            # we should not use signals here, so call the recievers directly
-            # instead of sending a signal. we should consider potentially
-            # deleting these
             record_event_processed(project, event)
-            record_release_received(project, event)
+
+            if not skip_send_first_transaction:
+                set_project_flag_and_signal(
+                    project,
+                    "has_transactions",
+                    first_transaction_received,
+                    event=event,
+                )
+
+            spans = [FilterSpan.from_span_v1(span) for span in job["data"]["spans"]]
+            for module in insights_modules(spans):
+                set_project_flag_and_signal(
+                    project,
+                    INSIGHT_MODULE_TO_PROJECT_FLAG_NAME[module],
+                    first_insight_span_received,
+                    module=module,
+                )
+
+            if job["release"]:
+                environment = job["data"].get("environment") or None  # coorce "" to None
+                record_latest_release(project, job["release"], environment)
+                record_release_received(project, job["release"].version)
         except Exception:
             sentry_sdk.capture_exception()
 
@@ -2561,7 +2848,7 @@ def save_grouphash_and_group(
     event: Event,
     new_grouphash: str,
     **group_kwargs: Any,
-) -> tuple[Group, bool]:
+) -> tuple[Group, bool, GroupHash]:
     group = None
     with transaction.atomic(router.db_for_write(GroupHash)):
         group_hash, created = GroupHash.objects.get_or_create(project=project, hash=new_grouphash)
@@ -2575,10 +2862,10 @@ def save_grouphash_and_group(
         # Group, we can guarantee that the Group will exist at this point and
         # fetch it via GroupHash
         group = Group.objects.get(grouphash__project=project, grouphash__hash=new_grouphash)
-    return group, created
+    return group, created, group_hash
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def _send_occurrence_to_platform(jobs: Sequence[Job], projects: ProjectsMapping) -> None:
     for job in jobs:
         event = job["event"]
@@ -2606,8 +2893,12 @@ def _send_occurrence_to_platform(jobs: Sequence[Job], projects: ProjectsMapping)
             produce_occurrence_to_kafka(payload_type=PayloadType.OCCURRENCE, occurrence=occurrence)
 
 
-@sentry_sdk.tracing.trace
-def save_transaction_events(jobs: Sequence[Job], projects: ProjectsMapping) -> Sequence[Job]:
+@traces.trace
+def save_transaction_events(
+    jobs: Sequence[Job],
+    projects: ProjectsMapping,
+    skip_send_first_transaction: bool = False,
+) -> Sequence[Job]:
     from .ingest.types import ConsumerType
 
     organization_ids = {project.organization_id for project in projects.values()}
@@ -2621,22 +2912,37 @@ def save_transaction_events(jobs: Sequence[Job], projects: ProjectsMapping) -> S
                 )
             except KeyError:
                 continue
+    span = traces.get_current_span()
+    if span:
+        span.set_attributes({"jobs": len(jobs), "projects": len(projects)})
 
-    set_measurement(measurement_name="jobs", value=len(jobs))
-    set_measurement(measurement_name="projects", value=len(projects))
+    # NOTE: Keep this list synchronized with sentry/spans/consumers/process_segments/message.py
 
     _get_or_create_release_many(jobs, projects)
     _get_event_user_many(jobs, projects)
-    _derive_plugin_tags_many(jobs, projects)
+    _derive_tags_many(jobs, projects)
     _derive_interface_tags_many(jobs)
     _calculate_span_grouping(jobs, projects)
     _materialize_metadata_many(jobs)
     _get_or_create_environment_many(jobs, projects)
     _get_or_create_release_associated_models(jobs, projects)
-    _tsdb_record_all_metrics(jobs)
     _materialize_event_metrics(jobs)
     _nodestore_save_many(jobs=jobs, app_feature="transactions")
     _eventstream_insert_many(jobs)
+
+    if options.get("store.transactions.check-pending-attachments"):
+        for job in jobs:
+            # NOTE: This puts a postgres query in the critical ingestion path for transactions.
+            # `save_pending_attachments` currently early-returns for most projects, but before graduation,
+            # we should make sure that the extra load on postgres is justifiable, given the facts that transactions
+            # are a legacy feature and transaction attachments are a niche use case.
+            safe_execute(
+                save_pending_attachments,
+                project=projects[job["project_id"]],
+                event_id=job["event"].event_id,
+                group_id=None,
+                source="save_transaction_events",
+            )
 
     for job in jobs:
         track_sampled_event(
@@ -2648,12 +2954,12 @@ def save_transaction_events(jobs: Sequence[Job], projects: ProjectsMapping) -> S
     _track_outcome_accepted_many(jobs)
     _detect_performance_problems(jobs, projects)
     _send_occurrence_to_platform(jobs, projects)
-    _record_transaction_info(jobs, projects)
+    _record_transaction_info(jobs, projects, skip_send_first_transaction)
 
     return jobs
 
 
-@sentry_sdk.tracing.trace
+@traces.trace
 def save_generic_events(jobs: Sequence[Job], projects: ProjectsMapping) -> Sequence[Job]:
     organization_ids = {project.organization_id for project in projects.values()}
     organizations = {o.id: o for o in Organization.objects.get_many_from_cache(organization_ids)}
@@ -2666,11 +2972,20 @@ def save_generic_events(jobs: Sequence[Job], projects: ProjectsMapping) -> Seque
 
     _get_or_create_release_many(jobs, projects)
     _get_event_user_many(jobs, projects)
-    _derive_plugin_tags_many(jobs, projects)
+    _derive_tags_many(jobs, projects)
     _derive_interface_tags_many(jobs)
     _materialize_metadata_many(jobs)
     _get_or_create_environment_many(jobs, projects)
     _materialize_event_metrics(jobs)
     _nodestore_save_many(jobs=jobs, app_feature="issue_platform")
+
+    for job in jobs:
+        safe_execute(
+            save_pending_attachments,
+            project=projects[job["project_id"]],
+            event_id=job["event"].event_id,
+            group_id=None,
+            source="save_generic_events",
+        )
 
     return jobs

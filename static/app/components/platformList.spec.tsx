@@ -1,39 +1,28 @@
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
+import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import PlatformList from 'sentry/components/platformList';
-import type {PlatformKey} from 'sentry/types/project';
+import type {PlatformKey} from 'sentry/types/platform';
 
-describe('PlatformList', function () {
+import {PlatformList} from './platformList';
+
+describe('PlatformList', () => {
   const platforms: PlatformKey[] = ['java', 'php', 'javascript', 'cocoa-swift', 'ruby'];
 
-  it('renders max of three icons from platforms', function () {
+  it('renders max of three icons from platforms', () => {
     render(<PlatformList platforms={platforms} />);
-    expect(screen.getAllByRole('img')).toHaveLength(3);
+    // Icons are decorative (alt="") so they are queried by test id rather than
+    // the img role.
+    expect(screen.getAllByTestId(/^platform-icon-/)).toHaveLength(3);
   });
 
-  it('renders default if no platforms', function () {
+  it('renders default if no platforms', () => {
     render(<PlatformList platforms={[]} />);
-    expect(screen.getByRole('img')).toBeInTheDocument();
+    expect(screen.getByTestId('platform-icon-default')).toBeInTheDocument();
   });
 
-  it('displays counter', async function () {
-    render(<PlatformList platforms={platforms} showCounter />);
-    const icons = screen.getAllByRole('img');
-    expect(icons).toHaveLength(3);
-
-    // Check tooltip content,
-    const extra = screen.getByText('2');
-    await userEvent.hover(extra);
-    expect(await screen.findByText('2 other platforms')).toBeInTheDocument();
-  });
-
-  it('displays counter according to the max value', function () {
+  it('displays max number of icons', () => {
     const max = 2;
-    render(<PlatformList platforms={platforms} max={max} showCounter />);
-    const icons = screen.getAllByRole('img');
+    render(<PlatformList platforms={platforms} max={max} />);
+    const icons = screen.getAllByTestId(/^platform-icon-/);
     expect(icons).toHaveLength(max);
-
-    const extraCounter = platforms.length - max;
-    expect(screen.getByText(extraCounter)).toBeInTheDocument();
   });
 });

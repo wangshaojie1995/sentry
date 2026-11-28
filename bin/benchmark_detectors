@@ -8,16 +8,17 @@ NOTE: This currently only supports FileIOMainThreadDetector.
 
 Usage: python benchmark_detectors
 """
+
 from sentry.runner import configure
 
 configure()
 import time
 import sentry_sdk
 from sentry.testutils.performance_issues.event_generators import get_event  # noqa: S007
-from sentry.utils.performance_issues.detectors.io_main_thread_detector import (
+from sentry.issue_detection.detectors.io_main_thread_detector import (
     FileIOMainThreadDetector,
 )
-from sentry.utils.performance_issues.performance_detection import (
+from sentry.issue_detection.performance_detection import (
     get_detection_settings,
     run_detector_on_data,
 )
@@ -46,7 +47,7 @@ def main():
     ops = count * len(events)
     print(f"{ops:,} ops")  # noqa
     print(f"{elapsed:.3f} s")  # noqa
-    print(f"{ops/elapsed:,.2f} ops/s")  # noqa
+    print(f"{ops / elapsed:,.2f} ops/s")  # noqa
 
 
 if __name__ == "__main__":

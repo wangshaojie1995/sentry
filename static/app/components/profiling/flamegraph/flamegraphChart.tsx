@@ -1,7 +1,8 @@
-import type {CSSProperties} from 'react';
 import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import styled from '@emotion/styled';
 import {mat3, vec2} from 'gl-matrix';
+
+import type {CSS} from '@sentry/scraps/cssTypes';
 
 import {t} from 'sentry/locale';
 import type {RequestState} from 'sentry/types/core';
@@ -17,7 +18,6 @@ import {
   transformMatrixBetweenRect,
 } from 'sentry/utils/profiling/gl/utils';
 import {FlamegraphChartRenderer} from 'sentry/utils/profiling/renderers/chartRenderer';
-import type {Rect} from 'sentry/utils/profiling/speedscope';
 import {formatTo, type ProfilingFormatterUnit} from 'sentry/utils/profiling/units/units';
 
 import {useCanvasScroll} from './interactions/useCanvasScroll';
@@ -31,7 +31,6 @@ import {
 import {FlamegraphChartTooltip} from './flamegraphChartTooltip';
 
 interface FlamegraphChartProps {
-  canvasBounds: Rect;
   canvasPoolManager: CanvasPoolManager;
   chart: FlamegraphChartModel | null;
   chartCanvas: FlamegraphCanvas | null;
@@ -51,7 +50,6 @@ export function FlamegraphChart({
   chartCanvas,
   chartCanvasRef,
   setChartCanvasRef,
-  canvasBounds,
   noMeasurementMessage,
   configViewUnit,
 }: FlamegraphChartProps) {
@@ -65,6 +63,7 @@ export function FlamegraphChart({
   >(null);
 
   const configSpaceCursorRef = useRef<vec2 | null>(null);
+  // oxlint-disable-next-line react/refs
   configSpaceCursorRef.current = configSpaceCursor;
 
   const chartRenderer = useMemo(() => {
@@ -123,6 +122,7 @@ export function FlamegraphChart({
 
   useEffect(() => {
     drawchart();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
   }, [drawchart, configSpaceCursor]);
 
   useEffect(() => {
@@ -210,10 +210,7 @@ export function FlamegraphChart({
     canvas: chartCanvasRef,
   });
 
-  useInteractionViewCheckPoint({
-    view: chartView,
-    lastInteraction,
-  });
+  useInteractionViewCheckPoint({view: chartView, lastInteraction});
 
   // When a user click anywhere outside the spans, clear cursor and selected node
   useEffect(() => {
@@ -310,7 +307,6 @@ export function FlamegraphChart({
           chartCanvas={chartCanvas}
           chartView={chartView}
           chartRenderer={chartRenderer}
-          canvasBounds={canvasBounds}
           configViewUnit={configViewUnit}
         />
       ) : null}
@@ -324,7 +320,7 @@ export function FlamegraphChart({
   );
 }
 
-const Canvas = styled('canvas')<{cursor?: CSSProperties['cursor']}>`
+const Canvas = styled('canvas')<{cursor?: CSS['cursor']}>`
   width: 100%;
   height: 100%;
   position: absolute;

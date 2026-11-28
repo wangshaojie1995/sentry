@@ -1,15 +1,20 @@
-import {forwardRef as reactForwardRef, useEffect, useState} from 'react';
+import {useEffect, useState} from 'react';
+import styled from '@emotion/styled';
 
-import Input from 'sentry/components/input';
-import {Tooltip} from 'sentry/components/tooltip';
+import {Slider} from '@sentry/scraps/slider';
+
 import {t} from 'sentry/locale';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 
-import Slider from './slider';
-import SliderAndInputWrapper from './sliderAndInputWrapper';
-import SliderLabel from './sliderLabel';
+import {SliderAndInputWrapper} from './sliderAndInputWrapper';
+import {SliderLabel} from './sliderLabel';
 
 type SliderProps = {
+  /**
+   * Array of allowed values. Make sure `value` is in this list.
+   * THIS NEEDS TO BE SORTED
+   */
+  allowedValues: number[];
   name: string;
 
   /**
@@ -21,91 +26,43 @@ type SliderProps = {
    */
   value: number | '';
 
-  /**
-   * Array of allowed values. Make sure `value` is in this list.
-   * THIS NEEDS TO BE SORTED
-   */
-  allowedValues?: number[];
-
   'aria-label'?: string;
 
   className?: string;
-
-  disabled?: boolean;
-
-  disabledReason?: React.ReactNode;
-  /**
-   * Render prop for slider's label
-   * Is passed the value as an argument
-   */
-  formatLabel?: (value: number | '') => React.ReactNode;
-
-  forwardRef?: React.Ref<HTMLDivElement>;
 
   /**
    * HTML id of the range input
    */
   id?: string;
 
-  /**
-   * max allowed value, not needed if using `allowedValues`
-   */
-  max?: number;
-  /**
-   * min allowed value, not needed if using `allowedValues`
-   */
-  min?: number;
-
-  /**
-   * This is called when *any* MouseUp or KeyUp event happens.
-   * Used for "smart" Fields to trigger a "blur" event. `onChange` can
-   * be triggered quite frequently
-   */
-  onBlur?: (
-    event: React.MouseEvent<HTMLInputElement> | React.KeyboardEvent<HTMLInputElement>
-  ) => void;
-
   onChange?: (
     value: SliderProps['value'],
     event: React.ChangeEvent<HTMLInputElement>
   ) => void;
-  /**
-   * Placeholder for custom input
-   */
-  placeholder?: string;
-  /**
-   * Show input control for custom values
-   */
-  showCustomInput?: boolean;
+  ref?: React.Ref<HTMLDivElement>;
   /**
    * Show label with current value
    */
   showLabel?: boolean;
-  step?: number;
 };
 
-function RangeSlider({
+export function RangeSlider({
   id,
   value,
   allowedValues,
-  showCustomInput,
   name,
-  disabled,
-  placeholder,
-  formatLabel,
   className,
-  onBlur,
   onChange,
-  forwardRef,
-  disabledReason,
+  ref,
   showLabel = true,
   ...props
 }: SliderProps) {
   const [sliderValue, setSliderValue] = useState(
-    allowedValues ? allowedValues.indexOf(Number(value || 0)) : value
+    allowedValues.indexOf(Number(value || 0))
   );
 
   useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-derived-state
     updateSliderValue();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
@@ -115,117 +72,56 @@ function RangeSlider({
       return;
     }
 
-    const newSliderValueIndex = allowedValues?.indexOf(Number(value || 0)) ?? -1;
+    const newSliderValueIndex = allowedValues.indexOf(Number(value || 0));
 
-    // If `allowedValues` is defined, then `sliderValue` represents index to `allowedValues`
+    // `sliderValue` represents index to `allowedValues`
     if (newSliderValueIndex > -1) {
       setSliderValue(newSliderValueIndex);
       return;
     }
 
-    setSliderValue(value);
+    setSliderValue(value === '' ? 0 : value);
   }
 
-  function getActualValue(newSliderValue: SliderProps['value']): SliderProps['value'] {
-    if (!allowedValues) {
-      return newSliderValue;
-    }
-
-    // If `allowedValues` is defined, then `sliderValue` represents index to `allowedValues`
-    // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
-    return allowedValues[newSliderValue];
+  function getActualValue(newSliderValue: number): number {
+    return allowedValues[newSliderValue]!;
   }
 
-  function handleInput(e: React.ChangeEvent<HTMLInputElement>) {
-    const newSliderValue = parseFloat(e.target.value);
+  function handleSliderChange(newSliderValue: number) {
     setSliderValue(newSliderValue);
-    onChange?.(getActualValue(newSliderValue), e);
+    // Legacy onChange takes (value, event) but the new Slider no longer provides an event.
+    // Pass a synthetic-like object for backward compat with callers that destructure the event.
+    onChange?.(getActualValue(newSliderValue), {
+      currentTarget: {valueAsNumber: newSliderValue},
+    } as React.ChangeEvent<HTMLInputElement>);
   }
 
-  function handleCustomInputChange(e: React.ChangeEvent<HTMLInputElement>) {
-    setSliderValue(parseFloat(e.target.value) || 0);
-  }
-
-  function handleBlur(
-    e: React.MouseEvent<HTMLInputElement> | React.KeyboardEvent<HTMLInputElement>
-  ) {
-    if (typeof onBlur !== 'function') {
-      return;
-    }
-
-    onBlur(e);
-  }
-
-  function getSliderData() {
-    if (!allowedValues) {
-      const {min, max, step} = props;
-      return {
-        min,
-        max,
-        step,
-        actualValue: sliderValue,
-        displayValue: sliderValue,
-      };
-    }
-
-    // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
-    const actualValue = allowedValues[sliderValue];
-
-    return {
-      step: 1,
-      min: 0,
-      max: allowedValues.length - 1,
-      actualValue,
-      displayValue: defined(actualValue) ? actualValue : t('Invalid value'),
-    };
-  }
-
-  const {min, max, step, actualValue, displayValue} = getSliderData();
-  const labelText = formatLabel?.(actualValue) ?? displayValue;
+  const actualValue = allowedValues[sliderValue];
+  const min = 0;
+  const max = allowedValues.length - 1;
+  const displayValue = defined(actualValue) ? actualValue : t('Invalid value');
+  const labelText = displayValue;
 
   return (
-    <div className={className} ref={forwardRef}>
-      {!showCustomInput && showLabel && <SliderLabel>{labelText}</SliderLabel>}
-      <Tooltip title={disabledReason} disabled={!disabled} skipWrapper isHoverable>
-        <SliderAndInputWrapper showCustomInput={showCustomInput}>
-          <Slider
-            type="range"
-            name={name}
-            id={id}
-            min={min}
-            max={max}
-            step={step}
-            disabled={disabled}
-            onChange={handleInput}
-            onInput={handleInput}
-            onMouseUp={handleBlur}
-            onKeyUp={handleBlur}
-            value={sliderValue}
-            hasLabel={!showCustomInput}
-            aria-valuetext={labelText}
-            aria-label={props['aria-label']}
-          />
-          {showCustomInput && (
-            <Input
-              placeholder={placeholder}
-              value={sliderValue}
-              onChange={handleCustomInputChange}
-              onBlur={handleInput}
-            />
-          )}
-        </SliderAndInputWrapper>
-      </Tooltip>
+    <div className={className} ref={ref}>
+      {showLabel && <SliderLabel>{labelText}</SliderLabel>}
+      <SliderAndInputWrapper>
+        <StyledSlider
+          name={name}
+          id={id}
+          min={min}
+          max={max}
+          onChange={handleSliderChange}
+          value={sliderValue}
+          aria-valuetext={String(labelText)}
+          aria-label={props['aria-label']}
+          formatOptions={showLabel ? undefined : 'hidden'}
+        />
+      </SliderAndInputWrapper>
     </div>
   );
 }
 
-const RangeSliderContainer = reactForwardRef(function RangeSliderContainer(
-  props: SliderProps,
-  ref: React.Ref<any>
-) {
-  return <RangeSlider {...props} forwardRef={ref} />;
-});
-
-export default RangeSliderContainer;
-
-export type {SliderProps};
+const StyledSlider = styled(Slider)`
+  margin: ${p => p.theme.space.md} 0;
+`;

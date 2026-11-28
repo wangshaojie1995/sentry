@@ -1,16 +1,14 @@
 from django.urls import re_path
-from django.views.generic import TemplateView
 
 import sentry.web.frontend.debug.mail
-from sentry.integrations.web.debug.debug_notify_disable import DebugNotifyDisableView
-from sentry.sentry_apps.web.debug_sentry_app_notify_disable import DebugSentryAppNotifyDisableView
 from sentry.web.frontend.debug import debug_auth_views
+from sentry.web.frontend.debug.charts.debug_chart_renderer import DebugChartRendererView
+from sentry.web.frontend.debug.charts.metric_alert_charts import DebugMetricAlertChartRendererView
 from sentry.web.frontend.debug.debug_assigned_email import (
     DebugAssignedEmailView,
     DebugSelfAssignedEmailView,
     DebugSelfAssignedTeamEmailView,
 )
-from sentry.web.frontend.debug.debug_chart_renderer import DebugChartRendererView
 from sentry.web.frontend.debug.debug_codeowners_auto_sync_failure_email import (
     DebugCodeOwnersAutoSyncFailureView,
 )
@@ -21,7 +19,6 @@ from sentry.web.frontend.debug.debug_cron_muted_monitor_email import DebugCronMu
 from sentry.web.frontend.debug.debug_error_embed import DebugErrorPageEmbedView
 from sentry.web.frontend.debug.debug_feedback_issue import DebugFeedbackIssueEmailView
 from sentry.web.frontend.debug.debug_generic_issue import DebugGenericIssueEmailView
-from sentry.web.frontend.debug.debug_incident_trigger_email import DebugIncidentTriggerEmailView
 from sentry.web.frontend.debug.debug_invalid_identity_email import DebugInvalidIdentityEmailView
 from sentry.web.frontend.debug.debug_mfa_added_email import DebugMfaAddedEmailView
 from sentry.web.frontend.debug.debug_mfa_removed_email import DebugMfaRemovedEmailView
@@ -29,10 +26,6 @@ from sentry.web.frontend.debug.debug_missing_member_nudge_email import DebugMiss
 from sentry.web.frontend.debug.debug_new_release_email import DebugNewReleaseEmailView
 from sentry.web.frontend.debug.debug_new_user_feedback_email import DebugNewUserFeedbackEmailView
 from sentry.web.frontend.debug.debug_note_email import DebugNoteEmailView
-from sentry.web.frontend.debug.debug_oauth_authorize import (
-    DebugOAuthAuthorizeErrorView,
-    DebugOAuthAuthorizeView,
-)
 from sentry.web.frontend.debug.debug_onboarding_continuation_email import (
     DebugOrganizationOnboardingContinuationEmail,
 )
@@ -69,9 +62,6 @@ from sentry.web.frontend.debug.debug_trigger_error import DebugTriggerErrorView
 from sentry.web.frontend.debug.debug_unable_to_delete_repository import (
     DebugUnableToDeleteRepository,
 )
-from sentry.web.frontend.debug.debug_unable_to_fetch_commits_email import (
-    DebugUnableToFetchCommitsEmailView,
-)
 from sentry.web.frontend.debug.debug_unassigned_email import DebugUnassignedEmailView
 from sentry.web.frontend.debug.debug_weekly_report import DebugWeeklyReportView
 
@@ -79,7 +69,7 @@ urlpatterns = [
     re_path(r"^debug/mail/error-alert/$", sentry.web.frontend.debug.mail.alert),
     re_path(r"^debug/mail/feedback-alert/$", DebugFeedbackIssueEmailView.as_view()),
     re_path(
-        r"^debug/mail/performance-alert/(?P<sample_name>[^\/]+)?/$",
+        r"^debug/mail/performance-alert/(?P<sample_name>[^/]+)?/$",
         DebugPerformanceIssueEmailView.as_view(),
     ),
     re_path(r"^debug/mail/generic-alert/$", DebugGenericIssueEmailView.as_view()),
@@ -128,7 +118,6 @@ urlpatterns = [
         r"^debug/mail/relocation-succeeded/$", sentry.web.frontend.debug.mail.relocation_succeeded
     ),
     re_path(r"^debug/mail/unable-to-delete-repo/$", DebugUnableToDeleteRepository.as_view()),
-    re_path(r"^debug/mail/unable-to-fetch-commits/$", DebugUnableToFetchCommitsEmailView.as_view()),
     re_path(r"^debug/mail/unassigned/$", DebugUnassignedEmailView.as_view()),
     re_path(r"^debug/mail/weekly-reports/$", DebugWeeklyReportView.as_view()),
     re_path(r"^debug/mail/org-delete-confirm/$", sentry.web.frontend.debug.mail.org_delete_confirm),
@@ -144,18 +133,13 @@ urlpatterns = [
     re_path(
         r"^debug/mail/sso-unlinked/no-password/$", DebugSsoUnlinkedNoPasswordEmailView.as_view()
     ),
-    re_path(r"^debug/mail/incident-trigger/$", DebugIncidentTriggerEmailView.as_view()),
     re_path(r"^debug/mail/setup-2fa/$", DebugSetup2faEmailView.as_view()),
     re_path(r"^debug/embed/error-page/$", DebugErrorPageEmbedView.as_view()),
     re_path(r"^debug/trigger-error/$", DebugTriggerErrorView.as_view()),
     re_path(r"^debug/auth-confirm-identity/$", debug_auth_views.DebugAuthConfirmIdentity.as_view()),
     re_path(r"^debug/auth-confirm-link/$", debug_auth_views.DebugAuthConfirmLink.as_view()),
-    re_path(r"^debug/sudo/$", TemplateView.as_view(template_name="sentry/account/sudo.html")),
-    re_path(r"^debug/oauth/authorize/$", DebugOAuthAuthorizeView.as_view()),
-    re_path(r"^debug/oauth/authorize/error/$", DebugOAuthAuthorizeErrorView.as_view()),
-    re_path(r"^debug/chart-renderer/$", DebugChartRendererView.as_view()),
-    re_path(r"^debug/mail/notify-disable/$", DebugNotifyDisableView.as_view()),
-    re_path(r"^debug/mail/sentry-app-notify-disable/$", DebugSentryAppNotifyDisableView.as_view()),
+    re_path(r"^debug/charts/chart-renderer/$", DebugChartRendererView.as_view()),
+    re_path(r"^debug/charts/metric-alert-charts/$", DebugMetricAlertChartRendererView.as_view()),
     re_path(r"^debug/mail/cron-broken-monitor-email/$", DebugCronBrokenMonitorEmailView.as_view()),
     re_path(r"^debug/mail/cron-muted-monitor-email/$", DebugCronMutedMonitorEmailView.as_view()),
 ]

@@ -4,44 +4,45 @@ import Jed from 'jed';
 // @ts-expect-error TS(7016): Could not find a declaration file for module 'spri... Remove this comment to see the full error message
 import {sprintf} from 'sprintf-js';
 
-import toArray from 'sentry/utils/array/toArray';
-import localStorage from 'sentry/utils/localStorage';
+import type {Translation} from '@sentry/scraps/translation';
 
-const markerStyles = {
-  background: '#ff801790',
-  outline: '2px solid #ff801790',
-};
+import {toArray} from './utils/array/toArray';
+import {localStorageWrapper} from './utils/localStorage';
 
-const LOCALE_DEBUG = localStorage.getItem('localeDebug') === '1';
+const markerStyles = {background: '#ff801790', outline: '2px solid #ff801790'};
+
+const LOCALE_DEBUG = localStorageWrapper.getItem('localeDebug') === '1';
+
+export function toggleLocaleDebug() {
+  const next = localStorageWrapper.getItem('localeDebug') !== '1';
+  localStorageWrapper.setItem('localeDebug', next ? '1' : '0');
+  window.location.reload();
+}
 
 export const DEFAULT_LOCALE_DATA = {
-  '': {
-    domain: 'sentry',
-    lang: 'en',
-    plural_forms: 'nplurals=2; plural=(n != 1);',
-  },
+  '': {domain: 'sentry', lang: 'en', plural_forms: 'nplurals=2; plural=(n != 1);'},
 };
-
-export function setLocaleDebug(value: boolean) {
-  localStorage.setItem('localeDebug', value ? '1' : '0');
-  // eslint-disable-next-line no-console
-  console.log(`Locale debug is: ${value ? 'on' : 'off'}. Reload page to apply changes!`);
-}
-
-/**
- * Toggles the locale debug flag in local storage, but does _not_ reload the
- * page. The caller should do this.
- */
-export function toggleLocaleDebug() {
-  const currentValue = localStorage.getItem('localeDebug');
-  setLocaleDebug(currentValue !== '1');
-}
 
 /**
  * Global Jed locale object loaded with translations via setLocale
  */
-let i18n: Jed | null = null;
+let i18n: Jed = new Jed({
+  domain: 'sentry',
+  missing_key_callback: () => {},
+  locale_data: {sentry: DEFAULT_LOCALE_DATA},
+});
 const staticTranslations = new Set<string>();
+const localeListeners = new Set<() => void>();
+let localeSnapshot = createLocaleSnapshot(i18n, 'en');
+
+export function subscribeLocale(onChange: () => void): () => void {
+  localeListeners.add(onChange);
+  return () => localeListeners.delete(onChange);
+}
+
+export function getLocaleSnapshot() {
+  return localeSnapshot;
+}
 
 /**
  * Set the current application locale.
@@ -51,34 +52,46 @@ const staticTranslations = new Set<string>();
  * to lookup translations at runtime.
  */
 export function setLocale(translations: any): Jed {
-  i18n = new Jed({
+  const client = new Jed({
     domain: 'sentry',
     missing_key_callback: () => {},
-    locale_data: {
-      sentry: translations,
-    },
+    locale_data: {sentry: translations},
   });
+  i18n = client;
+  localeSnapshot = createLocaleSnapshot(
+    client,
+    (translations['']?.lang ?? translations['']?.language ?? 'en').replace('_', '-')
+  );
+  localeListeners.forEach(onChange => onChange());
+  return client;
+}
 
-  return i18n;
+function createLocaleSnapshot(
+  client: Jed,
+  locale: string
+): {locale: string; messages: Translation} {
+  return {
+    locale,
+    messages: {
+      t: (message, ...args) => {
+        const value: string = client.gettext(message);
+        if (args.length === 0) {
+          staticTranslations.add(value);
+          return mark(value);
+        }
+        return mark(format(value, args) as string);
+      },
+      tn: (singular, plural, count) => translatePlural(client, singular, plural, count),
+      pgettext: (context, message) => {
+        const value: string = client.pgettext(context, message);
+        staticTranslations.add(value);
+        return mark(value);
+      },
+    },
+  };
 }
 
 type FormatArg = ComponentMap | React.ReactNode;
-
-/**
- * Helper to return the i18n client, and initialize for the default locale (English)
- * if it has otherwise not been initialized.
- */
-function getClient(): Jed | null {
-  if (!i18n) {
-    // If this happens, it could mean that an import was added/changed where
-    // locale initialization does not happen soon enough.
-    // eslint-disable-next-line no-console
-    console.warn('Locale not set, defaulting to English');
-    return setLocale(DEFAULT_LOCALE_DATA);
-  }
-
-  return i18n;
-}
 
 export function isStaticString(formatString: string): boolean {
   if (formatString.trim() === '') {
@@ -156,7 +169,7 @@ type TemplateSubvalue = string | {group: string; id: string};
 /**
  * ParsedTemplate is a mapping of group names to Template Subvalue arrays.
  */
-type ParsedTemplate = {[group: string]: TemplateSubvalue[]};
+type ParsedTemplate = Record<string, TemplateSubvalue[]>;
 
 /**
  * ComponentMap maps template group keys to react node instances.
@@ -168,7 +181,7 @@ type ParsedTemplate = {[group: string]: TemplateSubvalue[]};
  * In the above example the component map of {groupName: <strong>text</strong>}
  * will be translated to `<strong>this string is the sub value</strong>`.
  */
-type ComponentMap = {[group: string]: React.ReactNode};
+type ComponentMap = Record<string, React.ReactNode>;
 
 /**
  * Parses a template string into groups.
@@ -176,7 +189,7 @@ type ComponentMap = {[group: string]: React.ReactNode};
  * The top level group will be keyed as `root`. All other group names will have
  * been extracted from the template string.
  */
-export function parseComponentTemplate(template: string): ParsedTemplate {
+function parseComponentTemplate(template: string): ParsedTemplate {
   const parsed: ParsedTemplate = {};
   let groupId = 1;
 
@@ -241,10 +254,10 @@ export function parseComponentTemplate(template: string): ParsedTemplate {
  * Renders a parsed template into a React tree given a ComponentMap to use for
  * the parsed groups.
  */
-export function renderTemplate(
+function renderTemplate(
   template: ParsedTemplate,
   components: ComponentMap
-): React.ReactNode {
+): React.JSX.Element {
   let idx = 0;
 
   function renderGroup(name: string, id: string) {
@@ -281,7 +294,7 @@ export function renderTemplate(
  * mark is used to debug translations by visually marking translated strings.
  *
  * NOTE: This is a no-op and will return the node if LOCALE_DEBUG is not
- * currently enabled. See setLocaleDebug and toggleLocaleDebug.
+ * currently enabled. See the LOCALE_DEBUG local-storage key.
  */
 function mark<T extends React.ReactNode>(node: T): T {
   if (!LOCALE_DEBUG) {
@@ -296,14 +309,12 @@ function mark<T extends React.ReactNode>(node: T): T {
     type: Symbol.for('react.fragment'),
     key: null,
     ref: null,
-    props: {
-      style: markerStyles,
-      children: toArray(node),
-    },
+    props: {style: markerStyles, children: toArray(node)},
     _owner: null,
     _store: {},
   };
 
+  // eslint-disable-next-line @typescript-eslint/no-base-to-string
   proxy.toString = () => '✅' + node + '✅';
   // TODO(TS): Should proxy be created using `React.createElement`?
   return proxy as any as T;
@@ -317,7 +328,7 @@ function mark<T extends React.ReactNode>(node: T): T {
  *
  * [0]: https://github.com/alexei/sprintf.js
  */
-export function format(formatString: string, args: FormatArg[]): React.ReactNode {
+function format(formatString: string, args: FormatArg[]): React.ReactNode {
   if (argsInvolveReact(args)) {
     return formatForReact(formatString, args);
   }
@@ -333,8 +344,8 @@ export function format(formatString: string, args: FormatArg[]): React.ReactNode
  *
  * [0]: https://github.com/alexei/sprintf.js
  */
-export function gettext(string: string, ...args: FormatArg[]): string {
-  const val: string = getClient().gettext(string);
+function gettext(string: string, ...args: FormatArg[]): string {
+  const val: string = i18n.gettext(string);
 
   if (args.length === 0) {
     staticTranslations.add(val);
@@ -357,7 +368,16 @@ export function gettext(string: string, ...args: FormatArg[]): string {
  *
  * [0]: https://github.com/alexei/sprintf.js
  */
-export function ngettext(singular: string, plural: string, ...args: FormatArg[]): string {
+function ngettext(singular: string, plural: string, ...args: FormatArg[]): string {
+  return translatePlural(i18n, singular, plural, ...args);
+}
+
+function translatePlural(
+  client: Jed,
+  singular: string,
+  plural: string,
+  ...args: FormatArg[]
+): string {
   let countArg = 0;
 
   if (args.length > 0) {
@@ -382,7 +402,7 @@ export function ngettext(singular: string, plural: string, ...args: FormatArg[])
   }
 
   // XXX(ts): See XXX in gettext.
-  return mark(format(getClient().ngettext(singular, plural, countArg), args) as string);
+  return mark(format(client.ngettext(singular, plural, countArg), args) as string);
 }
 
 /**
@@ -401,23 +421,31 @@ export function ngettext(singular: string, plural: string, ...args: FormatArg[])
  *
  * You may recursively nest additional groups within the grouped string values.
  */
-export function gettextComponentTemplate(
+function gettextComponentTemplate(
   template: string,
   components: ComponentMap
-): JSX.Element {
-  const parsedTemplate = parseComponentTemplate(getClient().gettext(template));
-  return mark(renderTemplate(parsedTemplate, components) as JSX.Element);
+): React.JSX.Element {
+  const parsedTemplate = parseComponentTemplate(i18n.gettext(template));
+  return mark(renderTemplate(parsedTemplate, {...components}));
 }
 
 /**
- * Helper over `gettextComponentTemplate` with a pre-populated `<code />` component that
- * is commonly used.
+ * Translates a string without formatting support. Used for translating
+ * pre-extracted strings like attribute descriptions from @sentry/conventions/attributes/search.
+ * This function is intentionally not included in the gettext extraction script.
  */
-export function tctCode(template: string, components: ComponentMap = {}) {
-  return gettextComponentTemplate(template, {code: <code />, ...components});
+function gettextDescription(string: string): string {
+  const val: string = i18n.gettext(string);
+  staticTranslations.add(val);
+  return mark(val);
 }
 
 /**
  * Shorthand versions should primarily be used.
  */
-export {gettext as t, gettextComponentTemplate as tct, ngettext as tn};
+export {
+  gettext as t,
+  gettextComponentTemplate as tct,
+  ngettext as tn,
+  gettextDescription as td,
+};

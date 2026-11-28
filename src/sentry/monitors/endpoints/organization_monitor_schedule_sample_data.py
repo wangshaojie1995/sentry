@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import zoneinfo
 from datetime import datetime
-from typing import cast
 
 from cronsim import CronSim
 from dateutil import rrule
@@ -12,12 +11,11 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.organization import OrganizationEndpoint
 from sentry.models.organization import Organization
 from sentry.monitors.models import ScheduleType
 from sentry.monitors.schedule import SCHEDULE_INTERVAL_MAP
-from sentry.monitors.types import IntervalUnit
 from sentry.monitors.validators import ConfigValidator
 
 MAX_TICKS = 100
@@ -27,21 +25,13 @@ class SampleScheduleConfigValidator(ConfigValidator):
     num_ticks = serializers.IntegerField(min_value=1, max_value=MAX_TICKS)
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class OrganizationMonitorScheduleSampleDataEndpoint(OrganizationEndpoint):
     publish_status = {"GET": ApiPublishStatus.PRIVATE}
     owner = ApiOwner.CRONS
 
     def get(self, request: Request, organization: Organization) -> Response:
-        # Convert query params to a form the validator can use
-        config_data: dict[str, list | str] = {}
-        for key, val in request.GET.lists():
-            if key == "schedule" and len(val) > 1:
-                config_data[key] = [int(val[0]), val[1]]
-            else:
-                config_data[key] = val[0]
-
-        validator = SampleScheduleConfigValidator(data=config_data)
+        validator = SampleScheduleConfigValidator(data=request.GET)
         if not validator.is_valid():
             return self.respond(validator.errors, status=400)
 
@@ -60,7 +50,7 @@ class OrganizationMonitorScheduleSampleDataEndpoint(OrganizationEndpoint):
 
         elif schedule_type == ScheduleType.INTERVAL:
             rule = rrule.rrule(
-                freq=SCHEDULE_INTERVAL_MAP[cast(IntervalUnit, schedule[1])],
+                freq=SCHEDULE_INTERVAL_MAP[schedule[1]],
                 interval=schedule[0],
                 dtstart=reference_ts,
                 count=num_ticks,

@@ -1,25 +1,28 @@
+import {IconAdd} from '@sentry/icons/add';
+
+import {Button} from '@sentry/scraps/button';
+
 import {openCreateNewIntegrationModal} from 'sentry/actionCreators/modal';
-import Access from 'sentry/components/acl/access';
-import {Button} from 'sentry/components/button';
+import {Access} from 'sentry/components/acl/access';
 import {t} from 'sentry/locale';
-import type {Organization} from 'sentry/types/organization';
 import type {IntegrationView} from 'sentry/utils/analytics/integrations';
 import {PlatformEvents} from 'sentry/utils/analytics/integrations/platformAnalyticsEvents';
 import {trackIntegrationAnalytics} from 'sentry/utils/integrationUtil';
-import withOrganization from 'sentry/utils/withOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 type CreateIntegrationButtonProps = {
   analyticsView: IntegrationView['view'];
-  organization: Organization;
+  size?: 'sm' | 'md';
 };
 
 /**
  * Button to open the modal to create a new public/internal integration (Sentry App)
  */
-function CreateIntegrationButton({
-  organization,
+export function CreateIntegrationButton({
   analyticsView,
+  size = 'sm',
 }: CreateIntegrationButtonProps) {
+  const organization = useOrganization();
   const permissionTooltipText = t(
     'Manager or Owner permissions are required to create a new integration'
   );
@@ -28,12 +31,13 @@ function CreateIntegrationButton({
     <Access access={['org:write']}>
       {({hasAccess}) => (
         <Button
-          size="sm"
-          priority="primary"
+          size={size}
+          variant="primary"
+          icon={<IconAdd />}
           disabled={!hasAccess}
-          title={!hasAccess ? permissionTooltipText : undefined}
+          tooltipProps={{title: hasAccess ? undefined : permissionTooltipText}}
           onClick={() => {
-            openCreateNewIntegrationModal({organization});
+            openCreateNewIntegrationModal();
             trackIntegrationAnalytics(PlatformEvents.OPEN_CREATE_MODAL, {
               organization,
               view: analyticsView,
@@ -46,5 +50,3 @@ function CreateIntegrationButton({
     </Access>
   );
 }
-
-export default withOrganization(CreateIntegrationButton);

@@ -1,7 +1,7 @@
-{% load sentry_assets %}
+{% load sentry_assets %}<meta charset="utf-8">
 
 <div style="padding: 20px; border-bottom: 1px solid #ddd; background: #fff; margin-bottom: 20px;">
-  <div style="width: 600; margin: 0 auto; display: flex;">
+  <div style="max-width: 600px; margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 0;">
     {% if preview.subject %}<h1>{{ preview.subject }}</h1>{% endif %}
     <label for="event" style="margin-right: 10px">Selection:</label>
     <select id="event" style="width: 200px; margin-right: 20px;">
@@ -28,7 +28,6 @@
         <option value="mail/performance-alert/transaction-render-blocking-asset">Render Blocking Asset Alert</option>
         <option value="mail/generic-alert/">Generic Alert</option>
         <option value="mail/digest/">Digest</option>
-        <option value="mail/incident-trigger">Metric Alert Trigger</option>
       </optgroup>
       <optgroup label="Account">
         <option value="mail/confirm-email/">Confirm Email</option>
@@ -42,8 +41,9 @@
         <option value="mail/cron-broken-monitor-email/">Broken Cron Monitor</option>
         <option value="mail/cron-muted-monitor-email/">Muted Cron Monitor</option>
       </optgroup>
-      <optgroup label="Releases">
-        <option value="mail/unable-to-fetch-commits/">Unable to Fetch Commits</option>
+      <optgroup label="Charts">
+        <option value="charts/metric-alert-charts/">Metric Alert Charts</option>
+        <option value="charts/chart-renderer/">Discover Charts</option>
       </optgroup>
       <optgroup label="Membership">
         <option value="mail/request-access/">Access Requested</option>
@@ -51,8 +51,6 @@
         <option value="mail/invitation/">Membership Invite</option>
         <option value="mail/invite-request/">Invite Request</option>
         <option value="mail/integration-request/">Integration Request</option>
-        <option value="mail/notify-disable/">Notify Disable</option>
-        <option value="mail/sentry-app-notify-disable/">Sentry App Notify Disable</option>
         <option value="mail/join-request/">Join Request</option>
       </optgroup>
       <optgroup label="Relocation">

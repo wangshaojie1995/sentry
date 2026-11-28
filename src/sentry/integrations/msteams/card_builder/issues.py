@@ -5,7 +5,6 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sentry.eventstore.models import Event, GroupEvent
 from sentry.integrations.messaging.message_builder import (
     build_attachment_text,
     build_attachment_title,
@@ -27,9 +26,11 @@ from sentry.integrations.msteams.card_builder.block import (
 from sentry.integrations.msteams.card_builder.utils import IssueConstants
 from sentry.integrations.msteams.utils import ACTION_TYPE
 from sentry.integrations.services.integration import RpcIntegration
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.models.group import Group, GroupStatus
 from sentry.models.project import Project
-from sentry.models.rule import Rule
+from sentry.notifications.types import NotificationOrigin
+from sentry.services.eventstore.models import Event, GroupEvent
 
 from .base import MSTeamsMessageBuilder
 from .block import (
@@ -51,35 +52,41 @@ from .block import (
 logger = logging.getLogger(__name__)
 
 
+def get_workflow_ids(rules: Sequence[NotificationOrigin]) -> list[int]:
+    return [rule.workflow_id for rule in rules if rule.workflow_id is not None]
+
+
 class MSTeamsIssueMessageBuilder(MSTeamsMessageBuilder):
     def __init__(
         self,
         group: Group,
-        event: Event | GroupEvent,
-        rules: Sequence[Rule],
+        event: Event | GroupEvent | None,
+        rules: Sequence[NotificationOrigin],
         integration: RpcIntegration,
+        workflow_ids: Sequence[int] = (),
     ):
         self.group = group
         self.event = event
         self.rules = rules
         self.integration = integration
+        self.workflow_ids = workflow_ids
 
     def generate_action_payload(self, action_type: ACTION_TYPE) -> Any:
         # we need nested data or else Teams won't handle the payload correctly
-        assert self.event.group is not None
+        workflow_ids = get_workflow_ids(self.rules)
         return {
             "payload": {
                 "actionType": action_type,
-                "groupId": self.event.group.id,
-                "eventId": self.event.event_id,
-                "rules": [rule.id for rule in self.rules],
+                "groupId": self.group.id,
+                "eventId": self.event.event_id if self.event else None,
+                "workflows": list(dict.fromkeys([*workflow_ids, *self.workflow_ids])),
                 "integrationId": self.integration.id,
             }
         }
 
     def build_group_title(self, notification_uuid: str | None = None) -> TextBlock:
         text = build_attachment_title(self.group)
-        params = {"referrer": "msteams"}
+        params = {"referrer": IntegrationProviderSlug.MSTEAMS.value}
         if notification_uuid:
             params.update({"notification_uuid": notification_uuid})
         link = self.group.get_absolute_url(params=params)
@@ -92,8 +99,9 @@ class MSTeamsIssueMessageBuilder(MSTeamsMessageBuilder):
         )
 
     def build_group_descr(self) -> TextBlock | None:
-        # TODO: implement with event as well
-        text = build_attachment_text(self.group)
+        # Webhook rebuilds pass a nodestore Event without its occurrence, which yields no text
+        # for occurrence-backed issues.
+        text = build_attachment_text(self.group, self.event) or build_attachment_text(self.group)
         if text:
             return create_text_block(
                 text,
@@ -129,7 +137,12 @@ class MSTeamsIssueMessageBuilder(MSTeamsMessageBuilder):
 
         image_column = create_footer_logo_block()
 
-        text = build_footer(self.group, project, self.rules, MSTEAMS_URL_FORMAT)
+        text = build_footer(
+            group=self.group,
+            project=project,
+            url_format=MSTEAMS_URL_FORMAT,
+            rules=self.rules,
+        )
 
         text_column = create_footer_column_block(create_footer_text_block(text))
 
@@ -150,8 +163,8 @@ class MSTeamsIssueMessageBuilder(MSTeamsMessageBuilder):
         card_title: str,
         input_id: str,
         submit_button_title: str,
-        choices: Sequence[tuple[str, Any]],
-        default_choice: Any = None,
+        choices: Sequence[tuple[str, str]],
+        default_choice: str | None = None,
     ) -> AdaptiveCard:
         return MSTeamsMessageBuilder().build(
             title=create_text_block(card_title, weight=TextWeight.BOLDER),

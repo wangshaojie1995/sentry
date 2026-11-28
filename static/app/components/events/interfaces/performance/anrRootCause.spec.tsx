@@ -2,9 +2,22 @@ import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import {AnrRootCause} from 'sentry/components/events/interfaces/performance/anrRootCause';
 import type {Event, Thread} from 'sentry/types/event';
 import {EntryType, EventOrGroupType, LockType} from 'sentry/types/event';
+import {DEFAULT_TRACE_VIEW_PREFERENCES} from 'sentry/views/performance/traceDetails/traceState/tracePreferences';
+import {TraceStateProvider} from 'sentry/views/performance/traceDetails/traceState/traceStateProvider';
+
+import {AnrRootCause} from './anrRootCause';
+
+jest.mock('sentry/views/performance/traceDetails/traceApi/useTrace', () => {
+  return {useTrace: jest.fn(() => ({data: [], status: 'success'}))};
+});
+
+const wrapper = ({children}: {children: React.ReactNode}) => (
+  <TraceStateProvider initialPreferences={DEFAULT_TRACE_VIEW_PREFERENCES}>
+    {children}
+  </TraceStateProvider>
+);
 
 const makeEventWithThreads = (threads: Thread[]): Event => {
   const event: Event = {
@@ -13,6 +26,7 @@ const makeEventWithThreads = (threads: Thread[]): Event => {
     eventID: '020eb33f6ce64ed6adc60f8993535816',
     projectID: '2',
     size: 3481,
+
     entries: [
       {
         data: {
@@ -129,7 +143,10 @@ const makeEventWithThreads = (threads: Thread[]): Event => {
       type: 'ZeroDivisionError',
       value: 'divided by 0',
     },
-    tags: [{key: 'level', value: 'error'}],
+    tags: [
+      {key: 'level', value: 'error'},
+      {key: 'mechanism', value: 'ANR'},
+    ],
     platform: 'other',
     dateReceived: '2021-10-28T12:28:22.318469Z',
     errors: [],
@@ -152,8 +169,16 @@ const makeEventWithThreads = (threads: Thread[]): Event => {
   return event;
 };
 
-describe('anrRootCause', function () {
-  it('displays stacktrace of the offending thread', function () {
+describe('anrRootCause', () => {
+  beforeEach(() => {
+    MockApiClient.clearMockResponses();
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/sentry-app-components/',
+      body: [],
+    });
+    MockApiClient.addMockResponse({url: '/customers/org-slug/', method: 'GET', body: {}});
+  });
+  it('displays stacktrace of the offending thread', () => {
     const event = makeEventWithThreads([
       {
         id: 7,
@@ -214,8 +239,7 @@ describe('anrRootCause', function () {
       },
     ]);
     const {organization} = initializeOrg();
-    const org = {...organization, features: ['anr-analyze-frames']};
-    render(<AnrRootCause event={event} organization={org} />);
+    render(<AnrRootCause event={event} organization={organization} />, {wrapper});
 
     expect(
       screen.getByText(
@@ -224,12 +248,8 @@ describe('anrRootCause', function () {
         )
       )
     ).toBeInTheDocument();
-    expect(screen.getByTestId('stack-trace-content')).toBeInTheDocument();
-    expect(
-      screen.getByText(textWithMarkupMatcher('Thread.java in wait at line 10'))
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(textWithMarkupMatcher('MainActivity.java in onCreate at line 366'))
-    ).toBeInTheDocument();
+    expect(screen.getByText('Suspect Frame')).toBeInTheDocument();
+    expect(screen.getByText('wait')).toBeInTheDocument();
+    expect(screen.getByText('onCreate')).toBeInTheDocument();
   });
 });

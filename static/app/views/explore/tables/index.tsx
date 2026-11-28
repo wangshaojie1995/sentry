@@ -1,33 +1,36 @@
-import {Fragment, useCallback} from 'react';
-import styled from '@emotion/styled';
+import {Fragment, useEffect} from 'react';
+import {IconEdit} from '@sentry/icons/edit';
 
-import {openModal} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
-import {TabList, Tabs} from 'sentry/components/tabs';
-import {IconTable} from 'sentry/icons/iconTable';
+import {FeatureBadge} from '@sentry/scraps/badge';
+import {Button} from '@sentry/scraps/button';
+import {Flex} from '@sentry/scraps/layout';
+import {useModal} from '@sentry/scraps/modal';
+import {Tabs} from '@sentry/scraps/tabs';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Confidence} from 'sentry/types/organization';
-import {
-  useExploreFields,
-  useExploreMode,
-  useSetExploreFields,
-} from 'sentry/views/explore/contexts/pageParamsContext';
+import {AttributeBreakdownsContent} from 'sentry/views/explore/components/attributeBreakdowns/content';
 import {Mode} from 'sentry/views/explore/contexts/pageParamsContext/mode';
-import {useSpanTags} from 'sentry/views/explore/contexts/spanTagsContext';
 import type {AggregatesTableResult} from 'sentry/views/explore/hooks/useExploreAggregatesTable';
 import type {SpansTableResult} from 'sentry/views/explore/hooks/useExploreSpansTable';
 import type {TracesTableResult} from 'sentry/views/explore/hooks/useExploreTracesTable';
 import {Tab} from 'sentry/views/explore/hooks/useTab';
-import {AggregatesTable} from 'sentry/views/explore/tables/aggregatesTable';
-import {ColumnEditorModal} from 'sentry/views/explore/tables/columnEditorModal';
-import {SpansTable} from 'sentry/views/explore/tables/spansTable';
-import {TracesTable} from 'sentry/views/explore/tables/tracesTable/index';
+import {
+  useQueryParamsCrossEvents,
+  useSetQueryParamsAggregateFields,
+  useSetQueryParamsFields,
+} from 'sentry/views/explore/queryParams/context';
+import {useValidatedSpansTabColumns} from 'sentry/views/explore/spans/hooks/useValidatedSpansTabColumns';
+
+import {TracesTable} from './tracesTable/tracesTable';
+import {AggregateColumnEditorModal} from './aggregateColumnEditorModal';
+import {AggregatesTable} from './aggregatesTable';
+import {ColumnEditorModal} from './columnEditorModal';
+import {SpansTable} from './spansTable';
 
 interface BaseExploreTablesProps {
-  confidences: Confidence[];
-  samplesTab: Tab;
-  setSamplesTab: (tab: Tab) => void;
+  setTab: (tab: Mode | Tab, reason: 'click' | 'effect') => void;
+  tab: Mode | Tab;
 }
 
 interface ExploreTablesProps extends BaseExploreTablesProps {
@@ -37,77 +40,152 @@ interface ExploreTablesProps extends BaseExploreTablesProps {
 }
 
 export function ExploreTables(props: ExploreTablesProps) {
-  const mode = useExploreMode();
+  const {openModal} = useModal();
 
-  return (
-    <Fragment>
-      {mode === Mode.AGGREGATE && <ExploreAggregatesTable {...props} />}
-      {mode === Mode.SAMPLES && <ExploreSamplesTable {...props} />}
-    </Fragment>
-  );
-}
+  const {setTab, tab} = props;
+  const crossEvents = useQueryParamsCrossEvents();
+  const hasCrossEvents = !!crossEvents?.length;
+  const setAggregateFields = useSetQueryParamsAggregateFields();
+  const setFields = useSetQueryParamsFields();
 
-interface AggregatesExploreTablesProps extends BaseExploreTablesProps {
-  aggregatesTableResult: AggregatesTableResult;
-}
+  const {
+    aggregateFields: validatedAggregateFields,
+    attributes: {
+      boolean: validatedBooleanTags,
+      number: validatedNumberTags,
+      string: validatedStringTags,
+      array: validatedArrayTags,
+    },
+    fieldTypes: validatedFieldTypes,
+    fields: validatedFields,
+    isValidatingColumns,
+  } = useValidatedSpansTabColumns(tab);
 
-function ExploreAggregatesTable(props: AggregatesExploreTablesProps) {
-  return <AggregatesTable {...props} />;
-}
-
-interface SamplesExploreTablesProps extends BaseExploreTablesProps {
-  spansTableResult: SpansTableResult;
-  tracesTableResult: TracesTableResult;
-}
-
-function ExploreSamplesTable(props: SamplesExploreTablesProps) {
-  const fields = useExploreFields();
-  const setFields = useSetExploreFields();
-
-  const numberTags = useSpanTags('number');
-  const stringTags = useSpanTags('string');
-
-  const openColumnEditor = useCallback(() => {
+  const openColumnEditor = () => {
     openModal(
       modalProps => (
         <ColumnEditorModal
           {...modalProps}
-          columns={fields}
+          columns={validatedFields}
           onColumnsChange={setFields}
-          stringTags={stringTags}
-          numberTags={numberTags}
+          stringTags={validatedStringTags}
+          numberTags={validatedNumberTags}
+          booleanTags={validatedBooleanTags}
+          arrayTags={validatedArrayTags}
+          requiredTags={['id']}
+          validatedFieldTypes={validatedFieldTypes}
         />
       ),
       {closeEvents: 'escape-key'}
     );
-  }, [fields, setFields, stringTags, numberTags]);
+  };
+
+  const openAggregateColumnEditor = () => {
+    openModal(
+      modalProps => (
+        <AggregateColumnEditorModal
+          {...modalProps}
+          columns={validatedAggregateFields.slice()}
+          onColumnsChange={setAggregateFields}
+          stringTags={validatedStringTags}
+          numberTags={validatedNumberTags}
+          booleanTags={validatedBooleanTags}
+        />
+      ),
+      {closeEvents: 'escape-key'}
+    );
+  };
+
+  useEffect(() => {
+    if ((tab === Tab.TRACE || tab === Tab.ATTRIBUTE_BREAKDOWNS) && hasCrossEvents) {
+      setTab(Tab.SPAN, 'effect');
+    }
+  }, [hasCrossEvents, setTab, tab]);
 
   return (
     <Fragment>
-      <SamplesTableHeader>
-        <Tabs value={props.samplesTab} onChange={props.setSamplesTab}>
-          <TabList hideBorder>
-            <TabList.Item key={Tab.SPAN}>{t('Span Samples')}</TabList.Item>
-            <TabList.Item key={Tab.TRACE}>{t('Trace Samples')}</TabList.Item>
-          </TabList>
+      <Flex justify="between" marginBottom="md" gap="md" wrap="wrap">
+        <Tabs value={tab} onChange={newTab => setTab(newTab, 'click')} size="sm">
+          {({TabList}) => (
+            <TabList variant="floating">
+              <TabList.Item key={Tab.SPAN}>{t('Span Samples')}</TabList.Item>
+              <TabList.Item
+                key={Tab.TRACE}
+                disabled={hasCrossEvents}
+                tooltip={{
+                  title: hasCrossEvents
+                    ? t(
+                        'Trace samples do not yet work with Cross-Event queries. Use the Spans tab instead.'
+                      )
+                    : undefined,
+                }}
+              >
+                {t('Trace Samples')}
+              </TabList.Item>
+              <TabList.Item key={Mode.AGGREGATE}>{t('Aggregates')}</TabList.Item>
+              <TabList.Item
+                key={Tab.ATTRIBUTE_BREAKDOWNS}
+                textValue={t('Attribute Breakdowns')}
+                disabled={hasCrossEvents}
+              >
+                {t('Attribute Breakdowns')}
+                <FeatureBadge type="beta" />
+              </TabList.Item>
+            </TabList>
+          )}
         </Tabs>
-        <Button
-          disabled={props.samplesTab !== Tab.SPAN}
-          onClick={openColumnEditor}
-          icon={<IconTable />}
-        >
-          {t('Edit Table')}
-        </Button>
-      </SamplesTableHeader>
-      {props.samplesTab === Tab.SPAN && <SpansTable {...props} />}
-      {props.samplesTab === Tab.TRACE && <TracesTable {...props} />}
+        {tab === Tab.SPAN ? (
+          <Button
+            disabled={isValidatingColumns}
+            onClick={openColumnEditor}
+            icon={<IconEdit />}
+            size="sm"
+          >
+            {t('Edit Table')}
+          </Button>
+        ) : tab === Mode.AGGREGATE ? (
+          <Button
+            disabled={isValidatingColumns}
+            onClick={openAggregateColumnEditor}
+            icon={<IconEdit />}
+            size="sm"
+          >
+            {t('Edit Table')}
+          </Button>
+        ) : (
+          <Tooltip
+            title={
+              tab === Tab.TRACE
+                ? t('Editing columns is available for span samples only')
+                : t('Use the Group By and Visualize controls to change table columns')
+            }
+          >
+            <Button disabled onClick={openColumnEditor} icon={<IconEdit />} size="sm">
+              {t('Edit Table')}
+            </Button>
+          </Tooltip>
+        )}
+      </Flex>
+      {tab === Tab.SPAN && (
+        <SpansTable
+          {...props}
+          stringTags={validatedStringTags}
+          numberTags={validatedNumberTags}
+          booleanTags={validatedBooleanTags}
+          validatedFieldTypes={validatedFieldTypes}
+        />
+      )}
+      {tab === Tab.TRACE && <TracesTable {...props} />}
+      {tab === Mode.AGGREGATE && (
+        <AggregatesTable
+          {...props}
+          stringTags={validatedStringTags}
+          numberTags={validatedNumberTags}
+          booleanTags={validatedBooleanTags}
+          validatedFieldTypes={validatedFieldTypes}
+        />
+      )}
+      {tab === Tab.ATTRIBUTE_BREAKDOWNS && <AttributeBreakdownsContent />}
     </Fragment>
   );
 }
-
-const SamplesTableHeader = styled('div')`
-  display: flex;
-  flex-direction: row;
-  justify-content: space-between;
-  margin-bottom: ${space(2)};
-`;

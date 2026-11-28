@@ -4,12 +4,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-import sentry_sdk.tracing
+from sentry_sdk import traces
 
+from sentry import features
 from sentry.dynamic_sampling.rules.helpers.time_to_adoptions import Platform
 from sentry.dynamic_sampling.rules.utils import BOOSTED_RELEASES_LIMIT, get_redis_client_for_ds
 from sentry.models.project import Project
 from sentry.models.release import Release
+from sentry.tasks.relay import schedule_invalidate_project_config
 
 ENVIRONMENT_SEPARATOR = ":e:"
 BOOSTED_RELEASE_CACHE_KEY_REGEX = re.compile(
@@ -19,15 +21,6 @@ BOOSTED_RELEASE_CACHE_KEY_REGEX = re.compile(
 
 def _get_environment_cache_key(environment: str | None) -> str:
     return f"{ENVIRONMENT_SEPARATOR}{environment}" if environment else ""
-
-
-def _get_project_platform(project_id: int) -> Platform:
-    try:
-        return Platform(Project.objects.get(id=project_id).platform)
-    except Project.DoesNotExist:
-        # If we don't find the project of this release we just default to having no platform name in the
-        # BoostedRelease.
-        return Platform()
 
 
 @dataclass(frozen=True)
@@ -42,14 +35,14 @@ class BoostedRelease:
     # We also store the cache key corresponding to this boosted release entry, in order to remove it efficiently.
     cache_key: str
 
-    def extend(self, release: Release, project_id: int) -> "ExtendedBoostedRelease":
+    def extend(self, release: Release, platform: Platform) -> "ExtendedBoostedRelease":
         return ExtendedBoostedRelease(
             id=self.id,
             timestamp=self.timestamp,
             environment=self.environment,
             cache_key=self.cache_key,
             version=release.version,
-            platform=_get_project_platform(project_id),
+            platform=platform,
         )
 
 
@@ -83,7 +76,7 @@ class BoostedReleases:
         )
 
     def to_extended_boosted_releases(
-        self, project_id: int
+        self, platform: Platform
     ) -> tuple[list[ExtendedBoostedRelease], list[str]]:
         # We get release models in order to have all the information to extend the releases we get from the cache.
         models = self._get_releases_models()
@@ -102,7 +95,7 @@ class BoostedReleases:
                 continue
 
             extended_boosted_release = boosted_release.extend(
-                release=release_model, project_id=project_id
+                release=release_model, platform=platform
             )
 
             if extended_boosted_release.is_active(current_timestamp):
@@ -132,10 +125,10 @@ class ProjectBoostedReleases:
     # Limit of boosted releases per project.
     BOOSTED_RELEASES_HASH_EXPIRATION = 60 * 60 * 1000
 
-    def __init__(self, project_id: int):
+    def __init__(self, project: Project):
         self.redis_client = get_redis_client_for_ds()
-        self.project_id = project_id
-        self.project_platform = _get_project_platform(self.project_id)
+        self.project_id = project.id
+        self.project_platform = Platform(project.platform)
 
     @property
     def has_boosted_releases(self) -> bool:
@@ -169,7 +162,9 @@ class ProjectBoostedReleases:
         """
         # We read all boosted releases and we augment them in two separate loops in order to perform a single query
         # to fetch all the release models. This optimization avoids peforming a query for each release.
-        active, expired = self._get_boosted_releases().to_extended_boosted_releases(self.project_id)
+        active, expired = self._get_boosted_releases().to_extended_boosted_releases(
+            self.project_platform
+        )
         # We delete all the expired releases.
         if expired:
             self.redis_client.hdel(self._generate_cache_key_for_boosted_releases_hash(), *expired)
@@ -217,8 +212,8 @@ class ProjectBoostedReleases:
         lrb_release = None
         active_releases = 0
         keys_to_delete = []
-        for boosted_release_key, timestamp in boosted_releases.items():
-            timestamp = float(timestamp)
+        for boosted_release_key, ts in boosted_releases.items():
+            timestamp = float(ts)
 
             # For efficiency reasons we don't parse the release and extend it with information, therefore we have to
             # check timestamps in the following way.
@@ -228,7 +223,7 @@ class ProjectBoostedReleases:
                 #
                 # We run this logic while counting the number of active release so that we can remove the lrb release
                 # in O(1) in case the number of active releases is >= the limit.
-                if lrb_release is None or timestamp < lrb_release.timestamp:  # type: ignore[unreachable]
+                if lrb_release is None or timestamp < lrb_release.timestamp:
                     lrb_release = LRBRelease(key=boosted_release_key, timestamp=timestamp)
                 # We count this release because it is an active release.
                 active_releases += 1
@@ -290,15 +285,14 @@ class LatestReleaseBias:
 
     OBSERVED_VALUE = "1"
     ONE_DAY_TIMEOUT_MS = 60 * 60 * 24 * 1000
+    LATEST_RELEASE_TIMEOUT_SECS = 60 * 60 * 24 * 90
 
     def __init__(self, latest_release_params: LatestReleaseParams):
         self.redis_client = get_redis_client_for_ds()
         self.latest_release_params = latest_release_params
-        self.project_boosted_releases = ProjectBoostedReleases(
-            self.latest_release_params.project.id
-        )
+        self.project_boosted_releases = ProjectBoostedReleases(self.latest_release_params.project)
 
-    @sentry_sdk.tracing.trace
+    @traces.trace
     def observe_release(self, on_boosted_release_added: Callable[[], None]) -> None:
         # Here we want to evaluate the observed first, so that if it is false, we don't bother verifying whether it
         # is a latest release.
@@ -327,7 +321,7 @@ class LatestReleaseBias:
         incoming_release_date = self._get_release_date_from_incoming_release()
         latest_release_date = self._get_release_date_from_latest_release()
 
-        if incoming_release_date is not None:
+        if incoming_release_date is not None and self._is_recent_release(incoming_release_date):
             # We also accept release with the same timestamp because that covers the case in which we have the same
             # release with a different environment.
             #
@@ -340,9 +334,18 @@ class LatestReleaseBias:
 
         return False
 
+    def _is_recent_release(self, release_date: float) -> bool:
+        """
+        Tells whether a release is new enough to be worth boosting.
+        """
+        age = datetime.now(timezone.utc).timestamp() - release_date
+        return age <= self.LATEST_RELEASE_TIMEOUT_SECS
+
     def _update_latest_release_date(self, timestamp: float) -> None:
         cache_key = self._generate_cache_key_for_project_latest_release()
-        self.redis_client.set(cache_key, timestamp)
+        # The expiry goes in the same command as the value, so the key can never be left without
+        # one.
+        self.redis_client.set(cache_key, timestamp, ex=self.LATEST_RELEASE_TIMEOUT_SECS)
 
     def _get_release_date_from_incoming_release(self) -> float | None:
         release = self.latest_release_params.release
@@ -368,3 +371,33 @@ class LatestReleaseBias:
             f":r:{self.latest_release_params.release.id}"
             f"{_get_environment_cache_key(self.latest_release_params.environment)}"
         )
+
+
+def record_latest_release(project: Project, release: Release, environment: str | None) -> None:
+    """
+    Dynamic Sampling - Boosting latest release functionality
+    """
+
+    if not features.has("organizations:dynamic-sampling", project.organization):
+        return
+
+    def on_release_boosted() -> None:
+        span.set_attribute(
+            "dynamic_sampling.observe_release_status",
+            "(release, environment) pair observed and boosted",
+        )
+        span.set_attribute("release", release.id)
+        if environment is not None:
+            span.set_attribute("environment", environment)
+
+        schedule_invalidate_project_config(
+            project_id=project.id,
+            trigger="dynamic_sampling:boost_release",
+        )
+
+    with traces.start_span(
+        name="event_manager.dynamic_sampling_observe_latest_release",
+        attributes={"sentry.op": "event_manager.dynamic_sampling_observe_latest_release"},
+    ) as span:
+        params = LatestReleaseParams(release=release, project=project, environment=environment)
+        LatestReleaseBias(params).observe_release(on_release_boosted)

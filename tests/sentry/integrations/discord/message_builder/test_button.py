@@ -1,40 +1,37 @@
 from sentry.integrations.discord.message_builder.base.component.button import (
     DiscordButton,
     DiscordButtonStyle,
+    DiscordLinkButton,
 )
-from sentry.testutils.cases import TestCase
 
 
-class TestDiscordButton(TestCase):
-    def test_some(self):
-        button = DiscordButton(
-            style=DiscordButtonStyle.PRIMARY,
-            custom_id="test_button",
-            label="button label",
-        )
-        result = button.build()
-        assert result == {
-            "type": 2,
-            "style": 1,
-            "custom_id": "test_button",
-            "label": "button label",
-            "disabled": False,
-        }
+def test_custom_button() -> None:
+    button = DiscordButton(
+        style=DiscordButtonStyle.PRIMARY,
+        custom_id="test_button",
+        label="button label",
+    )
+    result = button.build()
+    assert result == {
+        "type": 2,
+        "style": 1,
+        "custom_id": "test_button",
+        "label": "button label",
+        "disabled": False,
+    }
 
-    def test_all(self):
-        button = DiscordButton(
-            style=DiscordButtonStyle.PRIMARY,
-            custom_id="test_button",
-            label="button label",
-            url="https://sentry.io",
-            disabled=True,
-        )
-        result = button.build()
-        assert result == {
-            "type": 2,
-            "style": 1,
-            "custom_id": "test_button",
-            "label": "button label",
-            "url": "https://sentry.io",
-            "disabled": True,
-        }
+
+def test_link_button() -> None:
+    button = DiscordLinkButton(
+        label="button label",
+        url="https://sentry.io",
+        disabled=False,
+    )
+    result = button.build()
+    assert result == {
+        "type": 2,
+        "style": 5,
+        "label": "button label",
+        "url": "https://sentry.io",
+        "disabled": False,
+    }

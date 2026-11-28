@@ -1,15 +1,14 @@
-import {makeColorBufferForNodes} from 'sentry/utils/profiling/colors/utils';
-
+import {makeColorBufferForNodes} from './colors/utils';
 import type {ColorChannels, FlamegraphTheme} from './flamegraph/flamegraphTheme';
 import {Profile} from './profile/profile';
 import {Flamegraph, sortFlamegraphAlphabetically} from './flamegraph';
 import type {FlamegraphFrame} from './flamegraphFrame';
 
 export class DifferentialFlamegraph extends Flamegraph {
-  colors: Map<FlamegraphFrame['node'], ColorChannels> = new Map();
+  colors = new Map<FlamegraphFrame['node'], ColorChannels>();
   colorBuffer: number[] = [];
 
-  isDifferentialFlamegraph: boolean = true;
+  isDifferentialFlamegraph = true;
 
   newFrames: FlamegraphFrame[] = [];
   removedFrames: FlamegraphFrame[] = [];
@@ -17,9 +16,9 @@ export class DifferentialFlamegraph extends Flamegraph {
   decreasedFrames: FlamegraphFrame[] = [];
 
   static ALPHA_SCALING = 0.8;
-  public negated: boolean = false;
+  public negated = false;
 
-  weights: Map<FlamegraphFrame['node'], {after: number; before: number}> = new Map();
+  weights = new Map<FlamegraphFrame['node'], {after: number; before: number}>();
 
   static FrameKey(frame: FlamegraphFrame): string {
     return (
@@ -142,7 +141,7 @@ export class DifferentialFlamegraph extends Flamegraph {
     differentialFlamegraph.colorBuffer = makeColorBufferForNodes(
       sourceFlamegraph.frames,
       colorMap,
-      theme.COLORS.FRAME_FALLBACK_COLOR as unknown as ColorChannels
+      theme.COLORS.FRAME_FALLBACK_COLOR
     );
 
     differentialFlamegraph.newFrames = newFrames;
@@ -156,7 +155,7 @@ export class DifferentialFlamegraph extends Flamegraph {
   }
 }
 
-export function diffFlamegraphTreeRecursive(
+function diffFlamegraphTreeRecursive(
   beforeFlamegraph: Flamegraph,
   afterFlamegraph: Flamegraph,
   negated: any

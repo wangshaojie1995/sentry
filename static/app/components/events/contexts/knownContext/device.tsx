@@ -2,13 +2,13 @@ import {DeviceName} from 'sentry/components/deviceName';
 import {
   getContextKeys,
   getRelativeTimeFromEventDateCreated,
-} from 'sentry/components/events/contexts/utils';
-import FileSize from 'sentry/components/fileSize';
+} from 'sentry/components/events/contexts/dataUtils';
+import {FileSize} from 'sentry/components/fileSize';
 import {t} from 'sentry/locale';
-import {type DeviceContext, DeviceContextKey, type Event} from 'sentry/types/event';
+import {DeviceContextKey, type DeviceContext, type Event} from 'sentry/types/event';
 import type {KeyValueListData} from 'sentry/types/group';
-import {defined} from 'sentry/utils';
 import {formatBytesBase2} from 'sentry/utils/bytes/formatBytesBase2';
+import {defined} from 'sentry/utils/defined';
 
 function formatMemory(memory_size: number, free_memory: number, usable_memory: number) {
   if (
@@ -134,29 +134,17 @@ export function getDeviceContextData({
   meta,
 }: {
   data: DeviceContext;
-  event: Event;
+  event?: Event;
   meta?: Record<keyof DeviceContext, any>;
 }): KeyValueListData {
   return getContextKeys({data: getInferredData(data)}).map(ctxKey => {
     switch (ctxKey) {
       case DeviceContextKey.NAME:
-        return {
-          key: ctxKey,
-          subject: t('Name'),
-          value: data.name,
-        };
+        return {key: ctxKey, subject: t('Name'), value: data.name};
       case DeviceContextKey.FAMILY:
-        return {
-          key: ctxKey,
-          subject: t('Family'),
-          value: data.family,
-        };
+        return {key: ctxKey, subject: t('Family'), value: data.family};
       case DeviceContextKey.MODEL_ID:
-        return {
-          key: ctxKey,
-          subject: t('Model Id'),
-          value: data.model_id,
-        };
+        return {key: ctxKey, subject: t('Model Id'), value: data.model_id};
       case DeviceContextKey.MODEL:
         return {
           key: ctxKey,
@@ -169,17 +157,9 @@ export function getDeviceContextData({
             ) : undefined,
         };
       case DeviceContextKey.CPU_DESCRIPTION:
-        return {
-          key: ctxKey,
-          subject: t('CPU Description'),
-          value: data.cpu_description,
-        };
+        return {key: ctxKey, subject: t('CPU Description'), value: data.cpu_description};
       case DeviceContextKey.ARCH:
-        return {
-          key: ctxKey,
-          subject: t('Architecture'),
-          value: data.arch,
-        };
+        return {key: ctxKey, subject: t('Architecture'), value: data.arch};
       case DeviceContextKey.BATTERY_LEVEL:
         return {
           key: ctxKey,
@@ -187,11 +167,7 @@ export function getDeviceContextData({
           value: defined(data.battery_level) ? `${data.battery_level}%` : undefined,
         };
       case DeviceContextKey.BATTERY_STATUS:
-        return {
-          key: ctxKey,
-          subject: t('Battery Status'),
-          value: data.battery_status,
-        };
+        return {key: ctxKey, subject: t('Battery Status'), value: data.battery_status};
       case DeviceContextKey.BATTERY_TEMPERATURE:
         return {
           key: ctxKey,
@@ -199,11 +175,7 @@ export function getDeviceContextData({
           value: data.battery_temperature,
         };
       case DeviceContextKey.ORIENTATION:
-        return {
-          key: ctxKey,
-          subject: t('Orientation'),
-          value: data.orientation,
-        };
+        return {key: ctxKey, subject: t('Orientation'), value: data.orientation};
       case 'memory': {
         const {memory_size, free_memory, usable_memory} = data;
         return {
@@ -264,45 +236,40 @@ export function getDeviceContextData({
           ) : undefined,
         };
       }
-      case DeviceContextKey.SIMULATOR:
+      case DeviceContextKey.EXTERNAL_TOTAL_STORAGE: {
         return {
           key: ctxKey,
-          subject: t('Simulator'),
-          value: data.simulator,
+          subject: t('External Total Storage'),
+          value: data.external_total_storage ? (
+            <FileSize bytes={data.external_total_storage} />
+          ) : undefined,
         };
+      }
+      case DeviceContextKey.SIMULATOR:
+        return {key: ctxKey, subject: t('Simulator'), value: data.simulator};
       case DeviceContextKey.BOOT_TIME:
         return {
           key: ctxKey,
           subject: t('Boot Time'),
           value: getRelativeTimeFromEventDateCreated(
-            event.dateCreated ? event.dateCreated : event.dateReceived,
+            event?.dateCreated ?? event?.dateReceived,
             data.boot_time
           ),
         };
       case DeviceContextKey.DEVICE_TYPE:
+        return {key: ctxKey, subject: t('Device Type'), value: data.device_type};
+      case DeviceContextKey.DEVICE_UNIQUE_IDENTIFIER:
         return {
           key: ctxKey,
-          subject: t('Device Type'),
-          value: data.device_type,
+          subject: t('Device UID'),
+          value: data.device_unique_identifier,
         };
       case DeviceContextKey.BRAND:
-        return {
-          key: ctxKey,
-          subject: t('Brand'),
-          value: data.brand,
-        };
+        return {key: ctxKey, subject: t('Brand'), value: data.brand};
       case DeviceContextKey.CHARGING:
-        return {
-          key: ctxKey,
-          subject: t('Charging'),
-          value: data.charging,
-        };
+        return {key: ctxKey, subject: t('Charging'), value: data.charging};
       case DeviceContextKey.LOW_MEMORY:
-        return {
-          key: ctxKey,
-          subject: t('Low Memory'),
-          value: data.low_memory,
-        };
+        return {key: ctxKey, subject: t('Low Memory'), value: data.low_memory};
       case DeviceContextKey.FREE_MEMORY:
         return {
           key: ctxKey,
@@ -322,29 +289,13 @@ export function getDeviceContextData({
           value: data.usable_memory ? <FileSize bytes={data.usable_memory} /> : undefined,
         };
       case DeviceContextKey.MANUFACTURER:
-        return {
-          key: ctxKey,
-          subject: t('Manufacturer'),
-          value: data.manufacturer,
-        };
+        return {key: ctxKey, subject: t('Manufacturer'), value: data.manufacturer};
       case DeviceContextKey.ONLINE:
-        return {
-          key: ctxKey,
-          subject: t('Online'),
-          value: data.online,
-        };
+        return {key: ctxKey, subject: t('Online'), value: data.online};
       case DeviceContextKey.SCREEN_DENSITY:
-        return {
-          key: ctxKey,
-          subject: t('Screen Density'),
-          value: data.screen_density,
-        };
+        return {key: ctxKey, subject: t('Screen Density'), value: data.screen_density};
       case DeviceContextKey.SCREEN_DPI:
-        return {
-          key: ctxKey,
-          subject: t('Screen DPI'),
-          value: data.screen_dpi,
-        };
+        return {key: ctxKey, subject: t('Screen DPI'), value: data.screen_dpi};
       case DeviceContextKey.SCREEN_HEIGHT_PIXELS:
         return {
           key: ctxKey,
@@ -363,7 +314,55 @@ export function getDeviceContextData({
           subject: t('Screen Width Pixels'),
           value: data.screen_width_pixels,
         };
-
+      case DeviceContextKey.PROCESSOR_COUNT:
+        return {key: ctxKey, subject: t('Processor Count'), value: data.processor_count};
+      case DeviceContextKey.PROCESSOR_FREQUENCY:
+        return {
+          key: ctxKey,
+          // https://github.com/getsentry/relay/blob/25.3.0/relay-event-schema/src/protocol/contexts/device.rs#L137
+          subject: t('Processor Frequency (MHz)'),
+          value: data.processor_frequency,
+        };
+      case DeviceContextKey.SUPPORTS_ACCELEROMETER:
+        return {
+          key: ctxKey,
+          subject: t('Supports Accelerometer'),
+          value: data.supports_accelerometer,
+        };
+      case DeviceContextKey.SUPPORTS_AUDIO:
+        return {key: ctxKey, subject: t('Supports Audio'), value: data.supports_audio};
+      case DeviceContextKey.SUPPORTS_GYROSCOPE:
+        return {
+          key: ctxKey,
+          subject: t('Supports Gyroscope'),
+          value: data.supports_gyroscope,
+        };
+      case DeviceContextKey.SUPPORTS_LOCATION_SERVICE:
+        return {
+          key: ctxKey,
+          subject: t('Supports Location Service'),
+          value: data.supports_location_service,
+        };
+      case DeviceContextKey.SUPPORTS_VIBRATION:
+        return {
+          key: ctxKey,
+          subject: t('Supports Vibration'),
+          value: data.supports_vibration,
+        };
+      case DeviceContextKey.TIMEZONE:
+        return {key: ctxKey, subject: t('Timezone'), value: data.timezone};
+      case DeviceContextKey.LOCALE:
+        return {key: ctxKey, subject: t('Locale'), value: data.locale};
+      case DeviceContextKey.ARCHS:
+        return {key: ctxKey, subject: t('Architectures'), value: data.archs};
+      case DeviceContextKey.CHIPSET:
+        return {key: ctxKey, subject: t('Chipset'), value: data.chipset};
+      case DeviceContextKey.CONNECTION_TYPE:
+        return {key: ctxKey, subject: t('Connection Type'), value: data.connection_type};
+      case DeviceContextKey.LOW_POWER_MODE:
+        return {key: ctxKey, subject: t('Low Power Mode'), value: data.low_power_mode};
+      case DeviceContextKey.THERMAL_STATE:
+        return {key: ctxKey, subject: t('Thermal State'), value: data.thermal_state};
       default:
         return {
           key: ctxKey,

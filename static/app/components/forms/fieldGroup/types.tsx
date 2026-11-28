@@ -1,4 +1,4 @@
-import type {TooltipProps} from 'sentry/components/tooltip';
+import type {TooltipProps} from '@sentry/scraps/tooltip';
 
 /**
  * Props that control UI elements that are part of a Form Group
@@ -23,11 +23,11 @@ export interface FieldGroupProps {
   /**
    * Should field be disabled?
    */
-  disabled?: boolean | ((props: FieldGroupProps) => boolean);
+  disabled?: boolean;
   /**
    * Produces a question tooltip on the field, explaining why it is disabled
    */
-  disabledReason?: React.ReactNode | ((props: FieldGroupProps) => React.ReactNode);
+  disabledReason?: React.ReactNode;
   /**
    * Display the  error indicator
    */
@@ -46,7 +46,7 @@ export interface FieldGroupProps {
   /**
    * Help or description of the field
    */
-  help?: React.ReactNode | ((props: FieldGroupProps) => React.ReactNode);
+  help?: React.ReactNode;
   /**
    * Hide the fields control state
    */
@@ -66,7 +66,8 @@ export interface FieldGroupProps {
   /**
    * Display the field control container in "inline" fashion. The label and
    * description will be aligned to the left, while the control itself will be
-   * aligned to the right.
+   * aligned to the right. Inline fields stack in narrow query containers, like
+   * `FieldLayout.Row`, where an `alignRight` control is left-aligned instead.
    *
    * @default true
    */
@@ -109,7 +110,7 @@ export interface FieldGroupProps {
   /**
    * Should field be visible
    */
-  visible?: boolean | ((props: FieldGroupProps) => boolean);
+  visible?: boolean;
 }
 
 /**

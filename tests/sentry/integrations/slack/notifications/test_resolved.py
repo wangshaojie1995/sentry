@@ -3,6 +3,7 @@ from unittest import mock
 import orjson
 
 from sentry.models.activity import Activity
+from sentry.models.group import Group
 from sentry.notifications.notifications.activity.resolved import ResolvedActivityNotification
 from sentry.testutils.cases import PerformanceIssueTestCase, SlackActivityNotificationTest
 from sentry.testutils.helpers.notifications import TEST_ISSUE_OCCURRENCE, TEST_PERF_ISSUE_OCCURRENCE
@@ -13,7 +14,7 @@ pytestmark = [requires_snuba]
 
 
 class SlackResolvedNotificationTest(SlackActivityNotificationTest, PerformanceIssueTestCase):
-    def create_notification(self, group):
+    def create_notification(self, group: Group) -> ResolvedActivityNotification:
         return ResolvedActivityNotification(
             Activity(
                 project=self.project,
@@ -24,7 +25,7 @@ class SlackResolvedNotificationTest(SlackActivityNotificationTest, PerformanceIs
             )
         )
 
-    def test_resolved_block(self):
+    def test_resolved_block(self) -> None:
         """
         Test that a Slack message is sent with the expected payload when an issue is resolved
         and block kit is enabled.
@@ -34,7 +35,7 @@ class SlackResolvedNotificationTest(SlackActivityNotificationTest, PerformanceIs
 
         blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         fallback_text = self.mock_post.call_args.kwargs["text"]
-        notification_uuid = self.get_notification_uuid(fallback_text)
+        notification_uuid = self.get_notification_uuid(blocks[1]["text"]["text"])
         issue_link = (
             f"http://testserver/organizations/{self.organization.slug}/issues/{self.group.id}"
         )
@@ -53,16 +54,19 @@ class SlackResolvedNotificationTest(SlackActivityNotificationTest, PerformanceIs
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_PERF_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_resolved_performance_issue_block_with_culprit_blocks(self, occurrence):
+    def test_resolved_performance_issue_block_with_culprit_blocks(
+        self, occurrence: mock.MagicMock
+    ) -> None:
         """
         Test that a Slack message is sent with the expected payload when a performance issue is resolved
         and block kit is enabled.
         """
         event = self.create_performance_issue()
+        assert event.group is not None
         with self.tasks():
             self.create_notification(event.group).send()
 
@@ -83,11 +87,11 @@ class SlackResolvedNotificationTest(SlackActivityNotificationTest, PerformanceIs
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_resolved_generic_issue_block(self, occurrence):
+    def test_resolved_generic_issue_block(self, occurrence: mock.MagicMock) -> None:
         """
         Test that a Slack message is sent with the expected payload when a generic issue type is resolved
         and block kit is enabled.

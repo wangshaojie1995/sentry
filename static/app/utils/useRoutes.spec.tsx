@@ -1,38 +1,23 @@
-import {LocationFixture} from 'sentry-fixture/locationFixture';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
+import {createMemoryRouter} from 'react-router';
+import {RouterProvider} from 'react-router/dom';
 
-import {render} from 'sentry-test/reactTestingLibrary';
+import {renderHook} from 'sentry-test/reactTestingLibrary';
 
-import type {RouteContextInterface} from 'sentry/types/legacyReactRouter';
-import {useRoutes} from 'sentry/utils/useRoutes';
-import {TestRouteContext} from 'sentry/views/routeContext';
+import {useRoutes} from './useRoutes';
 
 describe('useRoutes', () => {
-  it('returns the current routes object', function () {
-    let routes: any;
-    function HomePage() {
-      routes = useRoutes();
-      return null;
-    }
-
-    const routeContext: RouteContextInterface = {
-      location: LocationFixture(),
-      params: {},
-      router: RouterFixture(),
-      routes: [
-        {
-          path: '/',
-          component: HomePage,
-        },
-      ],
-    };
-
-    render(
-      <TestRouteContext.Provider value={routeContext}>
-        <HomePage />
-      </TestRouteContext.Provider>
-    );
-    expect(routes).toHaveLength(1);
-    expect(routes[0]).toEqual({path: '/', component: HomePage});
+  it('returns the current routes object', () => {
+    const {result} = renderHook(() => useRoutes(), {
+      wrapper: ({children}) => (
+        <RouterProvider
+          useTransitions={false}
+          router={createMemoryRouter(
+            [{path: '/', handle: {path: '/'}, element: children}],
+            {initialEntries: ['/']}
+          )}
+        />
+      ),
+    });
+    expect(result.current).toEqual([{path: '/'}]);
   });
 });

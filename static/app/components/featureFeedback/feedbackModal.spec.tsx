@@ -9,15 +9,17 @@ import {
   waitFor,
 } from 'sentry-test/reactTestingLibrary';
 
-import * as indicators from 'sentry/actionCreators/indicator';
-import {openModal} from 'sentry/actionCreators/modal';
-import {FeedbackModal} from 'sentry/components/featureFeedback/feedbackModal';
-import TextField from 'sentry/components/forms/fields/textField';
+import {openModal} from '@sentry/scraps/modal';
+import {toast} from '@sentry/scraps/toast';
 
-describe('FeatureFeedback', function () {
-  describe('default', function () {
-    it('submits modal on click', async function () {
-      jest.spyOn(indicators, 'addSuccessMessage');
+import {TextField} from 'sentry/components/forms/fields/textField';
+
+import {FeedbackModal} from './feedbackModal';
+
+describe('FeatureFeedback', () => {
+  describe('default', () => {
+    it('submits modal on click', async () => {
+      jest.spyOn(toast, 'success');
 
       const feedbackClient = new Sentry.BrowserClient({
         transport: Sentry.makeFetchTransport,
@@ -37,7 +39,10 @@ describe('FeatureFeedback', function () {
 
       // Form actions
       expect(screen.getByRole('button', {name: 'Cancel'})).toBeInTheDocument();
-      expect(screen.getByRole('button', {name: 'Submit Feedback'})).toBeDisabled();
+      expect(screen.getByRole('button', {name: 'Submit'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
 
       // User enters additional feedback message
       await userEvent.click(screen.getByPlaceholderText(/what did you expect/i));
@@ -45,7 +50,10 @@ describe('FeatureFeedback', function () {
       await userEvent.keyboard('{enter}');
 
       // Submit button is still disabled
-      expect(screen.getByRole('button', {name: 'Submit Feedback'})).toBeDisabled();
+      expect(screen.getByRole('button', {name: 'Submit'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
 
       await userEvent.click(screen.getByText('Select type of feedback'));
 
@@ -58,26 +66,25 @@ describe('FeatureFeedback', function () {
       await userEvent.click(screen.getByText('I like this feature'));
 
       // Submit button is now enabled because the required field was selected
-      expect(screen.getByRole('button', {name: 'Submit Feedback'})).toBeEnabled();
+      expect(screen.getByRole('button', {name: 'Submit'})).not.toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
 
-      await userEvent.click(screen.getByRole('button', {name: 'Submit Feedback'}));
+      await userEvent.click(screen.getByRole('button', {name: 'Submit'}));
 
       await waitFor(() =>
         expect(feedbackClient.captureEvent).toHaveBeenCalledWith(
-          expect.objectContaining({
-            request: {
-              url: 'http://localhost/',
-            },
-          })
+          expect.objectContaining({request: {url: 'http://localhost/'}})
         )
       );
 
-      expect(indicators.addSuccessMessage).toHaveBeenCalledWith(
+      expect(toast.success).toHaveBeenCalledWith(
         'Thanks for taking the time to provide us feedback!'
       );
     });
 
-    it('renders provided feedbackTypes', async function () {
+    it('renders provided feedbackTypes', async () => {
       renderGlobalModal();
 
       act(() =>
@@ -100,7 +107,7 @@ describe('FeatureFeedback', function () {
       await userEvent.click(screen.getByRole('button', {name: 'Cancel'}));
     });
 
-    it('renders an arbitrary secondary action', async function () {
+    it('renders an arbitrary secondary action', async () => {
       renderGlobalModal();
 
       act(() =>
@@ -123,9 +130,9 @@ describe('FeatureFeedback', function () {
     });
   });
 
-  describe('custom', function () {
-    it('renders custom feedback form', async function () {
-      jest.spyOn(indicators, 'addSuccessMessage');
+  describe('custom', () => {
+    it('renders custom feedback form', async () => {
+      jest.spyOn(toast, 'success');
 
       // Mock implementation of the Sentry Browser SDK
       Sentry.BrowserClient.prototype.captureEvent = jest.fn();
@@ -171,7 +178,7 @@ describe('FeatureFeedback', function () {
                   <Footer
                     onBack={() => onFieldChange('step', 0)}
                     primaryDisabledReason={
-                      !state.surname ? 'Please answer at least one question' : undefined
+                      state.surname ? undefined : 'Please answer at least one question'
                     }
                     submitEventData={{message: 'Feedback: test'}}
                   />
@@ -210,18 +217,24 @@ describe('FeatureFeedback', function () {
       await userEvent.click(screen.getByRole('button', {name: 'Next'}));
 
       // Next step is rendered
-      expect(screen.getByRole('button', {name: 'Submit Feedback'})).toBeDisabled();
+      expect(screen.getByRole('button', {name: 'Submit'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
 
       // Change form field
       expect(screen.getByRole('textbox', {name: 'Surname'})).toHaveValue('');
       await userEvent.type(screen.getByRole('textbox', {name: 'Surname'}), 'new value');
       expect(screen.getByRole('textbox', {name: 'Surname'})).toHaveValue('new value');
 
-      expect(screen.getByRole('button', {name: 'Submit Feedback'})).toBeEnabled();
+      expect(screen.getByRole('button', {name: 'Submit'})).not.toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
 
-      await userEvent.click(screen.getByRole('button', {name: 'Submit Feedback'}));
+      await userEvent.click(screen.getByRole('button', {name: 'Submit'}));
 
-      expect(indicators.addSuccessMessage).toHaveBeenCalledWith(
+      expect(toast.success).toHaveBeenCalledWith(
         'Thanks for taking the time to provide us feedback!'
       );
     });

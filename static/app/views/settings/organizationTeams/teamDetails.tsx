@@ -1,79 +1,57 @@
-import {cloneElement, isValidElement, useState} from 'react';
+import {useState} from 'react';
+import {Outlet, useOutletContext} from 'react-router';
 import styled from '@emotion/styled';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {joinTeam} from 'sentry/actionCreators/teams';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import IdBadge from 'sentry/components/idBadge';
-import ListLink from 'sentry/components/links/listLink';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import NavTabs from 'sentry/components/navTabs';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {Flex} from '@sentry/scraps/layout';
+import {LinkTabs} from '@sentry/scraps/tabs';
+import {toast} from '@sentry/scraps/toast';
+
+import {joinTeamPromise} from 'sentry/actionCreators/teams';
+import {IdBadge} from 'sentry/components/idBadge';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {Team} from 'sentry/types/organization';
+import {useApi} from 'sentry/utils/useApi';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
 import {useTeamsById} from 'sentry/utils/useTeamsById';
 
-type Props = {
-  children: React.ReactNode;
-} & RouteComponentProps<{teamId: string}, {}>;
+type TeamDetailsOutletContext = {team: Team};
 
-function TeamDetails({children}: Props) {
+function TeamDetailsOutlet(props: TeamDetailsOutletContext) {
+  return <Outlet context={props} />;
+}
+
+export function useTeamDetailsOutlet() {
+  return useOutletContext<TeamDetailsOutletContext>();
+}
+
+export default function TeamDetails() {
   const api = useApi();
-  const params = useParams();
+  const location = useLocation();
   const orgSlug = useOrganization().slug;
   const [requesting, setRequesting] = useState(false);
+  const params = useParams<{teamId: string}>();
   const {teams, isLoading, isError} = useTeamsById({slugs: [params.teamId]});
   const team = teams.find(({slug}) => slug === params.teamId);
 
-  function handleRequestAccess(teamSlug: string) {
+  async function handleRequestAccess(teamSlug: string) {
     setRequesting(true);
 
-    joinTeam(
-      api,
-      {
-        orgId: orgSlug,
-        teamId: teamSlug,
-      },
-      {
-        success: () => {
-          addSuccessMessage(
-            tct('You have requested access to [team]', {
-              team: `#${teamSlug}`,
-            })
-          );
-          setRequesting(false);
-        },
-        error: () => {
-          addErrorMessage(
-            tct('Unable to request access to [team]', {
-              team: `#${teamSlug}`,
-            })
-          );
-          setRequesting(false);
-        },
-      }
-    );
+    try {
+      await joinTeamPromise(api, {orgId: orgSlug, teamId: teamSlug});
+      toast.success(tct('You have requested access to [team]', {team: `#${teamSlug}`}));
+    } catch {
+      toast.error(tct('Unable to request access to [team]', {team: `#${teamSlug}`}));
+      // oxlint-disable-next-line react/todo
+    } finally {
+      setRequesting(false);
+    }
   }
-
-  const routePrefix = `/settings/${orgSlug}/teams/${params.teamId}/`;
-  const navigationTabs = [
-    <ListLink key={0} to={`${routePrefix}members/`}>
-      {t('Members')}
-    </ListLink>,
-    <ListLink key={1} to={`${routePrefix}projects/`}>
-      {t('Projects')}
-    </ListLink>,
-    <ListLink key={2} to={`${routePrefix}notifications/`}>
-      {t('Notifications')}
-    </ListLink>,
-    <ListLink key={3} to={`${routePrefix}settings/`}>
-      {t('Settings')}
-    </ListLink>,
-  ];
 
   if (isLoading) {
     return <LoadingIndicator />;
@@ -81,11 +59,19 @@ function TeamDetails({children}: Props) {
 
   if (!team || isError) {
     return (
-      <Alert type="warning">
-        <div>{t('This team does not exist, or you do not have access to it.')}</div>
-      </Alert>
+      <Alert.Container>
+        <Alert variant="warning" showIcon={false}>
+          <div>{t('This team does not exist, or you do not have access to it.')}</div>
+        </Alert>
+      </Alert.Container>
     );
   }
+  const routePrefix = `/settings/${orgSlug}/teams/${params.teamId}/`;
+  const tab = location.pathname.split('/').at(-2) ?? 'members';
+
+  const activeTab = ['members', 'projects', 'notifications', 'settings'].includes(tab)
+    ? tab
+    : 'members';
 
   return (
     <div>
@@ -96,36 +82,53 @@ function TeamDetails({children}: Props) {
             <IdBadge hideAvatar hideOverflow={false} team={team} avatarSize={36} />
           </h3>
 
-          <NavTabs underlined>{navigationTabs}</NavTabs>
+          <TabsContainer>
+            <LinkTabs value={activeTab}>
+              {({TabList}) => (
+                <TabList>
+                  <TabList.Item key="members" to={`${routePrefix}members/`}>
+                    {t('Members')}
+                  </TabList.Item>
+                  <TabList.Item key="projects" to={`${routePrefix}projects/`}>
+                    {t('Projects')}
+                  </TabList.Item>
+                  <TabList.Item key="notifications" to={`${routePrefix}notifications/`}>
+                    {t('Notifications')}
+                  </TabList.Item>
+                  <TabList.Item key="settings" to={`${routePrefix}settings/`}>
+                    {t('Settings')}
+                  </TabList.Item>
+                </TabList>
+              )}
+            </LinkTabs>
+          </TabsContainer>
 
-          {isValidElement(children) ? cloneElement<any>(children, {team}) : null}
+          <TeamDetailsOutlet team={team} />
         </div>
       ) : (
-        <Alert type="warning">
-          <RequestAccessWrapper>
-            <div>
-              {tct('You do not have access to the [teamSlug] team.', {
-                teamSlug: <strong>{`#${team.slug}`}</strong>,
-              })}
-            </div>
-            <Button
-              disabled={requesting || team.isPending}
-              size="sm"
-              onClick={() => handleRequestAccess(team.slug)}
-            >
-              {team.isPending ? t('Request Pending') : t('Request Access')}
-            </Button>
-          </RequestAccessWrapper>
-        </Alert>
+        <Alert.Container>
+          <Alert variant="warning">
+            <Flex justify="between" align="center">
+              <div>
+                {tct('You do not have access to the [teamSlug] team.', {
+                  teamSlug: <strong>{`#${team.slug}`}</strong>,
+                })}
+              </div>
+              <Button
+                disabled={requesting || team.isPending}
+                size="sm"
+                onClick={() => handleRequestAccess(team.slug)}
+              >
+                {team.isPending ? t('Request Pending') : t('Request Access')}
+              </Button>
+            </Flex>
+          </Alert>
+        </Alert.Container>
       )}
     </div>
   );
 }
 
-export default TeamDetails;
-
-const RequestAccessWrapper = styled('div')`
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
+const TabsContainer = styled('div')`
+  margin-bottom: ${p => p.theme.space.xl};
 `;

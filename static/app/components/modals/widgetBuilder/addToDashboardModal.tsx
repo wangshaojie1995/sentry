@@ -1,66 +1,72 @@
-import {useEffect, useMemo, useState} from 'react';
+import {Fragment, useCallback, useEffect, useState, type ReactNode} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
-import type {Location, Query} from 'history';
+import type {Location} from 'history';
+import cloneDeep from 'lodash/cloneDeep';
+
+import {Button} from '@sentry/scraps/button';
+import {Input} from '@sentry/scraps/input';
+import {Container, Flex} from '@sentry/scraps/layout';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {Select} from '@sentry/scraps/select';
+import type {SelectValue} from '@sentry/scraps/select';
+import {toast} from '@sentry/scraps/toast';
 
 import {
   fetchDashboard,
   fetchDashboards,
   updateDashboard,
 } from 'sentry/actionCreators/dashboards';
-import {addSuccessMessage} from 'sentry/actionCreators/indicator';
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {DateString, PageFilters, SelectValue} from 'sentry/types/core';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
+import {pageFiltersToQueryParams} from 'sentry/components/pageFilters/parse';
+import {t, tct, tn} from 'sentry/locale';
+import type {PageFilters} from 'sentry/types/core';
 import type {Organization} from 'sentry/types/organization';
-import {MetricsCardinalityProvider} from 'sentry/utils/performance/contexts/metricsCardinality';
-import {MEPSettingProvider} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useApi from 'sentry/utils/useApi';
-import {IndexedEventsSelectionAlert} from 'sentry/views/dashboards/indexedEventsSelectionAlert';
+import type {Sort} from 'sentry/utils/discover/fields';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useApi} from 'sentry/utils/useApi';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useParams} from 'sentry/utils/useParams';
+import {DashboardCreateLimitWrapper} from 'sentry/views/dashboards/createLimitWrapper';
+import {
+  assignDefaultLayout,
+  assignTempId,
+  calculateColumnDepths,
+  getDashboardLayout,
+  getInitialColumnDepths,
+} from 'sentry/views/dashboards/layoutUtils';
 import type {
   DashboardDetails,
   DashboardListItem,
+  DashboardWidgetSource,
   Widget,
 } from 'sentry/views/dashboards/types';
-import {DisplayType, MAX_WIDGETS, WidgetType} from 'sentry/views/dashboards/types';
 import {
-  eventViewFromWidget,
-  getDashboardFiltersFromURL,
+  DashboardFilter,
+  DEFAULT_WIDGET_NAME,
+  DisplayType,
+  MAX_WIDGETS,
+  WidgetType,
+} from 'sentry/views/dashboards/types';
+import {
+  getMergedDashboardFilters,
   getSavedFiltersAsPageFilters,
   getSavedPageFilters,
+  isWidgetEditable,
+  usesTimeSeriesData,
 } from 'sentry/views/dashboards/utils';
+import {SectionHeader} from 'sentry/views/dashboards/widgetBuilder/components/common/sectionHeader';
 import {
-  type DataSet,
+  addWidgetBuilderSessionStorageParams,
   NEW_DASHBOARD_ID,
 } from 'sentry/views/dashboards/widgetBuilder/utils';
+import {convertWidgetToQueryParams} from 'sentry/views/dashboards/widgetBuilder/utils/convertWidgetToBuilderStateParams';
 import WidgetCard from 'sentry/views/dashboards/widgetCard';
-import {DashboardsMEPProvider} from 'sentry/views/dashboards/widgetCard/dashboardsMEPContext';
-import WidgetLegendNameEncoderDecoder from 'sentry/views/dashboards/widgetLegendNameEncoderDecoder';
-import WidgetLegendSelectionState from 'sentry/views/dashboards/widgetLegendSelectionState';
-import {OrganizationContext} from 'sentry/views/organizationContext';
-import {MetricsDataSwitcher} from 'sentry/views/performance/landing/metricsDataSwitcher';
+import {WidgetLegendNameEncoderDecoder} from 'sentry/views/dashboards/widgetLegendNameEncoderDecoder';
+import {WidgetLegendSelectionState} from 'sentry/views/dashboards/widgetLegendSelectionState';
+import {getDefaultWidgets} from 'sentry/views/dashboards/widgetLibrary/data';
+import type {TabularColumn} from 'sentry/views/dashboards/widgets/common/types';
 
-type WidgetAsQueryParams = Query<{
-  defaultTableColumns: string[];
-  defaultTitle: string;
-  defaultWidgetQuery: string;
-  displayType: DisplayType;
-  environment: string[];
-  project: number[];
-  source: string;
-  dataset?: DataSet;
-  end?: DateString;
-  start?: DateString;
-  statsPeriod?: string | null;
-}>;
-
-type AddToDashboardModalActions =
+export type AddToDashboardModalActions =
   | 'add-and-open-dashboard'
   | 'add-and-stay-on-current-page'
   | 'open-in-widget-builder';
@@ -68,12 +74,11 @@ type AddToDashboardModalActions =
 export type AddToDashboardModalProps = {
   location: Location;
   organization: Organization;
-  router: InjectedRouter;
   selection: PageFilters;
-  widget: Widget;
-  widgetAsQueryParams: WidgetAsQueryParams;
+  // There must always be at least one widget for this component
+  widgets: [Widget, ...Widget[]];
   actions?: AddToDashboardModalActions[];
-  allowCreateNewDashboard?: boolean;
+  source?: DashboardWidgetSource;
 };
 
 type Props = ModalRenderProps & AddToDashboardModalProps;
@@ -85,6 +90,15 @@ const DEFAULT_ACTIONS: AddToDashboardModalActions[] = [
   'open-in-widget-builder',
 ];
 
+const WIDGET_PREVIEW_HEIGHT = '200px';
+
+function getFallbackWidgetTitle(widget: Widget): string {
+  // Metric widgets have their default title derived from the query
+  return widget.title === '' && widget.widgetType === WidgetType.METRICS
+    ? DEFAULT_WIDGET_NAME
+    : widget.title;
+}
+
 function AddToDashboardModal({
   Header,
   Body,
@@ -92,25 +106,60 @@ function AddToDashboardModal({
   closeModal,
   location,
   organization,
-  router,
   selection,
-  widget,
-  widgetAsQueryParams,
+  widgets,
   actions = DEFAULT_ACTIONS,
-  allowCreateNewDashboard = true,
+  source,
 }: Props) {
   const api = useApi();
+  const navigate = useNavigate();
   const [dashboards, setDashboards] = useState<DashboardListItem[] | null>(null);
   const [selectedDashboard, setSelectedDashboard] = useState<DashboardDetails | null>(
     null
   );
   const [selectedDashboardId, setSelectedDashboardId] = useState<string | null>(null);
+  const widget = widgets[0];
+  const [newWidgetTitle, setNewWidgetTitle] = useState(getFallbackWidgetTitle(widget));
+  const [orderBy, setOrderBy] = useState<string>();
+  const [tableWidths, setTableWidths] = useState<number[]>();
+
+  const {dashboardId: currentDashboardId} = useParams<{dashboardId: string}>();
+
+  // Check if we have multiple widgets to adjust UI accordingly
+  const hasMultipleWidgets = widgets.length > 1;
+
+  // Check if the widget is a static widget from a widget template
+  const widgetTemplates = getDefaultWidgets(organization);
+  const widgetTemplate = widgetTemplates.find(w => w.displayType === widget.displayType);
+  const shouldOpenWidgetLibrary =
+    !isWidgetEditable(widget.displayType) || widgetTemplate?.isCustomizable === false;
+
+  const handleWidgetTableSort = (sort: Sort) => {
+    const newOrderBy = `${sort.kind === 'desc' ? '-' : ''}${sort.field}`;
+    setOrderBy(newOrderBy);
+  };
+
+  const handleWidgetTableColumnResize = (columns: TabularColumn[]) => {
+    const widths = columns.map(column => column.width!);
+    setTableWidths(widths);
+  };
+
+  // Set custom title, or fallback to default title for widget
+  const updateWidgetTitle = (newTitle: string) => {
+    if (newTitle === '') {
+      setNewWidgetTitle(getFallbackWidgetTitle(widget));
+      return;
+    }
+    setNewWidgetTitle(newTitle);
+  };
 
   useEffect(() => {
     // Track mounted state so we dont call setState on unmounted components
     let unmounted = false;
 
-    fetchDashboards(api, organization.slug).then(response => {
+    fetchDashboards(api, organization.slug, {
+      filter: DashboardFilter.EXCLUDE_PREBUILT,
+    }).then(response => {
       // If component has unmounted, dont set state
       if (unmounted) {
         return;
@@ -129,6 +178,7 @@ function AddToDashboardModal({
     let unmounted = false;
 
     if (selectedDashboardId === NEW_DASHBOARD_ID || selectedDashboardId === null) {
+      // oxlint-disable-next-line react/set-state-in-effect
       setSelectedDashboard(null);
     } else {
       fetchDashboard(api, organization.slug, selectedDashboardId).then(response => {
@@ -146,106 +196,212 @@ function AddToDashboardModal({
     };
   }, [api, organization.slug, selectedDashboardId]);
 
-  function goToDashboard(page: 'builder' | 'preview') {
+  function goToDashboard(page: 'builder' | 'preview', widgetsState?: Widget[]) {
     const dashboardsPath =
       selectedDashboardId === NEW_DASHBOARD_ID
         ? `/organizations/${organization.slug}/dashboards/new/`
         : `/organizations/${organization.slug}/dashboard/${selectedDashboardId}/`;
 
-    const builderSuffix = organization.features.includes(
-      'dashboards-widget-builder-redesign'
-    )
-      ? 'widget-builder/widget/new/'
-      : 'widget/new/';
+    const builderSuffix = 'widget-builder/widget/new/';
 
     const pathname =
       page === 'builder' ? `${dashboardsPath}${builderSuffix}` : dashboardsPath;
 
-    router.push(
+    const widgetAsQueryParams = convertWidgetToQueryParams(widget);
+
+    if (page === 'builder') {
+      addWidgetBuilderSessionStorageParams(widget);
+    }
+
+    navigate(
       normalizeUrl({
         pathname,
         query: {
-          ...widgetAsQueryParams,
-          ...(selectedDashboard ? getSavedPageFilters(selectedDashboard) : {}),
+          // Static widgets don't forward widget configuration to the widget builder, instead they open the widget library
+          ...(shouldOpenWidgetLibrary && widgetTemplate
+            ? {openWidgetTemplates: 'true', widgetTemplateId: widgetTemplate.id}
+            : {
+                ...widgetAsQueryParams,
+                title: newWidgetTitle,
+                sort: orderBy ?? widgetAsQueryParams.sort,
+              }),
+          source,
+          ...(selectedDashboard
+            ? getSavedPageFilters(selectedDashboard)
+            : pageFiltersToQueryParams(selection)),
         },
-      })
+      }),
+      {state: {widgets: widgetsState ?? []}}
     );
     closeModal();
   }
 
-  async function handleAddWidget() {
+  function normalizeWidgets(widgetsToNormalize: Widget[]): Widget[] {
+    return widgetsToNormalize.map(w => {
+      if (w.displayType === DisplayType.TEXT) {
+        return {
+          ...w,
+          title: hasMultipleWidgets ? (w.title ?? DEFAULT_WIDGET_NAME) : newWidgetTitle,
+        };
+      }
+
+      let newOrderBy = orderBy ?? w.queries[0]!.orderby;
+      const hasGroupBy = w.queries[0]!.columns.length > 0;
+      // A time series without group-bys has no top N to sort, but table-style widgets
+      // (tables, categorical bars, etc.) still need their sort.
+      if (usesTimeSeriesData(w.displayType) && !hasGroupBy) {
+        newOrderBy = '';
+      }
+      const queries = w.queries.map(query => ({...query, orderby: newOrderBy}));
+
+      return {
+        ...w,
+        title: hasMultipleWidgets ? (w.title ?? DEFAULT_WIDGET_NAME) : newWidgetTitle,
+        queries,
+      };
+    });
+  }
+
+  async function handleAddAndStayOnCurrentPage() {
+    try {
+      await handleAddWidgetsToExistingDashboard();
+      toast.success(
+        tn(
+          'Successfully added widget to dashboard',
+          'Successfully added widgets to dashboard',
+          widgets.length
+        )
+      );
+      closeModal();
+    } catch (error) {
+      toast.error(
+        tn(
+          'Failed to add widget to dashboard',
+          'Failed to add widgets to dashboard',
+          widgets.length
+        )
+      );
+    }
+  }
+
+  async function handleAddAndOpenDashboard() {
+    if (!canSubmit) {
+      return;
+    }
+
+    // For new dashboards, use location state since there's no dashboard to update yet
+    if (selectedDashboardId === NEW_DASHBOARD_ID) {
+      // Assign tempIds and default layouts to widgets before passing via location state
+      const widgetsWithTempIds = widgets.map(w => assignTempId(w));
+      const widgetsWithLayouts = assignDefaultLayout(
+        widgetsWithTempIds,
+        getInitialColumnDepths()
+      );
+
+      goToDashboard('preview', normalizeWidgets(widgetsWithLayouts));
+      return;
+    }
+
+    // For existing dashboards, add widgets via API first, then navigate
+    try {
+      toast.loading(
+        tn(
+          'Adding widget to dashboard...',
+          'Adding widgets to dashboard...',
+          widgets.length
+        )
+      );
+      await handleAddWidgetsToExistingDashboard();
+      toast.success(
+        tn(
+          'Successfully added widget to dashboard',
+          'Successfully added widgets to dashboard',
+          widgets.length
+        )
+      );
+
+      // Navigate to dashboard (widgets already saved, no location state needed)
+      goToDashboard('preview');
+    } catch (error) {
+      toast.error(
+        tn(
+          'Failed to add widget to dashboard',
+          'Failed to add widgets to dashboard',
+          widgets.length
+        )
+      );
+    }
+  }
+
+  async function handleAddWidgetsToExistingDashboard() {
     if (selectedDashboard === null) {
       return;
     }
 
-    let orderby = widget.queries[0]!.orderby;
-    if (!(DisplayType.AREA && widget.queries[0]!.columns.length)) {
-      orderby = ''; // Clear orderby if its not a top n visualization.
-    }
-    const query = widget.queries[0]!;
+    // Calculate column depths from existing widgets
+    const existingLayout = getDashboardLayout(selectedDashboard.widgets);
+    const columnDepths = calculateColumnDepths(existingLayout);
 
-    const title =
-      // Metric widgets have their default title derived from the query
-      widget.title === '' && widget.widgetType !== WidgetType.METRICS
-        ? t('All Events')
-        : widget.title;
+    // Assign tempIds and default layouts to new widgets
+    const widgetsWithTempIds = widgets.map(w => assignTempId(w));
+    const widgetsWithLayouts = assignDefaultLayout(widgetsWithTempIds, columnDepths);
 
-    const newWidget = {
-      ...widget,
-      title,
-      queries: [{...query, orderby}],
-    };
-
+    // Add all widgets to the dashboard
     const newDashboard = {
       ...selectedDashboard,
-      widgets: [...selectedDashboard.widgets, newWidget],
+      widgets: [...selectedDashboard.widgets, ...normalizeWidgets(widgetsWithLayouts)],
     };
 
-    await updateDashboard(api, organization.slug, newDashboard);
-  }
-
-  async function handleAddAndStayOnCurrentPage() {
-    await handleAddWidget();
-
-    closeModal();
-    addSuccessMessage(t('Successfully added widget to dashboard'));
-  }
-
-  async function handleAddAndOpenDashboard() {
-    await handleAddWidget();
-
-    goToDashboard('preview');
+    await updateDashboard(organization.slug, newDashboard);
   }
 
   const canSubmit = selectedDashboardId !== null;
 
-  const options = useMemo(() => {
-    if (dashboards === null) {
-      return null;
-    }
+  const getOptions = useCallback(
+    (
+      hasReachedDashboardLimit: boolean,
+      isLoading: boolean,
+      limitMessage: ReactNode | null
+    ) => {
+      if (dashboards === null) {
+        return [];
+      }
 
-    return [
-      allowCreateNewDashboard && {
-        label: t('+ Create New Dashboard'),
-        value: 'new',
-      },
-      ...dashboards.map(({title, id, widgetDisplay}) => ({
-        label: title,
-        value: id,
-        disabled: widgetDisplay.length >= MAX_WIDGETS,
-        tooltip:
-          widgetDisplay.length >= MAX_WIDGETS &&
-          tct('Max widgets ([maxWidgets]) per dashboard reached.', {
-            maxWidgets: MAX_WIDGETS,
-          }),
-        tooltipOptions: {position: 'right'},
-      })),
-    ].filter(Boolean) as Array<SelectValue<string>>;
-  }, [allowCreateNewDashboard, dashboards]);
+      return [
+        {
+          label: t('+ Create New Dashboard'),
+          value: 'new',
+          disabled: hasReachedDashboardLimit || isLoading,
+          tooltip: hasReachedDashboardLimit ? limitMessage : undefined,
+          tooltipOptions: {position: 'right'},
+        } satisfies SelectValue<string>,
+        ...dashboards
+          .filter(dashboard =>
+            // if adding from a dashboard, currentDashboardId will be set and we'll remove it from the list of options
+            currentDashboardId ? dashboard.id !== currentDashboardId : true
+          )
+          .map(
+            ({title, id, widgetDisplay}) =>
+              ({
+                label: title,
+                value: id,
+                disabled: widgetDisplay.length + widgets.length >= MAX_WIDGETS,
+                tooltip:
+                  widgetDisplay.length + widgets.length >= MAX_WIDGETS &&
+                  tct('Max widgets ([maxWidgets]) per dashboard reached.', {
+                    maxWidgets: MAX_WIDGETS,
+                  }),
+                tooltipOptions: {position: 'right'},
+              }) satisfies SelectValue<string>
+          ),
+      ].filter(Boolean);
+    },
+    [currentDashboardId, dashboards, widgets.length]
+  );
 
   const widgetLegendState = new WidgetLegendSelectionState({
     location,
-    router,
+    navigate,
     organization,
     dashboard: selectedDashboard,
   });
@@ -255,131 +411,143 @@ function AddToDashboardModal({
       false,
   };
 
+  // Used to refresh sort in table widgets
+  const getUpdatedWidgetQueries = () => {
+    if (orderBy && widget.queries[0]?.orderby) {
+      const queries = cloneDeep(widget.queries);
+      queries[0]!.orderby = orderBy;
+      return queries;
+    }
+
+    return widget.queries;
+  };
+
   return (
-    <OrganizationContext.Provider value={organization}>
+    <Fragment>
       <Header closeButton>
         <h4>{t('Add to Dashboard')}</h4>
       </Header>
       <Body>
-        <Wrapper>
-          <SelectControl
-            disabled={dashboards === null}
-            menuPlacement="auto"
-            name="dashboard"
-            placeholder={t('Select Dashboard')}
-            value={selectedDashboardId}
-            options={options}
-            onChange={(option: SelectValue<string>) => {
-              if (option.disabled) {
-                return;
-              }
-              setSelectedDashboardId(option.value);
-            }}
-          />
-        </Wrapper>
-        <Wrapper>
-          {t(
-            'Any conflicting filters from this query will be overridden by Dashboard filters. This is a preview of how the widget will appear in your dashboard.'
-          )}
-        </Wrapper>
-        <MetricsCardinalityProvider organization={organization} location={location}>
-          <MetricsDataSwitcher
-            organization={organization}
-            eventView={eventViewFromWidget(widget.title, widget.queries[0]!, selection)}
-            location={location}
-            hideLoadingIndicator
-          >
-            {metricsDataSide => (
-              <DashboardsMEPProvider>
-                <MEPSettingProvider
-                  location={location}
-                  forceTransactions={metricsDataSide.forceTransactionsOnly}
-                >
-                  <WidgetCard
-                    organization={organization}
-                    isEditingDashboard={false}
-                    showContextMenu={false}
-                    widgetLimitReached={false}
-                    selection={
-                      selectedDashboard
-                        ? getSavedFiltersAsPageFilters(selectedDashboard)
-                        : selection
-                    }
-                    dashboardFilters={
-                      getDashboardFiltersFromURL(location) ?? selectedDashboard?.filters
-                    }
-                    widget={widget}
-                    shouldResize={false}
-                    widgetLegendState={widgetLegendState}
-                    onLegendSelectChanged={() => {}}
-                    legendOptions={
-                      widgetLegendState.widgetRequiresLegendUnselection(widget)
-                        ? {selected: unselectedReleasesForCharts}
-                        : undefined
-                    }
-                    disableFullscreen
-                  />
-
-                  <IndexedEventsSelectionAlert widget={widget} />
-                </MEPSettingProvider>
-              </DashboardsMEPProvider>
+        <Container marginBottom="xl">
+          <DashboardCreateLimitWrapper>
+            {({hasReachedDashboardLimit, isLoading, limitMessage}) => (
+              <Select
+                disabled={dashboards === null}
+                name="dashboard"
+                placeholder={t('Select Dashboard')}
+                value={selectedDashboardId}
+                options={getOptions(hasReachedDashboardLimit, isLoading, limitMessage)}
+                onChange={option => {
+                  if (option.disabled) {
+                    return;
+                  }
+                  setSelectedDashboardId(option.value);
+                }}
+              />
             )}
-          </MetricsDataSwitcher>
-        </MetricsCardinalityProvider>
+          </DashboardCreateLimitWrapper>
+        </Container>
+        {!hasMultipleWidgets && (
+          <Container marginBottom="xl">
+            <SectionHeader title={t('Widget Name')} optional />
+            <Input
+              type="text"
+              aria-label={t('Optional Widget Name')}
+              placeholder={t('Name')}
+              onChange={e => updateWidgetTitle(e.target.value)}
+            />
+          </Container>
+        )}
+        <Container marginBottom="xl">
+          {hasMultipleWidgets
+            ? tct(
+                'Adding [count] widgets to the selected dashboard. Any conflicting filters from these queries will be overridden by Dashboard filters.',
+                {count: widgets.length}
+              )
+            : t(
+                'Any conflicting filters from this query will be overridden by Dashboard filters. This is a preview of how the widget will appear in your dashboard.'
+              )}
+        </Container>
+        {!hasMultipleWidgets && (
+          <WidgetCardWrapper>
+            <WidgetCard
+              showContextMenu={false}
+              widgetLimitReached={false}
+              selection={
+                selectedDashboard
+                  ? getSavedFiltersAsPageFilters(selectedDashboard)
+                  : selection
+              }
+              dashboardFilters={getMergedDashboardFilters(
+                selectedDashboard?.filters,
+                location
+              )}
+              widget={{
+                ...widget,
+                title: newWidgetTitle,
+                tableWidths,
+                queries: getUpdatedWidgetQueries(),
+              }}
+              shouldResize
+              widgetLegendState={widgetLegendState}
+              onLegendSelectChanged={() => {}}
+              legendOptions={
+                widgetLegendState.widgetRequiresLegendUnselection(widget)
+                  ? {selected: unselectedReleasesForCharts}
+                  : undefined
+              }
+              disableFullscreen
+              onWidgetTableResizeColumn={handleWidgetTableColumnResize}
+              onWidgetTableSort={handleWidgetTableSort}
+              disableTableActions
+            />
+          </WidgetCardWrapper>
+        )}
       </Body>
 
       <Footer>
-        <StyledButtonBar gap={1.5}>
+        <Flex gap="lg" justify="end">
           {actions.includes('add-and-stay-on-current-page') && (
             <Button
               onClick={handleAddAndStayOnCurrentPage}
               disabled={!canSubmit || selectedDashboardId === NEW_DASHBOARD_ID}
-              title={canSubmit ? undefined : SELECT_DASHBOARD_MESSAGE}
+              tooltipProps={{title: canSubmit ? undefined : SELECT_DASHBOARD_MESSAGE}}
             >
               {t('Add + Stay on this Page')}
             </Button>
           )}
           {actions.includes('add-and-open-dashboard') && (
             <Button
+              variant={hasMultipleWidgets ? 'primary' : 'secondary'}
               onClick={handleAddAndOpenDashboard}
               disabled={!canSubmit}
-              title={canSubmit ? undefined : SELECT_DASHBOARD_MESSAGE}
+              tooltipProps={{title: canSubmit ? undefined : SELECT_DASHBOARD_MESSAGE}}
             >
               {t('Add + Open Dashboard')}
             </Button>
           )}
-          {actions.includes('open-in-widget-builder') && (
+          {actions.includes('open-in-widget-builder') && !hasMultipleWidgets && (
             <Button
-              priority="primary"
+              variant="primary"
               onClick={() => goToDashboard('builder')}
               disabled={!canSubmit}
-              title={canSubmit ? undefined : SELECT_DASHBOARD_MESSAGE}
+              tooltipProps={{title: canSubmit ? undefined : SELECT_DASHBOARD_MESSAGE}}
             >
-              {t('Open in Widget Builder')}
+              {shouldOpenWidgetLibrary
+                ? t('Open in Widget Library')
+                : t('Open in Widget Builder')}
             </Button>
           )}
-        </StyledButtonBar>
+        </Flex>
       </Footer>
-    </OrganizationContext.Provider>
+    </Fragment>
   );
 }
 
 export default AddToDashboardModal;
 
-const Wrapper = styled('div')`
-  margin-bottom: ${space(2)};
-`;
-
-const StyledButtonBar = styled(ButtonBar)`
-  @media (max-width: ${props => props.theme.breakpoints.small}) {
-    grid-template-rows: repeat(2, 1fr);
-    gap: ${space(1.5)};
-    width: 100%;
-
-    > button {
-      width: 100%;
-    }
-  }
+const WidgetCardWrapper = styled('div')`
+  height: ${WIDGET_PREVIEW_HEIGHT};
 `;
 
 export const modalCss = css`

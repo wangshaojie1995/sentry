@@ -1,4 +1,4 @@
-import {Fragment} from 'react';
+import {Fragment, useLayoutEffect, type ComponentProps} from 'react';
 import {GroupFixture} from 'sentry-fixture/group';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
@@ -11,13 +11,23 @@ import {
   within,
 } from 'sentry-test/reactTestingLibrary';
 
-import GlobalModal from 'sentry/components/globalModal';
-import {DEFAULT_QUERY} from 'sentry/constants';
-import GroupStore from 'sentry/stores/groupStore';
-import SelectedGroupStore from 'sentry/stores/selectedGroupStore';
+import {Container} from '@sentry/scraps/layout';
+import {GlobalModal} from '@sentry/scraps/modal';
+
+import {
+  StreamGroupTable,
+  useStreamGroupColumns,
+} from 'sentry/components/stream/groupColumns';
+import {GroupStore} from 'sentry/stores/groupStore';
 import {IssueCategory} from 'sentry/types/group';
 import * as analytics from 'sentry/utils/analytics';
 import {IssueListActions} from 'sentry/views/issueList/actions';
+import {ISSUE_LIST_COLUMNS} from 'sentry/views/issueList/groupListBody';
+import {
+  IssueSelectionProvider,
+  useIssueSelectionActions,
+} from 'sentry/views/issueList/issueSelectionContext';
+import {DEFAULT_QUERY, IssueSortOptions} from 'sentry/views/issueList/utils';
 
 const organization = OrganizationFixture();
 
@@ -25,6 +35,7 @@ const defaultProps = {
   allResultsVisible: false,
   query: '',
   queryCount: 15,
+  sort: IssueSortOptions.DATE,
   projectId: 'project-slug',
   selection: {
     projects: [1],
@@ -38,28 +49,78 @@ const defaultProps = {
   statsPeriod: '24h',
   onDelete: jest.fn(),
   displayReprocessingActions: false,
-  onSortChange: jest.fn(),
-  sort: '',
 };
 
-function WrappedComponent(props: any) {
+const EMPTY_SELECTED_IDS: string[] = [];
+
+function SelectionInitializer({
+  allSelected = false,
+  selectedIds = EMPTY_SELECTED_IDS,
+}: {
+  allSelected?: boolean;
+  selectedIds?: string[];
+}) {
+  const {toggleSelect, toggleSelectAllVisible} = useIssueSelectionActions();
+
+  useLayoutEffect(() => {
+    selectedIds.forEach(id => toggleSelect(id));
+    if (allSelected) {
+      toggleSelectAllVisible();
+    }
+  }, [allSelected, selectedIds, toggleSelect, toggleSelectAllVisible]);
+
+  return null;
+}
+
+function IssueListActionsTable(
+  props: Omit<ComponentProps<typeof IssueListActions>, 'columns' | 'selectionEnabled'>
+) {
+  const {columns, selectionEnabled} = useStreamGroupColumns({
+    canSelect: true,
+    displayReprocessingLayout: props.displayReprocessingActions,
+    withChart: true,
+    withColumns: ISSUE_LIST_COLUMNS,
+  });
+
+  return (
+    <StreamGroupTable columns={columns}>
+      <IssueListActions
+        {...props}
+        columns={columns}
+        selectionEnabled={selectionEnabled}
+      />
+    </StreamGroupTable>
+  );
+}
+
+function WrappedComponent({
+  selectedIds,
+  allSelected,
+  ...props
+}: {
+  [key: string]: any;
+  allSelected?: boolean;
+  selectedIds?: string[];
+}) {
+  const groupIds = props.groupIds ?? defaultProps.groupIds;
+
   return (
     <Fragment>
       <GlobalModal />
-      <IssueListActions {...defaultProps} {...props} />
+      <Container containerType="inline-size">
+        <IssueSelectionProvider visibleGroupIds={groupIds}>
+          <SelectionInitializer selectedIds={selectedIds} allSelected={allSelected} />
+          <IssueListActionsTable {...defaultProps} {...props} groupIds={groupIds} />
+        </IssueSelectionProvider>
+      </Container>
     </Fragment>
   );
 }
 
-describe('IssueListActions', function () {
-  afterEach(() => {
-    jest.restoreAllMocks();
-  });
-
+describe('IssueListActions', () => {
   beforeEach(() => {
     GroupStore.reset();
-    SelectedGroupStore.reset();
-    SelectedGroupStore.add(['1', '2', '3']);
+    jest.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1000);
 
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/projects/`,
@@ -67,31 +128,80 @@ describe('IssueListActions', function () {
     });
   });
 
-  describe('Bulk', function () {
-    describe('Total results greater than bulk limit', function () {
-      it('after checking "Select all" checkbox, displays bulk select message', async function () {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('selection state', () => {
+    it('hides action buttons when nothing is selected', () => {
+      render(<WrappedComponent />);
+
+      expect(screen.queryByRole('button', {name: 'Resolve'})).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', {name: 'Archive'})).not.toBeInTheDocument();
+    });
+
+    it('shows action buttons when any items are selected', async () => {
+      render(<WrappedComponent selectedIds={['1']} />);
+
+      expect(await screen.findByRole('button', {name: 'Resolve'})).toBeEnabled();
+      expect(screen.getByRole('button', {name: 'Archive'})).toBeEnabled();
+    });
+
+    it('shows select all checkbox as checked when all items are selected', async () => {
+      render(<WrappedComponent selectedIds={['1', '2', '3']} />);
+
+      // When all selected, label changes to "Deselect all"
+      expect(await screen.findByRole('checkbox', {name: 'Deselect all'})).toBeChecked();
+    });
+
+    it('shows select all checkbox as indeterminate when some items are selected', async () => {
+      render(<WrappedComponent selectedIds={['1']} />);
+
+      const checkbox = await screen.findByRole('checkbox', {name: 'Select all'});
+      expect(checkbox).toBePartiallyChecked();
+    });
+  });
+
+  describe('Bulk', () => {
+    describe('Total results greater than bulk limit', () => {
+      it('after checking "Select all" checkbox, displays bulk select message', async () => {
         render(<WrappedComponent queryCount={1500} />);
 
         await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
+
+        expect(screen.getByText('3 issues on this page selected.')).toBeInTheDocument();
+        await userEvent.click(
+          screen.getByText('Select the first 1,000 issues that match this search query.')
+        );
+        expect(
+          screen.getByText(
+            'Selected up to the first 1,000 issues that match this search query.'
+          )
+        ).toBeInTheDocument();
       });
 
-      it('can bulk select', async function () {
-        render(<WrappedComponent queryCount={1500} />);
-
-        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
-      });
-
-      it('bulk resolves', async function () {
+      it('bulk resolves with the current search filters and sort', async () => {
         const apiMock = MockApiClient.addMockResponse({
           url: '/organizations/org-slug/issues/',
           method: 'PUT',
         });
 
-        render(<WrappedComponent queryCount={1500} />);
+        render(
+          <WrappedComponent
+            queryCount={1500}
+            sort={IssueSortOptions.FREQ}
+            selection={{
+              projects: [1],
+              environments: ['production'],
+              datetime: {start: null, end: null, period: '24h', utc: true},
+            }}
+          />
+        );
         await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select the first 1,000 issues that match this search query/)
+        );
 
         await userEvent.click(await screen.findByRole('button', {name: 'Resolve'}));
 
@@ -104,13 +214,18 @@ describe('IssueListActions', function () {
           expect.objectContaining({
             query: {
               project: [1],
+              query: '',
+              environment: ['production'],
+              statsPeriod: '24h',
+              utc: true,
+              sort: IssueSortOptions.FREQ,
             },
             data: {status: 'resolved', statusDetails: {}, substatus: null},
           })
         );
       });
 
-      it('bulk sets priority', async function () {
+      it('bulk sets priority', async () => {
         const apiMock = MockApiClient.addMockResponse({
           url: '/organizations/org-slug/issues/',
           method: 'PUT',
@@ -119,7 +234,9 @@ describe('IssueListActions', function () {
         render(<WrappedComponent queryCount={1500} />);
 
         await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select the first 1,000 issues that match this search query/)
+        );
         await userEvent.click(await screen.findByRole('button', {name: 'Set Priority'}));
         await userEvent.click(screen.getByRole('menuitemradio', {name: 'High'}));
 
@@ -138,6 +255,10 @@ describe('IssueListActions', function () {
           expect.objectContaining({
             query: {
               project: [1],
+              query: '',
+              environment: [],
+              utc: true,
+              sort: IssueSortOptions.DATE,
             },
             data: {priority: 'high'},
           })
@@ -145,17 +266,22 @@ describe('IssueListActions', function () {
       });
     });
 
-    describe('Total results less than bulk limit', function () {
-      it('after checking "Select all" checkbox, displays bulk select message', async function () {
+    describe('Total results less than bulk limit', () => {
+      it('after checking "Select all" checkbox, displays bulk select message', async () => {
         render(<WrappedComponent queryCount={15} />);
 
         const checkbox = screen.getByRole('checkbox', {name: 'Select all'});
         await userEvent.click(checkbox);
         expect(checkbox).toBeChecked();
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select all 15 issues that match this search query/)
+        );
+        expect(
+          screen.getByText('Selected all 15 issues that match this search query.')
+        ).toBeInTheDocument();
       });
 
-      it('bulk resolves', async function () {
+      it('bulk resolves', async () => {
         const apiMock = MockApiClient.addMockResponse({
           url: '/organizations/org-slug/issues/',
           method: 'PUT',
@@ -165,7 +291,9 @@ describe('IssueListActions', function () {
 
         await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select all 15 issues that match this search query/)
+        );
 
         await userEvent.click(await screen.findByRole('button', {name: 'Resolve'}));
 
@@ -180,6 +308,10 @@ describe('IssueListActions', function () {
           expect.objectContaining({
             query: {
               project: [1],
+              query: '',
+              environment: [],
+              utc: true,
+              sort: IssueSortOptions.DATE,
             },
             data: {status: 'resolved', statusDetails: {}, substatus: null},
           })
@@ -187,16 +319,16 @@ describe('IssueListActions', function () {
       });
     });
 
-    describe('Selected on page', function () {
-      it('resolves selected items', async function () {
+    describe('Selected on page', () => {
+      it('resolves selected items', async () => {
         const apiMock = MockApiClient.addMockResponse({
           url: '/organizations/org-slug/issues/',
           method: 'PUT',
         });
 
-        jest.spyOn(SelectedGroupStore, 'getSelectedIds').mockReturnValue(new Set(['1']));
-
-        render(<WrappedComponent groupIds={['1', '2', '3', '6', '9']} />);
+        render(
+          <WrappedComponent groupIds={['1', '2', '3', '6', '9']} selectedIds={['1']} />
+        );
 
         const resolveButton = screen.getByRole('button', {name: 'Resolve'});
         expect(resolveButton).toBeEnabled();
@@ -205,25 +337,64 @@ describe('IssueListActions', function () {
         expect(apiMock).toHaveBeenCalledWith(
           expect.anything(),
           expect.objectContaining({
-            query: {
-              id: ['1'],
-              project: [1],
-            },
+            query: {id: ['1'], project: [1]},
             data: {status: 'resolved', statusDetails: {}, substatus: null},
           })
         );
       });
+
+      it('shows the validation message returned by the API when the update fails', async () => {
+        MockApiClient.addMockResponse({
+          url: '/organizations/org-slug/issues/',
+          method: 'PUT',
+          statusCode: 400,
+          body: {
+            statusDetails: {
+              inNextRelease: [
+                "No release data present in the system to form a basis for 'Next Release'",
+              ],
+            },
+          },
+        });
+
+        render(
+          <WrappedComponent groupIds={['1', '2', '3', '6', '9']} selectedIds={['1']} />
+        );
+
+        await userEvent.click(screen.getByRole('button', {name: 'Resolve'}));
+
+        expect(
+          await screen.findByText(
+            "Unable to update issues: No release data present in the system to form a basis for 'Next Release'"
+          )
+        ).toBeInTheDocument();
+      });
+
+      it('shows a generic message when the failed update has no error details', async () => {
+        MockApiClient.addMockResponse({
+          url: '/organizations/org-slug/issues/',
+          method: 'PUT',
+          statusCode: 500,
+          body: {},
+        });
+
+        render(
+          <WrappedComponent groupIds={['1', '2', '3', '6', '9']} selectedIds={['1']} />
+        );
+
+        await userEvent.click(screen.getByRole('button', {name: 'Resolve'}));
+
+        expect(await screen.findByText('Unable to update issues')).toBeInTheDocument();
+      });
     });
   });
 
-  it('can set priority', async function () {
+  it('can set priority', async () => {
     const apiMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/issues/',
       method: 'PUT',
     });
-    jest.spyOn(SelectedGroupStore, 'getSelectedIds').mockReturnValue(new Set(['1']));
-
-    render(<WrappedComponent {...defaultProps} />);
+    render(<WrappedComponent {...defaultProps} selectedIds={['1']} />);
 
     await userEvent.click(screen.getByRole('button', {name: 'Set Priority'}));
     await userEvent.click(screen.getByRole('menuitemradio', {name: 'High'}));
@@ -231,10 +402,7 @@ describe('IssueListActions', function () {
     expect(apiMock).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
-        query: {
-          id: ['1'],
-          project: [1],
-        },
+        query: {id: ['1'], project: [1]},
         data: {priority: 'high'},
       })
     );
@@ -246,19 +414,14 @@ describe('IssueListActions', function () {
       url: `/organizations/${organization.slug}/issues/`,
       method: 'PUT',
     });
-    jest.spyOn(SelectedGroupStore, 'getSelectedIds').mockReturnValue(new Set(['1']));
-
-    render(<WrappedComponent {...defaultProps} />, {organization});
+    render(<WrappedComponent {...defaultProps} selectedIds={['1']} />, {organization});
 
     await userEvent.click(screen.getByRole('button', {name: 'Archive'}));
 
     expect(apiMock).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
-        query: {
-          id: ['1'],
-          project: [1],
-        },
+        query: {id: ['1'], project: [1]},
         data: {
           status: 'ignored',
           statusDetails: {},
@@ -269,9 +432,7 @@ describe('IssueListActions', function () {
 
     expect(analyticsSpy).toHaveBeenCalledWith(
       'issues_stream.archived',
-      expect.objectContaining({
-        action_substatus: 'archived_until_escalating',
-      })
+      expect.objectContaining({action_substatus: 'archived_until_escalating'})
     );
   });
 
@@ -280,11 +441,10 @@ describe('IssueListActions', function () {
       url: `/organizations/${organization.slug}/issues/`,
       method: 'PUT',
     });
-    jest.spyOn(SelectedGroupStore, 'getSelectedIds').mockReturnValue(new Set(['1']));
-
-    render(<WrappedComponent {...defaultProps} query="is:archived" />, {
-      organization,
-    });
+    render(
+      <WrappedComponent {...defaultProps} query="is:archived" selectedIds={['1']} />,
+      {organization}
+    );
 
     await userEvent.click(screen.getByRole('button', {name: 'Unarchive'}));
 
@@ -297,10 +457,7 @@ describe('IssueListActions', function () {
     );
   });
 
-  it('can resolve but not merge issues from different projects', async function () {
-    jest
-      .spyOn(SelectedGroupStore, 'getSelectedIds')
-      .mockImplementation(() => new Set(['1', '2', '3']));
+  it('can resolve but not merge issues from different projects', async () => {
     jest.spyOn(GroupStore, 'get').mockImplementation(id => {
       switch (id) {
         case '1':
@@ -310,21 +467,17 @@ describe('IssueListActions', function () {
       }
     });
 
-    render(<WrappedComponent />);
+    render(<WrappedComponent selectedIds={['1', '2', '3']} />);
 
     // Can resolve but not merge issues from multiple projects
     expect(await screen.findByRole('button', {name: 'Resolve'})).toBeEnabled();
-    await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
-    expect(screen.getByRole('menuitemradio', {name: 'Merge'})).toHaveAttribute(
+    expect(screen.getByRole('button', {name: 'Merge'})).toHaveAttribute(
       'aria-disabled',
       'true'
     );
   });
 
-  it('sets the project ID when My Projects is selected', async function () {
-    jest
-      .spyOn(SelectedGroupStore, 'getSelectedIds')
-      .mockImplementation(() => new Set(['1']));
+  it('sets the project ID when My Projects is selected', async () => {
     jest
       .spyOn(GroupStore, 'get')
       .mockImplementation(id =>
@@ -338,6 +491,7 @@ describe('IssueListActions', function () {
 
     render(
       <WrappedComponent
+        selectedIds={['1']}
         selection={{
           // No selected projects => My Projects
           projects: [],
@@ -353,106 +507,122 @@ describe('IssueListActions', function () {
     await waitFor(() => {
       expect(apiMock).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({
-          query: {
-            id: ['1'],
-            project: ['123'],
-          },
-        })
+        expect.objectContaining({query: {id: ['1'], project: ['123']}})
       );
     });
   });
 
-  describe('mark reviewed', function () {
-    it('acknowledges group', async function () {
-      const mockOnActionTaken = jest.fn();
-
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/issues/',
-        method: 'PUT',
-      });
-
-      jest
-        .spyOn(SelectedGroupStore, 'getSelectedIds')
-        .mockImplementation(() => new Set(['1', '2', '3']));
-      jest.spyOn(GroupStore, 'get').mockImplementation(id => {
-        return GroupFixture({
-          id,
-          inbox: {
-            date_added: '2020-11-24T13:17:42.248751Z',
-            reason: 0,
-            reason_details: null,
-          },
-        });
-      });
-      render(<WrappedComponent onActionTaken={mockOnActionTaken} />);
-
-      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
-      const reviewButton = screen.getByRole('menuitemradio', {name: 'Mark Reviewed'});
-      await userEvent.click(reviewButton);
-
-      expect(mockOnActionTaken).toHaveBeenCalledWith(['1', '2', '3'], {inbox: false});
+  describe('copy', () => {
+    beforeEach(() => {
+      localStorage.clear();
+      jest.spyOn(analytics, 'trackAnalytics');
+      Object.assign(navigator, {clipboard: {writeText: jest.fn().mockResolvedValue('')}});
+      GroupStore.loadInitialData([
+        GroupFixture({
+          id: '1',
+          shortId: 'PROJ-1',
+          permalink: 'https://sentry.io/organizations/org-slug/issues/1/',
+        }),
+        GroupFixture({
+          id: '2',
+          shortId: 'PROJ-2',
+          permalink: 'https://sentry.io/organizations/org-slug/issues/2/',
+        }),
+        GroupFixture({id: '3', shortId: 'PROJ-3'}),
+      ]);
     });
 
-    it('mark reviewed disabled for group that is already reviewed', async function () {
-      SelectedGroupStore.add(['1']);
-      SelectedGroupStore.toggleSelectAll();
-      GroupStore.loadInitialData([GroupFixture({id: '1', inbox: null})]);
+    it('copies selected issue IDs from the top level button by default', async () => {
+      render(<WrappedComponent selectedIds={['1', '2']} />);
 
-      render(<WrappedComponent {...defaultProps} />);
+      await userEvent.click(screen.getByRole('button', {name: 'Copy Short-IDs'}));
 
-      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
-      expect(
-        await screen.findByRole('menuitemradio', {name: 'Mark Reviewed'})
-      ).toHaveAttribute('aria-disabled', 'true');
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith('PROJ-1\nPROJ-2');
+      expect(analytics.trackAnalytics).toHaveBeenCalledWith(
+        'issues_stream.copied',
+        expect.objectContaining({copy_type: 'short_ids', count: 2})
+      );
+    });
+
+    it('copies selected issue links from the dropdown', async () => {
+      render(<WrappedComponent selectedIds={['1', '2']} />);
+
+      await userEvent.click(screen.getByRole('button', {name: 'Copy options'}));
+      await userEvent.click(
+        screen.getByRole('menuitemradio', {name: 'Copy Issue Links'})
+      );
+
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+        'https://sentry.io/organizations/org-slug/issues/1/\nhttps://sentry.io/organizations/org-slug/issues/2/'
+      );
+      expect(analytics.trackAnalytics).toHaveBeenCalledWith(
+        'issues_stream.copied',
+        expect.objectContaining({copy_type: 'links', count: 2})
+      );
+    });
+
+    it('remembers the last copy option as the top level action', async () => {
+      const {unmount} = render(<WrappedComponent selectedIds={['1', '2']} />);
+
+      await userEvent.click(screen.getByRole('button', {name: 'Copy options'}));
+      await userEvent.click(
+        screen.getByRole('menuitemradio', {name: 'Copy Issue Links'})
+      );
+      expect(screen.getByRole('button', {name: 'Copy Links'})).toBeInTheDocument();
+
+      unmount();
+      render(<WrappedComponent selectedIds={['1', '2']} />);
+
+      await userEvent.click(screen.getByRole('button', {name: 'Copy Links'}));
+      expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+        'https://sentry.io/organizations/org-slug/issues/1/\nhttps://sentry.io/organizations/org-slug/issues/2/'
+      );
+    });
+
+    it('disables copy when all issues in the query are selected', async () => {
+      render(<WrappedComponent queryCount={1500} />);
+
+      await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
+      await userEvent.click(
+        screen.getByText(/Select the first 1,000 issues that match this search query/)
+      );
+
+      expect(screen.getByRole('button', {name: 'Copy Short-IDs'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
+      expect(screen.getByRole('button', {name: 'Copy options'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
     });
   });
 
-  describe('sort', function () {
-    it('calls onSortChange with new sort value', async function () {
-      const mockOnSortChange = jest.fn();
-      render(<WrappedComponent onSortChange={mockOnSortChange} />);
-
-      await userEvent.click(screen.getByRole('button', {name: 'Last Seen'}));
-
-      await userEvent.click(screen.getByText(/Number of events/));
-
-      expect(mockOnSortChange).toHaveBeenCalledWith('freq');
-    });
-  });
-
-  describe('performance issues', function () {
+  describe('performance issues', () => {
     it('disables options that are not supported for performance issues', async () => {
-      jest
-        .spyOn(SelectedGroupStore, 'getSelectedIds')
-        .mockImplementation(() => new Set(['1', '2']));
       jest.spyOn(GroupStore, 'get').mockImplementation(id => {
         switch (id) {
           case '1':
-            return GroupFixture({
-              issueCategory: IssueCategory.ERROR,
-            });
+            return GroupFixture({issueCategory: IssueCategory.ERROR});
           default:
-            return GroupFixture({
-              issueCategory: IssueCategory.PERFORMANCE,
-            });
+            return GroupFixture({issueCategory: IssueCategory.PERFORMANCE});
         }
       });
 
-      render(<WrappedComponent />);
+      render(<WrappedComponent selectedIds={['1', '2']} />);
 
       // Resolve and ignore are supported
       expect(screen.getByRole('button', {name: 'Resolve'})).toBeEnabled();
       expect(screen.getByRole('button', {name: 'Archive'})).toBeEnabled();
 
-      // Open overflow menu
-      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
-
       // Merge is not supported and should be disabled
-      expect(screen.getByRole('menuitemradio', {name: 'Merge'})).toHaveAttribute(
+      expect(screen.getByRole('button', {name: 'Merge'})).toHaveAttribute(
         'aria-disabled',
         'true'
       );
+
+      // Open overflow menu
+      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
 
       // 'Add to Bookmarks' is supported
       expect(
@@ -466,28 +636,46 @@ describe('IssueListActions', function () {
       );
     });
 
-    describe('bulk action performance issues', function () {
-      const orgWithPerformanceIssues = OrganizationFixture({
-        features: ['performance-issues'],
+    it('disables delete if user does not have permission to delete issues', async () => {
+      jest.spyOn(GroupStore, 'get').mockImplementation(id => {
+        return GroupFixture({id});
       });
 
-      it('silently filters out performance issues when bulk deleting', async function () {
+      render(<WrappedComponent selectedIds={['1', '2']} />);
+
+      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
+      expect(screen.getByRole('menuitemradio', {name: 'Delete'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
+      expect(screen.getByRole('menuitemradio', {name: 'Delete'})).toHaveTextContent(
+        'You do not have permission to delete issues'
+      );
+    });
+
+    describe('bulk action performance issues', () => {
+      const orgWithPerformanceIssues = OrganizationFixture({access: ['event:admin']});
+
+      it('silently filters out performance issues when bulk deleting', async () => {
         const bulkDeleteMock = MockApiClient.addMockResponse({
           url: '/organizations/org-slug/issues/',
           method: 'DELETE',
         });
 
         render(
-          <Fragment>
-            <GlobalModal />
-            <IssueListActions {...defaultProps} query={DEFAULT_QUERY} queryCount={100} />
-          </Fragment>,
+          <WrappedComponent
+            query={DEFAULT_QUERY}
+            queryCount={100}
+            sort={IssueSortOptions.FREQ}
+          />,
           {organization: orgWithPerformanceIssues}
         );
 
         await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select all 100 issues that match this search query/)
+        );
 
         await userEvent.click(
           await screen.findByRole('button', {name: 'More issue actions'})
@@ -509,12 +697,13 @@ describe('IssueListActions', function () {
           expect.objectContaining({
             query: expect.objectContaining({
               query: DEFAULT_QUERY + ' issue.category:error',
+              sort: IssueSortOptions.FREQ,
             }),
           })
         );
       });
 
-      it('silently filters out performance issues when bulk merging', async function () {
+      it('silently filters out performance issues when bulk merging', async () => {
         const bulkMergeMock = MockApiClient.addMockResponse({
           url: '/organizations/org-slug/issues/',
           method: 'PUT',
@@ -526,22 +715,21 @@ describe('IssueListActions', function () {
           .mockReturnValue(GroupFixture({project: ProjectFixture({slug: 'project-1'})}));
 
         render(
-          <Fragment>
-            <GlobalModal />
-            <IssueListActions {...defaultProps} query={DEFAULT_QUERY} queryCount={100} />
-          </Fragment>,
+          <WrappedComponent
+            query={DEFAULT_QUERY}
+            queryCount={100}
+            sort={IssueSortOptions.FREQ}
+          />,
           {organization: orgWithPerformanceIssues}
         );
 
         await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
-
         await userEvent.click(
-          await screen.findByRole('button', {name: 'More issue actions'})
+          screen.getByText(/Select all 100 issues that match this search query/)
         );
 
-        await userEvent.click(screen.getByRole('menuitemradio', {name: 'Merge'}));
+        await userEvent.click(screen.getByRole('button', {name: 'Merge'}));
 
         const modal = screen.getByRole('dialog');
 
@@ -558,9 +746,28 @@ describe('IssueListActions', function () {
           expect.objectContaining({
             query: expect.objectContaining({
               query: DEFAULT_QUERY + ' issue.category:error',
+              sort: IssueSortOptions.FREQ,
             }),
           })
         );
+      });
+
+      it('shows merge button when multiple issues are selected', async () => {
+        // Ensure that all issues have the same project so we can merge
+        jest
+          .spyOn(GroupStore, 'get')
+          .mockReturnValue(GroupFixture({project: ProjectFixture({slug: 'project-1'})}));
+
+        render(<WrappedComponent queryCount={100} />);
+
+        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
+
+        await userEvent.click(
+          screen.getByText(/Select all 100 issues that match this search query/)
+        );
+
+        // Should show merge button directly when multiple issues are selected
+        expect(screen.getByRole('button', {name: 'Merge'})).toBeInTheDocument();
       });
     });
   });

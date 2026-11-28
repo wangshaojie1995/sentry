@@ -18,11 +18,19 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "apple", "quoted": false}
+              "value": {
+                "type": "valueText",
+                "value": "apple",
+                "quoted": false
+              }
             },
             {
               "separator": ", ",
-              "value": {"type": "valueText", "value": "pear", "quoted": false}
+              "value": {
+                "type": "valueText",
+                "value": "pear",
+                "quoted": false
+              }
             }
           ]
         }
@@ -49,11 +57,19 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "apple wow", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "apple wow",
+                "quoted": true
+              }
             },
             {
               "separator": ", ",
-              "value": {"type": "valueText", "value": "pear", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "pear",
+                "quoted": true
+              }
             }
           ]
         }
@@ -62,4 +78,3 @@
     ]
   }
 ]
-

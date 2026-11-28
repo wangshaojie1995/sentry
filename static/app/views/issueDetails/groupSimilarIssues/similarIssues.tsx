@@ -1,29 +1,25 @@
 import {Fragment} from 'react';
 
-import Feature from 'sentry/components/acl/feature';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useParams} from 'sentry/utils/useParams';
-import useProjectFromSlug from 'sentry/utils/useProjectFromSlug';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjectFromSlug} from 'sentry/utils/useProjectFromSlug';
+import {useGroupId} from 'sentry/views/issueDetails/groupIdContext';
 import {GroupRelatedIssues} from 'sentry/views/issueDetails/groupRelatedIssues';
 import {useGroup} from 'sentry/views/issueDetails/useGroup';
 
-import SimilarStackTrace from './similarStackTrace';
+import {SimilarStackTrace} from './similarStackTrace';
 
-function GroupSimilarIssues() {
-  const params = useParams<{groupId: string}>();
+export function GroupSimilarIssues() {
+  const groupId = useGroupId();
   const organization = useOrganization();
   const {
     data: group,
     isPending: isGroupPending,
     isError: isGroupError,
     refetch: refetchGroup,
-  } = useGroup({groupId: params.groupId});
-  const project = useProjectFromSlug({
-    organization,
-    projectSlug: group?.project.slug,
-  });
+  } = useGroup({groupId});
+  const project = useProjectFromSlug({organization, projectSlug: group?.project.slug});
 
   if (isGroupPending || !project) {
     return <LoadingIndicator />;
@@ -35,14 +31,10 @@ function GroupSimilarIssues() {
 
   return (
     <Fragment>
-      <Feature features="similarity-view" project={project}>
+      {project.features.includes('similarity-view') && (
         <SimilarStackTrace project={project} />
-      </Feature>
-      <Feature features="related-issues">
-        <GroupRelatedIssues />
-      </Feature>
+      )}
+      <GroupRelatedIssues group={group} />
     </Fragment>
   );
 }
-
-export default GroupSimilarIssues;

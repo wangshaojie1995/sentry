@@ -1,46 +1,158 @@
-import {OrganizationFixture} from 'sentry-fixture/organization';
+import * as Sentry from '@sentry/react';
+import fetchMock from 'jest-fetch-mock';
 
-import type {Client, ResponseMeta} from 'sentry/api';
-import {isSimilarOrigin, Request, resolveHostname} from 'sentry/api';
-import {PROJECT_MOVED} from 'sentry/constants/apiErrorCodes';
+import {waitFor} from 'sentry-test/reactTestingLibrary';
+import {setWindowLocation} from 'sentry-test/utils';
 
-import ConfigStore from './stores/configStore';
-import OrganizationStore from './stores/organizationStore';
+import {PROJECT_MOVED} from './constants/apiErrorCodes';
+import type {ResponseMeta} from './types/api';
+import {RequestError} from './utils/requestError/requestError';
+import {testableWindowLocation} from './utils/testableWindowLocation';
+import {
+  Client,
+  initApiClientErrorHandling,
+  registerApiErrorHandler,
+  Request,
+  withCurrentPageAsNext,
+} from './api';
 
 jest.unmock('sentry/api');
 
-describe('api', function () {
+describe('api', () => {
   let api: Client;
 
-  beforeEach(function () {
+  beforeEach(() => {
     api = new MockApiClient();
+    setWindowLocation('https://sentry.io/');
   });
 
-  describe('Client', function () {
-    describe('cancel()', function () {
-      it('should abort any open XHR requests', function () {
+  afterEach(() => {
+    fetchMock.resetMocks();
+  });
+
+  describe('Client', () => {
+    describe('cancel()', () => {
+      it('should abort any open XHR requests', () => {
         const abort1 = jest.fn();
         const abort2 = jest.fn();
 
-        const req1 = new Request(new Promise(() => null), {
-          abort: abort1,
-        } as any);
+        const req1 = new Request(new Promise(() => null), {abort: abort1} as any);
         const req2 = new Request(new Promise(() => null), {abort: abort2} as any);
 
-        api.activeRequests = {
-          1: req1,
-          2: req2,
-        };
+        api.activeRequests = {1: req1, 2: req2};
 
         api.clear();
 
         expect(req1.aborter?.abort).toHaveBeenCalledTimes(1);
         expect(req2.aborter?.abort).toHaveBeenCalledTimes(1);
       });
+
+      it('aborts an in-flight fetch request', async () => {
+        fetchMock.mockResponse(() => '');
+        const request = new Client().request('/test');
+
+        request.cancel();
+
+        await expect(request.requestPromise).rejects.toHaveProperty('name', 'AbortError');
+      });
+    });
+
+    describe('metrics', () => {
+      beforeEach(() => {
+        jest.mocked(Sentry.metrics.count).mockClear();
+        jest.mocked(Sentry.metrics.distribution).mockClear();
+      });
+
+      it('records the request duration with the sanitized url', async () => {
+        fetchMock.mockResponse(() => '{}');
+        const success = jest.fn();
+
+        new Client().request('/organizations/org-slug/issues/123/', {success});
+
+        await waitFor(() => expect(success).toHaveBeenCalled());
+        expect(Sentry.metrics.distribution).toHaveBeenCalledWith(
+          'ui.api-request',
+          expect.any(Number),
+          {
+            unit: 'millisecond',
+            attributes: {
+              status: 200,
+              outcome: 'success',
+              url: '/organizations/{orgSlug}/issues/{issueId}/',
+              method: 'GET',
+            },
+          }
+        );
+      });
+
+      it('records the request duration when a global error handler skips the error handler', async () => {
+        fetchMock.mockResponse(() => ({status: 401, body: '{}'}));
+        const unregister = registerApiErrorHandler(() => true);
+        const error = jest.fn();
+        const complete = jest.fn();
+
+        new Client().request('/test/', {error, complete});
+
+        await waitFor(() => expect(complete).toHaveBeenCalled());
+        unregister();
+        expect(error).not.toHaveBeenCalled();
+        expect(Sentry.metrics.distribution).toHaveBeenCalledWith(
+          'ui.api-request',
+          expect.any(Number),
+          {
+            unit: 'millisecond',
+            attributes: {status: 401, outcome: 'error', url: '/test/', method: 'GET'},
+          }
+        );
+      });
+
+      it('counts an abort once when a request is cancelled repeatedly', () => {
+        const client = new Client();
+        client.activeRequests = {1: new Request(new Promise(() => null))};
+
+        client.clear();
+        client.clear();
+
+        expect(Sentry.metrics.count).toHaveBeenCalledTimes(1);
+        expect(Sentry.metrics.count).toHaveBeenCalledWith('ui.api-request.abort', 1);
+      });
+
+      it('does not record a duration for a cancelled request that completes', async () => {
+        fetchMock.mockResponse(() => '{}');
+        const request = new Client().request('/test/', {skipAbort: true});
+        request.cancel();
+        await request.requestPromise;
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(Sentry.metrics.distribution).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('requestPromise()', () => {
+      it('rejects with a RequestError when the fetch itself fails', async () => {
+        fetchMock.mockReject(new TypeError('Failed to fetch'));
+
+        const error = await new Client().requestPromise('/test/').catch(e => e);
+
+        expect(error).toBeInstanceOf(RequestError);
+        expect(error.status).toBeUndefined();
+      });
+
+      it('stays unsettled when the request is cancelled', async () => {
+        fetchMock.mockResponse(() => '');
+        const client = new Client();
+        const settled = jest.fn();
+
+        client.requestPromise('/test/').then(settled, settled);
+        client.clear();
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(settled).not.toHaveBeenCalled();
+      });
     });
   });
 
-  it('does not call success callback if 302 was returned because of a project slug change', function () {
+  it('does not call success callback if 302 was returned because of a project slug change', () => {
     const successCb = jest.fn();
     api.activeRequests = {
       id: {alive: true, requestPromise: new Promise(() => null), cancel: jest.fn()},
@@ -50,210 +162,126 @@ describe('api', function () {
       successCb
     )({
       responseJSON: {
-        detail: {
-          code: PROJECT_MOVED,
-          message: '...',
-          extra: {
-            slug: 'new-slug',
-          },
-        },
+        detail: {code: PROJECT_MOVED, message: '...', extra: {slug: 'new-slug'}},
       },
     });
     expect(successCb).not.toHaveBeenCalled();
   });
 
-  it('handles error callback', function () {
+  it('handles error callback', () => {
     jest.spyOn(api, 'wrapCallback').mockImplementation((_id: string, func: any) => func);
     const errorCb = jest.fn();
     const args = ['test', true, 1] as unknown as [ResponseMeta, string, string];
     api.handleRequestError(
-      {
-        id: 'test',
-        path: 'test',
-        requestOptions: {error: errorCb},
-      },
+      {id: 'test', path: 'test', requestOptions: {error: errorCb}},
       ...args
     );
 
     expect(errorCb).toHaveBeenCalledWith(...args);
   });
 
-  it('handles undefined error callback', function () {
+  it('handles undefined error callback', () => {
     expect(() =>
       api.handleRequestError(
-        {
-          id: 'test',
-          path: 'test',
-          requestOptions: {},
-        },
+        {id: 'test', path: 'test', requestOptions: {}},
         {} as ResponseMeta,
         '',
         'test'
       )
     ).not.toThrow();
   });
-});
 
-describe('resolveHostname', function () {
-  let devUi: boolean | undefined;
-  let location: Location;
-  let configstate: ReturnType<typeof ConfigStore.getState>;
+  it('registers and unregisters global error handlers', async () => {
+    const errorHandler = jest.fn(() => false);
+    const unregister = registerApiErrorHandler(errorHandler);
+    const client = new Client();
 
-  const controlPath = '/api/0/broadcasts/';
-  const regionPath = '/api/0/organizations/slug/issues/';
+    fetchMock.mockResponseOnce(JSON.stringify({detail: 'Nope'}), {status: 500});
+    await expect(client.requestPromise('/first/')).rejects.toBeDefined();
+    expect(errorHandler).toHaveBeenCalledTimes(1);
 
-  beforeEach(function () {
-    configstate = ConfigStore.getState();
-    location = window.location;
-    devUi = window.__SENTRY_DEV_UI;
+    unregister();
 
-    ConfigStore.loadInitialData({
-      ...configstate,
-      features: new Set(['system:multi-region']),
-      links: {
-        organizationUrl: 'https://acme.sentry.io',
-        sentryUrl: 'https://sentry.io',
-        regionUrl: 'https://us.sentry.io',
-      },
-    });
+    fetchMock.mockResponseOnce(JSON.stringify({detail: 'Still nope'}), {status: 500});
+    await expect(client.requestPromise('/second/')).rejects.toBeDefined();
+    expect(errorHandler).toHaveBeenCalledTimes(1);
   });
 
-  afterEach(() => {
-    window.location = location;
-    window.__SENTRY_DEV_UI = devUi;
-    ConfigStore.loadInitialData(configstate);
-  });
+  it('does not expire the session for primary-email-verification-required', async () => {
+    const unregister = initApiClientErrorHandling();
+    const client = new Client();
 
-  it('does nothing without feature', function () {
-    ConfigStore.loadInitialData({
-      ...configstate,
-      // Remove the feature flag
-      features: new Set(),
-    });
-
-    let result = resolveHostname(controlPath);
-    expect(result).toBe(controlPath);
-
-    // Explicit domains still work.
-    result = resolveHostname(controlPath, 'https://sentry.io');
-    expect(result).toBe(`https://sentry.io${controlPath}`);
-
-    result = resolveHostname(regionPath, 'https://de.sentry.io');
-    expect(result).toBe(`https://de.sentry.io${regionPath}`);
-  });
-
-  it('does not override region in _admin', function () {
-    Object.defineProperty(window, 'location', {
-      configurable: true,
-      enumerable: true,
-      value: new URL('https://sentry.io/_admin/'),
-    });
-
-    // Adds domain to control paths
-    let result = resolveHostname(controlPath);
-    expect(result).toBe('https://sentry.io/api/0/broadcasts/');
-
-    // Doesn't add domain to region paths
-    result = resolveHostname(regionPath);
-    expect(result).toBe(regionPath);
-
-    // Explicit domains still work.
-    result = resolveHostname(controlPath, 'https://sentry.io');
-    expect(result).toBe(`https://sentry.io${controlPath}`);
-
-    result = resolveHostname(regionPath, 'https://de.sentry.io');
-    expect(result).toBe(`https://de.sentry.io${regionPath}`);
-  });
-
-  it('adds domains when feature enabled', function () {
-    let result = resolveHostname(regionPath);
-    expect(result).toBe('https://us.sentry.io/api/0/organizations/slug/issues/');
-
-    result = resolveHostname(controlPath);
-    expect(result).toBe('https://sentry.io/api/0/broadcasts/');
-  });
-
-  it('matches if querystrings are in path', function () {
-    const result = resolveHostname(
-      '/api/0/organizations/acme/sentry-app-components/?projectId=123'
+    fetchMock.mockResponseOnce(
+      JSON.stringify({
+        detail: {
+          code: 'primary-email-verification-required',
+          message: 'Primary email verification required.',
+          extra: {username: 'foo@example.com'},
+        },
+      }),
+      {status: 401}
     );
-    expect(result).toBe(
-      'https://sentry.io/api/0/organizations/acme/sentry-app-components/?projectId=123'
-    );
+
+    await expect(
+      client.requestPromise('/users/me/authenticators/totp/enroll/', {method: 'POST'})
+    ).rejects.toBeInstanceOf(RequestError);
+    expect(testableWindowLocation.assign).not.toHaveBeenCalled();
+    unregister();
   });
 
-  it('uses paths for region silo in dev-ui', function () {
-    window.__SENTRY_DEV_UI = true;
+  describe('sso-required', () => {
+    it('redirects to the SSO login with the current page as next', async () => {
+      setWindowLocation(
+        'https://acme.sentry.io/issues/123/?project=1&query=is%3Aunresolved#events'
+      );
+      const unregister = initApiClientErrorHandling();
+      const client = new Client();
 
-    let result = resolveHostname(regionPath);
-    expect(result).toBe('/region/us/api/0/organizations/slug/issues/');
+      fetchMock.mockResponseOnce(
+        JSON.stringify({
+          detail: {
+            code: 'sso-required',
+            message: 'Must login via SSO',
+            extra: {
+              loginUrl:
+                'https://acme.sentry.io/auth/login/acme/?next=https%3A%2F%2Facme.sentry.io%2F',
+              organizationSlug: 'acme',
+            },
+          },
+        }),
+        {status: 401}
+      );
+      // The handler swallows the response, so the request promise never settles
+      client.request('/organizations/acme/');
 
-    result = resolveHostname(controlPath);
-    expect(result).toBe('/api/0/broadcasts/');
-  });
+      await waitFor(() => expect(testableWindowLocation.assign).toHaveBeenCalledTimes(1));
+      expect(testableWindowLocation.assign).toHaveBeenCalledWith(
+        'https://acme.sentry.io/auth/login/acme/?next=' +
+          encodeURIComponent(
+            'https://acme.sentry.io/issues/123/?project=1&query=is%3Aunresolved#events'
+          ).replace(/%20/g, '+')
+      );
+      unregister();
+    });
 
-  it('removes sentryUrl from dev-ui mode requests', function () {
-    window.__SENTRY_DEV_UI = true;
+    it('adds next when the login url has none', () => {
+      setWindowLocation('https://sentry.io/organizations/acme/dashboards/');
+      expect(withCurrentPageAsNext('/auth/login/acme/')).toBe(
+        'https://sentry.io/auth/login/acme/?next=https%3A%2F%2Fsentry.io%2Forganizations%2Facme%2Fdashboards%2F'
+      );
+    });
 
-    let result = resolveHostname(regionPath, 'https://sentry.io');
-    expect(result).toBe('/api/0/organizations/slug/issues/');
+    it('returns a missing or unparseable login url unchanged', () => {
+      setWindowLocation('https://sentry.io/organizations/acme/issues/');
+      expect(withCurrentPageAsNext('')).toBe('');
+      expect(withCurrentPageAsNext('http://[bad')).toBe('http://[bad');
+    });
 
-    result = resolveHostname(controlPath, 'https://sentry.io');
-    expect(result).toBe('/api/0/broadcasts/');
-  });
-
-  it('removes sentryUrl from dev-ui mode requests when feature is off', function () {
-    window.__SENTRY_DEV_UI = true;
-    // Org does not have the required feature.
-    OrganizationStore.onUpdate(OrganizationFixture());
-
-    let result = resolveHostname(controlPath);
-    expect(result).toBe(controlPath);
-
-    // control silo shaped URLs don't get a host
-    result = resolveHostname(controlPath, 'https://sentry.io');
-    expect(result).toBe(controlPath);
-
-    result = resolveHostname(regionPath, 'https://de.sentry.io');
-    expect(result).toBe(`/region/de${regionPath}`);
-  });
-
-  it('preserves host parameters', function () {
-    const result = resolveHostname(regionPath, 'https://de.sentry.io');
-    expect(result).toBe('https://de.sentry.io/api/0/organizations/slug/issues/');
-  });
-});
-
-describe('isSimilarOrigin', function () {
-  test.each([
-    // Same domain
-    ['https://sentry.io', 'https://sentry.io', true],
-    ['https://example.io', 'https://example.io', true],
-
-    // Not the same
-    ['https://example.io', 'https://sentry.io', false],
-    ['https://sentry.io', 'https://io.sentry', false],
-
-    // Sibling domains
-    ['https://us.sentry.io', 'https://sentry.sentry.io', true],
-    ['https://us.sentry.io', 'https://acme.sentry.io', true],
-    ['https://us.sentry.io', 'https://eu.sentry.io', true],
-    ['https://woof.sentry.io', 'https://woof-org.sentry.io', true],
-    ['https://woof.sentry.io/issues/1234/', 'https://woof-org.sentry.io', true],
-
-    // Subdomain
-    ['https://sentry.io/api/0/broadcasts/', 'https://woof.sentry.io', true],
-    ['https://sentry.io/api/0/users/', 'https://sentry.sentry.io', true],
-    ['https://sentry.io/api/0/users/', 'https://io.sentry.io', true],
-    // request to subdomain from parent
-    ['https://us.sentry.io/api/0/users/', 'https://sentry.io', true],
-
-    // Not siblings
-    ['https://sentry.io/api/0/broadcasts/', 'https://sentry.example.io', false],
-    ['https://acme.sentry.io', 'https://acme.sent.ryio', false],
-    ['https://woof.example.io', 'https://woof.sentry.io', false],
-    ['https://woof.sentry.io', 'https://sentry.woof.io', false],
-  ])('allows sibling domains %s and %s is %s', (target, origin, expected) => {
-    expect(isSimilarOrigin(target, origin)).toBe(expected);
+    it('keeps the origin of a customer-domain login url', () => {
+      setWindowLocation('https://sentry.io/organizations/acme/issues/');
+      expect(withCurrentPageAsNext('https://acme.sentry.io/auth/login/acme/')).toBe(
+        'https://acme.sentry.io/auth/login/acme/?next=https%3A%2F%2Fsentry.io%2Forganizations%2Facme%2Fissues%2F'
+      );
+    });
   });
 });

@@ -8,7 +8,7 @@ interface Props<Element extends HTMLElement> {
    * Calling `useFullscreen()` a second time will create a different instance of
    * `ref` and `enter.
    */
-  elementRef: RefObject<Element>;
+  elementRef: RefObject<Element | null>;
 }
 
 interface Return {
@@ -18,7 +18,7 @@ interface Return {
    *
    * FullscreenOptions: https://developer.mozilla.org/en-US/docs/web/api/element/requestfullscreen#options_2
    */
-  enter: (options?: FullscreenOptions) => void;
+  enter: () => void;
 
   /**
    * Bring the browser out of fullscreen, regardless of which DOM element is
@@ -36,17 +36,14 @@ interface Return {
 /**
  * Enable/Disable/Toggle fullscreen mode for a specified element.
  */
-export default function useFullscreen<Element extends HTMLElement>({
+export function useFullscreen<Element extends HTMLElement>({
   elementRef,
 }: Props<Element>): Return {
-  const enter = useCallback(
-    async (opts: FullscreenOptions = {navigationUI: 'auto'}) => {
-      if (screenfull.isEnabled && elementRef.current) {
-        await screenfull.request(elementRef.current, opts);
-      }
-    },
-    [elementRef]
-  );
+  const enter = useCallback(async () => {
+    if (screenfull.isEnabled && elementRef.current) {
+      await screenfull.request(elementRef.current, {navigationUI: 'auto'});
+    }
+  }, [elementRef]);
 
   const exit = useCallback(async () => {
     if (screenfull.isEnabled) {
@@ -59,9 +56,5 @@ export default function useFullscreen<Element extends HTMLElement>({
     [enter, exit]
   );
 
-  return {
-    enter,
-    exit,
-    toggle,
-  };
+  return {enter, exit, toggle};
 }

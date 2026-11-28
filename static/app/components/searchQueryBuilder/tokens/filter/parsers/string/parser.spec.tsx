@@ -1,7 +1,7 @@
-import {parseMultiSelectFilterValue} from 'sentry/components/searchQueryBuilder/tokens/filter/parsers/string/parser';
+import {parseMultiSelectFilterValue} from './parser';
 
-describe('parseMultiSelectValue', function () {
-  it('single value', function () {
+describe('parseMultiSelectValue', () => {
+  it('single value', () => {
     const result = parseMultiSelectFilterValue('a');
 
     expect(result).not.toBeNull();
@@ -10,7 +10,7 @@ describe('parseMultiSelectValue', function () {
     expect(result!.items[0]!.value?.value).toBe('a');
   });
 
-  it('multiple value', function () {
+  it('multiple value', () => {
     const result = parseMultiSelectFilterValue('a,b,c');
 
     expect(result).not.toBeNull();
@@ -21,7 +21,7 @@ describe('parseMultiSelectValue', function () {
     expect(result?.items[2]!.value?.value).toBe('c');
   });
 
-  it('quoted value', function () {
+  it('quoted value', () => {
     const result = parseMultiSelectFilterValue('a,"b",c');
 
     expect(result).not.toBeNull();
@@ -36,7 +36,7 @@ describe('parseMultiSelectValue', function () {
     expect(result!.items[2]!.value?.value).toBe('c');
   });
 
-  it('just quotes', function () {
+  it('just quotes', () => {
     const result = parseMultiSelectFilterValue('""');
 
     expect(result).not.toBeNull();
@@ -49,7 +49,7 @@ describe('parseMultiSelectValue', function () {
     expect(item!.value?.quoted).toBe(true);
   });
 
-  it('single empty value', function () {
+  it('single empty value', () => {
     const result = parseMultiSelectFilterValue('');
 
     expect(result).not.toBeNull();
@@ -60,7 +60,7 @@ describe('parseMultiSelectValue', function () {
     expect(item!.value!.value).toBe('');
   });
 
-  it('multiple empty value', function () {
+  it('multiple empty value', () => {
     const result = parseMultiSelectFilterValue('a,,b');
 
     expect(result).not.toBeNull();
@@ -72,7 +72,7 @@ describe('parseMultiSelectValue', function () {
     expect(result?.items[2]!.value?.value).toBe('b');
   });
 
-  it('trailing comma', function () {
+  it('trailing comma', () => {
     const result = parseMultiSelectFilterValue('a,');
 
     expect(result).not.toBeNull();
@@ -83,7 +83,7 @@ describe('parseMultiSelectValue', function () {
     expect(result?.items[1]!.value?.value).toBe('');
   });
 
-  it('spaces', function () {
+  it('spaces', () => {
     const result = parseMultiSelectFilterValue('a,b c,d');
 
     expect(result).not.toBeNull();
@@ -93,5 +93,30 @@ describe('parseMultiSelectValue', function () {
     expect(result?.items[0]!.value?.value).toBe('a');
     expect(result?.items[1]!.value?.value).toBe('b c');
     expect(result?.items[2]!.value?.value).toBe('d');
+  });
+
+  it('quoted asterisk value', () => {
+    const result = parseMultiSelectFilterValue('"**"');
+
+    expect(result).not.toBeNull();
+
+    expect(result!.items).toHaveLength(1);
+    const item = result!.items[0];
+
+    expect(item!.value?.value).toBe('**');
+    expect(item!.value?.text).toBe('"**"');
+    expect(item!.value?.quoted).toBe(true);
+  });
+
+  it('single empty asterisk value', () => {
+    const result = parseMultiSelectFilterValue('**');
+
+    expect(result).not.toBeNull();
+
+    expect(result!.items).toHaveLength(1);
+    const item = result!.items[0];
+
+    expect(item!.value!.value).toBe('**');
+    expect(item!.value!.text).toBe('**');
   });
 });

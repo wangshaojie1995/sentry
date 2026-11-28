@@ -1,8 +1,7 @@
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {PageFiltersStorageFixture} from 'sentry-fixture/pageFilters';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {
   render,
   renderGlobalModal,
@@ -12,50 +11,32 @@ import {
   within,
 } from 'sentry-test/reactTestingLibrary';
 
-import * as pageFilterUtils from 'sentry/components/organizations/pageFilters/persistence';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import EventView from 'sentry/utils/discover/eventView';
+import * as pageFilterUtils from 'sentry/components/pageFilters/persistence';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {EventView} from 'sentry/utils/discover/eventView';
 
-import {DEFAULT_EVENT_VIEW} from './data';
+import {DEFAULT_EVENT_VIEW} from './results/data';
 import Homepage from './homepage';
 
 describe('Discover > Homepage', () => {
-  const features = ['global-views', 'discover-query'];
-  let initialData: ReturnType<typeof initializeOrg>;
+  const features = ['discover-query'];
   let organization: ReturnType<typeof OrganizationFixture>;
   let mockHomepage: jest.Mock;
-  let measurementsMetaMock: jest.Mock;
 
   beforeEach(() => {
-    organization = OrganizationFixture({
-      features,
-    });
-    initialData = initializeOrg({
-      organization,
-      router: {
-        location: LocationFixture(),
-      },
-    });
+    organization = OrganizationFixture({features});
 
-    ProjectsStore.loadInitialData(initialData.projects);
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events/',
-      body: [],
-    });
+    ProjectsStore.loadInitialData([ProjectFixture()]);
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/events/', body: []});
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events-meta/',
-      body: {
-        count: 2,
-      },
+      body: {count: 2},
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events-stats/',
       body: {data: [[123, []]]},
     });
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/tags/',
-      body: [],
-    });
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/tags/', body: []});
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/releases/stats/',
       body: [],
@@ -76,9 +57,7 @@ describe('Discover > Homepage', () => {
         expired: false,
         dateCreated: '2021-04-08T17:53:25.195782Z',
         dateUpdated: '2021-04-09T12:13:18.567264Z',
-        createdBy: {
-          id: '2',
-        },
+        createdBy: {id: '2'},
         environment: ['alpha'],
         fields: ['environment'],
         widths: ['-1'],
@@ -89,46 +68,20 @@ describe('Discover > Homepage', () => {
         queryDataset: 'discover',
       },
     });
-    measurementsMetaMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/measurements-meta/',
-      method: 'GET',
-      body: {},
-    });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/recent-searches/',
       body: [],
     });
   });
 
-  it('renders the Discover banner', async () => {
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-
-    await screen.findByText('Discover Trends');
-    screen.getByText('Get a Tour');
-
-    expect(screen.queryByText('Build a new query')).not.toBeInTheDocument();
-  });
-
   it('fetches from the homepage URL and renders fields, async page filters, async and chart information', async () => {
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
+    render(<Homepage />, {
+      initialRouterConfig: {
+        location: {pathname: `/organizations/${organization.slug}/explore/errors/`},
+        route: '/organizations/:orgId/explore/errors/',
+      },
+      organization,
+    });
 
     expect(mockHomepage).toHaveBeenCalled();
     await screen.findByText('environment');
@@ -141,29 +94,19 @@ describe('Discover > Homepage', () => {
   });
 
   it('renders event view from URL params over homepage query', async () => {
-    initialData = initializeOrg({
-      organization,
-      router: {
+    render(<Homepage />, {
+      initialRouterConfig: {
         location: {
-          ...LocationFixture(),
+          pathname: `/organizations/${organization.slug}/explore/errors/`,
           query: {
             ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
             field: ['project'],
           },
         },
+        route: '/organizations/:orgId/explore/errors/',
       },
+      organization,
     });
-
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
 
     expect(mockHomepage).toHaveBeenCalled();
     await screen.findByText('project');
@@ -173,17 +116,14 @@ describe('Discover > Homepage', () => {
   });
 
   it('applies URL changes with the homepage pathname', async () => {
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-    renderGlobalModal({router: initialData.router});
+    const {router} = render(<Homepage />, {
+      initialRouterConfig: {
+        location: {pathname: `/organizations/${organization.slug}/explore/errors/`},
+        route: '/organizations/:orgId/explore/errors/',
+      },
+      organization,
+    });
+    renderGlobalModal();
 
     await userEvent.click(await screen.findByText('Columns'));
 
@@ -193,40 +133,34 @@ describe('Discover > Homepage', () => {
     await userEvent.click(within(modal).getByText('event.type'));
     await userEvent.click(within(modal).getByText('Apply'));
 
-    expect(initialData.router.push).toHaveBeenCalledWith(
-      expect.objectContaining({
-        pathname: '/organizations/org-slug/discover/homepage/',
-        query: expect.objectContaining({
-          field: 'event.type',
-        }),
-      })
-    );
+    await waitFor(() => {
+      expect(router.location).toEqual(
+        expect.objectContaining({
+          pathname: `/organizations/${organization.slug}/explore/errors/`,
+          query: expect.objectContaining({field: 'event.type'}),
+        })
+      );
+    });
   });
 
   it('does not show an editable header or author information', async () => {
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-    await waitFor(() => {
-      expect(measurementsMetaMock).toHaveBeenCalled();
+    render(<Homepage />, {
+      initialRouterConfig: {
+        location: {pathname: `/organizations/${organization.slug}/explore/errors/`},
+        route: '/organizations/:orgId/explore/errors/',
+      },
+      organization,
     });
 
-    // 'Discover' is the header for the homepage
-    expect(screen.getByText('Discover')).toBeInTheDocument();
+    // 'Errors' is the header for the homepage
+    expect(await screen.findByText('Errors')).toBeInTheDocument();
     expect(screen.queryByText(/Created by:/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Last edited:/)).not.toBeInTheDocument();
   });
 
-  it('shows the Remove Default button on initial load', async () => {
+  it('removes the saved default from the homepage', async () => {
     MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/discover/homepage/',
+      url: `/organizations/${organization.slug}/discover/homepage/`,
       method: 'GET',
       statusCode: 200,
       body: {
@@ -237,9 +171,7 @@ describe('Discover > Homepage', () => {
         expired: false,
         dateCreated: '2021-04-08T17:53:25.195782Z',
         dateUpdated: '2021-04-09T12:13:18.567264Z',
-        createdBy: {
-          id: '2',
-        },
+        createdBy: {id: '2'},
         environment: [],
         fields: ['environment'],
         widths: ['-1'],
@@ -248,88 +180,103 @@ describe('Discover > Homepage', () => {
         display: 'previous',
         query: 'event.type:error',
         topEvents: '5',
+        queryDataset: 'error-events',
       },
     });
 
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
+    render(<Homepage />, {
+      initialRouterConfig: {
+        location: {pathname: `/organizations/${organization.slug}/explore/errors/`},
+        route: '/organizations/:orgId/explore/errors/',
+      },
+      organization,
+    });
 
-    expect(await screen.findByText('Remove Default')).toBeInTheDocument();
-    expect(screen.queryByText('Set as Default')).not.toBeInTheDocument();
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Discover Context Menu'})
+    );
+    expect(
+      await screen.findByRole('menuitemradio', {name: 'Remove Default'})
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'Set as Default'})
+    ).not.toBeInTheDocument();
+
+    const homepageUrl = `/organizations/${organization.slug}/discover/homepage/`;
+    const removeDefault = MockApiClient.addMockResponse({
+      url: homepageUrl,
+      method: 'DELETE',
+      statusCode: 204,
+    });
+    const emptyHomepage = MockApiClient.addMockResponse({
+      url: homepageUrl,
+      method: 'GET',
+      statusCode: 204,
+    });
+
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'Remove Default'}));
+    await waitFor(() => expect(removeDefault).toHaveBeenCalled());
+    await waitFor(() => expect(emptyHomepage).toHaveBeenCalled());
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Discover Context Menu'})
+    );
+    expect(
+      await screen.findByRole('menuitemradio', {name: 'Set as Default'})
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'Remove Default'})
+    ).not.toBeInTheDocument();
   });
 
-  it('Disables the Set as Default button when no saved homepage', async () => {
-    initialData = initializeOrg({
-      organization,
-      router: {
-        location: {
-          ...LocationFixture(),
-          query: {
-            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
-          },
-        },
-      },
-    });
+  it('shows the Set as Default button when no saved homepage', async () => {
     mockHomepage = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/discover/homepage/',
+      url: `/organizations/${organization.slug}/discover/homepage/`,
       method: 'GET',
       statusCode: 200,
     });
 
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-
-    expect(mockHomepage).toHaveBeenCalled();
-    expect(screen.getByRole('button', {name: /set as default/i})).toBeDisabled();
-    await waitFor(() => {
-      expect(measurementsMetaMock).toHaveBeenCalled();
+    render(<Homepage />, {
+      initialRouterConfig: {
+        location: {
+          pathname: `/organizations/${organization.slug}/explore/errors/`,
+          query: {
+            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
+            field: ['title'],
+          },
+        },
+        route: '/organizations/:orgId/explore/errors/',
+      },
+      organization,
     });
+
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Discover Context Menu'})
+    );
+    expect(
+      await screen.findByRole('menuitemradio', {name: 'Set as Default'})
+    ).not.toHaveAttribute('aria-disabled', 'true');
   });
 
   it('follows absolute date selection', async () => {
-    initialData = initializeOrg({
-      organization,
-      router: {
-        location: {
-          ...LocationFixture(),
-          query: {
-            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
-          },
-        },
-      },
-    });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/discover/homepage/',
       method: 'GET',
       statusCode: 200,
     });
 
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
+    render(<Homepage />, {
+      initialRouterConfig: {
+        location: {
+          pathname: `/organizations/${organization.slug}/explore/errors/`,
+          query: {
+            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
+            field: ['title'],
+          },
+        },
+        route: '/organizations/:orgId/explore/errors/',
+      },
+      organization,
+    });
 
     await userEvent.click(await screen.findByText('24H'));
     await userEvent.click(await screen.findByText('Absolute date'));
@@ -338,19 +285,7 @@ describe('Discover > Homepage', () => {
     expect(screen.queryByText('14D')).not.toBeInTheDocument();
   });
 
-  it('renders changes to the discover query when no homepage', async () => {
-    initialData = initializeOrg({
-      organization,
-      router: {
-        location: {
-          ...LocationFixture(),
-          query: {
-            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
-            field: ['title'],
-          },
-        },
-      },
-    });
+  it('renders changes to the discover query when no homepage is saved', async () => {
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/discover/homepage/',
       method: 'GET',
@@ -358,275 +293,139 @@ describe('Discover > Homepage', () => {
       body: '',
     });
 
-    const {rerender} = render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-    renderGlobalModal();
-
-    // Simulate an update to the columns by changing the URL params
-    const rerenderData = initializeOrg({
-      organization,
-      router: {
+    const {router} = render(<Homepage />, {
+      initialRouterConfig: {
         location: {
-          ...LocationFixture(),
-          query: {
-            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
-            field: ['event.type'],
-          },
-        },
-      },
-    });
-
-    rerender(
-      <Homepage
-        organization={organization}
-        location={rerenderData.router.location}
-        router={rerenderData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />
-    );
-    await waitFor(() => {
-      expect(measurementsMetaMock).toHaveBeenCalled();
-    });
-
-    expect(screen.getByText('event.type')).toBeInTheDocument();
-  });
-
-  it('renders changes to the discover query when loaded with valid event view in url params', async () => {
-    initialData = initializeOrg({
-      organization,
-      router: {
-        location: {
-          ...LocationFixture(),
+          pathname: `/organizations/${organization.slug}/explore/errors/`,
           query: {
             ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
             field: ['title'],
           },
         },
+        route: '/organizations/:orgId/explore/errors/',
       },
+      organization,
     });
 
-    const {rerender} = render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-    renderGlobalModal();
+    await waitFor(() => {
+      expect(screen.getByText('title')).toBeInTheDocument();
+    });
 
-    // Simulate an update to the columns by changing the URL params
-    const rerenderData = initializeOrg({
-      organization,
-      router: {
+    // Simulate navigation to update the query
+    const queryParams = new URLSearchParams({
+      field: 'event.type',
+      sort: '-timestamp',
+      statsPeriod: '24h',
+      query: '',
+      yAxis: 'count()',
+    });
+    router.navigate(
+      `/organizations/${organization.slug}/explore/errors/?${queryParams.toString()}`
+    );
+
+    expect(await screen.findByText('event.type')).toBeInTheDocument();
+  });
+
+  it('renders changes to the discover query when loaded with valid event view in url params', async () => {
+    const {router} = render(<Homepage />, {
+      initialRouterConfig: {
         location: {
-          ...LocationFixture(),
+          pathname: `/organizations/${organization.slug}/explore/errors/`,
           query: {
             ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
-            field: ['event.type'],
+            field: ['title'],
           },
         },
+        route: '/organizations/:orgId/explore/errors/',
       },
+      organization,
     });
 
-    rerender(
-      <Homepage
-        organization={organization}
-        location={rerenderData.router.location}
-        router={rerenderData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />
-    );
     await waitFor(() => {
-      expect(measurementsMetaMock).toHaveBeenCalled();
+      expect(screen.getByText('title')).toBeInTheDocument();
     });
 
-    expect(screen.getByText('event.type')).toBeInTheDocument();
+    expect(screen.queryByText('environment')).not.toBeInTheDocument();
+
+    const queryParams = new URLSearchParams({
+      field: 'event.type',
+      sort: '-timestamp',
+      statsPeriod: '24h',
+      query: '',
+      yAxis: 'count()',
+    });
+    router.navigate(
+      `/organizations/${organization.slug}/explore/errors/?${queryParams.toString()}`
+    );
+
+    expect(await screen.findByText('event.type')).toBeInTheDocument();
   });
 
   it('overrides homepage filters with pinned filters if they exist', async () => {
     ProjectsStore.loadInitialData([ProjectFixture({id: '1'}), ProjectFixture({id: '2'})]);
-    jest.spyOn(pageFilterUtils, 'getPageFilterStorage').mockReturnValueOnce({
-      pinnedFilters: new Set(['projects']),
-      state: {
-        project: [2],
-        environment: [],
-        start: null,
-        end: null,
-        period: '14d',
-        utc: null,
+    const state = {
+      project: [2],
+      environment: [],
+      start: null,
+      end: null,
+      period: '14d',
+      utc: null,
+      repository: null,
+    };
+    jest
+      .spyOn(pageFilterUtils, 'getPageFilterStorage')
+      .mockReturnValueOnce(PageFiltersStorageFixture({state}));
+
+    render(<Homepage />, {
+      initialRouterConfig: {
+        location: {pathname: `/organizations/${organization.slug}/explore/errors/`},
+        route: '/organizations/:orgId/explore/errors/',
       },
+      organization,
     });
 
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-    await waitFor(() => {
-      expect(measurementsMetaMock).toHaveBeenCalled();
-    });
-
-    expect(screen.getByText('project-slug')).toBeInTheDocument();
+    expect(await screen.findByText('project-slug')).toBeInTheDocument();
   });
 
   it('allows users to set the All Events query as default', async () => {
-    initialData = initializeOrg({
-      organization,
-      router: {
-        location: {
-          ...LocationFixture(),
-          query: {
-            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
-          },
-        },
-      },
-    });
     mockHomepage = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/discover/homepage/',
       method: 'GET',
       statusCode: 200,
     });
 
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-
-    await waitFor(() => expect(screen.getByTestId('set-as-default')).toBeEnabled());
-  });
-
-  it('uses split decision for homepage query', async () => {
-    organization = OrganizationFixture({
-      features: [
-        'discover-basic',
-        'discover-query',
-        'performance-discover-dataset-selector',
-      ],
-    });
-    initialData = initializeOrg({
+    render(<Homepage />, {
+      initialRouterConfig: {
+        location: {
+          pathname: `/organizations/${organization.slug}/explore/errors/`,
+          query: {
+            ...EventView.fromSavedQuery(DEFAULT_EVENT_VIEW).generateQueryStringObject(),
+            field: ['title'],
+          },
+        },
+        route: '/organizations/:orgId/explore/errors/',
+      },
       organization,
-      router: {
-        location: LocationFixture(),
-      },
     });
 
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events/',
-      body: {
-        meta: {
-          discoverSplitDecision: 'error-events',
-        },
-        data: [],
-      },
-    });
-
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/discover/homepage/',
-      method: 'GET',
-      statusCode: 200,
-      body: {
-        id: '2',
-        name: 'homepage query',
-        projects: [],
-        version: 2,
-        expired: false,
-        dateCreated: '2021-04-08T17:53:25.195782Z',
-        dateUpdated: '2021-04-09T12:13:18.567264Z',
-        createdBy: {
-          id: '2',
-        },
-        environment: [],
-        fields: ['environment'],
-        widths: ['-1'],
-        range: '14d',
-        orderby: '-environment',
-        display: 'previous',
-        query: 'event.type:error',
-        topEvents: '5',
-        queryDataset: 'discover',
-      },
-    });
-
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
-    );
-
-    expect(await screen.findByText('Remove Default')).toBeInTheDocument();
-    expect(screen.queryByText('Set as Default')).not.toBeInTheDocument();
-
-    await screen.findByText('environment');
-
-    expect(screen.getAllByTestId('grid-head-cell')).toHaveLength(1);
-    screen.getByRole('row', {name: 'event.type:error'});
-    expect(screen.getByRole('tab', {name: 'Errors'})).toHaveAttribute(
-      'aria-selected',
-      'true'
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Discover Context Menu'})
     );
     expect(
-      screen.getByText(
-        "We're splitting our datasets up to make it a bit easier to digest. We defaulted this query to Errors. Edit as you see fit."
-      )
-    ).toBeInTheDocument();
+      await screen.findByRole('menuitemradio', {name: 'Set as Default'})
+    ).not.toHaveAttribute('aria-disabled', 'true');
   });
 
-  it('saves homepage with dataset selection', async () => {
-    organization = OrganizationFixture({
-      features: [
-        'discover-basic',
-        'discover-query',
-        'performance-discover-dataset-selector',
-      ],
-    });
-    initialData = initializeOrg({
-      organization,
-      router: {
-        location: LocationFixture(),
-      },
-    });
+  it('shows Set as Default when dataset differs from saved homepage', async () => {
+    organization = OrganizationFixture({features: ['discover-basic', 'discover-query']});
 
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {
-          discoverSplitDecision: 'error-events',
-        },
-        data: [],
-      },
+      body: {meta: {discoverSplitDecision: 'error-events'}, data: []},
     });
 
     MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/discover/homepage/',
+      url: `/organizations/${organization.slug}/discover/homepage/`,
       method: 'GET',
       statusCode: 200,
       body: {
@@ -637,9 +436,7 @@ describe('Discover > Homepage', () => {
         expired: false,
         dateCreated: '2021-04-08T17:53:25.195782Z',
         dateUpdated: '2021-04-09T12:13:18.567264Z',
-        createdBy: {
-          id: '2',
-        },
+        createdBy: {id: '2'},
         environment: [],
         fields: ['environment'],
         widths: ['-1'],
@@ -648,37 +445,99 @@ describe('Discover > Homepage', () => {
         display: 'previous',
         query: 'event.type:error',
         topEvents: '5',
-        queryDataset: 'discover',
+        queryDataset: 'error-events',
       },
     });
 
-    render(
-      <Homepage
-        organization={organization}
-        location={initialData.router.location}
-        router={initialData.router}
-        setSavedQuery={jest.fn()}
-        loading={false}
-      />,
-      {router: initialData.router, organization: initialData.organization}
+    const {router} = render(<Homepage />, {
+      initialRouterConfig: {
+        location: {pathname: `/organizations/${organization.slug}/explore/errors/`},
+        route: '/organizations/:orgId/explore/errors/',
+      },
+      organization,
+    });
+
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Discover Context Menu'})
+    );
+    expect(
+      await screen.findByRole('menuitemradio', {name: 'Remove Default'})
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'Set as Default'})
+    ).not.toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+
+    const queryParams = new URLSearchParams({
+      dataset: 'transactions',
+      name: 'homepage query',
+      query: '',
+      field: 'environment',
+      queryDataset: 'transaction-like',
+    });
+    router.navigate(
+      `/organizations/${organization.slug}/explore/errors/?${queryParams.toString()}`
     );
 
-    expect(await screen.findByText('Remove Default')).toBeInTheDocument();
-    expect(screen.queryByText('Set as Default')).not.toBeInTheDocument();
-
-    await userEvent.click(screen.getByRole('tab', {name: 'Transactions'}));
-
-    expect(initialData.router.push).toHaveBeenCalledWith(
-      expect.objectContaining({
-        query: expect.objectContaining({
-          dataset: 'transactions',
-          name: 'homepage query',
-          project: undefined,
-          query: '',
-          field: 'environment',
-          queryDataset: 'transaction-like',
-        }),
-      })
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Discover Context Menu'})
     );
+    expect(
+      await screen.findByRole('menuitemradio', {name: 'Set as Default'})
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'Remove Default'})
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows default homepage when the homepage query uses the transaction dataset', async () => {
+    organization = OrganizationFixture({features: ['discover-basic', 'discover-query']});
+
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/events/',
+      body: {meta: {discoverSplitDecision: 'transaction-like'}, data: []},
+    });
+
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/discover/homepage/`,
+      method: 'GET',
+      statusCode: 200,
+      body: {
+        id: '2',
+        name: 'homepage query',
+        projects: [],
+        version: 2,
+        expired: false,
+        dateCreated: '2021-04-08T17:53:25.195782Z',
+        dateUpdated: '2021-04-09T12:13:18.567264Z',
+        createdBy: {id: '2'},
+        environment: [],
+        fields: ['environment'],
+        widths: ['-1'],
+        range: '14d',
+        orderby: '-environment',
+        display: 'previous',
+        query: 'event.type:transaction',
+        topEvents: '5',
+        queryDataset: 'transaction-like',
+      },
+    });
+
+    const {router} = render(<Homepage />, {
+      initialRouterConfig: {
+        location: {
+          pathname: `/organizations/${organization.slug}/explore/errors/homepage/`,
+        },
+        route: '/organizations/:orgId/explore/errors/homepage/',
+      },
+      organization,
+    });
+
+    expect(await screen.findByText('Results')).toBeInTheDocument();
+    expect(screen.queryByText('homepage query')).not.toBeInTheDocument();
+    expect(screen.queryByText('environment')).not.toBeInTheDocument();
+
+    expect(router.location.query.dataset).toBe('errors');
+    expect(router.location.query.queryDataset).toBe('error-events');
   });
 });

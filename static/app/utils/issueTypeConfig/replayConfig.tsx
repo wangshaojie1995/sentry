@@ -1,32 +1,29 @@
 import {t} from 'sentry/locale';
-import type {IssueCategoryConfigMapping} from 'sentry/utils/issueTypeConfig/types';
 import {Tab} from 'sentry/views/issueDetails/types';
 
-const replayConfig: IssueCategoryConfigMapping = {
+import type {IssueCategoryConfigMapping} from './types';
+
+export const replayConfig: IssueCategoryConfigMapping = {
   _categoryDefaults: {
     actions: {
       archiveUntilOccurrence: {enabled: true},
-      delete: {
-        enabled: false,
-        disabledReason: t('Not yet supported for replay issues'),
-      },
+      delete: {enabled: true},
       deleteAndDiscard: {
         enabled: false,
         disabledReason: t('Not yet supported for replay issues'),
       },
-      merge: {
-        enabled: false,
-        disabledReason: t('Not supported for replay issues'),
-      },
+      merge: {enabled: false, disabledReason: t('Not supported for replay issues')},
       ignore: {enabled: true},
       resolve: {enabled: true},
       resolveInRelease: {enabled: true},
       share: {enabled: true},
     },
+    defaultTimePeriod: {sinceFirstSeen: false},
     pages: {
       landingPage: Tab.DETAILS,
       events: {enabled: true},
       openPeriods: {enabled: false},
+      uptimeChecks: {enabled: false},
       checkIns: {enabled: false},
       attachments: {enabled: false},
       userFeedback: {enabled: true},
@@ -46,5 +43,3 @@ const replayConfig: IssueCategoryConfigMapping = {
     issueSummary: {enabled: false},
   },
 };
-
-export default replayConfig;

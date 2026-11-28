@@ -1,84 +1,97 @@
 import styled from '@emotion/styled';
+import {useQuery} from '@tanstack/react-query';
 
-import ListLink from 'sentry/components/links/listLink';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import NavTabs from 'sentry/components/navTabs';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import type {TableColumnConfig} from '@sentry/scraps/table';
+import {LinkTabs} from '@sentry/scraps/tabs';
+
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
 import type {InternetProtocol} from 'sentry/types/user';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import recreateRoute from 'sentry/utils/recreateRoute';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {isDemoModeActive} from 'sentry/utils/demoMode';
+import {useLocation} from 'sentry/utils/useLocation';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
 
-import SessionRow from './sessionRow';
-import {tableLayout} from './utils';
-
-type Props = RouteComponentProps<{}, {}>;
+import {SessionRow} from './sessionRow';
 
 type IpListType = InternetProtocol[] | null;
 
-function SessionHistory({routes, params, location}: Props) {
+const COLUMNS: TableColumnConfig[] = [
+  {key: 'session', width: 'minmax(150px, 1fr)'},
+  {key: 'firstSeen', width: 160},
+  {key: 'lastSeen', width: 160},
+];
+
+export default function SessionHistory() {
+  const location = useLocation();
   const {
-    data: ipList,
-    isPending,
+    data: ipList = [],
+    isLoading,
     isError,
-  } = useApiQuery<IpListType>(['/users/me/ips/'], {staleTime: 0});
+    refetch,
+  } = useQuery({
+    ...apiOptions.as<IpListType>()('/users/$userId/ips/', {
+      path: {userId: 'me'},
+      staleTime: 0,
+    }),
+    enabled: !isDemoModeActive(),
+  });
 
-  if (isError) {
-    return <LoadingError />;
-  }
+  const maybeTab = location.pathname.split('/').at(-2);
+  const activeTab =
+    maybeTab === 'settings'
+      ? 'settings'
+      : maybeTab === 'session-history'
+        ? 'sessionHistory'
+        : 'settings';
 
-  if (isPending) {
-    return <LoadingIndicator />;
-  }
-
-  if (!ipList) {
-    return null;
-  }
-
-  const recreateRouteProps = {routes, params, location};
-
+  const routePrefix = '/settings/account/security/';
   return (
     <SentryDocumentTitle title={t('Session History')}>
-      <SettingsPageHeader
-        title={t('Security')}
-        tabs={
-          <NavTabs underlined>
-            <ListLink to={recreateRoute('', {...recreateRouteProps, stepBack: -1})} index>
-              {t('Settings')}
-            </ListLink>
-            <ListLink to={recreateRoute('', recreateRouteProps)}>
-              {t('Session History')}
-            </ListLink>
-          </NavTabs>
+      <SettingsPageHeader title={t('Security')} />
+      <TabsContainer>
+        <LinkTabs value={activeTab}>
+          {({TabList}) => (
+            <TabList>
+              <TabList.Item key="settings" to={routePrefix}>
+                {t('Settings')}
+              </TabList.Item>
+              <TabList.Item key="sessionHistory" to={`${routePrefix}session-history/`}>
+                {t('Session History')}
+              </TabList.Item>
+            </TabList>
+          )}
+        </LinkTabs>
+      </TabsContainer>
+
+      <SimpleTable
+        aria-label={t('Session History')}
+        columns={COLUMNS}
+        flexibleLastColumn={false}
+        scrollable
+        header={
+          <SimpleTable.HeaderRow>
+            <SimpleTable.HeaderCell>{t('Sessions')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>{t('First Seen')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>{t('Last Seen')}</SimpleTable.HeaderCell>
+          </SimpleTable.HeaderRow>
         }
-      />
-
-      <Panel>
-        <SessionPanelHeader>
-          <div>{t('Sessions')}</div>
-          <div>{t('First Seen')}</div>
-          <div>{t('Last Seen')}</div>
-        </SessionPanelHeader>
-
-        <PanelBody>
-          {ipList.map(({id, ...ipObj}) => (
-            <SessionRow key={id} {...ipObj} />
-          ))}
-        </PanelBody>
-      </Panel>
+      >
+        {isError ? (
+          <SimpleTable.Error onRetry={refetch} />
+        ) : isLoading ? (
+          <SimpleTable.Loading />
+        ) : ipList?.length ? (
+          ipList.map(({id, ...ipObj}) => <SessionRow key={id} {...ipObj} />)
+        ) : (
+          <SimpleTable.Empty>{t('No sessions found')}</SimpleTable.Empty>
+        )}
+      </SimpleTable>
     </SentryDocumentTitle>
   );
 }
 
-export default SessionHistory;
-
-const SessionPanelHeader = styled(PanelHeader)`
-  ${tableLayout}
-  justify-content: initial;
+const TabsContainer = styled('div')`
+  margin-bottom: ${p => p.theme.space.xl};
 `;

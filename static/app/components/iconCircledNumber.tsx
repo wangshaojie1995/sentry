@@ -1,30 +1,23 @@
-import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {SvgIcon} from '@sentry/icons/svgIcon';
 
-import type {IconSize} from 'sentry/utils/theme';
+type IconCircledNumberProps = {number: number};
 
-type IconCircledNumberProps = {
-  number: number;
-  size?: IconSize;
-};
-
-export function IconCircledNumber({number, size = 'md'}: IconCircledNumberProps) {
-  const theme = useTheme();
-  const numericSize = theme.iconNumberSizes[size];
-
+export function IconCircledNumber({number}: IconCircledNumberProps) {
+  const size = SvgIcon.ICON_SIZES.md;
   return (
-    <Circle size={numericSize} role="img" aria-label={`circled number ${number}`}>
-      <Number size={numericSize}>{number}</Number>
+    <Circle role="img" size={size} aria-label={`circled number ${number}`}>
+      <NumberText size={size}>{number}</NumberText>
     </Circle>
   );
 }
 
-const Circle = styled('div')<{size: number}>`
+const Circle = styled('div')<{size: string}>`
   display: flex;
   justify-content: center;
   align-items: center;
-  width: ${p => p.size}px;
-  height: ${p => p.size}px;
+  width: ${p => p.size};
+  height: ${p => p.size};
   border-radius: 50%;
   border: 2px solid;
   font-weight: bold;
@@ -33,7 +26,7 @@ const Circle = styled('div')<{size: number}>`
   box-sizing: border-box;
 `;
 
-const Number = styled('span')<{size: number}>`
+const NumberText = styled('span')<{size: string}>`
   display: block;
-  font-size: ${p => p.size / 2}px;
+  font-size: calc(${p => p.size} / 2);
 `;

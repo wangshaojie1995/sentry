@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import Callable, Sequence
+from typing import Any, override
 
-from django import forms
+import sentry_sdk
+from sentry_sdk import traces
 
 from sentry import analytics
-from sentry.eventstore.models import GroupEvent
+from sentry.analytics.events.alert_sent import AlertSentEvent
 from sentry.integrations.services.integration import (
     RpcIntegration,
     RpcOrganizationIntegration,
     integration_service,
 )
+from sentry.mail.analytics import EmailNotificationSent
 from sentry.models.organization import OrganizationStatus
-from sentry.models.rule import Rule
+from sentry.notifications.types import NotificationActionContext, RuleFuture
 from sentry.rules.actions import EventAction
+from sentry.rules.base import CallbackFuture
+from sentry.services.eventstore.models import GroupEvent
 
 INTEGRATION_KEY = "integration"
 
@@ -35,6 +41,22 @@ class IntegrationEventAction(EventAction, abc.ABC):
     @abc.abstractmethod
     def integration_key(self) -> str:
         pass
+
+    @override
+    def future(
+        self,
+        callback: Callable[[GroupEvent, Sequence[RuleFuture]], None],
+        key: str | None = None,
+        **kwargs: Any,
+    ) -> CallbackFuture:
+        def wrapped_callback(event: GroupEvent, futures: Sequence[RuleFuture]) -> None:
+            with traces.start_span(
+                name=type(self).__name__,
+                attributes={"sentry.op": "IntegrationEventAction.future"},
+            ):
+                callback(event, futures)
+
+        return super().future(wrapped_callback, key, **kwargs)
 
     def is_enabled(self) -> bool:
         enabled: bool = bool(self.get_integrations())
@@ -83,33 +105,55 @@ class IntegrationEventAction(EventAction, abc.ABC):
             integration_id=self.get_integration_id(), organization_id=self.project.organization_id
         )
 
-    def get_form_instance(self) -> forms.Form:
-        return self.form_cls(self.data, integrations=self.get_integrations())
-
     def record_notification_sent(
         self,
         event: GroupEvent,
         external_id: str,
-        rule: Rule | None = None,
+        context: NotificationActionContext | None = None,
         notification_uuid: str | None = None,
     ) -> None:
+        from sentry.integrations.discord.analytics import DiscordIntegrationNotificationSent
+        from sentry.integrations.msteams.analytics import MSTeamsIntegrationNotificationSent
+        from sentry.integrations.opsgenie.analytics import OpsgenieIntegrationNotificationSent
+        from sentry.integrations.pagerduty.analytics import PagerdutyIntegrationNotificationSent
+        from sentry.integrations.slack.analytics import SlackIntegrationNotificationSent
+
         # Currently these actions can only be triggered by issue alerts
-        analytics.record(
-            f"integrations.{self.provider}.notification_sent",
-            category="issue_alert",
-            organization_id=event.organization.id,
-            project_id=event.project_id,
-            group_id=event.group_id,
-            notification_uuid=notification_uuid if notification_uuid else "",
-            alert_id=rule.id if rule else None,
-        )
-        analytics.record(
-            "alert.sent",
-            provider=self.provider,
-            alert_id=rule.id if rule else "",
-            alert_type="issue_alert",
-            organization_id=event.organization.id,
-            project_id=event.project_id,
-            external_id=external_id,
-            notification_uuid=notification_uuid if notification_uuid else "",
-        )
+
+        PROVIDER_TO_EVENT_CLASS = {
+            "discord": DiscordIntegrationNotificationSent,
+            "msteams": MSTeamsIntegrationNotificationSent,
+            "opsgenie": OpsgenieIntegrationNotificationSent,
+            "pagerduty": PagerdutyIntegrationNotificationSent,
+            "slack": SlackIntegrationNotificationSent,
+            "email": EmailNotificationSent,
+        }
+        try:
+            if event_class := PROVIDER_TO_EVENT_CLASS.get(self.provider):
+                analytics.record(
+                    event_class(
+                        organization_id=event.organization.id,
+                        project_id=event.project_id,
+                        group_id=event.group_id,
+                        notification_uuid=notification_uuid if notification_uuid else "",
+                        alert_id=context.action_id if context else None,
+                        category="issue_alert",
+                    )
+                )
+        except Exception as e:
+            sentry_sdk.capture_exception(e)
+
+        try:
+            analytics.record(
+                AlertSentEvent(
+                    provider=self.provider,
+                    alert_id=context.action_id if context else "",
+                    alert_type="issue_alert",
+                    organization_id=event.organization.id,
+                    project_id=event.project_id,
+                    external_id=external_id,
+                    notification_uuid=notification_uuid if notification_uuid else "",
+                )
+            )
+        except Exception as e:
+            sentry_sdk.capture_exception(e)

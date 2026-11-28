@@ -1,68 +1,57 @@
 import {useCallback, useEffect, useMemo} from 'react';
 
 import {fetchTagValues, loadOrganizationTags} from 'sentry/actionCreators/tags';
-import {getHasTag} from 'sentry/components/events/searchBar';
 import {
   STATIC_FIELD_TAGS_WITHOUT_ERROR_FIELDS,
   STATIC_SEMVER_TAGS,
   STATIC_SPAN_TAGS,
 } from 'sentry/components/events/searchBarFieldConstants';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import {SearchQueryBuilder} from 'sentry/components/searchQueryBuilder';
+import type {GetTagValues} from 'sentry/components/searchQueryBuilder';
 import type {CallbackSearchState} from 'sentry/components/searchQueryBuilder/types';
 import {t} from 'sentry/locale';
 import type {PageFilters} from 'sentry/types/core';
-import {SavedSearchType, type Tag, type TagCollection} from 'sentry/types/group';
-import {defined} from 'sentry/utils';
+import {SavedSearchType, type TagCollection} from 'sentry/types/group';
+import {defined} from 'sentry/utils/defined';
 import {
   ALL_INSIGHTS_FILTER_KEY_SECTIONS,
   isAggregateField,
   isMeasurement,
 } from 'sentry/utils/discover/fields';
-import {DEVICE_CLASS_TAG_VALUES, isDeviceClass} from 'sentry/utils/fields';
+import {DEVICE_CLASS_TAG_VALUES, FieldKind, isDeviceClass} from 'sentry/utils/fields';
 import {getMeasurements} from 'sentry/utils/measurements/measurements';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import useTags from 'sentry/utils/useTags';
+import {getHasTag} from 'sentry/utils/tag';
+import {useApi} from 'sentry/utils/useApi';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useTags} from 'sentry/utils/useTags';
+import {useGlobalAlerts} from 'sentry/views/app/globalAlerts';
 
 interface TransactionSearchQueryBuilderProps {
   initialQuery: string;
   searchSource: string;
-  datetime?: PageFilters['datetime'];
-  disableLoadingTags?: boolean;
-  filterKeyMenuWidth?: number;
+  disallowFreeText?: boolean;
   onSearch?: (query: string, state: CallbackSearchState) => void;
-  placeholder?: string;
   projects?: PageFilters['projects'] | readonly number[];
-  trailingItems?: React.ReactNode;
 }
 
 export function TransactionSearchQueryBuilder({
   initialQuery,
   searchSource,
-  datetime,
   onSearch,
-  placeholder,
   projects,
-  disableLoadingTags,
-  filterKeyMenuWidth,
-  trailingItems,
+  disallowFreeText = true,
 }: TransactionSearchQueryBuilderProps) {
   const api = useApi();
   const organization = useOrganization();
   const {selection} = usePageFilters();
   const tags = useTags();
-
-  const placeholderText = useMemo(() => {
-    return placeholder ?? t('Search for events, users, tags, and more');
-  }, [placeholder]);
+  const {addAlert} = useGlobalAlerts();
 
   useEffect(() => {
-    if (!disableLoadingTags) {
-      loadOrganizationTags(api, organization.slug, selection);
-    }
-  }, [api, organization.slug, selection, disableLoadingTags]);
+    loadOrganizationTags(api, organization.slug, selection, addAlert);
+  }, [api, organization.slug, selection, addAlert]);
 
   const filterTags = useMemo(() => {
     const measurements = getMeasurements();
@@ -75,6 +64,12 @@ export function TransactionSearchQueryBuilder({
       ...tags,
     };
 
+    combinedTags['request.method'] = {
+      key: 'request.method',
+      name: 'request.method',
+      kind: FieldKind.FIELD,
+    };
+
     combinedTags.has = getHasTag(combinedTags);
     return combinedTags;
   }, [tags]);
@@ -82,18 +77,14 @@ export function TransactionSearchQueryBuilder({
   const filterKeySections = useMemo(
     () => [
       ...ALL_INSIGHTS_FILTER_KEY_SECTIONS,
-      {
-        value: 'custom_fields',
-        label: 'Custom Tags',
-        children: Object.keys(tags),
-      },
+      {value: 'custom_fields', label: 'Custom Tags', children: Object.keys(tags)},
     ],
     [tags]
   );
 
   // This is adapted from the `getEventFieldValues` function in `events/searchBar.tsx`
-  const getTransactionFilterTagValues = useCallback(
-    async (tag: Tag, queryString: string) => {
+  const getTransactionFilterTagValues = useCallback<GetTagValues>(
+    async ({tag, searchQuery}) => {
       if (isAggregateField(tag.key) || isMeasurement(tag.key)) {
         // We can't really auto suggest values for aggregate fields
         // or measurements, so we simply don't
@@ -111,11 +102,11 @@ export function TransactionSearchQueryBuilder({
           api,
           orgSlug: organization.slug,
           tagKey: tag.key,
-          search: queryString,
+          search: searchQuery,
           projectIds: projects?.map(String) ?? selection.projects?.map(String),
           includeTransactions: true,
           sort: '-count',
-          endpointParams: normalizeDateTimeParams(datetime ?? selection.datetime),
+          endpointParams: normalizeDateTimeParams(selection.datetime),
         });
 
         return results.filter(({name}) => defined(name)).map(({name}) => name);
@@ -123,23 +114,21 @@ export function TransactionSearchQueryBuilder({
         throw new Error(`Unable to fetch event field values: ${e}`);
       }
     },
-    [api, organization, datetime, projects, selection.datetime, selection.projects]
+    [api, organization, projects, selection.datetime, selection.projects]
   );
 
   return (
     <SearchQueryBuilder
-      placeholder={placeholderText}
+      placeholder={t('Search for events, users, tags, and more')}
       filterKeys={filterTags}
       initialQuery={initialQuery}
       onSearch={onSearch}
       searchSource={searchSource}
       filterKeySections={filterKeySections}
       getTagValues={getTransactionFilterTagValues}
-      disallowFreeText
+      disallowFreeText={disallowFreeText}
       disallowUnsupportedFilters
       recentSearches={SavedSearchType.EVENT}
-      filterKeyMenuWidth={filterKeyMenuWidth}
-      trailingItems={trailingItems}
     />
   );
 }

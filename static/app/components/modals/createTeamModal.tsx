@@ -1,44 +1,103 @@
-import {Fragment} from 'react';
+import {useMutation} from '@tanstack/react-query';
+import {z} from 'zod';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {createTeam} from 'sentry/actionCreators/teams';
-import CreateTeamForm from 'sentry/components/teams/createTeamForm';
-import {t} from 'sentry/locale';
+import {defaultFormOptions, useScrapsForm} from '@sentry/scraps/form';
+import {Stack} from '@sentry/scraps/layout';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {t, tct} from 'sentry/locale';
+import {TeamStore} from 'sentry/stores/teamStore';
 import type {Organization, Team} from 'sentry/types/organization';
-import useApi from 'sentry/utils/useApi';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {slugify} from 'sentry/utils/slugify';
 
 interface Props extends ModalRenderProps {
   organization: Organization;
   onClose?: (team: Team) => void;
 }
 
-function CreateTeamModal({Body, Header, ...props}: Props) {
-  const {onClose, closeModal, organization} = props;
-  const api = useApi();
+const schema = z.object({slug: z.string().min(1, t('Field is required'))});
 
-  async function handleSubmit(
-    data: {slug: string},
-    onSuccess: Function,
-    onError: Function
-  ) {
-    try {
-      const team: Team = await createTeam(api, data, {orgId: organization.slug});
-
+function CreateTeamModal({
+  Body,
+  Footer,
+  Header,
+  organization,
+  onClose,
+  closeModal,
+}: Props) {
+  const {mutateAsync: submitCreateTeam} = useMutation({
+    mutationFn: (data: {slug: string}) =>
+      fetchMutation<Team>({
+        method: 'POST',
+        url: getApiUrl('/organizations/$organizationIdOrSlug/teams/', {
+          path: {organizationIdOrSlug: organization.slug},
+        }),
+        data,
+      }),
+    onSuccess: team => {
+      TeamStore.onCreateSuccess(team);
+      toast.success(
+        tct('[team] has been added to the [organization] organization', {
+          team: `#${team.slug}`,
+          organization: organization.slug,
+        })
+      );
       closeModal();
       onClose?.(team);
-      onSuccess(team);
-    } catch (err) {
-      onError(err);
-    }
-  }
+    },
+    onError: (_err, variables) => {
+      toast.error(
+        tct('Unable to create [team] in the [organization] organization', {
+          team: `#${variables.slug}`,
+          organization: organization.slug,
+        })
+      );
+    },
+  });
+
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues: {slug: ''},
+    validators: {onDynamic: schema},
+    onSubmit: ({value}) => submitCreateTeam(value).catch(() => {}),
+  });
 
   return (
-    <Fragment>
-      <Header closeButton>{t('Create Team')}</Header>
+    <form.AppForm form={form}>
+      <Header closeButton>
+        <h5>{t('Create Team')}</h5>
+      </Header>
       <Body>
-        <CreateTeamForm {...props} onSubmit={handleSubmit} />
+        <Stack gap="xl">
+          <Text as="p">
+            {t('Teams group members for issue assignment, ownership, and notifications.')}
+          </Text>
+          <form.AppField name="slug">
+            {field => (
+              <field.Layout.Stack
+                label={t('Team Slug')}
+                hintText={t('Use lowercase letters, numbers, dashes, and underscores.')}
+                required
+              >
+                <field.Input
+                  value={field.state.value}
+                  onChange={value => field.handleChange(slugify(value))}
+                  placeholder={t('e.g. operations, web-frontend, mobile-ios')}
+                  autoFocus
+                />
+              </field.Layout.Stack>
+            )}
+          </form.AppField>
+        </Stack>
       </Body>
-    </Fragment>
+      <Footer>
+        <form.SubmitButton>{t('Create Team')}</form.SubmitButton>
+      </Footer>
+    </form.AppForm>
   );
 }
 

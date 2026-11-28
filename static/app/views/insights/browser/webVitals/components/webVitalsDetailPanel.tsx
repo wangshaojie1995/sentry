@@ -1,30 +1,34 @@
 import {useEffect, useMemo} from 'react';
+import {css} from '@emotion/react';
 import styled from '@emotion/styled';
+import {useQueryState} from 'nuqs';
 
-import type {LineChartSeries} from 'sentry/components/charts/lineChart';
-import {DrawerHeader} from 'sentry/components/globalDrawer/components';
-import type {
-  GridColumnHeader,
-  GridColumnOrder,
-  GridColumnSortBy,
-} from 'sentry/components/gridEditable';
-import GridEditable, {COL_WIDTH_UNDEFINED} from 'sentry/components/gridEditable';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Link from 'sentry/components/links/link';
-import {Tooltip} from 'sentry/components/tooltip';
+import {DrawerHeader} from '@sentry/scraps/drawer';
+import {getDuration} from '@sentry/scraps/duration';
+import {Flex} from '@sentry/scraps/layout';
+import {ExternalLink, Link} from '@sentry/scraps/link';
+import {COL_WIDTH_UNDEFINED} from '@sentry/scraps/table';
+
+import {ColumnLabel} from 'sentry/components/tables/columnLabel';
+import {
+  DataGrid,
+  type GridColumnHeader,
+  type GridColumnOrder,
+  type GridColumnSortBy,
+} from 'sentry/components/tables/dataGrid';
 import {t, tct} from 'sentry/locale';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import getDuration from 'sentry/utils/duration/getDuration';
 import {formatAbbreviatedNumber} from 'sentry/utils/formatters';
 import {PageAlert, PageAlertProvider} from 'sentry/utils/performance/contexts/pageAlert';
-import {decodeList} from 'sentry/utils/queryString';
+import {parseAsStringArray} from 'sentry/utils/url/parseAsStringArray';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import {WebVitalStatusLineChart} from 'sentry/views/insights/browser/webVitals/components/charts/webVitalStatusLineChart';
-import {PerformanceBadge} from 'sentry/views/insights/browser/webVitals/components/performanceBadge';
-import {WebVitalDescription} from 'sentry/views/insights/browser/webVitals/components/webVitalDescription';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import type {DashboardFilters} from 'sentry/views/dashboards/types';
+import {WidgetType} from 'sentry/views/dashboards/types';
+import {getLinkedDashboardUrl} from 'sentry/views/dashboards/utils/getLinkedDashboardUrl';
+import {PrebuiltDashboardId} from 'sentry/views/dashboards/utils/prebuiltConfigs';
+import {useGetPrebuiltDashboard} from 'sentry/views/dashboards/utils/usePopulateLinkedDashboards';
 import {useProjectRawWebVitalsQuery} from 'sentry/views/insights/browser/webVitals/queries/rawWebVitalsQueries/useProjectRawWebVitalsQuery';
-import {useProjectRawWebVitalsValuesTimeseriesQuery} from 'sentry/views/insights/browser/webVitals/queries/rawWebVitalsQueries/useProjectRawWebVitalsValuesTimeseriesQuery';
 import {getWebVitalScoresFromTableDataRow} from 'sentry/views/insights/browser/webVitals/queries/storedScoreQueries/getWebVitalScoresFromTableDataRow';
 import {useProjectWebVitalsScoresQuery} from 'sentry/views/insights/browser/webVitals/queries/storedScoreQueries/useProjectWebVitalsScoresQuery';
 import {useTransactionWebVitalsScoresQuery} from 'sentry/views/insights/browser/webVitals/queries/storedScoreQueries/useTransactionWebVitalsScoresQuery';
@@ -34,9 +38,19 @@ import type {
   RowWithScoreAndOpportunity,
   WebVitals,
 } from 'sentry/views/insights/browser/webVitals/types';
-import decodeBrowserTypes from 'sentry/views/insights/browser/webVitals/utils/queryParameterDecoders/browserType';
-import {SampleDrawerBody} from 'sentry/views/insights/common/components/sampleDrawerBody';
-import {SpanIndexedField, type SubregionCode} from 'sentry/views/insights/types';
+import {getBrowserTypesFromDashboardFilters} from 'sentry/views/insights/browser/webVitals/utils/getBrowserTypesFromDashboardFilters';
+import {decode as decodeBrowserTypes} from 'sentry/views/insights/browser/webVitals/utils/queryParameterDecoders/browserType';
+import {
+  SampleDrawerBody,
+  SampleDrawerContainer,
+} from 'sentry/views/insights/common/components/sampleDrawerBody';
+import {useModuleURL} from 'sentry/views/insights/common/utils/useModuleURL';
+import {ModuleName, SpanFields, type SubregionCode} from 'sentry/views/insights/types';
+
+import {WebVitalStatusLineChart} from './charts/webVitalStatusLineChart';
+import {DeviceTypeSelector, useDeviceType} from './deviceTypeSelector';
+import {PerformanceBadge} from './performanceBadge';
+import {WebVitalDescription} from './webVitalDescription';
 
 type Column = GridColumnHeader;
 
@@ -52,22 +66,48 @@ const sort: GridColumnSortBy<keyof Row> = {key: 'count()', order: 'desc'};
 
 const MAX_ROWS = 10;
 
-export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
+export function WebVitalsDetailPanel({
+  webVital,
+  dashboardFilters,
+}: {
+  webVital: WebVitals | null;
+  dashboardFilters?: DashboardFilters;
+}) {
   const location = useLocation();
   const organization = useOrganization();
-  const browserTypes = decodeBrowserTypes(location.query[SpanIndexedField.BROWSER_NAME]);
-  const subregions = decodeList(
-    location.query[SpanIndexedField.USER_GEO_SUBREGION]
-  ) as SubregionCode[];
+  const moduleUrl = useModuleURL(ModuleName.VITAL);
+  const [browserNames] = useQueryState(SpanFields.BROWSER_NAME, parseAsStringArray);
+  const [subregionCodes] = useQueryState(
+    SpanFields.USER_GEO_SUBREGION,
+    parseAsStringArray
+  );
+  const browserTypesFromDashboard = useMemo(
+    () => getBrowserTypesFromDashboardFilters(dashboardFilters),
+    [dashboardFilters]
+  );
+  const browserTypes = browserTypesFromDashboard.length
+    ? browserTypesFromDashboard
+    : decodeBrowserTypes(browserNames);
+  const subregions = subregionCodes as SubregionCode[];
+  const {deviceType, setDeviceType, canSelectDeviceType} = useDeviceType(browserTypes);
 
-  const {data: projectData} = useProjectRawWebVitalsQuery({browserTypes, subregions});
+  const {dashboard: linkedWebVitalsSummaryDashboard} = useGetPrebuiltDashboard(
+    dashboardFilters === undefined ? undefined : PrebuiltDashboardId.WEB_VITALS_SUMMARY
+  );
+
+  const {data: projectData} = useProjectRawWebVitalsQuery({
+    browserTypes,
+    deviceType,
+    subregions,
+  });
   const {data: projectScoresData} = useProjectWebVitalsScoresQuery({
     weightWebVital: webVital ?? 'total',
     browserTypes,
+    deviceType,
     subregions,
   });
 
-  const projectScore = getWebVitalScoresFromTableDataRow(projectScoresData?.data?.[0]);
+  const projectScore = getWebVitalScoresFromTableDataRow(projectScoresData?.[0]);
   const {data, isPending} = useTransactionWebVitalsScoresQuery({
     limit: 100,
     webVital: webVital ?? 'total',
@@ -83,6 +123,7 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
     enabled: webVital !== null,
     sortName: 'webVitalsDetailPanelSort',
     browserTypes,
+    deviceType,
     subregions,
   });
 
@@ -90,9 +131,8 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
     if (!data) {
       return [];
     }
-    const sumWeights = projectScoresData?.data?.[0]?.[
-      `sum(measurements.score.weight.${webVital})`
-    ] as number;
+    const sumWeights = 1;
+
     return data
       .map(row => ({
         ...row,
@@ -108,21 +148,7 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
         return b.opportunity - a.opportunity;
       })
       .slice(0, MAX_ROWS);
-  }, [data, projectScoresData?.data, webVital]);
-
-  const {data: timeseriesData, isLoading: isTimeseriesLoading} =
-    useProjectRawWebVitalsValuesTimeseriesQuery({browserTypes, subregions});
-
-  const webVitalData: LineChartSeries = {
-    data:
-      !isTimeseriesLoading && webVital
-        ? timeseriesData?.[webVital].map(({name, value}) => ({
-            name,
-            value,
-          }))
-        : [],
-    seriesName: webVital ?? '',
-  };
+  }, [data]);
 
   useEffect(() => {
     if (webVital !== null) {
@@ -135,19 +161,26 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
 
   const renderHeadCell = (col: Column) => {
     if (col.key === 'transaction') {
-      return <NoOverflow>{col.name}</NoOverflow>;
+      return <ColumnLabel column={col} />;
     }
     if (col.key === 'webVital') {
-      return <AlignRight>{`${webVital} P75`}</AlignRight>;
+      return (
+        <ColumnLabel align="right" column={{name: `${webVital?.toUpperCase()} P75`}} />
+      );
     }
     if (col.key === 'score') {
-      return <AlignCenter>{`${webVital} ${col.name}`}</AlignCenter>;
+      return (
+        <ColumnLabel
+          align="center"
+          column={{name: `${webVital?.toUpperCase()} ${col.name}`}}
+        />
+      );
     }
     if (col.key === 'opportunity') {
       return (
-        <Tooltip
-          isHoverable
-          title={
+        <ColumnLabel
+          column={col}
+          tooltip={
             <span>
               {tct(
                 "A number rating how impactful a performance improvement on this page would be to your application's [webVital] Performance Score.",
@@ -159,24 +192,20 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
               </ExternalLink>
             </span>
           }
-        >
-          <OpportunityHeader>{col.name}</OpportunityHeader>
-        </Tooltip>
+        />
       );
     }
-    if (col.key === 'count') {
-      if (webVital === 'inp') {
-        return <AlignRight>{t('Interactions')}</AlignRight>;
-      }
+    if (col.key === 'count' && webVital === 'inp') {
+      return <ColumnLabel align="right" column={{name: t('Interactions')}} />;
     }
-    return <AlignRight>{col.name}</AlignRight>;
+    return <ColumnLabel align="right" column={col} />;
   };
 
   const getFormattedDuration = (value: number) => {
     if (value < 1000) {
-      return getDuration(value / 1000, 0, true);
+      return getDuration(value / 1000, {style: 'short'});
     }
-    return getDuration(value / 1000, 2, true);
+    return getDuration(value / 1000, {precision: 2, style: 'short'});
   };
 
   const renderBodyCell = (col: Column, row: RowWithScoreAndOpportunity) => {
@@ -198,19 +227,39 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
       return <AlignRight>{value}</AlignRight>;
     }
     if (key === 'transaction') {
+      const linkedDashboardUrl =
+        dashboardFilters !== undefined && linkedWebVitalsSummaryDashboard?.id
+          ? getLinkedDashboardUrl({
+              linkedDashboard: {
+                dashboardId: linkedWebVitalsSummaryDashboard.id,
+                field: SpanFields.TRANSACTION,
+                additionalGlobalFilterDatasetTargets: [WidgetType.ISSUE],
+              },
+              organizationSlug: organization.slug,
+              field: 'transaction',
+              value: row.transaction,
+              widgetType: WidgetType.SPANS,
+              dashboardFilters,
+              locationQuery: location.query,
+              projectIdOverride: String(row['project.id']),
+            })
+          : undefined;
+
       return (
         <NoOverflow>
           <Link
-            to={{
-              ...location,
-              pathname: `${location.pathname}overview/`,
-              query: {
-                ...location.query,
-                transaction: row.transaction,
-                webVital,
-                project: row['project.id'],
-              },
-            }}
+            to={
+              linkedDashboardUrl || {
+                ...location,
+                pathname: `${moduleUrl}/overview/`,
+                query: {
+                  ...location.query,
+                  transaction: row.transaction,
+                  webVital,
+                  project: row['project.id'],
+                },
+              }
+            }
           >
             {row.transaction}
           </Link>
@@ -229,46 +278,60 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
 
   // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
   const webVitalScore = projectScore[`${webVital}Score`];
-  const webVitalValue = projectData?.data?.[0]?.[mapWebVitalToColumn(webVital)] as
-    | number
-    | undefined;
+  const webVitalValue = projectData?.[0]?.[mapWebVitalToColumn(webVital)];
 
   return (
     <PageAlertProvider>
-      <DrawerHeader />
+      <SampleDrawerContainer>
+        <DrawerHeader />
 
-      <SampleDrawerBody>
-        {webVital && (
-          <WebVitalDescription
-            value={
-              webVitalValue !== undefined
-                ? webVital !== 'cls'
-                  ? getDuration(webVitalValue / 1000, 2, true)
-                  : webVitalValue?.toFixed(2)
-                : undefined
-            }
-            webVital={webVital}
-            score={webVitalScore}
-          />
-        )}
-        <ChartContainer>
-          {webVital && <WebVitalStatusLineChart webVitalSeries={webVitalData} />}
-        </ChartContainer>
+        <SampleDrawerBody>
+          {canSelectDeviceType && (
+            <Flex justify="end">
+              <DeviceTypeSelector value={deviceType} onChange={setDeviceType} />
+            </Flex>
+          )}
+          {webVital && (
+            <WebVitalDescription
+              value={
+                webVitalValue === undefined
+                  ? undefined
+                  : webVital === 'cls'
+                    ? webVitalValue?.toFixed(2)
+                    : getDuration(webVitalValue / 1000, {precision: 2, style: 'short'})
+              }
+              webVital={webVital}
+              score={webVitalScore}
+            />
+          )}
+          <ChartContainer>
+            {webVital && (
+              <WebVitalStatusLineChart
+                webVital={webVital}
+                browserTypes={browserTypes}
+                deviceType={deviceType}
+                subregions={subregions}
+              />
+            )}
+          </ChartContainer>
 
-        <TableContainer>
-          <GridEditable
-            data={dataByOpportunity}
-            isLoading={isPending}
-            columnOrder={columnOrder}
-            columnSortBy={[sort]}
-            grid={{
-              renderHeadCell,
-              renderBodyCell,
-            }}
-          />
-        </TableContainer>
-        <PageAlert />
-      </SampleDrawerBody>
+          <TableContainer>
+            <DataGrid
+              data={dataByOpportunity}
+              isLoading={isPending}
+              columnOrder={columnOrder}
+              grid={{
+                getColumnSort: column => ({
+                  direction: column.key === sort.key ? sort.order : undefined,
+                }),
+                renderHeadCell,
+                renderBodyCell,
+              }}
+            />
+          </TableContainer>
+          <PageAlert />
+        </SampleDrawerBody>
+      </SampleDrawerContainer>
     </PageAlertProvider>
   );
 }
@@ -276,15 +339,15 @@ export function WebVitalsDetailPanel({webVital}: {webVital: WebVitals | null}) {
 const mapWebVitalToColumn = (webVital?: WebVitals | null) => {
   switch (webVital) {
     case 'lcp':
-      return 'p75(measurements.lcp)';
+      return `p75(${SpanFields.BROWSER_WEB_VITAL_LCP_VALUE})`;
     case 'fcp':
-      return 'p75(measurements.fcp)';
+      return `p75(${SpanFields.BROWSER_WEB_VITAL_FCP_VALUE})`;
     case 'cls':
-      return 'p75(measurements.cls)';
+      return `p75(${SpanFields.BROWSER_WEB_VITAL_CLS_VALUE})`;
     case 'ttfb':
-      return 'p75(measurements.ttfb)';
+      return `p75(${SpanFields.BROWSER_WEB_VITAL_TTFB_VALUE})`;
     case 'inp':
-      return 'p75(measurements.inp)';
+      return `p75(${SpanFields.BROWSER_WEB_VITAL_INP_VALUE})`;
     default:
       return 'count()';
   }
@@ -298,21 +361,21 @@ const NoOverflow = styled('span')`
 const AlignRight = styled('span')<{color?: string}>`
   text-align: right;
   width: 100%;
-  ${p => (p.color ? `color: ${p.color};` : '')}
+  ${p =>
+    p.color
+      ? css`
+          color: ${p.color};
+        `
+      : ''}
 `;
 
 const ChartContainer = styled('div')`
   position: relative;
-  flex: 1;
 `;
 
 const AlignCenter = styled('span')`
   text-align: center;
   width: 100%;
-`;
-
-const OpportunityHeader = styled('span')`
-  ${p => p.theme.tooltipUnderline()};
 `;
 
 const TableContainer = styled('div')`

@@ -1,19 +1,19 @@
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ChartPanel from 'sentry/views/insights/common/components/chartPanel';
+import {ChartPanel} from './chartPanel';
 
-describe('chartPanel', function () {
+describe('chartPanel', () => {
   const {organization} = initializeOrg({
-    organization: {features: ['insights-alerts', 'insights-initial-modules']},
+    organization: {features: ['insights-alerts', 'insight-modules']},
   });
-  it('should render', function () {
+  it('should render', () => {
     render(
-      <ChartPanel title="Avg Latency">
+      <ChartPanel title="Average Duration">
         <div />
       </ChartPanel>,
       {organization}
     );
-    expect(screen.getByText('Avg Latency')).toBeInTheDocument();
+    expect(screen.getByText('Average Duration')).toBeInTheDocument();
   });
 });

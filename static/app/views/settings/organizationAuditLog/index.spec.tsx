@@ -1,93 +1,44 @@
+import {AuditLogsFixture} from 'sentry-fixture/auditLogs';
 import {AuditLogsApiEventNamesFixture} from 'sentry-fixture/auditLogsApiEventNames';
 import {UserFixture} from 'sentry-fixture/user';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
-import {render, screen} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import ConfigStore from 'sentry/stores/configStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import type {Config} from 'sentry/types/system';
-import type {User} from 'sentry/types/user';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import OrganizationAuditLog from 'sentry/views/settings/organizationAuditLog';
 
-describe('OrganizationAuditLog', function () {
-  const user: User = {
-    ...UserFixture(),
-    options: {
-      ...UserFixture().options,
-      clock24Hours: true,
-      timezone: 'America/Los_Angeles',
-    },
-  };
-
-  const config: Config = {...ConfigStore.getState(), user};
-
-  beforeEach(() => {
-    ConfigStore.loadInitialData(config);
-  });
-
-  it('renders', async function () {
+describe('OrganizationAuditLog', () => {
+  it('renders', async () => {
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/audit-logs/`,
+      url: '/organizations/org-slug/audit-logs/',
       method: 'GET',
-      body: {
-        rows: [
-          {
-            id: '4500000',
-            actor: UserFixture(),
-            event: 'project.remove',
-            ipAddress: '127.0.0.1',
-            note: 'removed project test',
-            targetObject: 5466660,
-            targetUser: null,
-            data: {},
-            dateCreated: '2021-09-28T00:29:33.940848Z',
-          },
-          {
-            id: '430000',
-            actor: UserFixture(),
-            event: 'org.create',
-            ipAddress: '127.0.0.1',
-            note: 'created the organization',
-            targetObject: 54215,
-            targetUser: null,
-            data: {},
-            dateCreated: '2016-11-21T04:02:45.929313Z',
-          },
-        ],
-        options: AuditLogsApiEventNamesFixture(),
-      },
+      body: {rows: AuditLogsFixture(), options: AuditLogsApiEventNamesFixture()},
     });
 
-    const {router} = initializeOrg({
-      projects: [],
-      router: {
-        params: {orgId: 'org-slug'},
-      },
-    });
+    render(<OrganizationAuditLog />);
 
-    render(<OrganizationAuditLog location={router.location} />, {
-      router,
-    });
-
-    expect(await screen.findByText('project.remove')).toBeInTheDocument();
-    expect(screen.getByText('org.create')).toBeInTheDocument();
+    expect(await screen.findByText('project.edit')).toBeInTheDocument();
+    expect(screen.getByText('org.edit')).toBeInTheDocument();
     expect(screen.getAllByText('127.0.0.1')).toHaveLength(2);
-    expect(screen.getByText('17:29 PDT')).toBeInTheDocument();
+    expect(
+      screen.getByText(textWithMarkupMatcher('edited project ludic-science'))
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'edited the organization setting(s): accountRateLimit from 1000 to 0'
+      )
+    ).toBeInTheDocument();
   });
 
-  it('Displays pretty dynamic sampling logs', async function () {
-    const {router, project, projects, organization} = initializeOrg({
-      router: {
-        params: {orgId: 'org-slug'},
-      },
-    });
+  it('Displays pretty dynamic sampling logs', async () => {
+    const {project, projects, organization} = initializeOrg();
 
     ProjectsStore.loadInitialData(projects);
 
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/audit-logs/`,
+      url: '/organizations/org-slug/audit-logs/',
       method: 'GET',
       body: {
         rows: [
@@ -128,9 +79,7 @@ describe('OrganizationAuditLog', function () {
       },
     });
 
-    render(<OrganizationAuditLog location={router.location} />, {
-      router,
-    });
+    render(<OrganizationAuditLog />);
 
     // Enabled dynamic sampling priority
     expect(await screen.findByText('sampling_priority.enabled')).toBeInTheDocument();
@@ -159,5 +108,74 @@ describe('OrganizationAuditLog', function () {
         `/settings/${organization.slug}/projects/${project.slug}/performance/`
       );
     }
+  });
+
+  it('Handles absolute date range', async () => {
+    const absoluteDateMockResponse = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/audit-logs/',
+      method: 'GET',
+      body: {rows: AuditLogsFixture(), options: AuditLogsApiEventNamesFixture()},
+    });
+
+    render(<OrganizationAuditLog />, {
+      initialRouterConfig: {
+        location: {
+          pathname: '/organizations/org-slug/audit-log/',
+          query: {start: '2018-02-01T00:00:00.000Z', end: '2018-02-28T23:59:59.999Z'},
+        },
+        route: '/organizations/:orgId/audit-log/',
+      },
+    });
+
+    await waitFor(() => {
+      expect(absoluteDateMockResponse).toHaveBeenCalledWith(
+        '/organizations/org-slug/audit-logs/',
+        expect.objectContaining({
+          method: 'GET',
+          query: expect.objectContaining({
+            start: '2018-02-01T00:00:00.000Z',
+            end: '2018-02-28T23:59:59.999Z',
+          }),
+        })
+      );
+    });
+
+    expect(await screen.findByText('project.edit')).toBeInTheDocument();
+    expect(screen.getByText('org.edit')).toBeInTheDocument();
+    expect(screen.getAllByText('127.0.0.1')).toHaveLength(2);
+    expect(
+      screen.getByText(textWithMarkupMatcher('edited project ludic-science'))
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'edited the organization setting(s): accountRateLimit from 1000 to 0'
+      )
+    ).toBeInTheDocument();
+  });
+  it('clears the event type filter', async () => {
+    const auditLogsMock = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/audit-logs/',
+      method: 'GET',
+      body: {rows: AuditLogsFixture(), options: AuditLogsApiEventNamesFixture()},
+    });
+
+    const {router} = render(<OrganizationAuditLog />, {
+      initialRouterConfig: {
+        location: {
+          pathname: '/organizations/org-slug/audit-log/',
+          query: {event: 'org.edit'},
+        },
+        route: '/organizations/:orgId/audit-log/',
+      },
+    });
+
+    expect(await screen.findByText('project.edit')).toBeInTheDocument();
+    await userEvent.click(screen.getByLabelText('Clear choices'));
+
+    await waitFor(() => expect(router.location.query.event).toBeUndefined());
+    expect(auditLogsMock).toHaveBeenLastCalledWith(
+      '/organizations/org-slug/audit-logs/',
+      expect.objectContaining({query: expect.not.objectContaining({event: 'org.edit'})})
+    );
   });
 });

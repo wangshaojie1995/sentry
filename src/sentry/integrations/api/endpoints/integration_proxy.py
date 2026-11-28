@@ -2,23 +2,39 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Generator, Mapping
+from enum import StrEnum
+from typing import Any, MutableMapping, TypedDict
 from urllib.parse import urljoin
 
-from django.http import HttpRequest, HttpResponse, HttpResponseBadRequest
+from django.conf import settings
+from django.http import HttpRequest, HttpResponseBadRequest, StreamingHttpResponse
 from requests import Request, Response
+from requests.exceptions import RequestException
 from rest_framework.request import Request as DRFRequest
 from rest_framework.response import Response as DRFResponse
-from sentry_sdk import Scope
+from sentry_sdk import Scope, traces
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import Endpoint, control_silo_endpoint
+from sentry.api.base import Endpoint, internal_control_silo_endpoint
+from sentry.api.negotiation import PassthroughContentNegotiation
 from sentry.auth.exceptions import IdentityNotValid
 from sentry.constants import ObjectStatus
+from sentry.integrations.base import IntegrationInstallation
+from sentry.integrations.models import Integration
 from sentry.integrations.models.organization_integration import OrganizationIntegration
-from sentry.shared_integrations.exceptions import ApiHostError, ApiTimeoutError
+from sentry.integrations.utils.metrics import IntegrationProxyEvent, IntegrationProxyEventType
+from sentry.metrics.base import Tags
+from sentry.shared_integrations.client.proxy import IntegrationProxyClient
+from sentry.shared_integrations.exceptions import (
+    ApiForbiddenError,
+    ApiHostError,
+    ApiInvalidRequestError,
+    ApiRateLimitedError,
+    ApiTimeoutError,
+    ApiUnauthorized,
+)
 from sentry.silo.base import SiloMode
 from sentry.silo.util import (
     PROXY_BASE_URL_HEADER,
@@ -26,7 +42,9 @@ from sentry.silo.util import (
     PROXY_OI_HEADER,
     PROXY_PATH,
     PROXY_SIGNATURE_HEADER,
+    PROXY_TIMEOUT_HEADER,
     clean_outbound_headers,
+    decode_proxy_timeout,
     trim_leading_slashes,
     verify_subnet_signature,
 )
@@ -34,45 +52,147 @@ from sentry.utils import metrics
 
 logger = logging.getLogger(__name__)
 
+METRIC_PREFIX = "hybrid_cloud.integration_proxy"
 
-@control_silo_endpoint
-class InternalIntegrationProxyEndpoint(Endpoint):
-    publish_status = defaultdict(lambda: ApiPublishStatus.PRIVATE)
-    owner = ApiOwner.HYBRID_CLOUD
-    authentication_classes = ()
-    permission_classes = ()
-    log_extra: dict[str, str | int]
-    enforce_rate_limit = False
+UNKNOWN_PROVIDER = "unknown"
+"""Validation failed before the OrganizationIntegration row loaded, so no provider exists yet."""
+
+
+class IntegrationProxySuccessMetricType(StrEnum):
+    INITIALIZE = "initialize"
+    COMPLETE_RESPONSE_CODE = "complete.response_code"
+
+
+class IntegrationProxyFailureMetricType(StrEnum):
+    INVALID_SENDER_HEADERS = "invalid_sender_headers"
+    INVALID_SENDER_SIGNATURE = "invalid_sender_signature"
+    INVALID_ORG_INTEGRATION = "invalid_org_integration"
+    INVALID_ORG_INTEGRATION_HEADERS = "invalid_org_integration_headers"
+    INVALID_INTEGRATION = "invalid_integration"
+    INVALID_CLIENT = "invalid_client"
+    INVALID_MODE = "invalid_mode"
+    INVALID_IDENTITY = "invalid_identity"
+    STREAM_INTERRUPTED = "stream_interrupted"
+    HOST_UNREACHABLE_ERROR = "host_unreachable_error"
+    HOST_TIMEOUT_ERROR = "host_timeout_error"
+    API_INVALID_REQUEST_ERROR = "api_invalid_request_error"
+    UNAUTHORIZED_ERROR = "unauthorized_error"
+    RATE_LIMITED_ERROR = "rate_limited_error"
+    FORBIDDEN_ERROR = "forbidden_error"
+    UNKNOWN_ERROR = "unknown_error"
+
+
+class IntegrationProxyRequestValidationContext(TypedDict):
+    integration_id: int | None
+    organization_id: int | None
+    provider: str
+
+
+class IntegrationProxyRequestValidationException(Exception):
+    failure_type: IntegrationProxyFailureMetricType
+    integration_context: IntegrationProxyRequestValidationContext
+
+    def __init__(
+        self,
+        failure_type: IntegrationProxyFailureMetricType,
+        integration_context: IntegrationProxyRequestValidationContext,
+    ):
+        super().__init__(f"Integration proxy request validation failed: {failure_type.value}")
+        self.failure_type = failure_type
+        self.integration_context = integration_context
+
+
+class IntegrationProxyRequestValidator:
     """
-    This endpoint is used to proxy requests from region silos to the third-party
-    integration on behalf of credentials stored in the control silo.
+    Class that validates an integration proxy request, and unpacks the integration, organization integration,
+     and instantiates a new installation from the request.
+
+    Validation runs once, during construction. If any portion of the request
+    validation fails, an IntegrationProxyRequestValidationException is raised.
     """
 
-    def __init__(self):
-        super().__init__()
-        self.log_extra = dict()
+    proxy_path: str
 
-    @property
-    def client(self):
-        """
-        We need to use a property decorator and setter here to overwrite it for tests.
-        """
-        return self._client
+    # Populated by the validation steps below; each stays None if validation never got that far.
+    integration: Integration
+    organization_integration: OrganizationIntegration
+    integration_installation: IntegrationInstallation
+    client: IntegrationProxyClient
 
-    @client.setter
-    def client(self, client):
-        self._client = client
+    def __init__(self, request: HttpRequest) -> None:
+        self.request = request
+        # Removes leading slashes as it can result in incorrect urls being generated
+        self.proxy_path = trim_leading_slashes(request.headers.get(PROXY_PATH, ""))
 
-    def _validate_sender(self, request: HttpRequest) -> bool:
+        self._validate()
+
+        # A successful validation must have resolved every object the proxy needs.
+        assert self.organization_integration is not None, (
+            "Expected validated request to have an organization integration"
+        )
+        assert self.integration is not None, "Expected validated request to have an integration"
+        assert self.integration_installation is not None, (
+            "Expected validated request to have an integration installation"
+        )
+        assert self.client is not None, "Expected validated request to have a client"
+
+    def _validate(self) -> None:
         """
-        Returns True if the sender is deemed sufficiently trustworthy.
+        Validates various components of the request to ensure the sender is both
+        trustworthy, and the request can be authenticated using the appropriate
+        integration credentials.
+
+        Post-validation, exposes the validated integration, org integration, and
+        install, along with a client that can be used to proxy the request.
         """
+        self._validate_silo_mode()
+        self._validate_sender()
+        self._validate_and_set_organization_integration()
+        self._validate_and_set_integration_installation()
+        self._validate_and_set_client()
+
+    def _validate_silo_mode(self) -> None:
+        is_correct_silo = SiloMode.get_current_mode() == SiloMode.CONTROL
+        if not is_correct_silo:
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_MODE,
+                integration_context={
+                    "integration_id": None,
+                    "organization_id": None,
+                    "provider": UNKNOWN_PROVIDER,
+                },
+            )
+
+    def _get_integration_context(self) -> IntegrationProxyRequestValidationContext:
+        integration = getattr(self, "integration", None)
+        organization_integration = getattr(self, "organization_integration", None)
+        return {
+            "integration_id": integration.id if integration else None,
+            "organization_id": organization_integration.organization_id
+            if organization_integration
+            else None,
+            "provider": integration.provider if integration else UNKNOWN_PROVIDER,
+        }
+
+    def _validate_sender(self) -> None:
+        """
+        Validates the sender of the request and raises an exception if the sender is not trustworthy.
+        A sender is considered trustworthy if they:
+            - Have a valid signature
+            - Can be mapped definitively to an integration and organization
+            - Have a valid subnet signature
+        """
+        request = self.request
         signature = request.headers.get(PROXY_SIGNATURE_HEADER)
         identifier = request.headers.get(PROXY_OI_HEADER)
         base_url = request.headers.get(PROXY_BASE_URL_HEADER)
         if signature is None or identifier is None or base_url is None:
-            logger.info("integration_proxy.invalid_sender_headers", extra=self.log_extra)
-            return False
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_SENDER_HEADERS,
+                integration_context={
+                    **self._get_integration_context(),
+                },
+            )
         is_valid = verify_subnet_signature(
             base_url=base_url,
             path=self.proxy_path,
@@ -81,143 +201,288 @@ class InternalIntegrationProxyEndpoint(Endpoint):
             provided_signature=signature,
         )
         if not is_valid:
-            logger.info("integration_proxy.invalid_sender_signature", extra=self.log_extra)
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_SENDER_SIGNATURE,
+                integration_context={
+                    "integration_id": None,
+                    "organization_id": None,
+                    "provider": UNKNOWN_PROVIDER,
+                },
+            )
 
-        return is_valid
-
-    def _validate_request(self, request: HttpRequest) -> bool:
+    def _validate_and_set_organization_integration(self) -> None:
         """
-        Returns True if a client could be generated from the request
+        Extracts the organization integration id from the request headers and resolves it to an
+        active OrganizationIntegration, which is set on the validator.
         """
-        from sentry.shared_integrations.client.proxy import IntegrationProxyClient
-
-        # Get the organization integration
+        request = self.request
         org_integration_id_header = request.headers.get(PROXY_OI_HEADER)
         if org_integration_id_header is None or not org_integration_id_header.isdecimal():
-            logger.info("integration_proxy.missing_org_integration", extra=self.log_extra)
-            return False
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_ORG_INTEGRATION_HEADERS,
+                integration_context={
+                    **self._get_integration_context(),
+                },
+            )
         org_integration_id = int(org_integration_id_header)
-        self.log_extra["org_integration_id"] = org_integration_id
 
-        self.org_integration = (
+        org_integration = (
             OrganizationIntegration.objects.filter(
                 id=org_integration_id,
                 status=ObjectStatus.ACTIVE,
             )
             .select_related("integration")
-            .first()
+            .get_or_none()
         )
-        if self.org_integration is None:
-            logger.info("integration_proxy.invalid_org_integration", extra=self.log_extra)
-            metrics.incr("hybrid_cloud.integration_proxy.failure.invalid_org_integration")
-            return False
-        self.log_extra["integration_id"] = self.org_integration.integration_id
+        if org_integration is None:
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_ORG_INTEGRATION,
+                integration_context={
+                    **self._get_integration_context(),
+                },
+            )
 
-        # Get the integration
-        self.integration = self.org_integration.integration
-        if not self.integration or self.integration.status is not ObjectStatus.ACTIVE:
-            logger.info("integration_proxy.invalid_integration", extra=self.log_extra)
-            if self.integration and self.integration.status is not ObjectStatus.ACTIVE:
-                metrics.incr("hybrid_cloud.integration_proxy.failure.invalid_integration")
-            return False
+        self.organization_integration = org_integration
 
-        # Get the integration client
-        installation = self.integration.get_installation(
-            organization_id=self.org_integration.organization_id
+    def _validate_and_set_integration_installation(self) -> None:
+        """
+        Checks that the resolved organization integration points at an active integration, then
+        instantiates that integration's installation. Both are set on the validator.
+        """
+        org_integration = self.organization_integration
+        if org_integration is None:
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_ORG_INTEGRATION,
+                integration_context={
+                    **self._get_integration_context(),
+                },
+            )
+
+        integration = org_integration.integration
+        self.integration = integration
+        if not integration or integration.status is not ObjectStatus.ACTIVE:
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_INTEGRATION,
+                integration_context={
+                    **self._get_integration_context(),
+                },
+            )
+
+        self.integration_installation = integration.get_installation(
+            organization_id=org_integration.organization_id
         )
 
-        # Get the client, some integrations use a keyring approach so
-        # we need to pass in the keyid
-        keyid = request.headers.get(PROXY_KEYID_HEADER)
+    def _validate_and_set_client(self) -> None:
+        """
+        Acquires the API client from the installation and sets it on the validator.
+        Raises an exception if the client is not valid.
+        """
+        installation = self.integration_installation
+        if installation is None:
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_CLIENT,
+                integration_context={
+                    **self._get_integration_context(),
+                },
+            )
+
+        # Some integrations use a keyring approach, so we need to pass in the keyid
+        keyid = self.request.headers.get(PROXY_KEYID_HEADER)
         if keyid:
-            self.client: IntegrationProxyClient = installation.get_keyring_client(keyid)
+            self.client = installation.get_keyring_client(keyid)
         else:
-            self.client: IntegrationProxyClient = installation.get_client()
-        client_class = self.client.__class__
+            self.client = installation.get_client()
 
-        self.log_extra["client_type"] = client_class.__name__
-        if not issubclass(client_class, IntegrationProxyClient):
-            logger.info("integration_proxy.invalid_client", extra=self.log_extra)
-            return False
+        if not isinstance(self.client, IntegrationProxyClient):
+            raise IntegrationProxyRequestValidationException(
+                failure_type=IntegrationProxyFailureMetricType.INVALID_CLIENT,
+                integration_context={
+                    **self._get_integration_context(),
+                },
+            )
 
-        return True
 
-    def _should_operate(self, request: HttpRequest) -> bool:
+@internal_control_silo_endpoint
+class InternalIntegrationProxyEndpoint(Endpoint):
+    content_negotiation_class = PassthroughContentNegotiation
+    publish_status = defaultdict(lambda: ApiPublishStatus.PRIVATE)
+    owner = ApiOwner.HYBRID_CLOUD
+    authentication_classes = ()
+    permission_classes = ()
+    log_extra: dict[str, Any]
+    provider: str
+    enforce_rate_limit = False
+    """
+    This endpoint is used to proxy requests from cell silos to the third-party
+    integration on behalf of credentials stored in the control silo.
+    """
+
+    _client: IntegrationProxyClient
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.log_extra = dict()
+        self.provider = UNKNOWN_PROVIDER
+
+    @property
+    def client(self) -> IntegrationProxyClient:
         """
-        Returns True if this endpoint should proxy the incoming integration request.
+        We need to use a property decorator and setter here to overwrite it for tests.
         """
-        is_correct_silo = SiloMode.get_current_mode() == SiloMode.CONTROL
-        if not is_correct_silo:
-            self.log_extra["silo_mode"] = SiloMode.get_current_mode().value
-            logger.info("integration_proxy.incorrect_silo_mode", extra=self.log_extra)
-            metrics.incr("hybrid_cloud.integration_proxy.failure.invalid_mode", sample_rate=1.0)
-            return False
+        return self._client
 
-        is_valid_sender = self._validate_sender(request=request)
-        if not is_valid_sender:
-            logger.info("integration_proxy.failure.invalid_sender", extra=self.log_extra)
-            metrics.incr("hybrid_cloud.integration_proxy.failure.invalid_sender", sample_rate=1.0)
-            return False
+    @client.setter
+    def client(self, client: IntegrationProxyClient) -> None:
+        self._client = client
 
-        is_valid_request = self._validate_request(request=request)
-        if not is_valid_request:
-            logger.info("integration_proxy.failure.invalid_request", extra=self.log_extra)
-            metrics.incr("hybrid_cloud.integration_proxy.failure.invalid_request", sample_rate=1.0)
-            return False
-        return True
+    def _add_metric(
+        self,
+        metric_name: str,
+        sample_rate: float | None = None,
+        tags: Tags | None = None,
+    ) -> None:
+        if sample_rate is None:
+            sample_rate = settings.SENTRY_METRICS_SAMPLE_RATE
 
-    def _call_third_party_api(self, request, full_url: str, headers) -> HttpResponse:
+        metrics.incr(
+            f"{METRIC_PREFIX}.{metric_name}",
+            sample_rate=sample_rate,
+            tags=tags,
+        )
+
+    def _add_failure_metric(
+        self,
+        failure_type: IntegrationProxyFailureMetricType,
+    ) -> None:
+        self._add_metric(
+            metric_name="proxy_failure",
+            sample_rate=1.0,
+            tags={"failure_type": failure_type.value, "provider": self.provider},
+        )
+
+    @traces.trace
+    def _call_third_party_api(
+        self, request: HttpRequest, full_url: str, headers: MutableMapping[str, str]
+    ) -> StreamingHttpResponse:
         prepared_request = Request(
-            method=request.method,
-            url=full_url,
-            headers=headers,
-            data=request.body,
+            method=request.method, url=full_url, headers=headers, data=request.body
         ).prepare()
-        # Third-party authentication headers will be added in client.authorize_request which runs
-        # in IntegrationProxyClient.finalize_request.
-        raw_response: Response = self.client.request(
+
+        # Honor the timeout the original caller forwarded so the downstream
+        # request can stay open as long as intended. Falls back to the client's
+        # default timeout when the header is absent or unparseable.
+        timeout = decode_proxy_timeout(request.headers.get(PROXY_TIMEOUT_HEADER))
+
+        resp = self.client.request(
             request.method,
             self.proxy_path,
             allow_text=True,
             prepared_request=prepared_request,
             raw_response=True,
-        )
-        clean_headers = clean_outbound_headers(raw_response.headers)
-        return HttpResponse(
-            content=raw_response.content,
-            status=raw_response.status_code,
-            reason=raw_response.reason,
-            headers=clean_headers,
+            stream=True,
+            timeout=timeout,
         )
 
-    def http_method_not_allowed(self, request):
+        def iter_response(response: Response) -> Generator[bytes]:
+            with response as r:
+                try:
+                    yield from r.iter_content(16 * 1024)
+                except (RequestException, ConnectionError, OSError) as e:
+                    # Django consumes this generator after the view has returned, so
+                    # handle_exception_with_details never sees these. Count them here or the
+                    # truncated response is invisible in proxy_failure.
+                    logger.warning(
+                        "integrations.proxy.stream_interrupted",
+                        extra={
+                            "error": str(e),
+                            "url": full_url,
+                            "exception_class": type(e).__name__,
+                        },
+                    )
+                    self._add_failure_metric(IntegrationProxyFailureMetricType.STREAM_INTERRUPTED)
+                    return
+
+        return StreamingHttpResponse(
+            iter_response(resp),
+            status=resp.status_code,
+            headers=clean_outbound_headers(resp.headers),
+            reason=resp.reason,
+        )
+
+    @traces.trace(attributes={"sentry.op": "integration_proxy.http_method_not_allowed"})
+    def http_method_not_allowed(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Any:
         """
         Catch-all workaround instead of explicitly setting handlers for each method (GET, POST, etc.)
         """
-        # Removes leading slashes as it can result in incorrect urls being generated
-        self.proxy_path = trim_leading_slashes(request.headers.get(PROXY_PATH, ""))
-        self.log_extra["method"] = request.method
-        self.log_extra["path"] = self.proxy_path
-        self.log_extra["host"] = request.headers.get("Host")
+        with IntegrationProxyEvent(
+            interaction_type=IntegrationProxyEventType.SHOULD_PROXY
+        ).capture() as lifecycle:
+            try:
+                validator = IntegrationProxyRequestValidator(request)
+            except IntegrationProxyRequestValidationException as e:
+                lifecycle.record_failure(
+                    failure_reason=e.failure_type.value, extra={**e.integration_context}
+                )
+                self.provider = e.integration_context["provider"]
+                self._add_failure_metric(
+                    failure_type=e.failure_type,
+                )
+                return HttpResponseBadRequest()
 
-        if not self._should_operate(request):
-            return HttpResponseBadRequest()
+            self.proxy_path = validator.proxy_path
+            self.client = validator.client
+            self.provider = validator.integration.provider
 
-        metrics.incr("hybrid_cloud.integration_proxy.initialize", sample_rate=1.0)
+            self._add_metric(
+                metric_name=IntegrationProxySuccessMetricType.INITIALIZE,
+                sample_rate=1.0,
+                tags={"provider": self.provider},
+            )
 
-        base_url = request.headers.get(PROXY_BASE_URL_HEADER)
-        base_url = base_url.rstrip("/")
+            base_url = request.headers.get(PROXY_BASE_URL_HEADER)
+            assert base_url is not None
+            base_url = base_url.rstrip("/")
 
-        full_url = urljoin(f"{base_url}/", self.proxy_path)
-        self.log_extra["full_url"] = full_url
-        headers = clean_outbound_headers(request.headers)
+            full_url = urljoin(f"{base_url}/", self.proxy_path)
 
-        response = self._call_third_party_api(request=request, full_url=full_url, headers=headers)
+            self.log_extra = {
+                "full_url": full_url,
+                "method": request.method,
+                "path": self.proxy_path,
+                "host": request.headers.get("Host"),
+                "integration_id": validator.integration.id,
+                "organization_id": validator.organization_integration.organization_id,
+                "provider": self.provider,
+            }
+            headers = clean_outbound_headers(request.headers)
 
-        metrics.incr(
-            "hybrid_cloud.integration_proxy.complete.response_code",
-            tags={"status": response.status_code},
+        with IntegrationProxyEvent(
+            interaction_type=IntegrationProxyEventType.PROXY_REQUEST
+        ).capture() as lifecycle:
+            org_integration = validator.organization_integration
+            if org_integration is not None:
+                lifecycle.add_extras(
+                    {
+                        "integration_id": org_integration.integration_id,
+                        "organization_id": org_integration.organization_id,
+                    }
+                )
+            integration = validator.integration
+            if integration is not None:
+                lifecycle.add_extras({"provider": integration.provider})
+
+            try:
+                response = self._call_third_party_api(
+                    request=request, full_url=full_url, headers=headers
+                )
+            except ApiInvalidRequestError as error:
+                lifecycle.record_halt(error)
+                raise
+
+        self._add_metric(
+            metric_name=IntegrationProxySuccessMetricType.COMPLETE_RESPONSE_CODE,
             sample_rate=1.0,
+            tags={"status": response.status_code, "provider": self.provider},
         )
         return response
 
@@ -230,14 +495,40 @@ class InternalIntegrationProxyEndpoint(Endpoint):
     ) -> DRFResponse:
         if isinstance(exc, IdentityNotValid):
             logger.warning("hybrid_cloud.integration_proxy.invalid_identity", extra=self.log_extra)
+            self._add_failure_metric(IntegrationProxyFailureMetricType.INVALID_IDENTITY)
             return self.respond(status=400)
         elif isinstance(exc, ApiHostError):
             logger.info(
                 "hybrid_cloud.integration_proxy.host_unreachable_error", extra=self.log_extra
             )
+            self._add_failure_metric(IntegrationProxyFailureMetricType.HOST_UNREACHABLE_ERROR)
             return self.respond(status=exc.code)
         elif isinstance(exc, ApiTimeoutError):
             logger.info("hybrid_cloud.integration_proxy.host_timeout_error", extra=self.log_extra)
+            self._add_failure_metric(IntegrationProxyFailureMetricType.HOST_TIMEOUT_ERROR)
+            return self.respond(status=exc.code)
+        elif isinstance(exc, ApiInvalidRequestError):
+            logger.info(
+                "hybrid_cloud.integration_proxy.api_invalid_request_error", extra=self.log_extra
+            )
+            self._add_failure_metric(IntegrationProxyFailureMetricType.API_INVALID_REQUEST_ERROR)
+            return self.respond(exc.json if exc.json is not None else exc.text, status=exc.code)
+        elif isinstance(exc, ApiUnauthorized):
+            logger.info("hybrid_cloud.integration_proxy.unauthorized_error", extra=self.log_extra)
+            self._add_failure_metric(IntegrationProxyFailureMetricType.UNAUTHORIZED_ERROR)
+            return self.respond(status=exc.code)
+        elif isinstance(exc, ApiRateLimitedError):
+            logger.info("hybrid_cloud.integration_proxy.rate_limited_error", extra=self.log_extra)
+            self._add_failure_metric(IntegrationProxyFailureMetricType.RATE_LIMITED_ERROR)
+            return self.respond(status=exc.code)
+        elif isinstance(exc, ApiForbiddenError):
+            logger.info("hybrid_cloud.integration_proxy.forbidden_error", extra=self.log_extra)
+            self._add_failure_metric(IntegrationProxyFailureMetricType.FORBIDDEN_ERROR)
             return self.respond(status=exc.code)
 
+        logger.warning(
+            "hybrid_cloud.integration_proxy.unknown_error",
+            extra={**self.log_extra, "exception_class": type(exc).__name__},
+        )
+        self._add_failure_metric(IntegrationProxyFailureMetricType.UNKNOWN_ERROR)
         return super().handle_exception_with_details(request, exc, handler_context, scope)

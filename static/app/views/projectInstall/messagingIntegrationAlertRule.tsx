@@ -1,24 +1,69 @@
 import {useMemo} from 'react';
 import styled from '@emotion/styled';
 
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import Input from 'sentry/components/input';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {
-  type IssueAlertNotificationProps,
-  providerDetails,
-} from 'sentry/views/projectInstall/issueAlertNotificationOptions';
+import {Select, type SelectValue} from '@sentry/scraps/select';
 
-export default function MessagingIntegrationAlertRule({
-  channel,
-  integration,
-  provider,
-  setChannel,
-  setIntegration,
-  setProvider,
-  providersToIntegrations,
-}: IssueAlertNotificationProps) {
+import {FormField} from 'sentry/components/forms/formField';
+import {t} from 'sentry/locale';
+import type {OrganizationIntegration} from 'sentry/types/integrations';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {
+  providerDetails,
+  type IntegrationChannel,
+  type IssueAlertNotificationProps,
+} from './messagingIntegrationTypes';
+import {useMessagingChannel} from './useMessagingChannel';
+
+/**
+ * Shared data + handlers for the messaging-integration alert rule. Owns the
+ * provider/integration option lists and change handlers; delegates channel
+ * loading, validation, and option shaping to `useMessagingChannel`.
+ *
+ * The classic inline layout (`MessagingIntegrationAlertRule`) and the SCM
+ * stacked layout (`ScmMessagingIntegrationAlertRule`) both call this hook so
+ * their controls build channels through one code path and can never drift.
+ */
+export function useMessagingIntegrationAlertRule(
+  {
+    channel,
+    integration,
+    provider,
+    setChannel,
+    setIntegration,
+    setProvider,
+    providersToIntegrations,
+  }: IssueAlertNotificationProps,
+  // For project creation, `variant` identifies the SCM or legacy experience.
+  // Other flows leave it undefined and do not emit these change events.
+  variant?: 'scm' | 'legacy'
+) {
+  const organization = useOrganization();
+
+  const {
+    channelOptions,
+    isChannelLoading,
+    isChannelsError,
+    channelsData,
+    channelError,
+    clearChannelValidation,
+    onChannelChange,
+    onCreateChannel,
+  } = useMessagingChannel({
+    channel,
+    integration,
+    provider,
+    setChannel,
+    onChannelSelected: variant
+      ? () =>
+          trackAnalytics('project_creation.notify_channel_changed', {
+            organization,
+            variant,
+          })
+      : undefined,
+  });
+
   const providerOptions = useMemo(
     () =>
       Object.keys(providersToIntegrations).map(p => ({
@@ -30,13 +75,131 @@ export default function MessagingIntegrationAlertRule({
   const integrationOptions = useMemo(
     () =>
       provider && providersToIntegrations[provider]
-        ? providersToIntegrations[provider]?.map(i => ({
-            value: i,
-            label: i.name,
-          }))
+        ? providersToIntegrations[provider]?.map(i => ({value: i, label: i.name}))
         : [],
     [providersToIntegrations, provider]
   );
+
+  return {
+    provider,
+    integration,
+    channel,
+    providerOptions,
+    integrationOptions,
+    channelOptions,
+    isChannelLoading,
+    isChannelsError,
+    channelsData,
+    channelError,
+    providerDisabled: Object.keys(providersToIntegrations).length === 1,
+    integrationDisabled: integrationOptions.length === 1,
+    onProviderChange: (option: SelectValue<string>) => {
+      setProvider(option.value);
+      setIntegration(providersToIntegrations[option.value]![0]);
+      setChannel(undefined);
+      clearChannelValidation();
+      if (variant) {
+        trackAnalytics('project_creation.notify_provider_changed', {
+          organization,
+          provider: option.value,
+          variant,
+        });
+      }
+    },
+    onIntegrationChange: (option: SelectValue<OrganizationIntegration>) => {
+      setIntegration(option.value);
+      setChannel(undefined);
+      clearChannelValidation();
+      if (variant) {
+        trackAnalytics('project_creation.notify_integration_changed', {
+          organization,
+          variant,
+        });
+      }
+    },
+    onChannelChange,
+    onCreateChannel,
+  };
+}
+
+type ChannelSelectProps = {
+  disabled: boolean;
+  isLoading: boolean;
+  onChange: (option: IntegrationChannel | null) => void;
+  onCreateOption: (value: string) => void;
+  options: IntegrationChannel[] | undefined;
+  provider: string;
+  value: IntegrationChannel | undefined;
+  autoFocus?: boolean;
+  className?: string;
+  /** Lets a visible `label` reference the select through `htmlFor`. */
+  inputId?: string;
+};
+
+/**
+ * The creatable channel picker, shared by both layouts. The Slack API returns
+ * at most 1000 channels, so it stays creatable to let users enter one that is
+ * not in the results.
+ *
+ * @public Consumed by the SCM layout in a downstream PR.
+ */
+export function ChannelSelect({
+  autoFocus,
+  className,
+  inputId,
+  provider,
+  options,
+  value,
+  isLoading,
+  disabled,
+  onChange,
+  onCreateOption,
+}: ChannelSelectProps) {
+  const selectedOption = value ?? null;
+  const optionsWithSelectedValue =
+    selectedOption && !options?.some(option => option.value === selectedOption.value)
+      ? [selectedOption, ...(options ?? [])]
+      : options;
+
+  return (
+    <Select
+      className={className}
+      id={inputId}
+      autoFocus={autoFocus}
+      aria-label={t('channel')}
+      placeholder={providerDetails[provider as keyof typeof providerDetails]?.placeholder}
+      searchable
+      options={optionsWithSelectedValue ?? []}
+      isLoading={isLoading}
+      disabled={disabled}
+      value={value?.value ?? null}
+      onChange={onChange}
+      onCreateOption={onCreateOption}
+      clearable
+      creatable
+      formatCreateLabel={(inputValue: string) => inputValue}
+      showCreateOptionIcon={false}
+    />
+  );
+}
+
+export function MessagingIntegrationAlertRule(props: IssueAlertNotificationProps) {
+  const {
+    provider,
+    integration,
+    channel,
+    providerOptions,
+    integrationOptions,
+    channelOptions,
+    isChannelLoading,
+    channelError,
+    providerDisabled,
+    integrationDisabled,
+    onProviderChange,
+    onIntegrationChange,
+    onChannelChange,
+    onCreateChannel,
+  } = useMessagingIntegrationAlertRule(props, 'legacy');
 
   if (!provider) {
     return null;
@@ -48,37 +211,35 @@ export default function MessagingIntegrationAlertRule({
         providerName: (
           <InlineSelectControl
             aria-label={t('provider')}
-            disabled={Object.keys(providersToIntegrations).length === 1}
+            disabled={providerDisabled}
             value={provider}
             options={providerOptions}
-            onChange={(p: any) => {
-              setProvider(p.value);
-              setIntegration(providersToIntegrations[p.value]![0]);
-              setChannel('');
-            }}
+            onChange={onProviderChange}
           />
         ),
         integrationName: (
           <InlineSelectControl
             aria-label={t('integration')}
-            disabled={integrationOptions.length === 1}
-            value={integration}
+            disabled={integrationDisabled}
+            value={integration ?? null}
             options={integrationOptions}
-            onChange={(i: any) => setIntegration(i.value)}
+            onChange={onIntegrationChange}
           />
         ),
         target: (
-          <InlineInput
-            aria-label={t('channel')}
-            type="text"
-            value={channel || ''}
-            placeholder={
-              providerDetails[provider as keyof typeof providerDetails]?.placeholder
-            }
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-              setChannel(e.target.value)
-            }
-          />
+          <ChannelField name="channel" error={channelError} inline={false}>
+            {() => (
+              <InlineChannelSelect
+                provider={provider}
+                options={channelOptions}
+                value={channel}
+                isLoading={isChannelLoading}
+                disabled={!integration}
+                onChange={onChannelChange}
+                onCreateOption={onCreateChannel}
+              />
+            )}
+          </ChannelField>
         ),
       })}
     </Rule>
@@ -86,19 +247,25 @@ export default function MessagingIntegrationAlertRule({
 }
 
 const Rule = styled('div')`
-  padding: ${space(1)};
-  background-color: ${p => p.theme.backgroundSecondary};
-  border-radius: ${p => p.theme.borderRadius};
+  padding: ${p => p.theme.space.md};
+  background-color: ${p => p.theme.tokens.background.secondary};
+  border-radius: ${p => p.theme.radius.md};
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
 `;
 
-const InlineSelectControl = styled(SelectControl)`
+const InlineSelectControl = styled(Select)`
   width: 180px;
+` as typeof Select;
+
+// Preserves the classic inline channel-select width.
+const InlineChannelSelect = styled(ChannelSelect)`
+  min-width: 220px;
 `;
 
-const InlineInput = styled(Input)`
-  width: auto;
-  min-height: 28px;
+/** @public Consumed by the SCM layout in a downstream PR. */
+export const ChannelField = styled(FormField)`
+  padding: 0;
 `;

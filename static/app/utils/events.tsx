@@ -1,8 +1,9 @@
 import * as Sentry from '@sentry/react';
 
 import {SymbolicatorStatus} from 'sentry/components/events/interfaces/types';
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {
+  EntryBreadcrumbs,
   EntryException,
   EntryRequest,
   EntryThreads,
@@ -12,26 +13,26 @@ import type {
   Thread,
 } from 'sentry/types/event';
 import {EntryType, EventOrGroupType} from 'sentry/types/event';
-import type {BaseGroup, Group, GroupTombstoneHelper} from 'sentry/types/group';
+import type {
+  BaseGroup,
+  Group,
+  GroupTombstoneHelper,
+  SimpleGroup,
+} from 'sentry/types/group';
 import {GroupActivityType, IssueCategory, IssueType} from 'sentry/types/group';
-import {defined} from 'sentry/utils';
-import type {BaseEventAnalyticsParams} from 'sentry/utils/analytics/workflowAnalyticsEvents';
-import {uniq} from 'sentry/utils/array/uniq';
-import {
-  getExceptionGroupHeight,
-  getExceptionGroupWidth,
-} from 'sentry/utils/eventExceptionGroup';
-import getDaysSinceDate, {getDaysSinceDatePrecise} from 'sentry/utils/getDaysSinceDate';
-import {isMobilePlatform, isNativePlatform} from 'sentry/utils/platform';
-import {getReplayIdFromEvent} from 'sentry/utils/replays/getReplayIdFromEvent';
+
+import type {BaseEventAnalyticsParams} from './analytics/workflowAnalyticsEvents';
+import {uniq} from './array/uniq';
+import {getReplayIdFromEvent} from './replays/getReplayIdFromEvent';
+import {defined} from './defined';
+import {getExceptionGroupHeight, getExceptionGroupWidth} from './eventExceptionGroup';
+import {getDaysSinceDate, getDaysSinceDatePrecise} from './getDaysSinceDate';
+import {isMobilePlatform} from './platform';
 
 const EVENT_TYPES_WITH_LOG_LEVEL = new Set([
   EventOrGroupType.ERROR,
   EventOrGroupType.CSP,
-  EventOrGroupType.EXPECTCT,
   EventOrGroupType.DEFAULT,
-  EventOrGroupType.EXPECTSTAPLE,
-  EventOrGroupType.HPKP,
   EventOrGroupType.NEL,
 ]);
 
@@ -39,8 +40,8 @@ export function eventTypeHasLogLevel(type: EventOrGroupType) {
   return EVENT_TYPES_WITH_LOG_LEVEL.has(type);
 }
 
-export function isTombstone(
-  maybe: BaseGroup | Event | GroupTombstoneHelper
+function isTombstone(
+  maybe: BaseGroup | Event | GroupTombstoneHelper | SimpleGroup
 ): maybe is GroupTombstoneHelper {
   return 'isTombstone' in maybe && maybe.isTombstone;
 }
@@ -49,7 +50,7 @@ export function isTombstone(
  * Extract the display message from an event.
  */
 export function getMessage(
-  event: Event | BaseGroup | GroupTombstoneHelper
+  event: Event | BaseGroup | GroupTombstoneHelper | SimpleGroup
 ): string | undefined {
   if (isTombstone(event)) {
     return event.culprit || '';
@@ -63,10 +64,6 @@ export function getMessage(
       return metadata.value;
     case EventOrGroupType.CSP:
       return metadata.message;
-    case EventOrGroupType.EXPECTCT:
-    case EventOrGroupType.EXPECTSTAPLE:
-    case EventOrGroupType.HPKP:
-      return '';
     case EventOrGroupType.GENERIC:
       return metadata.value;
     default:
@@ -74,37 +71,23 @@ export function getMessage(
   }
 }
 
-/**
- * Get the location from an event.
- */
-export function getLocation(event: Event | BaseGroup | GroupTombstoneHelper) {
-  if (isTombstone(event)) {
-    return undefined;
-  }
-
-  if (event.type === EventOrGroupType.ERROR && isNativePlatform(event.platform)) {
-    return event.metadata.filename || undefined;
-  }
-
-  return undefined;
-}
-
-export function getTitle(event: Event | BaseGroup | GroupTombstoneHelper) {
+export function getTitle(event: Event | BaseGroup | GroupTombstoneHelper | SimpleGroup) {
   const {metadata, type, culprit, title} = event;
   const customTitle = metadata?.title;
 
   switch (type) {
     case EventOrGroupType.ERROR: {
       if (customTitle && customTitle !== '<unlabeled event>') {
-        return {
-          title: customTitle,
-          subtitle: culprit,
-        };
+        return {title: customTitle, subtitle: culprit};
       }
 
       return {
         subtitle: culprit,
-        title: metadata.type || metadata.function || '<unknown>',
+        // A synthetic exception's type is a platform label, so the crash location identifies
+        // the issue better. Mirrors `ErrorEvent.compute_title` on the server.
+        title: metadata.synthetic
+          ? metadata.function || metadata.type || '<unknown>'
+          : metadata.type || metadata.function || '<unknown>',
       };
     }
     case EventOrGroupType.CSP:
@@ -113,34 +96,15 @@ export function getTitle(event: Event | BaseGroup | GroupTombstoneHelper) {
         title: customTitle ?? metadata.directive ?? '',
         subtitle: metadata.uri ?? '',
       };
-    case EventOrGroupType.EXPECTCT:
-    case EventOrGroupType.EXPECTSTAPLE:
-    case EventOrGroupType.HPKP:
-      // Due to a regression some reports did not have message persisted
-      // (https://github.com/getsentry/sentry/pull/19794) so we need to fall
-      // back to the computed title for these.
-      return {
-        title: customTitle ?? (metadata.message || title),
-        subtitle: metadata.origin ?? '',
-      };
     case EventOrGroupType.DEFAULT:
-      return {
-        title: customTitle ?? title,
-        subtitle: '',
-      };
+      return {title: customTitle ?? title, subtitle: ''};
     case EventOrGroupType.TRANSACTION:
     case EventOrGroupType.GENERIC: {
       const isIssue = !isTombstone(event) && defined(event.issueCategory);
-      return {
-        title: customTitle ?? title,
-        subtitle: isIssue ? culprit : '',
-      };
+      return {title: customTitle ?? title, subtitle: isIssue ? culprit : ''};
     }
     default:
-      return {
-        title: customTitle ?? title,
-        subtitle: '',
-      };
+      return {title: customTitle ?? title, subtitle: ''};
   }
 }
 
@@ -173,7 +137,7 @@ function hasProfile(event: Event) {
  * Function to determine if an event has source maps
  * by ensuring that every inApp frame has a valid sourcemap
  */
-export function eventHasSourceMaps(event: Event) {
+function eventHasSourceMaps(event: Event) {
   const inAppFrames = getExceptionFrames(event, true);
 
   // the map field tells us if it's sourcemapped
@@ -185,7 +149,7 @@ export function eventHasSourceMaps(event: Event) {
  * goes through symbolicator and has in-app frames, it looks for at least one in-app frame
  * to be successfully symbolicated. Otherwise falls back to checking for `rawStacktrace` field presence.
  */
-export function eventIsSymbolicated(event: Event) {
+function eventIsSymbolicated(event: Event) {
   const frames = getAllFrames(event, false);
   const fromSymbolicator = frames.some(frame => defined(frame.symbolicatorStatus));
 
@@ -221,7 +185,7 @@ export function eventIsSymbolicated(event: Event) {
 /**
  * Function to determine if an event has source context
  */
-export function eventHasSourceContext(event: Event) {
+function eventHasSourceContext(event: Event) {
   const frames = getAllFrames(event, false);
 
   return frames.some(frame => defined(frame.context) && !!frame.context.length);
@@ -230,7 +194,7 @@ export function eventHasSourceContext(event: Event) {
 /**
  * Function to determine if an event has local variables
  */
-export function eventHasLocalVariables(event: Event) {
+function eventHasLocalVariables(event: Event) {
   const frames = getAllFrames(event, false);
 
   return frames.some(frame => defined(frame.vars));
@@ -239,7 +203,7 @@ export function eventHasLocalVariables(event: Event) {
 /**
  * Function to get status about how many frames have source maps
  */
-export function getFrameBreakdownOfSourcemaps(event?: Event | null) {
+function getFrameBreakdownOfSourcemaps(event?: Event | null) {
   if (!event) {
     // return undefined if there is no event
     return {};
@@ -271,7 +235,7 @@ function getExceptionFrames(event: Event, inAppOnly: boolean) {
 /**
  * Returns all entries of type 'exception' of this event
  */
-export function getExceptionEntries(event: Event) {
+function getExceptionEntries(event: Event) {
   return (event.entries?.filter(entry => entry.type === EntryType.EXCEPTION) ||
     []) as EntryException[];
 }
@@ -280,8 +244,8 @@ export function getExceptionEntries(event: Event) {
  * Returns all stack frames of type 'exception' or 'threads' of this event
  */
 function getAllFrames(event: Event, inAppOnly: boolean): Frame[] {
-  const exceptions: EntryException[] | EntryThreads[] = getEntriesWithFrames(event);
-  const frames: Frame[] = exceptions
+  const exceptions = getEntriesWithFrames(event);
+  const frames = exceptions
     // @ts-expect-error TS(2322): Type 'Thread[] | ExceptionValue[]' is not assignab... Remove this comment to see the full error message
     .flatMap(withStacktrace => withStacktrace.data.values ?? [])
     .flatMap(
@@ -346,14 +310,14 @@ function getNumberOfThreadsWithNames(event: Event) {
   return Math.max(...threadLengths);
 }
 
-export function eventHasExceptionGroup(event: Event) {
+function eventHasExceptionGroup(event: Event) {
   const exceptionEntries = getExceptionEntries(event);
   return exceptionEntries.some(entry =>
     entry.data.values?.some(({mechanism}) => mechanism?.is_exception_group)
   );
 }
 
-export function eventExceptionGroupHeight(event: Event) {
+function eventExceptionGroupHeight(event: Event) {
   try {
     const exceptionEntry = getExceptionEntries(event)[0];
 
@@ -368,7 +332,7 @@ export function eventExceptionGroupHeight(event: Event) {
   }
 }
 
-export function eventExceptionGroupWidth(event: Event) {
+function eventExceptionGroupWidth(event: Event) {
   try {
     const exceptionEntry = getExceptionEntries(event)[0];
 
@@ -383,7 +347,14 @@ export function eventExceptionGroupWidth(event: Event) {
   }
 }
 
-export function eventHasGraphQlRequest(event: Event) {
+function getNumberOfBreadcrumbs(event: Event): number {
+  const breadcrumbsEntry = event.entries?.find(
+    (entry): entry is EntryBreadcrumbs => entry.type === EntryType.BREADCRUMBS
+  );
+  return breadcrumbsEntry?.data?.values?.length ?? 0;
+}
+
+function eventHasGraphQlRequest(event: Event) {
   const requestEntry = event.entries?.find(entry => entry.type === EntryType.REQUEST) as
     | EntryRequest
     | undefined;
@@ -416,6 +387,7 @@ export function getAnalyticsDataForEvent(event?: Event | null): BaseEventAnalyti
     event_id: event?.eventID || '-1',
     num_commits: event?.release?.commitCount || 0,
     num_event_tags: event?.tags?.length ?? 0,
+    num_breadcrumbs: event ? getNumberOfBreadcrumbs(event) : 0,
     num_stack_frames: event ? getNumberOfStackFrames(event) : 0,
     num_in_app_stack_frames: event ? getNumberOfInAppStackFrames(event) : 0,
     num_threads_with_names: event ? getNumberOfThreadsWithNames(event) : 0,

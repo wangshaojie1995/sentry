@@ -1,13 +1,11 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import JSXNode from 'sentry/components/stories/jsxNode';
-import SizingWindow from 'sentry/components/stories/sizingWindow';
-import StructuredEventData from 'sentry/components/structuredEventData';
-import storyBook from 'sentry/stories/storyBook';
-import {space} from 'sentry/styles/space';
-import type {SyntaxHighlightLine} from 'sentry/utils/usePrismTokens';
-import {usePrismTokens} from 'sentry/utils/usePrismTokens';
+import {StructuredEventData} from 'sentry/components/structuredEventData';
+import * as Storybook from 'sentry/stories';
+
+import type {SyntaxHighlightLine} from './usePrismTokens';
+import {usePrismTokens} from './usePrismTokens';
 
 const JS_CODE = `function foo() {
   // Returns 'bar'
@@ -49,7 +47,7 @@ function TestComponent({
   );
 }
 
-export default storyBook('usePrismTokens', story => {
+export default Storybook.story('usePrismTokens', story => {
   story('Default', () => {
     const lines = usePrismTokens({code: JS_CODE, language: 'js'});
 
@@ -76,12 +74,7 @@ export default storyBook('usePrismTokens', story => {
           <tr>
             <th>Output</th>
             <td>
-              <StructuredEventData
-                data={lines}
-                forceDefaultExpand
-                maxDefaultDepth={2}
-                config={config}
-              />
+              <StructuredEventData data={lines} forceDefaultExpand config={config} />
             </td>
           </tr>
         </table>
@@ -98,12 +91,12 @@ export default storyBook('usePrismTokens', story => {
           The <code>usePrismTokens</code> hook is meant to be used for code blocks which
           require custom UI or behavior, such as customizing line numbers of highlighting
           parts of the code. If this is not required, use the{' '}
-          <JSXNode name="CodeSnippet" /> component or{' '}
+          <Storybook.JSXNode name="CodeSnippet" /> component or{' '}
           <code>Prism.highlightElement()</code>.
         </p>
-        <SizingWindow display="block">
+        <Storybook.SizingWindow display="block">
           <TestComponent languange="js" lines={lines} />
-        </SizingWindow>
+        </Storybook.SizingWindow>
       </Fragment>
     );
   });
@@ -119,14 +112,14 @@ const Wrapper = styled('div')`
 const Line = styled('div')`
   display: grid;
   grid-template-columns: 58px 1fr;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   height: 22px;
   line-height: 22px;
-  background-color: ${p => p.theme.background};
+  background-color: ${p => p.theme.tokens.background.primary};
 `;
 
 const LineNumber = styled('div')`
-  background: ${p => p.theme.purple400};
-  color: ${p => p.theme.white};
-  padding: 0 ${space(1)};
+  background: ${p => p.theme.tokens.background.accent.vibrant};
+  color: ${p => p.theme.tokens.content.onVibrant.light};
+  padding: 0 ${p => p.theme.space.md};
 `;

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from django.db import models
 from django.db.models.query import QuerySet
@@ -13,7 +13,7 @@ from sentry.db.models import (
     BoundedPositiveIntegerField,
     FlexibleForeignKey,
     Model,
-    region_silo_model,
+    cell_silo_model,
     sane_repr,
 )
 from sentry.db.models.manager.base import BaseManager
@@ -33,13 +33,14 @@ class CommitManager(BaseManager["Commit"]):
         )
 
 
-@region_silo_model
+@cell_silo_model
 class Commit(Model):
     __relocation_scope__ = RelocationScope.Excluded
 
     organization_id = BoundedBigIntegerField(db_index=True)
     repository_id = BoundedPositiveIntegerField()
-    key = models.CharField(max_length=64, db_index=True)
+    new_repository_id = BoundedBigIntegerField()
+    key = models.CharField(max_length=64)
     date_added = models.DateTimeField(default=timezone.now)
     # all commit metadata must be optional, as it may not be available
     # when the initial commit object is referenced (and thus created)
@@ -52,22 +53,34 @@ class Commit(Model):
         app_label = "sentry"
         db_table = "sentry_commit"
         indexes = (
+            models.Index(fields=("new_repository_id", "date_added")),
             models.Index(fields=("repository_id", "date_added")),
             models.Index(fields=("author", "date_added")),
             models.Index(fields=("organization_id", "date_added")),
+            models.Index(fields=("date_added", "id")),
         )
-        unique_together = (("repository_id", "key"),)
+        unique_together = (
+            ("repository_id", "key"),
+            ("new_repository_id", "key"),
+        )
 
     __repr__ = sane_repr("organization_id", "repository_id", "key")
 
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.new_repository_id = self.repository_id
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None and "repository_id" in update_fields:
+            kwargs["update_fields"] = {*update_fields, "new_repository_id"}
+        super().save(*args, **kwargs)
+
     @cached_property
-    def title(self):
+    def title(self) -> str:
         if not self.message:
             return ""
         return self.message.splitlines()[0]
 
     @cached_property
-    def short_id(self):
+    def short_id(self) -> str:
         if len(self.key) == 40:
             return self.key[:7]
         return self.key

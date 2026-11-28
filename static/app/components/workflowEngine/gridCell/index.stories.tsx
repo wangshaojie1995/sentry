@@ -1,130 +1,59 @@
 import {Fragment} from 'react';
 
-import type {GridColumnOrder} from 'sentry/components/gridEditable';
-import GridEditable from 'sentry/components/gridEditable';
-import {
-  type Action,
-  ActionCell,
-} from 'sentry/components/workflowEngine/gridCell/actionCell';
-import {
-  ConnectionCell,
-  type ConnectionCellProps,
-} from 'sentry/components/workflowEngine/gridCell/connectionCell';
-import {NumberCell} from 'sentry/components/workflowEngine/gridCell/numberCell';
-import {TimeAgoCell} from 'sentry/components/workflowEngine/gridCell/timeAgoCell';
-import {
-  TitleCell,
-  type TitleCellProps,
-} from 'sentry/components/workflowEngine/gridCell/titleCell';
-import {tn} from 'sentry/locale';
-import storyBook from 'sentry/stories/storyBook';
+import {DataGrid, type GridColumnOrder} from 'sentry/components/tables/dataGrid';
+import * as Storybook from 'sentry/stories';
+import {ActionType} from 'sentry/types/workflowEngine/actions';
+
+import {ActionCell} from './actionCell';
+import {TimeAgoCell} from './timeAgoCell';
+import {TitleCell, type TitleCellProps} from './titleCell';
 
 type ExampleAutomation = {
-  action: Action[];
-  linkedItems: ConnectionCellProps;
+  actions: ActionType[];
+  creator: string | null;
+  linkedItems: {
+    ids: string[];
+    type: 'detector' | 'workflow';
+    className?: string;
+    disabled?: boolean;
+  };
   openIssues: number;
   timeAgo: Date | null;
   title: TitleCellProps;
 };
 
-export default storyBook('Grid Cell Components', story => {
+export default Storybook.story('Grid Cell Components', story => {
   const data: ExampleAutomation[] = [
     {
-      title: {
-        name: 'Slack suggested assignees',
-        project: {slug: 'sentry', platform: 'python'},
-        link: '/monitors/1',
-      },
-      action: ['slack'],
+      title: {name: 'Slack suggested assignees', link: '/issues/monitors/1'},
+      actions: [ActionType.SLACK],
       timeAgo: new Date(),
-      linkedItems: {
-        items: [
-          {
-            name: 'my monitor',
-            project: {slug: 'ngrok-luver', platform: 'ruby'},
-            link: 'monitors/abc123',
-          },
-        ],
-        renderText: count => tn('%s monitor', '%s monitors', count),
-      },
+      linkedItems: {ids: ['abc123'], type: 'workflow'},
       openIssues: 3,
+      creator: '1',
     },
     {
-      title: {
-        name: 'Send Discord notification',
-        project: {
-          slug: 'javascript',
-          platform: 'javascript',
-        },
-        details: ['transaction.duration', '2s warn, 2.5s critical threshold'],
-        link: '/monitors/2',
-      },
-      action: ['discord'],
+      title: {name: 'Send Discord notification', link: '/issues/monitors/2'},
+      actions: [ActionType.DISCORD],
       timeAgo: new Date(Date.now() - 2 * 60 * 60 * 1000),
-      linkedItems: {
-        items: [
-          {
-            name: '/endpoint',
-            project: {slug: 'javascript', platform: 'javascript'},
-            description: 'transaction.duration',
-            link: 'monitors/def456',
-          },
-          {
-            name: '/checkout',
-            project: {slug: 'javascript', platform: 'javascript'},
-            description: 'transaction.duration',
-            link: 'monitors/ghi789',
-          },
-        ],
-        renderText: count => tn('%s monitor', '%s monitors', count),
-      },
+      linkedItems: {ids: ['abc123', 'def456', 'ghi789'], type: 'detector'},
       openIssues: 1,
+      creator: '1',
     },
     {
-      title: {
-        name: 'Email suggested assignees',
-        project: {slug: 'javascript', platform: 'javascript'},
-        details: ['Every hour'],
-        link: '/monitors/3',
-      },
-      action: ['email'],
+      title: {name: 'Email suggested assignees', link: '/issues/monitors/3'},
+      actions: [ActionType.EMAIL],
       timeAgo: new Date(Date.now() - 25 * 60 * 60 * 1000),
-      linkedItems: {
-        items: [
-          {
-            name: 'test automation',
-            project: {slug: 'bruh', platform: 'android'},
-            description: 'transaction.duration',
-            link: 'automations/jkl012',
-          },
-          {
-            name: 'test python automation',
-            project: {slug: 'bruh.py', platform: 'python'},
-            link: 'automations/mno345',
-          },
-          {
-            name: 'test swift automation',
-            project: {slug: 'bruh.swift', platform: 'swift'},
-            link: 'automations/pqr678',
-          },
-        ],
-        renderText: count => tn('%s automation', '%s automations', count),
-      },
+      linkedItems: {ids: ['abc123', 'def456'], type: 'workflow'},
+      creator: 'sentry',
       openIssues: 0,
     },
     {
-      title: {
-        name: 'Send notification',
-        project: {slug: 'android', platform: 'android'},
-        link: '/monitors/4',
-        disabled: true,
-      },
-      action: ['slack', 'discord', 'email'],
+      title: {name: 'Send notification', link: '/issues/monitors/4', disabled: true},
+      actions: [ActionType.SLACK, ActionType.DISCORD, ActionType.EMAIL],
+      creator: 'sentry',
       timeAgo: null,
-      linkedItems: {
-        items: [],
-        renderText: count => tn('%s automation', '%s automations', count),
-      },
+      linkedItems: {ids: [], type: 'detector'},
       openIssues: 0,
     },
   ];
@@ -134,15 +63,19 @@ export default storyBook('Grid Cell Components', story => {
   ];
 
   const actionTable: Array<GridColumnOrder<keyof ExampleAutomation>> = [
-    {key: 'action', name: 'Action', width: 200},
+    {key: 'actions', name: 'Actions', width: 200},
   ];
 
   const timeAgoTable: Array<GridColumnOrder<keyof ExampleAutomation>> = [
     {key: 'timeAgo', name: 'Last Triggered', width: 200},
   ];
 
+  const userTable: Array<GridColumnOrder<keyof ExampleAutomation>> = [
+    {key: 'creator', name: 'User', width: 150},
+  ];
+
   const linkedGroupsTable: Array<GridColumnOrder<keyof ExampleAutomation>> = [
-    {key: 'linkedItems', name: 'Connected Monitors/Automations', width: 200},
+    {key: 'linkedItems', name: 'Connected Monitors/Alerts', width: 200},
   ];
 
   const openIssuesTable: Array<GridColumnOrder<keyof ExampleAutomation>> = [
@@ -161,24 +94,13 @@ export default storyBook('Grid Cell Components', story => {
           <TitleCell
             link={dataRow.title.link}
             name={dataRow.title.name}
-            project={dataRow.title.project}
-            details={dataRow.title.details}
             disabled={dataRow.title.disabled}
           />
         );
-      case 'action':
-        return <ActionCell actions={dataRow.action} />;
+      case 'actions':
+        return <ActionCell actions={dataRow.actions} />;
       case 'timeAgo':
         return <TimeAgoCell date={dataRow.timeAgo ?? undefined} />;
-      case 'linkedItems':
-        return (
-          <ConnectionCell
-            items={dataRow.linkedItems.items}
-            renderText={dataRow.linkedItems.renderText}
-          />
-        );
-      case 'openIssues':
-        return <NumberCell number={dataRow.openIssues} />;
       default:
         return null;
     }
@@ -186,70 +108,60 @@ export default storyBook('Grid Cell Components', story => {
 
   story('TitleCell', () => (
     <Fragment>
-      <GridEditable
+      <DataGrid
         data={data}
         columnOrder={TitleTable}
-        columnSortBy={[]}
-        grid={{
-          renderHeadCell,
-          renderBodyCell,
-        }}
+        grid={{renderHeadCell, renderBodyCell}}
       />
     </Fragment>
   ));
 
   story('ActionCell', () => (
     <Fragment>
-      <GridEditable
+      <DataGrid
         data={data}
         columnOrder={actionTable}
-        columnSortBy={[]}
-        grid={{
-          renderHeadCell,
-          renderBodyCell,
-        }}
+        grid={{renderHeadCell, renderBodyCell}}
       />
     </Fragment>
   ));
 
   story('TimeAgoCell', () => (
     <Fragment>
-      <GridEditable
+      <DataGrid
         data={data}
         columnOrder={timeAgoTable}
-        columnSortBy={[]}
-        grid={{
-          renderHeadCell,
-          renderBodyCell,
-        }}
+        grid={{renderHeadCell, renderBodyCell}}
       />
     </Fragment>
   ));
 
   story('ConnectionCell', () => (
     <Fragment>
-      <GridEditable
+      <DataGrid
         data={data}
         columnOrder={linkedGroupsTable}
-        columnSortBy={[]}
-        grid={{
-          renderHeadCell,
-          renderBodyCell,
-        }}
+        grid={{renderHeadCell, renderBodyCell}}
       />
     </Fragment>
   ));
 
   story('NumberCell', () => (
     <Fragment>
-      <GridEditable
+      <DataGrid
         data={data}
         columnOrder={openIssuesTable}
-        columnSortBy={[]}
-        grid={{
-          renderHeadCell,
-          renderBodyCell,
-        }}
+        grid={{renderHeadCell, renderBodyCell}}
+      />
+    </Fragment>
+  ));
+
+  story('UserCell', () => (
+    <Fragment>
+      <DataGrid
+        data={data}
+        columnOrder={userTable}
+        grid={{renderHeadCell, renderBodyCell}}
       />
     </Fragment>
   ));

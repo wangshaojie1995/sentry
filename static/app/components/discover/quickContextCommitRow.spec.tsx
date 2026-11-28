@@ -53,15 +53,14 @@ describe('Quick Context Commit Row', () => {
       pullRequest: {
         id: '9',
         title: 'cool pr',
+        message: null,
+        dateCreated: '2022-10-07T19:35:27.370422Z',
         externalUrl: 'https://github.com/getsentry/sentry/pull/1',
         repository: {
           id: '14',
           name: 'example',
           url: '',
-          provider: {
-            id: 'unknown',
-            name: 'Unknown Provider',
-          },
+          provider: {id: 'unknown', name: 'Unknown Provider'},
           status: RepositoryStatus.ACTIVE,
           dateCreated: '2022-10-07T19:35:27.370422Z',
           integrationId: '14',

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from drf_spectacular.utils import extend_schema
 from rest_framework.exceptions import ParseError
@@ -22,78 +23,84 @@ from snuba_sdk import (
 )
 from snuba_sdk import Request as SnubaRequest
 
-from sentry import features
-from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
-from sentry.api.bases.organization import NoProjects, OrganizationEndpoint
-from sentry.api.event_search import ParenExpression, SearchFilter, parse_search_query
+from sentry.api.base import cell_silo_endpoint
+from sentry.api.bases.organization import NoProjects
+from sentry.api.event_search import QueryToken, parse_search_query
 from sentry.api.paginator import GenericOffsetPaginator
+from sentry.api.utils import handle_query_errors
 from sentry.apidocs.constants import RESPONSE_BAD_REQUEST, RESPONSE_FORBIDDEN
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.apidocs.examples.replay_examples import ReplayExamples
 from sentry.apidocs.parameters import CursorQueryParam, GlobalParams, VisibilityParams
 from sentry.apidocs.utils import inline_sentry_response_serializer
 from sentry.exceptions import InvalidSearchQuery
 from sentry.models.organization import Organization
+from sentry.replays.endpoints.organization_replay_endpoint import (
+    OrganizationReplayEndpoint,
+)
 from sentry.replays.lib.new_query.conditions import IntegerScalar
 from sentry.replays.lib.new_query.fields import FieldProtocol, IntegerColumnField
 from sentry.replays.lib.new_query.parsers import parse_int
 from sentry.replays.query import make_pagination_values
-from sentry.replays.usecases.errors import handled_snuba_exceptions
-from sentry.replays.usecases.query import Paginators, handle_ordering, handle_search_filters
+from sentry.replays.usecases.query import (
+    Paginators,
+    handle_ordering,
+    handle_search_filters,
+)
 from sentry.replays.validators import ReplaySelectorValidator
 from sentry.utils.snuba import raw_snql_query
 
 ElementResponseType = TypedDict(
     "ElementResponseType",
     {
-        "alt": str,
-        "aria_label": str,
-        "class": list[str],
-        "component_name": str,
-        "id": str,
-        "role": str,
-        "tag": str,
-        "testid": str,
-        "title": str,
+        "alt": Annotated[str, ApiDescription("`alt` attribute of the element")],
+        "aria_label": Annotated[str, ApiDescription("`aria-label` attribute of the element")],
+        "class": Annotated[list[str], ApiDescription("CSS classes of the element")],
+        "component_name": Annotated[
+            str, ApiDescription("`data-sentry-component` attribute of the element")
+        ],
+        "id": Annotated[str, ApiDescription("`id` attribute of the element")],
+        "role": Annotated[str, ApiDescription("`role` attribute of the element")],
+        "tag": Annotated[str, ApiDescription("HTML tag of the element")],
+        "testid": Annotated[str, ApiDescription("`data-testid` attribute of the element")],
+        "title": Annotated[str, ApiDescription("`title` attribute of the element")],
     },
 )
 
 
 class ReplaySelectorResponseData(TypedDict, total=False):
-    count_dead_clicks: int
-    count_rage_clicks: int
-    dom_element: str
-    element: ElementResponseType
-    project_id: str
+    count_dead_clicks: Annotated[int, ApiDescription("Number of dead clicks on the element")]
+    count_rage_clicks: Annotated[int, ApiDescription("Number of rage clicks on the element")]
+    dom_element: Annotated[
+        str, ApiDescription("CSS selector of the element, built from its tag, ID and classes")
+    ]
+    element: Annotated[ElementResponseType, ApiDescription("Attributes of the clicked element")]
+    project_id: Annotated[str, ApiDescription("ID of the project the clicks were recorded in")]
 
 
 class ReplaySelectorResponse(TypedDict):
-    data: list[ReplaySelectorResponseData]
+    data: Annotated[
+        list[ReplaySelectorResponseData],
+        ApiDescription("Selectors of clicked elements that match the query"),
+    ]
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Replays"])
-class OrganizationReplaySelectorIndexEndpoint(OrganizationEndpoint):
-    owner = ApiOwner.REPLAY
+class OrganizationReplaySelectorIndexEndpoint(OrganizationReplayEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.PUBLIC,
     }
 
-    def get_replay_filter_params(self, request, organization):
-        filter_params = self.get_filter_params(request, organization)
+    def get_replay_filter_params(
+        self, request: Request, organization: Organization
+    ) -> dict[str, Any]:
+        return dict(self.get_filter_params(request, organization))
 
-        has_global_views = features.has(
-            "organizations:global-views", organization, actor=request.user
-        )
-        if not has_global_views and len(filter_params.get("project_id", [])) > 1:
-            raise ParseError(detail="You cannot view events from multiple projects.")
-
-        return filter_params
-
-    @handled_snuba_exceptions
     @extend_schema(
-        operation_id="List an Organization's Selectors",
+        operation_id="listOrganizationReplaySelectors",
+        summary="List an Organization's Selectors",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             GlobalParams.ENVIRONMENT,
@@ -109,16 +116,18 @@ class OrganizationReplaySelectorIndexEndpoint(OrganizationEndpoint):
         },
         examples=ReplayExamples.GET_SELECTORS,
     )
-    def get(self, request: Request, organization: Organization) -> Response:
+    def get(self, request: Request, organization: Organization) -> Response[ReplaySelectorResponse]:
         """Return a list of selectors for a given organization."""
-        if not features.has("organizations:session-replay", organization, actor=request.user):
-            return Response(status=404)
+        self.check_replay_access(request, organization)
+
         try:
             filter_params = self.get_replay_filter_params(request, organization)
         except NoProjects:
             return Response({"data": []}, status=200)
 
-        result = ReplaySelectorValidator(data=request.GET)
+        query_params = self.get_query_params_with_project_slug_precedence(request)
+
+        result = ReplaySelectorValidator(data=query_params)
         if not result.is_valid():
             raise ParseError(result.errors)
 
@@ -126,7 +135,7 @@ class OrganizationReplaySelectorIndexEndpoint(OrganizationEndpoint):
             if key not in filter_params:
                 filter_params[key] = value
 
-        def data_fn(offset, limit):
+        def data_fn(offset: int, limit: int) -> list[dict[str, Any]]:
             try:
                 search_filters = parse_search_query(request.query_params.get("query", ""))
             except InvalidSearchQuery as e:
@@ -137,17 +146,19 @@ class OrganizationReplaySelectorIndexEndpoint(OrganizationEndpoint):
                 start=filter_params["start"],
                 end=filter_params["end"],
                 sort=filter_params.get("sort"),
+                environment=filter_params.get("environment"),
                 limit=limit,
                 offset=offset,
                 search_filters=search_filters,
                 organization=organization,
             )
 
-        return self.paginate(
-            request=request,
-            paginator=GenericOffsetPaginator(data_fn=data_fn),
-            on_results=lambda results: {"data": process_raw_response(results)},
-        )
+        with handle_query_errors():
+            return self.paginate(
+                request=request,
+                paginator=GenericOffsetPaginator(data_fn=data_fn),
+                on_results=lambda results: {"data": process_raw_response(results)},
+            )
 
 
 def query_selector_collection(
@@ -155,11 +166,12 @@ def query_selector_collection(
     start: datetime,
     end: datetime,
     sort: str | None,
-    limit: str | None,
-    offset: str | None,
-    search_filters: list[Condition],
+    limit: int,
+    offset: int,
+    environment: list[str] | None,
+    search_filters: Sequence[QueryToken],
     organization: Organization,
-) -> dict:
+) -> list[dict[str, Any]]:
     """Query aggregated replay collection."""
     if organization:
         tenant_ids = {"organization_id": organization.id}
@@ -173,22 +185,25 @@ def query_selector_collection(
         start=start,
         end=end,
         search_filters=search_filters,
+        environment=environment,
         pagination=paginators,
         sort=sort,
         tenant_ids=tenant_ids,
     )
-    return response["data"]
+    data = response["data"]
+    return data
 
 
 def query_selector_dataset(
     project_ids: list[int],
     start: datetime,
     end: datetime,
-    search_filters: list[SearchFilter | ParenExpression | str],
+    search_filters: Sequence[QueryToken],
+    environment: list[str] | None,
     pagination: Paginators | None,
     sort: str | None,
     tenant_ids: dict[str, Any] | None = None,
-):
+) -> Mapping[str, Any]:
     query_options = {}
 
     if pagination:
@@ -229,6 +244,27 @@ def query_selector_dataset(
     num_rows = result["data"][0]["count(replay_id)"]
     sample_rate = (num_rows // 1_000_000) + 1
 
+    where_conditions = [
+        Condition(Column("project_id"), Op.IN, project_ids),
+        Condition(Column("timestamp"), Op.LT, end),
+        Condition(Column("timestamp"), Op.GTE, start),
+        Condition(Column("click_tag"), Op.NEQ, ""),
+        Condition(
+            Function(
+                "modulo",
+                parameters=[
+                    Function("cityHash64", parameters=[Column("replay_id")]),
+                    sample_rate,
+                ],
+            ),
+            Op.EQ,
+            0,
+        ),
+    ]
+
+    if environment:
+        where_conditions.append(Condition(Column("environment"), Op.IN, environment))
+
     snuba_request = SnubaRequest(
         dataset="replays",
         app_id="replay-backend-web",
@@ -255,26 +291,18 @@ def query_selector_dataset(
                 Column("click_aria_label"),
                 Column("click_title"),
                 Column("click_component_name"),
-                Function("sum", parameters=[Column("click_is_dead")], alias="count_dead_clicks"),
-                Function("sum", parameters=[Column("click_is_rage")], alias="count_rage_clicks"),
-            ],
-            where=[
-                Condition(Column("project_id"), Op.IN, project_ids),
-                Condition(Column("timestamp"), Op.LT, end),
-                Condition(Column("timestamp"), Op.GTE, start),
-                Condition(Column("click_tag"), Op.NEQ, ""),
-                Condition(
-                    Function(
-                        "modulo",
-                        parameters=[
-                            Function("cityHash64", parameters=[Column("replay_id")]),
-                            sample_rate,
-                        ],
-                    ),
-                    Op.EQ,
-                    0,
+                Function(
+                    "sum",
+                    parameters=[Column("click_is_dead")],
+                    alias="count_dead_clicks",
+                ),
+                Function(
+                    "sum",
+                    parameters=[Column("click_is_rage")],
+                    alias="count_rage_clicks",
                 ),
             ],
+            where=where_conditions,
             having=conditions,
             orderby=sorting,
             groupby=[
@@ -300,7 +328,9 @@ def query_selector_dataset(
 def process_raw_response(response: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Process the response further into the expected output."""
 
-    def make_selector_name(row) -> str:
+    def make_selector_name(
+        row: dict[str, Any],
+    ) -> str:
         selector = row["click_tag"]
 
         if row["click_id"]:

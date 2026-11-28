@@ -1,18 +1,35 @@
-import styled from '@emotion/styled';
+import {useMemo} from 'react';
+import {IconEllipsis} from '@sentry/icons/ellipsis';
 
-import Feature from 'sentry/components/acl/feature';
-import {DropdownMenu, type MenuItemProps} from 'sentry/components/dropdownMenu';
-import {IconEllipsis} from 'sentry/icons';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import {t} from 'sentry/locale';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import useProjects from 'sentry/utils/useProjects';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 import {Dataset} from 'sentry/views/alerts/rules/metric/types';
+import {useAlwaysMatchesCaseDetails} from 'sentry/views/explore/caseInsensitivityDefault';
 import {useAddToDashboard} from 'sentry/views/explore/hooks/useAddToDashboard';
+import {
+  useQueryParamsGroupBys,
+  useQueryParamsHasTransformations,
+  useQueryParamsMode,
+} from 'sentry/views/explore/queryParams/context';
+import {
+  isVisualizeEquation,
+  type Visualize,
+} from 'sentry/views/explore/queryParams/visualize';
+import {hasConditionalAggregateFilter} from 'sentry/views/explore/utils/conditionalAggregate';
+import {isHeatMapAggregate} from 'sentry/views/explore/utils/heatMapAggregate';
+import {
+  getCreateAlertForLabel,
+  getSaveAsAlertMenuItem,
+} from 'sentry/views/explore/utils/saveAsAlertMenuItem';
 import {getAlertsUrl} from 'sentry/views/insights/common/utils/getAlertsUrl';
 
-function ChartContextMenu({
+export function ChartContextMenu({
   visualizeIndex,
   visualizeYAxes,
   query,
@@ -21,81 +38,124 @@ function ChartContextMenu({
   interval: string;
   query: string;
   visualizeIndex: number;
-  visualizeYAxes: string[];
+  visualizeYAxes: readonly Visualize[];
 }) {
   const {addToDashboard} = useAddToDashboard();
   const organization = useOrganization();
+  const hasTransformations = useQueryParamsHasTransformations();
 
   const {projects} = useProjects();
   const pageFilters = usePageFilters();
+  const groupBys = useQueryParamsGroupBys();
+  const mode = useQueryParamsMode();
+  const yAxes = visualizeYAxes.map(visualizeYAxis => visualizeYAxis.yAxis);
+  const {alert: alertCaseDetails, dashboard: dashboardCaseDetails} =
+    useAlwaysMatchesCaseDetails({query, yAxes, groupBys, mode});
 
-  const project =
-    projects.length === 1
-      ? projects[0]
-      : projects.find(p => p.id === `${pageFilters.selection.projects[0]}`);
+  const items = useMemo(() => {
+    const menuItems = [];
 
-  const alertsUrls = visualizeYAxes.map((yAxis, index) => ({
-    key: `${yAxis}-${index}`,
-    label: yAxis,
-    to: getAlertsUrl({
-      project,
-      query,
-      pageFilters: pageFilters.selection,
-      aggregate: yAxis,
-      orgSlug: organization.slug,
-      dataset: Dataset.EVENTS_ANALYTICS_PLATFORM,
-      interval,
-    }),
-    onAction: () => {
-      trackAnalytics('trace_explorer.save_as', {
-        save_type: 'alert',
-        ui_source: 'chart',
-        organization,
+    const project =
+      projects.length === 1
+        ? projects[0]
+        : projects.find(p => p.id === `${pageFilters.selection.projects[0]}`);
+
+    if (visualizeYAxes.length === 1) {
+      const yAxis = visualizeYAxes[0]!.yAxis;
+      menuItems.push({
+        ...getSaveAsAlertMenuItem({
+          disabled:
+            hasTransformations ||
+            isVisualizeEquation(visualizeYAxes[0]!) ||
+            hasConditionalAggregateFilter(yAxis) ||
+            isHeatMapAggregate(yAxis),
+          to: getAlertsUrl({
+            project,
+            query,
+            pageFilters: pageFilters.selection,
+            aggregate: yAxis,
+            organization,
+            dataset: Dataset.EVENTS_ANALYTICS_PLATFORM,
+            interval,
+          }),
+          onAction: () => {
+            trackAnalytics('trace_explorer.save_as', {
+              save_type: 'alert',
+              ui_source: 'chart',
+              organization,
+            });
+            return;
+          },
+        }),
+        details: alertCaseDetails,
       });
-      return undefined;
-    },
-  }));
+    } else {
+      const alertsUrls = visualizeYAxes.map((visualizeYAxis, index) => ({
+        key: `${visualizeYAxis.yAxis}-${index}`,
+        label: visualizeYAxis.yAxis,
+        disabled:
+          isVisualizeEquation(visualizeYAxis) ||
+          hasConditionalAggregateFilter(visualizeYAxis.yAxis),
+        to: getAlertsUrl({
+          project,
+          query,
+          pageFilters: pageFilters.selection,
+          aggregate: visualizeYAxis.yAxis,
+          organization,
+          dataset: Dataset.EVENTS_ANALYTICS_PLATFORM,
+          interval,
+        }),
+        onAction: () => {
+          trackAnalytics('trace_explorer.save_as', {
+            save_type: 'alert',
+            ui_source: 'chart',
+            organization,
+          });
+          return;
+        },
+      }));
 
-  const items: MenuItemProps[] = [];
+      menuItems.push({
+        ...getSaveAsAlertMenuItem({
+          alertsUrls,
+          disabled: hasTransformations,
+          submenu: true,
+          label: getCreateAlertForLabel(),
+        }),
+        details: alertCaseDetails,
+      });
+    }
 
-  if (organization.features.includes('alerts-eap')) {
-    items.push({
-      key: 'create-alert',
-      label: t('Create an alert for'),
-      children: alertsUrls ?? [],
-      disabled: !alertsUrls || alertsUrls.length === 0,
-      isSubmenu: true,
-    });
-  }
-
-  if (organization.features.includes('dashboards-eap')) {
-    const disableAddToDashboard = !organization.features.includes('dashboards-edit');
-    items.push({
+    menuItems.push({
       key: 'add-to-dashboard',
       textValue: t('Add to Dashboard'),
-      label: (
-        <Feature
-          hookName="feature-disabled:dashboards-edit"
-          features="organizations:dashboards-edit"
-          renderDisabled={() => <DisabledText>{t('Add to Dashboard')}</DisabledText>}
-        >
-          {t('Add to Dashboard')}
-        </Feature>
-      ),
-      disabled: disableAddToDashboard,
+      details: dashboardCaseDetails,
+      label: t('Add to Dashboard'),
+      disabled: visualizeYAxes.some(visualize => isHeatMapAggregate(visualize.yAxis)),
       onAction: () => {
-        if (disableAddToDashboard) {
-          return undefined;
-        }
         trackAnalytics('trace_explorer.save_as', {
           save_type: 'dashboard',
           ui_source: 'chart',
           organization,
         });
-        return addToDashboard(visualizeIndex);
+        return addToDashboard(visualizeIndex, {includeChartGroup: true});
       },
     });
-  }
+
+    return menuItems;
+  }, [
+    addToDashboard,
+    alertCaseDetails,
+    dashboardCaseDetails,
+    organization,
+    projects,
+    pageFilters,
+    interval,
+    query,
+    visualizeIndex,
+    visualizeYAxes,
+    hasTransformations,
+  ]);
 
   if (items.length === 0) {
     return null;
@@ -103,20 +163,17 @@ function ChartContextMenu({
 
   return (
     <DropdownMenu
-      triggerProps={{
-        size: 'sm',
-        borderless: true,
-        showChevron: false,
-        icon: <IconEllipsis />,
-      }}
+      trigger={triggerProps => (
+        <OverlayTrigger.IconButton
+          {...triggerProps}
+          size="xs"
+          variant="transparent"
+          icon={<IconEllipsis />}
+          aria-label={t('Chart actions')}
+        />
+      )}
       position="bottom-end"
       items={items}
     />
   );
 }
-
-export default ChartContextMenu;
-
-const DisabledText = styled('span')`
-  color: ${p => p.theme.disabled};
-`;

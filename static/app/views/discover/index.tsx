@@ -1,22 +1,79 @@
-import Feature from 'sentry/components/acl/feature';
-import {Alert} from 'sentry/components/alert';
-import * as Layout from 'sentry/components/layouts/thirds';
-import NoProjectMessage from 'sentry/components/noProjectMessage';
+import {Outlet} from 'react-router';
+import {createLoader, parseAsString} from 'nuqs';
+
+import {Alert} from '@sentry/scraps/alert';
+import {Stack} from '@sentry/scraps/layout';
+
+import {Feature} from 'sentry/components/acl/feature';
+import {AnalyticsArea} from 'sentry/components/analyticsArea';
+import {NoProjectMessage} from 'sentry/components/noProjectMessage';
+import {Redirect} from 'sentry/components/redirect';
 import {t} from 'sentry/locale';
-import type {Organization} from 'sentry/types/organization';
-import withOrganization from 'sentry/utils/withOrganization';
+import {SavedQueryDatasets} from 'sentry/utils/discover/types';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {Dataset} from 'sentry/views/alerts/rules/metric/types';
+import {useRedirectNavigationV2Routes} from 'sentry/views/navigation/useRedirectNavigationV2Routes';
+import {makeTracesPathname} from 'sentry/views/traces/pathnames';
 
-type Props = {
-  children: React.ReactNode;
-  organization: Organization;
-};
+import {makeDiscoverPathname} from './pathnames';
 
-function DiscoverContainer({organization, children}: Props) {
+const loadDatasetParams = createLoader({
+  dataset: parseAsString,
+  queryDataset: parseAsString,
+});
+
+function DiscoverContainer() {
+  const organization = useOrganization();
+  const location = useLocation();
+  const {dataset, queryDataset} = loadDatasetParams(location.search);
+  const redirectPath = useRedirectNavigationV2Routes({
+    oldPathPrefix: '/discover/',
+    newPathPrefix: '/explore/errors/',
+  });
+
+  if (redirectPath) {
+    // When the deprecation is active and the legacy /discover/ URL carries a
+    // transactions dataset, the generic redirect would send the user to
+    // /explore/errors/ — which doesn't support transactions. Intercept that
+    // case here and send them to /explore/traces/ instead.
+    if (
+      queryDataset === SavedQueryDatasets.TRANSACTIONS ||
+      dataset === Dataset.TRANSACTIONS
+    ) {
+      return <Redirect to={makeTracesPathname({organization, path: '/'})} />;
+    }
+    return <Redirect to={redirectPath} />;
+  }
+
+  // Tranasctions deprecation redirects
+  if (location.pathname.includes('/explore/discover')) {
+    // errors dataset (or no dataset specified) redirects to errors url and keeps the same query params
+    if (
+      queryDataset !== SavedQueryDatasets.TRANSACTIONS &&
+      dataset !== Dataset.TRANSACTIONS
+    ) {
+      const match = location.pathname.match(/\/explore\/discover\/([^/]+)\//);
+      const discoverPath = match?.[1];
+      const targetPath = makeDiscoverPathname({
+        path: discoverPath ? `/${discoverPath}/` : '/',
+        organization,
+      });
+      return <Redirect to={targetPath + location.search} />;
+    }
+    // transactions dataset redirects to traces url as we don't support transactions anymore
+    return <Redirect to={makeTracesPathname({organization, path: '/'})} />;
+  }
+
   function renderNoAccess() {
     return (
-      <Layout.Page withPadding>
-        <Alert type="warning">{t("You don't have access to this feature")}</Alert>
-      </Layout.Page>
+      <Stack flex={1} padding="2xl 3xl">
+        <Alert.Container>
+          <Alert variant="warning" showIcon={false}>
+            {t("You don't have access to this feature")}
+          </Alert>
+        </Alert.Container>
+      </Stack>
     );
   }
 
@@ -24,12 +81,16 @@ function DiscoverContainer({organization, children}: Props) {
     <Feature
       features="discover-basic"
       organization={organization}
-      hookName="feature-disabled:discover2-page"
+      overrideName="feature-disabled:discover2-page"
       renderDisabled={renderNoAccess}
     >
-      <NoProjectMessage organization={organization}>{children}</NoProjectMessage>
+      <NoProjectMessage organization={organization}>
+        <AnalyticsArea name="discover">
+          <Outlet />
+        </AnalyticsArea>
+      </NoProjectMessage>
     </Feature>
   );
 }
 
-export default withOrganization(DiscoverContainer);
+export default DiscoverContainer;

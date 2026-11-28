@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import pytest
+from django.db import router
 from orjson import JSONDecodeError, dumps
 
 from sentry.backup.crypto import (
@@ -22,10 +24,20 @@ from sentry.backup.helpers import Printer
 from sentry.backup.scopes import ExportScope
 from sentry.backup.services.import_export.model import RpcExportOk
 from sentry.db import models
+from sentry.models.apitoken import ApiToken
 from sentry.models.options.option import Option
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
 from sentry.models.orgauthtoken import OrgAuthToken
+from sentry.seer.models.workflow import (
+    SeerWorkflowConfig,
+    SeerWorkflowConfigProject,
+    SeerWorkflowStrategy,
+)
+from sentry.service_accounts.models import ServiceAccount, ServiceAccountReplica
+from sentry.silo.base import SiloMode
+from sentry.silo.safety import unguarded_write
+from sentry.testutils.factories import Factories
 from sentry.testutils.helpers.backups import (
     NOOP_PRINTER,
     BackupTransactionTestCase,
@@ -34,12 +46,16 @@ from sentry.testutils.helpers.backups import (
     generate_rsa_key_pair,
 )
 from sentry.testutils.helpers.datetime import freeze_time
-from sentry.users.models.email import Email
+from sentry.testutils.outbox import outbox_runner
+from sentry.testutils.silo import assume_test_silo_mode
+from sentry.types.token import AuthTokenType
 from sentry.users.models.user import User
 from sentry.users.models.useremail import UserEmail
 from sentry.users.models.userpermission import UserPermission
 from sentry.users.models.userrole import UserRole, UserRoleUser
 from tests.sentry.backup import get_matching_exportable_models
+
+pytestmark = pytest.mark.usefixtures("skip_group_attributes_snapshots")
 
 
 class FakeExportCheckpointer(ExportCheckpointer):
@@ -156,6 +172,27 @@ class ScopingTests(ExportTestCase):
     Ensures that only models with the allowed relocation scopes are actually exported.
     """
 
+    def test_historical_trigger_mapping_export_without_native_trigger(self) -> None:
+        condition_group = self.create_data_condition_group(organization=self.organization)
+        condition = self.create_data_condition(condition_group=condition_group)
+        mapping = self.create_data_condition_alert_rule_trigger(
+            data_condition=condition, alert_rule_trigger_id=987654321
+        )
+
+        with TemporaryDirectory() as tmp_dir:
+            exported = self.export(
+                tmp_dir, scope=ExportScope.Organization, filter_by={self.organization.slug}
+            )
+
+        exported_mapping = next(
+            entry
+            for entry in exported
+            if entry["model"] == "workflow_engine.dataconditionalertruletrigger"
+            and entry["pk"] == mapping.id
+        )
+        assert exported_mapping["fields"]["alert_rule_trigger_id"] == 987654321
+        assert exported_mapping["fields"]["data_condition"] == condition.id
+
     @staticmethod
     def verify_model_inclusion(data: Any, scope: ExportScope) -> None:
         """
@@ -182,7 +219,7 @@ class ScopingTests(ExportTestCase):
             )
 
     @freeze_time("2023-10-11 18:00:00")
-    def test_user_export_scoping(self):
+    def test_user_export_scoping(self) -> None:
         self.create_exhaustive_instance(is_superadmin=True)
         with TemporaryDirectory() as tmp_dir:
             unencrypted_checkpointer = FakeExportCheckpointer(
@@ -246,7 +283,7 @@ class ScopingTests(ExportTestCase):
             assert encrypted_checkpointer.cache_writes == first_pass_cache_writes
 
     @freeze_time("2023-10-11 18:00:00")
-    def test_organization_export_scoping(self):
+    def test_organization_export_scoping(self) -> None:
         self.create_exhaustive_instance(is_superadmin=True)
         with TemporaryDirectory() as tmp_dir:
             unencrypted_checkpointer = FakeExportCheckpointer(
@@ -312,7 +349,7 @@ class ScopingTests(ExportTestCase):
             assert encrypted_checkpointer.cache_writes == first_pass_cache_writes
 
     @freeze_time("2023-10-11 18:00:00")
-    def test_config_export_scoping(self):
+    def test_config_export_scoping(self) -> None:
         self.create_exhaustive_instance(is_superadmin=True)
         admin = self.create_exhaustive_user("admin", is_admin=True)
         staff = self.create_exhaustive_user("staff", is_staff=True)
@@ -382,7 +419,7 @@ class ScopingTests(ExportTestCase):
             assert encrypted_checkpointer.cache_writes == first_pass_cache_writes
 
     @freeze_time("2023-10-11 18:00:00")
-    def test_global_export_scoping(self):
+    def test_global_export_scoping(self) -> None:
         self.create_exhaustive_instance(is_superadmin=True)
         with TemporaryDirectory() as tmp_dir:
             unencrypted_checkpointer = FakeExportCheckpointer(
@@ -453,7 +490,7 @@ class FilteringTests(ExportTestCase):
     Ensures that filtering operations include the correct models.
     """
 
-    def test_export_filter_users(self):
+    def test_export_filter_users(self) -> None:
         self.create_exhaustive_user("user_1")
         self.create_exhaustive_user("user_2")
 
@@ -461,17 +498,14 @@ class FilteringTests(ExportTestCase):
             data = self.export(tmp_dir, scope=ExportScope.User, filter_by={"user_2"})
 
             # Count users, but also count a random model naively derived from just `User` alone,
-            # like `UserEmail`. Because `Email` and `UserEmail` have some automagic going on that
-            # causes them to be created when a `User` is, we explicitly check to ensure that they
-            # are behaving correctly as well.
+            # like `UserEmail`.
             assert self.count(data, User) == 1
             assert self.count(data, UserEmail) == 1
-            assert self.count(data, Email) == 1
 
             assert not self.exists(data, User, "username", "user_1")
             assert self.exists(data, User, "username", "user_2")
 
-    def test_export_filter_users_shared_email(self):
+    def test_export_filter_users_shared_email(self) -> None:
         self.create_exhaustive_user("user_1", email="a@example.com")
         self.create_exhaustive_user("user_2", email="b@example.com")
         self.create_exhaustive_user("user_3", email="a@example.com")
@@ -486,14 +520,13 @@ class FilteringTests(ExportTestCase):
 
             assert self.count(data, User) == 3
             assert self.count(data, UserEmail) == 3
-            assert self.count(data, Email) == 2
 
             assert self.exists(data, User, "username", "user_1")
             assert self.exists(data, User, "username", "user_2")
             assert self.exists(data, User, "username", "user_3")
             assert not self.exists(data, User, "username", "user_4")
 
-    def test_export_filter_users_empty(self):
+    def test_export_filter_users_empty(self) -> None:
         self.create_exhaustive_user("user_1")
         self.create_exhaustive_user("user_2")
 
@@ -502,7 +535,7 @@ class FilteringTests(ExportTestCase):
 
             assert len(data) == 0
 
-    def test_export_filter_orgs_single(self):
+    def test_export_filter_orgs_single(self) -> None:
         # Create a superadmin not in any orgs, so that we can test that `OrganizationMember`s
         # invited by users outside of their org are still properly exported.
         superadmin = self.create_exhaustive_user(
@@ -561,7 +594,6 @@ class FilteringTests(ExportTestCase):
 
             assert self.count(data, User) == 7
             assert self.count(data, UserEmail) == 7
-            assert self.count(data, Email) == 6  # Lower due to `shared@example.com`
 
             assert not self.exists(data, User, "username", "user_a_only")
             assert self.exists(data, User, "username", "user_b_only")
@@ -589,7 +621,7 @@ class FilteringTests(ExportTestCase):
             # ...but not members of different orgs.
             assert not self.exists(data, OrganizationMember, "user_email", "user_a_and_c")
 
-    def test_export_filter_orgs_multiple(self):
+    def test_export_filter_orgs_multiple(self) -> None:
         # Create a superadmin not in any orgs, so that we can test that `OrganizationMember`s
         # invited by users outside of their org are still properly exported.
         superadmin = self.create_exhaustive_user(
@@ -647,7 +679,6 @@ class FilteringTests(ExportTestCase):
 
             assert self.count(data, User) == 8
             assert self.count(data, UserEmail) == 8
-            assert self.count(data, Email) == 6  # Lower due to `shared@example.com`
 
             assert self.exists(data, User, "username", "user_a_only")
             assert not self.exists(data, User, "username", "user_b_only")
@@ -686,7 +717,7 @@ class FilteringTests(ExportTestCase):
     - Reach out to #discuss-open-source on slack for customizations / more detailed support
     """
 
-    def test_export_filter_orgs_empty(self):
+    def test_export_filter_orgs_empty(self) -> None:
         a = self.create_exhaustive_user("user_a_only")
         b = self.create_exhaustive_user("user_b_only")
         c = self.create_exhaustive_user("user_c_only")
@@ -717,7 +748,7 @@ class FilteringTests(ExportTestCase):
 
             assert len(data) == 0
 
-    def test_export_keep_only_admin_users_in_config_scope(self):
+    def test_export_keep_only_admin_users_in_config_scope(self) -> None:
         self.create_exhaustive_user("regular")
         self.create_exhaustive_user("admin", is_admin=True)
         self.create_exhaustive_user("staff", is_staff=True)
@@ -744,7 +775,57 @@ class QueryTests(ExportTestCase):
     Some models have custom export logic that requires bespoke testing.
     """
 
-    def test_export_query_for_option_model(self):
+    def test_export_workflow_with_service_account(self) -> None:
+        org = self.create_organization()
+        project = self.create_project(organization=org)
+        with outbox_runner():
+            account = Factories.create_service_account(org, id=910001)
+        replica = ServiceAccountReplica.objects.get(service_account_id=account.id)
+        assert replica.id != account.id
+        config = Factories.create_seer_workflow_config(
+            org,
+            strategy=SeerWorkflowStrategy.SCHEDULED_INVESTIGATION,
+            service_account_id=account.id,
+        )
+        Factories.create_seer_workflow_config_project(config, project)
+
+        for scope in (ExportScope.Organization, ExportScope.Global):
+            with TemporaryDirectory() as tmp_dir:
+                data = self.export(tmp_dir, scope=scope)
+            assert self.count(data, SeerWorkflowConfig) == 1
+            assert self.exists(data, SeerWorkflowConfig, "service_account_id", account.id)
+            assert self.exists(data, SeerWorkflowConfigProject, "config", config.id)
+            assert self.exists(data, SeerWorkflowConfigProject, "project", project.id)
+            assert self.count(data, ServiceAccount) == 1
+            assert self.count(data, ServiceAccountReplica) == 0
+
+    def test_export_for_api_token(self) -> None:
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            user = self.create_user()
+            scopes = ["org:read", "org:write", "project:read", "project:distribution"]
+            token = ApiToken.objects.create(
+                user=user, token_type=AuthTokenType.USER, scope_list=scopes
+            )
+            # Perform a queryset.update to dodge signals that remove project:distribution
+            # Disable outbox write checks as well.
+            with unguarded_write(using=router.db_for_write(ApiToken)):
+                ApiToken.objects.filter(id=token.id).update(scope_list=scopes)
+            token.refresh_from_db()
+            assert token.scope_list == scopes, "Need to have invalid scopes to continue"
+
+        with TemporaryDirectory() as tmp_dir:
+            data = self.export(
+                tmp_dir,
+                scope=ExportScope.Global,
+            )
+            # no project:distribution as that is not a valid scope for user tokens as of #113394
+            # and scopes are export as a str
+            expected_scopes = '["org:read", "org:write", "project:read"]'
+            assert self.count(data, User) == 1
+            assert self.count(data, ApiToken) == 1
+            assert self.exists(data, ApiToken, "scope_list", expected_scopes)
+
+    def test_export_query_for_option_model(self) -> None:
         # There are a number of options we specifically exclude by name, for various reasons
         # enumerated in that model's definition file.
         Option.objects.create(key="sentry:install-id", value='"excluded"')

@@ -1,18 +1,19 @@
 import type {Location} from 'history';
 
 import type {PlainRoute} from 'sentry/types/legacyReactRouter';
-import replaceRouterParams from 'sentry/utils/replaceRouterParams';
+
+import {replaceRouterParams} from './replaceRouterParams';
 
 type Options = {
   // parameters to replace any route string parameters (e.g. if route is `:orgId`,
   // params should have `{orgId: slug}`
-  params: {[key: string]: string | undefined};
+  params: Record<string, string | undefined>;
 
   routes: PlainRoute[];
 
   location?: Location;
   /**
-   * The number of routes to to pop off of `routes
+   * The number of routes to pop off of `routes
    * Must be < 0
    *
    * There's no ts type for negative numbers so we are arbitrarily specifying -1-9
@@ -26,7 +27,7 @@ type Options = {
  *
  * See tests for examples
  */
-export default function recreateRoute(to: string | PlainRoute, options: Options): string {
+export function recreateRoute(to: string | PlainRoute, options: Options): string {
   const {routes, params, location, stepBack} = options;
   const paths = routes.map(({path}) => {
     path = path || '';
@@ -39,18 +40,18 @@ export default function recreateRoute(to: string | PlainRoute, options: Options)
   let routeIndex: number | undefined;
 
   // TODO(ts): typescript things
-  if (typeof to !== 'string') {
+  if (typeof to === 'string') {
+    lastRootIndex = paths.findLastIndex((path: any) => path[0] === '/');
+  } else {
     routeIndex = routes.indexOf(to) + 1;
     lastRootIndex = paths
       .slice(0, routeIndex)
       .findLastIndex((path: any) => path[0] === '/');
-  } else {
-    lastRootIndex = paths.findLastIndex((path: any) => path[0] === '/');
   }
 
   let baseRoute = paths.slice(lastRootIndex, routeIndex);
 
-  if (typeof stepBack !== 'undefined') {
+  if (stepBack !== undefined) {
     baseRoute = baseRoute.slice(0, stepBack);
   }
 
@@ -58,7 +59,7 @@ export default function recreateRoute(to: string | PlainRoute, options: Options)
   const hash = location?.hash ?? '';
 
   const fullRoute = `${baseRoute.join('')}${
-    typeof to !== 'string' ? '' : to
+    typeof to === 'string' ? to : ''
   }${search}${hash}`;
 
   return replaceRouterParams(fullRoute, params);

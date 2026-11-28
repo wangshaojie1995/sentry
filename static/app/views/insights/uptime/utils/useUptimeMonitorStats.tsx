@@ -1,64 +1,44 @@
-import type {TimeWindowConfig} from 'sentry/components/checkInTimeline/types';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useQuery} from '@tanstack/react-query';
 
-import type {CheckStatusBucket} from '../types';
+import type {TimeWindowConfig} from 'sentry/components/checkInTimeline/types';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import type {CheckStatusBucket} from 'sentry/views/detectors/components/uptime/types';
 
 interface Options {
   /**
    * The list of uptime monitor IDs to fetch stats for. These are the numeric
    * IDs of the UptimeRukle id's
    */
-  ruleIds: string[];
+  detectorIds: string[];
   /**
    * The window configuration object
    */
   timeWindowConfig: TimeWindowConfig;
 }
 
+type Result = Record<string, CheckStatusBucket[]>;
+
 /**
  * Fetches Uptime Monitor stats
  */
-export function useUptimeMonitorStats({ruleIds, timeWindowConfig}: Options) {
-  const {start, end, timelineWidth, rollupConfig} = timeWindowConfig;
-
-  // Add the underscan to our selection time
-  const additionalInterval =
-    (rollupConfig.timelineUnderscanWidth / rollupConfig.bucketPixels) *
-    rollupConfig.interval;
-
-  // XXX(epurkhiser): We are dropping 1 bucket worth of data on the right side
-  // to account for the fact that this bucket is actually over-scan becauase
-  // the query on the backend is inclusive.
-  const until =
-    Math.floor(end.getTime() / 1000) + additionalInterval - rollupConfig.interval;
+export function useUptimeMonitorStats({detectorIds, timeWindowConfig}: Options) {
+  const {start, end, rollupConfig} = timeWindowConfig;
 
   const selectionQuery = {
     since: Math.floor(start.getTime() / 1000),
-    until,
+    until: Math.floor(end.getTime() / 1000),
     resolution: `${rollupConfig.interval}s`,
   };
 
   const organization = useOrganization();
-  const location = useLocation();
 
-  const monitorStatsQueryKey = `/organizations/${organization.slug}/uptime-stats/`;
-
-  return useApiQuery<Record<string, CheckStatusBucket[]>>(
-    [
-      monitorStatsQueryKey,
-      {
-        query: {
-          projectUptimeSubscriptionId: ruleIds,
-          ...selectionQuery,
-          ...location.query,
-        },
-      },
-    ],
-    {
+  return useQuery({
+    ...apiOptions.as<Result>()('/organizations/$organizationIdOrSlug/uptime-stats/', {
+      path: {organizationIdOrSlug: organization.slug},
+      query: {uptimeDetectorId: detectorIds, ...selectionQuery},
       staleTime: 0,
-      enabled: timelineWidth > 0,
-    }
-  );
+    }),
+    enabled: rollupConfig.totalBuckets > 0,
+  });
 }

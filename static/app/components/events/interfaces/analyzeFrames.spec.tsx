@@ -1,12 +1,10 @@
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import {
-  analyzeFrameForRootCause,
-  analyzeFramesForRootCause,
-} from 'sentry/components/events/interfaces/analyzeFrames';
 import type {Event, Frame} from 'sentry/types/event';
 import {EntryType, EventOrGroupType, LockType} from 'sentry/types/event';
+
+import {analyzeFrameForRootCause, analyzeFramesForRootCause} from './analyzeFrames';
 
 const makeEventWithFrames = (frames: Frame[]): Event => {
   const event: Event = {
@@ -116,8 +114,89 @@ const makeEventWithFrames = (frames: Frame[]): Event => {
   return event;
 };
 
-describe('analyzeAnrFrames', function () {
-  it('detects anr root cause', function () {
+describe('analyzeAnrFrames', () => {
+  it('detects anr root cause when only the main thread is present', () => {
+    const event = makeEventWithFrames([
+      {
+        filename: 'SQLiteConnection.java',
+        absPath: 'SQLiteConnection.java',
+        module: 'android.database.sqlite.SQLiteConnection',
+        package: null,
+        platform: null,
+        instructionAddr: null,
+        symbolAddr: null,
+        function: 'nativeExecuteForCursorWindow',
+        rawFunction: null,
+        symbol: null,
+        context: [],
+        lineNo: 1,
+        colNo: null,
+        inApp: false,
+        trust: null,
+        vars: null,
+      },
+    ]);
+    event.entries[1] = {
+      type: EntryType.THREADS,
+      data: {
+        values: [
+          {
+            id: 2,
+            name: 'main',
+            current: true,
+            crashed: false,
+            state: 'RUNNABLE',
+            stacktrace: null,
+            rawStacktrace: null,
+          },
+        ],
+      },
+    };
+    const rootCause = analyzeFramesForRootCause(event);
+    expect(rootCause?.culprit).toBe('android.database.sqlite.SQLiteConnection');
+  });
+
+  it('does not detect anr root cause when the main thread has no state', () => {
+    const event = makeEventWithFrames([
+      {
+        filename: 'SQLiteConnection.java',
+        absPath: 'SQLiteConnection.java',
+        module: 'android.database.sqlite.SQLiteConnection',
+        package: null,
+        platform: null,
+        instructionAddr: null,
+        symbolAddr: null,
+        function: 'nativeExecuteForCursorWindow',
+        rawFunction: null,
+        symbol: null,
+        context: [],
+        lineNo: 1,
+        colNo: null,
+        inApp: false,
+        trust: null,
+        vars: null,
+      },
+    ]);
+    event.entries[1] = {
+      type: EntryType.THREADS,
+      data: {
+        values: [
+          {
+            id: 2,
+            name: 'main',
+            current: true,
+            crashed: false,
+            state: null,
+            stacktrace: null,
+            rawStacktrace: null,
+          },
+        ],
+      },
+    };
+    expect(analyzeFramesForRootCause(event)).toBeNull();
+  });
+
+  it('detects anr root cause', () => {
     const event = makeEventWithFrames([
       {
         filename: 'SharedPreferencesImpl.java',
@@ -143,11 +222,11 @@ describe('analyzeAnrFrames', function () {
       'SharedPreferences.apply will save data on background thread only if it happens before the activity/service finishes. Switch to SharedPreferences.commit and move commit to a background thread.'
     );
     expect(rootCause?.culprit).toBe(
-      '/^android\\.app\\.SharedPreferencesImpl\\$EditorImpl\\$[0-9]/'
+      '/^android\\.app\\.SharedPreferencesImpl\\$EditorImpl\\$\\d/'
     );
   });
 
-  it('regex matches function names', function () {
+  it('regex matches function names', () => {
     const event = makeEventWithFrames([
       {
         filename: 'sqlite.SQLiteConnection',
@@ -175,7 +254,7 @@ describe('analyzeAnrFrames', function () {
     expect(rootCause?.culprit).toBe('android.database.sqlite.SQLiteConnection');
   });
 
-  it('picks anr root cause of the topmost frame', function () {
+  it('picks anr root cause of the topmost frame', () => {
     const event = makeEventWithFrames([
       {
         filename: 'Instrumentation.java',
@@ -219,11 +298,11 @@ describe('analyzeAnrFrames', function () {
       'SharedPreferences.apply will save data on background thread only if it happens before the activity/service finishes. Switch to SharedPreferences.commit and move commit to a background thread.'
     );
     expect(rootCause?.culprit).toBe(
-      '/^android\\.app\\.SharedPreferencesImpl\\$EditorImpl\\$[0-9]/'
+      '/^android\\.app\\.SharedPreferencesImpl\\$EditorImpl\\$\\d/'
     );
   });
 
-  it('given lock address returns frame with matching lock address', function () {
+  it('given lock address returns frame with matching lock address', () => {
     const frame1 = {
       filename: 'Instrumentation.java',
       absPath: 'Instrumentation.java',
@@ -288,7 +367,7 @@ describe('analyzeAnrFrames', function () {
     ).toBeInTheDocument();
   });
 
-  it('when thread id is not provided, does not append "held by"', function () {
+  it('when thread id is not provided, does not append "held by"', () => {
     const frame = {
       filename: 'MainActivity.java',
       absPath: 'MainActivity.java',
@@ -324,7 +403,7 @@ describe('analyzeAnrFrames', function () {
     ).toBeInTheDocument();
   });
 
-  it('given main thread is locked returns it as root cause', function () {
+  it('given main thread is locked returns it as root cause', () => {
     const frame = {
       filename: 'MainActivity.java',
       absPath: 'MainActivity.java',

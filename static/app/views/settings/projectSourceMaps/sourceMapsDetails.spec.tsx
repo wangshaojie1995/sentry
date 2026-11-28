@@ -14,9 +14,10 @@ import {
 } from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import ConfigStore from 'sentry/stores/configStore';
-import OrganizationStore from 'sentry/stores/organizationStore';
-import {SourceMapsDetails} from 'sentry/views/settings/projectSourceMaps/sourceMapsDetails';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+
+import {SourceMapsDetails} from './sourceMapsDetails';
 
 function renderReleaseBundlesMockRequests({
   orgSlug,
@@ -62,13 +63,7 @@ function renderDebugIdBundlesMockRequests({
   const artifactBundlesFiles = MockApiClient.addMockResponse({
     url: `/projects/${orgSlug}/${projectSlug}/artifact-bundles/7227e105-744e-4066-8c69-3e5e344723fc/files/`,
     body: SourceMapsDebugIDBundlesArtifactsFixture(
-      empty
-        ? {
-            fileCount: 0,
-            associations: [],
-            files: [],
-          }
-        : {}
+      empty ? {fileCount: 0, associations: [], files: []} : {}
     ),
   });
 
@@ -77,26 +72,21 @@ function renderDebugIdBundlesMockRequests({
     method: 'DELETE',
   });
 
+  MockApiClient.addMockResponse({url: `/organizations/${orgSlug}/releases/`, body: []});
+
   return {artifactBundlesFiles, artifactBundlesDeletion};
 }
 
-describe('SourceMapsDetails', function () {
-  beforeEach(function () {
+describe('SourceMapsDetails', () => {
+  beforeEach(() => {
     OrganizationStore.init();
   });
 
-  describe('Release Bundles', function () {
-    it('renders default state', async function () {
-      const {organization, router, project, routerProps} = initializeOrg({
-        organization: OrganizationFixture({
-          access: ['org:superuser'],
-        }),
-        router: {
-          location: {
-            query: {},
-          },
-          params: {},
-        },
+  describe('Release Bundles', () => {
+    it('renders default state', async () => {
+      const {organization, project} = initializeOrg({
+        organization: OrganizationFixture({access: ['org:superuser']}),
+        router: {location: {query: {}}, params: {}},
       });
 
       OrganizationStore.onUpdate(organization, {replace: true});
@@ -109,20 +99,10 @@ describe('SourceMapsDetails', function () {
       });
 
       render(
-        <SourceMapsDetails
-          {...routerProps}
-          project={project}
-          params={{
-            orgId: organization.slug,
-            projectId: project.slug,
-            bundleId: 'bea7335dfaebc0ca6e65a057',
-          }}
-        />,
-        {router, organization}
+        <SourceMapsDetails project={project} bundleId="bea7335dfaebc0ca6e65a057" />,
+        {organization}
       );
 
-      // Title
-      expect(screen.getByRole('heading')).toHaveTextContent('Release Bundle');
       // Subtitle
       expect(screen.getByText('bea7335dfaebc0ca6e65a057')).toBeInTheDocument();
 
@@ -141,18 +121,13 @@ describe('SourceMapsDetails', function () {
       // Download button
       expect(screen.getByRole('button', {name: 'Download Artifact'})).toHaveAttribute(
         'href',
-        '/projects/org-slug/project-slug/releases/bea7335dfaebc0ca6e65a057/files/5678/?download=1'
+        '/api/0/projects/org-slug/project-slug/releases/bea7335dfaebc0ca6e65a057/files/5678/?download=1'
       );
     });
 
-    it('renders empty state', async function () {
-      const {organization, routerProps, project, router} = initializeOrg({
-        router: {
-          location: {
-            query: {},
-          },
-          params: {},
-        },
+    it('renders empty state', async () => {
+      const {organization, project} = initializeOrg({
+        router: {location: {query: {}}, params: {}},
       });
 
       renderReleaseBundlesMockRequests({
@@ -162,16 +137,8 @@ describe('SourceMapsDetails', function () {
       });
 
       render(
-        <SourceMapsDetails
-          {...routerProps}
-          project={project}
-          params={{
-            orgId: organization.slug,
-            projectId: project.slug,
-            bundleId: 'bea7335dfaebc0ca6e65a057',
-          }}
-        />,
-        {router, organization}
+        <SourceMapsDetails project={project} bundleId="bea7335dfaebc0ca6e65a057" />,
+        {organization}
       );
 
       expect(
@@ -180,9 +147,9 @@ describe('SourceMapsDetails', function () {
     });
   });
 
-  describe('Artifact Bundles', function () {
-    it('renders default state', async function () {
-      const {organization, project, routerProps, router} = initializeOrg({
+  describe('Artifact Bundles', () => {
+    it('renders default state', async () => {
+      const {organization, project} = initializeOrg({
         organization: OrganizationFixture({
           access: ['org:superuser', 'project:releases'],
         }),
@@ -208,20 +175,10 @@ describe('SourceMapsDetails', function () {
 
       render(
         <SourceMapsDetails
-          {...routerProps}
           project={project}
-          params={{
-            orgId: organization.slug,
-            projectId: project.slug,
-            bundleId: '7227e105-744e-4066-8c69-3e5e344723fc',
-          }}
+          bundleId="7227e105-744e-4066-8c69-3e5e344723fc"
         />,
-        {router, organization}
-      );
-
-      // Title
-      expect(screen.getByRole('heading')).toHaveTextContent(
-        '7227e105-744e-4066-8c69-3e5e344723fc'
+        {organization}
       );
 
       // Details
@@ -231,15 +188,16 @@ describe('SourceMapsDetails', function () {
       // Release information
       expect(await screen.findByText('Associated Releases')).toBeInTheDocument();
       expect(
-        await screen.findByText(textWithMarkupMatcher('v2.0 (Dist: none)'))
+        await screen.findByText(textWithMarkupMatcher('v2.0(Dist: none)'))
       ).toBeInTheDocument();
       expect(
         await screen.findByText(
           textWithMarkupMatcher(
-            'frontend@2e318148eac9298ec04a662ae32b4b093b027f0a (Dist: android, iOS)'
+            'frontend@2e318148eac9298ec04a662ae32b4b093b027f0a(Dist: android, iOS)'
           )
         )
       ).toBeInTheDocument();
+
       // Date Uploaded
       expect(await screen.findByText('Date Uploaded')).toBeInTheDocument();
       expect(await screen.findByText('Mar 8, 2023 9:53 AM UTC')).toBeInTheDocument();
@@ -258,7 +216,7 @@ describe('SourceMapsDetails', function () {
       // Download Button
       expect(screen.getByRole('button', {name: 'Download Artifact'})).toHaveAttribute(
         'href',
-        '/projects/org-slug/project-slug/artifact-bundles/7227e105-744e-4066-8c69-3e5e344723fc/files/ZmlsZXMvXy9fL21haW4uanM=/?download=1'
+        '/api/0/projects/org-slug/project-slug/artifact-bundles/7227e105-744e-4066-8c69-3e5e344723fc/files/ZmlsZXMvXy9fL21haW4uanM=/?download=1'
       );
 
       renderGlobalModal();
@@ -282,8 +240,8 @@ describe('SourceMapsDetails', function () {
       });
     });
 
-    it('renders empty state', async function () {
-      const {organization, project, routerProps, router} = initializeOrg({
+    it('renders empty state', async () => {
+      const {organization, project} = initializeOrg({
         router: {
           location: {
             pathname: `/settings/${initializeOrg().organization.slug}/projects/${
@@ -303,15 +261,10 @@ describe('SourceMapsDetails', function () {
 
       render(
         <SourceMapsDetails
-          {...routerProps}
           project={project}
-          params={{
-            orgId: organization.slug,
-            projectId: project.slug,
-            bundleId: '7227e105-744e-4066-8c69-3e5e344723fc',
-          }}
+          bundleId="7227e105-744e-4066-8c69-3e5e344723fc"
         />,
-        {router, organization}
+        {organization}
       );
 
       expect(

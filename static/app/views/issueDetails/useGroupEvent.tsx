@@ -1,16 +1,16 @@
-import type {Event} from 'sentry/types/event';
-import {getPeriod} from 'sentry/utils/duration/getPeriod';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {useQuery} from '@tanstack/react-query';
+
+import {pageFilterParsers} from 'sentry/utils/url/pageFilterParsers';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {useEventQuery} from 'sentry/views/issueDetails/streamline/eventSearch';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {loadQueryParamsFromLocation} from 'sentry/views/explore/queryParams/parsers';
+
+import {useEventQuery} from './hooks/useEventQuery';
 import {
-  getGroupEventQueryKey,
+  groupEventApiOptions,
   useDefaultIssueEvent,
   useEnvironmentsFromUrl,
-  useHasStreamlinedUI,
-} from 'sentry/views/issueDetails/utils';
+} from './utils';
 
 export const RESERVED_EVENT_IDS = new Set(['recommended', 'latest', 'oldest']);
 interface UseGroupEventOptions {
@@ -25,41 +25,34 @@ export function useGroupEvent({
   options,
 }: UseGroupEventOptions) {
   const organization = useOrganization();
-  const location = useLocation<{query?: string}>();
+  const location = useLocation();
   const defaultIssueEvent = useDefaultIssueEvent();
-  const hasStreamlinedUI = useHasStreamlinedUI();
   const environments = useEnvironmentsFromUrl();
-  const eventQuery = useEventQuery({groupId});
+  const eventQuery = useEventQuery();
   const eventId = eventIdProp ?? defaultIssueEvent;
 
   const isReservedEventId = RESERVED_EVENT_IDS.has(eventId);
-  const isLatestOrRecommendedEvent = eventId === 'latest' || eventId === 'recommended';
+  const isSpecificEventId = eventId && !isReservedEventId;
 
-  const query =
-    isLatestOrRecommendedEvent && typeof location.query.query === 'string'
-      ? location.query.query
-      : undefined;
+  const {statsPeriod, start, end} = loadQueryParamsFromLocation(
+    pageFilterParsers,
+    location
+  );
 
-  const {selection: pageFilters} = usePageFilters();
-  const periodQuery = hasStreamlinedUI ? getPeriod(pageFilters.datetime) : {};
+  const staleTime = isSpecificEventId ? Infinity : 30_000;
 
-  const queryKey = getGroupEventQueryKey({
-    orgSlug: organization.slug,
-    groupId,
-    eventId,
-    environments,
-    query: hasStreamlinedUI ? eventQuery : query,
-    ...periodQuery,
-  });
-
-  // Legacy: Latest/recommended event will change over time, so only cache for 30 seconds
-  // Oldest/specific events will never change
-  const staleTime = isLatestOrRecommendedEvent ? 30000 : Infinity;
-  // Streamlined: Only specific events will never change, so cache indefinitely
-  const streamlineStaleTime = isReservedEventId ? Infinity : 30000;
-
-  return useApiQuery<Event>(queryKey, {
-    staleTime: hasStreamlinedUI ? streamlineStaleTime : staleTime,
+  return useQuery({
+    ...groupEventApiOptions({
+      orgSlug: organization.slug,
+      groupId,
+      eventId,
+      environments,
+      query: eventQuery,
+      statsPeriod,
+      start,
+      end,
+    }),
+    staleTime,
     enabled: options?.enabled && !!eventId,
     retry: false,
   });

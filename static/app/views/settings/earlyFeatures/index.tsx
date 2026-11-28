@@ -1,17 +1,19 @@
 import {Fragment} from 'react';
+import {useStore} from 'zustand';
 
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {FeatureBadge} from '@sentry/scraps/badge';
+
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import useOrganization from 'sentry/utils/useOrganization';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import EarlyFeaturesSettingsForm from 'sentry/views/settings/earlyFeatures/settingsForm';
-import PermissionAlert from 'sentry/views/settings/organization/permissionAlert';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {OrganizationPermissionAlert} from 'sentry/views/settings/organization/organizationPermissionAlert';
 
-export default function OrganizationGeneralSettings(props: RouteComponentProps<{}, {}>) {
-  const {isSelfHosted} = useLegacyStore(ConfigStore);
+import {EarlyFeaturesSettingsForm} from './settingsForm';
+
+export default function OrganizationGeneralSettings() {
+  const isSelfHosted = useStore(ConfigStore, state => state.isSelfHosted);
   const organization = useOrganization();
 
   const access = new Set(organization.access);
@@ -22,10 +24,16 @@ export default function OrganizationGeneralSettings(props: RouteComponentProps<{
     <Fragment>
       <SentryDocumentTitle title={t('General Settings')} orgSlug={organization.slug} />
       <div>
-        <SettingsPageHeader title={t('Early Features')} />
-        <PermissionAlert />
+        <SettingsPageHeader
+          title={{
+            type: 'page-title',
+            label: t('Early Features'),
+            trailingActions: {type: 'badge', element: <FeatureBadge type="new" />},
+          }}
+        />
+        <OrganizationPermissionAlert />
 
-        <EarlyFeaturesSettingsForm {...props} access={access} />
+        <EarlyFeaturesSettingsForm access={access} />
       </div>
     </Fragment>
   );

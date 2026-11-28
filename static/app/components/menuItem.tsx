@@ -1,10 +1,10 @@
-import type {Theme} from '@emotion/react';
+import {css, type Theme} from '@emotion/react';
 import styled from '@emotion/styled';
 import omit from 'lodash/omit';
 
-import type {LinkProps} from 'sentry/components/links/link';
-import Link from 'sentry/components/links/link';
-import {space} from 'sentry/styles/space';
+import {Flex} from '@sentry/scraps/layout';
+import type {LinkProps} from '@sentry/scraps/link';
+import {Link} from '@sentry/scraps/link';
 
 type MenuItemProps = {
   /**
@@ -70,10 +70,9 @@ type MenuItemProps = {
 };
 
 interface Props
-  extends MenuItemProps,
-    Omit<React.HTMLAttributes<HTMLLIElement>, 'onSelect'> {}
+  extends MenuItemProps, Omit<React.HTMLAttributes<HTMLLIElement>, 'onSelect'> {}
 
-function MenuItem({
+export function MenuItem({
   header,
   icon,
   divider,
@@ -110,40 +109,36 @@ function MenuItem({
     }
   };
 
-  const renderAnchor = (): React.ReactNode => {
-    const linkProps = {
-      onClick: handleClick,
-      tabIndex: -1,
-      isActive,
-      disabled,
-      withBorder,
-    };
+  const linkProps = {onClick: handleClick, tabIndex: -1, isActive, disabled, withBorder};
 
-    if (to) {
-      return (
-        <MenuLink to={to} {...linkProps} title={title} data-test-id="menu-item">
-          {icon && <MenuIcon>{icon}</MenuIcon>}
-          {children}
-        </MenuLink>
-      );
-    }
-
-    if (href) {
-      return (
-        <MenuAnchor {...linkProps} href={href} data-test-id="menu-item">
-          {icon && <MenuIcon>{icon}</MenuIcon>}
-          {children}
-        </MenuAnchor>
-      );
-    }
-
-    return (
-      <MenuTarget role="button" {...linkProps} title={title} data-test-id="menu-item">
-        {icon && <MenuIcon>{icon}</MenuIcon>}
-        {children}
-      </MenuTarget>
-    );
-  };
+  const anchor = to ? (
+    <MenuLink to={to} {...linkProps} title={title} data-test-id="menu-item">
+      {icon && (
+        <Flex align="center" marginRight="md">
+          {icon}
+        </Flex>
+      )}
+      {children}
+    </MenuLink>
+  ) : href ? (
+    <MenuAnchor {...linkProps} href={href} data-test-id="menu-item">
+      {icon && (
+        <Flex align="center" marginRight="md">
+          {icon}
+        </Flex>
+      )}
+      {children}
+    </MenuAnchor>
+  ) : (
+    <MenuTarget role="button" {...linkProps} title={title} data-test-id="menu-item">
+      {icon && (
+        <Flex align="center" marginRight="md">
+          {icon}
+        </Flex>
+      )}
+      {children}
+    </MenuTarget>
+  );
 
   let renderChildren: React.ReactNode | null = null;
   if (noAnchor) {
@@ -151,7 +146,7 @@ function MenuItem({
   } else if (header) {
     renderChildren = children;
   } else if (!divider) {
-    renderChildren = renderAnchor();
+    renderChildren = anchor;
   }
 
   return (
@@ -179,40 +174,40 @@ interface MenuListItemProps extends React.HTMLAttributes<HTMLLIElement> {
 }
 
 function getListItemStyles(props: MenuListItemProps & {theme: Theme}) {
-  const common = `
+  const common = css`
     display: block;
-    padding: ${space(0.5)} ${space(2)};
+    padding: ${props.theme.space.xs} ${props.theme.space.xl};
     &:focus {
       outline: none;
     }
   `;
 
   if (props.disabled) {
-    return `
+    return css`
       ${common}
-      color: ${props.theme.disabled};
+      color: ${props.theme.tokens.content.disabled};
       background: transparent;
       cursor: not-allowed;
     `;
   }
 
   if (props.isActive) {
-    return `
+    return css`
       ${common}
-      color: ${props.theme.white};
-      background: ${props.theme.active};
+      color: ${props.theme.colors.white};
+      background: ${props.theme.tokens.background.accent.vibrant};
 
       &:hover {
-        background: ${props.theme.activeHover};
+        background: ${props.theme.tokens.interactive.chonky.embossed.accent.background};
       }
     `;
   }
 
-  return `
+  return css`
     ${common}
 
     &:hover {
-      background: ${props.theme.hover};
+      background: ${props.theme.tokens.interactive.transparent.neutral.background.hover};
     }
   `;
 }
@@ -222,7 +217,7 @@ function getChildStyles(props: MenuListItemProps & {theme: Theme}) {
     return '';
   }
 
-  return `
+  return css`
     & a {
       ${getListItemStyles(props)}
     }
@@ -230,7 +225,7 @@ function getChildStyles(props: MenuListItemProps & {theme: Theme}) {
 }
 
 const shouldForwardProp = (p: PropertyKey) =>
-  typeof p === 'string' && ['isActive', 'disabled', 'withBorder'].includes(p) === false;
+  typeof p === 'string' && !['isActive', 'disabled', 'withBorder'].includes(p);
 
 const MenuAnchor = styled('a', {shouldForwardProp})<MenuListItemProps>`
   ${getListItemStyles}
@@ -241,29 +236,30 @@ const MenuListItem = styled('li')<MenuListItemProps>`
 
   ${p =>
     p.withBorder &&
-    `
-    border-bottom: 1px solid ${p.theme.innerBorder};
+    css`
+      border-bottom: 1px solid ${p.theme.tokens.border.secondary};
 
-    &:last-child {
-      border-bottom: none;
-    }
-  `};
+      &:last-child {
+        border-bottom: none;
+      }
+    `}
   ${p =>
     p.divider &&
-    `
-    height: 1px;
-    margin: ${space(0.5)} 0;
-    overflow: hidden;
-    background-color: ${p.theme.innerBorder};
-  `}
+    css`
+      height: 1px;
+      margin: ${p.theme.space.xs} 0;
+      overflow: hidden;
+      /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+      background-color: ${p.theme.tokens.border.secondary};
+    `}
   ${p =>
     p.header &&
-    `
-    padding: ${space(0.25)} ${space(0.5)};
-    font-size: ${p.theme.fontSizeSmall};
-    line-height: 1.4;
-    color: ${p.theme.gray300};
-  `}
+    css`
+      padding: ${p.theme.space['2xs']} ${p.theme.space.xs};
+      font-size: ${p.theme.font.size.sm};
+      line-height: 1.4;
+      color: ${p.theme.tokens.content.secondary};
+    `}
 
   ${getChildStyles}
 `;
@@ -274,14 +270,6 @@ const MenuTarget = styled('span')<MenuListItemProps>`
   align-items: center;
 `;
 
-const MenuIcon = styled('div')`
-  display: flex;
-  align-items: center;
-  margin-right: ${space(1)};
-`;
-
 const MenuLink = styled(Link, {shouldForwardProp})<MenuListItemProps>`
   ${getListItemStyles}
 `;
-
-export default MenuItem;

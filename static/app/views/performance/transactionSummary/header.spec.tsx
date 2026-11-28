@@ -1,38 +1,38 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
+import {RouterFixture} from 'sentry-fixture/routerFixture';
+import {TeamFixture} from 'sentry-fixture/team';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
-import {act, render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import type {PlatformKey} from 'sentry/types/project';
-import EventView from 'sentry/utils/discover/eventView';
-import TransactionHeader from 'sentry/views/performance/transactionSummary/header';
-import Tab from 'sentry/views/performance/transactionSummary/tabs';
+import {Tabs} from '@sentry/scraps/tabs';
 
-type InitialOpts = {
-  features?: string[];
-  platform?: PlatformKey;
-};
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {TeamStore} from 'sentry/stores/teamStore';
+import type {PlatformKey} from 'sentry/types/platform';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {TopBar} from 'sentry/views/navigation/topBar';
+
+import {TransactionHeader} from './header';
+import {Tab} from './tabs';
+
+const TRANSACTION_NAME = 'transaction_name';
+
+type InitialOpts = {features?: string[]; platform?: PlatformKey};
 
 function initializeData(opts?: InitialOpts) {
   const {features, platform} = opts ?? {};
-  const project = ProjectFixture({platform});
-  const organization = OrganizationFixture({
-    features: features ?? [],
-  });
+  const teams = [
+    TeamFixture({id: '1', slug: 'team1', name: 'Team 1'}),
+    TeamFixture({id: '2', slug: 'team2', name: 'Team 2'}),
+  ];
+  const project = ProjectFixture({platform, teams});
+  const organization = OrganizationFixture({features: features ?? []});
 
-  const initialData = initializeOrg({
-    organization,
-    router: {
-      location: {
-        query: {
-          project: project.id,
-        },
-      },
-    },
-    projects: [],
-  });
-  const router = initialData.router;
+  ProjectsStore.loadInitialData([project]);
+  TeamStore.loadInitialData(teams, false, null);
+
+  const router = RouterFixture({location: {query: {project: project.id}}});
   const eventView = EventView.fromSavedQuery({
     id: undefined,
     version: 2,
@@ -40,176 +40,151 @@ function initializeData(opts?: InitialOpts) {
     fields: ['transaction.status'], // unused fields
     projects: [parseInt(project.id, 10)],
   });
-  return {
-    project,
-    organization,
-    router,
-    eventView,
-  };
+  return {project, organization, router, eventView, teams};
 }
 
-describe('Performance > Transaction Summary Header', function () {
-  beforeEach(function () {
+// The header renders into TopBar slots, so the bar has to be mounted alongside
+// it for the breadcrumbs and title to appear.
+function renderHeader(
+  data = initializeData(),
+  currentTab: Tab = Tab.TRANSACTION_SUMMARY
+) {
+  const {project, organization, router, eventView} = data;
+
+  return render(
+    <TopBar.Slot.Provider>
+      <TopBar />
+      <Tabs value={currentTab} onChange={jest.fn()}>
+        {({TabList}) => (
+          <TransactionHeader
+            TabList={TabList}
+            eventView={eventView}
+            location={router.location}
+            organization={organization}
+            projects={[project]}
+            projectId={project.id}
+            transactionName={TRANSACTION_NAME}
+            currentTab={currentTab}
+          />
+        )}
+      </Tabs>
+    </TopBar.Slot.Provider>,
+    {organization}
+  );
+}
+
+describe('Performance > Transaction Summary Header', () => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/replay-count/',
-      body: {},
-    });
-  });
-
-  it('should render web vitals tab when yes', async function () {
-    const {project, organization, router, eventView} = initializeData();
-
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-has-measurements/',
-      body: {measurements: true},
-    });
-
-    render(
-      <TransactionHeader
-        eventView={eventView}
-        location={router.location}
-        organization={organization}
-        projects={[project]}
-        projectId={project.id}
-        transactionName="transaction_name"
-        currentTab={Tab.TRANSACTION_SUMMARY}
-        hasWebVitals="yes"
-      />
-    );
-
-    expect(await screen.findByRole('tab', {name: 'Web Vitals'})).toBeInTheDocument();
-  });
-
-  it('should not render web vitals tab when hasWebVitals=no', async function () {
-    const {project, organization, router, eventView} = initializeData();
-
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-has-measurements/',
-      body: {measurements: true},
-    });
-
-    render(
-      <TransactionHeader
-        eventView={eventView}
-        location={router.location}
-        organization={organization}
-        projects={[project]}
-        projectId={project.id}
-        transactionName="transaction_name"
-        currentTab={Tab.TRANSACTION_SUMMARY}
-        hasWebVitals="no"
-      />
-    );
-
-    await act(tick);
-
-    expect(screen.queryByRole('tab', {name: 'Web Vitals'})).not.toBeInTheDocument();
-  });
-
-  it('should render web vitals tab when maybe and is frontend platform', async function () {
-    const {project, organization, router, eventView} = initializeData({
-      platform: 'javascript',
-    });
-
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-has-measurements/',
-      body: {measurements: true},
-    });
-
-    render(
-      <TransactionHeader
-        eventView={eventView}
-        location={router.location}
-        organization={organization}
-        projects={[project]}
-        projectId={project.id}
-        transactionName="transaction_name"
-        currentTab={Tab.TRANSACTION_SUMMARY}
-        hasWebVitals="maybe"
-      />
-    );
-
-    expect(await screen.findByRole('tab', {name: 'Web Vitals'})).toBeInTheDocument();
-  });
-
-  it('should render web vitals tab when maybe and has measurements', async function () {
-    const {project, organization, router, eventView} = initializeData();
-
-    const eventHasMeasurementsMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-has-measurements/',
-      body: {measurements: true},
-    });
-
-    render(
-      <TransactionHeader
-        eventView={eventView}
-        location={router.location}
-        organization={organization}
-        projects={[project]}
-        projectId={project.id}
-        transactionName="transaction_name"
-        currentTab={Tab.TRANSACTION_SUMMARY}
-        hasWebVitals="maybe"
-      />
-    );
-
-    await waitFor(() => expect(eventHasMeasurementsMock).toHaveBeenCalled());
-
-    expect(screen.getByRole('tab', {name: 'Web Vitals'})).toBeInTheDocument();
-  });
-
-  it('should not render web vitals tab when maybe and has no measurements', async function () {
-    const {project, organization, router, eventView} = initializeData();
-
-    const eventHasMeasurementsMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-has-measurements/',
-      body: {measurements: false},
+      url: '/organizations/org-slug/events/',
+      body: {data: []},
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/replay-count/',
       body: {},
     });
-
-    render(
-      <TransactionHeader
-        eventView={eventView}
-        location={router.location}
-        organization={organization}
-        projects={[project]}
-        projectId={project.id}
-        transactionName="transaction_name"
-        currentTab={Tab.TRANSACTION_SUMMARY}
-        hasWebVitals="maybe"
-      />
-    );
-
-    await waitFor(() => expect(eventHasMeasurementsMock).toHaveBeenCalled());
-
-    expect(screen.queryByRole('tab', {name: 'Web Vitals'})).not.toBeInTheDocument();
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/project-transaction-threshold-override/',
+      body: {threshold: '800', metric: 'lcp'},
+    });
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/key-transactions-list/',
+      body: [],
+    });
   });
 
-  it('should render spans tab with feature', async function () {
-    const {project, organization, router, eventView} = initializeData({});
+  it('should render', async () => {
+    renderHeader();
 
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-has-measurements/',
-      body: {measurements: true},
-    });
+    expect(await screen.findByRole('tab', {name: 'Overview'})).toBeInTheDocument();
+  });
 
-    render(
-      <TransactionHeader
-        eventView={eventView}
-        location={router.location}
-        organization={organization}
-        projects={[project]}
-        projectId={project.id}
-        transactionName="transaction_name"
-        currentTab={Tab.TRANSACTION_SUMMARY}
-        hasWebVitals="yes"
-      />
+  it('renders the transaction as the page title, below its parent crumb', async () => {
+    renderHeader();
+
+    expect(
+      await screen.findByRole('link', {name: 'Transaction Summary'})
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', {name: TRANSACTION_NAME, level: 1})
+    ).toBeInTheDocument();
+  });
+
+  it('offers the star and threshold actions from the title menu', async () => {
+    renderHeader();
+
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Transaction Actions'})
     );
 
-    expect(await screen.findByRole('tab', {name: 'Spans'})).toBeInTheDocument();
+    expect(
+      await screen.findByRole('menuitem', {name: 'Star for Team'})
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('menuitemradio', {name: 'Transaction Settings'})
+    ).toBeInTheDocument();
+  });
+
+  it('hides the threshold action for EAP organizations', async () => {
+    const overrideRequest = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/project-transaction-threshold-override/',
+      body: {threshold: '800', metric: 'lcp'},
+    });
+    renderHeader(initializeData({features: ['insights-modules-use-eap']}));
+
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Transaction Actions'})
+    );
+
+    expect(
+      await screen.findByRole('menuitem', {name: 'Star for Team'})
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'Transaction Settings'})
+    ).not.toBeInTheDocument();
+    expect(overrideRequest).not.toHaveBeenCalled();
+  });
+
+  it('disables the star action until the viewer teams have finished loading', async () => {
+    const data = initializeData();
+    // TeamStore is global and already holds teams here, but `hasMore` leaves
+    // `loadedUserTeams` false — so the list is not yet known to be complete.
+    // Holding the response open pins that state.
+    TeamStore.loadInitialData(data.teams, true, null);
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/user-teams/',
+      body: data.teams,
+      asyncDelay: new Promise<void>(() => {}),
+    });
+
+    renderHeader(data);
+
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Transaction Actions'})
+    );
+
+    // A disabled submenu trigger does not open a menu, so it has no popup role.
+    expect(
+      await screen.findByRole('menuitemradio', {name: 'Star for Team'})
+    ).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('lists the project teams in the star submenu', async () => {
+    const data = initializeData();
+    renderHeader(data);
+
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Transaction Actions'})
+    );
+
+    // Submenus open on hover, not on click.
+    await userEvent.hover(await screen.findByRole('menuitem', {name: 'Star for Team'}));
+
+    for (const team of data.teams) {
+      expect(
+        await screen.findByRole('menuitemradio', {name: `#${team.slug}`})
+      ).toBeInTheDocument();
+    }
   });
 });

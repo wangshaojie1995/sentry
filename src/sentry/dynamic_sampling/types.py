@@ -1,5 +1,3 @@
-from enum import Enum
-
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
@@ -10,10 +8,3 @@ class DynamicSamplingMode(models.TextChoices):
 
     ORGANIZATION = "organization", _("Organization")
     PROJECT = "project", _("Project")
-
-
-class SamplingMeasure(Enum):
-    """The type of data being measured for dynamic sampling rebalancing."""
-
-    SPANS = "spans"
-    TRANSACTIONS = "transactions"

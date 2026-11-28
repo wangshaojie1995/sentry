@@ -1,5 +1,7 @@
 import type {AvatarProject} from 'sentry/types/project';
 
+import {isReactNativePlatform} from './platform';
+
 const platforms = [
   'dotnet',
   'android',
@@ -22,7 +24,7 @@ const platforms = [
   'unity',
 ] as const;
 
-export type DocPlatform = (typeof platforms)[number];
+type DocPlatform = (typeof platforms)[number];
 
 const performancePlatforms: DocPlatform[] = [
   'dotnet',
@@ -43,12 +45,10 @@ function validDocPlatform(platform: any): platform is DocPlatform {
   return platforms.includes(platform);
 }
 
-export function getDocsPlatform(
-  platform: string,
-  performanceOnly: boolean
-): DocPlatform | null {
-  // react-native is the only platform that has a dash, and supports performance so we can skip that check
-  if (platform === 'react-native') {
+function getDocsPlatform(platform: string, performanceOnly: boolean): DocPlatform | null {
+  // react-native is the only platform that has a dash, and supports performance so we can skip that check.
+  // Expo projects use the React Native SDK and docs.
+  if (isReactNativePlatform(platform)) {
     return 'react-native';
   }
   const index = platform.indexOf('-');
@@ -71,14 +71,4 @@ export function getConfigurePerformanceDocsLink(
   return docsPlatform === null
     ? null // this platform does not support performance
     : `https://docs.sentry.io/platforms/${docsPlatform}/tracing/`;
-}
-
-export function getConfigureIntegrationsDocsLink(
-  project: AvatarProject | undefined
-): string | null {
-  const platform = project?.platform ?? null;
-  const docsPlatform = platform ? getDocsPlatform(platform, true) : null;
-  return docsPlatform === null
-    ? null // this platform does not support performance
-    : `https://docs.sentry.io/platforms/${docsPlatform}/configuration/integrations`;
 }

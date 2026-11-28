@@ -2,14 +2,14 @@ import {useCallback, useEffect, useMemo, useState} from 'react';
 import * as Sentry from '@sentry/react';
 import type {Location} from 'history';
 
+import {DEFAULT_REPLAY_LIST_SORT} from 'sentry/components/replays/table/useReplayTableSort';
 import type {Organization} from 'sentry/types/organization';
-import EventView from 'sentry/utils/discover/eventView';
+import {EventView} from 'sentry/utils/discover/eventView';
 import {doDiscoverQuery} from 'sentry/utils/discover/genericDiscoverQuery';
 import {decodeScalar} from 'sentry/utils/queryString';
-import {DEFAULT_SORT} from 'sentry/utils/replays/fetchReplayList';
-import useApi from 'sentry/utils/useApi';
-import type {ReplayListLocationQuery} from 'sentry/views/replays/types';
-import {REPLAY_LIST_FIELDS} from 'sentry/views/replays/types';
+import {useApi} from 'sentry/utils/useApi';
+import type {ReplayListLocationQuery} from 'sentry/views/explore/replays/types';
+import {REPLAY_LIST_FIELDS} from 'sentry/views/explore/replays/types';
 
 type Options = {
   location: Location;
@@ -32,16 +32,13 @@ export type EventSpanData = {
 };
 
 type Return = {
-  data: null | {
-    events: EventSpanData[];
-    replayRecordsEventView: EventView;
-  };
+  data: null | {events: EventSpanData[]; replayRecordsEventView: EventView};
   fetchError: any;
   isFetching: boolean;
   pageLinks: null | string;
 };
 
-function useReplaysFromTransaction({
+export function useReplaysFromTransaction({
   location,
   organization,
   replayIdsEventView,
@@ -90,25 +87,21 @@ function useReplaysFromTransaction({
       fields: REPLAY_LIST_FIELDS,
       projects: [],
       query: response.replayIds.length ? `id:[${String(response.replayIds)}]` : undefined,
-      orderby: decodeScalar(location.query.sort, DEFAULT_SORT),
+      orderby: decodeScalar(location.query.sort, DEFAULT_REPLAY_LIST_SORT),
     });
   }, [location.query.sort, response.replayIds]);
 
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect
     fetchReplayIds();
   }, [fetchReplayIds]);
 
   return {
     data: replayRecordsEventView
-      ? {
-          events: response.events,
-          replayRecordsEventView,
-        }
+      ? {events: response.events, replayRecordsEventView}
       : null,
     fetchError,
     isFetching: !fetchError && !response.replayIds,
     pageLinks: response.pageLinks,
   };
 }
-
-export default useReplaysFromTransaction;

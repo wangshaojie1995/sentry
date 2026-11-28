@@ -2,10 +2,11 @@ import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
 import {openInviteMembersModal} from 'sentry/actionCreators/modal';
-import {CommitRow} from 'sentry/components/commitRow';
 import type {Commit, Repository} from 'sentry/types/integrations';
 import {RepositoryStatus} from 'sentry/types/integrations';
 import type {User} from 'sentry/types/user';
+
+import {CommitRow} from './commitRow';
 
 jest.mock('sentry/components/hovercard', () => {
   return {
@@ -46,23 +47,16 @@ const baseCommit: Commit = {
 
 // static/app/components/hovercard.tsx
 describe('commitRow', () => {
-  it('renders custom avatar', () => {
-    render(<CommitRow commit={baseCommit} customAvatar="Custom Avatar" />);
-    expect(screen.getByText(/Custom Avatar/)).toBeInTheDocument();
-  });
-
   it('renders invite flow for non associated users', async () => {
-    const commit: Commit = {
+    const commit = {
       ...baseCommit,
-      author: {
-        ...baseCommit.author,
-        id: undefined as unknown as string,
-      },
+      author: {...baseCommit.author, id: undefined as unknown as string},
     } as Commit;
 
     render(<CommitRow commit={commit} />);
+    await userEvent.hover(screen.getByText('Author'));
     expect(
-      screen.getByText(
+      await screen.findByText(
         textWithMarkupMatcher(
           /The email author@commit.com is not a member of your organization./
         )
@@ -78,12 +72,9 @@ describe('commitRow', () => {
   });
 
   it('renders commit info', () => {
-    const commit: Commit = {
+    const commit = {
       ...baseCommit,
-      author: {
-        ...baseCommit.author,
-        id: '0' as unknown as string,
-      },
+      author: {...baseCommit.author, id: '0' as unknown as string},
     } as Commit;
 
     render(<CommitRow commit={commit} />);
@@ -97,15 +88,14 @@ describe('commitRow', () => {
       pullRequest: {
         id: '9',
         title: 'cool pr',
+        message: null,
+        dateCreated: '2022-10-07T19:35:27.370422Z',
         externalUrl: 'https://github.com/getsentry/sentry/pull/1',
         repository: {
           id: '14',
           name: 'example',
           url: '',
-          provider: {
-            id: 'unknown',
-            name: 'Unknown Provider',
-          },
+          provider: {id: 'unknown', name: 'Unknown Provider'},
           status: RepositoryStatus.ACTIVE,
           dateCreated: '2022-10-07T19:35:27.370422Z',
           integrationId: '14',
@@ -118,14 +108,9 @@ describe('commitRow', () => {
     const handlePullRequestClick = jest.fn();
     render(<CommitRow commit={commit} onPullRequestClick={handlePullRequestClick} />);
 
-    const pullRequestButton = screen.getByRole('button', {name: 'View Pull Request'});
-    expect(pullRequestButton).toBeInTheDocument();
-    expect(pullRequestButton).toHaveAttribute(
-      'href',
-      'https://github.com/getsentry/sentry/pull/1'
-    );
-
-    await userEvent.click(pullRequestButton);
-    expect(handlePullRequestClick).toHaveBeenCalledTimes(1);
+    const prLink = screen.getByRole('link', {name: /ref\(commitRow\):/i});
+    expect(prLink).toHaveAttribute('href', 'https://github.com/getsentry/sentry/pull/1');
+    await userEvent.click(prLink);
+    expect(handlePullRequestClick).toHaveBeenCalled();
   });
 });

@@ -3,11 +3,7 @@
 // that do not hold any value as they cannot be evaluated and then evaluate
 // the postfix notation.
 
-import {
-  BooleanOperator,
-  Token,
-  type TokenResult,
-} from 'sentry/components/searchSyntax/parser';
+import {BooleanOperator, Token, type TokenResult} from './parser';
 
 export type ProcessedTokenResult =
   | TokenResult<Token>
@@ -50,8 +46,8 @@ export function toFlattened(tokens: Array<TokenResult<Token>>): ProcessedTokenRe
     }
   }
 
-  for (let i = 0; i < tokens.length; i++) {
-    flatten(tokens[i]!);
+  for (const token of tokens) {
+    flatten(token);
   }
 
   return flattened_result;
@@ -139,7 +135,7 @@ export function toPostFix(tokens: Array<TokenResult<Token>>): ProcessedTokenResu
           }
           // we dont need to check for balanced parens as the parser grammar will only succeed
           // in parsing the input string if the parens are balanced.
-          result.push(stack.pop() as ProcessedTokenResult);
+          result.push(stack.pop()!);
         }
         break;
       }
@@ -152,7 +148,7 @@ export function toPostFix(tokens: Array<TokenResult<Token>>): ProcessedTokenResu
 
   // Push the remained of the operators to the output
   while (stack.length > 0) {
-    result.push(stack.pop() as ProcessedTokenResult);
+    result.push(stack.pop()!);
   }
 
   return result;

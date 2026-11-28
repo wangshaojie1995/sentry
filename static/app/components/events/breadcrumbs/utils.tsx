@@ -1,32 +1,31 @@
 import {useCallback, useMemo} from 'react';
+import {useTheme, type Theme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconCode} from '@sentry/icons/code';
+import {IconCursorArrow} from '@sentry/icons/cursorArrow';
+import {IconFire} from '@sentry/icons/fire';
+import {IconFix} from '@sentry/icons/fix';
+import {IconInfo} from '@sentry/icons/info';
+import {IconLocation} from '@sentry/icons/location';
+import {IconMobile} from '@sentry/icons/mobile';
+import {IconRefresh} from '@sentry/icons/refresh';
+import {IconSort} from '@sentry/icons/sort';
+import {IconSpan} from '@sentry/icons/span';
+import {IconStack} from '@sentry/icons/stack';
+import {IconUser} from '@sentry/icons/user';
+import {IconWarning} from '@sentry/icons/warning';
+import {IconWifi} from '@sentry/icons/wifi';
 
-import type {SelectOption, SelectSection} from 'sentry/components/compactSelect';
+import type {SelectOption, SelectSection} from '@sentry/scraps/compactSelect';
+
 import {BreadcrumbSort} from 'sentry/components/events/interfaces/breadcrumbs';
 import type {BreadcrumbMeta} from 'sentry/components/events/interfaces/breadcrumbs/types';
 import {
   convertCrumbType,
   getVirtualCrumb,
 } from 'sentry/components/events/interfaces/breadcrumbs/utils';
-import type {ColorConfig} from 'sentry/components/timeline';
-import {
-  IconCode,
-  IconCursorArrow,
-  IconFire,
-  IconFix,
-  IconInfo,
-  IconLocation,
-  IconMobile,
-  IconRefresh,
-  IconSort,
-  IconSpan,
-  IconStack,
-  IconUser,
-  IconWarning,
-  IconWifi,
-} from 'sentry/icons';
+import type {TimelineItemProps} from 'sentry/components/timeline';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import {
   BreadcrumbLevelType,
   BreadcrumbType,
@@ -54,8 +53,11 @@ export const BREADCRUMB_TIME_DISPLAY_OPTIONS = {
 };
 export const BREADCRUMB_TIME_DISPLAY_LOCALSTORAGE_KEY = 'event-breadcrumb-time-display';
 
-const Color = styled('span')<{colorConfig: ColorConfig}>`
-  color: ${p => p.theme[p.colorConfig.icon]};
+const Color = styled('span')<{
+  colorConfig: NonNullable<TimelineItemProps['colorConfig']>;
+}>`
+  display: flex;
+  color: ${p => p.colorConfig.icon};
 `;
 
 /**
@@ -68,22 +70,27 @@ export function getSummaryBreadcrumbs(
   sort: BreadcrumbSort
 ) {
   const sortedCrumbs = sort === BreadcrumbSort.OLDEST ? crumbs : crumbs.toReversed();
-  return sortedCrumbs.slice(0, BREADCRUMB_SUMMARY_COUNT);
+  return sortedCrumbs.slice(
+    0,
+    crumbs.length <= BREADCRUMB_SUMMARY_COUNT + 1
+      ? BREADCRUMB_SUMMARY_COUNT + 1
+      : BREADCRUMB_SUMMARY_COUNT
+  );
 }
 
-export function getBreadcrumbTypeOptions(crumbs: EnhancedCrumb[]) {
+function getBreadcrumbTypeOptions(crumbs: EnhancedCrumb[], theme: Theme) {
   const uniqueCrumbTypes = crumbs.reduce((crumbTypeSet, {breadcrumb: crumb}) => {
     crumbTypeSet.add(crumb.type);
     return crumbTypeSet;
   }, new Set<BreadcrumbType>());
 
-  const typeOptions = [...uniqueCrumbTypes].map<SelectOption<string>>(crumbType => {
+  const typeOptions = Array.from(uniqueCrumbTypes, crumbType => {
     const crumbFilter = getBreadcrumbFilter(crumbType);
     return {
       value: crumbFilter,
       label: crumbFilter,
       leadingItems: (
-        <Color colorConfig={getBreadcrumbColorConfig(crumbType)}>
+        <Color colorConfig={getBreadcrumbColorConfig(theme, crumbType)}>
           <BreadcrumbIcon type={crumbType} />
         </Color>
       ),
@@ -93,30 +100,26 @@ export function getBreadcrumbTypeOptions(crumbs: EnhancedCrumb[]) {
 }
 
 function getBreadcrumbLevelOptions(crumbs: EnhancedCrumb[]) {
-  const crumbLevels = crumbs.reduce(
-    (crumbMap, ec) => {
-      crumbMap[ec.breadcrumb.level] = ec.levelComponent;
-      return crumbMap;
-    },
-    {} as Record<BreadcrumbLevelType, EnhancedCrumb['levelComponent']>
-  );
+  const crumbLevels = crumbs.reduce<
+    Partial<Record<BreadcrumbLevelType, EnhancedCrumb['levelComponent']>>
+  >((crumbMap, ec) => {
+    crumbMap[ec.breadcrumb.level] = ec.levelComponent;
+    return crumbMap;
+  }, {});
 
   const levelOptions = Object.entries(crumbLevels).map<SelectOption<string>>(
     ([crumbLevel, levelComponent]) => {
-      return {
-        value: crumbLevel,
-        label: levelComponent,
-        textValue: crumbLevel,
-      };
+      return {value: crumbLevel, label: levelComponent, textValue: crumbLevel};
     }
   );
   return levelOptions.sort((a, b) => a.value.localeCompare(b.value));
 }
 
 export function useBreadcrumbFilters(crumbs: EnhancedCrumb[]) {
+  const theme = useTheme();
   const filterOptions = useMemo(() => {
     const options: Array<SelectSection<string>> = [];
-    const typeOptions = getBreadcrumbTypeOptions(crumbs);
+    const typeOptions = getBreadcrumbTypeOptions(crumbs, theme);
     if (typeOptions.length) {
       options.push({
         key: 'types',
@@ -134,7 +137,7 @@ export function useBreadcrumbFilters(crumbs: EnhancedCrumb[]) {
     }
 
     return options;
-  }, [crumbs]);
+  }, [crumbs, theme]);
 
   const applyFilters = useCallback(
     (crumbsToFilter: EnhancedCrumb[], options: Array<SelectOption<string>['value']>) => {
@@ -171,7 +174,7 @@ export interface EnhancedCrumb {
   colorConfig: ReturnType<typeof getBreadcrumbColorConfig>;
   filter: ReturnType<typeof getBreadcrumbFilter>;
   iconComponent: ReturnType<typeof BreadcrumbIcon>;
-  levelComponent: ReturnType<typeof BreadcrumbLevel>;
+  levelComponent: React.ReactNode;
   // Display props
   title: ReturnType<typeof getBreadcrumbTitle>;
   meta?: BreadcrumbMeta;
@@ -186,18 +189,41 @@ export interface EnhancedCrumb {
  *
  * Display props are also added to reduce repeated iterations.
  */
-export function getEnhancedBreadcrumbs(event: Event): EnhancedCrumb[] {
+export function getEnhancedBreadcrumbs(event: Event, theme: Theme): EnhancedCrumb[] {
   const breadcrumbEntryIndex =
     event.entries?.findIndex(entry => entry.type === EntryType.BREADCRUMBS) ?? -1;
-  const breadcrumbs: any[] = event.entries?.[breadcrumbEntryIndex]?.data?.values ?? [];
-
-  if (breadcrumbs.length === 0) {
-    return [];
-  }
+  const breadcrumbs: RawCrumb[] =
+    event.entries?.[breadcrumbEntryIndex]?.data?.values ?? [];
 
   // Mapping of breadcrumb index -> breadcrumb meta
   const meta: Record<number, any> =
     event._meta?.entries?.[breadcrumbEntryIndex]?.data?.values ?? {};
+
+  return getEnhancedBreadcrumbsFromValues({
+    breadcrumbs,
+    theme,
+    meta,
+    virtualCrumb: getVirtualCrumb(event),
+  });
+}
+
+/**
+ * Prefer `getEnhancedBreadcrumbs` when an `Event` is available.
+ */
+export function getEnhancedBreadcrumbsFromValues({
+  breadcrumbs,
+  theme,
+  meta = {},
+  virtualCrumb,
+}: {
+  breadcrumbs: RawCrumb[];
+  theme: Theme;
+  meta?: Record<number, any>;
+  virtualCrumb?: RawCrumb;
+}): EnhancedCrumb[] {
+  if (breadcrumbs.length === 0) {
+    return [];
+  }
 
   const enhancedCrumbs = breadcrumbs.map<
     Pick<EnhancedCrumb, 'raw' | 'meta' | 'breadcrumb'>
@@ -208,9 +234,6 @@ export function getEnhancedBreadcrumbs(event: Event): EnhancedCrumb[] {
     breadcrumb: convertCrumbType(raw),
   }));
 
-  // The virtual crumb is a representation of this event, displayed alongside
-  // the rest of the breadcrumbs for more additional context.
-  const virtualCrumb = getVirtualCrumb(event);
   const allCrumbs = virtualCrumb
     ? [...enhancedCrumbs, {breadcrumb: virtualCrumb}]
     : enhancedCrumbs;
@@ -219,7 +242,7 @@ export function getEnhancedBreadcrumbs(event: Event): EnhancedCrumb[] {
   return allCrumbs.map<EnhancedCrumb>(ec => ({
     ...ec,
     title: getBreadcrumbTitle(ec.breadcrumb),
-    colorConfig: getBreadcrumbColorConfig(ec.breadcrumb.type),
+    colorConfig: getBreadcrumbColorConfig(theme, ec.breadcrumb.type),
     filter: getBreadcrumbFilter(ec.breadcrumb.type),
     iconComponent: <BreadcrumbIcon type={ec.breadcrumb.type} />,
     levelComponent: (
@@ -228,7 +251,7 @@ export function getEnhancedBreadcrumbs(event: Event): EnhancedCrumb[] {
   }));
 }
 
-export function getBreadcrumbTitle(crumb: RawCrumb) {
+function getBreadcrumbTitle(crumb: RawCrumb) {
   if (crumb?.type === BreadcrumbType.DEFAULT) {
     return crumb?.category ?? BREADCRUMB_TITLE_PLACEHOLDER.toLocaleLowerCase();
   }
@@ -251,34 +274,66 @@ export function getBreadcrumbTitle(crumb: RawCrumb) {
   }
 }
 
-export function getBreadcrumbColorConfig(type?: BreadcrumbType): ColorConfig {
+function getBreadcrumbColorConfig(
+  theme: Theme,
+  type?: BreadcrumbType
+): NonNullable<TimelineItemProps['colorConfig']> {
   switch (type) {
     case BreadcrumbType.ERROR:
-      return {title: 'red400', icon: 'red400', iconBorder: 'red200'};
+      return {
+        title: theme.tokens.content.danger,
+        icon: theme.tokens.content.danger,
+        iconBorder: theme.tokens.border.transparent.danger.moderate,
+      };
     case BreadcrumbType.WARNING:
-      return {title: 'yellow400', icon: 'yellow400', iconBorder: 'yellow200'};
+      return {
+        title: theme.tokens.content.warning,
+        icon: theme.tokens.content.warning,
+        iconBorder: theme.tokens.border.transparent.warning.moderate,
+      };
     case BreadcrumbType.NAVIGATION:
     case BreadcrumbType.HTTP:
     case BreadcrumbType.QUERY:
     case BreadcrumbType.TRANSACTION:
-      return {title: 'green400', icon: 'green400', iconBorder: 'green200'};
+      return {
+        title: theme.tokens.content.success,
+        icon: theme.tokens.content.success,
+        iconBorder: theme.tokens.border.transparent.success.moderate,
+      };
     case BreadcrumbType.USER:
     case BreadcrumbType.UI:
-      return {title: 'purple400', icon: 'purple400', iconBorder: 'purple200'};
+      return {
+        title: theme.tokens.content.accent,
+        icon: theme.tokens.content.accent,
+        iconBorder: theme.tokens.border.transparent.accent.moderate,
+      };
     case BreadcrumbType.SYSTEM:
     case BreadcrumbType.SESSION:
     case BreadcrumbType.DEVICE:
     case BreadcrumbType.NETWORK:
-      return {title: 'pink400', icon: 'pink400', iconBorder: 'pink200'};
+    case BreadcrumbType.CONNECTIVITY:
+      return {
+        title: theme.tokens.content.promotion,
+        icon: theme.tokens.content.promotion,
+        iconBorder: theme.tokens.border.transparent.promotion.moderate,
+      };
     case BreadcrumbType.INFO:
-      return {title: 'blue400', icon: 'blue300', iconBorder: 'blue200'};
+      return {
+        title: theme.tokens.content.accent,
+        icon: theme.tokens.content.accent,
+        iconBorder: theme.tokens.border.transparent.accent.moderate,
+      };
     case BreadcrumbType.DEBUG:
     default:
-      return {title: 'gray400', icon: 'gray300', iconBorder: 'gray200'};
+      return {
+        title: theme.tokens.content.primary,
+        icon: theme.tokens.content.primary,
+        iconBorder: theme.tokens.border.transparent.neutral.moderate,
+      };
   }
 }
 
-export function getBreadcrumbFilter(type?: BreadcrumbType) {
+function getBreadcrumbFilter(type?: BreadcrumbType) {
   switch (type) {
     case BreadcrumbType.USER:
     case BreadcrumbType.UI:
@@ -307,12 +362,14 @@ export function getBreadcrumbFilter(type?: BreadcrumbType) {
       return t('Device');
     case BreadcrumbType.NETWORK:
       return t('Network');
+    case BreadcrumbType.CONNECTIVITY:
+      return t('Connectivity');
     default:
       return BREADCRUMB_TITLE_PLACEHOLDER;
   }
 }
 
-export function BreadcrumbIcon({type}: {type?: BreadcrumbType}) {
+function BreadcrumbIcon({type}: {type?: BreadcrumbType}) {
   switch (type) {
     case BreadcrumbType.USER:
       return <IconUser size="xs" />;
@@ -341,30 +398,31 @@ export function BreadcrumbIcon({type}: {type?: BreadcrumbType}) {
     case BreadcrumbType.DEVICE:
       return <IconMobile size="xs" />;
     case BreadcrumbType.NETWORK:
+    case BreadcrumbType.CONNECTIVITY:
       return <IconWifi size="xs" />;
     default:
       return <IconCode size="xs" />;
   }
 }
 
-export const BreadcrumbLevel = styled('div')<{level: BreadcrumbLevelType}>`
-  margin: 0 ${space(1)};
+const BreadcrumbLevel = styled('div')<{level: BreadcrumbLevelType}>`
+  margin: 0 ${p => p.theme.space.md};
   font-weight: normal;
-  font-size: ${p => p.theme.fontSizeSmall};
+  font-size: ${p => p.theme.font.size.sm};
   border: 0;
   background: none;
   color: ${p => {
     switch (p.level) {
       case BreadcrumbLevelType.ERROR:
       case BreadcrumbLevelType.FATAL:
-        return p.theme.red400;
+        return p.theme.colors.red500;
       case BreadcrumbLevelType.WARNING:
-        return p.theme.yellow400;
+        return p.theme.colors.yellow500;
       default:
       case BreadcrumbLevelType.DEBUG:
       case BreadcrumbLevelType.INFO:
       case BreadcrumbLevelType.LOG:
-        return p.theme.gray300;
+        return p.theme.tokens.content.secondary;
     }
   }};
   display: ${p => (p.level === BreadcrumbLevelType.UNDEFINED ? 'none' : 'block')};

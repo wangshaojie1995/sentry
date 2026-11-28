@@ -1,0 +1,39 @@
+name: Update baseline-browser-mapping
+on:
+  # baseline-browser-mapping (browserslist) marks itself as stale after 2 months
+  # this GHA runs monthly to keep the baseline fresh
+  workflow_dispatch:
+  schedule:
+    # 1st of every month at 10am SF time (17:00 UTC)
+    - cron: '0 17 1 * *'
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        with:
+          persist-credentials: true
+
+      - uses: $/.github/actions/setup-node-pnpm
+
+      - name: Update baseline-browser-mapping
+        run: pnpm update baseline-browser-mapping
+
+      - name: Check for changes
+        id: diff
+        run: |
+          if git diff --quiet pnpm-lock.yaml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create Pull Request
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .github/workflows/scripts/publish-baseline-browser-mapping-pr.sh

@@ -1,110 +1,83 @@
-import {Fragment, useCallback, useEffect, useRef, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import styled from '@emotion/styled';
-import {AnimatePresence} from 'framer-motion';
 
-import {Overlay} from 'sentry/components/overlay';
-import {space} from 'sentry/styles/space';
+import {Overlay} from '@sentry/scraps/overlay';
+import {Text} from '@sentry/scraps/text';
 
-const TOOLTIP_OFFSET = 10;
+import {formatChartDateTime} from 'sentry/components/charts/formatChartDateTime';
+import {formatDuration} from 'sentry/utils/duration/formatDuration';
+import {divide} from 'sentry/utils/number/divide';
+import {toPercent} from 'sentry/utils/number/toPercent';
+import {useReplayPrefs} from 'sentry/utils/replays/playback/providers/replayPreferencesContext';
+import {useReplayReader} from 'sentry/utils/replays/playback/providers/replayReaderProvider';
+import {useCurrentHoverTime} from 'sentry/utils/replays/playback/providers/useCurrentHoverTime';
 
-type Props = {
-  /**
-   * Text of the cursor tooltip.
-   */
-  labelText: string;
-  children?: React.ReactNode;
-  /**
-   * May be set to false to disable rendering the timeline cursor
-   */
-  enabled?: boolean;
-};
+type Props = {container: HTMLElement};
 
-function TimelineTooltip({enabled = true, labelText}: Props) {
-  const rafIdRef = useRef<number | null>(null);
-  const labelRef = useRef<HTMLDivElement>(null);
+export function TimelineTooltip({container}: Props) {
+  const replay = useReplayReader();
+  const [prefs] = useReplayPrefs();
+  const timestampType = prefs.timestampType;
 
-  const [isVisible, setIsVisible] = useState(false);
-  const [offsetLeft, setOffsetLeft] = useState(0);
+  const labelRef = useRef<HTMLDivElement | null>(null);
 
-  const portal = document.getElementById('replay-timeline-player');
+  const durationMs = replay?.getDurationMs() ?? 0;
+  const startTimestamp = replay?.getStartTimestampMs() ?? 0;
+  const [currentHoverTime] = useCurrentHoverTime();
 
-  const handleMouseMove = useCallback(
-    (e: MouseEvent) => {
-      if (rafIdRef.current !== null) {
-        window.cancelAnimationFrame(rafIdRef.current);
-      }
+  const timeoutRef = useRef<number | undefined>(undefined);
 
-      if (portal === null) {
-        return;
-      }
-
-      const containerRect = portal.getBoundingClientRect();
-
-      // Instead of using onMouseEnter / onMouseLeave we check if the mouse is
-      // within the containerRect. This proves to be less glitchy as some
-      // elements within the container may trigger an onMouseLeave even when
-      // the mouse is still "inside" of the container
-      const isInsideContainer =
-        e.clientX > containerRect.left &&
-        e.clientX < containerRect.right &&
-        e.clientY > containerRect.top &&
-        e.clientY < containerRect.bottom;
-
-      if (isInsideContainer !== isVisible) {
-        setIsVisible(isInsideContainer);
-      }
-
-      rafIdRef.current = window.requestAnimationFrame(() => {
-        if (portal === null || labelRef.current === null) {
-          return;
-        }
-
-        setOffsetLeft(e.clientX - containerRect.left + TOOLTIP_OFFSET);
-
-        labelRef.current.innerText = labelText;
-      });
-    },
-    [isVisible, labelText, portal]
-  );
-
+  // Use a timeout instead of hiding right away, to avoid flickering.
+  const [lastHoverTime, setLastHoverTime] = useState<number | undefined>(undefined);
   useEffect(() => {
-    if (enabled) {
-      window.addEventListener('mousemove', handleMouseMove);
+    if (currentHoverTime === undefined) {
+      timeoutRef.current = window.setTimeout(() => {
+        setLastHoverTime(undefined);
+      }, 0);
     } else {
-      setIsVisible(false);
+      if (timeoutRef.current) {
+        window.clearTimeout(timeoutRef.current);
+        timeoutRef.current = undefined;
+      }
+      // oxlint-disable-next-line react/set-state-in-effect
+      setLastHoverTime(currentHoverTime);
     }
 
-    return () => window.removeEventListener('mousemove', handleMouseMove);
-  }, [enabled, handleMouseMove]);
+    return () => {
+      if (timeoutRef.current) {
+        window.clearTimeout(timeoutRef.current);
+      }
+    };
+  }, [currentHoverTime]);
 
-  if (!portal) {
-    return null;
-  }
-
-  const cursorLabel = (
+  return createPortal(
     <CursorLabel
       ref={labelRef}
-      animated
-      overlayStyle={{transform: `translate(${offsetLeft}px, 0px) !important`}}
-    />
+      style={{
+        display: lastHoverTime === undefined ? 'none' : 'block',
+        left: toPercent(divide(lastHoverTime ?? 0, durationMs)),
+        transform: 'translateX(10px)',
+      }}
+    >
+      <Text size="sm" tabular style={{fontWeight: 'normal'}}>
+        {timestampType === 'absolute'
+          ? formatChartDateTime(startTimestamp + (lastHoverTime ?? 0), 'replayTime')
+          : formatDuration({
+              duration: [lastHoverTime ?? 0, 'ms'],
+              precision: 'ms',
+              style: 'hh:mm:ss.sss',
+            })}
+      </Text>
+    </CursorLabel>,
+    container
   );
-
-  return isVisible ? (
-    <Fragment>
-      {createPortal(<AnimatePresence>{cursorLabel}</AnimatePresence>, portal)}
-    </Fragment>
-  ) : null;
 }
 
 const CursorLabel = styled(Overlay)`
-  font-variant-numeric: tabular-nums;
-  width: max-content;
-  padding: ${space(0.75)} ${space(1)};
-  color: ${p => p.theme.textColor};
-  font-size: ${p => p.theme.fontSizeSmall};
-  line-height: 1.2;
   position: absolute;
+  padding: ${p => p.theme.space['2xs']} ${p => p.theme.space.sm};
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 1000;
 `;
-
-export default TimelineTooltip;

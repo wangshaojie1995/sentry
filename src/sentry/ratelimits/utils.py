@@ -20,7 +20,8 @@ from . import backend as ratelimiter
 logger = logging.getLogger("sentry.api.rate-limit")
 
 if TYPE_CHECKING:
-    from sentry.models.apitoken import ApiToken
+    from django.contrib.auth.models import AnonymousUser
+
     from sentry.models.organization import Organization
     from sentry.users.models.user import User
 
@@ -75,29 +76,49 @@ def get_rate_limit_key(
     )
     request_user = getattr(request, "user", None)
 
-    from django.contrib.auth.models import AnonymousUser
+    # During impersonation, use the actual_user (the impersonator) for rate limiting
+    # This ensures rate limits are applied to the staff member doing the impersonation,
+    # not the user being impersonated
+    actual_user = getattr(request, "actual_user", None)
+    if actual_user is not None:
+        request_user = actual_user
 
+    from sentry.auth.principal import acting_user_id, has_user
     from sentry.auth.system import is_system_auth
     from sentry.hybridcloud.models.apitokenreplica import ApiTokenReplica
     from sentry.models.apikey import ApiKey
+    from sentry.service_accounts.auth import is_service_account_auth
 
     # Don't Rate Limit System Token Requests
     if is_system_auth(request_auth):
         return None
 
-    if is_api_token_auth(request_auth) and request_user:
+    id: int | str | None
+    if is_service_account_auth(request_auth):
+        # User limits, in a bucket of the account's own rather than its caller's IP.
+        category = "user"
+        id = f"service_account:{request_auth.entity_id}"
+
+    elif is_api_token_auth(request_auth) and request_user:
+        token_id: int | None = None
+        token_org_id = None
         if isinstance(request_auth, ApiToken):
             token_id = request_auth.id
-        elif isinstance(request_auth, AuthenticatedToken) and request_auth.entity_id is not None:
+        elif isinstance(request_auth, AuthenticatedToken):
+            # No entity_id when it's from SENTRY_EXTRA_API_AUTHENTICATION.
             token_id = request_auth.entity_id
+            token_org_id = request_auth.organization_id
         elif isinstance(request_auth, ApiTokenReplica) and request_auth.apitoken_id is not None:
             token_id = request_auth.apitoken_id
+            token_org_id = request_auth.organization_id
         else:
             assert False  # Can't happen as asserted by is_api_token_auth check
 
-        if request_user.is_sentry_app:
+        if getattr(request_user, "is_sentry_app", False):
             category = "org"
-            id = get_organization_id_from_token(token_id)
+            id = token_org_id
+            if id is None and token_id is not None:
+                id = get_organization_id_from_token(token_id)
 
             # Fallback to IP address limit if we can't find the organization
             if id is None and ip_address is not None:
@@ -107,13 +128,9 @@ def get_rate_limit_key(
             category = "user"
             id = request_auth.user_id
 
-    elif (
-        not isinstance(request_auth, ApiKey)
-        and request_user
-        and not isinstance(request_user, AnonymousUser)
-    ):
+    elif not isinstance(request_auth, ApiKey) and request_user and has_user(request_user):
         category = "user"
-        id = request_user.id
+        id = acting_user_id(request_user)
 
     # ApiKeys & OrgAuthTokens will be treated with IP ratelimits
     elif ip_address is not None:
@@ -149,7 +166,7 @@ def get_rate_limit_config(
     view_cls: type[object],
     view_args: Any = None,
     view_kwargs: Any = None,
-) -> RateLimitConfig | None:
+) -> RateLimitConfig:
     """Read the rate limit config from the view to be used for the rate limit check.
 
     If there is no rate limit defined on the view_cls, use the rate limit defined for the group
@@ -218,8 +235,8 @@ def finish_request(key: str, request_uid: str) -> None:
 def for_organization_member_invite(
     organization: Organization,
     email: str,
-    user: User | None = None,
-    auth: ApiToken | None = None,
+    user: User | AnonymousUser | None = None,
+    auth: AuthenticatedToken | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> bool:
     """
@@ -251,9 +268,7 @@ def for_organization_member_invite(
                 **config["members:invite-by-org"],
             ),
             ratelimiter.is_limited(
-                "members:org-invite-to-email:{}-{}".format(
-                    organization.id, md5_text(email.lower()).hexdigest()
-                ),
+                f"members:org-invite-to-email:{organization.id}-{md5_text(email.lower()).hexdigest()}",
                 **config["members:org-invite-to-email"],
             ),
         )

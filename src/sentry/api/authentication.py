@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
+import time
 from collections.abc import Callable, Iterable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NoReturn
 
+import sentry_sdk
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
-from django.urls import resolve
+from django.core.cache import cache
+from django.http import HttpHeaders, HttpRequest
+from django.urls import Resolver404, resolve
+from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.utils.encoding import force_str
+from jwt import MissingRequiredClaimError, PyJWTError
 from rest_framework.authentication import (
     BaseAuthentication,
     BasicAuthentication,
@@ -20,11 +27,12 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.request import Request
 from sentry_relay.exceptions import UnpackError
 
-from sentry import options
+from sentry import features, options
 from sentry.auth.services.auth import AuthenticatedToken
+from sentry.auth.superuser import resolve_superuser_access
 from sentry.auth.system import SystemToken, is_internal_ip
 from sentry.hybridcloud.models import ApiKeyReplica, ApiTokenReplica, OrgAuthTokenReplica
-from sentry.hybridcloud.rpc.service import compare_signature
+from sentry.hybridcloud.rpc.service import RpcAuthenticationSetupException, compare_signature
 from sentry.models.apiapplication import ApiApplication
 from sentry.models.apikey import ApiKey
 from sentry.models.apitoken import ApiToken
@@ -37,13 +45,21 @@ from sentry.models.projectkey import ProjectKey
 from sentry.models.relay import Relay
 from sentry.organizations.services.organization import organization_service
 from sentry.relay.utils import get_header_relay_id, get_header_relay_signature
+from sentry.seer import agent_token
 from sentry.sentry_apps.models.sentry_app import SentryApp
+from sentry.sentry_apps.models.sentry_app_installation import SentryAppInstallation
+from sentry.sentry_apps.token_exchange.util import GrantTypes
+from sentry.service_accounts.auth import authenticate_service_account, resolve_service_account
+from sentry.service_accounts.models import ServiceAccountToken, ServiceAccountTokenReplica
+from sentry.service_accounts.tokens import SERVICE_ACCOUNT_TOKEN_PREFIX
 from sentry.silo.base import SiloLimit, SiloMode
+from sentry.types.superuser import from_viewer_context_superuser
 from sentry.users.models.user import User
 from sentry.users.services.user import RpcUser
 from sentry.users.services.user.service import user_service
+from sentry.utils import jwt, metrics
+from sentry.utils.auth import record_suspended_user_rejection
 from sentry.utils.linksign import process_signature
-from sentry.utils.sdk import Scope
 from sentry.utils.security.orgauthtoken_token import SENTRY_ORG_AUTH_TOKEN_PREFIX, hash_token
 
 logger = logging.getLogger("sentry.api.authentication")
@@ -86,29 +102,54 @@ class AuthenticationSiloLimit(SiloLimit):
         )
 
 
-def is_internal_relay(request, public_key):
+def is_internal_relay(request: HttpRequest, public_key: str) -> bool:
     """
     Checks if the relay is trusted (authorized for all project configs)
     """
 
     # check legacy whitelisted public_key settings
     # (we can't check specific relays but we can check public keys)
-    if settings.DEBUG or public_key in settings.SENTRY_RELAY_WHITELIST_PK:
+    if settings.DEBUG:
         return True
 
-    return is_internal_ip(request)
+    if public_key in settings.SENTRY_RELAY_WHITELIST_PK:
+        metrics.incr(
+            "relay.is_internal_relay",
+            tags={"reason": "whitelist_pk"},
+            sample_rate=1.0,
+        )
+        return True
+
+    if is_internal_ip(request) and options.get("relay.allow_internal_ip_auth"):
+        metrics.incr(
+            "relay.is_internal_relay",
+            tags={"reason": "internal_ip"},
+            sample_rate=1.0,
+        )
+        return True
+
+    return False
 
 
-def is_static_relay(request):
+def is_static_relay(request: HttpRequest) -> bool:
     """
     Checks if the request comes from a statically configured relay
 
     Note: Only checks the relay_id (no public key validation is done).
     """
     relay_id = get_header_relay_id(request)
-    static_relays = options.get("relay.static_auth")
-    relay_info = static_relays.get(relay_id)
-    return relay_info is not None
+    static_relays = settings.SENTRY_RELAY_STATIC_AUTH
+    relay_info = static_relays.get(relay_id) if relay_id is not None else None
+
+    if relay_info is not None:
+        metrics.incr(
+            "relay.is_internal_relay",
+            tags={"reason": "static_relay"},
+            sample_rate=1.0,
+        )
+        return True
+
+    return False
 
 
 def relay_from_id(request: Request, relay_id: str) -> tuple[Relay | None, bool]:
@@ -122,7 +163,7 @@ def relay_from_id(request: Request, relay_id: str) -> tuple[Relay | None, bool]:
 
     # first see if we have a statically configured relay and therefore we don't
     # need to go to the database for it
-    static_relays = options.get("relay.static_auth")
+    static_relays = settings.SENTRY_RELAY_STATIC_AUTH
     relay_info = static_relays.get(relay_id)
 
     if relay_info is not None:
@@ -141,7 +182,7 @@ def relay_from_id(request: Request, relay_id: str) -> tuple[Relay | None, bool]:
             return None, False  # no Relay found
 
 
-def update_token_access_record(auth: object):
+def update_token_access_record(auth: object) -> None:
     """
     Perform updates to token models for security purposes (i.e. 'date_last_used')
     """
@@ -158,7 +199,7 @@ class QuietBasicAuthentication(BasicAuthentication):
         user: int | User | RpcUser | None | AnonymousUser,
         request_auth: Any,
         entity_id_tag: str | None = None,
-        **tags,
+        **tags: Any,
     ) -> tuple[RpcUser | AnonymousUser, AuthenticatedToken | None]:
         if isinstance(user, int):
             user = user_service.get_user(user_id=user)
@@ -169,10 +210,13 @@ class QuietBasicAuthentication(BasicAuthentication):
 
         auth_token = AuthenticatedToken.from_token(request_auth)
         if auth_token and entity_id_tag:
-            scope = Scope.get_isolation_scope()
+            scope = sentry_sdk.get_isolation_scope()
             scope.set_tag(entity_id_tag, auth_token.entity_id)
+            if auth_token.entity_id is not None:
+                scope.set_attribute(entity_id_tag, auth_token.entity_id)
             for k, v in tags.items():
                 scope.set_tag(k, v)
+                scope.set_attribute(k, v.decode() if isinstance(v, bytes) else v)
 
         return (user, auth_token)
 
@@ -183,10 +227,14 @@ class StandardAuthentication(QuietBasicAuthentication):
     def accepts_auth(self, auth: list[bytes]) -> bool:
         return bool(auth) and auth[0].lower() == self.token_name
 
+    def authenticate_header(self, request: Request) -> str:
+        """Return WWW-Authenticate header value for 401 responses per RFC 6750 Section 3."""
+        return f'{self.token_name.decode().title()} realm="api"'
+
     def authenticate_token(self, request: Request, token_str: str) -> tuple[Any, Any]:
         raise NotImplementedError
 
-    def authenticate(self, request: Request):
+    def authenticate(self, request: Request) -> tuple[Any, Any] | None:
         auth = get_authorization_header(request).split()
 
         if not self.accepts_auth(auth):
@@ -202,9 +250,9 @@ class StandardAuthentication(QuietBasicAuthentication):
         return self.authenticate_token(request, force_str(auth[1]))
 
 
-@AuthenticationSiloLimit(SiloMode.REGION)
+@AuthenticationSiloLimit(SiloMode.CELL)
 class RelayAuthentication(BasicAuthentication):
-    def authenticate(self, request: Request):
+    def authenticate(self, request: Request) -> tuple[AnonymousUser, None]:
         relay_id = get_header_relay_id(request)
         relay_sig = get_header_relay_signature(request)
         if not relay_id:
@@ -214,9 +262,10 @@ class RelayAuthentication(BasicAuthentication):
         return self.authenticate_credentials(relay_id, relay_sig, request)
 
     def authenticate_credentials(
-        self, relay_id: str, relay_sig: str, request=None
+        self, relay_id: str, relay_sig: str, request: Request | None = None
     ) -> tuple[AnonymousUser, None]:
-        Scope.get_isolation_scope().set_tag("relay_id", relay_id)
+        sentry_sdk.get_isolation_scope().set_tag("relay_id", relay_id)
+        sentry_sdk.get_isolation_scope().set_attribute("relay_id", relay_id)
 
         if request is None:
             raise AuthenticationFailed("missing request")
@@ -241,20 +290,22 @@ class RelayAuthentication(BasicAuthentication):
         return (AnonymousUser(), None)
 
 
-@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.REGION)
+@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.CELL)
 class ApiKeyAuthentication(QuietBasicAuthentication):
     token_name = b"basic"
 
     def accepts_auth(self, auth: list[bytes]) -> bool:
         return bool(auth) and auth[0].lower() == self.token_name
 
-    def authenticate_credentials(self, userid, password, request=None):
+    def authenticate_credentials(
+        self, userid: str, password: str | None, request: HttpRequest | None = None
+    ) -> Any:
         # We don't use request, but it needs to be passed through to DRF 3.7+.
         if password:
             return None
 
         key: ApiKeyReplica | ApiKey
-        if SiloMode.get_current_mode() == SiloMode.REGION:
+        if SiloMode.get_current_mode() == SiloMode.CELL:
             key_replica = ApiKeyReplica.objects.filter(key=userid).last()
             if key_replica is None:
                 raise AuthenticationFailed("API key is not valid")
@@ -272,12 +323,20 @@ class ApiKeyAuthentication(QuietBasicAuthentication):
         return self.transform_auth(None, key, "api_key")
 
 
-@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.REGION)
+@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.CELL)
 class SessionNoAuthTokenAuthentication(SessionAuthentication):
-    def authenticate(self, request: Request):
+    """
+    Authentication that only allows session-based authentication.
+    Rejects any token-based authentication (Bearer, Basic, etc.).
+    """
+
+    def authenticate(self, request: Request) -> tuple[Any, Any] | None:
+        # Check if there's any authorization header - if so, reject it
         auth = get_authorization_header(request)
         if auth:
             return None
+
+        # Use session authentication
         return super().authenticate(request)
 
 
@@ -292,7 +351,7 @@ class ClientIdSecretAuthentication(QuietBasicAuthentication):
     For example, the request to exchange a Grant Code for an Api Token.
     """
 
-    def authenticate(self, request: Request):
+    def authenticate(self, request: Request) -> tuple[Any, Any] | None:
         if not request.data:
             raise AuthenticationFailed("Invalid request")
 
@@ -309,7 +368,9 @@ class ClientIdSecretAuthentication(QuietBasicAuthentication):
         except ApiApplication.DoesNotExist:
             raise invalid_pair_error
 
-        if not constant_time_compare(application.client_secret, client_secret):
+        if application.client_secret is None or not constant_time_compare(
+            application.client_secret, client_secret
+        ):
             raise invalid_pair_error
 
         try:
@@ -321,7 +382,126 @@ class ClientIdSecretAuthentication(QuietBasicAuthentication):
         return self.transform_auth(user_id, None)
 
 
-@AuthenticationSiloLimit(SiloMode.REGION, SiloMode.CONTROL)
+# Client-secret JWTs are single-use assertions, so they only need to live long enough to be sent.
+MAX_CLIENT_SECRET_JWT_LIFETIME_SECONDS = 5 * 60
+
+
+def get_payload_from_client_secret_jwt(
+    headers: HttpHeaders, installation: SentryAppInstallation
+) -> dict[str, Any]:
+    auth_header = headers.get("Authorization")
+    if auth_header is None:
+        raise AuthenticationFailed("Header is in invalid form")
+
+    tokens = auth_header.split(" ")  # Should be Bearer <token>
+    if tokens[0].lower() != "bearer":
+        raise AuthenticationFailed("Bearer not present in token")
+
+    application = installation.sentry_app.application
+    if application is None:
+        raise AuthenticationFailed("Application not found")
+
+    client_secret = application.client_secret
+    if client_secret is None:
+        raise AuthenticationFailed("Application does not have a client secret")
+
+    try:
+        encoded_jwt = tokens[1]
+    except IndexError:
+        raise AuthenticationFailed("Invalid Authorization header, should be Bearer <token>")
+
+    try:
+        payload = jwt.decode(encoded_jwt, client_secret, algorithms=["HS256"])
+    except MissingRequiredClaimError as e:
+        logger.warning(
+            "client_secret_jwt_auth.missing_required_claim",
+            extra={
+                "sentry_app_id": installation.sentry_app_id,
+                "installation_id": installation.id,
+                "claim": e.claim,
+            },
+        )
+        raise AuthenticationFailed("Could not validate JWT") from e
+    except Exception as e:
+        raise AuthenticationFailed("Could not validate JWT") from e
+
+    return payload
+
+
+class JWTClientSecretAuthentication(QuietBasicAuthentication):
+    """
+    Authenticates a Sentry App by validating given JWT was issued by the Sentry App
+
+    Currently used for authenticating requests to manually refresh an installation's API token.
+    Expects the URL to contain a `uuid` in the path
+    """
+
+    def _create_cache_key(self, sentry_app_id: int, jti: str) -> str:
+        jti_digest = hashlib.sha256(jti.encode()).hexdigest()
+        return f"jwt_client_secret:{sentry_app_id}:{jti_digest}"
+
+    def authenticate(self, request: Request) -> tuple[Any, Any] | None:
+        if not request.data:
+            raise AuthenticationFailed("Invalid request")
+
+        if request.data.get("grant_type") != GrantTypes.CLIENT_SECRET_JWT:
+            return None
+
+        path_params = request.resolver_match
+        installation_uuid = path_params.kwargs.get("uuid") if path_params else None
+        if not installation_uuid:
+            raise AuthenticationFailed("Installation UUID not found")
+
+        try:
+            installation = SentryAppInstallation.objects.get(uuid=installation_uuid)
+        except SentryAppInstallation.DoesNotExist:
+            raise AuthenticationFailed("Installation not found")
+
+        application = installation.sentry_app.application
+        if application is None:
+            raise AuthenticationFailed("Application not found")
+        payload = get_payload_from_client_secret_jwt(request.headers, installation)
+        # Store the JWT payload on the request object for later use
+        setattr(request, "jwt_payload", payload)
+
+        valid_client_id = payload.get("iss") is not None and constant_time_compare(
+            payload["iss"], application.client_id
+        )
+        if not valid_client_id:
+            raise AuthenticationFailed("JWT is not valid for this application")
+
+        jti = payload.get("jti")
+        if not jti:
+            raise AuthenticationFailed("JWT is missing a jti claim")
+
+        seconds_until_expiry = int(payload["exp"]) - int(time.time())
+        if seconds_until_expiry > MAX_CLIENT_SECRET_JWT_LIFETIME_SECONDS:
+            logger.warning(
+                "client_secret_jwt_auth.exp_too_far_in_future",
+                extra={
+                    "sentry_app_id": installation.sentry_app_id,
+                    "installation_id": installation.id,
+                    "seconds_until_expiry": seconds_until_expiry,
+                },
+            )
+            raise AuthenticationFailed("JWT expiration is too far in the future")
+
+        cache_key = self._create_cache_key(installation.sentry_app_id, jti)
+        # Atomically remember the jti until the JWT expires so it can't be reused while still valid.
+        if not cache.add(cache_key, True, timeout=max(seconds_until_expiry, 1)):
+            logger.warning(
+                "client_secret_jwt_auth.jti_reused",
+                extra={
+                    "sentry_app_id": installation.sentry_app_id,
+                    "installation_id": installation.id,
+                },
+            )
+            raise AuthenticationFailed("JWT has already been used")
+
+        return self.transform_auth(installation.sentry_app.proxy_user_id, None)
+
+
+@AuthenticationSiloLimit(SiloMode.CELL, SiloMode.CONTROL)
 class UserAuthTokenAuthentication(StandardAuthentication):
     token_name = b"bearer"
 
@@ -336,13 +516,13 @@ class UserAuthTokenAuthentication(StandardAuthentication):
         5. If found, update the token's hashed value and return the token.
         6. If not found via hash or plaintext value, raise AuthenticationFailed
 
-        Returns `ApiTokenReplica` if running in REGION silo or
+        Returns `ApiTokenReplica` if running in CELL silo or
         `ApiToken` if running in CONTROL silo.
         """
 
         hashed_token = hashlib.sha256(token_str.encode()).hexdigest()
 
-        if SiloMode.get_current_mode() == SiloMode.REGION:
+        if SiloMode.get_current_mode() == SiloMode.CELL:
             try:
                 # Try to find the token by its hashed value first
                 return ApiTokenReplica.objects.get(hashed_token=hashed_token)
@@ -385,7 +565,10 @@ class UserAuthTokenAuthentication(StandardAuthentication):
             return True
 
         token_str = force_str(auth[1])
-        return not token_str.startswith(SENTRY_ORG_AUTH_TOKEN_PREFIX)
+        if token_str.startswith((SENTRY_ORG_AUTH_TOKEN_PREFIX, SERVICE_ACCOUNT_TOKEN_PREFIX)):
+            return False
+
+        return not agent_token.is_agent_token_string(token_str)
 
     def authenticate_token(self, request: Request, token_str: str) -> tuple[Any, Any]:
         user: AnonymousUser | User | RpcUser | None = AnonymousUser()
@@ -398,7 +581,7 @@ class UserAuthTokenAuthentication(StandardAuthentication):
 
         if not token:
             token = self._find_or_update_token_by_hash(token_str)
-            if isinstance(token, ApiTokenReplica):  # we're running as a REGION silo
+            if isinstance(token, ApiTokenReplica):  # we're running as a CELL silo
                 user = user_service.get_user(user_id=token.user_id)
                 application_is_inactive = not token.application_is_active
             else:  # the token returned is an ApiToken from the CONTROL silo
@@ -416,8 +599,20 @@ class UserAuthTokenAuthentication(StandardAuthentication):
         if token.is_expired():
             raise AuthenticationFailed("Token expired")
 
-        if user and hasattr(user, "is_active") and not user.is_active:
+        if not isinstance(token, SystemToken) and user and not user.is_active:
             raise AuthenticationFailed("User inactive or deleted")
+
+        if not isinstance(token, SystemToken) and user and getattr(user, "is_suspended", False):
+            logger.info(
+                "api.token.suspended-user",
+                extra={
+                    "user_id": user.id,
+                    "token_id": getattr(token, "id", None),
+                    "ip_address": request.META.get("REMOTE_ADDR"),
+                },
+            )
+            record_suspended_user_rejection("token_auth")
+            raise AuthenticationFailed("User account is suspended")
 
         if application_is_inactive:
             raise AuthenticationFailed("UserApplication inactive or deleted")
@@ -458,7 +653,101 @@ class UserAuthTokenAuthentication(StandardAuthentication):
         )
 
 
-@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.REGION)
+@AuthenticationSiloLimit(SiloMode.CELL, SiloMode.CONTROL)
+class AgentTokenAuthentication(StandardAuthentication):
+    """Authenticates the Seer agent's typed capability JWT.
+
+    The agent credential remains the authorization authority. A non-authoritative,
+    ephemeral copy of the delegating user is returned only for compatibility with
+    callsites that still require ``request.user``; API access is derived from the
+    delegating member or approved superuser context, capped by the token."""
+
+    token_name = b"bearer"
+
+    def accepts_auth(self, auth: list[bytes]) -> bool:
+        if not super().accepts_auth(auth) or len(auth) != 2:
+            return False
+        return agent_token.is_agent_token_string(force_str(auth[1]))
+
+    def authenticate_token(self, request: Request, token_str: str) -> tuple[Any, Any]:
+        def fail(reason: str, **extra: Any) -> NoReturn:
+            # TODO(jstanley): Temporary logging to disambiguate agent-token 401s. Every
+            # rejection below returns the same opaque message, so a rejected credential
+            # is indistinguishable from no credential at all -- and because the scope
+            # challenge (403 insufficient_scope) lives downstream of authentication, a
+            # failure here silently forecloses the write-approval flow rather than
+            # prompting for it. Mirrors viewer_context_auth.failed below.
+            # Remove once the auth issue is resolved.
+            #
+            # Deliberately free of request-derived strings. `request.path` carries the
+            # org and project slugs, and a JWT library's message can quote the token it
+            # failed on -- neither belongs in a production log. Numeric ids and the
+            # exception's class name say which of the seven rejections fired, which is
+            # the whole diagnostic need.
+            logger.warning(
+                "agent_token_auth.failed",
+                extra={"reason": reason, **extra},
+            )
+            raise AuthenticationFailed("Invalid agent token")
+
+        try:
+            claims = agent_token.decode_agent_token(token_str)
+            # Building the token casts org and scopes too, so any missing/mis-typed claim
+            # in a signed token is a clean 401 here, not a 500 downstream.
+            auth_token = agent_token.build_authenticated_token(claims)
+            user_id = auth_token.user_id
+        except (PyJWTError, KeyError, ValueError, TypeError) as exc:
+            fail("decode_failed", error_type=type(exc).__name__)
+
+        if user_id is None:
+            fail("no_user_principal", org_id=auth_token.organization_id)
+
+        # The delegating user must still be valid even though they are not the request user.
+        if auth_token.superuser is not None:
+            # Non-members do not necessarily receive this cell's user-cache invalidations.
+            users = user_service.get_many(filter={"user_ids": [user_id]})
+            user = users[0] if users else None
+        else:
+            user = user_service.get_user(user_id=user_id)
+        if user is None:
+            fail("user_not_found", user_id=user_id)
+        if not user.is_active:
+            fail("user_inactive", user_id=user_id)
+        if getattr(user, "is_suspended", False):
+            fail("user_suspended", user_id=user_id)
+
+        org_context = organization_service.get_organization_by_id(
+            id=auth_token.organization_id,
+            user_id=user_id,
+            include_projects=False,
+            include_teams=False,
+        )
+        if org_context is None:
+            fail("org_context_missing", user_id=user_id, org_id=auth_token.organization_id)
+        if auth_token.superuser is not None:
+            if resolve_superuser_access(auth_token.superuser, user, org_context) is None:
+                fail("superuser_access_invalid", user_id=user_id)
+        elif org_context.member is None:
+            fail("org_membership_missing", user_id=user_id, org_id=auth_token.organization_id)
+        if not features.has(
+            agent_token.FEATURE_FLAG,
+            org_context.organization,
+            actor=user,
+            skip_experiment_exposure=True,
+        ):
+            fail("feature_flag_off", user_id=user_id, org_id=auth_token.organization_id)
+
+        compatibility_user = user.copy(
+            update={
+                "is_staff": False,
+                "is_superuser": False,
+                "permissions": frozenset(),
+            }
+        )
+        return self.transform_auth(compatibility_user, auth_token)
+
+
+@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.CELL)
 class OrgAuthTokenAuthentication(StandardAuthentication):
     token_name = b"bearer"
 
@@ -473,7 +762,7 @@ class OrgAuthTokenAuthentication(StandardAuthentication):
         token_hashed = hash_token(token_str)
 
         token: OrgAuthTokenReplica | OrgAuthToken
-        if SiloMode.get_current_mode() == SiloMode.REGION:
+        if SiloMode.get_current_mode() == SiloMode.CELL:
             try:
                 token = OrgAuthTokenReplica.objects.get(
                     token_hashed=token_hashed,
@@ -498,7 +787,74 @@ class OrgAuthTokenAuthentication(StandardAuthentication):
         )
 
 
-@AuthenticationSiloLimit(SiloMode.REGION)
+@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.CELL)
+class ServiceAccountTokenAuthentication(StandardAuthentication):
+    """
+    Authenticates a service account token. The request acts as the token's service account,
+    never as the person who created the token, with the token's scopes capped by the
+    account's current scopes.
+    """
+
+    token_name = b"bearer"
+
+    def accepts_auth(self, auth: list[bytes]) -> bool:
+        if not super().accepts_auth(auth) or len(auth) != 2:
+            return False
+        return force_str(auth[1]).startswith(SERVICE_ACCOUNT_TOKEN_PREFIX)
+
+    def authenticate_token(self, request: Request, token_str: str) -> tuple[Any, Any]:
+        token_hashed = hash_token(token_str)
+
+        token: ServiceAccountToken | ServiceAccountTokenReplica
+        if SiloMode.get_current_mode() == SiloMode.CONTROL:
+            try:
+                token = ServiceAccountToken.objects.get(
+                    token_hashed=token_hashed, date_deactivated__isnull=True
+                )
+            except ServiceAccountToken.DoesNotExist:
+                raise AuthenticationFailed("Invalid service account token")
+            service_account_id = token.service_account_id
+        else:
+            try:
+                token = ServiceAccountTokenReplica.objects.select_related("service_account").get(
+                    token_hashed=token_hashed, date_deactivated__isnull=True
+                )
+            except ServiceAccountTokenReplica.DoesNotExist:
+                raise AuthenticationFailed("Invalid service account token")
+            service_account_id = token.service_account.service_account_id
+
+        if token.date_expires is not None and token.date_expires <= timezone.now():
+            raise AuthenticationFailed("Token expired")
+
+        resolved = resolve_service_account(service_account_id, token.organization_id)
+        if resolved is None:
+            raise AuthenticationFailed("Invalid service account token")
+        principal, account_auth = resolved
+
+        # Access already denies other orgs, but failing here gives a clear 401 and covers
+        # endpoints that never build access.
+        self._check_organization_url(request, token.organization_id)
+
+        # Token scopes are fixed at creation, so narrowing the account narrows the token,
+        # but widening the account doesn't widen it.
+        scopes = sorted(set(token.scope_list) & set(account_auth.scopes))
+        return principal, account_auth.copy(update={"scopes": scopes})
+
+    def _check_organization_url(self, request: Request, organization_id: int) -> None:
+        try:
+            target = resolve(request.path_info).kwargs.get("organization_id_or_slug")
+        except Resolver404:
+            return
+        if target is None or str(target) == str(organization_id):
+            return
+        org_context = organization_service.get_organization_by_id(
+            id=organization_id, include_projects=False, include_teams=False
+        )
+        if org_context is None or org_context.organization.slug != target:
+            raise AuthenticationFailed("Unauthorized organization access.")
+
+
+@AuthenticationSiloLimit(SiloMode.CELL)
 class DSNAuthentication(StandardAuthentication):
     token_name = b"dsn"
 
@@ -511,14 +867,16 @@ class DSNAuthentication(StandardAuthentication):
         if not key.is_active:
             raise AuthenticationFailed("Invalid dsn")
 
-        scope = Scope.get_isolation_scope()
+        scope = sentry_sdk.get_isolation_scope()
         scope.set_tag("api_token_type", self.token_name)
+        scope.set_attribute("api_token_type", self.token_name.decode())
         scope.set_tag("api_project_key", key.id)
+        scope.set_attribute("api_project_key", key.id)
 
         return (AnonymousUser(), AuthenticatedToken.from_token(key))
 
 
-@AuthenticationSiloLimit(SiloMode.REGION)
+@AuthenticationSiloLimit(SiloMode.CELL)
 class SignedRequestAuthentication(BaseAuthentication):
     def authenticate(self, request: Request) -> tuple[Any, Any]:
         user = process_signature(request)
@@ -529,7 +887,7 @@ class SignedRequestAuthentication(BaseAuthentication):
         return (user, None)
 
 
-@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.REGION)
+@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.CELL)
 class RpcSignatureAuthentication(StandardAuthentication):
     """
     Authentication for cross-region RPC requests.
@@ -547,6 +905,248 @@ class RpcSignatureAuthentication(StandardAuthentication):
         if not compare_signature(request.path_info, request.body, token):
             raise AuthenticationFailed("Invalid signature")
 
-        Scope.get_isolation_scope().set_tag("rpc_auth", True)
+        sentry_sdk.get_isolation_scope().set_tag("rpc_auth", True)
+        sentry_sdk.get_isolation_scope().set_attribute("rpc_auth", True)
 
         return (AnonymousUser(), token)
+
+
+def compare_service_signature(
+    url: str,
+    body: bytes,
+    signature: str,
+    shared_secret_setting: list[str],
+    service_name: str,
+    signature_prefix: str = "rpc0",
+    include_url_in_signature: bool = False,
+) -> bool:
+    """
+    Generic function to compare request data + signature signed by one of the shared secrets.
+
+    Once a key has been able to validate the signature other keys will
+    not be attempted. We should only have multiple keys during key rotations.
+
+    Args:
+        url: The request URL path
+        body: The request body
+        signature: The signature to validate
+        shared_secret_setting: List of shared secrets from settings
+        service_name: Name of the service for logging (e.g., "Seer", "Launchpad")
+        signature_prefix: Expected prefix for the signature (e.g., "rpc0", "service0"). The colon will be added automatically. Defaults to "rpc0" for backward compatibility.
+        include_url_in_signature: If True, signs "url:body". If False, signs only "body". Defaults to False for backward compatibility.
+    """
+
+    if not shared_secret_setting:
+        raise RpcAuthenticationSetupException(
+            f"Cannot validate {service_name} request signatures without shared secret"
+        )
+
+    # Ensure no empty secrets
+    if any(not secret.strip() for secret in shared_secret_setting):
+        raise RpcAuthenticationSetupException(
+            f"Cannot validate {service_name} request signatures with empty shared secret"
+        )
+
+    if not signature.startswith(f"{signature_prefix}:"):
+        logger.error(
+            "%s signature validation failed: invalid signature prefix (expected %s)",
+            service_name,
+            signature_prefix,
+        )
+        return False
+
+    try:
+        # We aren't using the version bits currently.
+        _, signature_data = signature.split(":", 2)
+
+        if include_url_in_signature:
+            signature_input = b"%s:%s" % (
+                url.encode("utf8"),
+                body,
+            )
+        else:
+            signature_input = body
+
+        for key in shared_secret_setting:
+            computed = hmac.new(key.encode(), signature_input, hashlib.sha256).hexdigest()
+            is_valid = constant_time_compare(computed.encode(), signature_data.encode())
+            if is_valid:
+                return True
+    except Exception:
+        logger.exception("%s signature validation failed", service_name)
+        return False
+
+    logger.error("%s signature validation failed", service_name)
+
+    return False
+
+
+class HmacSignatureAuthentication(StandardAuthentication):
+    """
+    HMAC authentication for service-to-service requests.
+    Requests are sent with an HMAC signed by a shared private key.
+
+    Subclasses should define:
+    - shared_secret_setting_name: str - name of the settings attribute (e.g., "SEER_RPC_SHARED_SECRET")
+    - service_name: str - name of the service for logging (e.g., "Seer", "Launchpad")
+    - sdk_tag_name: str - name for the SDK tag (e.g., "seer_rpc_auth", "launchpad_rpc_auth")
+    - signature_prefix: str - prefix for the signature format (e.g., "rpc0", "service0"). The colon will be added automatically. Defaults to "rpc0" for backward compatibility.
+    - include_url_in_signature: bool - If True, signs "url:body". If False, signs only "body". Defaults to False for backward compatibility.
+    """
+
+    token_name = b"rpcsignature"
+    shared_secret_setting_name: str
+    service_name: str
+    sdk_tag_name: str
+    signature_prefix: str = "rpc0"
+    include_url_in_signature: bool = False
+
+    def accepts_auth(self, auth: list[bytes]) -> bool:
+        if not auth or len(auth) < 2:
+            return False
+        return auth[0].lower() == self.token_name
+
+    def authenticate_token(self, request: Request, token: str) -> tuple[Any, Any]:
+        shared_secret_setting = getattr(settings, self.shared_secret_setting_name, None)
+
+        if shared_secret_setting is None:
+            raise RpcAuthenticationSetupException(
+                f"Cannot validate {self.service_name} request signatures without shared secret"
+            )
+
+        if not compare_service_signature(
+            request.path_info,
+            request.body,
+            token,
+            shared_secret_setting,
+            self.service_name,
+            self.signature_prefix,
+            self.include_url_in_signature,
+        ):
+            raise AuthenticationFailed("Invalid signature")
+
+        sentry_sdk.get_isolation_scope().set_tag(self.sdk_tag_name, True)
+        sentry_sdk.get_isolation_scope().set_attribute(self.sdk_tag_name, True)
+
+        return (AnonymousUser(), token)
+
+
+class ViewerContextAuthentication(BaseAuthentication):
+    """Authenticate requests using X-Viewer-Context headers.
+
+    Accepts JWT (HS256) ``X-Viewer-Context`` headers.
+    Used by trusted services (e.g., Seer) that echo back the viewer context
+    originally signed by Sentry.
+
+    Identity-only contexts derive access from organization membership. An optional
+    Sentry-signed superuser context instead produces an org-bound credential;
+    shared access checks validate it again and cap it to read-only scopes.
+    A service account context produces a ``ServiceAccountPrincipal`` and a credential
+    bound to the account's organization and current scopes.
+    """
+
+    def authenticate(self, request: Request) -> tuple[Any, Any] | None:
+        from sentry.viewer_context import (
+            ActorType,
+            _get_verification_keys,
+            get_acting_user_id,
+            viewer_context_from_header,
+        )
+
+        header = request.META.get("HTTP_X_VIEWER_CONTEXT")
+        if not header:
+            return None
+
+        verification_keys = _get_verification_keys()
+        vc = viewer_context_from_header(header)
+
+        if vc is not None and vc.actor.type == ActorType.SERVICE_ACCOUNT:
+            service_account_auth = authenticate_service_account(vc)
+            if service_account_auth is None:
+                return None
+            sentry_sdk.get_isolation_scope().set_tag("viewer_context_auth", True)
+            sentry_sdk.get_isolation_scope().set_attribute("viewer_context_auth", True)
+            return service_account_auth
+
+        user_id = get_acting_user_id(vc)
+        superuser = from_viewer_context_superuser(vc.actor.superuser) if vc is not None else None
+
+        if vc is None or user_id is None:
+            # TODO(jstanley): Temporary logging for debugging non-public prod 401s
+            # during X-Viewer-Context propagation (Seer code mode callbacks).
+            # Remove once the auth issue is resolved.
+            logger.warning(
+                "viewer_context_auth.failed",
+                extra={
+                    "reason": "vc_not_resolved" if vc is None else "no_user_id",
+                    "header_length": len(header),
+                    "header_is_jwt": "." in header and header.count(".") == 2,
+                    "verification_key_count": len(verification_keys),
+                    "path": request.path,
+                },
+            )
+            return None
+
+        user = user_service.get_user(user_id=user_id)
+        if user is None or not user.is_active or getattr(user, "is_suspended", False):
+            # TODO(jstanley): Temporary logging for debugging non-public prod 401s
+            # during X-Viewer-Context propagation (Seer code mode callbacks).
+            # Remove once the auth issue is resolved.
+            logger.warning(
+                "viewer_context_auth.failed",
+                extra={
+                    "reason": "user_not_found"
+                    if user is None
+                    else "user_suspended"
+                    if getattr(user, "is_suspended", False)
+                    else "user_inactive",
+                    "vc_user_id": user_id,
+                    "path": request.path,
+                },
+            )
+            if user is not None and getattr(user, "is_suspended", False):
+                record_suspended_user_rejection("viewer_context_auth")
+            return None
+
+        sentry_sdk.get_isolation_scope().set_tag("viewer_context_auth", True)
+        sentry_sdk.get_isolation_scope().set_attribute("viewer_context_auth", True)
+        # Viewer context comes from a trusted first-party service. Keep auth
+        # session-like for permission derivation, but mark it so org access can
+        # avoid requiring browser-session SSO state on service callbacks.
+        setattr(request, "user_from_viewer_context", True)
+
+        if superuser is not None:
+            org_context = (
+                organization_service.get_organization_by_id(
+                    id=vc.organization_id,
+                    user_id=user.id,
+                    include_projects=False,
+                    include_teams=False,
+                )
+                if vc.organization_id is not None
+                else None
+            )
+            delegated = (
+                resolve_superuser_access(superuser, user, org_context)
+                if org_context is not None
+                else None
+            )
+            if delegated is None:
+                raise AuthenticationFailed("Invalid superuser access")
+            scopes, _ = delegated
+            credential = AuthenticatedToken(
+                kind="viewer_context",
+                user_id=user.id,
+                organization_id=vc.organization_id,
+                scopes=sorted(scopes),
+                superuser=superuser,
+            )
+            # Org-bound access must not enable global staff/superuser bypasses.
+            user = user.copy(
+                update={"is_staff": False, "is_superuser": False, "permissions": frozenset()}
+            )
+            return (user, credential)
+
+        # Return None for auth to match session behavior —
+        # determine_access will derive scopes from org membership role.
+        return (user, None)

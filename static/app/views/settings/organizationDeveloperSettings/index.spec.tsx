@@ -1,9 +1,6 @@
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 import {SentryAppFixture} from 'sentry-fixture/sentryApp';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {
   render,
   renderGlobalModal,
@@ -13,10 +10,10 @@ import {
   within,
 } from 'sentry-test/reactTestingLibrary';
 
-import OrganizationDeveloperSettings from 'sentry/views/settings/organizationDeveloperSettings/index';
+import OrganizationDeveloperSettings from './index';
 
-describe('Organization Developer Settings', function () {
-  const {organization: org} = initializeOrg();
+describe('Organization Developer Settings', () => {
+  const org = OrganizationFixture();
   const sentryApp = SentryAppFixture({
     scopes: [
       'team:read',
@@ -38,7 +35,7 @@ describe('Organization Developer Settings', function () {
         url: `/organizations/${org.slug}/sentry-apps/`,
         body: [],
       });
-      render(<OrganizationDeveloperSettings />);
+      render(<OrganizationDeveloperSettings />, {organization: org});
       await waitFor(() => {
         expect(
           screen.getByText('No internal integrations have been created yet.')
@@ -49,25 +46,48 @@ describe('Organization Developer Settings', function () {
 
   describe('with unpublished apps', () => {
     beforeEach(() => {
+      const sentryAppWithAvatars = SentryAppFixture({
+        avatars: [
+          {
+            avatarType: 'upload',
+            avatarUuid: '1234561234561234561234567',
+            avatarUrl: 'https://example.com/avatar/1234561234561234561234567/',
+            color: true,
+            photoType: 'logo',
+          },
+        ],
+        scopes: [
+          'team:read',
+          'project:releases',
+          'event:read',
+          'event:write',
+          'org:read',
+          'org:write',
+        ],
+      });
       MockApiClient.addMockResponse({
         url: `/organizations/${org.slug}/sentry-apps/`,
-        body: [sentryApp],
+        body: [sentryAppWithAvatars],
       });
     });
 
     it('internal integrations list is empty', async () => {
-      render(<OrganizationDeveloperSettings />);
+      render(<OrganizationDeveloperSettings />, {organization: org});
       expect(
         await screen.findByText('No internal integrations have been created yet.')
       ).toBeInTheDocument();
     });
 
     it('public integrations list contains 1 item', async () => {
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
       render(<OrganizationDeveloperSettings />, {
-        router,
+        organization: org,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${org.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
       expect(await screen.findByText('Sample App')).toBeInTheDocument();
       expect(screen.getByText('unpublished')).toBeInTheDocument();
@@ -79,15 +99,19 @@ describe('Organization Developer Settings', function () {
         method: 'DELETE',
         body: [],
       });
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
       render(<OrganizationDeveloperSettings />, {
-        router,
+        organization: org,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${org.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
 
       const deleteButton = await screen.findByRole('button', {name: 'Delete'});
-      expect(deleteButton).toHaveAttribute('aria-disabled', 'false');
+      expect(deleteButton).toBeEnabled();
 
       await userEvent.click(deleteButton);
       renderGlobalModal();
@@ -108,17 +132,21 @@ describe('Organization Developer Settings', function () {
         url: `/sentry-apps/${sentryApp.slug}/publish-request/`,
         method: 'POST',
       });
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
 
       render(<OrganizationDeveloperSettings />, {
-        router,
+        organization: org,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${org.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
 
       const publishButton = await screen.findByRole('button', {name: 'Publish'});
 
-      expect(publishButton).toHaveAttribute('aria-disabled', 'false');
+      expect(publishButton).toBeEnabled();
       await userEvent.click(publishButton);
 
       renderGlobalModal();
@@ -126,20 +154,31 @@ describe('Organization Developer Settings', function () {
       expect(dialog).toBeInTheDocument();
       const questionnaire = [
         {
-          answer: 'Answer 0',
-          question: 'What does your integration do? Please be as detailed as possible.',
-        },
-        {answer: 'Answer 1', question: 'What value does it offer customers?'},
-        {
-          answer: 'Answer 2',
-          question: 'Do you operate the web service your integration communicates with?',
-        },
-        {
-          answer: 'Answer 3',
+          answer: 'yep',
           question:
-            'Please justify why you are requesting each of the following permissions: Team Read, Release Admin, Event Write, Organization Write.',
+            'Provide a description about your integration, how this benefits developers using Sentry along with what’s needed to set up this integration.',
         },
+        {
+          answer: 'the coolest integration ever',
+          question:
+            'Provide a one-liner describing your integration. Subject to approval, we’ll use this to describe your integration on Sentry Integrations .',
+        },
+        {answer: 'https://example.com', question: 'Link to your documentation page.'},
+        {
+          answer: 'https://example.com',
+          question:
+            'Link to a video showing installation, setup and user flow for your submission.',
+        },
+        {answer: 'example@example.com', question: 'Email address for user support.'},
       ];
+      await userEvent.click(
+        screen.getByRole('textbox', {
+          name: 'Select what category best describes your integration. Documentation for reference.',
+        })
+      );
+
+      expect(screen.getByText('Deployment')).toBeInTheDocument();
+      await userEvent.click(screen.getByText('Deployment'));
 
       for (const {question, answer} of questionnaire) {
         const element = within(dialog).getByRole('textbox', {name: question});
@@ -148,16 +187,39 @@ describe('Organization Developer Settings', function () {
 
       const requestPublishButton =
         await within(dialog).findByLabelText('Request Publication');
-      expect(requestPublishButton).toHaveAttribute('aria-disabled', 'false');
+      expect(requestPublishButton).toBeEnabled();
 
       await userEvent.click(requestPublishButton);
 
-      expect(mock).toHaveBeenCalledWith(
-        `/sentry-apps/${sentryApp.slug}/publish-request/`,
-        expect.objectContaining({
-          data: {questionnaire},
-        })
-      );
+      expect(mock).toHaveBeenCalledTimes(1);
+      const [url, {method, data}] = mock.mock.calls[0];
+      expect(url).toBe(`/sentry-apps/${sentryApp.slug}/publish-request/`);
+      expect(method).toBe('POST');
+      expect(data).toEqual({
+        questionnaire: expect.arrayContaining([
+          {
+            question:
+              'Provide a description about your integration, how this benefits developers using Sentry along with what’s needed to set up this integration.',
+            answer: 'yep',
+          },
+          {
+            question:
+              'Provide a one-liner describing your integration. Subject to approval, we’ll use this to describe your integration on Sentry Integrations.',
+            answer: 'the coolest integration ever',
+          },
+          {
+            question: 'Select what category best describes your integration.',
+            answer: 'deployment',
+          },
+          {question: 'Link to your documentation page.', answer: 'https://example.com'},
+          {question: 'Email address for user support.', answer: 'example@example.com'},
+          {
+            question:
+              'Link to a video showing installation, setup and user flow for your submission.',
+            answer: 'https://example.com',
+          },
+        ]),
+      });
     });
   });
 
@@ -170,32 +232,44 @@ describe('Organization Developer Settings', function () {
       });
     });
     it('shows the published status', async () => {
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
       render(<OrganizationDeveloperSettings />, {
-        router,
+        organization: org,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${org.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
       expect(await screen.findByText('published')).toBeInTheDocument();
     });
 
     it('trash button is disabled', async () => {
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
       render(<OrganizationDeveloperSettings />, {
-        router,
+        organization: org,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${org.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
       const deleteButton = await screen.findByRole('button', {name: 'Delete'});
       expect(deleteButton).toHaveAttribute('aria-disabled', 'true');
     });
 
     it('publish button is disabled', async () => {
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
       render(<OrganizationDeveloperSettings />, {
-        router,
+        organization: org,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${org.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
       const publishButton = await screen.findByRole('button', {name: 'Publish'});
       expect(publishButton).toHaveAttribute('aria-disabled', 'true');
@@ -213,13 +287,13 @@ describe('Organization Developer Settings', function () {
     });
 
     it('allows deleting', async () => {
-      render(<OrganizationDeveloperSettings />);
+      render(<OrganizationDeveloperSettings />, {organization: org});
       const deleteButton = await screen.findByRole('button', {name: 'Delete'});
-      expect(deleteButton).toHaveAttribute('aria-disabled', 'false');
+      expect(deleteButton).toBeEnabled();
     });
 
     it('publish button does not exist', () => {
-      render(<OrganizationDeveloperSettings />);
+      render(<OrganizationDeveloperSettings />, {organization: org});
       expect(screen.queryByText('Publish')).not.toBeInTheDocument();
     });
   });
@@ -233,24 +307,30 @@ describe('Organization Developer Settings', function () {
       });
     });
     it('trash button is disabled', async () => {
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
       render(<OrganizationDeveloperSettings />, {
-        router,
         organization: newOrg,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${newOrg.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
       const deleteButton = await screen.findByRole('button', {name: 'Delete'});
       expect(deleteButton).toHaveAttribute('aria-disabled', 'true');
     });
 
     it('publish button is disabled', async () => {
-      const router = RouterFixture({
-        location: LocationFixture({query: {type: 'public'}}),
-      });
       render(<OrganizationDeveloperSettings />, {
         organization: newOrg,
-        router,
+        initialRouterConfig: {
+          location: {
+            pathname: `/settings/${newOrg.slug}/developer-settings/`,
+            query: {type: 'public'},
+          },
+          route: '/settings/:orgId/developer-settings/',
+        },
       });
       const publishButton = await screen.findByRole('button', {name: 'Publish'});
       expect(publishButton).toHaveAttribute('aria-disabled', 'true');

@@ -1,13 +1,12 @@
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import type {PageFilters} from 'sentry/types/core';
-import type {QueryError} from 'sentry/utils/discover/genericDiscoverQuery';
-import {parseError} from 'sentry/utils/discover/genericDiscoverQuery';
+import {queryOptions} from '@tanstack/react-query';
+
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import type {CaseInsensitive} from 'sentry/components/searchQueryBuilder/hooks';
+import type {PageFilterDatetime} from 'sentry/types/core';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 import {DiscoverDatasets} from 'sentry/utils/discover/types';
-import type {UseApiQueryResult} from 'sentry/utils/queryClient';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 export const BREAKDOWN_SLICES = 40;
 
@@ -22,15 +21,9 @@ interface TraceBreakdownBase {
   start: number;
 }
 
-type TraceBreakdownProject = TraceBreakdownBase & {
-  kind: 'project';
-  project: string;
-};
+type TraceBreakdownProject = TraceBreakdownBase & {kind: 'project'; project: string};
 
-type TraceBreakdownMissing = TraceBreakdownBase & {
-  kind: 'missing';
-  project: null;
-};
+type TraceBreakdownMissing = TraceBreakdownBase & {kind: 'missing'; project: null};
 
 export interface TraceResult {
   breakdowns: TraceBreakdownResult[];
@@ -48,67 +41,61 @@ export interface TraceResult {
   trace: string;
 }
 
-export type TraceBreakdownResult = TraceBreakdownProject | TraceBreakdownMissing;
+type TraceBreakdownResult = TraceBreakdownProject | TraceBreakdownMissing;
 
-interface TraceResults {
+export interface TraceResults {
   data: TraceResult[];
   meta: any;
 }
 
 interface UseTracesOptions {
+  caseInsensitive?: CaseInsensitive;
   cursor?: string;
-  dataset?: DiscoverDatasets;
-  datetime?: PageFilters['datetime'];
-  enabled?: boolean;
+  datetime?: PageFilterDatetime;
   limit?: number;
+  logQuery?: string[];
+  metricQuery?: string[];
   query?: string | string[];
   sort?: 'timestamp' | '-timestamp';
+  spanQuery?: string[];
 }
 
-type UseTracesResult = Omit<UseApiQueryResult<TraceResults, RequestError>, 'error'> & {
-  error: QueryError | null;
-};
-
-export function useTraces({
+export function useTracesApiOptions({
+  caseInsensitive,
   cursor,
-  dataset,
   datetime,
-  enabled,
   limit,
   query,
   sort,
-}: UseTracesOptions): UseTracesResult {
+  logQuery,
+  metricQuery,
+  spanQuery,
+}: UseTracesOptions) {
   const organization = useOrganization();
   const {selection} = usePageFilters();
 
-  const path = `/organizations/${organization.slug}/traces/`;
-
-  const endpointOptions = {
-    query: {
-      project: selection.projects,
-      environment: selection.environments,
-      ...normalizeDateTimeParams(datetime ?? selection.datetime),
-      // RPC not supported here yet, fall back to EAP directly
-      dataset:
-        dataset === DiscoverDatasets.SPANS_EAP_RPC ? DiscoverDatasets.SPANS_EAP : dataset,
-      query,
-      sort, // only has an effect when `dataset` is `EAPSpans`
-      per_page: limit,
-      cursor,
-      breakdownSlices: BREAKDOWN_SLICES,
-    },
-  };
-
-  const {error, ...rest} = useApiQuery<TraceResults>([path, endpointOptions], {
-    staleTime: 0,
+  return queryOptions({
+    ...apiOptions.as<TraceResults>()('/organizations/$organizationIdOrSlug/traces/', {
+      path: {organizationIdOrSlug: organization.slug},
+      query: {
+        project: selection.projects,
+        environment: selection.environments,
+        ...normalizeDateTimeParams(datetime ?? selection.datetime),
+        dataset: DiscoverDatasets.SPANS,
+        query,
+        sort,
+        per_page: limit,
+        cursor,
+        breakdownSlices: BREAKDOWN_SLICES,
+        caseInsensitive: caseInsensitive ? '1' : undefined,
+        ...(Array.isArray(logQuery) && logQuery.length > 0 ? {logQuery} : {}),
+        ...(Array.isArray(metricQuery) && metricQuery.length > 0 ? {metricQuery} : {}),
+        ...(Array.isArray(spanQuery) && spanQuery.length > 0 ? {spanQuery} : {}),
+      },
+      staleTime: 0,
+    }),
     refetchOnWindowFocus: false,
     refetchOnMount: false,
     retry: false,
-    enabled,
   });
-
-  return {
-    ...rest,
-    error: parseError(error),
-  };
 }

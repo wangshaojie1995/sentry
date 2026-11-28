@@ -4,6 +4,7 @@ import orjson
 import responses
 
 from sentry.models.activity import Activity
+from sentry.models.group import Group
 from sentry.notifications.notifications.activity.unassigned import UnassignedActivityNotification
 from sentry.testutils.cases import PerformanceIssueTestCase, SlackActivityNotificationTest
 from sentry.testutils.helpers.notifications import TEST_ISSUE_OCCURRENCE, TEST_PERF_ISSUE_OCCURRENCE
@@ -14,7 +15,7 @@ pytestmark = [requires_snuba]
 
 
 class SlackUnassignedNotificationTest(SlackActivityNotificationTest, PerformanceIssueTestCase):
-    def create_notification(self, group):
+    def create_notification(self, group: Group) -> UnassignedActivityNotification:
         return UnassignedActivityNotification(
             Activity(
                 project=self.project,
@@ -25,7 +26,7 @@ class SlackUnassignedNotificationTest(SlackActivityNotificationTest, Performance
             )
         )
 
-    def test_unassignment_block(self):
+    def test_unassignment_block(self) -> None:
         """
         Test that a Slack message is sent with the expected payload when an issue is unassigned
         and block kit is enabled.
@@ -49,16 +50,19 @@ class SlackUnassignedNotificationTest(SlackActivityNotificationTest, Performance
 
     @responses.activate
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_PERF_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_unassignment_performance_issue_block_with_culprit_blocks(self, occurrence):
+    def test_unassignment_performance_issue_block_with_culprit_blocks(
+        self, occurrence: mock.MagicMock
+    ) -> None:
         """
         Test that a Slack message is sent with the expected payload when a performance issue is unassigned
         and block kit is enabled.
         """
         event = self.create_performance_issue()
+        assert event.group is not None
         with self.tasks():
             self.create_notification(event.group).send()
 
@@ -76,11 +80,11 @@ class SlackUnassignedNotificationTest(SlackActivityNotificationTest, Performance
 
     @responses.activate
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_unassignment_generic_issue_block(self, occurrence):
+    def test_unassignment_generic_issue_block(self, occurrence: mock.MagicMock) -> None:
         """
         Test that a Slack message is sent with the expected payload when a generic issue type is unassigned
         and block kit is enabled.

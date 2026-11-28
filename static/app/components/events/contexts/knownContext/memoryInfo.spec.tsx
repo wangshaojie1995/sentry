@@ -2,8 +2,9 @@ import {EventFixture} from 'sentry-fixture/event';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ContextCard from 'sentry/components/events/contexts/contextCard';
-import {getMemoryInfoContext} from 'sentry/components/events/contexts/knownContext/memoryInfo';
+import {ContextCard} from 'sentry/components/events/contexts/contextCard';
+
+import {getMemoryInfoContext} from './memoryInfo';
 
 const MOCK_MEMORY_INFO_CONTEXT = {
   type: 'memory_info' as const,
@@ -15,6 +16,7 @@ const MOCK_MEMORY_INFO_CONTEXT = {
   memory_load_bytes: 1048576 * 6,
   total_committed_bytes: 1048576 * 7,
   promoted_bytes: 1048576 * 8,
+  total_allocated_bytes: 1048576 * 9,
   pinned_objects_count: 150,
   pause_time_percentage: 25.5,
   index: 12,
@@ -28,16 +30,11 @@ const MOCK_MEMORY_INFO_CONTEXT = {
 };
 
 const MOCK_REDACTION = {
-  pinned_objects_count: {
-    '': {
-      rem: [['organization:0', 's', 0, 0]],
-      len: 5,
-    },
-  },
+  pinned_objects_count: {'': {rem: [['organization:0', 's', 0, 0]], len: 5}},
 };
 
-describe('MemoryInfoContext', function () {
-  it('returns values and according to the parameters', function () {
+describe('MemoryInfoContext', () => {
+  it('returns values and according to the parameters', () => {
     expect(getMemoryInfoContext({data: MOCK_MEMORY_INFO_CONTEXT})).toEqual([
       {key: 'allocated_bytes', subject: 'Allocated Bytes', value: '1.0 MiB'},
       {key: 'fragmented_bytes', subject: 'Fragmented Bytes', value: '2.0 MiB'},
@@ -55,6 +52,7 @@ describe('MemoryInfoContext', function () {
       {key: 'memory_load_bytes', subject: 'Memory Load Bytes', value: '6.0 MiB'},
       {key: 'total_committed_bytes', subject: 'Total Committed Bytes', value: '7.0 MiB'},
       {key: 'promoted_bytes', subject: 'Promoted Bytes', value: '8.0 MiB'},
+      {key: 'total_allocated_bytes', subject: 'Total Allocated Bytes', value: '9.0 MiB'},
       {key: 'pinned_objects_count', subject: 'Pinned Objects Count', value: 150},
       {key: 'pause_time_percentage', subject: 'Pause Time Percentage', value: 25.5},
       {key: 'index', subject: 'Index', value: 12},
@@ -66,31 +64,19 @@ describe('MemoryInfoContext', function () {
       {key: 'compacted', subject: 'Compacted', value: true},
       {key: 'concurrent', subject: 'Concurrent', value: true},
       {key: 'pause_durations', subject: 'Pause Durations', value: [0, 0]},
-      {
-        key: 'extra_data',
-        subject: 'extra_data',
-        value: 'something',
-        meta: undefined,
-      },
-      {
-        key: 'unknown_key',
-        subject: 'unknown_key',
-        value: 123,
-        meta: undefined,
-      },
+      {key: 'extra_data', subject: 'extra_data', value: 'something', meta: undefined},
+      {key: 'unknown_key', subject: 'unknown_key', value: 123, meta: undefined},
     ]);
   });
 
-  it('renders with meta annotations correctly', function () {
-    const event = EventFixture({
-      _meta: {contexts: {memory_info: MOCK_REDACTION}},
-    });
+  it('renders with meta annotations correctly', () => {
+    const event = EventFixture({_meta: {contexts: {memory_info: MOCK_REDACTION}}});
 
     render(
       <ContextCard
         event={event}
-        type={'memory_info'}
-        alias={'memory_info'}
+        type="memory_info"
+        alias="memory_info"
         value={{...MOCK_MEMORY_INFO_CONTEXT, pinned_objects_count: ''}}
       />
     );

@@ -1,41 +1,49 @@
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from itertools import chain
+from typing import Any, TypedDict, cast
 
+from django.http.request import HttpRequest
+from django.urls import reverse
 from django.utils.datastructures import OrderedSet
 from django.utils.translation import gettext_lazy as _
-from rest_framework.request import Request
-from rest_framework.response import Response
+from rest_framework.fields import CharField
+from rest_framework.serializers import Serializer
 
-from sentry.identity.pipeline import IdentityProviderPipeline
 from sentry.integrations.base import (
     FeatureDescription,
-    IntegrationDomain,
+    IntegrationData,
     IntegrationFeatures,
     IntegrationMetadata,
     IntegrationProvider,
 )
 from sentry.integrations.models.integration import Integration
+from sentry.integrations.pipeline import IntegrationPipeline
 from sentry.integrations.services.repository import RpcRepository, repository_service
-from sentry.integrations.source_code_management.repository import RepositoryIntegration
+from sentry.integrations.source_code_management.repository import (
+    RepositoryInfo,
+    RepositoryIntegration,
+)
+from sentry.integrations.source_code_management.url import url_is_under
 from sentry.integrations.tasks.migrate_repo import migrate_repo
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.integrations.utils.atlassian_connect import (
     AtlassianConnectValidationError,
-    get_integration_from_request,
+    get_integration_from_jwt,
 )
-from sentry.integrations.utils.metrics import (
-    IntegrationPipelineViewEvent,
-    IntegrationPipelineViewType,
-)
+from sentry.models.apitoken import generate_token
 from sentry.models.repository import Repository
-from sentry.organizations.services.organization import RpcOrganizationSummary
-from sentry.pipeline import NestedPipelineView, PipelineView
-from sentry.shared_integrations.exceptions import ApiError
+from sentry.organizations.services.organization.model import RpcOrganization
+from sentry.pipeline.types import PipelineStepResult
+from sentry.pipeline.views.base import ApiPipelineSteps
+from sentry.shared_integrations.exceptions import ApiError, ApiPaginationTruncated
 from sentry.utils.http import absolute_uri
 
 from .client import BitbucketApiClient
 from .issues import BitbucketIssuesSpec
 from .repository import BitbucketRepositoryProvider
+from .utils import parse_bitbucket_src_url
 
 DESCRIPTION = """
 Connect your Sentry organization to Bitbucket, enabling the following features:
@@ -75,6 +83,12 @@ FEATURES = [
         """,
         IntegrationFeatures.STACKTRACE_LINK,
     ),
+    FeatureDescription(
+        """
+        Import your Bitbucket [CODEOWNERS file](https://support.atlassian.com/bitbucket-cloud/docs/set-up-and-use-code-owners/) and use it alongside your ownership rules to assign Sentry issues.
+        """,
+        IntegrationFeatures.CODEOWNERS,
+    ),
 ]
 
 metadata = IntegrationMetadata(
@@ -90,44 +104,91 @@ metadata = IntegrationMetadata(
 scopes = ("issue:write", "pullrequest", "webhook", "repository")
 
 
-class BitbucketIntegration(RepositoryIntegration, BitbucketIssuesSpec):
+class BitbucketRepoPayload(TypedDict, total=False):
+    full_name: str
+    uuid: str
+
+
+class BitbucketSearchResponse(TypedDict, total=False):
+    values: list[BitbucketRepoPayload]
+
+
+class BitbucketIntegration(RepositoryIntegration[BitbucketApiClient], BitbucketIssuesSpec):
+    codeowners_locations = [".bitbucket/CODEOWNERS"]
+
     @property
     def integration_name(self) -> str:
-        return "bitbucket"
+        return IntegrationProviderSlug.BITBUCKET.value
 
-    def get_client(self):
+    def get_client(self) -> BitbucketApiClient:
         return BitbucketApiClient(integration=self.model)
 
     # IntegrationInstallation methods
 
-    def error_message_from_json(self, data):
-        return data.get("error", {}).get("message", "unknown error")
+    def error_message_from_json(self, data: Mapping[str, object]) -> object:
+        error = cast(Mapping[str, object], data.get("error", {}))
+        return error.get("message", "unknown error")
 
     # RepositoryIntegration methods
 
-    def get_repositories(self, query: str | None = None) -> list[dict[str, Any]]:
+    def get_repo_external_id(self, repo: Mapping[str, Any]) -> str:
+        return str(repo["uuid"])
+
+    def get_repositories(
+        self,
+        query: str | None = None,
+        page_number_limit: int | None = None,
+        accessible_only: bool = False,
+        use_cache: bool = False,
+        raise_on_page_limit: bool = False,
+        parallel: bool = False,
+    ) -> list[RepositoryInfo]:
         username = self.model.metadata.get("uuid", self.username)
         if not query:
-            resp = self.get_client().get_repos(username)
-            return [
-                {"identifier": repo["full_name"], "name": repo["full_name"]}
-                for repo in resp.get("values", [])
-            ]
 
+            def to_repo_info(repos: list[dict[str, Any]]) -> list[RepositoryInfo]:
+                return [
+                    {
+                        "identifier": repo["full_name"],
+                        "name": repo["full_name"],
+                        "external_id": self.get_repo_external_id(repo),
+                    }
+                    for repo in repos
+                ]
+
+            try:
+                all_repos = self.get_client().get_repos(
+                    username,
+                    page_number_limit=page_number_limit,
+                    raise_on_page_limit=raise_on_page_limit,
+                )
+            except ApiPaginationTruncated as e:
+                raise ApiPaginationTruncated(to_repo_info(e.partial_data)) from e
+            return to_repo_info(all_repos)
+
+        client = self.get_client()
         exact_query = f'name="{query}"'
         fuzzy_query = f'name~"{query}"'
-        exact_search_resp = self.get_client().search_repositories(username, exact_query)
-        fuzzy_search_resp = self.get_client().search_repositories(username, fuzzy_query)
+        exact_search_resp = client.search_repositories(username, exact_query)
+        fuzzy_search_resp = client.search_repositories(username, fuzzy_query)
 
-        result = OrderedSet()
+        seen: OrderedSet[str] = OrderedSet()
+        repos: list[RepositoryInfo] = []
+        for repo in chain(
+            exact_search_resp.get("values", []),
+            fuzzy_search_resp.get("values", []),
+        ):
+            if repo["full_name"] not in seen:
+                seen.add(repo["full_name"])
+                repos.append(
+                    {
+                        "identifier": repo["full_name"],
+                        "name": repo["full_name"],
+                        "external_id": self.get_repo_external_id(repo),
+                    }
+                )
 
-        for j in exact_search_resp.get("values", []):
-            result.add(j["full_name"])
-
-        for i in fuzzy_search_resp.get("values", []):
-            result.add(i["full_name"])
-
-        return [{"identifier": full_name, "name": full_name} for full_name in result]
+        return repos
 
     def has_repo_access(self, repo: RpcRepository) -> bool:
         client = self.get_client()
@@ -137,42 +198,78 @@ class BitbucketIntegration(RepositoryIntegration, BitbucketIssuesSpec):
             return False
         return True
 
-    def get_unmigratable_repositories(self) -> list[RpcRepository]:
-        repos = repository_service.get_repositories(
-            organization_id=self.organization_id, providers=["bitbucket"]
-        )
-
-        accessible_repos = [r["identifier"] for r in self.get_repositories()]
-
-        return [repo for repo in repos if repo.name not in accessible_repos]
-
     def source_url_matches(self, url: str) -> bool:
-        return url.startswith(f'https://{self.model.metadata["domain_name"]}') or url.startswith(
-            "https://bitbucket.org",
-        )
+        # domain_name is "bitbucket.org/<workspace>" for teams but a bare username for
+        # personal accounts, so it can't narrow this down to one workspace.
+        return url_is_under(url, "https://bitbucket.org")
 
     def format_source_url(self, repo: Repository, filepath: str, branch: str | None) -> str:
         return f"https://bitbucket.org/{repo.name}/src/{branch}/{filepath}"
 
     def extract_branch_from_source_url(self, repo: Repository, url: str) -> str:
-        url = url.replace(f"{repo.url}/src/", "")
-        branch, _, _ = url.partition("/")
+        if not repo.url:
+            return ""
+        branch, _ = parse_bitbucket_src_url(repo.url, url)
         return branch
 
     def extract_source_path_from_source_url(self, repo: Repository, url: str) -> str:
-        url = url.replace(f"{repo.url}/src/", "")
-        _, _, source_path = url.partition("/")
+        if not repo.url:
+            return ""
+        _, source_path = parse_bitbucket_src_url(repo.url, url)
         return source_path
+
+    def _get_debug_metadata_keys(self) -> list[str]:
+        return ["domain_name", "scopes", "uuid", "type"]
 
     # Bitbucket only methods
 
     @property
-    def username(self):
+    def username(self) -> str:
         return self.model.name
 
 
+class BitbucketVerifySerializer(Serializer):
+    jwt = CharField(required=True)
+
+
+class BitbucketAuthorizeApiStep:
+    step_name = "authorize"
+
+    def get_step_data(self, pipeline: IntegrationPipeline, request: HttpRequest) -> dict[str, Any]:
+        descriptor_uri = absolute_uri("/extensions/bitbucket/descriptor/")
+        authorize_url = (
+            f"https://bitbucket.org/site/addons/authorize?descriptor_uri={descriptor_uri}"
+        )
+        return {"authorizeUrl": authorize_url}
+
+    def get_serializer_cls(self) -> type:
+        return BitbucketVerifySerializer
+
+    def handle_post(
+        self,
+        validated_data: dict[str, Any],
+        pipeline: IntegrationPipeline,
+        request: HttpRequest,
+    ) -> PipelineStepResult:
+        callback_path = reverse(
+            "sentry-extension-setup",
+            kwargs={"provider_id": IntegrationProviderSlug.BITBUCKET.value},
+        )
+        try:
+            integration = get_integration_from_jwt(
+                token=validated_data["jwt"],
+                path=callback_path,
+                provider=IntegrationProviderSlug.BITBUCKET.value,
+                query_params=None,
+            )
+        except AtlassianConnectValidationError:
+            return PipelineStepResult.error("Unable to verify installation.")
+        pipeline.bind_state("external_id", integration.external_id)
+        return PipelineStepResult.advance()
+
+
 class BitbucketIntegrationProvider(IntegrationProvider):
-    key = "bitbucket"
+    key = IntegrationProviderSlug.BITBUCKET.value
     name = "Bitbucket"
     metadata = metadata
     scopes = scopes
@@ -182,28 +279,23 @@ class BitbucketIntegrationProvider(IntegrationProvider):
             IntegrationFeatures.ISSUE_BASIC,
             IntegrationFeatures.COMMITS,
             IntegrationFeatures.STACKTRACE_LINK,
+            IntegrationFeatures.CODEOWNERS,
         ]
     )
 
-    def get_pipeline_views(self):
-        identity_pipeline_config = {"redirect_url": absolute_uri("/extensions/bitbucket/setup/")}
-        identity_pipeline_view = NestedPipelineView(
-            bind_key="identity",
-            provider_key="bitbucket",
-            pipeline_cls=IdentityProviderPipeline,
-            config=identity_pipeline_config,
-        )
-        return [identity_pipeline_view, VerifyInstallation()]
+    def get_pipeline_api_steps(self) -> ApiPipelineSteps[IntegrationPipeline]:
+        return [BitbucketAuthorizeApiStep()]
 
     def post_install(
         self,
         integration: Integration,
-        organization: RpcOrganizationSummary,
-        extra: Any | None = None,
+        organization: RpcOrganization,
+        *,
+        extra: dict[str, Any],
     ) -> None:
         repos = repository_service.get_repositories(
             organization_id=organization.id,
-            providers=["bitbucket", "integrations:bitbucket"],
+            providers=[IntegrationProviderSlug.BITBUCKET.value, "integrations:bitbucket"],
             has_integration=False,
         )
 
@@ -216,14 +308,13 @@ class BitbucketIntegrationProvider(IntegrationProvider):
                 }
             )
 
-    def build_integration(self, state):
+    def build_integration(self, state: Mapping[str, Any]) -> IntegrationData:
         if state.get("publicKey"):
             principal_data = state["principal"]
-            base_url = state["baseUrl"].replace("https://", "")
-            # fall back to display name, user installations will use this primarily
-            username = principal_data.get("username", principal_data["display_name"])
+            username = principal_data.get("username") or principal_data.get("display_name")
             account_type = principal_data["type"]
-            domain = f"{base_url}/{username}" if account_type == "team" else username
+            domain = f"bitbucket.org/{username}" if account_type == "team" else username
+            secret = generate_token()
 
             return {
                 "provider": self.key,
@@ -232,7 +323,7 @@ class BitbucketIntegrationProvider(IntegrationProvider):
                 "metadata": {
                     "public_key": state["publicKey"],
                     "shared_secret": state["sharedSecret"],
-                    "base_url": state["baseApiUrl"],
+                    "webhook_secret": secret,
                     "domain_name": domain,
                     "icon": principal_data["links"]["avatar"]["href"],
                     "scopes": self.scopes,
@@ -247,7 +338,7 @@ class BitbucketIntegrationProvider(IntegrationProvider):
                 "expect_exists": True,
             }
 
-    def setup(self):
+    def setup(self) -> None:
         from sentry.plugins.base import bindings
 
         bindings.add(
@@ -255,22 +346,3 @@ class BitbucketIntegrationProvider(IntegrationProvider):
             BitbucketRepositoryProvider,
             id=f"integrations:{self.key}",
         )
-
-
-class VerifyInstallation(PipelineView):
-    def dispatch(self, request: Request, pipeline) -> Response:
-        with IntegrationPipelineViewEvent(
-            IntegrationPipelineViewType.VERIFY_INSTALLATION,
-            IntegrationDomain.SOURCE_CODE_MANAGEMENT,
-            BitbucketIntegrationProvider.key,
-        ).capture() as lifecycle:
-            try:
-                integration = get_integration_from_request(
-                    request, BitbucketIntegrationProvider.key
-                )
-            except AtlassianConnectValidationError as e:
-                lifecycle.record_failure(str(e))
-                return pipeline.error("Unable to verify installation.")
-
-            pipeline.bind_state("external_id", integration.external_id)
-            return pipeline.next_step()

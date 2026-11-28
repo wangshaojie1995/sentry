@@ -1,11 +1,12 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
 
-import {Button} from 'sentry/components/button';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {IconChevron} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {Stack} from '@sentry/scraps/layout';
+
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import {useFlamegraphTheme} from 'sentry/utils/profiling/flamegraph/useFlamegraphTheme';
 
 interface CollapsibleTimelineProps {
@@ -16,26 +17,29 @@ interface CollapsibleTimelineProps {
   title: string;
 }
 function CollapsibleTimeline(props: CollapsibleTimelineProps) {
-  const theme = useFlamegraphTheme();
+  const flamegraphTheme = useFlamegraphTheme();
   return (
     <Fragment>
       <CollapsibleTimelineHeader
         open={props.open}
-        labelHeight={theme.SIZES.TIMELINE_LABEL_HEIGHT}
-        border={theme.COLORS.GRID_LINE_COLOR}
+        labelHeight={flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT}
+        border={flamegraphTheme.COLORS.GRID_LINE_COLOR}
       >
         <CollapsibleTimelineLabel>{props.title}</CollapsibleTimelineLabel>
         <StyledButton
-          size="xs"
+          variant="transparent"
           onClick={props.open ? props.onClose : props.onOpen}
           aria-label={props.open ? t('Expand') : t('Collapse')}
           aria-expanded={props.open}
+          size="zero"
         >
           <IconChevron size="xs" direction={props.open ? 'up' : 'down'} />
         </StyledButton>
       </CollapsibleTimelineHeader>
       {props.open ? (
-        <CollapsibleTimelineContainer labelHeight={theme.SIZES.TIMELINE_LABEL_HEIGHT}>
+        <CollapsibleTimelineContainer
+          labelHeight={flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT}
+        >
           {props.children}
         </CollapsibleTimelineContainer>
       ) : null}
@@ -43,34 +47,13 @@ function CollapsibleTimeline(props: CollapsibleTimelineProps) {
   );
 }
 
-const StyledButton = styled(Button)`
-  height: 12px;
-  min-height: 12px;
-  padding: ${space(0.25)} ${space(0.5)};
-  border-radius: 2px;
-  background-color: ${p => p.theme.backgroundSecondary};
-  border: none;
-  box-shadow: none;
-  color: ${p => p.theme.subText};
+const StyledButton = Button;
 
-  &[aria-expanded='true'] {
-    color: ${p => p.theme.subText};
-  }
-
-  > span:first-child {
-    display: none;
-  }
-
-  svg {
-    transition: none;
-  }
-`;
-
-export function CollapsibleTimelineLoadingIndicator({size}: {size?: number}) {
+export function CollapsibleTimelineLoadingIndicator() {
   return (
-    <CollapsibleTimelineLoadingIndicatorContainer>
-      <LoadingIndicator size={size ?? 32} />
-    </CollapsibleTimelineLoadingIndicatorContainer>
+    <Stack justify="center" width="100%" height="100%" position="absolute">
+      <LoadingIndicator size={32} />
+    </Stack>
   );
 }
 
@@ -78,15 +61,6 @@ const CollapsibleTimelineContainer = styled('div')<{labelHeight: number}>`
   position: relative;
   width: 100%;
   height: calc(100% - ${p => p.labelHeight}px);
-`;
-
-const CollapsibleTimelineLoadingIndicatorContainer = styled('div')`
-  position: absolute;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  width: 100%;
-  height: 100%;
 `;
 
 const CollapsibleTimelineHeader = styled('div')<{
@@ -103,12 +77,12 @@ const CollapsibleTimelineHeader = styled('div')<{
   min-height: ${p => p.labelHeight}px;
   border-top: 1px solid ${p => p.border};
   border-bottom: 1px solid ${p => (p.open ? p.border : 'transparent')};
-  background-color: ${p => p.theme.backgroundSecondary};
+  background-color: ${p => p.theme.tokens.background.secondary};
 `;
 
 export const CollapsibleTimelineLabel = styled('span')`
-  padding: 1px ${space(1)};
-  font-size: ${p => p.theme.fontSizeExtraSmall};
+  padding: 1px ${p => p.theme.space.md};
+  font-size: ${p => p.theme.font.size.xs};
 `;
 
 export const CollapsibleTimelineMessage = styled('p')`
@@ -119,7 +93,7 @@ export const CollapsibleTimelineMessage = styled('p')`
   height: 100%;
   width: 100%;
   position: absolute;
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;
 export {CollapsibleTimeline};

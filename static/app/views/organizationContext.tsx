@@ -1,59 +1,29 @@
-import {
-  createContext,
-  type ReactNode,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
+import {useEffect, useRef, type ReactNode} from 'react';
 import * as Sentry from '@sentry/react';
+import {useStore} from 'zustand';
+import {useShallow} from 'zustand/react/shallow';
 
-import {fetchOrganizationDetails} from 'sentry/actionCreators/organization';
 import {switchOrganization} from 'sentry/actionCreators/organizations';
 import {openSudo} from 'sentry/actionCreators/sudoModal';
+import {
+  useBootstrapOrganizationQuery,
+  useBootstrapProjectsQuery,
+  useBootstrapTeamsQuery,
+} from 'sentry/bootstrap/bootstrapRequests';
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
 import {DEPLOY_PREVIEW_CONFIG} from 'sentry/constants';
-import ConfigStore from 'sentry/stores/configStore';
-import OrganizationsStore from 'sentry/stores/organizationsStore';
-import OrganizationStore from 'sentry/stores/organizationStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import type {Organization} from 'sentry/types/organization';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationsStore} from 'sentry/stores/organizationsStore';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 import type {User} from 'sentry/types/user';
-import useApi from 'sentry/utils/useApi';
+import {shutdownIntercom} from 'sentry/utils/intercom';
+import {OrganizationContext} from 'sentry/utils/organizationContext';
 import {useParams} from 'sentry/utils/useParams';
-
-interface OrganizationLoaderContextProps {
-  organizationPromise: Promise<unknown> | null;
-}
 
 interface Props {
   children: ReactNode;
-}
-
-/**
- * Holds the current organization if loaded.
- */
-export const OrganizationContext = createContext<Organization | null>(null);
-
-/**
- * Holds a function to load the organization.
- */
-export const OrganizationLoaderContext = createContext<OrganizationLoaderContextProps>({
-  organizationPromise: null,
-});
-
-/**
- * Ensures that an organization is loaded when the hook is used. This will only
- * be done on first render and if an organization is not already loaded.
- */
-export function useEnsureOrganization() {
-  const {organizationPromise} = useContext(OrganizationLoaderContext);
-
-  useEffect(() => {
-    async function fetchData() {
-      await organizationPromise;
-    }
-    fetchData();
-  }, [organizationPromise]);
 }
 
 /**
@@ -67,6 +37,7 @@ function setRecentBootstrapTag(orgSlug: string) {
       ? Date.now() - Number(previousBootstrapTime) < 10 * 60 * 1000
       : false;
     Sentry.setTag('is_recent_boot', isRecentBoot);
+    Sentry.setAttribute('is_recent_boot', isRecentBoot);
     localStorage.setItem(previousBootstrapKey, `${Date.now()}`);
   } catch {
     // Ignore errors
@@ -75,24 +46,20 @@ function setRecentBootstrapTag(orgSlug: string) {
 /**
  * Context provider responsible for loading the organization into the
  * OrganizationStore if it is not already present.
- *
- * This provider *does not* immediately attempt to load the organization. A
- * child component must be responsible for calling `useEnsureOrganization` to
- * have the organization loaded.
  */
 export function OrganizationContextProvider({children}: Props) {
-  const api = useApi();
-  const configStore = useLegacyStore(ConfigStore);
-
-  const {organizations} = useLegacyStore(OrganizationsStore);
-  const {organization, error} = useLegacyStore(OrganizationStore);
-  const [organizationPromise, setOrganizationPromise] = useState<Promise<unknown> | null>(
-    null
+  const {lastOrganization, user: configUser} = useStore(
+    ConfigStore,
+    useShallow(state => ({lastOrganization: state.lastOrganization, user: state.user}))
   );
-
-  const lastOrganizationSlug: string | null =
-    configStore.lastOrganization ?? organizations[0]?.slug ?? null;
+  const organizations = useStore(OrganizationsStore, state => state.organizations);
+  const {organization, error} = useStore(
+    OrganizationStore,
+    useShallow(state => ({organization: state.organization, error: state.error}))
+  );
+  const lastOrganizationSlug = lastOrganization ?? organizations[0]?.slug ?? null;
   const params = useParams<{orgId?: string}>();
+  const spanRef = useRef<Sentry.Span | null>(null);
 
   // XXX(epurkhiser): When running in deploy preview mode customer domains are
   // not supported correctly. Do NOT use the customer domain from the params.
@@ -100,34 +67,46 @@ export function OrganizationContextProvider({children}: Props) {
     ? lastOrganizationSlug
     : params.orgId || lastOrganizationSlug;
 
-  useEffect(() => {
-    // Nothing to do if we already have the organization loaded
-    if (organization && organization.slug === orgSlug) {
-      return;
-    }
+  const {isPending: isOrganizationPending} = useBootstrapOrganizationQuery(orgSlug);
+  const {isPending: isTeamsPending} = useBootstrapTeamsQuery(orgSlug);
+  const {isPending: isProjectsPending} = useBootstrapProjectsQuery(orgSlug);
+  const bootstrapIsPending = isOrganizationPending || isTeamsPending || isProjectsPending;
 
+  useEffect(() => {
+    // Clear stores when the org slug changes
+    if (organization?.slug && organization?.slug !== orgSlug) {
+      OrganizationStore.reset();
+      ProjectsStore.reset();
+      TeamStore.reset();
+      PageFiltersStore.onReset();
+    }
+  }, [orgSlug, organization?.slug]);
+
+  useEffect(() => {
     if (!orgSlug) {
       OrganizationStore.setNoOrganization();
       return;
     }
 
-    setRecentBootstrapTag(orgSlug);
-
-    const promise = Sentry.startSpan(
-      {
+    if (bootstrapIsPending && !spanRef.current) {
+      // Measure the time it takes to bootstrap all three requests
+      setRecentBootstrapTag(orgSlug);
+      spanRef.current = Sentry.startInactiveSpan({
         name: 'ui.bootstrap',
         op: 'ui.render',
         forceTransaction: true,
-      },
-      // Bootstraps organization, projects, and teams
-      () => fetchOrganizationDetails(api, orgSlug, false, true)
-    );
-    setOrganizationPromise(promise);
-  }, [api, orgSlug, organization]);
+      });
+    }
+
+    if (!bootstrapIsPending && spanRef.current) {
+      spanRef.current.end();
+      spanRef.current = null;
+    }
+  }, [bootstrapIsPending, orgSlug]);
 
   // XXX(epurkhiser): User may be null in some scenarios at this point in app
   // boot. We should fix the types here in the future
-  const user: User | null = configStore.user;
+  const user: User | null = configUser;
 
   // It may be possible for the user to use the sudo modal to load the organization.
   useEffect(() => {
@@ -135,21 +114,26 @@ export function OrganizationContextProvider({children}: Props) {
       // If the user has an active staff session, the response will not return a
       // 403 but access scopes will be an empty list.
       if (user?.isSuperuser && user?.isStaff && organization?.access?.length === 0) {
-        openSudo({
-          isSuperuser: true,
-          needsReload: true,
-          closeEvents: 'none',
-          closeButton: false,
-        });
+        openSudo({accessMode: 'superuser', closeEvents: 'none', closeButton: false});
       }
 
       return;
     }
 
     if (user?.isSuperuser && error.status === 403) {
+      const detail: unknown = error.responseJSON?.detail;
+      const extra: unknown =
+        typeof detail === 'object' && detail !== null
+          ? (detail as Record<string, unknown>).extra
+          : undefined;
+      const targetOrgSlug: unknown =
+        typeof extra === 'object' && extra !== null
+          ? (extra as Record<string, unknown>).orgSlug
+          : undefined;
+
       openSudo({
-        isSuperuser: true,
-        needsReload: true,
+        accessMode: 'superuser',
+        orgSlug: typeof targetOrgSlug === 'string' ? targetOrgSlug : undefined,
         closeEvents: 'none',
         closeButton: false,
       });
@@ -171,17 +155,13 @@ export function OrganizationContextProvider({children}: Props) {
       // Also avoid: org1 -> undefined -> org1
       if (lastOrgId.current) {
         switchOrganization();
+        // Shutdown Intercom so it re-initializes with new org context on next use
+        shutdownIntercom();
       }
 
       lastOrgId.current = orgSlug;
     }
   }, [orgSlug]);
 
-  return (
-    <OrganizationLoaderContext.Provider value={{organizationPromise}}>
-      <OrganizationContext.Provider value={organization}>
-        {children}
-      </OrganizationContext.Provider>
-    </OrganizationLoaderContext.Provider>
-  );
+  return <OrganizationContext value={organization}>{children}</OrganizationContext>;
 }

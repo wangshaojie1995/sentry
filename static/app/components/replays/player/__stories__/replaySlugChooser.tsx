@@ -1,45 +1,113 @@
 import {Fragment, type ReactNode} from 'react';
-import {css} from '@emotion/react';
+import {ClassNames} from '@emotion/react';
+import {useInfiniteQuery} from '@tanstack/react-query';
+import {parseAsString, useQueryState} from 'nuqs';
 
-import Providers from 'sentry/components/replays/player/__stories__/providers';
-import useLoadReplayReader from 'sentry/utils/replays/hooks/useLoadReplayReader';
-import useOrganization from 'sentry/utils/useOrganization';
+import {InputGroup} from '@sentry/scraps/input';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+
+import {Hovercard} from 'sentry/components/hovercard';
+import {ReplayList} from 'sentry/components/replays/list/__stories__/replayList';
+import {ReplayLoadingState} from 'sentry/components/replays/player/replayLoadingState';
+import * as Storybook from 'sentry/stories';
+import {useLoadReplayReader} from 'sentry/utils/replays/hooks/useLoadReplayReader';
+import {replayListInfiniteApiOptions} from 'sentry/utils/replays/replayListApiOptions';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useSessionStorage} from 'sentry/utils/useSessionStorage';
 
-export default function ReplaySlugChooser({children}: {children: ReactNode}) {
+import {EnvironmentPicker} from './environmentPicker';
+import {Providers} from './providers';
+
+interface Props {
+  children: ReactNode;
+}
+
+export function ReplaySlugChooser({children}: Props) {
+  const organization = useOrganization();
+  const [project, setProject] = useQueryState('project', parseAsString);
+  const [environment, setEnvironment] = useQueryState('environment', parseAsString);
   const [replaySlug, setReplaySlug] = useSessionStorage('stories:replaySlug', '');
+
+  const query = {
+    environment: environment ? [environment] : undefined,
+    project: project ? [project] : undefined,
+    sort: '-started_at',
+    statsPeriod: '90d',
+  };
+
+  const queryResult = useInfiniteQuery(
+    replayListInfiniteApiOptions({
+      options: {query},
+      organization,
+      queryReferrer: 'replayList',
+    })
+  );
+
+  const input = (
+    <Flex direction="row" gap="sm">
+      <Storybook.SelectProject projectSlug={project} setProjectSlug={setProject} />
+      <EnvironmentPicker
+        project={project}
+        environment={environment}
+        onChange={setEnvironment}
+      />
+
+      <ClassNames>
+        {({css}) => (
+          <Hovercard
+            body={
+              <Stack gap="md">
+                <Flex height="500px">
+                  <Stack gap="md" flex="1">
+                    <ReplayList onSelect={setReplaySlug} queryResult={queryResult} />
+                  </Stack>
+                </Flex>
+              </Stack>
+            }
+            containerClassName={css`
+              width: max-content;
+            `}
+          >
+            <Flex direction="row" gap="sm" wrap="nowrap" align="center">
+              <Text wrap="nowrap">Replay ID:</Text>
+              <InputGroup.Input
+                value={replaySlug}
+                onChange={event => {
+                  setReplaySlug(event.target.value);
+                }}
+                placeholder="Paste a replaySlug"
+                css={css`
+                  font-variant-numeric: tabular-nums;
+                  min-width: calc(32ch + 1em);
+                `}
+                size="sm"
+              />
+            </Flex>
+          </Hovercard>
+        )}
+      </ClassNames>
+    </Flex>
+  );
 
   return (
     <Fragment>
-      <input
-        defaultValue={replaySlug}
-        onChange={event => {
-          setReplaySlug(event.target.value);
-        }}
-        placeholder="Paste a replaySlug"
-        css={css`
-          font-variant-numeric: tabular-nums;
-        `}
-        size={34}
-      />
-      {replaySlug ? <LoadReplay replaySlug={replaySlug}>{children}</LoadReplay> : null}
+      {input}
+      {replaySlug ? <Content replaySlug={replaySlug}>{children}</Content> : null}
     </Fragment>
   );
 }
 
-function LoadReplay({children, replaySlug}: {children: ReactNode; replaySlug: string}) {
+function Content({children, replaySlug}: {children: ReactNode; replaySlug: string}) {
   const organization = useOrganization();
-  const {fetchError, fetching, replay} = useLoadReplayReader({
+  const readerResult = useLoadReplayReader({
     orgSlug: organization.slug,
     replaySlug,
+    clipWindow: undefined,
   });
-
-  if (fetchError) {
-    return fetchError.message;
-  }
-  if (!replay || fetching) {
-    return 'Loading...';
-  }
-
-  return <Providers replay={replay}>{children}</Providers>;
+  return (
+    <ReplayLoadingState readerResult={readerResult}>
+      {({replay}) => <Providers replay={replay}>{children}</Providers>}
+    </ReplayLoadingState>
+  );
 }

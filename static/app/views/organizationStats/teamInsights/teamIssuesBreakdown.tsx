@@ -1,23 +1,23 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconArrow} from '@sentry/icons/arrow';
+import {useQuery} from '@tanstack/react-query';
 
 import type {BarChartSeries} from 'sentry/components/charts/barChart';
 import {BarChart} from 'sentry/components/charts/barChart';
 import type {DateTimeObject} from 'sentry/components/charts/utils';
-import CollapsePanel, {COLLAPSE_COUNT} from 'sentry/components/collapsePanel';
-import LoadingError from 'sentry/components/loadingError';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import {PanelTable} from 'sentry/components/panels/panelTable';
-import Placeholder from 'sentry/components/placeholder';
-import {IconArrow} from 'sentry/icons';
+import {COLLAPSE_COUNT, CollapsePanel} from 'sentry/components/collapsePanel';
+import {LoadingError} from 'sentry/components/loadingError';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {Placeholder} from 'sentry/components/placeholder';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t} from 'sentry/locale';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {space} from 'sentry/styles/space';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 
-import {ProjectBadge, ProjectBadgeContainer} from './styles';
+import {ProjectBadge, ProjectBadgeContainer, TeamInsightsTable} from './styles';
 import {barAxisLabel, convertDayValueObjectToSeries, sortSeriesByDay} from './utils';
 
 interface StatusCounts {
@@ -61,7 +61,7 @@ const keys = [
   'archived_until_condition_met',
 ];
 
-function TeamIssuesBreakdown({
+export function TeamIssuesBreakdown({
   organization,
   projects,
   start,
@@ -77,18 +77,19 @@ function TeamIssuesBreakdown({
     isPending,
     isError,
     refetch,
-  } = useApiQuery<IssuesBreakdown>(
-    [
-      `/teams/${organization.slug}/${teamSlug}/issue-breakdown/`,
+  } = useQuery(
+    apiOptions.as<IssuesBreakdown>()(
+      '/teams/$organizationIdOrSlug/$teamIdOrSlug/issue-breakdown/',
       {
+        path: {organizationIdOrSlug: organization.slug, teamIdOrSlug: teamSlug},
         query: {
           ...normalizeDateTimeParams({start, end, period, utc}),
           statuses,
           environment,
         },
-      },
-    ],
-    {staleTime: 5000}
+        staleTime: 5000,
+      }
+    )
   );
 
   const allReviewedByDay: Record<string, Record<string, number>> = {};
@@ -141,18 +142,14 @@ function TeamIssuesBreakdown({
   const allSeries = Object.keys(allReviewedByDay)
     // Hide projects with no results when there are other projects with results
     .filter(projectId => (hasResults ? projectTotals[projectId]!.total !== 0 : true))
-    .map(
-      (projectId, idx): BarChartSeries => ({
-        seriesName: ProjectsStore.getById(projectId)?.slug ?? projectId,
-        data: sortSeriesByDay(
-          convertDayValueObjectToSeries(allReviewedByDay[projectId]!)
-        ),
-        animationDuration: 500,
-        animationDelay: idx * 500,
-        silent: true,
-        barCategoryGap: '5%',
-      })
-    );
+    .map((projectId, idx): BarChartSeries => ({
+      seriesName: ProjectsStore.getById(projectId)?.slug ?? projectId,
+      data: sortSeriesByDay(convertDayValueObjectToSeries(allReviewedByDay[projectId]!)),
+      animationDuration: 500,
+      animationDelay: idx * 500,
+      silent: true,
+      barCategoryGap: '5%',
+    }));
 
   if (isError) {
     return <LoadingError onRetry={refetch} />;
@@ -178,41 +175,55 @@ function TeamIssuesBreakdown({
       <CollapsePanel items={sortedProjectIds.length}>
         {({isExpanded, showMoreButton}) => (
           <Fragment>
-            <StyledPanelTable
+            <StyledSimpleTable
               numActions={statuses.length}
-              headers={[
-                t('Project'),
-                ...statuses
-                  .map(action => action.replace('ignore', 'archive'))
-                  .map(action => <AlignRight key={action}>{action}</AlignRight>),
-                <AlignRight key="total">
-                  {t('total')} <IconArrow direction="down" size="xs" color="gray300" />
-                </AlignRight>,
-              ]}
-              isLoading={isPending}
-            >
-              {sortedProjectIds.map(({projectId}, idx) => {
-                const project = projects.find(p => p.id === projectId);
-
-                if (idx >= COLLAPSE_COUNT && !isExpanded) {
-                  return null;
-                }
-
-                return (
-                  <Fragment key={projectId}>
-                    <ProjectBadgeContainer>
-                      {project && <ProjectBadge avatarSize={18} project={project} />}
-                    </ProjectBadgeContainer>
-                    {statuses.map(action => (
-                      <AlignRight key={action}>
-                        {projectTotals[projectId]![action]}
-                      </AlignRight>
+              header={
+                <SimpleTable.HeaderRow>
+                  <SimpleTable.HeaderCell>{t('Project')}</SimpleTable.HeaderCell>
+                  {statuses
+                    .map(action => action.replace('ignore', 'archive'))
+                    .map(action => (
+                      <SimpleTable.HeaderCell key={action}>
+                        <AlignRight>{action}</AlignRight>
+                      </SimpleTable.HeaderCell>
                     ))}
-                    <AlignRight>{projectTotals[projectId]!.total}</AlignRight>
-                  </Fragment>
-                );
-              })}
-            </StyledPanelTable>
+                  <SimpleTable.HeaderCell>
+                    <AlignRight>
+                      {t('total')}{' '}
+                      <IconArrow direction="down" size="xs" variant="muted" />
+                    </AlignRight>
+                  </SimpleTable.HeaderCell>
+                </SimpleTable.HeaderRow>
+              }
+            >
+              {isPending && <SimpleTable.Loading />}
+              {!isPending &&
+                sortedProjectIds.map(({projectId}, idx) => {
+                  const project = projects.find(p => p.id === projectId);
+
+                  if (idx >= COLLAPSE_COUNT && !isExpanded) {
+                    return null;
+                  }
+
+                  return (
+                    <SimpleTable.Row key={projectId}>
+                      <SimpleTable.RowCell>
+                        <ProjectBadgeContainer>
+                          {project && <ProjectBadge avatarSize={18} project={project} />}
+                        </ProjectBadgeContainer>
+                      </SimpleTable.RowCell>
+                      {statuses.map(action => (
+                        <SimpleTable.RowCell key={action} justify="end">
+                          {projectTotals[projectId]![action]}
+                        </SimpleTable.RowCell>
+                      ))}
+                      <SimpleTable.RowCell justify="end">
+                        {projectTotals[projectId]!.total}
+                      </SimpleTable.RowCell>
+                    </SimpleTable.Row>
+                  );
+                })}
+            </StyledSimpleTable>
             {!isPending && showMoreButton}
           </Fragment>
         )}
@@ -221,27 +232,18 @@ function TeamIssuesBreakdown({
   );
 }
 
-export default TeamIssuesBreakdown;
-
 const ChartWrapper = styled('div')`
-  padding: ${space(2)} ${space(2)} 0 ${space(2)};
+  padding: ${p => p.theme.space.xl} ${p => p.theme.space.xl} 0 ${p => p.theme.space.xl};
 `;
 
 const IssuesChartWrapper = styled(ChartWrapper)`
-  border-bottom: 1px solid ${p => p.theme.border};
+  border-bottom: 1px solid ${p => p.theme.tokens.border.primary};
 `;
 
-const StyledPanelTable = styled(PanelTable)<{numActions: number}>`
+const StyledSimpleTable = styled(TeamInsightsTable, {
+  shouldForwardProp: prop => prop !== 'numActions',
+})<{numActions: number}>`
   grid-template-columns: 1fr ${p => ' 0.2fr'.repeat(p.numActions)} 0.2fr;
-  font-size: ${p => p.theme.fontSizeMedium};
-  white-space: nowrap;
-  margin-bottom: 0;
-  border: 0;
-  box-shadow: unset;
-
-  & > div {
-    padding: ${space(1)} ${space(2)};
-  }
 `;
 
 const AlignRight = styled('div')`

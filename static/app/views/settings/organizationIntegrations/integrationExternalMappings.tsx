@@ -1,75 +1,139 @@
 import {Fragment, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconAdd} from '@sentry/icons/add';
+import {IconArrow} from '@sentry/icons/arrow';
+import {IconDelete} from '@sentry/icons/delete';
+import {useQuery} from '@tanstack/react-query';
 
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Pagination from 'sentry/components/pagination';
-import {PanelTable} from 'sentry/components/panels/panelTable';
-import QuestionTooltip from 'sentry/components/questionTooltip';
-import {IconAdd, IconArrow, IconDelete} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {InfoTip} from '@sentry/scraps/info';
+import {Pagination} from '@sentry/scraps/pagination';
+import type {TableColumnConfig} from '@sentry/scraps/table';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {PluginIcon} from 'sentry/icons/pluginIcon';
 import {t, tct} from 'sentry/locale';
-import PluginIcon from 'sentry/plugins/components/pluginIcon';
-import {space} from 'sentry/styles/space';
 import type {
   ExternalActorMapping,
   ExternalActorMappingOrSuggestion,
   ExternalActorSuggestion,
   Integration,
 } from 'sentry/types/integrations';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 import {isExternalActorMapping} from 'sentry/utils/integrationUtil';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {getPaginationProps} from 'sentry/utils/pagination';
 import {capitalize} from 'sentry/utils/string/capitalize';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import IntegrationExternalMappingForm from './integrationExternalMappingForm';
+import {IntegrationExternalMappingForm} from './integrationExternalMappingForm';
 
-type CodeOwnersAssociationMappings = {
-  [projectSlug: string]: {
-    associations: {
-      [externalName: string]: string;
-    };
-    errors: {
-      [errorKey: string]: string;
-    };
-  };
-};
+const MAPPING_COLUMNS: TableColumnConfig[] = [
+  {key: 'externalName', width: '1fr'},
+  {key: 'arrow', width: 'max-content'},
+  {key: 'sentryName', width: '1fr'},
+  {key: 'actions', width: 'max-content'},
+];
+
+type CodeOwnersAssociationMappings = Record<
+  string,
+  {associations: Record<string, string>; errors: Record<string, string>}
+>;
 
 type Props = Pick<
-  IntegrationExternalMappingForm['props'],
-  | 'dataEndpoint'
-  | 'getBaseFormEndpoint'
-  | 'sentryNamesMapper'
-  | 'onResults'
-  | 'defaultOptions'
+  React.ComponentProps<typeof IntegrationExternalMappingForm>,
+  'getBaseFormEndpoint' | 'defaultOptions'
 > & {
   integration: Integration;
   mappings: ExternalActorMapping[];
   onCreate: (mapping?: ExternalActorMappingOrSuggestion) => void;
   onDelete: (mapping: ExternalActorMapping) => void;
   type: 'team' | 'user';
+  onSubmitSuccess?: () => Promise<void>;
   pageLinks?: string;
 };
 
-type LocationQuery = {
-  cursor?: string;
-};
+type LocationQuery = {cursor?: string};
 
-function IntegrationExternalMappings(props: Props) {
+function MappingName({
+  defaultOptions,
+  getBaseFormEndpoint,
+  integration,
+  mapping,
+  onSubmitSuccess,
+  type,
+}: Pick<Props, 'defaultOptions' | 'getBaseFormEndpoint'> & {
+  integration: Integration;
+  mapping: ExternalActorMappingOrSuggestion;
+  onSubmitSuccess: (newMapping: ExternalActorMapping) => Promise<void>;
+  type: Props['type'];
+}) {
+  return (
+    <IntegrationExternalMappingForm
+      type={type}
+      integration={integration}
+      getBaseFormEndpoint={getBaseFormEndpoint}
+      mapping={mapping}
+      onSubmitSuccess={onSubmitSuccess}
+      isInline
+      defaultOptions={defaultOptions}
+    />
+  );
+}
+
+function MappingActions({
+  canDelete,
+  mapping,
+  onDelete,
+  type,
+}: {
+  canDelete: boolean;
+  mapping: ExternalActorMappingOrSuggestion;
+  onDelete: (mapping: ExternalActorMapping) => void;
+  type: Props['type'];
+}) {
+  return isExternalActorMapping(mapping) ? (
+    <Confirm
+      disabled={!canDelete}
+      onConfirm={() => onDelete(mapping)}
+      message={t('Are you sure you want to remove this external %s mapping?', type)}
+    >
+      <Button
+        variant="transparent"
+        size="sm"
+        icon={<IconDelete size="sm" />}
+        aria-label={t('Remove user mapping')}
+        tooltipProps={{
+          title: canDelete
+            ? t('Remove user mapping')
+            : t(
+                'You must be an organization owner, manager or admin to delete an external user mapping.'
+              ),
+        }}
+      />
+    </Confirm>
+  ) : (
+    <InfoTip
+      title={t('This %s mapping suggestion was generated from a CODEOWNERS file', type)}
+      size="sm"
+    />
+  );
+}
+
+export function IntegrationExternalMappings(props: Props) {
   const {
     integration,
     type,
     mappings,
     pageLinks,
-    dataEndpoint,
     defaultOptions,
     onCreate,
-    onResults,
     onDelete,
+    onSubmitSuccess,
     getBaseFormEndpoint,
-    sentryNamesMapper,
   } = props;
 
   const [newlyAssociatedMappings, setNewlyAssociatedMappings] = useState<
@@ -86,12 +150,15 @@ function IntegrationExternalMappings(props: Props) {
     isPending,
     isError,
     refetch,
-  } = useApiQuery<CodeOwnersAssociationMappings>(
-    [
-      `/organizations/${organization.slug}/codeowners-associations/`,
-      {query: {provider: integration.provider.key}},
-    ],
-    {staleTime: 0}
+  } = useQuery(
+    apiOptions.as<CodeOwnersAssociationMappings>()(
+      '/organizations/$organizationIdOrSlug/codeowners-associations/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: {provider: integration.provider.key},
+        staleTime: 0,
+      }
+    )
   );
 
   if (isPending) {
@@ -129,143 +196,101 @@ function IntegrationExternalMappings(props: Props) {
     return [...inlineMappings, ...mappings];
   };
 
-  const renderMappingName = (mapping: ExternalActorMappingOrSuggestion) => {
-    return (
-      <IntegrationExternalMappingForm
-        type={type}
-        integration={integration}
-        dataEndpoint={dataEndpoint}
-        getBaseFormEndpoint={getBaseFormEndpoint}
-        mapping={mapping}
-        sentryNamesMapper={sentryNamesMapper}
-        onResults={onResults}
-        onSubmitSuccess={(newMapping: ExternalActorMapping) => {
-          setNewlyAssociatedMappings([
-            ...newlyAssociatedMappings.filter(
-              map => map.externalName !== newMapping.externalName
-            ),
-            newMapping,
-          ]);
-        }}
-        isInline
-        defaultOptions={defaultOptions}
-      />
-    );
+  const handleMappingSubmitSuccess = async (newMapping: ExternalActorMapping) => {
+    setNewlyAssociatedMappings([
+      ...newlyAssociatedMappings.filter(
+        map => map.externalName !== newMapping.externalName
+      ),
+      newMapping,
+    ]);
+    await onSubmitSuccess?.();
   };
 
-  const renderMappingActions = (mapping: ExternalActorMappingOrSuggestion) => {
-    const canDelete = organization.access.includes('org:integrations');
-    return isExternalActorMapping(mapping) ? (
-      <Confirm
-        disabled={!canDelete}
-        onConfirm={() => onDelete(mapping)}
-        message={t('Are you sure you want to remove this external %s mapping?', type)}
-      >
-        <Button
-          borderless
-          size="sm"
-          icon={<IconDelete size="sm" />}
-          aria-label={t('Remove user mapping')}
-          title={
-            canDelete
-              ? t('Remove user mapping')
-              : t(
-                  'You must be an organization owner, manager or admin to delete an external user mapping.'
-                )
-          }
-        />
-      </Confirm>
-    ) : (
-      <QuestionTooltip
-        title={t('This %s mapping suggestion was generated from a CODEOWNERS file', type)}
-        size="sm"
-      />
-    );
-  };
+  const canDelete = organization.access.includes('org:integrations');
 
   return (
     <Fragment>
       <MappingTable
+        columns={MAPPING_COLUMNS}
         data-test-id="mapping-table"
-        isEmpty={!allMappings().length}
-        emptyMessage={tct('Set up External [type] Mappings.', {type: capitalize(type)})}
-        headers={[
-          tct('External [type]', {type}),
-          <IconArrow key="arrow" direction="right" size="sm" />,
-          tct('Sentry [type]', {type}),
-          <AddButton
-            key="delete-button"
-            data-test-id="add-mapping-button"
-            onClick={() => onCreate()}
-            size="xs"
-            icon={<IconAdd isCircled />}
-          >
-            {tct('Add [type] Mapping', {type})}
-          </AddButton>,
-        ]}
+        header={
+          <SimpleTable.HeaderRow>
+            <SimpleTable.HeaderCell>
+              {tct('External [type]', {type})}
+            </SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>
+              <IconArrow direction="right" size="sm" />
+            </SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>
+              {tct('Sentry [type]', {type})}
+            </SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell align="right">
+              <Button
+                data-test-id="add-mapping-button"
+                onClick={() => onCreate()}
+                size="xs"
+                icon={<IconAdd />}
+              >
+                {tct('Add [type] Mapping', {type})}
+              </Button>
+            </SimpleTable.HeaderCell>
+          </SimpleTable.HeaderRow>
+        }
       >
-        {allMappings().map((mapping, index) => (
-          <Fragment key={index}>
-            <ExternalNameColumn>
-              <StyledPluginIcon pluginId={integration.provider.key} size={19} />
-              <span>{mapping.externalName}</span>
-            </ExternalNameColumn>
-            <div>
-              <IconArrow direction="right" size="sm" color="gray300" />
-            </div>
-            <ExternalForm>{renderMappingName(mapping)}</ExternalForm>
-            <div>{renderMappingActions(mapping)}</div>
-          </Fragment>
-        ))}
+        {allMappings().length ? (
+          allMappings().map((mapping, index) => (
+            <SimpleTable.Row key={index}>
+              <ExternalNameColumn>
+                <StyledPluginIcon pluginId={integration.provider.key} size={19} />
+                <span>{mapping.externalName}</span>
+              </ExternalNameColumn>
+              <SimpleTable.RowCell>
+                <IconArrow direction="right" size="sm" variant="muted" />
+              </SimpleTable.RowCell>
+              <ExternalForm>
+                <MappingName
+                  defaultOptions={defaultOptions}
+                  getBaseFormEndpoint={getBaseFormEndpoint}
+                  integration={integration}
+                  mapping={mapping}
+                  onSubmitSuccess={handleMappingSubmitSuccess}
+                  type={type}
+                />
+              </ExternalForm>
+              <SimpleTable.RowCell justify="center">
+                <MappingActions
+                  canDelete={canDelete}
+                  mapping={mapping}
+                  onDelete={onDelete}
+                  type={type}
+                />
+              </SimpleTable.RowCell>
+            </SimpleTable.Row>
+          ))
+        ) : (
+          <SimpleTable.Empty>
+            {tct('Set up External [type] Mappings.', {type: capitalize(type)})}
+          </SimpleTable.Empty>
+        )}
       </MappingTable>
-      <Pagination pageLinks={pageLinks} />
+      <Pagination {...getPaginationProps(pageLinks)} />
     </Fragment>
   );
 }
 
-export default IntegrationExternalMappings;
-
-const MappingTable = styled(PanelTable)`
+const MappingTable = styled(SimpleTable)`
   overflow: visible;
-  grid-template-columns: 1fr max-content 1fr 66px;
-
-  ${p =>
-    !p.isEmpty
-      ? `
-  > :nth-child(n + 5) {
-    display: flex;
-    align-items: center;
-    padding: ${space(1.5)} ${space(2)};
-  }
-
-  > * {
-    padding: ${space(1)} ${space(2)};
-  }
-`
-      : `
-  > :not(:nth-child(n + 5)) {
-    padding: ${space(1)} ${space(2)};
-  }`}
-
-  > :nth-child(4n) {
-    padding-right: ${space(1)};
-    justify-content: end;
-  }
 `;
 
 const StyledPluginIcon = styled(PluginIcon)`
   min-width: ${p => p.size}px;
-  margin-right: ${space(2)};
+  margin-right: ${p => p.theme.space.xl};
 `;
 
-const ExternalNameColumn = styled('div')`
-  font-family: ${p => p.theme.text.familyMono};
+const ExternalNameColumn = styled(SimpleTable.RowCell)`
+  font-family: ${p => p.theme.font.family.mono};
 `;
 
-const AddButton = styled(Button)`
-  align-self: end;
-`;
-
-const ExternalForm = styled('div')`
+const ExternalForm = styled(SimpleTable.RowCell)`
   width: 100%;
 `;

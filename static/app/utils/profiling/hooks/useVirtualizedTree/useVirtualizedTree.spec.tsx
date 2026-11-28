@@ -1,6 +1,6 @@
 import {act, renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import {useVirtualizedTree} from 'sentry/utils/profiling/hooks/useVirtualizedTree/useVirtualizedTree';
+import {useVirtualizedTree} from './useVirtualizedTree';
 
 const n = (d: any) => {
   return {...d, children: []};
@@ -32,7 +32,10 @@ class ResizeObserver {
 }
 
 window.ResizeObserver = ResizeObserver;
-window.requestAnimationFrame = (cb: Function) => cb();
+window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+  cb(performance.now());
+  return 0;
+};
 
 const makeScrollContainerMock = ({height}: {height: number}) => {
   return {
@@ -97,9 +100,7 @@ describe('useVirtualizedTree', () => {
       result.current.handleExpandTreeNode(
         result.current.tree.roots[0]!,
         !result.current.tree.roots[0]!.expanded,
-        {
-          expandChildren: true,
-        }
+        {expandChildren: true}
       );
     });
 
@@ -128,9 +129,7 @@ describe('useVirtualizedTree', () => {
       result.current.handleExpandTreeNode(
         result.current.tree.roots[0]!,
         !result.current.tree.roots[0]!.expanded,
-        {
-          expandChildren: true,
-        }
+        {expandChildren: true}
       );
       result.current.dispatch({type: 'set scroll top', payload: 50});
     });
@@ -163,9 +162,7 @@ describe('useVirtualizedTree', () => {
       result.current.handleExpandTreeNode(
         result.current.tree.roots[0]!,
         !result.current.tree.roots[0]!.expanded,
-        {
-          expandChildren: true,
-        }
+        {expandChildren: true}
       );
       result.current.dispatch({type: 'set scroll top', payload: 100});
     });
@@ -198,9 +195,7 @@ describe('useVirtualizedTree', () => {
       result.current.handleExpandTreeNode(
         result.current.tree.roots[0]!,
         !result.current.tree.roots[0]!.expanded,
-        {
-          expandChildren: true,
-        }
+        {expandChildren: true}
       );
       result.current.dispatch({type: 'set scroll top', payload: 50});
     });
@@ -231,9 +226,7 @@ describe('useVirtualizedTree', () => {
       result.current.handleExpandTreeNode(
         result.current.tree.roots[0]!,
         !result.current.tree.roots[0]!.expanded,
-        {
-          expandChildren: true,
-        }
+        {expandChildren: true}
       );
       result.current.dispatch({type: 'set scroll top', payload: 50});
     });
@@ -253,5 +246,53 @@ describe('useVirtualizedTree', () => {
     expect(result.current.items[result.current.items.length - 1]!.key).toBe(
       stableKeys[stableKeys.length - 1]! + 1
     );
+  });
+
+  it('scrolls to a node after expanding its ancestors', () => {
+    const scrollContainer = document.createElement('div');
+    scrollContainer.scrollTo = jest.fn();
+    const onScrollToNode = jest.fn();
+
+    const {result} = renderHook(useVirtualizedTree, {
+      initialProps: {
+        rowHeight: 10,
+        scrollContainer,
+        overscroll: 0,
+        tree: [chain('child', 20)],
+        onScrollToNode,
+      },
+    });
+
+    act(() => {
+      result.current.handleScrollTo(node => node.id === 'child-15');
+    });
+
+    expect(result.current.tree.flattened).toHaveLength(16);
+    expect(result.current.selectedNodeIndex).toBe(15);
+    expect(scrollContainer.scrollTo).toHaveBeenCalledWith({top: 160});
+    expect(onScrollToNode).toHaveBeenCalledTimes(1);
+    expect(onScrollToNode.mock.calls[0]?.slice(1)).toEqual([
+      scrollContainer,
+      {top: 160, depth: 15},
+    ]);
+  });
+
+  it('keeps the first row selected when it is expanded', () => {
+    const {result} = renderHook(useVirtualizedTree, {
+      initialProps: {
+        rowHeight: 10,
+        scrollContainer: makeScrollContainerMock({height: 100}),
+        overscroll: 0,
+        tree: [chain('child', 3)],
+        initialSelectedNodeIndex: 0,
+      },
+    });
+
+    act(() => {
+      result.current.handleExpandTreeNode(result.current.tree.roots[0]!, true);
+    });
+
+    expect(result.current.tree.flattened).toHaveLength(2);
+    expect(result.current.selectedNodeIndex).toBe(0);
   });
 });

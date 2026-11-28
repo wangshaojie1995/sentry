@@ -4,34 +4,31 @@ import debounce from 'lodash/debounce';
 import isEqual from 'lodash/isEqual';
 import pick from 'lodash/pick';
 
-import {Button} from 'sentry/components/button';
-import type {SelectOption, SelectSection} from 'sentry/components/compactSelect';
-import ExternalLink from 'sentry/components/links/externalLink';
-import {PanelTable} from 'sentry/components/panels/panelTable';
-import QuestionTooltip from 'sentry/components/questionTooltip';
+import {Button} from '@sentry/scraps/button';
+import type {SelectOption, SelectSection} from '@sentry/scraps/compactSelect';
+import {InfoTip} from '@sentry/scraps/info';
+import {Flex, Grid, Stack} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
+
+import {SearchBarAction} from 'sentry/components/events/interfaces/searchBarAction';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Image} from 'sentry/types/debugImage';
 import {CandidateDownloadStatus, ImageStatus} from 'sentry/types/debugImage';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 
-import SearchBarAction from '../../searchBarAction';
-
-import Status from './candidate/status';
-import Candidate from './candidate';
+import {Status} from './candidate/status';
+import {Candidate} from './candidate';
 import {INTERNAL_SOURCE} from './utils';
 
-const filterOptionCategories = {
-  status: t('Status'),
-  source: t('Source'),
-};
+const filterOptionCategories = {status: t('Status'), source: t('Source')};
 
 type ImageCandidates = NonNullable<Image['candidates']>;
 
 type Props = {
-  baseUrl: string;
   candidates: ImageCandidates;
   hasReprocessWarning: boolean;
   isLoading: boolean;
@@ -50,7 +47,7 @@ type State = {
   searchTerm: string;
 };
 
-class Candidates extends Component<Props, State> {
+export class Candidates extends Component<Props, State> {
   state: State = {
     searchTerm: '',
     filterOptions: [],
@@ -84,10 +81,7 @@ class Candidates extends Component<Props, State> {
         filterSelections
       );
 
-      this.setState({
-        filteredCandidatesBySearch: candidates,
-        filteredCandidatesByFilter,
-      });
+      this.setState({filteredCandidatesBySearch: candidates, filteredCandidatesByFilter});
       return;
     }
 
@@ -106,6 +100,7 @@ class Candidates extends Component<Props, State> {
           return false;
         }
 
+        // eslint-disable-next-line @typescript-eslint/no-base-to-string
         if (!defined(info) || !String(info).trim()) {
           return false;
         }
@@ -123,10 +118,7 @@ class Candidates extends Component<Props, State> {
       filterSelections
     );
 
-    this.setState({
-      filteredCandidatesBySearch,
-      filteredCandidatesByFilter,
-    });
+    this.setState({filteredCandidatesBySearch, filteredCandidatesByFilter});
   }
 
   doSearch = debounce(this.filterCandidatesBySearch, 300);
@@ -244,20 +236,18 @@ class Candidates extends Component<Props, State> {
       return {
         emptyMessage: t('Sorry, no debug files match your search query'),
         emptyAction: hasActiveFilter ? (
-          <Button onClick={this.handleResetFilter} priority="primary">
+          <Button onClick={this.handleResetFilter} variant="primary">
             {t('Reset filter')}
           </Button>
         ) : (
-          <Button onClick={this.handleResetSearchBar} priority="primary">
+          <Button onClick={this.handleResetSearchBar} variant="primary">
             {t('Clear search bar')}
           </Button>
         ),
       };
     }
 
-    return {
-      emptyMessage: t('There are no debug files to be displayed'),
-    };
+    return {emptyMessage: t('There are no debug files to be displayed')};
   }
 
   handleChangeSearchTerm = (searchTerm = '') => {
@@ -291,7 +281,6 @@ class Candidates extends Component<Props, State> {
     const {
       organization,
       projSlug,
-      baseUrl,
       onDelete,
       isLoading,
       candidates,
@@ -311,27 +300,45 @@ class Candidates extends Component<Props, State> {
     const haveCandidatesAtLeastOneAction =
       haveCandidatesOkOrDeletedDebugFile || hasReprocessWarning;
 
+    const {emptyMessage, emptyAction} = this.getEmptyMessage();
+
     return (
-      <Wrapper>
-        <Header>
-          <Title>
-            {t('Debug File Candidates')}
-            <QuestionTooltip
-              title={tct(
-                'These are the Debug Information Files (DIFs) corresponding to this image which have been looked up on [docLink:symbol servers] during the processing of the stacktrace.',
-                {
-                  docLink: (
-                    <ExternalLink href="https://docs.sentry.io/platforms/native/data-management/debug-files/symbol-servers/" />
-                  ),
-                }
-              )}
-              size="xs"
-              position="top"
-              isHoverable
-            />
-          </Title>
+      <Grid gap="lg">
+        <Flex
+          direction={{zero: 'column', xl: 'row'}}
+          gap={{zero: 'sm', xl: '0'}}
+          wrap={{xl: 'wrap'}}
+        >
+          <Text bold variant="muted">
+            {textProps => (
+              <Grid
+                {...textProps}
+                align="center"
+                columns="repeat(2, max-content)"
+                flex={1}
+                gap="xs"
+                height="32px"
+                marginBottom={{zero: '0', xl: 'md'}}
+                paddingRight="3xl"
+              >
+                {t('Debug File Candidates')}
+                <InfoTip
+                  title={tct(
+                    'These are the Debug Information Files (DIFs) corresponding to this image which have been looked up on [docLink:symbol servers] during the processing of the stacktrace.',
+                    {
+                      docLink: (
+                        <ExternalLink href="https://docs.sentry.io/platforms/native/data-management/debug-files/symbol-servers/" />
+                      ),
+                    }
+                  )}
+                  size="xs"
+                  position="top"
+                />
+              </Grid>
+            )}
+          </Text>
           {!!candidates.length && (
-            <StyledSearchBarAction
+            <SearchBarAction
               query={searchTerm}
               onChange={value => this.handleChangeSearchTerm(value)}
               placeholder={t('Search debug file candidates')}
@@ -340,78 +347,62 @@ class Candidates extends Component<Props, State> {
               onFilterChange={this.handleChangeFilter}
             />
           )}
-        </Header>
-        <StyledPanelTable
-          headers={
-            haveCandidatesAtLeastOneAction
-              ? [t('Status'), t('Information'), '']
-              : [t('Status'), t('Information')]
+        </Flex>
+        <StyledSimpleTable
+          hasActions={haveCandidatesAtLeastOneAction}
+          header={
+            <ResponsiveHeaderRow>
+              <SimpleTable.HeaderCell>{t('Status')}</SimpleTable.HeaderCell>
+              <SimpleTable.HeaderCell>{t('Information')}</SimpleTable.HeaderCell>
+              {haveCandidatesAtLeastOneAction && <SimpleTable.HeaderCell />}
+            </ResponsiveHeaderRow>
           }
-          isEmpty={!filteredCandidatesByFilter.length}
-          isLoading={isLoading}
-          {...this.getEmptyMessage()}
         >
-          {filteredCandidatesByFilter.map((candidate, index) => (
-            <Candidate
-              key={index}
-              candidate={candidate}
-              organization={organization}
-              baseUrl={baseUrl}
-              projSlug={projSlug}
-              eventDateReceived={eventDateReceived}
-              hasReprocessWarning={hasReprocessWarning}
-              haveCandidatesAtLeastOneAction={haveCandidatesAtLeastOneAction}
-              onDelete={onDelete}
-            />
-          ))}
-        </StyledPanelTable>
-      </Wrapper>
+          {isLoading && <SimpleTable.Loading />}
+          {!isLoading && !filteredCandidatesByFilter.length && (
+            <SimpleTable.Empty>
+              <Stack align="center" gap="xl">
+                {emptyMessage}
+                {emptyAction}
+              </Stack>
+            </SimpleTable.Empty>
+          )}
+          {!isLoading &&
+            filteredCandidatesByFilter.map((candidate, index) => (
+              <Candidate
+                key={index}
+                candidate={candidate}
+                organization={organization}
+                projSlug={projSlug}
+                eventDateReceived={eventDateReceived}
+                hasReprocessWarning={hasReprocessWarning}
+                haveCandidatesAtLeastOneAction={haveCandidatesAtLeastOneAction}
+                onDelete={onDelete}
+              />
+            ))}
+        </StyledSimpleTable>
+      </Grid>
     );
   }
 }
 
-export default Candidates;
-
-const Wrapper = styled('div')`
-  display: grid;
-`;
-
-const Header = styled('div')`
-  display: flex;
-  flex-direction: column;
-  @media (min-width: ${props => props.theme.breakpoints.small}) {
-    flex-wrap: wrap;
-    flex-direction: row;
-  }
-`;
-
-const Title = styled('div')`
-  padding-right: ${space(4)};
-  display: grid;
-  gap: ${space(0.5)};
-  grid-template-columns: repeat(2, max-content);
-  align-items: center;
-  font-weight: ${p => p.theme.fontWeightBold};
-  color: ${p => p.theme.gray400};
-  height: 32px;
-  flex: 1;
-
-  @media (min-width: ${props => props.theme.breakpoints.small}) {
-    margin-bottom: ${space(1)};
-  }
-`;
-
-const StyledPanelTable = styled(PanelTable)`
-  grid-template-columns: ${p =>
-    p.headers.length === 3 ? 'max-content 1fr max-content' : 'max-content 1fr'};
+const StyledSimpleTable = styled(SimpleTable, {
+  shouldForwardProp: prop => prop !== 'hasActions',
+})<{hasActions: boolean}>`
+  grid-template-columns: max-content 1fr;
 
   height: 100%;
 
-  @media (min-width: ${props => props.theme.breakpoints.xxlarge}) {
-    overflow: visible;
+  @container (min-width: ${p => p.theme.container.lg}) {
+    grid-template-columns: ${p =>
+      p.hasActions ? 'max-content 1fr max-content' : 'max-content 1fr'};
   }
 `;
 
-const StyledSearchBarAction = styled(SearchBarAction)`
-  margin-bottom: ${space(1.5)};
+const ResponsiveHeaderRow = styled(SimpleTable.HeaderRow)`
+  display: none;
+
+  @container (min-width: ${p => p.theme.container.lg}) {
+    display: grid;
+  }
 `;

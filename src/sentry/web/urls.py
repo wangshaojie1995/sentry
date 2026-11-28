@@ -4,16 +4,20 @@ import re
 
 from django.conf import settings
 from django.conf.urls import include
-from django.http import HttpResponse
 from django.urls import URLPattern, URLResolver, re_path
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_safe
 from django.views.generic import RedirectView
 
+from sentry.agent_handoff.views import AgentHandoffView
 from sentry.api.endpoints.oauth_userinfo import OAuthUserInfoEndpoint
 from sentry.api.endpoints.warmup import WarmupEndpoint
 from sentry.auth.providers.saml2.provider import SAML2AcceptACSView, SAML2MetadataView, SAML2SLSView
 from sentry.charts.endpoints import serve_chartcuterie_config
+from sentry.conf.api_base_path import API_BASE_PATH
+from sentry.conf.types.sentry_config import SentryMode
+from sentry.feedback.endpoints.error_page_embed import ErrorPageEmbedView
 from sentry.integrations.web.doc_integration_avatar import DocIntegrationAvatarPhotoView
-from sentry.integrations.web.organization_integration_setup import OrganizationIntegrationSetupView
 from sentry.sentry_apps.web.sentryapp_avatar import SentryAppAvatarPhotoView
 from sentry.toolbar.views.iframe_view import IframeView
 from sentry.toolbar.views.login_success_view import LoginSuccessView
@@ -24,7 +28,7 @@ from sentry.web import api
 from sentry.web.frontend import csrf_failure, generic
 from sentry.web.frontend.auth_channel_login import AuthChannelLoginView
 from sentry.web.frontend.auth_close import AuthCloseView
-from sentry.web.frontend.auth_login import AuthLoginView
+from sentry.web.frontend.auth_login import AuthPageView
 from sentry.web.frontend.auth_logout import AuthLogoutView
 from sentry.web.frontend.auth_organization_login import AuthOrganizationLoginView
 from sentry.web.frontend.auth_provider_login import AuthProviderLoginView
@@ -32,16 +36,13 @@ from sentry.web.frontend.cli import get_cli, get_cli_download_url
 from sentry.web.frontend.disabled_member_view import DisabledMemberView
 from sentry.web.frontend.error_404 import Error404View
 from sentry.web.frontend.error_500 import Error500View
-from sentry.web.frontend.error_page_embed import ErrorPageEmbedView
 from sentry.web.frontend.group_event_json import GroupEventJsonView
-from sentry.web.frontend.group_plugin_action import GroupPluginActionView
 from sentry.web.frontend.group_tag_export import GroupTagExportView
 from sentry.web.frontend.home import HomeView
 from sentry.web.frontend.idp_email_verification import AccountConfirmationView
 from sentry.web.frontend.js_sdk_loader import JavaScriptSdkLoader
 from sentry.web.frontend.mailgun_inbound_webhook import MailgunInboundWebhookView
-from sentry.web.frontend.newest_issue import NewestIssueView
-from sentry.web.frontend.oauth_authorize import OAuthAuthorizeView
+from sentry.web.frontend.oauth_device_authorization import OAuthDeviceAuthorizationView
 from sentry.web.frontend.oauth_token import OAuthTokenView
 from sentry.web.frontend.organization_auth_settings import OrganizationAuthSettingsView
 from sentry.web.frontend.organization_avatar import OrganizationAvatarPhotoView
@@ -51,9 +52,10 @@ from sentry.web.frontend.project_event import ProjectEventRedirect
 from sentry.web.frontend.react_page import GenericReactPageView, ReactPageView
 from sentry.web.frontend.reactivate_account import ReactivateAccountView
 from sentry.web.frontend.release_webhook import ReleaseWebhookView
-from sentry.web.frontend.setup_wizard import SetupWizardView
 from sentry.web.frontend.shared_group_details import SharedGroupDetailsView
-from sentry.web.frontend.sudo import SudoView
+from sentry.web.frontend.signup_verification_pending import SignupVerificationPendingView
+from sentry.web.frontend.sso_signup_verification import SSOSignupVerificationView
+from sentry.web.frontend.team_avatar import TeamAvatarPhotoView
 from sentry.web.frontend.twofactor import TwoFactorAuthView, u2f_appid
 
 __all__ = ("urlpatterns",)
@@ -62,6 +64,9 @@ from social_auth.views import complete
 
 # Only create one instance of the ReactPageView since it's duplicated everywhere
 generic_react_page_view = GenericReactPageView.as_view()
+public_oauth_react_page_view = never_cache(
+    require_safe(GenericReactPageView.as_view(auth_required=False))
+)
 react_page_view = ReactPageView.as_view()
 
 urlpatterns: list[URLResolver | URLPattern] = [
@@ -111,6 +116,16 @@ if settings.DEBUG:
         ),
     ]
 
+if settings.SENTRY_MODE != SentryMode.SAAS:
+    # Admin endpoint only available in self-hosted mode
+    urlpatterns += [
+        re_path(
+            r"^manage/",
+            react_page_view,
+            name="sentry-admin-overview",
+        ),
+    ]
+
 urlpatterns += [
     # warmup, used to initialize any connections / pre-load
     # the application so that user initiated requests are faster
@@ -118,11 +133,6 @@ urlpatterns += [
         r"^_warmup/$",
         WarmupEndpoint.as_view(),
         name="sentry-warmup",
-    ),
-    re_path(
-        r"^api/(?P<project_id>[\w_-]+)/crossdomain\.xml$",
-        api.crossdomain_xml,
-        name="sentry-api-crossdomain-xml",
     ),
     # Frontend client config
     re_path(
@@ -149,12 +159,20 @@ urlpatterns += [
         generic.static_media,
         name="sentry-media",
     ),
+    # Service worker, proxied from the frontend app dist so it can be served
+    # from our own origin and register with a root scope.
+    re_path(
+        r"^service-worker\.js$",
+        generic.service_worker,
+        name="sentry-service-worker",
+    ),
     # Javascript SDK Loader
     re_path(
         r"^js-sdk-loader/(?P<public_key>[^/\.]+)(?:(?P<minified>\.min))?\.js$",
         JavaScriptSdkLoader.as_view(),
         name="sentry-js-sdk-loader",
     ),
+    re_path(r"^agent-handoff\.md$", AgentHandoffView.as_view(), name="sentry-agent-handoff"),
     # docs reference this for acquiring the sentry cli
     re_path(r"^get-cli/$", get_cli, name="get_cli_script"),
     re_path(
@@ -163,8 +181,10 @@ urlpatterns += [
         name="get_cli_download_url",
     ),
     # Versioned API
+    # A regex route, not path(): route strings such as "^api/0/users/$" feed analytics and
+    # generated silo URL lists.
     re_path(
-        r"^api/0/",
+        rf"^{re.escape(API_BASE_PATH.removeprefix('/'))}/",
         include("sentry.api.urls"),
     ),
     # Legacy unversioned endpoints
@@ -190,16 +210,29 @@ urlpatterns += [
             [
                 re_path(
                     r"^authorize/$",
-                    OAuthAuthorizeView.as_view(),
+                    public_oauth_react_page_view,
+                    name="sentry-oauth-authorize",
                 ),
                 re_path(
                     r"^token/$",
                     OAuthTokenView.as_view(),
+                    name="sentry-oauth-token",
                 ),
                 re_path(
-                    r"userinfo/$",
+                    r"^userinfo/$",
                     OAuthUserInfoEndpoint.as_view(),
                     name="sentry-api-0-oauth-userinfo",
+                ),
+                # Device Authorization Flow (RFC 8628)
+                re_path(
+                    r"^device/code/$",
+                    OAuthDeviceAuthorizationView.as_view(),
+                    name="sentry-oauth-device-code",
+                ),
+                re_path(
+                    r"^device/$",
+                    public_oauth_react_page_view,
+                    name="sentry-oauth-device",
                 ),
             ]
         ),
@@ -234,7 +267,7 @@ urlpatterns += [
             [
                 re_path(
                     r"^login/$",
-                    AuthLoginView.as_view(),
+                    AuthPageView.as_view(),
                     name="sentry-login",
                 ),
                 re_path(
@@ -279,8 +312,18 @@ urlpatterns += [
                 ),
                 re_path(
                     r"^register/$",
-                    AuthLoginView.as_view(),
+                    AuthPageView.as_view(),
                     name="sentry-register",
+                ),
+                re_path(
+                    r"^signup/verify-email/$",
+                    SignupVerificationPendingView.as_view(),
+                    name="sentry-signup-verify-email-pending",
+                ),
+                re_path(
+                    r"^signup/verify-email/sso/(?P<signed_data>[-A-Za-z0-9_]+)/$",
+                    SSOSignupVerificationView.as_view(),
+                    name="sentry-signup-verify-email-sso",
                 ),
                 re_path(
                     r"^close/$",
@@ -301,11 +344,6 @@ urlpatterns += [
         include(
             [
                 re_path(
-                    r"^sudo/$",
-                    SudoView.as_view(),
-                    name="sentry-sudo",
-                ),
-                re_path(
                     r"^confirm-email/$",
                     accounts.start_confirm_email,
                     name="sentry-account-confirm-email-send",
@@ -315,9 +353,10 @@ urlpatterns += [
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-authorizations", permanent=False
                     ),
+                    name="sentry-account-authorizations-redirect",
                 ),
                 re_path(
-                    r"^confirm-email/(?P<user_id>[\d]+)/(?P<hash>[0-9a-zA-Z]+)/$",
+                    r"^confirm-email/(?P<user_id>[^/]+)/(?P<hash>[0-9a-zA-Z]+)/$",
                     accounts.confirm_email,
                     name="sentry-account-confirm-email",
                 ),
@@ -327,7 +366,7 @@ urlpatterns += [
                     name="sentry-account-confirm-signed-email",
                 ),
                 re_path(
-                    r"^user-confirm/(?P<key>[^\/]+)/$",
+                    r"^user-confirm/(?P<key>[^/]+)/$",
                     AccountConfirmationView.as_view(),
                     name="sentry-idp-email-verification",
                 ),
@@ -337,59 +376,65 @@ urlpatterns += [
                     name="sentry-account-recover",
                 ),
                 re_path(
-                    r"^recover/confirm/(?P<user_id>[\d]+)/(?P<hash>[0-9a-zA-Z]+)/$",
+                    r"^recover/confirm/(?P<user_id>[^/]+)/(?P<hash>[0-9a-zA-Z]+)/$",
                     accounts.recover_confirm,
                     name="sentry-account-recover-confirm",
                 ),
                 re_path(
-                    r"^relocation/reclaim/(?P<user_id>[\d]+)/$",
+                    r"^relocation/reclaim/(?P<user_id>[^/]+)/$",
                     accounts.relocate_reclaim,
                     name="sentry-account-relocate-reclaim",
                 ),
                 re_path(
-                    r"^password/confirm/(?P<user_id>[\d]+)/(?P<hash>[0-9a-zA-Z]+)/$",
+                    r"^password/confirm/(?P<user_id>[^/]+)/(?P<hash>[0-9a-zA-Z]+)/$",
                     accounts.set_password_confirm,
                     name="sentry-account-set-password-confirm",
                 ),
                 re_path(
-                    r"^relocation/confirm/(?P<user_id>[\d]+)/(?P<hash>[0-9a-zA-Z]+)/$",
+                    r"^relocation/confirm/(?P<user_id>[^/]+)/(?P<hash>[0-9a-zA-Z]+)/$",
                     accounts.relocate_confirm,
                     name="sentry-account-relocate-confirm",
                 ),
                 re_path(
                     r"^settings/$",
                     RedirectView.as_view(pattern_name="sentry-account-settings", permanent=False),
+                    name="sentry-account-settings-redirect",
                 ),
                 re_path(
                     r"^settings/2fa/",
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-security", permanent=False
                     ),
+                    name="sentry-account-settings-2fa-redirect",
                 ),
                 re_path(
                     r"^settings/avatar/$",
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-avatar", permanent=False
                     ),
+                    name="sentry-account-settings-avatar-redirect",
                 ),
                 re_path(
                     r"^settings/appearance/$",
                     RedirectView.as_view(pattern_name="sentry-account-settings", permanent=False),
+                    name="sentry-account-settings-appearance-redirect",
                 ),
                 re_path(
                     r"^settings/identities/$",
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-identities", permanent=False
                     ),
+                    name="sentry-account-settings-identities-redirect",
                 ),
                 re_path(
                     r"^settings/subscriptions/$",
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-subscriptions", permanent=False
                     ),
+                    name="sentry-account-settings-subscriptions-redirect",
                 ),
                 re_path(
-                    r"^settings/identities/associate/(?P<organization_slug>[^\/]+)/(?P<provider_key>[^\/]+)/(?P<external_id>[^\/]+)/$",
+                    r"^settings/identities/associate/(?P<organization_slug>[^/]+)/(?P<provider_key>[^/]+)/(?P<external_id>[^/]+)/$",
                     AccountIdentityAssociateView.as_view(),
                     name="sentry-account-associate-identity",
                 ),
@@ -398,17 +443,19 @@ urlpatterns += [
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-security", permanent=False
                     ),
+                    name="sentry-account-settings-security-redirect",
                 ),
                 re_path(
                     r"^settings/emails/$",
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-emails", permanent=False
                     ),
+                    name="sentry-account-settings-security-emails-redirect",
                 ),
                 # Project Wizard
                 re_path(
-                    r"^settings/wizard/(?P<wizard_hash>[^\/]+)/$",
-                    SetupWizardView.as_view(),
+                    r"^settings/wizard/(?P<wizard_hash>[^/]+)/$",
+                    GenericReactPageView.as_view(auth_required=False),
                     name="sentry-project-wizard-fetch",
                 ),
                 # Compatibility
@@ -417,12 +464,14 @@ urlpatterns += [
                     RedirectView.as_view(
                         pattern_name="sentry-account-settings-notifications", permanent=False
                     ),
+                    name="sentry-account-settings-notifications-redirect",
                 ),
                 re_path(
                     r"^remove/$",
                     RedirectView.as_view(
                         pattern_name="sentry-account-close-account", permanent=False
                     ),
+                    name="sentry-account-remove-redirect",
                 ),
                 re_path(
                     r"^settings/social/",
@@ -431,6 +480,7 @@ urlpatterns += [
                 re_path(
                     r"^",
                     generic_react_page_view,
+                    name="sentry-account-index",
                 ),
             ]
         ),
@@ -445,20 +495,32 @@ urlpatterns += [
     re_path(
         r"^onboarding/",
         generic_react_page_view,
+        name="sentry-onboarding",
     ),
     # Relocation
     re_path(r"^relocation/", generic_react_page_view, name="sentry-relocation"),
-    # Admin
+    # Admin UI (for local dev)
     re_path(
-        r"^manage/",
+        r"^_admin/",
         react_page_view,
-        name="sentry-admin-overview",
+        name="sentry-admin-ui",
     ),
     # Story book
+    re_path(
+        r"^scraps/",
+        react_page_view,
+        name="scraps",
+    ),
     re_path(
         r"^stories/",
         react_page_view,
         name="stories",
+    ),
+    # Notification Debugger
+    re_path(
+        r"^debug/notifications/",
+        react_page_view,
+        name="debug-notifications",
     ),
     # Rollback
     re_path(
@@ -480,32 +542,32 @@ urlpatterns += [
     re_path(
         r"^api/$",
         RedirectView.as_view(pattern_name="sentry-api", permanent=False),
+        name="sentry-api-redirect",
     ),
     re_path(
         r"^api/applications/$",
         RedirectView.as_view(pattern_name="sentry-account-api-applications", permanent=False),
+        name="sentry-api-applications-redirect",
     ),
     re_path(
         r"^api/new-token/$",
         RedirectView.as_view(pattern_name="sentry-account-api-new-auth-token", permanent=False),
+        name="sentry-api-new-token-redirect",
     ),
     re_path(
         r"^api/[^0]+/",
         RedirectView.as_view(pattern_name="sentry-api", permanent=False),
+        name="sentry-api-nonzero-redirect",
     ),
     re_path(
         r"^out/$",
         OutView.as_view(),
+        name="sentry-out",
     ),
     re_path(
         r"^accept-transfer/$",
         react_page_view,
         name="sentry-accept-project-transfer",
-    ),
-    re_path(
-        r"^accept/(?P<member_id>\d+)/(?P<token>\w+)/$",
-        GenericReactPageView.as_view(auth_required=False),
-        name="sentry-accept-invite",
     ),
     re_path(
         r"^accept/(?P<organization_slug>[^/]+)/(?P<member_id>\d+)/(?P<token>\w+)/$",
@@ -659,6 +721,11 @@ urlpatterns += [
                     name="sentry-customer-domain-feature-flags-settings",
                 ),
                 re_path(
+                    r"^stats/",
+                    react_page_view,
+                    name="sentry-customer-domain-stats-settings",
+                ),
+                re_path(
                     r"^developer-settings/",
                     react_page_view,
                     name="sentry-customer-domain-developer-settings-settings",
@@ -699,49 +766,60 @@ urlpatterns += [
                     name="sentry-customer-domain-legal-settings",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/$",
+                    r"^seer/",
+                    react_page_view,
+                    name="sentry-customer-domain-seer-settings",
+                ),
+                re_path(
+                    r"^(?P<organization_slug>[^/]+)/$",
                     react_page_view,
                     name="sentry-organization-settings",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/teams/$",
+                    r"^(?P<organization_slug>[^/]+)/teams/$",
                     react_page_view,
                     name="sentry-organization-teams",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/members/$",
+                    r"^(?P<organization_slug>[^/]+)/members/$",
                     react_page_view,
                     name="sentry-organization-members",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/members/(?P<member_id>\d+)/$",
+                    r"^(?P<organization_slug>[^/]+)/members/(?P<member_id>\d+)/$",
                     react_page_view,
                     name="sentry-organization-member-settings",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/auth/$",
+                    r"^(?P<organization_slug>[^/]+)/auth/$",
                     react_page_view,
                     name="sentry-organization-auth-settings",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/(?P<sub_page>[\w_-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/seer/",
+                    react_page_view,
+                    name="sentry-organization-seer-settings",
+                ),
+                re_path(
+                    r"^(?P<organization_slug>[^/]+)/(?P<sub_page>[\w_-]+)/$",
                     react_page_view,
                     name="sentry-organization-sub-page-settings",
                 ),
                 re_path(
                     r"^",
                     react_page_view,
+                    name="sentry-settings-index",
                 ),
             ]
         ),
     ),
     re_path(
-        r"^extensions/external-install/(?P<provider_id>\w+)/(?P<installation_id>\w+)/$",
+        r"^extensions/(?P<integration_slug>[^/]+)/link/$",
         react_page_view,
-        name="integration-installation",
+        name="sentry-integration-installation-link",
     ),
     re_path(
-        r"^unsubscribe/(?P<organization_slug>\w+)/project/(?P<project_id>\d+)/$",
+        r"^unsubscribe/(?P<organization_slug>[^/]+)/project/(?P<project_id>\d+)/$",
         GenericReactPageView.as_view(auth_required=False),
         name="sentry-organization-unsubscribe-project",
     ),
@@ -751,7 +829,7 @@ urlpatterns += [
         name="sentry-customer-domain-unsubscribe-project",
     ),
     re_path(
-        r"^unsubscribe/(?P<organization_slug>\w+)/issue/(?P<issue_id>\d+)/$",
+        r"^unsubscribe/(?P<organization_slug>[^/]+)/issue/(?P<issue_id>\d+)/$",
         GenericReactPageView.as_view(auth_required=False),
         name="sentry-organization-unsubscribe-issue",
     ),
@@ -762,7 +840,7 @@ urlpatterns += [
     ),
     # Issues
     re_path(
-        r"^issues/(?P<project_id_or_slug>[\w_-]+)/(?P<group_id>\d+)/tags/(?P<key>[^\/]+)/export/$",
+        r"^issues/(?P<project_id_or_slug>[^/]+)/(?P<group_id>\d+)/tags/(?P<key>[^/]+)/export/$",
         GroupTagExportView.as_view(),
         name="sentry-customer-domain-sentry-group-tag-export",
     ),
@@ -770,6 +848,12 @@ urlpatterns += [
         r"^issues/",
         react_page_view,
         name="issues",
+    ),
+    # Inbox
+    re_path(
+        r"^inbox/",
+        react_page_view,
+        name="inbox",
     ),
     # Alerts
     re_path(
@@ -801,6 +885,12 @@ urlpatterns += [
         react_page_view,
         name="explore",
     ),
+    # Seer
+    re_path(
+        r"^seer/",
+        react_page_view,
+        name="seer",
+    ),
     # Traces
     re_path(
         r"^traces/",
@@ -820,7 +910,7 @@ urlpatterns += [
         name="projects",
     ),
     re_path(
-        r"^projects/(?P<project_slug>[\w_-]+)/",
+        r"^projects/(?P<project_slug>[^/]+)/",
         react_page_view,
         name="project-details",
     ),
@@ -840,18 +930,6 @@ urlpatterns += [
         r"^discover/",
         react_page_view,
         name="discover",
-    ),
-    # DDM new
-    re_path(
-        r"^metrics/",
-        react_page_view,
-        name="metrics",
-    ),
-    # TODO(metrics): fade this out
-    re_path(
-        r"^ddm/",
-        react_page_view,
-        name="ddm",
     ),
     # Request to join an organization
     re_path(
@@ -913,11 +991,6 @@ urlpatterns += [
         react_page_view,
         name="releases",
     ),
-    re_path(
-        r"^release-thresholds/",
-        react_page_view,
-        name="release-thresholds",
-    ),
     # User Feedback
     re_path(
         r"^user-feedback/",
@@ -935,6 +1008,12 @@ urlpatterns += [
         react_page_view,
         name="feedback-details",
     ),
+    # Monitors
+    re_path(
+        r"^monitors/",
+        react_page_view,
+        name="monitors",
+    ),
     # Data Export
     re_path(
         r"^data-export/",
@@ -947,12 +1026,6 @@ urlpatterns += [
         DisabledMemberView.as_view(),
         name="sentry-customer-domain-organization-disabled-member",
     ),
-    # Newest performance issue
-    re_path(
-        r"^newest-(?P<issue_type>[\w_-]+)-issue/$",
-        NewestIssueView.as_view(),
-        name="sentry-customer-domain-organization-newest-issue",
-    ),
     # Restore organization
     re_path(
         r"^restore/",
@@ -962,13 +1035,13 @@ urlpatterns += [
     # Project on-boarding
     # We map /:orgid/:projectid/getting-started/* to /getting-started/:projectid/*
     re_path(
-        r"^getting-started/(?P<project_slug>[\w_-]+)/",
+        r"^getting-started/(?P<project_slug>[^/]+)/",
         react_page_view,
         name="project-getting-started",
     ),
     # Organizations
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/$",
+        r"^(?P<organization_slug>[^/]+)/$",
         react_page_view,
         name="sentry-organization-home",
     ),
@@ -982,149 +1055,149 @@ urlpatterns += [
                     name="sentry-organization-create",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/$",
                     react_page_view,
                     name="sentry-organization-index",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/stories/$",
+                    r"^(?P<organization_slug>[^/]+)/stories/$",
                     react_page_view,
                     name="sentry-organization-stories",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/issues/$",
+                    r"^(?P<organization_slug>[^/]+)/issues/$",
                     react_page_view,
                     name="sentry-organization-issue-list",
                 ),
                 re_path(
                     # See src.sentry.models.group.Group.get_absolute_url if this changes
-                    r"^(?P<organization_slug>[\w_-]+)/issues/(?P<group_id>\d+)/$",
+                    r"^(?P<organization_slug>[^/]+)/issues/(?P<group_id>\d+)/$",
                     react_page_view,
                     name="sentry-organization-issue",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/issues/(?P<issue_id>\d+)/$",
+                    r"^(?P<organization_slug>[^/]+)/issues/(?P<issue_id>\d+)/$",
                     react_page_view,
                     name="sentry-organization-issue-detail",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/issues/(?P<group_id>\d+)/events/(?P<event_id_or_latest>[\w-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/issues/(?P<group_id>\d+)/events/(?P<event_id_or_latest>[\w-]+)/$",
                     react_page_view,
                     name="sentry-organization-event-detail",
                 ),
                 # User Feedback
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/user-feedback/$",
+                    r"^(?P<organization_slug>[^/]+)/user-feedback/$",
                     react_page_view,
                     name="sentry-organization-user-feedback",
                 ),
                 # User Feedback v2
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/feedback/$",
+                    r"^(?P<organization_slug>[^/]+)/feedback/$",
                     react_page_view,
                     name="sentry-organization-feedback-list",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/data-export/(?P<data_export_id>\d+)/$",
+                    r"^(?P<organization_slug>[^/]+)/data-export/(?P<data_export_id>\d+)/$",
                     react_page_view,
                     name="sentry-data-export-details",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/issues/(?P<group_id>\d+)/events/(?P<event_id_or_latest>[\w-]+)/json/$",
+                    r"^(?P<organization_slug>[^/]+)/issues/(?P<group_id>\d+)/events/(?P<event_id_or_latest>[\w-]+)/json/$",
                     GroupEventJsonView.as_view(),
                     name="sentry-group-event-json",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/projects/(?P<project_slug>[\w_-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/projects/(?P<project_slug>[^/]+)/$",
                     react_page_view,
                     name="sentry-organization-project-details",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/projects/(?P<project_id_or_slug>[\w_-]+)/events/(?P<client_event_id>[\w_-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/projects/(?P<project_id_or_slug>[^/]+)/events/(?P<client_event_id>[^/]+)/$",
                     ProjectEventRedirect.as_view(),
-                    name="sentry-project-event-redirect",
+                    name="sentry-organization-project-event-redirect",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/api-keys/$",
+                    r"^(?P<organization_slug>[^/]+)/projects/(?P<project_id_or_slug>[^/]+)/issues/(?P<group_id>\d+)/tags/(?P<key>[^/]+)/export/$",
+                    GroupTagExportView.as_view(),
+                    name="sentry-organization-group-tag-export",
+                ),
+                re_path(
+                    r"^(?P<organization_slug>[^/]+)/api-keys/$",
                     react_page_view,
                     name="sentry-organization-api-keys",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/api-keys/(?P<key_id>[\w_-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/api-keys/(?P<key_id>[^/]+)/$",
                     react_page_view,
                     name="sentry-organization-api-key-settings",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/auth/configure/$",
+                    r"^(?P<organization_slug>[^/]+)/auth/configure/$",
                     OrganizationAuthSettingsView.as_view(),
                     name="sentry-organization-auth-provider-settings",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/integrations/(?P<provider_id>[\w_-]+)/setup/$",
-                    OrganizationIntegrationSetupView.as_view(),
-                    name="sentry-organization-integrations-setup",
-                ),
-                re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/members/$",
+                    r"^(?P<organization_slug>[^/]+)/members/$",
                     RedirectView.as_view(
                         pattern_name="sentry-organization-members", permanent=False
                     ),
                     name="sentry-organization-members-old",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/members/(?P<member_id>\d+)/$",
+                    r"^(?P<organization_slug>[^/]+)/members/(?P<member_id>\d+)/$",
                     RedirectView.as_view(
                         pattern_name="sentry-organization-member-settings", permanent=False
                     ),
                     name="sentry-organization-member-settings-old",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/performance/$",
+                    r"^(?P<organization_slug>[^/]+)/performance/$",
                     react_page_view,
                     name="sentry-organization-performance",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/performance/summary/$",
+                    r"^(?P<organization_slug>[^/]+)/performance/summary/$",
                     react_page_view,
                     name="sentry-organization-performance-summary",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/stats/$",
+                    r"^(?P<organization_slug>[^/]+)/stats/$",
                     react_page_view,
                     name="sentry-organization-stats",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/replays/$",
+                    r"^(?P<organization_slug>[^/]+)/replays/$",
                     react_page_view,
                     name="sentry-organization-replays",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/replays/(?P<replay_id>[\w_-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/replays/(?P<replay_id>[^/]+)/$",
                     react_page_view,
                     name="sentry-organization-replay-details",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/replays/dead-clicks/$",
+                    r"^(?P<organization_slug>[^/]+)/replays/dead-clicks/$",
                     react_page_view,
                     name="sentry-organization-replay-dead-clicks",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/replays/rage-clicks/$",
+                    r"^(?P<organization_slug>[^/]+)/replays/rage-clicks/$",
                     react_page_view,
                     name="sentry-organization-replay-rage-clicks",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/crons/$",
+                    r"^(?P<organization_slug>[^/]+)/insights/crons/$",
                     react_page_view,
                     name="sentry-organization-crons",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/crons/(?P<project_slug>[\w_-]+)/(?P<monitor_slug>[\w_-]+)/$",
+                    r"^(?P<organization_slug>[^/]+)/issues/alerts/rules/crons/(?P<project_slug>[^/]+)/(?P<monitor_slug>[^/]+)/details/$",
                     react_page_view,
                     name="sentry-organization-cron-monitor-details",
                 ),
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/restore/$",
+                    r"^(?P<organization_slug>[^/]+)/restore/$",
                     generic_react_page_view,
                     name="sentry-restore-organization",
                 ),
@@ -1133,14 +1206,15 @@ urlpatterns += [
                     DisabledMemberView.as_view(),
                     name="sentry-organization-disabled-member",
                 ),
+                # Need to serve the org-slug-prefixed share route for self-hosted
                 re_path(
-                    r"^(?P<organization_slug>[^/]+)/newest-(?P<issue_type>[\w_-]+)-issue/$",
-                    NewestIssueView.as_view(),
-                    name="sentry-organization-newest-issue",
+                    r"^(?P<organization_slug>[^/]+)/share/(?:group|issue)/(?P<share_id>[^/]+)/$",
+                    SharedGroupDetailsView.as_view(auth_required=False),
+                    name="sentry-customer-domain-group-shared",
                 ),
                 # need to force these to React and ensure organization_slug is captured
                 re_path(
-                    r"^(?P<organization_slug>[\w_-]+)/(?P<sub_page>[\w_-]+)/",
+                    r"^(?P<organization_slug>[^/]+)/(?P<sub_page>[\w_-]+)/",
                     react_page_view,
                     name="sentry-organization-sub-page",
                 ),
@@ -1149,38 +1223,44 @@ urlpatterns += [
     ),
     # Settings - Projects
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/(?P<project_slug>[\w_-]+)/settings/$",
+        r"^(?P<organization_slug>[^/]+)/(?P<project_slug>[^/]+)/settings/$",
         RedirectView.as_view(pattern_name="sentry-manage-project", permanent=False),
+        name="sentry-organization-settings-redirect",
     ),
     re_path(
-        r"^settings/(?P<organization_slug>[\w_-]+)/projects/(?P<project_slug>[\w_-]+)/$",
+        r"^settings/(?P<organization_slug>[^/]+)/projects/(?P<project_slug>[^/]+)/$",
         react_page_view,
         name="sentry-manage-project",
     ),
     # Avatars
     re_path(
-        r"^avatar/(?P<avatar_id>[^\/]+)/$",
+        r"^avatar/(?P<avatar_id>[^/]+)/$",
         UserAvatarPhotoView.as_view(),
         name="sentry-user-avatar-url",
     ),
     re_path(
-        r"^organization-avatar/(?P<avatar_id>[^\/]+)/$",
+        r"^organization-avatar/(?P<organization_slug>[^/]+)/(?P<avatar_id>[^/]+)/$",
         OrganizationAvatarPhotoView.as_view(),
         name="sentry-organization-avatar-url",
     ),
     re_path(
-        r"^sentry-app-avatar/(?P<avatar_id>[^\/]+)/$",
+        r"^team-avatar/(?P<organization_slug>[^/]+)/(?P<avatar_id>[^/]+)/$",
+        TeamAvatarPhotoView.as_view(),
+        name="sentry-team-avatar-url",
+    ),
+    re_path(
+        r"^sentry-app-avatar/(?P<avatar_id>[^/]+)/$",
         SentryAppAvatarPhotoView.as_view(),
         name="sentry-app-avatar-url",
     ),
     re_path(
-        r"^doc-integration-avatar/(?P<avatar_id>[^\/]+)/$",
+        r"^doc-integration-avatar/(?P<avatar_id>[^/]+)/$",
         DocIntegrationAvatarPhotoView.as_view(),
         name="sentry-doc-integration-avatar-url",
     ),
     # Serve chartcuterie configuration module
     re_path(
-        r"^_chartcuterie-config.js$",
+        r"^_chartcuterie-config\.js$",
         serve_chartcuterie_config,
         name="sentry-chartcuterie-config",
     ),
@@ -1196,9 +1276,44 @@ urlpatterns += [
         name="sentry-robots-txt",
     ),
     re_path(
+        r"^\.well-known/change-password$",
+        RedirectView.as_view(pattern_name="sentry-account-settings-security", permanent=False),
+        name="sentry-change-password-redirect",
+    ),
+    re_path(
         r"^\.well-known/security\.txt$",
         api.security_txt,
         name="sentry-security-txt",
+    ),
+    re_path(
+        r"^\.well-known/mcp\.json$",
+        api.mcp_json,
+        name="sentry-mcp-json",
+    ),
+    re_path(
+        r"^\.well-known/api-catalog$",
+        api.api_catalog,
+        name="sentry-api-catalog",
+    ),
+    re_path(
+        r"^\.well-known/oauth-authorization-server$",
+        api.oauth_authorization_server,
+        name="sentry-oauth-authorization-server",
+    ),
+    re_path(
+        r"^\.well-known/oauth-protected-resource$",
+        api.oauth_protected_resource,
+        name="sentry-oauth-protected-resource",
+    ),
+    re_path(
+        r"^\.well-known/mcp/server-card\.json$",
+        api.mcp_server_card,
+        name="sentry-mcp-server-card",
+    ),
+    re_path(
+        r"^\.well-known/agent-skills/index\.json$",
+        api.agent_skills_index,
+        name="sentry-agent-skills-index",
     ),
     # Force a 404 of favicon.ico.
     # This url is commonly requested by browsers, and without
@@ -1207,13 +1322,9 @@ urlpatterns += [
     # since this gets stored in session as the last viewed page.
     # See: https://github.com/getsentry/sentry/issues/2195
     re_path(
-        r"favicon\.ico$",
-        lambda r: HttpResponse(status=404),
-    ),
-    # crossdomain.xml
-    re_path(
-        r"^crossdomain\.xml$",
-        lambda r: HttpResponse(status=404),
+        r"^favicon\.ico$",
+        api.not_found,
+        name="sentry-favicon-404",
     ),
     # plugins
     # XXX(dcramer): preferably we'd be able to use 'integrations' as the URL
@@ -1224,7 +1335,7 @@ urlpatterns += [
         include(
             [
                 re_path(
-                    r"^(?P<provider_id>[\w_-]+)/setup/$",
+                    r"^(?P<provider_id>[^/]+)/setup/$",
                     PipelineAdvancerView.as_view(),
                     name="sentry-extension-setup",
                 ),  # OAuth Pipeline for integration redirect URI
@@ -1239,6 +1350,14 @@ urlpatterns += [
                 re_path(
                     r"^slack/",
                     include("sentry.integrations.slack.urls"),
+                ),
+                re_path(
+                    r"^slack-staging/",
+                    include("sentry.integrations.slack.staging.urls"),
+                ),
+                re_path(
+                    r"^cursor_origin/",
+                    include("sentry.integrations.cursor_origin.urls"),
                 ),
                 re_path(
                     r"^github/",
@@ -1265,10 +1384,6 @@ urlpatterns += [
                     include("sentry.integrations.bitbucket_server.urls"),
                 ),
                 re_path(
-                    r"^vercel/",
-                    include("sentry.integrations.vercel.urls"),
-                ),
-                re_path(
                     r"^msteams/",
                     include("sentry.integrations.msteams.urls"),
                 ),
@@ -1276,72 +1391,67 @@ urlpatterns += [
                     r"^discord/",
                     include("sentry.integrations.discord.urls"),
                 ),
+                re_path(
+                    r"^cursor/",
+                    include("sentry.integrations.cursor.urls"),
+                ),
             ]
         ),
     ),
-    re_path(
-        r"^plugins/",
-        include("sentry.plugins.base.urls"),
-    ),
     # Generic API
     re_path(
-        r"^share/(?:group|issue)/(?P<share_id>[\w_-]+)/$",
+        r"^share/(?:group|issue)/(?P<share_id>[^/]+)/$",
         SharedGroupDetailsView.as_view(auth_required=False),
         name="sentry-group-shared",
     ),
     re_path(
-        r"^join-request/(?P<organization_slug>[\w_-]+)/$",
+        r"^join-request/(?P<organization_slug>[^/]+)/$",
         GenericReactPageView.as_view(auth_required=False),
         name="sentry-join-request",
     ),
     # Keep named URL for things using reverse
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/issues/(?P<short_id>[\w_-]+)/$",
+        r"^(?P<organization_slug>[^/]+)/issues/(?P<short_id>[^/]+)/$",
         react_page_view,
         name="sentry-short-id",
     ),
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/(?P<project_id>[\w_-]+)/issues/(?P<group_id>\d+)/$",
+        r"^(?P<organization_slug>[^/]+)/(?P<project_id>[^/]+)/issues/(?P<group_id>\d+)/$",
         react_page_view,
         name="sentry-group",
     ),
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/(?P<project_slug>[\w_-]+)/issues/(?P<group_id>\d+)/events/(?P<event_id>[\w-]+)/$",
+        r"^(?P<organization_slug>[^/]+)/(?P<project_slug>[^/]+)/issues/(?P<group_id>\d+)/events/(?P<event_id>[^/]+)/$",
         react_page_view,
         name="sentry-group-event",
     ),
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/(?P<project_id>[\w_-]+)/$",
+        r"^(?P<organization_slug>[^/]+)/(?P<project_id>[^/]+)/$",
         react_page_view,
         name="sentry-stream",
     ),
     re_path(
-        r"^organizations/(?P<organization_slug>[\w_-]+)/alerts/(?P<incident_id>\d+)/$",
+        r"^organizations/(?P<organization_slug>[^/]+)/alerts/(?P<incident_id>\d+)/$",
         react_page_view,
         name="sentry-metric-alert",
     ),
     re_path(
-        r"^organizations/(?P<organization_slug>[\w_-]+)/alerts/rules/details/(?P<alert_rule_id>\d+)/$",
+        r"^organizations/(?P<organization_slug>[^/]+)/alerts/rules/details/(?P<alert_rule_id>\d+)/$",
         react_page_view,
         name="sentry-metric-alert-details",
     ),
     re_path(
-        r"^settings/(?P<organization_slug>[\w_-]+)/projects/(?P<project_slug>[\w_-]+)/alerts/metric-rules/(?P<alert_rule_id>\d+)/$",
+        r"^settings/(?P<organization_slug>[^/]+)/projects/(?P<project_slug>[^/]+)/alerts/metric-rules/(?P<alert_rule_id>\d+)/$",
         react_page_view,
         name="sentry-alert-rule",
     ),
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/(?P<project_id_or_slug>[\w_-]+)/issues/(?P<group_id>\d+)/tags/(?P<key>[^\/]+)/export/$",
+        r"^(?P<organization_slug>[^/]+)/(?P<project_id_or_slug>[^/]+)/issues/(?P<group_id>\d+)/tags/(?P<key>[^/]+)/export/$",
         GroupTagExportView.as_view(),
         name="sentry-group-tag-export",
     ),
     re_path(
-        r"^(?P<organization_slug>[\w_-]+)/(?P<project_id_or_slug>[\w_-]+)/issues/(?P<group_id>\d+)/actions/(?P<slug>[\w_-]+)/",
-        GroupPluginActionView.as_view(),
-        name="sentry-group-plugin-action",
-    ),
-    re_path(
-        r"^(?P<organization_slug>[\w_-]+)/(?P<project_id_or_slug>[\w_-]+)/events/(?P<client_event_id>[\w_-]+)/$",
+        r"^(?P<organization_slug>[^/]+)/(?P<project_id_or_slug>[^/]+)/events/(?P<client_event_id>[^/]+)/$",
         ProjectEventRedirect.as_view(),
         name="sentry-project-event-redirect",
     ),
@@ -1350,5 +1460,8 @@ urlpatterns += [
     re_path(
         r"^.*/$",
         react_page_view,
+        name="sentry-catchall",
     ),
 ]
+
+handler500 = Error500View.as_view()

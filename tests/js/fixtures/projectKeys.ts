@@ -1,6 +1,8 @@
-import {ProjectKey} from 'sentry/types/project';
+import type {ProjectKey} from 'sentry/types/project';
 
-export function ProjectKeysFixture(params: ProjectKey[] = []): ProjectKey[] {
+export function ProjectKeysFixture(
+  params: ProjectKey[] = []
+): [ProjectKey, ...ProjectKey[]] {
   return [
     {
       dsn: {
@@ -15,6 +17,11 @@ export function ProjectKeysFixture(params: ProjectKey[] = []): ProjectKey[] {
         csp: 'http://dev.getsentry.net:8000/api/1/csp-report/?sentry_key=188ee45a58094d939428d8585aa6f661',
         security:
           'http://dev.getsentry.net:8000/api/1/security-report/?sentry_key=188ee45a58094d939428d8585aa6f661',
+        playstation:
+          'http://dev.getsentry.net:8000/api/1/playstation/?sentry_key=188ee45a58094d939428d8585aa6f661',
+        integration: 'http://dev.getsentry.net:8000/api/1/integration/',
+        otlp_traces: 'http://dev.getsentry.net:8000/api/1/integration/otlp/v1/traces',
+        otlp_logs: 'http://dev.getsentry.net:8000/api/1/integration/otlp/v1/logs',
       },
       public: '188ee45a58094d939428d8585aa6f661',
       secret: 'a33bf9aba64c4bbdaf873bb9023b6d2d',
@@ -36,9 +43,11 @@ export function ProjectKeysFixture(params: ProjectKey[] = []): ProjectKey[] {
         ],
       },
       dynamicSdkLoaderOptions: {
+        hasDebug: false,
+        hasFeedback: false,
         hasPerformance: false,
         hasReplay: false,
-        hasDebug: false,
+        hasLogsAndMetrics: false,
       },
     },
     ...params,

@@ -1,43 +1,18 @@
-import type {ReactNode} from 'react';
+import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
-import {makeTestQueryClient} from 'sentry-test/queryClient';
-import {renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
+import {renderHookWithProviders, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import type {EventsResults} from 'sentry/utils/profiling/hooks/types';
-import {useProfileEvents} from 'sentry/utils/profiling/hooks/useProfileEvents';
-import {formatSort} from 'sentry/utils/profiling/hooks/utils';
-import {QueryClientProvider} from 'sentry/utils/queryClient';
-import {OrganizationContext} from 'sentry/views/organizationContext';
+import type {EventsResults} from './types';
+import {useProfileEvents} from './useProfileEvents';
+import {formatSort} from './utils';
 
-const {organization} = initializeOrg();
-function TestContext({children}: {children?: ReactNode}) {
-  return (
-    <QueryClientProvider client={makeTestQueryClient()}>
-      <OrganizationContext.Provider value={organization}>
-        {children}
-      </OrganizationContext.Provider>
-    </QueryClientProvider>
-  );
-}
-
-describe('useProfileEvents', function () {
-  afterEach(function () {
+describe('useProfileEvents', () => {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('handles querying the api using discover', async function () {
-    const {organization: organizationUsingTransactions} = initializeOrg();
-
-    function TestContextUsingTransactions({children}: {children?: ReactNode}) {
-      return (
-        <QueryClientProvider client={makeTestQueryClient()}>
-          <OrganizationContext.Provider value={organizationUsingTransactions}>
-            {children}
-          </OrganizationContext.Provider>
-        </QueryClientProvider>
-      );
-    }
+  it('handles querying the api using discover', async () => {
+    const organizationUsingTransactions = OrganizationFixture();
 
     const fields = ['count()'];
 
@@ -47,18 +22,19 @@ describe('useProfileEvents', function () {
     };
 
     MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/events/`,
+      url: `/organizations/${organizationUsingTransactions.slug}/events/`,
       body,
       match: [
         MockApiClient.matchQuery({
-          dataset: 'discover',
-          query: '(has:profile.id OR (has:profiler.id has:thread.id)) (transaction:foo)',
+          dataset: 'spans',
+          query:
+            'is_transaction:true (has:profile.id OR (has:profiler.id has:thread.id)) (transaction:foo)',
         }),
       ],
     });
 
-    const {result} = renderHook(useProfileEvents, {
-      wrapper: TestContextUsingTransactions,
+    const {result} = renderHookWithProviders(useProfileEvents, {
+      organization: organizationUsingTransactions,
       initialProps: {
         fields,
         query: 'transaction:foo',
@@ -67,22 +43,21 @@ describe('useProfileEvents', function () {
       },
     });
 
-    await waitFor(() => result.current.isSuccess);
+    await waitFor(() => expect(result.current.data).toBeDefined());
     expect(result.current.data).toEqual(body);
   });
 
-  it('handles api errors', async function () {
-    jest.spyOn(console, 'error').mockImplementation(() => {});
+  it('handles api errors', async () => {
+    const organization = OrganizationFixture();
 
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
       status: 400,
       statusCode: 400,
-      match: [MockApiClient.matchQuery({dataset: 'discover'})],
+      match: [MockApiClient.matchQuery({dataset: 'spans'})],
     });
 
-    const {result} = renderHook(useProfileEvents, {
-      wrapper: TestContext,
+    const {result} = renderHookWithProviders(useProfileEvents, {
       initialProps: {
         fields: ['count()'],
         sort: {key: 'count()', order: 'desc' as const},
@@ -95,48 +70,36 @@ describe('useProfileEvents', function () {
   });
 });
 
-describe('formatSort', function () {
-  it('uses the desc fallback', function () {
+describe('formatSort', () => {
+  it('uses the desc fallback', () => {
     const sort = formatSort(undefined, ['count()'], {
       key: 'count()',
       order: 'desc' as const,
     });
-    expect(sort).toEqual({
-      key: 'count()',
-      order: 'desc',
-    });
+    expect(sort).toEqual({key: 'count()', order: 'desc'});
   });
 
-  it('uses the asc fallback', function () {
+  it('uses the asc fallback', () => {
     const sort = formatSort(undefined, ['count()'], {
       key: 'count()',
       order: 'asc' as const,
     });
-    expect(sort).toEqual({
-      key: 'count()',
-      order: 'asc',
-    });
+    expect(sort).toEqual({key: 'count()', order: 'asc'});
   });
 
-  it('uses the desc value', function () {
+  it('uses the desc value', () => {
     const sort = formatSort('-p95()', ['p95()', 'count()'], {
       key: 'count()',
       order: 'asc' as const,
     });
-    expect(sort).toEqual({
-      key: 'p95()',
-      order: 'desc',
-    });
+    expect(sort).toEqual({key: 'p95()', order: 'desc'});
   });
 
-  it('uses the asc value', function () {
+  it('uses the asc value', () => {
     const sort = formatSort('p95()', ['p95()', 'count()'], {
       key: 'count()',
       order: 'desc' as const,
     });
-    expect(sort).toEqual({
-      key: 'p95()',
-      order: 'asc',
-    });
+    expect(sort).toEqual({key: 'p95()', order: 'asc'});
   });
 });

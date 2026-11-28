@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import abc
 import logging
-from collections.abc import MutableMapping
+from collections.abc import Mapping
 from typing import Any
 
 from django.http.request import HttpRequest
-from django.http.response import HttpResponseBase
+from django.http.response import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from psycopg2 import OperationalError
 from rest_framework import status
@@ -16,6 +16,7 @@ from rest_framework.response import Response
 from sentry_sdk import Scope
 
 from sentry.api.base import Endpoint
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.integrations.utils.atlassian_connect import AtlassianConnectValidationError, get_token
 from sentry.shared_integrations.exceptions import ApiError
 
@@ -33,20 +34,20 @@ class JiraWebhookBase(Endpoint, abc.ABC):
 
     authentication_classes = ()
     permission_classes = ()
-    provider = "jira"
+    provider = IntegrationProviderSlug.JIRA.value
 
     @csrf_exempt
-    def dispatch(self, request: HttpRequest, *args, **kwargs) -> HttpResponseBase:
+    def dispatch(self, request: HttpRequest, *args: object, **kwargs: object) -> HttpResponse:
         return super().dispatch(request, *args, **kwargs)
 
     def handle_exception_with_details(
         self,
         request: Request,
         exc: Exception,
-        handler_context: MutableMapping[str, Any] | None = None,
+        handler_context: Mapping[str, Any] | None = None,
         scope: Scope | None = None,
     ) -> Response:
-        handler_context = handler_context or {}
+        handler_context_mut = dict(handler_context or {})
         scope = scope or Scope()
 
         if isinstance(exc, (AtlassianConnectValidationError, JiraTokenError)):
@@ -77,17 +78,20 @@ class JiraWebhookBase(Endpoint, abc.ABC):
             )
 
             scope.set_tag("jira.host", exc.host)
+            if exc.host is not None:
+                scope.set_attribute("jira.host", exc.host)
             scope.set_tag("jira.endpoint", jira_api_endpoint)
+            scope.set_attribute("jira.endpoint", jira_api_endpoint)
 
-            # If the error message is a big mess of html or xml, move it to `handler_context`
+            # If the error message is a big mess of html or xml, move it to `handler_context_mut`
             # so we can see it if we need it, but also can replace the error message
             # with a much more helpful one
             if "doctype html" in exc.text.lower() or "<html" in exc.text.lower():
-                handler_context["html_response"] = exc.text
+                handler_context_mut["html_response"] = exc.text
             elif "<?xml" in exc.text.lower():
-                handler_context["xml_response"] = exc.text
+                handler_context_mut["xml_response"] = exc.text
 
-            if handler_context.get("html_response") or handler_context.get("xml_response"):
+            if handler_context_mut.get("html_response") or handler_context_mut.get("xml_response"):
                 if exc.code == 401:
                     exc.text = f"Unauthorized request to {jira_api_endpoint}"
                 elif exc.code == 429:
@@ -100,17 +104,17 @@ class JiraWebhookBase(Endpoint, abc.ABC):
                     exc.text = f"Gateway timeout when connecting to {jira_api_endpoint}"
                 else:  # generic ApiError
                     exc.text = f"Unknown error when requesting {jira_api_endpoint}"
-                    logger.error("Unclear JIRA exception")
+                    logger.warning("Unclear JIRA exception")
 
         # OperationalErrors are errors talking to our postgres DB
         elif isinstance(exc, OperationalError):
             pass  # No processing needed and these are known errors
         else:
-            logger.error("Unclear JIRA exception")
+            logger.warning("Unclear JIRA exception")
 
         # This will log the error locally, capture the exception and send it to Sentry, and create a
         # generic 500/Internal Error response
-        return super().handle_exception_with_details(request, exc, handler_context, scope)
+        return super().handle_exception_with_details(request, exc, handler_context_mut, scope)
 
     def get_token(self, request: Request) -> str:
         try:

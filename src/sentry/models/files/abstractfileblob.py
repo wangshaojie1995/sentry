@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import logging
 from abc import abstractmethod
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterable
 from threading import Semaphore
-from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Generic, Self, TypeVar, cast
 from uuid import uuid4
 
-import sentry_sdk
+from django.core.files.base import File as FileObj
 from django.db import IntegrityError, models, router, transaction
 from django.utils import timezone
+from sentry_sdk import traces
+from taskbroker_client.task import Task
 
 from sentry.backup.scopes import RelocationScope
-from sentry.celery import SentryTask
-from sentry.db.models import BoundedPositiveIntegerField, Model
+from sentry.db.models import Model, WrappingU32IntegerField
 from sentry.models.files.abstractfileblobowner import AbstractFileBlobOwner
 from sentry.models.files.utils import (
     get_and_optionally_update_blob,
@@ -24,7 +26,12 @@ from sentry.utils import metrics
 
 MULTI_BLOB_UPLOAD_CONCURRENCY = 8
 
+LoggerType = logging.Logger | type[nooplogger]
+
 BlobOwnerType = TypeVar("BlobOwnerType", bound=AbstractFileBlobOwner)
+
+if TYPE_CHECKING:
+    from sentry.models.organization import Organization
 
 
 if TYPE_CHECKING:
@@ -44,7 +51,7 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
     __relocation_scope__ = RelocationScope.Excluded
 
     path = models.TextField(null=True)
-    size = BoundedPositiveIntegerField(null=True)
+    size = WrappingU32IntegerField(null=True)
     checksum = models.CharField(max_length=40, unique=True)
     timestamp = models.DateTimeField(default=timezone.now, db_index=True)
 
@@ -55,7 +62,7 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
     def _create_blob_owner(self, organization_id: int) -> BlobOwnerType: ...
 
     @abstractmethod
-    def _delete_file_task(self) -> SentryTask: ...
+    def _delete_file_task(self) -> Task[Any, Any]: ...
 
     @classmethod
     @abstractmethod
@@ -63,8 +70,13 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
         raise NotImplementedError(cls)
 
     @classmethod
-    @sentry_sdk.tracing.trace
-    def from_files(cls, files, organization=None, logger=nooplogger):
+    @traces.trace
+    def from_files(
+        cls,
+        files: Iterable[IO[bytes] | tuple[IO[bytes], str | None]],
+        organization: Organization | None = None,
+        logger: LoggerType = nooplogger,
+    ) -> None:
         """A faster version of `from_file` for multiple files at the time.
         If an organization is provided it will also create `FileBlobOwner`
         entries.  Files can be a list of files or tuples of file and checksum.
@@ -85,7 +97,7 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
         blobs_to_save = []
         semaphore = Semaphore(value=MULTI_BLOB_UPLOAD_CONCURRENCY)
 
-        def _upload_and_pend_chunk(fileobj, size, checksum):
+        def _upload_and_pend_chunk(fileobj: IO[bytes], size: int, checksum: str) -> None:
             logger.debug(
                 "FileBlob.from_files._upload_and_pend_chunk.start",
                 extra={"checksum": checksum, "size": size},
@@ -103,16 +115,7 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
                 extra={"checksum": checksum, "path": blob.path},
             )
 
-        def _ensure_blob_owned(blob: Self):
-            if organization is None:
-                return
-            try:
-                with transaction.atomic(using=router.db_for_write(cls)):
-                    blob._create_blob_owner(organization_id=organization.id)
-            except IntegrityError:
-                pass
-
-        def _save_blob(blob: Self):
+        def _save_blob(blob: Self) -> None:
             logger.debug("FileBlob.from_files._save_blob.start", extra={"path": blob.path})
             try:
                 blob.save()
@@ -127,12 +130,12 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
                 saved_path = blob.path
                 blob = cls.objects.get(checksum=blob.checksum)
                 storage = get_storage(cls._storage_config())
-                storage.delete(saved_path)
+                storage.delete(cast(str, saved_path))
 
-            _ensure_blob_owned(blob)
+            blob._ensure_blob_owned(organization)
             logger.debug("FileBlob.from_files._save_blob.end", extra={"path": blob.path})
 
-        def _flush_blobs():
+        def _flush_blobs() -> None:
             while True:
                 try:
                     blob = blobs_to_save.pop()
@@ -143,49 +146,64 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
                 semaphore.release()
 
         try:
-            with ThreadPoolExecutor(max_workers=MULTI_BLOB_UPLOAD_CONCURRENCY) as exe:
-                for fileobj, reference_checksum in files_with_checksums:
-                    logger.debug(
-                        "FileBlob.from_files.executor_start", extra={"checksum": reference_checksum}
-                    )
-                    _flush_blobs()
+            for fileobj, reference_checksum in files_with_checksums:
+                logger.debug(
+                    "FileBlob.from_files.executor_start", extra={"checksum": reference_checksum}
+                )
+                _flush_blobs()
 
-                    # Before we go and do something with the files we calculate
-                    # the checksums and compare it against the reference.  This
-                    # also deduplicates duplicates uploaded in the same request.
-                    # This is necessary because we acquire multiple locks in one
-                    # go which would let us deadlock otherwise.
-                    size, checksum = get_size_and_checksum(fileobj)
-                    if reference_checksum is not None and checksum != reference_checksum:
-                        raise OSError("Checksum mismatch")
-                    if checksum in checksums_seen:
-                        continue
-                    checksums_seen.add(checksum)
+                # Before we go and do something with the files we calculate
+                # the checksums and compare it against the reference.  This
+                # also deduplicates duplicates uploaded in the same request.
+                # This is necessary because we acquire multiple locks in one
+                # go which would let us deadlock otherwise.
+                size, checksum = get_size_and_checksum(fileobj)
+                if reference_checksum is not None and checksum != reference_checksum:
+                    raise OSError("Checksum mismatch")
+                if checksum in checksums_seen:
+                    continue
+                checksums_seen.add(checksum)
 
-                    # Check if we need to upload the blob.  If we get a result back
-                    # here it means the blob already exists.
-                    existing = get_and_optionally_update_blob(cls, checksum)
-                    if existing is not None:
-                        _ensure_blob_owned(existing)
-                        continue
+                # Check if we need to upload the blob.  If we get a result back
+                # here it means the blob already exists.
+                existing = get_and_optionally_update_blob(cls, checksum)
+                if existing is not None:
+                    existing._ensure_blob_owned(organization)
+                    continue
 
-                    # Otherwise we leave the blob locked and submit the task.
-                    # We use the semaphore to ensure we never schedule too
-                    # many.  The upload will be done with a certain amount
-                    # of concurrency controlled by the semaphore and the
-                    # `_flush_blobs` call will take all those uploaded
-                    # blobs and associate them with the database.
-                    semaphore.acquire()
-                    exe.submit(_upload_and_pend_chunk(fileobj, size, checksum))
-                    logger.debug("FileBlob.from_files.end", extra={"checksum": reference_checksum})
+                # Otherwise we leave the blob locked and submit the task.
+                # We use the semaphore to ensure we never schedule too
+                # many.  The upload will be done with a certain amount
+                # of concurrency controlled by the semaphore and the
+                # `_flush_blobs` call will take all those uploaded
+                # blobs and associate them with the database.
+                semaphore.acquire()
+                _upload_and_pend_chunk(fileobj, size, checksum)
+                logger.debug("FileBlob.from_files.end", extra={"checksum": reference_checksum})
 
             _flush_blobs()
         finally:
             logger.debug("FileBlob.from_files.end")
 
     @classmethod
-    @sentry_sdk.tracing.trace
-    def from_file(cls, fileobj, logger=nooplogger) -> Self:
+    @traces.trace
+    def from_file_with_organization(
+        cls,
+        fileobj: IO[bytes],
+        organization: Organization | None = None,
+        logger: LoggerType = nooplogger,
+    ) -> Self:
+        """
+        Retrieve a single FileBlob instances for the given file and binds it to an organization via the FileBlobOwner.
+        """
+        blob = cls.from_file(fileobj, logger=logger)
+        blob._ensure_blob_owned(organization)
+
+        return blob
+
+    @classmethod
+    @traces.trace
+    def from_file(cls, fileobj: IO[bytes], logger: LoggerType = nooplogger) -> Self:
         """
         Retrieve a single FileBlob instances for the given file.
         """
@@ -215,26 +233,23 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
         return blob
 
     @classmethod
-    def generate_unique_path(cls):
+    def generate_unique_path(cls) -> str:
         # We intentionally do not use checksums as path names to avoid concurrency issues
         # when we attempt concurrent uploads for any reason.
         uuid_hex = uuid4().hex
         pieces = [uuid_hex[:2], uuid_hex[2:6], uuid_hex[6:]]
         return "/".join(pieces)
 
-    @sentry_sdk.tracing.trace
-    def delete(self, *args, **kwargs):
+    @traces.trace
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
         if self.path:
-            # Defer this by 1 minute just to make sure
-            # we avoid any transaction isolation where the
-            # FileBlob row might still be visible by the
-            # task before transaction is committed.
-            self._delete_file_task().apply_async(
-                kwargs={"path": self.path, "checksum": self.checksum}, countdown=60
+            transaction.on_commit(
+                lambda: self._delete_file_task().delay(path=self.path, checksum=self.checksum),
+                using=router.db_for_write(self.__class__),
             )
-        super().delete(*args, **kwargs)
+        return super().delete(*args, **kwargs)
 
-    def getfile(self):
+    def getfile(self) -> FileObj[bytes]:
         """
         Return a file-like object for this File's content.
 
@@ -246,3 +261,16 @@ class AbstractFileBlob(Model, _Parent[BlobOwnerType]):
 
         storage = get_storage(self._storage_config())
         return storage.open(self.path)
+
+    def _ensure_blob_owned(self, organization: Organization | None) -> None:
+        """
+        Ensures that the FileBlob is owned by the given organization.
+        """
+        if organization is None:
+            return
+
+        try:
+            with transaction.atomic(using=router.db_for_write(self.__class__)):
+                self._create_blob_owner(organization_id=organization.id)
+        except IntegrityError:
+            pass

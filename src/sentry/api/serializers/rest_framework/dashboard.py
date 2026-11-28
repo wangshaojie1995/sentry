@@ -2,46 +2,57 @@ import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import TypedDict
+from math import floor
+from typing import Annotated, Any, TypedDict, cast
 
 import sentry_sdk
 from django.db.models import Max
-from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import extend_schema_field, extend_schema_serializer
 from rest_framework import serializers
+from sentry_sdk import traces
 
 from sentry import features, options
-from sentry.api.issue_search import parse_search_query
+from sentry.api.helpers.creator import get_creator_reference
+from sentry.api.helpers.timeseries_transformations import parse_transformations
 from sentry.api.serializers.rest_framework import CamelSnakeSerializer
 from sentry.api.serializers.rest_framework.base import convert_dict_key_case, snake_to_camel_case
+from sentry.apidocs.descriptions import ApiDescription
+from sentry.apidocs.omissions import sentry_schema_serializer
 from sentry.constants import ALL_ACCESS_PROJECTS
 from sentry.discover.arithmetic import ArithmeticError, categorize_columns
 from sentry.exceptions import InvalidSearchQuery
+from sentry.issues.issue_search import parse_search_query
 from sentry.models.dashboard import Dashboard
 from sentry.models.dashboard_permissions import DashboardPermissions
 from sentry.models.dashboard_widget import (
+    DashboardFieldLink,
     DashboardWidget,
     DashboardWidgetDisplayTypes,
+    DashboardWidgetLegendType,
     DashboardWidgetQuery,
     DashboardWidgetQueryOnDemand,
     DashboardWidgetTypes,
     DatasetSourcesTypes,
+    get_max_widget_limit,
+    get_min_widget_height,
 )
-from sentry.models.organization import Organization
+from sentry.models.project import Project
 from sentry.models.team import Team
 from sentry.relay.config.metric_extraction import get_current_widget_specs, widget_exceeds_max_specs
+from sentry.search.eap.constants import QueryPriorities
+from sentry.search.eap.trace_metrics.validator import extract_trace_metric_from_aggregate
 from sentry.search.events.builder.discover import UnresolvedQuery
 from sentry.search.events.fields import is_function
 from sentry.search.events.types import ParamsType, QueryBuilderConfig
 from sentry.snuba.dataset import Dataset
+from sentry.snuba.errors import PARSER_CONFIG_OVERRIDES as ERROR_PARSER_CONFIG_OVERRIDES
 from sentry.tasks.on_demand_metrics import (
     _get_widget_on_demand_specs,
     check_field_cardinality,
     set_or_create_on_demand_state,
 )
-from sentry.tasks.relay import schedule_invalidate_project_config
-from sentry.users.models.user import User
 from sentry.utils.dates import parse_stats_period
+from sentry.utils.sdk import sdk_logger
+from sentry.utils.snuba import UnqualifiedQueryError
 from sentry.utils.strings import oxfordize_list
 
 AGGREGATE_PATTERN = r"^(\w+)\((.*)?\)$"
@@ -53,8 +64,37 @@ DATASET_SOURCE_MAP = {source[1]: source[0] for source in DatasetSourcesTypes.as_
 
 
 class QueryWarning(TypedDict):
-    queries: list[str | None]
-    columns: dict[str, str]
+    queries: Annotated[
+        list[str | None],
+        ApiDescription(
+            "One entry per widget query, in order: the reason on-demand metric extraction is "
+            "disabled for that query, or null if there is nothing to warn about."
+        ),
+    ]
+    columns: Annotated[
+        dict[str, str],
+        ApiDescription(
+            "Columns that disable on-demand metric extraction, mapped to the reason, such as "
+            "high cardinality."
+        ),
+    ]
+
+
+class DashboardWidgetValidationResponse(TypedDict):
+    warnings: Annotated[
+        QueryWarning,
+        ApiDescription("Warnings about the widget that don't block saving it."),
+    ]
+
+
+class LinkedDashboard(TypedDict):
+    field: str
+    dashboard_id: int
+
+
+class QueryArrayEntry(TypedDict):
+    query_obj: DashboardWidgetQuery
+    query_data: dict[str, Any]
 
 
 def is_equation(field: str) -> bool:
@@ -76,76 +116,203 @@ def is_aggregate(field: str) -> bool:
     return False
 
 
-def get_next_dashboard_order(dashboard_id):
-    max_order = DashboardWidget.objects.filter(dashboard_id=dashboard_id).aggregate(Max("order"))[
-        "order__max"
-    ]
+def get_next_query_order(widget_id: int) -> int:
+    max_order: int | None = DashboardWidgetQuery.objects.filter(widget_id=widget_id).aggregate(
+        Max("order")
+    )["order__max"]
 
     return max_order + 1 if max_order else 1
 
 
-def get_next_query_order(widget_id):
-    max_order = DashboardWidgetQuery.objects.filter(widget_id=widget_id).aggregate(Max("order"))[
-        "order__max"
-    ]
-
-    return max_order + 1 if max_order else 1
-
-
-def validate_id(self, value):
+def validate_id(self: CamelSnakeSerializer[Dashboard], value: str) -> int:
     try:
         return int(value)
     except ValueError:
         raise serializers.ValidationError("Invalid ID format. Must be a numeric string")
 
 
-def is_table_display_type(display_type):
-    return (
-        display_type
-        == DashboardWidgetDisplayTypes.as_text_choices()[DashboardWidgetDisplayTypes.TABLE][0]
+def is_table_display_type(display_type: object) -> bool:
+    return bool(
+        display_type == DashboardWidgetDisplayTypes.get_type_name(DashboardWidgetDisplayTypes.TABLE)
     )
 
 
-@extend_schema_field(field=OpenApiTypes.OBJECT)
-class LayoutField(serializers.Field):
-    REQUIRED_KEYS = {
-        "x",
-        "y",
-        "w",
-        "h",
-        "min_h",
+MAX_WIDGET_COLS = 6
+
+
+_DEFAULT_CHART_AND_TABLE_TYPES: frozenset[int] = frozenset(
+    {
+        DashboardWidgetDisplayTypes.LINE_CHART,
+        DashboardWidgetDisplayTypes.AREA_CHART,
+        DashboardWidgetDisplayTypes.BAR_CHART,
+        DashboardWidgetDisplayTypes.TABLE,
+        DashboardWidgetDisplayTypes.BIG_NUMBER,
+        DashboardWidgetDisplayTypes.CATEGORICAL_BAR_CHART,
     }
+)
 
-    def to_internal_value(self, data):
-        if data is None:
-            return None
 
-        missing_keys = self.REQUIRED_KEYS - set(data.keys())
-        if missing_keys:
-            missing_key_str = ", ".join(sorted(snake_to_camel_case(key) for key in missing_keys))
-            raise serializers.ValidationError(f"Missing required keys: {missing_key_str}")
+class DatasetConfig(TypedDict):
+    supported_display_types: frozenset[int]
 
-        layout_to_store = {}
-        for key in self.REQUIRED_KEYS:
-            value = data.get(key)
-            if value is None:
-                continue
 
-            if not isinstance(value, int):
-                raise serializers.ValidationError(f"Expected number for: {key}")
-            layout_to_store[key] = value
+# Per-dataset config mirroring the frontend dataset configs
+# (``static/app/views/dashboards/datasetConfig/*.tsx``). A display type is
+# allowed for a widget_type iff it appears in ``supported_display_types`` here.
+DATASET_CONFIG: dict[int, DatasetConfig] = {
+    DashboardWidgetTypes.DISCOVER: {"supported_display_types": _DEFAULT_CHART_AND_TABLE_TYPES},
+    # ERROR_EVENTS is intentionally omitted: it's the ``create_widget`` default
+    # when a request omits widget_type, so any system display type a prebuilt
+    # config doesn't tag will land here. Without a config entry the validation
+    # falls through and lets the request pass.
+    DashboardWidgetTypes.TRANSACTION_LIKE: {
+        "supported_display_types": _DEFAULT_CHART_AND_TABLE_TYPES
+    },
+    DashboardWidgetTypes.RELEASE_HEALTH: {
+        "supported_display_types": _DEFAULT_CHART_AND_TABLE_TYPES
+    },
+    DashboardWidgetTypes.METRICS: {"supported_display_types": _DEFAULT_CHART_AND_TABLE_TYPES},
+    DashboardWidgetTypes.LOGS: {"supported_display_types": _DEFAULT_CHART_AND_TABLE_TYPES},
+    DashboardWidgetTypes.ISSUE: {
+        "supported_display_types": frozenset(
+            {
+                DashboardWidgetDisplayTypes.TABLE,
+                DashboardWidgetDisplayTypes.LINE_CHART,
+                DashboardWidgetDisplayTypes.AREA_CHART,
+                DashboardWidgetDisplayTypes.BAR_CHART,
+            }
+        )
+    },
+    DashboardWidgetTypes.SPANS: {
+        "supported_display_types": _DEFAULT_CHART_AND_TABLE_TYPES
+        | frozenset(
+            {
+                DashboardWidgetDisplayTypes.DETAILS,
+                DashboardWidgetDisplayTypes.SERVER_TREE,
+                # WHEEL is used by built-in performance-score widgets.
+                DashboardWidgetDisplayTypes.WHEEL,
+            }
+        )
+    },
+    DashboardWidgetTypes.TRACEMETRICS: {
+        "supported_display_types": frozenset(
+            {
+                DashboardWidgetDisplayTypes.LINE_CHART,
+                DashboardWidgetDisplayTypes.AREA_CHART,
+                DashboardWidgetDisplayTypes.BAR_CHART,
+                DashboardWidgetDisplayTypes.BIG_NUMBER,
+                DashboardWidgetDisplayTypes.CATEGORICAL_BAR_CHART,
+                DashboardWidgetDisplayTypes.HEATMAP,
+                # WHEEL is used by built-in performance-score widgets.
+                DashboardWidgetDisplayTypes.WHEEL,
+            }
+        )
+    },
+    DashboardWidgetTypes.PREPROD_APP_SIZE: {
+        "supported_display_types": frozenset(
+            {DashboardWidgetDisplayTypes.LINE_CHART, DashboardWidgetDisplayTypes.BAR_CHART}
+        )
+    },
+}
 
-        # Store the layout with camel case dict keys because they'll be
-        # served as camel case in outgoing responses anyways
-        return convert_dict_key_case(layout_to_store, snake_to_camel_case)
+
+class BaseWidgetLayoutSerializer(CamelSnakeSerializer[Dashboard]):
+    """Widget grid layout position and dimensions.
+
+    The dashboard uses a 6-column grid. Required keys: x, y, w, h.
+    Constraints: x (0-5), y (>= 0), w (1-6), h (>= 1), and x + w <= 6.
+    """
+
+    x = serializers.IntegerField(
+        min_value=0, max_value=MAX_WIDGET_COLS - 1, help_text="Column position (0-indexed)."
+    )
+    y = serializers.IntegerField(min_value=0, help_text="Row position (0-indexed).")
+    w = serializers.IntegerField(
+        min_value=1, max_value=MAX_WIDGET_COLS, help_text="Width in grid columns (1-6)."
+    )
+    h = serializers.IntegerField(min_value=1, help_text="Height in grid rows.")
+
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
+        if data["x"] + data["w"] > MAX_WIDGET_COLS:
+            raise serializers.ValidationError(f"x + w must not exceed {MAX_WIDGET_COLS}")
+        return convert_dict_key_case(data, snake_to_camel_case)
+
+
+class WidgetLayoutSerializer(BaseWidgetLayoutSerializer):
+    """Widget grid layout position and dimensions.
+
+    The dashboard uses a 6-column grid. Required keys: x, y, w, h, minH.
+    Constraints: x (0-5), y (>= 0), w (1-6), h (>= 1), minH (>= 1), and x + w <= 6.
+    """
+
+    min_h = serializers.IntegerField(min_value=1, help_text="Minimum height in grid rows.")
+
+
+class DashboardCreateWidgetLayoutSerializer(BaseWidgetLayoutSerializer):
+    """Widget grid layout position and dimensions for dashboard creation.
+
+    The dashboard uses a 6-column grid. Required keys: x, y, w, h.
+    Constraints: x (0-5), y (>= 0), w (1-6), h (>= 1), and x + w <= 6.
+    """
+
+
+def get_widget_layout_height_error(display_type: int, layout: dict[str, Any] | None) -> str | None:
+    if layout is None:
+        return None
+
+    min_height = get_min_widget_height(display_type)
+    height = layout.get("h")
+    if isinstance(height, int) and height >= min_height:
+        return None
+
+    display_type_name = DashboardWidgetDisplayTypes.get_type_name(display_type)
+    return f"Height must be at least {min_height} for {display_type_name} widgets."
 
 
 class DashboardWidgetQueryOnDemandSerializer(CamelSnakeSerializer[Dashboard]):
     extraction_state = serializers.CharField(required=False)
     enabled = serializers.BooleanField(required=False)
 
-    def validate(self, data):
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
         return data
+
+
+class LinkedDashboardSerializer(CamelSnakeSerializer[Dashboard]):
+    field = serializers.CharField(required=True)
+    dashboard_id = serializers.CharField(required=True)
+
+    validate_dashboard_id = validate_id
+
+
+class TransformationField(serializers.CharField):
+    def to_internal_value(self, data: object) -> str:
+        if not isinstance(data, str):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class TransformationListField(serializers.ListField):
+    child = TransformationField(trim_whitespace=False)
+
+    def to_internal_value(self, data: list[Any]) -> list[str]:
+        values = super().to_internal_value(data)
+        try:
+            parse_transformations(values)
+        except InvalidSearchQuery as error:
+            raise serializers.ValidationError(str(error))
+        return values
+
+
+def validate_transformation_indices(
+    transformations: dict[str, list[str]], aggregate_count: int
+) -> None:
+    if any(
+        len(index) > len(str(aggregate_count)) or int(index) >= aggregate_count
+        for index in transformations
+    ):
+        raise serializers.ValidationError(
+            {"transformations": ["Transformations index must match an aggregate position."]}
+        )
 
 
 class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
@@ -154,6 +321,10 @@ class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
     fields = serializers.ListField(child=serializers.CharField(), required=False)  # type: ignore[assignment]  # XXX: clobbering Serializer.fields
     aggregates = serializers.ListField(
         child=serializers.CharField(), required=False, allow_null=True
+    )
+    transformations = serializers.DictField(
+        child=TransformationListField(),
+        required=False,
     )
     columns = serializers.ListField(child=serializers.CharField(), required=False, allow_null=True)
     field_aliases = serializers.ListField(
@@ -169,39 +340,29 @@ class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
     on_demand_extraction_disabled = serializers.BooleanField(required=False)
 
     selected_aggregate = serializers.IntegerField(required=False, allow_null=True)
+    linked_dashboards = LinkedDashboardSerializer(many=True, required=False, allow_null=True)
 
     required_for_create = {"fields", "conditions"}
 
     validate_id = validate_id
 
-    def get_metrics_features(
-        self, organization: Organization | None, user: User | None
-    ) -> dict[str, bool | None]:
-        if organization is None or user is None:
-            return {}
+    def validate_transformations(self, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        if value and not features.has(
+            "organizations:explore-interpolation-and-smoothing",
+            self.context["organization"],
+            actor=self.context.get("user"),
+        ):
+            raise serializers.ValidationError(
+                "Transformations are not enabled for this organization."
+            )
+        if any(
+            not index.isascii() or not index.isdigit() or (len(index) > 1 and index.startswith("0"))
+            for index in value
+        ):
+            raise serializers.ValidationError("Invalid transformations index.")
+        return value
 
-        feature_names = [
-            "organizations:mep-rollout-flag",
-            "organizations:dynamic-sampling",
-            "organizations:performance-use-metrics",
-            "organizations:dashboards-mep",
-        ]
-        batch_features = features.batch_has(
-            feature_names,
-            organization=organization,
-            actor=user,
-        )
-
-        return (
-            batch_features.get(f"organization:{organization.id}", {})
-            if batch_features is not None
-            else {
-                feature_name: features.has(feature_name, organization=organization, actor=user)
-                for feature_name in feature_names
-            }
-        )
-
-    def validate(self, data):
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
         if not data.get("id"):
             keys = set(data.keys())
             if self.required_for_create - keys:
@@ -212,12 +373,17 @@ class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
                     }
                 )
 
+        if "aggregates" in data or not data.get("id"):
+            validate_transformation_indices(
+                data.get("transformations", {}), len(data.get("aggregates") or [])
+            )
+
         # Validate the query that would be created when run.
         conditions = self._get_attr(data, "conditions", "")
         orderby = self._get_attr(data, "orderby", "")
         is_table = is_table_display_type(self.context.get("display_type"))
-        columns = self._get_attr(data, "columns", []).copy()
-        aggregates = self._get_attr(data, "aggregates", []).copy()
+        columns: list[str] = self._get_attr(data, "columns", []).copy()
+        aggregates: list[str] = self._get_attr(data, "aggregates", []).copy()
         fields = columns + aggregates
 
         # Handle the orderby since it can be a value that's not included in fields
@@ -238,10 +404,12 @@ class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
             # Subtract one because the equation is injected to fields
             orderby = f"{orderby_prefix}equation[{len(equations) - 1}]"
 
+        validation_projects = self._get_validation_projects()
         params: ParamsType = {
             "start": datetime.now() - timedelta(days=1),
             "end": datetime.now(),
-            "project_id": [p.id for p in self.context["projects"]],
+            "project_id": [project.id for project in validation_projects],
+            "project_objects": validation_projects,
             "organization_id": self.context["organization"].id,
             "environment": self.context.get("environment", []),
         }
@@ -256,32 +424,29 @@ class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
             data["issue_query_error"] = {"conditions": [f"Invalid conditions: {err}"]}
 
         try:
-            batch_features = self.get_metrics_features(
-                self.context.get("organization"), self.context.get("user")
-            )
-            use_metrics = bool(
-                (
-                    batch_features.get("organizations:mep-rollout-flag", False)
-                    and batch_features.get("organizations:dynamic-sampling", False)
-                )
-                or batch_features.get("organizations:performance-use-metrics", False)
-                or batch_features.get("organizations:dashboards-mep", False)
-            )
             # When using the eps/epm functions, they require an interval argument
             # or to provide the start/end so that the interval can be computed.
             # This uses a hard coded start/end to ensure the validation succeeds
             # since the values themselves don't matter.
+            config = QueryBuilderConfig(
+                equation_config={
+                    "auto_add": bool(not is_table or injected_orderby_equation),
+                    "aggregates_only": not is_table,
+                },
+                use_aggregate_conditions=True,
+            )
+            if self.context.get("widget_type") == DashboardWidgetTypes.get_type_name(
+                DashboardWidgetTypes.ERROR_EVENTS
+            ):
+                config.parser_config_overrides = ERROR_PARSER_CONFIG_OVERRIDES
+            elif self.context.get("widget_type") == DashboardWidgetTypes.get_type_name(
+                DashboardWidgetTypes.TRANSACTION_LIKE
+            ):
+                config.has_metrics = True
             builder = UnresolvedQuery(
                 dataset=Dataset.Discover,
                 params=params,
-                config=QueryBuilderConfig(
-                    equation_config={
-                        "auto_add": bool(not is_table or injected_orderby_equation),
-                        "aggregates_only": not is_table,
-                    },
-                    use_aggregate_conditions=True,
-                    has_metrics=use_metrics,
-                ),
+                config=config,
             )
 
             builder.resolve_time_conditions()
@@ -291,6 +456,12 @@ class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
             builder.where = builder.resolve_params()
         except InvalidSearchQuery as err:
             data["discover_query_error"] = {"conditions": [f"Invalid conditions: {err}"]}
+            return data
+        except UnqualifiedQueryError:
+            # Fixed message: sibling SnubaError types leak Snuba internals.
+            data["discover_query_error"] = {
+                "conditions": ["Could not validate query: no project available."]
+            }
             return data
 
         # TODO(dam): Add validation for metrics fields/queries
@@ -310,7 +481,14 @@ class DashboardWidgetQuerySerializer(CamelSnakeSerializer[Dashboard]):
 
         return data
 
-    def _get_attr(self, data, attr, empty_value=None):
+    def _get_validation_projects(self) -> list[Project]:
+        """Projects for the query builder. Non-request callers supply only `projects`."""
+        projects = self.context.get("validation_projects")
+        if projects is None:
+            projects = self.context["projects"]
+        return projects
+
+    def _get_attr[T](self, data: dict[str, Any], attr: str, empty_value: T) -> T:
         value = data.get(attr)
         if value is not None:
             return value
@@ -324,37 +502,127 @@ class ThresholdMaxKeys(Enum):
     MAX_2 = "max2"
 
 
-@extend_schema_serializer(exclude_fields=["dataset_source"])
+@sentry_schema_serializer(
+    omit_from_public_schema={
+        "dataset_source": "Records whether the widget's dataset was chosen by the user or inferred; internal provenance.",
+    }
+)
 class DashboardWidgetSerializer(CamelSnakeSerializer[Dashboard]):
     # Is a string because output serializers also make it a string.
-    id = serializers.CharField(required=False)
-    title = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    id = serializers.CharField(
+        required=False, help_text="ID of an existing widget. Omit it to create a new widget."
+    )
+    title = serializers.CharField(
+        required=False, allow_blank=True, max_length=255, help_text="Title of the widget."
+    )
     description = serializers.CharField(
-        required=False, max_length=255, allow_null=True, allow_blank=True
+        required=False, allow_null=True, allow_blank=True, help_text="Description of the widget."
     )
-    thresholds = serializers.JSONField(required=False, allow_null=True)
+    thresholds = serializers.JSONField(
+        required=False, allow_null=True, help_text="Thresholds that color the widget's values."
+    )
     display_type = serializers.ChoiceField(
-        choices=DashboardWidgetDisplayTypes.as_text_choices(), required=False
+        choices=DashboardWidgetDisplayTypes.as_text_choices(),
+        required=False,
+        help_text="How the widget is displayed, such as line, area, bar, table or big_number.",
     )
-    interval = serializers.CharField(required=False, max_length=10)
-    queries = DashboardWidgetQuerySerializer(many=True, required=False)
+    interval = serializers.CharField(
+        required=False,
+        max_length=10,
+        help_text="Time interval for the widget's series, such as 5m.",
+    )
+    queries = DashboardWidgetQuerySerializer(
+        many=True, required=False, help_text="Queries that provide the widget's data."
+    )
     widget_type = serializers.ChoiceField(
-        choices=DashboardWidgetTypes.as_text_choices(), required=False
+        choices=DashboardWidgetTypes.as_text_choices(),
+        required=False,
+        allow_null=True,
+        help_text="Dataset the widget queries, such as error-events, spans, logs or issue.",
     )
-    limit = serializers.IntegerField(min_value=1, max_value=10, required=False, allow_null=True)
-    layout = LayoutField(required=False, allow_null=True)
+    limit = serializers.IntegerField(
+        min_value=1,
+        required=False,
+        allow_null=True,
+        help_text="Maximum number of series or rows the widget shows.",
+    )
+    layout: BaseWidgetLayoutSerializer = WidgetLayoutSerializer(
+        required=False,
+        allow_null=True,
+        help_text="Position and size of the widget on the dashboard grid.",
+    )
+    axis_range = serializers.ChoiceField(
+        choices=[("auto", "auto"), ("dataMin", "dataMin")],
+        required=False,
+        allow_null=True,
+        help_text="Y-axis range: auto or dataMin.",
+    )
+    legend_type = serializers.ChoiceField(
+        choices=DashboardWidgetLegendType.as_text_choices(),
+        required=False,
+        allow_null=True,
+        help_text="Legend style: default or breakdown.",
+    )
     query_warnings: QueryWarning = {"queries": [], "columns": {}}
     dataset_source = serializers.ChoiceField(
         choices=DatasetSourcesTypes.as_text_choices(),
         required=False,
         help_text="A widgets's unique id.",
+        error_messages={"invalid_choice": "Invalid dataset source"},
     )
 
-    def validate_display_type(self, display_type):
-        return DashboardWidgetDisplayTypes.get_id_for_type_name(display_type)
+    def validate_display_type(self, display_type: str) -> int | None:
+        display_type_id = DashboardWidgetDisplayTypes.get_id_for_type_name(display_type)
 
-    def validate_widget_type(self, widget_type):
-        widget_type = DashboardWidgetTypes.get_id_for_type_name(widget_type)
+        widget_type_name = self.context.get("widget_type")
+        if widget_type_name is not None and display_type_id is not None:
+            widget_type_id = DashboardWidgetTypes.get_id_for_type_name(widget_type_name)
+            config = DATASET_CONFIG.get(widget_type_id) if widget_type_id is not None else None
+            if (
+                config is not None
+                and display_type_id not in config["supported_display_types"]
+                # Existing tracemetrics table widgets (those sent with an ``id``)
+                # are allowed to save. New tracemetrics table widgets are enabled
+                # by the feature flag.
+                and not self._allows_tracemetrics_table(widget_type_id, display_type_id)
+            ):
+                supported_names = sorted(
+                    DashboardWidgetDisplayTypes.get_type_name(d) or str(d)
+                    for d in config["supported_display_types"]
+                )
+                raise serializers.ValidationError(
+                    f"Display type '{display_type}' is not supported for the "
+                    f"'{widget_type_name}' dataset. Supported display types: "
+                    f"{', '.join(supported_names)}."
+                )
+
+        return display_type_id
+
+    def _allows_tracemetrics_table(
+        self, widget_type_id: int | None, display_type_id: int | None
+    ) -> bool:
+        if (
+            widget_type_id != DashboardWidgetTypes.TRACEMETRICS
+            or display_type_id != DashboardWidgetDisplayTypes.TABLE
+        ):
+            return False
+
+        return self.context.get("widget_id") is not None or self._has_tracemetrics_table_feature()
+
+    def _has_tracemetrics_table_feature(self) -> bool:
+        return features.has(
+            "organizations:tracemetrics-dashboard-table",
+            self.context["organization"],
+            actor=self.context["request"].user,
+        )
+
+    def _validate_widget_type(self, data: dict[str, Any]) -> int:
+        widget_type_name = data.get("widget_type")
+        widget_type = (
+            DashboardWidgetTypes.get_id_for_type_name(widget_type_name)
+            if widget_type_name is not None
+            else None
+        )
         if widget_type == DashboardWidgetTypes.DISCOVER or widget_type is None:
             sentry_sdk.set_context(
                 "dashboard",
@@ -362,54 +630,178 @@ class DashboardWidgetSerializer(CamelSnakeSerializer[Dashboard]):
                     "org_slug": self.context["organization"].slug,
                 },
             )
+            sentry_sdk.set_attribute("dashboard.org_slug", self.context["organization"].slug)
             sentry_sdk.capture_message("Created or updated widget with discover dataset.")
-            if features.has(
-                "organizations:deprecate-discover-widget-type",
-                self.context["organization"],
-                actor=self.context["request"].user,
-            ):
-                raise serializers.ValidationError(
-                    "Attribute value `discover` is deprecated. Please use `error-events` or `transaction-like`"
-                )
+            raise serializers.ValidationError(
+                {
+                    "widget_type": "Attribute value `discover` is deprecated. Please use `error-events` or `transaction-like`"
+                }
+            )
         return widget_type
 
     validate_id = validate_id
 
-    def validate_interval(self, interval):
-        if parse_stats_period(interval) is None:
-            raise serializers.ValidationError("Invalid interval")
-        return interval
+    def _validate_interval(self, data: dict[str, Any]) -> None:
+        interval = data.get("interval")
+        if parse_stats_period(cast("str", interval)) is None:
+            raise serializers.ValidationError({"interval": "Invalid interval"})
 
-    def to_internal_value(self, data):
+    def to_internal_value(self, data: dict[str, Any]) -> dict[str, Any]:
         # Update the context for the queries serializer because the display type is
         # required for validation of the queries
         queries_serializer = self.fields["queries"]
         additional_context = {}
 
+        # Always reset; with ``many=True`` DRF reuses one child serializer
+        # instance across items, so stale values would otherwise leak between
+        # widgets in the same request.
+        self.context["widget_type"] = data.get("widget_type")
+        self.context["widget_id"] = data.get("id")
+
         if data.get("display_type"):
             additional_context["display_type"] = data.get("display_type")
+        if data.get("widget_type"):
+            additional_context["widget_type"] = data.get("widget_type")
         if self.context.get("request") and self.context["request"].user:
             additional_context["user"] = self.context["request"].user
 
         queries_serializer.context.update(additional_context)
         return super().to_internal_value(data)
 
-    def validate(self, data):
+    def _validate_text_widget(self, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get("widget_type"):
+            raise serializers.ValidationError(
+                {"widget_type": "Text widgets don't have a widget type or dataset"}
+            )
+
+        description = data.get("description")
+        if description is not None and len(description) > 15000:
+            raise serializers.ValidationError(
+                {"description": "Description must not exceed 15,000 characters"}
+            )
+
+        queries = data.get("queries")
+        if queries and len(queries) > 0:
+            raise serializers.ValidationError({"queries": "Text widgets don't have queries"})
+
+        if not data.get("id"):
+            if not data.get("title"):
+                raise serializers.ValidationError({"title": "Title is required during creation."})
+
+        dataset_source = data.get("dataset_source")
+        if dataset_source is not None:
+            try:
+                data["dataset_source"] = DATASET_SOURCE_MAP[dataset_source]
+            except KeyError:
+                raise serializers.ValidationError({"dataset_source": "Invalid dataset source"})
+
+        return data
+
+    def _has_unified_tracemetrics_visualize_feature(self) -> bool:
+        return features.has(
+            "organizations:dashboards-trace-metrics-unified-visualize",
+            self.context["organization"],
+            actor=self.context["request"].user,
+        )
+
+    def _validate_tracemetrics_constraints(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not data.get("widget_type") == DashboardWidgetTypes.TRACEMETRICS:
+            return data
+
+        # The legacy builder shows a timeseries equation on its own, so it only
+        # supports a single equation per query. The unified list mixes metrics
+        # and equations, so the limit does not apply behind its feature.
+        if (
+            data.get("display_type")
+            in {
+                DashboardWidgetDisplayTypes.LINE_CHART,
+                DashboardWidgetDisplayTypes.AREA_CHART,
+                DashboardWidgetDisplayTypes.BAR_CHART,
+            }
+            and not self._has_unified_tracemetrics_visualize_feature()
+        ):
+            for query in data.get("queries") or []:
+                aggregates = query.get("aggregates") or []
+                if any(is_equation(aggregate) for aggregate in aggregates) and len(aggregates) > 1:
+                    raise serializers.ValidationError(
+                        {"queries": "Tracemetrics timeseries widgets support at most one equation."}
+                    )
+        elif data.get("display_type") == DashboardWidgetDisplayTypes.HEATMAP:
+            for query in data.get("queries") or []:
+                aggregates = query.get("aggregates") or []
+                if any(is_equation(aggregate) for aggregate in aggregates):
+                    raise serializers.ValidationError(
+                        {"queries": "Heatmap widgets don't support equations."}
+                    )
+        elif (
+            data.get("display_type") == DashboardWidgetDisplayTypes.TABLE
+            and self._has_tracemetrics_table_feature()
+            and all(
+                not any(is_aggregate(field) for field in query.get("fields", []))
+                for query in data.get("queries") or []
+            )
+        ):
+            raise serializers.ValidationError(
+                {
+                    "queries": "Application Metrics table widgets require at least one aggregate. Add an aggregate or remove this widget."
+                }
+            )
+
+        return data
+
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
+        self.query_warnings = {"queries": [], "columns": {}}
+
+        if data.get("display_type") == DashboardWidgetDisplayTypes.TEXT:
+            return self._validate_text_widget(data)
+
         query_errors = []
         all_columns: set[str] = set()
+        has_columns = False
         has_query_error = False
-        self.query_warnings = {"queries": [], "columns": {}}
         max_cardinality_allowed = options.get("on_demand.max_widget_cardinality.on_query_count")
         current_widget_specs = None
         organization = self.context["organization"]
+
+        if "interval" in data:
+            self._validate_interval(data)
+        # Only validate and convert widget_type when the client sent it; otherwise keep
+        # missing for partial updates (use existing) or default in create_widget.
+        if "widget_type" in data:
+            data["widget_type"] = self._validate_widget_type(data)
 
         ondemand_feature = features.has(
             "organizations:on-demand-metrics-extraction-widgets", organization
         )
 
+        if not data.get("id") and data.get("widget_type") == DashboardWidgetTypes.TRANSACTION_LIKE:
+            raise serializers.ValidationError(
+                {
+                    "widget_type": "The transactions dataset is being deprecated. Please use the spans dataset with the `is_transaction:true` filter instead."
+                }
+            )
+
+        description = data.get("description")
+        description_length = len(description) if description else 0
+        if description_length > 350:
+            raise serializers.ValidationError(
+                {"description": "Ensure description has no more than 350 characters."}
+            )
+
         if data.get("queries"):
+            if data.get("widget_type") == DashboardWidgetTypes.TRACEMETRICS:
+                self._validate_tracemetrics_constraints(data)
+
+            if data.get("display_type") == DashboardWidgetDisplayTypes.HEATMAP:
+                if len(data.get("queries") or []) > 1:
+                    raise serializers.ValidationError(
+                        {"queries": "Heatmap widgets cannot have multiple queries"}
+                    )
+
             # Check each query to see if they have an issue or discover error depending on the type of the widget
-            for query in data.get("queries"):
+            for query in data.get("queries") or []:
+                if len(query.get("columns", [])) > 0:
+                    has_columns = True
                 if (
                     data.get("widget_type") == DashboardWidgetTypes.ISSUE
                     and "issue_query_error" in query
@@ -418,10 +810,63 @@ class DashboardWidgetSerializer(CamelSnakeSerializer[Dashboard]):
                     has_query_error = True
                 elif (
                     "widget_type" not in data
-                    or data.get("widget_type") == DashboardWidgetTypes.DISCOVER
+                    or data.get("widget_type")
+                    in [
+                        DashboardWidgetTypes.DISCOVER,
+                        DashboardWidgetTypes.TRANSACTION_LIKE,
+                        DashboardWidgetTypes.ERROR_EVENTS,
+                    ]
                 ) and "discover_query_error" in query:
                     query_errors.append(query["discover_query_error"])
                     has_query_error = True
+
+                # Heatmap widgets aggregates and columns validation
+                elif data.get("display_type") == DashboardWidgetDisplayTypes.HEATMAP:
+                    heatmap_query_errors: dict[str, str] = {}
+                    if query.get("aggregates"):
+                        if len(query.get("aggregates")) > 1:
+                            if query.get("selected_aggregate") is None:
+                                heatmap_query_errors["selected_aggregate"] = (
+                                    "Heatmap widgets with multiple aggregates must have a selected aggregate"
+                                )
+                                has_query_error = True
+
+                        heatmap_aggregates = query.get("aggregates")
+                        for heatmap_aggregate in heatmap_aggregates:
+                            try:
+                                trace_metric = extract_trace_metric_from_aggregate(
+                                    heatmap_aggregate
+                                )
+                                if not trace_metric:
+                                    heatmap_query_errors["aggregates"] = (
+                                        "Heatmap widgets are only supported by metric aggregates"
+                                    )
+                                    has_query_error = True
+
+                                elif trace_metric.metric_type != "distribution":
+                                    heatmap_query_errors["aggregates"] = (
+                                        "Heatmap widgets are only supported by distribution type metrics"
+                                    )
+                                    has_query_error = True
+                            except InvalidSearchQuery:
+                                heatmap_query_errors["aggregates"] = (
+                                    f"Invalid aggregate: {heatmap_aggregate}"
+                                )
+                                has_query_error = True
+
+                    else:
+                        heatmap_query_errors["aggregates"] = "Heatmap widgets require an aggregate"
+                        has_query_error = True
+
+                    if query.get("columns") and len(query.get("columns")) > 0:
+                        heatmap_query_errors["columns"] = (
+                            "Heatmap widgets don't support group-by columns"
+                        )
+                        has_query_error = True
+
+                    if heatmap_query_errors:
+                        query_errors.append(heatmap_query_errors)
+
                 else:
                     query_errors.append({})
 
@@ -478,14 +923,59 @@ class DashboardWidgetSerializer(CamelSnakeSerializer[Dashboard]):
                     {"displayType": "displayType is required during creation."}
                 )
 
+        # Validate limit on chart widgets with group-by columns:
+        # if there are too many groups the server cannot serve the
+        # request to get widget data and hence the chart fails to load.
+        # WHEEL and DETAILS widgets render a single row and don't use `limit`,
+        # so they're exempted from this check.
+        if (
+            data.get("display_type") != DashboardWidgetDisplayTypes.TABLE
+            and data.get("display_type") != DashboardWidgetDisplayTypes.BIG_NUMBER
+            and data.get("display_type") != DashboardWidgetDisplayTypes.WHEEL
+            and data.get("display_type") != DashboardWidgetDisplayTypes.DETAILS
+            and data.get("limit") is None
+            and has_columns
+        ):
+            defaultLimit = 5
+            maxLimit = 10
+            numQueries = len(data.get("queries", []))
+            numYAxes = len(data.get("queries", [])[0].get("aggregates", []))
+            limit = defaultLimit
+
+            if numQueries == 0 or numYAxes == 0:
+                limit = defaultLimit
+            else:
+                limit = floor(maxLimit / (numQueries * numYAxes))
+
+            sentry_sdk.capture_message(
+                f"Dashboard Widget limit was not set. Suggested maximum limit is {limit}."
+            )
+            raise serializers.ValidationError(
+                {"limit": f"limit is required. The maximum limit is {limit}."}
+            )
+        # Validate limit based on display type: categorical bar charts allow up to 25,
+        # tables up to 20, all other chart types up to 10.
+        widget_limit = data.get("limit")
+        if widget_limit is not None:
+            max_allowed = get_max_widget_limit(cast("int", data.get("display_type")))
+            if widget_limit > max_allowed:
+                raise serializers.ValidationError(
+                    {"limit": f"The maximum limit for this display type is {max_allowed}."}
+                )
+
         # Validate widget thresholds
         thresholds = data.get("thresholds")
+        if data.get("display_type") == DashboardWidgetDisplayTypes.HEATMAP and thresholds:
+            raise serializers.ValidationError(
+                {"thresholds": "Heatmap widgets do not support thresholds."}
+            )
+
         if thresholds:
             max_values = thresholds.get("max_values")
             allowed_max_keys = [key.value for key in ThresholdMaxKeys]
             if max_values:
                 for i in range(len(max_values)):
-                    max_key = f"max{i+1}"
+                    max_key = f"max{i + 1}"
 
                     if max_key not in allowed_max_keys:
                         raise serializers.ValidationError(
@@ -520,15 +1010,34 @@ class DashboardWidgetSerializer(CamelSnakeSerializer[Dashboard]):
                                     }
                                 }
                             )
+            preferred_polarity = thresholds.get("preferred_polarity")
+            if preferred_polarity is not None and preferred_polarity not in ("+", "-", ""):
+                raise serializers.ValidationError(
+                    {"thresholds": {"preferred_polarity": "Must be '+', '-', or empty string."}}
+                )
+            time_window = thresholds.get("time_window")
+            parsed_time_window = (
+                parse_stats_period(time_window) if isinstance(time_window, str) else None
+            )
+            if time_window is not None and (
+                parsed_time_window is None or parsed_time_window <= timedelta(0)
+            ):
+                raise serializers.ValidationError(
+                    {
+                        "thresholds": {
+                            "time_window": "Time window must be a positive stats period, such as '5m', '1h', or '1d'."
+                        }
+                    }
+                )
         if len(all_columns) > 0:
             field_cardinality = check_field_cardinality(
                 list(all_columns), self.context["organization"], max_cardinality_allowed
             )
             for field, low_cardinality in field_cardinality.items():
                 if not low_cardinality:
-                    self.query_warnings["columns"][
-                        field
-                    ] = OnDemandExtractionState.DISABLED_HIGH_CARDINALITY
+                    self.query_warnings["columns"][field] = (
+                        OnDemandExtractionState.DISABLED_HIGH_CARDINALITY
+                    )
 
         widget_type = data.get("widget_type")
         if widget_type and widget_type in {
@@ -539,7 +1048,10 @@ class DashboardWidgetSerializer(CamelSnakeSerializer[Dashboard]):
 
         dataset_source = data.get("dataset_source")
         if dataset_source is not None:
-            data["dataset_source"] = DATASET_SOURCE_MAP[dataset_source]
+            try:
+                data["dataset_source"] = DATASET_SOURCE_MAP[dataset_source]
+            except KeyError:
+                raise serializers.ValidationError({"dataset_source": "Invalid dataset source"})
 
         return data
 
@@ -552,10 +1064,10 @@ class DashboardPermissionsSerializer(CamelSnakeSerializer[Dashboard]):
         child=serializers.IntegerField(),
         help_text="List of team IDs that have edit access to a dashboard.",
         required=False,
-        default=[],
+        default=list,
     )
 
-    def validate(self, data):
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
         if "teams_with_edit_access" in data:
             team_ids = data["teams_with_edit_access"]
             existing_team_ids = set(
@@ -614,13 +1126,103 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
         allow_null=True,
         help_text="Permissions that restrict users from editing dashboards",
     )
+    query_priority = serializers.ChoiceField(
+        choices=QueryPriorities.as_text_choices(),
+        required=False,
+        allow_null=True,
+        help_text="The query priority",
+    )
 
-    def validate_projects(self, projects):
+    def validate_projects(self, projects: list[int]) -> set[int]:
         from sentry.api.validators import validate_project_ids
 
         return validate_project_ids(projects, {project.id for project in self.context["projects"]})
 
-    def validate(self, data):
+    def validate_query_transformation_updates(self, widgets: list[dict[str, Any]]) -> None:
+        # We only want to count queries that have an id, those without one are duplicates
+        for widget in widgets:
+            if widget.get("id"):
+                continue
+            for query in widget.get("queries", []):
+                query.pop("id", None)
+        query_ids = [
+            query["id"]
+            for widget in widgets
+            for query in widget.get("queries", [])
+            if "id" in query
+        ]
+        if len(query_ids) != len(set(query_ids)):
+            raise serializers.ValidationError({"widgets": "Query IDs must be unique."})
+        existing_queries: dict[tuple[int | None, int | None], DashboardWidgetQuery] = {}
+        if isinstance(self.instance, Dashboard) and query_ids:
+            existing_queries = {
+                (query.widget_id, query.id): query
+                for query in DashboardWidgetQuery.objects.filter(
+                    widget__dashboard=self.instance, id__in=query_ids
+                )
+            }
+        widget_errors: list[dict[str, Any]] = [{} for _ in widgets]
+        for widget_index, widget in enumerate(widgets):
+            queries = widget.get("queries", [])
+            query_errors: list[dict[str, Any] | list[Any]] = [{} for _ in queries]
+            for query_index, data in enumerate(queries):
+                if "aggregates" not in data and "transformations" not in data:
+                    continue
+                query = existing_queries.get((widget.get("id"), data.get("id")))
+                try:
+                    validate_transformation_indices(
+                        data.get("transformations", query.transformations if query else None) or {},
+                        len(data.get("aggregates", query.aggregates if query else None) or []),
+                    )
+                except serializers.ValidationError as error:
+                    query_errors[query_index] = error.detail
+            if any(query_errors):
+                widget_errors[widget_index] = {"queries": query_errors}
+        if any(widget_errors):
+            raise serializers.ValidationError({"widgets": widget_errors})
+
+    def validate_widget_layout_updates(self, widgets: list[dict[str, Any]]) -> None:
+        if not isinstance(self.instance, Dashboard) or self.context.get(
+            "allow_legacy_widget_heights", False
+        ):
+            return
+
+        widget_ids = [widget["id"] for widget in widgets if "id" in widget]
+        existing_widgets = DashboardWidget.objects.filter(
+            dashboard=self.instance, id__in=widget_ids
+        ).in_bulk()
+        widget_errors: list[dict[str, Any]] = [{} for _ in widgets]
+
+        for index, widget_data in enumerate(widgets):
+            widget_id = widget_data.get("id")
+            existing_widget = existing_widgets.get(widget_id) if widget_id is not None else None
+            if widget_id is not None and existing_widget is None:
+                continue
+
+            old_display_type = existing_widget.display_type if existing_widget else None
+            old_layout = (
+                existing_widget.detail.get("layout")
+                if existing_widget is not None and existing_widget.detail
+                else None
+            )
+            new_display_type = widget_data.get("display_type", old_display_type)
+            new_layout = widget_data.get("layout", old_layout)
+            if new_display_type is None:
+                continue
+
+            old_error = (
+                get_widget_layout_height_error(old_display_type, old_layout)
+                if old_display_type is not None
+                else None
+            )
+            new_error = get_widget_layout_height_error(new_display_type, new_layout)
+            if new_error is not None and (existing_widget is None or old_error is None):
+                widget_errors[index] = {"layout": {"h": new_error}}
+
+        if any(widget_errors):
+            raise serializers.ValidationError({"widgets": widget_errors})
+
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
         start = data.get("start")
         end = data.get("end")
 
@@ -631,6 +1233,9 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
             raise serializers.ValidationError(
                 f"Number of widgets must be less than {Dashboard.MAX_WIDGETS}"
             )
+
+        self.validate_widget_layout_updates(data.get("widgets", []))
+        self.validate_query_transformation_updates(data.get("widgets", []))
 
         permissions = data.get("permissions")
         if permissions and self.instance:
@@ -644,9 +1249,11 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
 
         return data
 
-    def update_dashboard_filters(self, instance, validated_data):
+    def update_dashboard_filters(self, instance: Dashboard, validated_data: dict[str, Any]) -> None:
         page_filter_keys = ["environment", "period", "start", "end", "utc"]
         dashboard_filter_keys = ["release", "release_id"]
+
+        dashboard_filter_keys.append("global_filter")
 
         filters = {}
 
@@ -671,7 +1278,7 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
             instance.filters = filters
             instance.save()
 
-    def update_permissions(self, instance, validated_data):
+    def update_permissions(self, instance: Dashboard, validated_data: dict[str, Any]) -> None:
         if "permissions" in validated_data and validated_data["permissions"] is not None:
             permissions_data = validated_data["permissions"]
             permissions = DashboardPermissions.objects.update_or_create(
@@ -693,7 +1300,7 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
 
             instance.permissions = permissions
 
-    def create(self, validated_data):
+    def create(self, validated_data: dict[str, Any]) -> Dashboard:
         """
         Create a dashboard, and create any widgets and their queries
 
@@ -703,7 +1310,8 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
         self.instance = Dashboard.objects.create(
             organization=self.context["organization"],
             title=validated_data["title"],
-            created_by_id=self.context["request"].user.id,
+            query_priority=validated_data.get("query_priority"),
+            **get_creator_reference(self.context["request"]),
         )
 
         assert self.instance is not None
@@ -715,23 +1323,21 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
 
         self.update_permissions(self.instance, validated_data)
 
-        schedule_update_project_configs(self.instance)
-
         return self.instance
 
-    def update(self, instance, validated_data):
+    def update(self, instance: Dashboard, validated_data: dict[str, Any]) -> Dashboard:
         """
         Update a dashboard, the connected widgets and queries
 
         - Widgets in the dashboard currently, but not in validated_data will be removed.
         - Widgets without ids will be created.
         - Widgets with matching IDs will be updated.
-        - The order of the widgets will be updated based on the order in the request data.
 
         Only call save() on this serializer from within a transaction or
         bad things will happen
         """
         instance.title = validated_data.get("title", instance.title)
+        instance.query_priority = validated_data.get("query_priority", instance.query_priority)
         instance.save()
 
         if "widgets" in validated_data:
@@ -741,42 +1347,54 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
 
         self.update_permissions(instance, validated_data)
 
-        schedule_update_project_configs(instance)
-
         return instance
 
-    def update_widgets(self, instance, widget_data):
-        widget_ids = [widget["id"] for widget in widget_data if "id" in widget]
+    def update_widgets(self, instance: Dashboard, widget_data: list[dict[str, Any]]) -> None:
+        with traces.start_span(
+            name="dashboard.update_widgets", attributes={"sentry.op": "function"}
+        ):
+            widget_ids = [widget["id"] for widget in widget_data if "id" in widget]
 
-        existing_widgets = DashboardWidget.objects.filter(dashboard=instance, id__in=widget_ids)
-        existing_map = {widget.id: widget for widget in existing_widgets}
+            existing_widgets = DashboardWidget.objects.filter(dashboard=instance, id__in=widget_ids)
+            existing_map = {widget.id: widget for widget in existing_widgets}
 
-        # Remove widgets that are not in the current request.
-        self.remove_missing_widgets(instance.id, widget_ids)
+            # Remove widgets that are not in the current request.
+            self.remove_missing_widgets(instance.id, widget_ids)
 
-        # Get new ordering start point to avoid constraint errors
-        next_order = get_next_dashboard_order(instance.id)
+            for i, data in enumerate(widget_data):
+                widget_id = data.get("id")
+                if widget_id and widget_id in existing_map:
+                    # Update existing widget.
+                    self.update_widget(existing_map[widget_id], data)
+                elif not widget_id:
+                    # Create a new widget.
+                    self.create_widget(instance, data)
+                else:
+                    # Usually a client saving a stale copy of the dashboard after one of its
+                    # widgets was deleted elsewhere, so log it instead of creating an error.
+                    sdk_logger.info(
+                        "dashboard.update_widgets.widget_not_in_dashboard",
+                        attributes={
+                            "dashboard.org_slug": instance.organization.slug,
+                            "dashboard.dashboard_id": instance.id,
+                            "dashboard.widget_id": widget_id,
+                            "dashboard.existing_widget_ids": str(list(existing_map.keys())),
+                            "dashboard.requested_widget_ids": str(widget_ids),
+                        },
+                    )
+                    raise serializers.ValidationError(
+                        "You cannot update widgets that are not part of this dashboard."
+                    )
 
-        for i, data in enumerate(widget_data):
-            widget_id = data.get("id")
-            if widget_id and widget_id in existing_map:
-                # Update existing widget.
-                self.update_widget(existing_map[widget_id], data, next_order + i)
-            elif not widget_id:
-                # Create a new widget.
-                self.create_widget(instance, data, next_order + i)
-            else:
-                raise serializers.ValidationError(
-                    "You cannot update widgets that are not part of this dashboard."
-                )
-
-    def remove_missing_widgets(self, dashboard_id, keep_ids):
+    def remove_missing_widgets(self, dashboard_id: int, keep_ids: list[int]) -> None:
         """
         Removes current widgets belonging to dashboard not in keep_ids.
         """
         DashboardWidget.objects.filter(dashboard_id=dashboard_id).exclude(id__in=keep_ids).delete()
 
-    def create_widget(self, dashboard, widget_data, order):
+    def create_widget(self, dashboard: Dashboard, widget_data: dict[str, Any]) -> None:
+        is_text_widget = widget_data.get("display_type") == DashboardWidgetDisplayTypes.TEXT
+
         widget = DashboardWidget.objects.create(
             dashboard=dashboard,
             display_type=widget_data["display_type"],
@@ -784,21 +1402,34 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
             description=widget_data.get("description", None),
             thresholds=widget_data.get("thresholds", None),
             interval=widget_data.get("interval", "5m"),
-            widget_type=widget_data.get("widget_type", DashboardWidgetTypes.DISCOVER),
+            widget_type=(
+                None
+                if is_text_widget
+                else widget_data.get("widget_type", DashboardWidgetTypes.ERROR_EVENTS)
+            ),
             discover_widget_split=widget_data.get("discover_widget_split", None),
-            order=order,
             limit=widget_data.get("limit", None),
-            detail={"layout": widget_data.get("layout")},
+            detail={
+                "layout": widget_data.get("layout"),
+                "axis_range": widget_data.get("axis_range"),
+                "legend_type": widget_data.get("legend_type"),
+            },
             dataset_source=widget_data.get("dataset_source", DatasetSourcesTypes.USER.value),
         )
 
+        # text widgets don't have queries
+        if is_text_widget:
+            return
+
         new_queries = []
-        for i, query in enumerate(widget_data.pop("queries")):
+        query_data_list = widget_data.pop("queries")
+        for i, query in enumerate(query_data_list):
             new_queries.append(
                 DashboardWidgetQuery(
                     widget=widget,
                     fields=query["fields"],
                     aggregates=query.get("aggregates"),
+                    transformations=query.get("transformations"),
                     columns=query.get("columns"),
                     field_aliases=query.get("field_aliases"),
                     conditions=query["conditions"],
@@ -812,13 +1443,20 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
 
         DashboardWidgetQuery.objects.bulk_create(new_queries)
 
+        # Handle field links for each query
+        for query_obj, query_data in zip(new_queries, query_data_list):
+            if "linked_dashboards" in query_data and query_data["linked_dashboards"]:
+                self._update_or_create_field_links(
+                    query_obj, query_data.get("linked_dashboards", []), widget
+                )
+
         if widget.widget_type in [
             DashboardWidgetTypes.DISCOVER,
             DashboardWidgetTypes.TRANSACTION_LIKE,
         ]:
             self._check_query_cardinality(new_queries)
 
-    def _check_query_cardinality(self, new_queries: Sequence[DashboardWidgetQuery]):
+    def _check_query_cardinality(self, new_queries: Sequence[DashboardWidgetQuery]) -> None:
         organization = self.context["organization"]
 
         max_cardinality_allowed = options.get("on_demand.max_widget_cardinality.on_query_count")
@@ -835,11 +1473,153 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
                 ).values()
             )
             set_or_create_on_demand_state(
-                new_query, organization, query_cardinality, ondemand_feature, current_widget_specs
+                new_query,
+                organization,
+                query_cardinality,
+                ondemand_feature,
+                current_widget_specs,
             )
 
-    def update_widget(self, widget, data, order):
+    def _update_or_create_field_links(
+        self,
+        query: DashboardWidgetQuery,
+        linked_dashboards: list[LinkedDashboard],
+        widget: DashboardWidget,
+    ) -> None:
+        """
+        Update DashboardFieldLink entries for a query.
+        linked_dashboards is expected to be an array of dicts with format {"field": str, "dashboard_id": int}
+        This can be further optimized, currently we are doing one bulk update for every widget query, but we could do one bulk update for all widget queries at once.
+        In practice a table typically has only one query, so this is not a big deal.
+        """
+        organization = self.context["organization"]
+        linked_dashboards = linked_dashboards or []
+
+        with traces.start_span(
+            name="dashboard.update_or_create_field_links", attributes={"sentry.op": "function"}
+        ) as span:
+            # Get the set of fields that should exist
+            new_fields = set()
+            field_links_to_create = []
+
+            widget_display_type = widget.display_type
+            legend_type = widget.detail.get("legend_type") if widget.detail else None
+            span.set_attribute(
+                "linked_dashboards",
+                repr(
+                    [
+                        {"field": ld.get("field"), "dashboard_id": ld.get("dashboard_id")}
+                        for ld in linked_dashboards
+                    ]
+                ),
+            )
+            span.set_attribute("widget_display_type", widget_display_type)
+            span.set_attribute("query_id", query.id)
+            span.set_attribute("widget_id", widget.id)
+
+            is_breakdown_chart = (
+                widget_display_type
+                in (
+                    DashboardWidgetDisplayTypes.LINE_CHART,
+                    DashboardWidgetDisplayTypes.BAR_CHART,
+                )
+                and legend_type == DashboardWidgetLegendType.BREAKDOWN
+            )
+            supports_field_links = (
+                widget_display_type == DashboardWidgetDisplayTypes.TABLE or is_breakdown_chart
+            )
+
+            if not supports_field_links and len(linked_dashboards) > 0:
+                raise serializers.ValidationError(
+                    "Field links are only supported for table widgets and breakdown charts"
+                )
+
+            if not supports_field_links and len(linked_dashboards) < 1:
+                return
+
+            # Validate no duplicate fields in linked dashboards
+            linked_fields = [ld.get("field") for ld in linked_dashboards]
+            if len(linked_fields) != len(set(linked_fields)):
+                raise serializers.ValidationError("Duplicate fields in linked dashboards")
+
+            # check if the linked dashboard field appears in the columns (group bys) of the query
+            if not all(
+                field in (query.columns or [])
+                for field in [
+                    linked_dashboard.get("field") for linked_dashboard in linked_dashboards
+                ]
+            ):
+                raise serializers.ValidationError(
+                    "Linked dashboard field does not appear in the columns of the widget query"
+                )
+
+            # Validate all linked dashboard IDs belong to this organization
+            linked_dashboard_ids = {
+                int(ld["dashboard_id"])
+                for ld in linked_dashboards
+                if ld.get("field") and ld.get("dashboard_id")
+            }
+            if linked_dashboard_ids:
+                valid_ids = set(
+                    Dashboard.objects.filter(
+                        id__in=linked_dashboard_ids,
+                        organization_id=organization.id,
+                    ).values_list("id", flat=True)
+                )
+                invalid_ids = linked_dashboard_ids - valid_ids
+                if invalid_ids:
+                    raise serializers.ValidationError("Linked dashboard does not exist")
+
+            for link_data in linked_dashboards:
+                field = link_data.get("field")
+                dashboard_id = link_data.get("dashboard_id")
+                if field and dashboard_id:
+                    new_fields.add(field)
+                    field_links_to_create.append(
+                        DashboardFieldLink(
+                            dashboard_widget_query=query,
+                            field=field,
+                            dashboard_id=int(dashboard_id),
+                        )
+                    )
+
+            # Delete field links that are no longer in the request
+            DashboardFieldLink.objects.filter(dashboard_widget_query=query).exclude(
+                field__in=new_fields
+            ).delete()
+
+            with traces.start_span(
+                name="dashboard.update_or_create_field_links.bulk_create",
+                attributes={
+                    "sentry.op": "db.bulk_create",
+                    "new_fields": list(new_fields),
+                    "query_id": query.id,
+                    "widget_id": widget.id,
+                    "widget_display_type": widget.display_type,
+                    "linked_dashboards": repr(
+                        [
+                            {"field": ld.get("field"), "dashboard_id": ld.get("dashboard_id")}
+                            for ld in linked_dashboards
+                        ]
+                    ),
+                    "field_links_count": len(field_links_to_create),
+                },
+            ):
+                # Use bulk_create with update_conflicts to effectively upsert (i.e bulk update or create)
+                if field_links_to_create:
+                    DashboardFieldLink.objects.bulk_create(
+                        field_links_to_create,
+                        update_conflicts=True,
+                        unique_fields=["dashboard_widget_query", "field"],
+                        update_fields=["dashboard_id"],
+                    )
+
+    def update_widget(self, widget: DashboardWidget, data: dict[str, Any]) -> None:
         prev_layout = widget.detail.get("layout") if widget.detail else None
+        prev_axis_range = widget.detail.get("axis_range") if widget.detail else None
+        prev_legend_type = widget.detail.get("legend_type") if widget.detail else None
+        is_text_widget = data.get("display_type") == DashboardWidgetDisplayTypes.TEXT
+
         widget.title = data.get("title", widget.title)
         widget.description = data.get("description", widget.description)
         widget.thresholds = data.get("thresholds", widget.thresholds)
@@ -849,28 +1629,53 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
         widget.discover_widget_split = data.get(
             "discover_widget_split", widget.discover_widget_split
         )
-        widget.order = order
         widget.limit = data.get("limit", widget.limit)
-        widget.dataset_source = data.get("dataset_source", widget.dataset_source)
-        widget.detail = {"layout": data.get("layout", prev_layout)}
+        new_dataset_source = data.get("dataset_source", widget.dataset_source)
+        widget.dataset_source = new_dataset_source
+        widget.detail = {
+            "layout": data.get("layout", prev_layout),
+            "axis_range": data.get("axis_range", prev_axis_range),
+            "legend_type": data.get("legend_type", prev_legend_type),
+        }
 
-        if widget.widget_type not in [
+        # Text widgets don't have widget_type or dataset_source
+        if is_text_widget:
+            setattr(widget, "widget_type", None)
+            setattr(widget, "discover_widget_split", None)
+            widget.dataset_source = DatasetSourcesTypes.UNKNOWN.value
+        elif widget.widget_type == DashboardWidgetTypes.SPANS:
+            if new_dataset_source == DatasetSourcesTypes.USER.value:
+                widget.changed_reason = None
+        # we don't want to reset dataset source for spans widgets in case they are part of the migration
+        elif widget.widget_type not in [
             DashboardWidgetTypes.DISCOVER,
             DashboardWidgetTypes.TRANSACTION_LIKE,
             DashboardWidgetTypes.ERROR_EVENTS,
         ]:
             # Reset the discover split fields if the widget type is no longer
             # a discover/errors/transactions widget
-            widget.discover_widget_split = None
+            setattr(widget, "discover_widget_split", None)
             widget.dataset_source = DatasetSourcesTypes.UNKNOWN.value
+
+        if (
+            getattr(widget, "widget_type") is None
+            and widget.display_type != DashboardWidgetDisplayTypes.TEXT
+        ):
+            raise serializers.ValidationError(
+                {"widget_type": "`widgetType` is required for widgets that are not text widgets"}
+            )
 
         widget.save()
 
-        if "queries" in data:
+        if is_text_widget:
+            # Text widgets don't have queries - delete all if the previous widget had queries
+            DashboardWidgetQuery.objects.filter(widget=widget).delete()
+        elif "queries" in data:
             self.update_widget_queries(widget, data["queries"])
 
-    def update_widget_queries(self, widget, data):
+    def update_widget_queries(self, widget: DashboardWidget, data: list[dict[str, Any]]) -> None:
         query_ids = [query["id"] for query in data if "id" in query]
+        all_query_array: list[QueryArrayEntry] = []
         self.remove_missing_queries(widget.id, query_ids)
 
         existing = DashboardWidgetQuery.objects.filter(widget=widget, id__in=query_ids)
@@ -884,28 +1689,39 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
         for i, query_data in enumerate(data):
             query_id = query_data.get("id")
             if query_id and query_id in existing_map:
-                update_queries.append(
-                    self.update_widget_query(existing_map[query_id], query_data, next_order + i)
+                update_query = self.update_widget_query(
+                    existing_map[query_id], query_data, next_order + i
                 )
+                all_query_array.append({"query_obj": update_query, "query_data": query_data})
+                update_queries.append(update_query)
             elif not query_id:
-                new_queries.append(
-                    DashboardWidgetQuery(
-                        widget=widget,
-                        fields=query_data["fields"],
-                        aggregates=query_data.get("aggregates"),
-                        columns=query_data.get("columns"),
-                        field_aliases=query_data.get("field_aliases"),
-                        conditions=query_data["conditions"],
-                        name=query_data.get("name", ""),
-                        is_hidden=query_data.get("is_hidden", False),
-                        orderby=query_data.get("orderby", ""),
-                        order=next_order + i,
-                        selected_aggregate=query_data.get("selected_aggregate"),
-                    )
+                new_query = DashboardWidgetQuery(
+                    widget=widget,
+                    fields=query_data["fields"],
+                    aggregates=query_data.get("aggregates"),
+                    transformations=query_data.get("transformations"),
+                    columns=query_data.get("columns"),
+                    field_aliases=query_data.get("field_aliases"),
+                    conditions=query_data["conditions"],
+                    name=query_data.get("name", ""),
+                    is_hidden=query_data.get("is_hidden", False),
+                    orderby=query_data.get("orderby", ""),
+                    order=next_order + i,
+                    selected_aggregate=query_data.get("selected_aggregate"),
                 )
+                new_queries.append(new_query)
+                all_query_array.append({"query_obj": new_query, "query_data": query_data})
             else:
                 raise serializers.ValidationError("You cannot use a query not owned by this widget")
         DashboardWidgetQuery.objects.bulk_create(new_queries)
+
+        for query_entry in all_query_array:
+            if "linked_dashboards" in query_entry["query_data"]:
+                self._update_or_create_field_links(
+                    query_entry["query_obj"],
+                    query_entry["query_data"].get("linked_dashboards", []),
+                    widget,
+                )
 
         if widget.widget_type in [
             DashboardWidgetTypes.DISCOVER,
@@ -913,12 +1729,15 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
         ]:
             self._check_query_cardinality(new_queries + update_queries)
 
-    def update_widget_query(self, query, data, order):
+    def update_widget_query(
+        self, query: DashboardWidgetQuery, data: dict[str, Any], order: int
+    ) -> DashboardWidgetQuery:
         query.name = data.get("name", query.name)
         query.fields = data.get("fields", query.fields)
         query.conditions = data.get("conditions", query.conditions)
         query.orderby = data.get("orderby", query.orderby)
         query.aggregates = data.get("aggregates", query.aggregates)
+        query.transformations = data.get("transformations", query.transformations)
         query.columns = data.get("columns", query.columns)
         query.field_aliases = data.get("field_aliases", query.field_aliases)
         query.is_hidden = data.get("is_hidden", query.is_hidden)
@@ -928,30 +1747,58 @@ class DashboardDetailsSerializer(CamelSnakeSerializer[Dashboard]):
         query.save()
         return query
 
-    def remove_missing_queries(self, widget_id, keep_ids):
+    def remove_missing_queries(self, widget_id: int, keep_ids: list[int]) -> None:
         DashboardWidgetQuery.objects.filter(widget_id=widget_id).exclude(id__in=keep_ids).delete()
+
+    def validate_query_priority(self, query_priority: str) -> int:
+        priority = QueryPriorities.get_id_for_type_name(query_priority)
+        if priority is None:
+            return QueryPriorities.NORMAL
+        return priority
+
+
+class DashboardCreateWidgetSerializer(DashboardWidgetSerializer):
+    layout: BaseWidgetLayoutSerializer = DashboardCreateWidgetLayoutSerializer(
+        required=False, allow_null=True
+    )
+
+    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
+        data = super().validate(data)
+        layout = data.get("layout")
+        display_type = data.get("display_type")
+        if layout is None or display_type is None:
+            return data
+
+        height_error = get_widget_layout_height_error(display_type, layout)
+        if height_error is not None:
+            raise serializers.ValidationError({"layout": {"h": height_error}})
+
+        layout["minH"] = get_min_widget_height(display_type)
+        return data
 
 
 class DashboardSerializer(DashboardDetailsSerializer):
+    widgets = DashboardCreateWidgetSerializer(
+        many=True, required=False, help_text="A json list of widgets saved in this dashboard."
+    )
     title = serializers.CharField(
         required=True, max_length=255, help_text="The user defined title for this dashboard."
     )
-
-
-def schedule_update_project_configs(dashboard: Dashboard):
-    """
-    Schedule a task to update project configs for all projects of an organization when a dashboard is updated.
-    """
-    org = dashboard.organization
-
-    on_demand_metrics = features.has("organizations:on-demand-metrics-extraction", org)
-    dashboard_on_demand_metrics = features.has(
-        "organizations:on-demand-metrics-extraction-experimental", org
+    is_favorited = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text="Favorite the dashboard automatically for the request user",
     )
 
-    if not on_demand_metrics or not dashboard_on_demand_metrics:
-        return
 
-    schedule_invalidate_project_config(
-        trigger="dashboards:create-on-demand-metric", organization_id=org.id
+class DashboardStarredOrderSerializer(serializers.Serializer):
+    dashboard_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=True,
+        help_text="IDs of the requesting user's starred dashboards, in their new order.",
     )
+
+    def validate_dashboard_ids(self, dashboard_ids: list[int]) -> list[int]:
+        if len(dashboard_ids) != len(set(dashboard_ids)):
+            raise serializers.ValidationError("Single dashboard cannot take up multiple positions")
+        return dashboard_ids

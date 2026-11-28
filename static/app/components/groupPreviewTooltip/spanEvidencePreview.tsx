@@ -2,15 +2,13 @@ import {useEffect} from 'react';
 import styled from '@emotion/styled';
 
 import {SpanEvidenceKeyValueList} from 'sentry/components/events/interfaces/performance/spanEvidenceKeyValueList';
-import {GroupPreviewHovercard} from 'sentry/components/groupPreviewTooltip/groupPreviewHovercard';
-import {
-  useDelayedLoadingState,
-  usePreviewEvent,
-} from 'sentry/components/groupPreviewTooltip/utils';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {KeyValueTableCardPanel} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {EventTransaction} from 'sentry/types/event';
+
+import {GroupPreviewHovercard} from './groupPreviewHovercard';
+import {useDelayedLoadingState, usePreviewEvent} from './utils';
 
 type SpanEvidencePreviewProps = {
   children: React.ReactNode;
@@ -33,10 +31,7 @@ function SpanEvidencePreviewBody({
   onUnmount,
   query,
 }: SpanEvidencePreviewBodyProps) {
-  const {data, isPending, isError} = usePreviewEvent<EventTransaction>({
-    groupId,
-    query,
-  });
+  const {data, isPending, isError} = usePreviewEvent<EventTransaction>({groupId, query});
 
   useEffect(() => {
     if (isPending) {
@@ -51,7 +46,7 @@ function SpanEvidencePreviewBody({
   if (isPending) {
     return (
       <EmptyWrapper>
-        <LoadingIndicator hideMessage size={32} />
+        <LoadingIndicator size={32} />
       </EmptyWrapper>
     );
   }
@@ -62,9 +57,9 @@ function SpanEvidencePreviewBody({
 
   if (data) {
     return (
-      <SpanEvidencePreviewWrapper data-test-id="span-evidence-preview-body">
+      <PreviewBody data-test-id="span-evidence-preview-body">
         <SpanEvidenceKeyValueList event={data} />
-      </SpanEvidencePreviewWrapper>
+      </PreviewBody>
     );
   }
 
@@ -101,17 +96,21 @@ export function SpanEvidencePreview({
   );
 }
 
+const PreviewBody = styled('div')`
+  width: 700px;
+
+  > ${KeyValueTableCardPanel} {
+    border: none;
+    margin: 0;
+  }
+`;
+
 const EmptyWrapper = styled('div')`
-  color: ${p => p.theme.subText};
-  padding: ${space(1.5)};
-  font-size: ${p => p.theme.fontSizeMedium};
+  color: ${p => p.theme.tokens.content.secondary};
+  padding: ${p => p.theme.space.lg};
+  font-size: ${p => p.theme.font.size.md};
   display: flex;
   align-items: center;
   justify-content: center;
   min-height: 56px;
-`;
-
-const SpanEvidencePreviewWrapper = styled('div')`
-  width: 700px;
-  padding: ${space(1.5)} ${space(1.5)} 0 ${space(1.5)};
 `;

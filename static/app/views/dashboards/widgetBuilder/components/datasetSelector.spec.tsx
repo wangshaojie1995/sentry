@@ -1,48 +1,71 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import {useNavigate} from 'sentry/utils/useNavigate';
-import DatasetSelector from 'sentry/views/dashboards/widgetBuilder/components/datasetSelector';
+import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
 import {WidgetBuilderProvider} from 'sentry/views/dashboards/widgetBuilder/contexts/widgetBuilderContext';
 
-jest.mock('sentry/utils/useNavigate', () => ({
-  useNavigate: jest.fn(),
-}));
+import {WidgetBuilderDatasetSelector as DatasetSelector} from './datasetSelector';
 
-const mockUseNavigate = jest.mocked(useNavigate);
+describe('DatasetSelector', () => {
+  it('changes the dataset', async () => {
+    const {router} = render(
+      <WidgetBuilderProvider>
+        <DatasetSelector />
+      </WidgetBuilderProvider>
+    );
 
-describe('DatasetSelector', function () {
-  let router!: ReturnType<typeof RouterFixture>;
-  let organization!: ReturnType<typeof OrganizationFixture>;
-  beforeEach(function () {
-    router = RouterFixture();
-    organization = OrganizationFixture({});
+    await userEvent.click(await screen.findByRole('button', {name: 'Errors'}));
+
+    await userEvent.click(await screen.findByRole('option', {name: 'Issues'}));
+
+    await waitFor(() => {
+      expect(router.location.query).toEqual(expect.objectContaining({dataset: 'issue'}));
+    });
   });
 
-  it('changes the dataset', async function () {
-    const mockNavigate = jest.fn();
-    mockUseNavigate.mockReturnValue(mockNavigate);
+  it('does not restore a Trace Metrics table when the feature is disabled', async () => {
+    const {router} = render(<DatasetSelector />, {
+      organization: OrganizationFixture({features: ['tracemetrics-enabled']}),
+      additionalWrapper: WidgetBuilderProvider,
+      initialRouterConfig: {
+        location: {
+          pathname: '/organizations/org-slug/dashboard/1/',
+          query: {
+            dataset: WidgetType.TRACEMETRICS,
+            displayType: DisplayType.TABLE,
+            field: ['sum(value,alpha_metric,counter,none)'],
+          },
+        },
+      },
+    });
 
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Application Metrics'})
+    );
+    await userEvent.click(await screen.findByRole('option', {name: 'Errors'}));
+
+    await userEvent.click(await screen.findByRole('button', {name: 'Errors'}));
+    await userEvent.click(
+      await screen.findByRole('option', {name: 'Application Metrics'})
+    );
+
+    await waitFor(() => {
+      expect(router.location.query).toEqual(
+        expect.objectContaining({displayType: DisplayType.LINE})
+      );
+    });
+  });
+
+  it('does not show the transactions dataset', async () => {
     render(
       <WidgetBuilderProvider>
         <DatasetSelector />
-      </WidgetBuilderProvider>,
-      {
-        router,
-        organization,
-      }
+      </WidgetBuilderProvider>
     );
 
-    await userEvent.click(await screen.findByLabelText('Issues'));
-
-    expect(mockNavigate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ...router.location,
-        query: expect.objectContaining({dataset: 'issue'}),
-      }),
-      {replace: true}
-    );
+    await userEvent.click(await screen.findByRole('button', {name: 'Errors'}));
+    expect(await screen.findByRole('option', {name: 'Issues'})).toBeInTheDocument();
+    expect(screen.queryByRole('option', {name: 'Transactions'})).not.toBeInTheDocument();
   });
 });

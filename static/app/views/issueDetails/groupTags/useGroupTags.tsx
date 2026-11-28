@@ -1,11 +1,8 @@
-import {defined} from 'sentry/utils';
-import {
-  type ApiQueryKey,
-  useApiQuery,
-  type UseApiQueryOptions,
-} from 'sentry/utils/queryClient';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useHasStreamlinedUI} from 'sentry/views/issueDetails/utils';
+import {useQuery} from '@tanstack/react-query';
+
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 export interface GroupTag {
   key: string;
@@ -15,17 +12,13 @@ export interface GroupTag {
     firstSeen: string;
     lastSeen: string;
     name: string;
-    value: string;
+    // null for tags like user when Snuba stores them in their own column
+    value: string | null;
     /**
      * Provided for tags like `user` to help query on specific tags
      * Example: user -> `'user.id:\"1\"'`
      */
     query?: string;
-    /**
-     * Available if `readable` query param is true
-     * @deprecated - Use the frontend to get readable device names
-     */
-    readable?: string;
   }>;
   totalValues: number;
 }
@@ -38,58 +31,30 @@ interface FetchIssueTagsParameters {
   groupId: string | undefined;
   orgSlug: string;
   limit?: number;
-  /**
-   * Readable formats mobile device names
-   * TODO(scott): Can we do this in the frontend instead
-   */
-  readable?: boolean;
 }
 
-type GroupTagUseQueryOptions = Partial<UseApiQueryOptions<GroupTag[]>>;
-
-const makeGroupTagsQueryKey = ({
+const groupTagsOptions = ({
   groupId,
   orgSlug,
   environment,
-  readable,
   limit,
-}: FetchIssueTagsParameters): ApiQueryKey => [
-  `/organizations/${orgSlug}/issues/${groupId}/tags/`,
-  {query: {environment, readable, limit}},
-];
+}: FetchIssueTagsParameters) =>
+  apiOptions.as<GroupTag[]>()(
+    '/organizations/$organizationIdOrSlug/issues/$issueId/tags/',
+    {
+      path: {organizationIdOrSlug: orgSlug, issueId: groupId!},
+      query: {environment, limit},
+      staleTime: 30000,
+    }
+  );
 
 export function useGroupTags(
   parameters: Omit<FetchIssueTagsParameters, 'orgSlug'>,
-  {enabled = true, ...options}: GroupTagUseQueryOptions = {}
+  options: {enabled?: boolean} = {}
 ) {
   const organization = useOrganization();
-  return useApiQuery<GroupTag[]>(
-    makeGroupTagsQueryKey({
-      orgSlug: organization.slug,
-      ...parameters,
-    }),
-    {
-      staleTime: 30000,
-      enabled: defined(parameters.groupId) && enabled,
-      ...options,
-    }
-  );
-}
-
-/**
- * Primarily used for tag facets
- */
-export function useGroupTagsReadable(
-  parameters: Omit<FetchIssueTagsParameters, 'orgSlug' | 'limit' | 'readable'>,
-  options: GroupTagUseQueryOptions = {}
-) {
-  const hasStreamlinedUI = useHasStreamlinedUI();
-  return useGroupTags(
-    {
-      readable: true,
-      limit: hasStreamlinedUI ? 3 : 4,
-      ...parameters,
-    },
-    options
-  );
+  return useQuery({
+    ...groupTagsOptions({orgSlug: organization.slug, limit: 3, ...parameters}),
+    enabled: defined(parameters.groupId) && (options.enabled ?? true),
+  });
 }

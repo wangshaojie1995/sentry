@@ -5,16 +5,21 @@ import zoneinfo
 from collections.abc import Iterable, Mapping, MutableMapping
 from datetime import UTC, tzinfo
 from typing import Any
-from urllib.parse import urlencode
+
+import sentry_sdk
 
 from sentry import analytics, features
+from sentry.analytics.events.alert_sent import AlertSentEvent
 from sentry.db.models import Model
-from sentry.eventstore.models import GroupEvent
 from sentry.integrations.issue_alert_image_builder import IssueAlertImageBuilder
-from sentry.integrations.types import ExternalProviderEnum, ExternalProviders
+from sentry.integrations.types import (
+    ExternalProviderEnum,
+    ExternalProviders,
+    IntegrationProviderSlug,
+)
 from sentry.issues.grouptype import (
     GROUP_CATEGORIES_CUSTOM_EMAIL,
-    GroupCategory,
+    PERFORMANCE_ISSUE_CATEGORIES,
     PerformanceP95EndpointRegressionGroupType,
     ProfileFunctionRegressionType,
 )
@@ -28,19 +33,23 @@ from sentry.notifications.types import (
 from sentry.notifications.utils import (
     get_commits,
     get_generic_data,
-    get_group_settings_link,
-    get_integration_link,
     get_interface_list,
-    get_issue_replay_link,
     get_performance_issue_alert_subtitle,
     get_replay_id,
-    get_rules,
     get_transaction_data,
     has_alert_integration,
     has_integrations,
 )
+from sentry.notifications.utils.links import (
+    get_group_settings_link,
+    get_integration_link,
+    get_issue_replay_link,
+    get_rules,
+)
 from sentry.notifications.utils.participants import get_owner_reason, get_send_to
+from sentry.notifications.utils.rules import get_workflow_url
 from sentry.plugins.base.structs import Notification
+from sentry.services.eventstore.models import GroupEvent
 from sentry.types.actor import Actor
 from sentry.types.group import GroupSubStatus
 from sentry.users.services.user_option import user_option_service
@@ -58,6 +67,8 @@ def get_group_substatus_text(group: Group) -> str:
         return "Regressed issue"
     elif group.substatus == GroupSubStatus.ONGOING:
         return "Ongoing issue"
+    elif group.substatus == GroupSubStatus.ESCALATING:
+        return "Escalating issue"
     return "New Alert"
 
 
@@ -80,6 +91,7 @@ class AlertRuleNotification(ProjectNotification):
     ) -> None:
         event = notification.event
         group = event.group
+        assert group is not None
         project = group.project
         super().__init__(project, notification_uuid)
         self.group = group
@@ -89,16 +101,22 @@ class AlertRuleNotification(ProjectNotification):
         self.fallthrough_choice = fallthrough_choice
         self.rules = notification.rules
 
-        if event.group.issue_category in GROUP_CATEGORIES_CUSTOM_EMAIL:
+        is_profile_issue = (
+            isinstance(event, GroupEvent)
+            and event.occurrence is not None
+            and event.occurrence.evidence_data.get("template_name") == "profile"
+        ) or group.issue_type is ProfileFunctionRegressionType
+
+        if is_profile_issue:
             # profile issues use the generic template for now
-            if (
-                isinstance(event, GroupEvent)
-                and event.occurrence
-                and event.occurrence.evidence_data.get("template_name") == "profile"
-            ):
-                email_template_name = GENERIC_TEMPLATE_NAME
-            else:
-                email_template_name = event.group.issue_category.name.lower()
+            email_template_name = GENERIC_TEMPLATE_NAME
+        elif (
+            group.issue_category in PERFORMANCE_ISSUE_CATEGORIES
+            or group.issue_type is PerformanceP95EndpointRegressionGroupType
+        ):
+            email_template_name = "performance"
+        elif group.issue_category in GROUP_CATEGORIES_CUSTOM_EMAIL:
+            email_template_name = group.issue_category.name.lower()
         else:
             email_template_name = GENERIC_TEMPLATE_NAME
 
@@ -112,7 +130,6 @@ class AlertRuleNotification(ProjectNotification):
             event=self.event,
             notification_type_enum=self.notification_setting_type_enum,
             fallthrough_choice=self.fallthrough_choice,
-            rules=self.rules,
             notification_uuid=self.notification_uuid,
         )
 
@@ -127,11 +144,15 @@ class AlertRuleNotification(ProjectNotification):
         self, recipient: Actor, extra_context: Mapping[str, Any]
     ) -> MutableMapping[str, Any]:
         tz: tzinfo = UTC
+        clock_24_hours = False
         if recipient.is_user:
             user_options = user_option_service.get_many(
-                filter={"user_ids": [recipient.id], "keys": ["timezone"]}
+                filter={"user_ids": [recipient.id], "keys": ["timezone", "clock_24_hours"]}
             )
             user_tz = get_option_from_list(user_options, key="timezone", default="UTC")
+            clock_24_hours = bool(
+                get_option_from_list(user_options, key="clock_24_hours", default=False)
+            )
             try:
                 tz = zoneinfo.ZoneInfo(user_tz)
             except (ValueError, zoneinfo.ZoneInfoNotFoundError):
@@ -139,22 +160,17 @@ class AlertRuleNotification(ProjectNotification):
         return {
             **super().get_recipient_context(recipient, extra_context),
             "timezone": tz,
+            "clock_24_hours": clock_24_hours,
         }
 
     def get_image_url(self) -> str | None:
-        if features.has(
-            "organizations:email-performance-regression-image", self.group.organization
-        ):
-            image_builder = IssueAlertImageBuilder(
-                group=self.group, provider=ExternalProviderEnum.EMAIL
-            )
-            return image_builder.get_image_url()
-        return None
+        image_builder = IssueAlertImageBuilder(
+            group=self.group, provider=ExternalProviderEnum.EMAIL
+        )
+        return image_builder.get_image_url()
 
     def is_new_design(self) -> bool:
-        return features.has(
-            "organizations:email-performance-regression-image", self.group.organization
-        ) and self.group.issue_type in [
+        return self.group.issue_type in [
             PerformanceP95EndpointRegressionGroupType,
             ProfileFunctionRegressionType,
         ]
@@ -162,11 +178,10 @@ class AlertRuleNotification(ProjectNotification):
     def get_context(self) -> MutableMapping[str, Any]:
         environment = self.event.get_tag("environment")
         enhanced_privacy = self.organization.flags.enhanced_privacy
-        rule_details = get_rules(self.rules, self.organization, self.project)
+        rule_details = get_rules(self.rules, self.organization, self.project, self.group.type)
         sentry_query_params = self.get_sentry_query_params(ExternalProviders.EMAIL)
         for rule in rule_details:
-            rule.url = rule.url + sentry_query_params
-            rule.status_url = rule.url + sentry_query_params
+            rule.status_url = rule.status_url + sentry_query_params
 
         notification_reason = get_owner_reason(
             project=self.project,
@@ -196,7 +211,9 @@ class AlertRuleNotification(ProjectNotification):
             "enhanced_privacy": enhanced_privacy,
             "commits": get_commits(self.project, self.event),
             "environment": environment,
-            "slack_link": get_integration_link(self.organization, "slack", self.notification_uuid),
+            "slack_link": get_integration_link(
+                self.organization, IntegrationProviderSlug.SLACK.value, self.notification_uuid
+            ),
             "notification_reason": notification_reason,
             "notification_settings_link": absolute_uri(
                 f"/settings/account/notifications/alerts/{sentry_query_params}"
@@ -214,10 +231,7 @@ class AlertRuleNotification(ProjectNotification):
             context.update({"tags": self.event.tags, "interfaces": get_interface_list(self.event)})
 
         has_session_replay = features.has("organizations:session-replay", self.organization)
-        show_replay_link = features.has(
-            "organizations:session-replay-issue-emails", self.organization
-        )
-        if has_session_replay and show_replay_link and get_replay_id(self.event):
+        if has_session_replay and get_replay_id(self.event):
             context.update(
                 {
                     "issue_replays_url": get_issue_replay_link(self.group, sentry_query_params),
@@ -230,7 +244,8 @@ class AlertRuleNotification(ProjectNotification):
             else None
         )
 
-        if self.group.issue_category == GroupCategory.PERFORMANCE and template_name != "profile":
+        if self.group.issue_category in PERFORMANCE_ISSUE_CATEGORIES and template_name != "profile":
+            assert isinstance(self.event, GroupEvent)
             # This can't use data from the occurrence at the moment, so we'll keep fetching the event
             # and gathering span evidence.
 
@@ -252,18 +267,13 @@ class AlertRuleNotification(ProjectNotification):
                 },
             )
 
-        if len(self.rules) > 0:
-            context["snooze_alert"] = True
-            context["snooze_alert_url"] = (
-                f"/organizations/{self.organization.slug}/alerts/rules/{self.project.slug}/{self.rules[0].id}/details/{sentry_query_params}&{urlencode({'mute': '1'})}"
-            )
-
         if isinstance(self.event, GroupEvent) and self.event.occurrence:
             context["issue_title"] = self.event.occurrence.issue_title
             context["subtitle"] = self.event.occurrence.subtitle
             context["culprit"] = self.event.occurrence.culprit
 
         if self.group.issue_category not in GROUP_CATEGORIES_CUSTOM_EMAIL:
+            assert isinstance(self.event, GroupEvent)
             generic_issue_data_html = get_generic_data(self.event)
             if generic_issue_data_html:
                 context.update(
@@ -277,14 +287,15 @@ class AlertRuleNotification(ProjectNotification):
     def get_notification_title(
         self, provider: ExternalProviders, context: Mapping[str, Any] | None = None
     ) -> str:
-        from sentry.integrations.messaging.message_builder import build_rule_url
-
         title_str = "Alert triggered"
 
         if self.rules:
-            rule_url = build_rule_url(self.rules[0], self.group, self.project)
+            text = self.rules[0].label
+            workflow_url = get_workflow_url(self.rules[0], self.organization.slug)
             title_str += (
-                f" {self.format_url(text=self.rules[0].label, url=rule_url, provider=provider)}"
+                f" {self.format_url(text=text, url=workflow_url, provider=provider)}"
+                if workflow_url
+                else f" {text}"
             )
 
             if len(self.rules) > 1:
@@ -332,23 +343,29 @@ class AlertRuleNotification(ProjectNotification):
             notify(provider, self, participants, shared_context)
 
     def get_log_params(self, recipient: Actor) -> Mapping[str, Any]:
+        origin = self.rules[0] if self.rules else None
         return {
             "target_type": self.target_type,
             "target_identifier": self.target_identifier,
-            "alert_id": self.rules[0].id if self.rules else None,
+            "workflow_id": origin.workflow_id if origin else None,
+            "alert_id": origin.legacy_rule_id if origin else None,
             **super().get_log_params(recipient),
         }
 
     def record_notification_sent(self, recipient: Actor, provider: ExternalProviders) -> None:
         super().record_notification_sent(recipient, provider)
-        log_params = self.get_log_params(recipient)
-        analytics.record(
-            "alert.sent",
-            organization_id=self.organization.id,
-            project_id=self.project.id,
-            provider=provider.name,
-            alert_id=log_params["alert_id"] if log_params["alert_id"] else "",
-            alert_type="issue_alert",
-            external_id=str(recipient.id),
-            notification_uuid=self.notification_uuid,
-        )
+        origin = self.rules[0] if self.rules else None
+        try:
+            analytics.record(
+                AlertSentEvent(
+                    organization_id=self.organization.id,
+                    project_id=self.project.id,
+                    provider=provider.name,
+                    alert_id=origin.link_id if origin else "",
+                    alert_type="issue_alert",
+                    external_id=str(recipient.id),
+                    notification_uuid=self.notification_uuid,
+                )
+            )
+        except Exception as e:
+            sentry_sdk.capture_exception(e)

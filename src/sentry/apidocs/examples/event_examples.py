@@ -2,10 +2,15 @@ from datetime import datetime
 
 from drf_spectacular.utils import OpenApiExample
 
-from sentry.issues.endpoints.project_event_details import GroupEventDetailsResponse
+from sentry.api.serializers.models.event import (
+    EventSerializerResponse,
+    GroupEventDetailsResponse,
+    SimpleEventSerializerResponse,
+)
+from sentry.apidocs.formats import hex_id, numeric_id
 
-SIMPLE_EVENT = {
-    "eventID": "9fac2ceed9344f2bbfdd1fdacb0ed9b1",
+SIMPLE_EVENT: SimpleEventSerializerResponse = {
+    "eventID": hex_id("9fac2ceed9344f2bbfdd1fdacb0ed9b1"),
     "tags": [
         {"key": "browser", "value": "Chrome 60.0"},
         {"key": "device", "value": "Other"},
@@ -16,30 +21,33 @@ SIMPLE_EVENT = {
         {"key": "release", "value": "17642328ead24b51867165985996d04b29310337"},
         {"key": "server_name", "value": "web1.example.com"},
     ],
-    "dateCreated": "2020-09-11T17:46:36Z",
+    "dateCreated": datetime.fromisoformat("2020-09-11T17:46:36Z"),
     "user": None,
     "message": "",
     "title": "This is an example Python exception",
-    "id": "dfb1a2d057194e76a4186cc8a5271553",
+    "id": hex_id("dfb1a2d057194e76a4186cc8a5271553"),
     "platform": "python",
     "event.type": "error",
-    "groupID": "1889724436",
+    "groupID": numeric_id("1889724436"),
     "crashFile": None,
     "location": "example.py:123",
     "culprit": "/books/new/",
-    "projectID": "49271",
-    "metadata": None,
+    "projectID": numeric_id("49271"),
+    "metadata": {
+        "type": "ExampleException",
+        "value": "This is an example Python exception",
+    },
 }
 
 GROUP_EVENT: GroupEventDetailsResponse = {
-    "groupID": "1341191803",
-    "eventID": "9999aaaaca8b46d797c23c6077c6ff01",
+    "groupID": numeric_id("1341191803"),
+    "eventID": hex_id("9999aaaaca8b46d797c23c6077c6ff01"),
     "dist": None,
     "userReport": None,
     "previousEventID": None,
     "message": "",
     "title": "This is an example Python exception",
-    "id": "9999aaafcc8b46d797c23c6077c6ff01",
+    "id": hex_id("9999aaafcc8b46d797c23c6077c6ff01"),
     "size": 107762,
     "errors": [
         {
@@ -363,7 +371,7 @@ GROUP_EVENT: GroupEventDetailsResponse = {
             "url": None,
             "environment": "prod",
             "dateStarted": None,
-            "dateFinished": "2020-06-17T19:20:55.641748Z",
+            "dateFinished": datetime.fromisoformat("2020-06-17T19:20:55.641748Z"),
             "id": "6883490",
         },
         "deployCount": 1,
@@ -378,26 +386,10 @@ GROUP_EVENT: GroupEventDetailsResponse = {
                 "provider": {"id": "integrations:github", "name": "GitHub"},
                 "url": "https://github.com/getsentry/getsentry",
                 "id": "2",
-                "dateCreated": "2016-10-10T21:36:45.373994Z",
+                "dateCreated": datetime.fromisoformat("2016-10-10T21:36:45.373994Z"),
             },
-            "releases": [
-                {
-                    "dateReleased": datetime.fromisoformat("2020-06-23T13:26:18.427090Z"),
-                    "url": "https://freight.getsentry.net/deploys/getsentry/staging/2077/",
-                    "dateCreated": "2020-06-23T13:22:50.420265Z",
-                    "version": "f3783e5fe710758724f14267439fd46cc2bf5918",
-                    "shortVersion": "f3783e5fe710758724f14267439fd46cc2bf5918",
-                    "ref": "perf/source-maps-test",
-                },
-                {
-                    "dateReleased": datetime.fromisoformat("2020-06-17T19:21:02.186004Z"),
-                    "url": "https://freight.getsentry.net/deploys/getsentry/production/8868/",
-                    "dateCreated": datetime.fromisoformat("2020-06-17T18:45:31.042157Z"),
-                    "version": "b65bc521378269d3eaefdc964f8ef56621414943",
-                    "shortVersion": "b65bc521378269d3eaefdc964f8ef56621414943",
-                    "ref": "master",
-                },
-            ],
+            "pullRequest": None,
+            "suspectCommitType": "",
             "dateCreated": datetime.fromisoformat("2020-06-17T18:43:37Z"),
             "message": "feat(billing): Get a lot of money",
             "id": "b65bc521378269d3eaefdc964f8ef56621414943",
@@ -409,10 +401,188 @@ GROUP_EVENT: GroupEventDetailsResponse = {
     "culprit": "/books/new/",
     "groupingConfig": {"enhancements": "abc", "id": "2359823092345612392"},
     "occurrence": None,
-    "projectID": "5236886",
+    "projectID": numeric_id("5236886"),
     "resolvedWith": [],
     "sdkUpdates": [],
-    "userReport": None,
+}
+
+# Base event response shape returned by EventSerializer.serialize. Compared to
+# GROUP_EVENT (GroupEventDetailsResponse), this omits fields added by other serializers or for navigation
+EVENT_RESPONSE: EventSerializerResponse = {
+    "id": hex_id("9999aaafcc8b46d797c23c6077c6ff01"),
+    "groupID": numeric_id("1341191803"),
+    "eventID": hex_id("9999aaaaca8b46d797c23c6077c6ff01"),
+    "projectID": numeric_id("5236886"),
+    "message": "",
+    "title": "This is an example Python exception",
+    "location": "example.py:123",
+    "user": {
+        "username": None,
+        "name": "Hell Boy",
+        "ip_address": "192.168.1.1",
+        "email": "hell@boy.cat",
+        "data": {"isStaff": False},
+        "id": "550747",
+    },
+    "tags": [
+        {"value": "Chrome 83.0.4103", "key": "browser"},
+        {"value": "Chrome", "key": "browser.name"},
+        {"value": "prod", "key": "environment"},
+        {"value": "yes", "key": "handled"},
+        {"value": "error", "key": "level"},
+        {"value": "generic", "key": "mechanism"},
+    ],
+    "platform": "javascript",
+    "dateReceived": datetime.fromisoformat("2020-06-17T22:26:56.428721Z"),
+    "contexts": {
+        "browser": {"version": "83.0.4103", "type": "browser", "name": "Chrome"},
+        "os": {"version": "10", "type": "os", "name": "Windows"},
+        "trace": {
+            "span_id": "83db1ad17e67dfe7",
+            "type": "trace",
+            "trace_id": "da6caabcd90e45fdb81f6655824a5f88",
+            "op": "navigation",
+        },
+        "organization": {"type": "default", "id": "323938", "slug": "hellboy-meowmeow"},
+    },
+    "size": 107762,
+    "entries": [
+        {
+            "type": "exception",
+            "data": {
+                "values": [
+                    {
+                        "stacktrace": {
+                            "frames": [
+                                {
+                                    "function": "ignoreOnError",
+                                    "errors": None,
+                                    "colNo": 23,
+                                    "vars": None,
+                                    "package": None,
+                                    "absPath": "webpack:////usr/src/getsentry/src/sentry/node_modules/@sentry/browser/esm/helpers.js",
+                                    "inApp": False,
+                                    "lineNo": 71,
+                                    "module": "usr/src/getsentry/src/sentry/node_modules/@sentry/browser/esm/helpers",
+                                    "filename": "/usr/src/getsentry/src/sentry/node_modules/@sentry/browser/esm/helpers.js",
+                                    "platform": None,
+                                    "instructionAddr": None,
+                                    "context": [
+                                        [
+                                            70,
+                                            "            //       is expected behavior and NOT indicative of a bug with sentry.javascript.",
+                                        ],
+                                        [
+                                            71,
+                                            "            return fn.apply(this, wrappedArguments);",
+                                        ],
+                                        [72, "            // tslint:enable:no-unsafe-any"],
+                                    ],
+                                    "symbolAddr": None,
+                                    "trust": None,
+                                    "symbol": None,
+                                },
+                            ],
+                            "framesOmitted": None,
+                            "registers": None,
+                            "hasSystemFrames": True,
+                        },
+                        "module": None,
+                        "rawStacktrace": None,
+                        "mechanism": {"type": "generic", "handled": True},
+                        "threadId": None,
+                        "value": "GET /organizations/hellboy-meowmeow/users/ 403",
+                        "type": "ForbiddenError",
+                    }
+                ],
+                "excOmitted": None,
+                "hasSystemFrames": True,
+            },
+        },
+        {
+            "type": "breadcrumbs",
+            "data": {
+                "values": [
+                    {
+                        "category": "xhr",
+                        "level": "info",
+                        "event_id": None,
+                        "timestamp": "2020-06-17T22:26:55.619446Z",
+                        "data": {
+                            "url": "/api/0/internal/health/",
+                            "status_code": 200,
+                            "method": "GET",
+                        },
+                        "message": None,
+                        "type": "http",
+                    },
+                ]
+            },
+        },
+        {
+            "type": "request",
+            "data": {
+                "fragment": None,
+                "cookies": [],
+                "inferredContentType": None,
+                "env": None,
+                "headers": [
+                    [
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/83.0.4103.97 Safari/537.36",
+                    ]
+                ],
+                "url": "https://sentry.io/organizations/hellboy-meowmeow/issues/",
+                "query": [["project", "5236886"]],
+                "data": None,
+                "method": None,
+            },
+        },
+    ],
+    "dist": None,
+    "sdk": {"version": "5.17.0", "name": "sentry.javascript.browser"},
+    "context": {
+        "resp": {
+            "status": 403,
+            "responseJSON": {"detail": "You do not have permission to perform this action."},
+            "name": "ForbiddenError",
+            "statusText": "Forbidden",
+            "message": "GET /organizations/hellboy-meowmeow/users/ 403",
+        }
+    },
+    "packages": {},
+    "type": "error",
+    "metadata": {
+        "type": "ForbiddenError",
+        "value": "GET /organizations/hellboy-meowmeow/users/ 403",
+    },
+    "errors": [
+        {
+            "data": {
+                "column": 8,
+                "source": "https://s1.sentry-cdn.com/_static/bloopbloop/sentry/dist/app.js.map",
+                "row": 15,
+            },
+            "message": "Invalid location in sourcemap",
+            "type": "js_invalid_sourcemap_location",
+        }
+    ],
+    "occurrence": None,
+    "_meta": {
+        "user": None,
+        "context": None,
+        "entries": {},
+        "contexts": None,
+        "message": None,
+        "packages": None,
+        "tags": {},
+        "sdk": None,
+    },
+    "crashFile": None,
+    "culprit": "/books/new/",
+    "dateCreated": datetime.fromisoformat("2020-06-17T22:26:56.098086Z"),
+    "fingerprints": ["fbe908cc63d63ea9763fd84cb6bad177"],
+    "groupingConfig": {"enhancements": "abc", "id": "2359823092345612392"},
 }
 
 
@@ -437,6 +607,21 @@ class EventExamples:
         OpenApiExample(
             "Return an issue event",
             value=GROUP_EVENT,
+            response_only=True,
+            status_codes=["200"],
+        )
+    ]
+    GROUP_HASHES = [
+        OpenApiExample(
+            "Return an issue's hashes",
+            value=[
+                {
+                    "id": "53aa54ab27474eaab1fc1d0f7f86d2f1",
+                    "latestEvent": EVENT_RESPONSE,
+                    "mergedBySeer": True,
+                    "seerMatchDistance": 0.01,
+                }
+            ],
             response_only=True,
             status_codes=["200"],
         )

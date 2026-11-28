@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from django.conf import settings
 from django.db import models
-from django.db.models import Q, QuerySet
+from django.db.models import QuerySet
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -15,7 +15,7 @@ from sentry.db.models import (
     BoundedPositiveIntegerField,
     FlexibleForeignKey,
     Model,
-    region_silo_model,
+    cell_silo_model,
     sane_repr,
 )
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
@@ -159,16 +159,18 @@ class GroupHistoryManager(BaseManager["GroupHistory"]):
 
         project_list = Project.objects.get_for_team_ids(team_ids=[team.id])
         user_ids = list(team.member_set.values_list("user_id", flat=True))
-        assigned_groups = GroupAssignee.objects.filter(
-            Q(team=team) | Q(user_id__in=user_ids)
-        ).values_list("group_id", flat=True)
+        assigned_groups = (
+            GroupAssignee.objects.filter(team=team)
+            .union(GroupAssignee.objects.filter(user_id__in=user_ids))
+            .values_list("group_id", flat=True)
+        )
         return self.filter(
             project__in=project_list,
             group_id__in=assigned_groups,
         )
 
 
-@region_silo_model
+@cell_silo_model
 class GroupHistory(Model):
     """
     This model is used to track certain status changes for groups,
@@ -187,7 +189,9 @@ class GroupHistory(Model):
     project = FlexibleForeignKey("sentry.Project", db_constraint=False)
     release = FlexibleForeignKey("sentry.Release", null=True, db_constraint=False)
 
-    user_id = HybridCloudForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete="SET_NULL")
+    user_id = HybridCloudForeignKey[int | None, int | None](
+        settings.AUTH_USER_MODEL, null=True, on_delete="SET_NULL"
+    )
     team = FlexibleForeignKey("sentry.Team", null=True, on_delete=models.SET_NULL)
 
     status = BoundedPositiveIntegerField(
@@ -210,9 +214,6 @@ class GroupHistory(Model):
             (GroupHistoryStatus.ESCALATING, _("Escalating")),
         ),
     )
-    prev_history = FlexibleForeignKey(
-        "sentry.GroupHistory", null=True
-    )  # This field has no immediate use, but might be useful.
     prev_history_date = models.DateTimeField(
         null=True
     )  # This field is used to simplify query calculations.
@@ -223,7 +224,9 @@ class GroupHistory(Model):
         app_label = "sentry"
         indexes = (
             models.Index(fields=("project", "status", "release")),
-            models.Index(fields=("group", "status")),
+            # The (group, status) prefix serves existing lookups; date_added serves the
+            # latest-row-per-status lookups in auto-ongoing transitions.
+            models.Index(fields=("group", "status", "date_added")),
             models.Index(fields=("project", "date_added")),
         )
 
@@ -237,7 +240,7 @@ class GroupHistory(Model):
     @owner.setter
     def owner(self, actor: Actor | None) -> None:
         """Part of ActorOwned protocol"""
-        self.team_id = None
+        setattr(self, "team_id", None)
         self.user_id = None
         if actor and actor.is_user:
             self.user_id = actor.id
@@ -245,18 +248,24 @@ class GroupHistory(Model):
             self.team_id = actor.id
 
 
-def get_prev_history(group: Group, status: int) -> GroupHistory | None:
+def get_prev_history_date(group: Group, status: int) -> datetime.datetime | None:
     """
-    Finds the most recent row that is the inverse of this history row, if one exists.
+    Finds when the most recent row that is the inverse of this history row was added, if one exists.
     """
     previous_statuses = PREVIOUS_STATUSES.get(status)
     if not previous_statuses:
         return None
 
-    prev_histories = GroupHistory.objects.filter(
-        group=group, status__in=previous_statuses
-    ).order_by("-date_added")
-    return prev_histories.first()
+    # Look up the newest row per status so each lookup can use the (group, status, date_added)
+    # index. A single `status IN (...)` query reads and sorts every matching row.
+    newest_per_status = [
+        GroupHistory.objects.filter(group=group, status=previous_status)
+        .order_by("-date_added")
+        .values_list("date_added", flat=True)[:1]
+        for previous_status in set(previous_statuses)
+    ]
+    newest_dates = newest_per_status[0].union(*newest_per_status[1:], all=True)
+    return max(newest_dates, default=None)
 
 
 def record_group_history_from_activity_type(
@@ -292,7 +301,6 @@ def record_group_history(
     from sentry.users.models.user import User
     from sentry.users.services.user import RpcUser
 
-    prev_history = get_prev_history(group, status)
     user_id = None
     team_id = None
     if actor:
@@ -311,8 +319,7 @@ def record_group_history(
         user_id=user_id,
         team_id=team_id,
         status=status,
-        prev_history=prev_history,
-        prev_history_date=prev_history.date_added if prev_history else None,
+        prev_history_date=get_prev_history_date(group, status),
     )
 
 
@@ -325,10 +332,6 @@ def bulk_record_group_history(
     from sentry.models.team import Team
     from sentry.users.models.user import User
     from sentry.users.services.user import RpcUser
-
-    def get_prev_history_date(group: Group, status: int) -> datetime.datetime | None:
-        prev_history = get_prev_history(group, status)
-        return prev_history.date_added if prev_history else None
 
     user_id: int | None = None
     team_id: int | None = None
@@ -350,7 +353,6 @@ def bulk_record_group_history(
                 team_id=team_id,
                 user_id=user_id,
                 status=status,
-                prev_history=get_prev_history(group, status),
                 prev_history_date=get_prev_history_date(group, status),
             )
             for group in groups

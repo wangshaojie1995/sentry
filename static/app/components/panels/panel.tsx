@@ -1,29 +1,35 @@
-import {forwardRef} from 'react';
 import isPropValid from '@emotion/is-prop-valid';
 import styled from '@emotion/styled';
 
-import {space} from 'sentry/styles/space';
-import PanelProvider from 'sentry/utils/panelProvider';
+import {PanelProvider} from '@sentry/scraps/panelProvider';
 
 interface PanelProps extends React.HTMLAttributes<HTMLDivElement> {
   dashedBorder?: boolean;
   'data-test-id'?: string;
+  hideBorder?: boolean;
+  ref?: React.Ref<HTMLDivElement>;
 }
 
-const Panel = styled(
-  forwardRef<HTMLDivElement, PanelProps>(({children, ...props}, forwardedRef) => (
-    <div ref={forwardedRef} {...props}>
+export const Panel = styled(
+  ({children, ...props}: PanelProps) => (
+    <div {...props}>
       <PanelProvider>{children}</PanelProvider>
     </div>
-  )),
+  ),
   {shouldForwardProp: prop => typeof prop === 'string' && isPropValid(prop)}
 )`
-  background: ${p => (p.dashedBorder ? p.theme.backgroundSecondary : p.theme.background)};
-  border-radius: ${p => p.theme.panelBorderRadius};
+  background: ${p =>
+    p.dashedBorder
+      ? p.theme.tokens.background.secondary
+      : p.theme.tokens.background.primary};
+  border-radius: ${p => p.theme.radius.md};
   border: 1px
-    ${p => (p.dashedBorder ? 'dashed' + p.theme.gray300 : 'solid ' + p.theme.border)};
-  margin-bottom: ${space(2)};
+    ${p =>
+      p.hideBorder
+        ? 'transparent'
+        : p.dashedBorder
+          ? 'dashed' + p.theme.colors.gray400
+          : 'solid ' + p.theme.tokens.border.primary};
+  margin-bottom: ${p => p.theme.space.xl};
   position: relative;
 `;
-
-export default Panel;

@@ -1,10 +1,13 @@
+from __future__ import annotations
+
 import hmac
 import secrets
 from functools import cached_property
 from hashlib import sha256
-from typing import Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 from uuid import uuid4
 
+from django.contrib.postgres.fields.array import ArrayField
 from django.db import models
 from django.utils import timezone
 
@@ -13,11 +16,10 @@ from sentry.backup.sanitize import SanitizableField, Sanitizer
 from sentry.backup.scopes import RelocationScope
 from sentry.constants import ObjectStatus
 from sentry.db.models import (
-    ArrayField,
     BoundedPositiveIntegerField,
     FlexibleForeignKey,
     Model,
-    region_silo_model,
+    cell_silo_model,
     sane_repr,
 )
 from sentry.db.models.fields.bounded import BoundedBigIntegerField
@@ -25,6 +27,9 @@ from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignK
 from sentry.db.models.manager.base import BaseManager
 from sentry.sentry_apps.services.app import app_service
 from sentry.sentry_apps.services.app.model import RpcSentryApp
+
+if TYPE_CHECKING:
+    from sentry.models.project import Project
 
 SERVICE_HOOK_EVENTS = [
     "event.alert",
@@ -34,7 +39,7 @@ SERVICE_HOOK_EVENTS = [
 ]
 
 
-@region_silo_model
+@cell_silo_model
 class ServiceHookProject(Model):
     __relocation_scope__ = RelocationScope.Excluded
 
@@ -47,13 +52,13 @@ class ServiceHookProject(Model):
         unique_together = (("service_hook", "project_id"),)
 
 
-def generate_secret():
+def generate_secret() -> str:
     # the `secret` field on `ServiceHook` does not have a max_length so we can use the default length
     # of 64 characters. This is sufficiently secure and will update over time to sane defaults.
     return secrets.token_hex()
 
 
-@region_silo_model
+@cell_silo_model
 class ServiceHook(Model):
     __relocation_scope__ = RelocationScope.Global
 
@@ -68,7 +73,7 @@ class ServiceHook(Model):
     organization_id = BoundedBigIntegerField(db_index=True, null=True)
     url = models.URLField(max_length=512)
     secret = models.TextField(default=generate_secret)
-    events = ArrayField(of=models.TextField)
+    events = ArrayField(models.TextField(), default=list)
     status = BoundedPositiveIntegerField(
         default=0, choices=ObjectStatus.as_choices(), db_index=True
     )
@@ -84,7 +89,7 @@ class ServiceHook(Model):
     __repr__ = sane_repr("guid", "project_id")
 
     @property
-    def created_by_sentry_app(self):
+    def created_by_sentry_app(self) -> int | bool | None:
         return self.application_id and bool(self.sentry_app)
 
     @cached_property
@@ -94,23 +99,23 @@ class ServiceHook(Model):
         else:
             return app_service.get_by_application_id(application_id=self.application_id)
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
         if self.guid is None:
             self.guid = uuid4().hex
 
-    def __str__(self):
+    def __str__(self) -> str:
         return str(self.guid)
 
-    def build_signature(self, body):
+    def build_signature(self, body: str) -> str:
         return hmac.new(
             key=self.secret.encode("utf-8"), msg=body.encode("utf-8"), digestmod=sha256
         ).hexdigest()
 
-    def get_audit_log_data(self):
+    def get_audit_log_data(self) -> dict[str, str]:
         return {"url": self.url}
 
-    def add_project(self, project_or_project_id):
+    def add_project(self, project_or_project_id: Project | int) -> None:
         """
         Add a project to the service hook.
         """

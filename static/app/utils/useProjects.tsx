@@ -1,14 +1,15 @@
 import {useEffect, useRef, useState} from 'react';
-import uniqBy from 'lodash/uniqBy';
+import {useStore} from 'zustand';
 
 import type {Client} from 'sentry/api';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {AvatarProject, Project} from 'sentry/types/project';
-import parseLinkHeader from 'sentry/utils/parseLinkHeader';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+
+import {getApiUrl} from './api/getApiUrl';
+import type {RequestError} from './requestError/requestError';
+import {parseLinkHeader} from './parseLinkHeader';
+import {useApi} from './useApi';
+import {useOrganization} from './useOrganization';
 
 type ProjectPlaceholder = AvatarProject;
 
@@ -127,10 +128,12 @@ async function fetchProjects(
 
   let hasMore: null | boolean = false;
   let nextCursor: null | string = null;
-  const [data, , resp] = await api.requestPromise(`/organizations/${orgId}/projects/`, {
-    includeAllArgs: true,
-    query,
-  });
+  const [data, , resp] = await api.requestPromise(
+    getApiUrl('/organizations/$organizationIdOrSlug/projects/', {
+      path: {organizationIdOrSlug: orgId},
+    }),
+    {includeAllArgs: true, query}
+  );
 
   const pageLinks = resp?.getResponseHeader('Link');
   if (pageLinks) {
@@ -152,13 +155,13 @@ async function fetchProjects(
  * NOTE: Currently ALL projects are always loaded, but this hook is designed
  * for future-compat in a world where we do _not_ load all projects.
  */
-function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
+export function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
   const api = useApi();
 
   const organization = useOrganization({allowNull: true});
-  const store = useLegacyStore(ProjectsStore);
+  const store = useStore(ProjectsStore);
 
-  const orgId = propOrgId ?? organization?.slug ?? organization?.slug;
+  const orgId = propOrgId ?? organization?.slug;
 
   const storeSlugs = new Set(store.projects.map(t => t.slug));
   const slugsToLoad = slugs?.filter(slug => !storeSlugs.has(slug)) ?? [];
@@ -204,9 +207,8 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
         limit,
       });
 
-      // Note the order of uniqBy: we prioritize project data recently fetched over previously cached data
-      const fetchedProjects = uniqBy([...results, ...store.projects], ({slug}) => slug);
-      ProjectsStore.loadInitialData(fetchedProjects);
+      // Freshly fetched projects replace any cached copies
+      ProjectsStore.mergeProjects(results);
 
       setState(prev => ({
         ...prev,
@@ -222,7 +224,7 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
         ...prev,
         fetching: false,
         initiallyLoaded: !store.loading,
-        fetchError: err,
+        fetchError: err as RequestError,
       }));
     }
   }
@@ -252,11 +254,11 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
         cursor,
       });
 
-      const fetchedProjects = uniqBy([...store.projects, ...results], ({slug}) => slug);
-
-      // Only update the store if we have more items
-      if (fetchedProjects.length > store.projects.length) {
-        ProjectsStore.loadInitialData(fetchedProjects);
+      // Only add projects the store doesn't have yet
+      const knownIds = new Set(ProjectsStore.getState().projects.map(({id}) => id));
+      const newProjects = results.filter((project: Project) => !knownIds.has(project.id));
+      if (newProjects.length > 0) {
+        ProjectsStore.mergeProjects(newProjects);
       }
 
       setState(prev => ({
@@ -269,13 +271,14 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
     } catch (err) {
       console.error(err); // eslint-disable-line no-console
 
-      setState(prev => ({...prev, fetching: false, fetchError: err}));
+      setState(prev => ({...prev, fetching: false, fetchError: err as RequestError}));
     }
   }
 
   useEffect(() => {
     // Load specified team slugs
     if (shouldLoadSlugs) {
+      // eslint-disable-next-line react-you-might-not-need-an-effect/no-derived-state
       loadProjectsBySlug();
       return;
     }
@@ -294,6 +297,7 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
       return;
     }
 
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-derived-state
     setState(prev => ({...prev, initiallyLoaded: storeLoaded}));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store.loading]);
@@ -319,5 +323,3 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
 
   return result;
 }
-
-export default useProjects;

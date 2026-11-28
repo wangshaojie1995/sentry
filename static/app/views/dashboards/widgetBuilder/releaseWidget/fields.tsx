@@ -1,6 +1,7 @@
 import invert from 'lodash/invert';
 
-import type {SelectValue} from 'sentry/types/core';
+import type {SelectValue} from '@sentry/scraps/select';
+
 import {SessionStatus} from 'sentry/types/organization';
 import type {
   SessionAggregationColumn,
@@ -8,7 +9,7 @@ import type {
   SessionsOperation,
 } from 'sentry/types/sessions';
 import {SessionField} from 'sentry/types/sessions';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import type {FieldValue} from 'sentry/views/discover/table/types';
 import {FieldValueKind} from 'sentry/views/discover/table/types';
 
@@ -31,10 +32,19 @@ enum SessionMetric {
   USER_CRASHED = 'session.crashed_user',
   SESSION_ERRORED = 'session.errored',
   USER_ERRORED = 'session.errored_user',
+  SESSION_UNHANDLED = 'session.unhandled',
+  USER_UNHANDLED = 'session.unhandled_user',
+  SESSION_UNHEALTHY = 'session.unhealthy',
+  SESSION_ABNORMAL_RATE = 'session.abnormal_rate',
+  USER_ABNORMAL_RATE = 'session.abnormal_user_rate',
+  SESSION_ERRORED_RATE = 'session.errored_rate',
+  USER_ERRORED_RATE = 'session.errored_user_rate',
+  SESSION_UNHANDLED_RATE = 'session.unhandled_rate',
+  USER_UNHANDLED_RATE = 'session.unhandled_user_rate',
 }
 
 export const DERIVED_STATUS_METRICS_PATTERN =
-  /count_(abnormal|errored|crashed|healthy)\((user|session)\)/;
+  /count_(abnormal|errored|crashed|unhandled|healthy)\((user|session)\)/;
 
 export enum DerivedStatusFields {
   HEALTHY_SESSIONS = 'count_healthy(session)',
@@ -45,6 +55,8 @@ export enum DerivedStatusFields {
   CRASHED_USERS = 'count_crashed(user)',
   ERRORED_SESSIONS = 'count_errored(session)',
   ERRORED_USERS = 'count_errored(user)',
+  UNHANDLED_SESSIONS = 'count_unhandled(session)',
+  UNHANDLED_USERS = 'count_unhandled(user)',
 }
 
 export const FIELD_TO_METRICS_EXPRESSION = {
@@ -58,13 +70,21 @@ export const FIELD_TO_METRICS_EXPRESSION = {
   'count_crashed(user)': SessionMetric.USER_CRASHED,
   'count_errored(session)': SessionMetric.SESSION_ERRORED,
   'count_errored(user)': SessionMetric.USER_ERRORED,
+  'count_unhandled(session)': SessionMetric.SESSION_UNHANDLED,
+  'count_unhandled(user)': SessionMetric.USER_UNHANDLED,
   'count_unique(user)': `count_unique(${SessionMetric.USER})`,
   'sum(session)': SessionMetric.SESSION_COUNT,
   'crash_free_rate(session)': SessionMetric.SESSION_CRASH_FREE_RATE,
   'crash_free_rate(user)': SessionMetric.USER_CRASH_FREE_RATE,
   'crash_rate(session)': SessionMetric.SESSION_CRASH_RATE,
   'crash_rate(user)': SessionMetric.USER_CRASH_RATE,
-  project: 'project_id',
+  'unhealthy_rate(session)': SessionMetric.SESSION_UNHEALTHY,
+  'abnormal_rate(session)': SessionMetric.SESSION_ABNORMAL_RATE,
+  'abnormal_rate(user)': SessionMetric.USER_ABNORMAL_RATE,
+  'errored_rate(session)': SessionMetric.SESSION_ERRORED_RATE,
+  'errored_rate(user)': SessionMetric.USER_ERRORED_RATE,
+  'unhandled_rate(session)': SessionMetric.SESSION_UNHANDLED_RATE,
+  'unhandled_rate(user)': SessionMetric.USER_UNHANDLED_RATE,
 };
 
 export const METRICS_EXPRESSION_TO_FIELD = invert(FIELD_TO_METRICS_EXPRESSION);
@@ -89,9 +109,14 @@ export const SESSIONS_FIELDS: Readonly<Partial<Record<SessionField, SessionsMeta
       'count_healthy',
       'count_abnormal',
       'count_crashed',
+      'count_unhandled',
       'count_errored',
       'anr_rate',
       'foreground_anr_rate',
+      'unhealthy_rate',
+      'abnormal_rate',
+      'errored_rate',
+      'unhandled_rate',
     ],
     type: 'integer',
   },
@@ -104,7 +129,11 @@ export const SESSIONS_FIELDS: Readonly<Partial<Record<SessionField, SessionsMeta
       'count_healthy',
       'count_abnormal',
       'count_crashed',
+      'count_unhandled',
       'count_errored',
+      'abnormal_rate',
+      'errored_rate',
+      'unhandled_rate',
     ],
     type: 'string',
   },
@@ -118,14 +147,8 @@ export const SESSIONS_FIELDS: Readonly<Partial<Record<SessionField, SessionsMeta
 export const SESSIONS_OPERATIONS: Readonly<
   Record<SessionsOperation, SessionAggregationColumn>
 > = {
-  anr_rate: {
-    outputType: 'percentage',
-    parameters: [],
-  },
-  foreground_anr_rate: {
-    outputType: 'percentage',
-    parameters: [],
-  },
+  anr_rate: {outputType: 'percentage', parameters: []},
+  foreground_anr_rate: {outputType: 'percentage', parameters: []},
   sum: {
     outputType: 'integer',
     parameters: [
@@ -192,6 +215,17 @@ export const SESSIONS_OPERATIONS: Readonly<
       },
     ],
   },
+  count_unhandled: {
+    outputType: 'integer',
+    parameters: [
+      {
+        kind: 'column',
+        columnTypes: ['integer', 'string'],
+        defaultValue: SessionField.SESSION,
+        required: true,
+      },
+    ],
+  },
   crash_rate: {
     outputType: 'percentage',
     parameters: [
@@ -204,6 +238,50 @@ export const SESSIONS_OPERATIONS: Readonly<
     ],
   },
   crash_free_rate: {
+    outputType: 'percentage',
+    parameters: [
+      {
+        kind: 'column',
+        columnTypes: ['integer', 'string'],
+        defaultValue: SessionField.SESSION,
+        required: true,
+      },
+    ],
+  },
+  unhealthy_rate: {
+    outputType: 'percentage',
+    parameters: [
+      {
+        kind: 'column',
+        columnTypes: ['integer'], // Hack to prevent the user (string) column from being selected, since it's not supported
+        defaultValue: SessionField.SESSION,
+        required: true,
+      },
+    ],
+  },
+  abnormal_rate: {
+    outputType: 'percentage',
+    parameters: [
+      {
+        kind: 'column',
+        columnTypes: ['integer', 'string'],
+        defaultValue: SessionField.SESSION,
+        required: true,
+      },
+    ],
+  },
+  errored_rate: {
+    outputType: 'percentage',
+    parameters: [
+      {
+        kind: 'column',
+        columnTypes: ['integer', 'string'],
+        defaultValue: SessionField.SESSION,
+        required: true,
+      },
+    ],
+  },
+  unhandled_rate: {
     outputType: 'percentage',
     parameters: [
       {
@@ -238,10 +316,7 @@ export function generateReleaseWidgetFieldOptions(
         label: field.name,
         value: {
           kind: FieldValueKind.METRICS,
-          meta: {
-            name: field.name,
-            dataType: field.type,
-          },
+          meta: {name: field.name, dataType: field.type},
         },
       };
     });
@@ -251,7 +326,7 @@ export function generateReleaseWidgetFieldOptions(
     .sort((a, b) => a.localeCompare(b))
     .forEach(operation => {
       fieldOptions[`function:${operation}`] = {
-        label: `${operation}(${'\u2026'})`,
+        label: `${operation}(\u2026)`,
         value: {
           kind: FieldValueKind.FUNCTION,
           meta: {
@@ -269,10 +344,7 @@ export function generateReleaseWidgetFieldOptions(
       .forEach(tag => {
         fieldOptions[`field:${tag}`] = {
           label: tag,
-          value: {
-            kind: FieldValueKind.FIELD,
-            meta: {name: tag, dataType: 'string'},
-          },
+          value: {kind: FieldValueKind.FIELD, meta: {name: tag, dataType: 'string'}},
         };
       });
   }

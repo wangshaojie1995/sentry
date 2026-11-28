@@ -1,6 +1,7 @@
-import type {LegendComponentOption} from 'echarts';
-
 import type {Series} from 'sentry/types/echarts';
+import {HOUR, MINUTE, SECOND} from 'sentry/utils/formatters';
+
+import {categorizeDuration} from './categorizeDuration';
 import {
   axisLabelFormatter,
   axisLabelFormatterUsingAggregateOutputType,
@@ -8,11 +9,8 @@ import {
   getDurationUnit,
   tooltipFormatter,
   tooltipFormatterUsingAggregateOutputType,
-} from 'sentry/utils/discover/charts';
-import {aggregateOutputType} from 'sentry/utils/discover/fields';
-import {HOUR, MINUTE, SECOND} from 'sentry/utils/formatters';
-
-import {categorizeDuration} from './categorizeDuration';
+} from './charts';
+import {aggregateOutputType, DurationUnit, SizeUnit} from './fields';
 
 describe('tooltipFormatter()', () => {
   it('formats values', () => {
@@ -50,6 +48,36 @@ describe('tooltipFormatterUsingAggregateOutputType()', () => {
         scenario[2]
       );
     }
+  });
+
+  it('formats size with base 10 when unit is a decimal byte unit', () => {
+    expect(
+      tooltipFormatterUsingAggregateOutputType(50 * 1000 * 1000, 'size', SizeUnit.BYTE)
+    ).toBe('50 MB');
+    expect(tooltipFormatterUsingAggregateOutputType(1000, 'size', SizeUnit.BYTE)).toBe(
+      '1 kB'
+    );
+  });
+
+  it.each([
+    [5, 'duration', DurationUnit.DAY, '5.00d'],
+    [2, 'duration', DurationUnit.HOUR, '2.00hr'],
+    [30, 'duration', DurationUnit.SECOND, '30.00s'],
+    [500, 'duration', DurationUnit.MILLISECOND, '500.00ms'],
+    [5, 'size', SizeUnit.KIBIBYTE, '5.0 KiB'],
+    [2, 'size', SizeUnit.MEGABYTE, '2 MB'],
+  ])(
+    'converts raw value=%d with type=%s and unit=%s to %s',
+    (value, type, unit, expected) => {
+      expect(tooltipFormatterUsingAggregateOutputType(value, type, unit)).toBe(expected);
+    }
+  );
+
+  it('defaults to milliseconds when no duration unit is provided', () => {
+    // Without a unit, 500 should be treated as 500ms
+    expect(tooltipFormatterUsingAggregateOutputType(500, 'duration')).toBe('500.00ms');
+    // 86400000ms = 1 day
+    expect(tooltipFormatterUsingAggregateOutputType(86400000, 'duration')).toBe('1.00d');
   });
 });
 
@@ -120,6 +148,64 @@ describe('axisLabelFormatterUsingAggregateOutputType()', () => {
         axisLabelFormatterUsingAggregateOutputType(scenario[1], scenario[0])
       ).toEqual(scenario[2]);
     }
+  });
+
+  it('formats size with base 10 when unit is a decimal byte unit', () => {
+    expect(
+      axisLabelFormatterUsingAggregateOutputType(
+        50 * 1000 * 1000,
+        'size',
+        false,
+        undefined,
+        undefined,
+        0,
+        SizeUnit.BYTE
+      )
+    ).toBe('50 MB');
+    expect(
+      axisLabelFormatterUsingAggregateOutputType(
+        1000,
+        'size',
+        false,
+        undefined,
+        undefined,
+        0,
+        SizeUnit.BYTE
+      )
+    ).toBe('1 kB');
+  });
+
+  it.each([
+    [5, DurationUnit.DAY, '5d'],
+    [2, DurationUnit.HOUR, '2hr'],
+    [90, DurationUnit.SECOND, '2min'],
+  ])('converts %d value with %s unit to %s', (value, unit, expected) => {
+    expect(
+      axisLabelFormatterUsingAggregateOutputType(
+        value,
+        'duration',
+        true,
+        undefined,
+        undefined,
+        0,
+        unit
+      )
+    ).toBe(expected);
+  });
+
+  it('converts size values using the data unit passed via sizeUnit', () => {
+    // value=5 with unit=kibibyte → 5 * 1024 = 5120 bytes → "5 KiB"
+    expect(
+      axisLabelFormatterUsingAggregateOutputType(
+        5,
+        'size',
+        false,
+        undefined,
+        undefined,
+        0,
+        SizeUnit.KIBIBYTE
+      )
+    ).toBe('5 KiB');
   });
 });
 
@@ -204,44 +290,10 @@ describe('findRangeOfMultiSeries()', () => {
           {name: 3, value: 1950},
         ],
       },
-      {
-        seriesName: 'p95()',
-        data: [],
-      },
-      {
-        seriesName: 'p50()',
-        data: [],
-      },
+      {seriesName: 'p95()', data: []},
+      {seriesName: 'p50()', data: []},
     ];
     expect(findRangeOfMultiSeries(noDataSeries)).toStrictEqual({max: 2300, min: 1900});
-  });
-
-  it('should not find range if no items selected', () => {
-    const legend: LegendComponentOption = {
-      selected: {'p100()': false, 'p95()': false, 'p50()': false},
-    };
-    expect(findRangeOfMultiSeries(series, legend)).toBeUndefined();
-  });
-
-  it('should ignore p100 series if not selected', () => {
-    const legend: LegendComponentOption = {
-      selected: {'p100()': false},
-    };
-    expect(findRangeOfMultiSeries(series, legend)).toStrictEqual({max: 300, min: 50});
-  });
-
-  it('should ignore p50 series if not selected', () => {
-    const legend: LegendComponentOption = {
-      selected: {'p50()': false},
-    };
-    expect(findRangeOfMultiSeries(series, legend)).toStrictEqual({max: 2300, min: 280});
-  });
-
-  it('should display p100 value if selected and in legend object', () => {
-    const legend: LegendComponentOption = {
-      selected: {'p100()': true},
-    };
-    expect(findRangeOfMultiSeries(series, legend)).toStrictEqual({max: 2300, min: 50});
   });
 });
 

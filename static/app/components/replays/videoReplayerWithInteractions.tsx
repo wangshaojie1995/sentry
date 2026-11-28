@@ -1,9 +1,10 @@
 import type {Theme} from '@emotion/react';
-import {Replayer} from '@sentry-internal/rrweb';
+import {Replayer} from '@sentry/rrweb';
 
-import type {VideoReplayerConfig} from 'sentry/components/replays/videoReplayer';
-import {VideoReplayer} from 'sentry/components/replays/videoReplayer';
 import type {ClipWindow, RecordingFrame, VideoEvent} from 'sentry/utils/replays/types';
+
+import type {VideoReplayerConfig} from './videoReplayer';
+import {VideoReplayer, DEFAULT_MAX_VIDEO_ELEMENTS} from './videoReplayer';
 
 interface VideoReplayerWithInteractionsOptions {
   durationMs: number;
@@ -43,10 +44,7 @@ export class VideoReplayerWithInteractions {
     theme,
     speed,
   }: VideoReplayerWithInteractionsOptions) {
-    this.config = {
-      skipInactive: false,
-      speed,
-    };
+    this.config = {skipInactive: false, speed};
 
     this.videoReplayer = new VideoReplayer(videoEvents, {
       videoApiPrefix,
@@ -58,26 +56,25 @@ export class VideoReplayerWithInteractions {
       clipWindow,
       durationMs,
       config: this.config,
+      maxVideoElements: DEFAULT_MAX_VIDEO_ELEMENTS,
     });
 
     this.replayer = new Replayer(eventsWithSnapshots, {
       root,
       blockClass: 'sentry-block',
+      showWarning: false,
       mouseTail: {
         duration: 0.75 * 1000,
         lineCap: 'round',
         lineWidth: 2,
-        strokeStyle: theme.purple200,
+        strokeStyle: theme.tokens.border.accent.moderate,
       },
       plugins: [],
       skipInactive: false,
       speed: this.config.speed,
     });
 
-    this.setConfig({
-      skipInactive: false,
-      speed,
-    });
+    this.setConfig({skipInactive: false, speed});
   }
 
   public destroy() {

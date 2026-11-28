@@ -1,4 +1,5 @@
-import {Tooltip} from 'sentry/components/tooltip';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {tct} from 'sentry/locale';
 import {HTTP_RESPONSE_STATUS_CODES} from 'sentry/views/insights/http/data/definitions';
 
@@ -13,11 +14,7 @@ export function ResponseStatusCodeCell({code}: Props) {
   return (
     <Tooltip
       disabled={!code}
-      isHoverable
-      title={tct('Status Code [code] “[explanation]”', {
-        code,
-        explanation,
-      })}
+      title={tct('Status Code [code] “[explanation]”', {code, explanation})}
     >
       {code}
     </Tooltip>

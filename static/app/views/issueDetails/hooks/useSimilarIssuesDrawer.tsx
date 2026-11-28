@@ -1,0 +1,49 @@
+import {useCallback} from 'react';
+
+import {useDrawer} from '@sentry/scraps/drawer';
+
+import {t} from 'sentry/locale';
+import type {Group} from 'sentry/types/group';
+import type {Project} from 'sentry/types/project';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SimilarIssuesDrawer} from 'sentry/views/issueDetails/groupSimilarIssues/similarIssuesDrawer';
+
+export function useSimilarIssuesDrawer({
+  getReturnPath,
+  group,
+  project,
+}: {
+  getReturnPath: () => string;
+  group: Group;
+  project: Project;
+}) {
+  const {openDrawer} = useDrawer();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const organization = useOrganization();
+
+  const openSimilarIssuesDrawer = useCallback(() => {
+    trackAnalytics('issue_details.similar_issues.drawer_opened', {
+      organization,
+      group_id: group.id,
+      project_id: project.id,
+    });
+    openDrawer(() => <SimilarIssuesDrawer group={group} />, {
+      drawerKey: 'similar-issues-drawer',
+      ariaLabel: t('Similar Issues'),
+      shouldCloseOnInteractOutside: () => false,
+      onClose: () => {
+        // Remove drawer state from URL
+        navigate(
+          {pathname: getReturnPath(), query: {...location.query, cursor: undefined}},
+          {replace: true, preventScrollReset: true}
+        );
+      },
+    });
+  }, [openDrawer, group, project, getReturnPath, navigate, location.query, organization]);
+
+  return {openSimilarIssuesDrawer};
+}

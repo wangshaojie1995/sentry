@@ -8,8 +8,8 @@ import type {
 
 import {transformEventsResponseToSeries} from './transformEventsResponseToSeries';
 
-describe('transformEventsResponseToSeries', function () {
-  it('converts a single series response to an array', function () {
+describe('transformEventsResponseToSeries', () => {
+  it('converts a single series response to an array', () => {
     const rawData: EventsStats = {
       data: [
         [1737731713, [{count: 17}]],
@@ -26,21 +26,15 @@ describe('transformEventsResponseToSeries', function () {
     expect(transformEventsResponseToSeries(rawData, widgetQuery)).toEqual([
       {
         data: [
-          {
-            name: 1737731713000,
-            value: 17,
-          },
-          {
-            name: 1737731773000,
-            value: 23,
-          },
+          {name: 1737731713000, value: 17},
+          {name: 1737731773000, value: 23},
         ],
         seriesName: 'count()',
       },
     ]);
   });
 
-  it('converts a multi series response to an array', function () {
+  it('converts a multi series response to an array', () => {
     const rawData: MultiSeriesEventsStats = {
       'count()': {
         data: [
@@ -52,7 +46,7 @@ describe('transformEventsResponseToSeries', function () {
       'avg(transaction.duration)': {
         data: [
           [1737731713, [{count: 12.4}]],
-          [1737731773, [{count: 17.7}, {count: 1.0}]],
+          [1737731773, [{count: 17.7}, {count: 1}]],
         ],
         order: 0,
       },
@@ -67,34 +61,22 @@ describe('transformEventsResponseToSeries', function () {
     expect(transformEventsResponseToSeries(rawData, widgetQuery)).toEqual([
       {
         data: [
-          {
-            name: 1737731713000,
-            value: 12.4,
-          },
-          {
-            name: 1737731773000,
-            value: 18.7,
-          },
+          {name: 1737731713000, value: 12.4},
+          {name: 1737731773000, value: 18.7},
         ],
         seriesName: 'avg(transaction.duration)',
       },
       {
         data: [
-          {
-            name: 1737731713000,
-            value: 17,
-          },
-          {
-            name: 1737731773000,
-            value: 22,
-          },
+          {name: 1737731713000, value: 17},
+          {name: 1737731773000, value: 22},
         ],
         seriesName: 'count()',
       },
     ]);
   });
 
-  it('converts a grouped series response to an array', function () {
+  it('converts a grouped series response to an array', () => {
     const rawData: GroupedMultiSeriesEventsStats = {
       prod: {
         'count()': {
@@ -121,7 +103,7 @@ describe('transformEventsResponseToSeries', function () {
         'avg(transaction.duration)': {
           data: [
             [1737731713, [{count: 12.4}]],
-            [1737731773, [{count: 17.7}, {count: 1.0}]],
+            [1737731773, [{count: 17.7}, {count: 1}]],
           ],
         },
         order: 0,
@@ -137,53 +119,29 @@ describe('transformEventsResponseToSeries', function () {
     expect(transformEventsResponseToSeries(rawData, widgetQuery)).toEqual([
       {
         data: [
-          {
-            name: 1737731713000,
-            value: 17,
-          },
-          {
-            name: 1737731773000,
-            value: 22,
-          },
+          {name: 1737731713000, value: 17},
+          {name: 1737731773000, value: 22},
         ],
         seriesName: 'dev : count()',
       },
       {
         data: [
-          {
-            name: 1737731713000,
-            value: 12.4,
-          },
-          {
-            name: 1737731773000,
-            value: 18.7,
-          },
+          {name: 1737731713000, value: 12.4},
+          {name: 1737731773000, value: 18.7},
         ],
         seriesName: 'dev : avg(transaction.duration)',
       },
       {
         data: [
-          {
-            name: 1737731713000,
-            value: 170,
-          },
-          {
-            name: 1737731773000,
-            value: 220,
-          },
+          {name: 1737731713000, value: 170},
+          {name: 1737731773000, value: 220},
         ],
         seriesName: 'prod : count()',
       },
       {
         data: [
-          {
-            name: 1737731713000,
-            value: 124,
-          },
-          {
-            name: 1737731773000,
-            value: 187,
-          },
+          {name: 1737731713000, value: 124},
+          {name: 1737731773000, value: 187},
         ],
         seriesName: 'prod : avg(transaction.duration)',
       },

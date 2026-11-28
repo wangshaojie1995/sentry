@@ -10,11 +10,13 @@ import {
   within,
 } from 'sentry-test/reactTestingLibrary';
 
-import {makeCloseButton} from 'sentry/components/globalModal/components';
-import TagStore from 'sentry/stores/tagStore';
+import {makeCloseButton} from '@sentry/scraps/modal';
+
+import {TagStore} from 'sentry/stores/tagStore';
 import type {QueryFieldValue} from 'sentry/utils/discover/fields';
 import {DiscoverDatasets} from 'sentry/utils/discover/types';
-import ColumnEditModal from 'sentry/views/discover/table/columnEditModal';
+
+import {ColumnEditModal} from './columnEditModal';
 
 const stubEl = styled((p: any) => p.children);
 
@@ -43,8 +45,7 @@ function mountModal(
       measurementKeys={null}
       customMeasurements={customMeasurements}
       dataset={dataset}
-    />,
-    {router: initialData.router}
+    />
   );
 }
 
@@ -87,7 +88,7 @@ const selectByLabel = async (
   await userEvent.click(opt!);
 };
 
-describe('Discover -> ColumnEditModal', function () {
+describe('Discover -> ColumnEditModal', () => {
   beforeEach(() => {
     TagStore.reset();
     TagStore.loadTagsSuccess([
@@ -96,52 +97,20 @@ describe('Discover -> ColumnEditModal', function () {
       {name: 'user', key: 'user'},
     ]);
   });
-  const initialData = initializeOrg({
-    organization: {
-      features: ['performance-view', 'dashboards-mep'],
-    },
-  });
+  const initialData = initializeOrg({organization: {}});
   const columns: QueryFieldValue[] = [
-    {
-      kind: 'field',
-      field: 'event.type',
-    },
-    {
-      kind: 'field',
-      field: 'browser.name',
-    },
-    {
-      kind: 'function',
-      function: ['count', 'id', '', ''],
-    },
-    {
-      kind: 'function',
-      function: ['count_unique', 'title', '', ''],
-    },
-    {
-      kind: 'function',
-      function: ['p95', '', '', ''],
-    },
-    {
-      kind: 'field',
-      field: 'issue.id',
-    },
-    {
-      kind: 'function',
-      function: ['count_unique', 'issue.id', '', ''],
-    },
+    {kind: 'field', field: 'event.type'},
+    {kind: 'field', field: 'browser.name'},
+    {kind: 'function', function: ['count', 'id', '', '']},
+    {kind: 'function', function: ['count_unique', 'title', '', '']},
+    {kind: 'function', function: ['p95', '', '', '']},
+    {kind: 'field', field: 'issue.id'},
+    {kind: 'function', function: ['count_unique', 'issue.id', '', '']},
   ];
 
-  describe('basic rendering', function () {
-    it('renders fields and basic controls, async delete and grab buttons', async function () {
-      mountModal(
-        {
-          columns,
-          onApply: jest.fn(),
-          customMeasurements: {},
-        },
-        initialData
-      );
+  describe('basic rendering', () => {
+    it('renders fields and basic controls, async delete and grab buttons', async () => {
+      mountModal({columns, onApply: jest.fn(), customMeasurements: {}}, initialData);
       // Should have fields equal to the columns.
       expect((await findAllQueryFieldNthCell(0)).map(el => el!.textContent)).toEqual([
         'event.type',
@@ -164,8 +133,8 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('rendering unknown fields', function () {
-    it('renders unknown fields in field and field parameter controls', async function () {
+  describe('rendering unknown fields', () => {
+    it('renders unknown fields in field and field parameter controls', async () => {
       mountModal(
         {
           columns: [
@@ -192,7 +161,7 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('rendering tags that overlap fields & functions', function () {
+  describe('rendering tags that overlap fields & functions', () => {
     beforeEach(() => {
       TagStore.reset();
       TagStore.loadTagsSuccess([
@@ -201,7 +170,7 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('selects tag expressions that overlap fields', async function () {
+    it('selects tag expressions that overlap fields', async () => {
       mountModal(
         {
           columns: [
@@ -220,7 +189,7 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('selects tag expressions that overlap functions', async function () {
+    it('selects tag expressions that overlap functions', async () => {
       mountModal(
         {
           columns: [
@@ -240,8 +209,8 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('rendering functions', function () {
-    it('renders three columns when needed', async function () {
+  describe('rendering functions', () => {
+    it('renders three columns when needed', async () => {
       mountModal(
         {
           columns: [
@@ -279,24 +248,15 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('function & column selection', function () {
+  describe('function & column selection', () => {
     let onApply!: jest.Mock;
-    beforeEach(function () {
+    beforeEach(() => {
       onApply = jest.fn();
     });
 
-    it('restricts column choices', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
-      await selectByLabel('avg(…)', {
-        at: 0,
-      });
+    it('restricts column choices', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
+      await selectByLabel('avg(…)', {at: 0});
 
       await openMenu(0, 1);
 
@@ -306,33 +266,16 @@ describe('Discover -> ColumnEditModal', function () {
       expect(menuOptionsText).not.toContain('title');
     });
 
-    it('shows no options for parameterless functions', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
+    it('shows no options for parameterless functions', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
       await selectByLabel('last_seen()', {name: 'field', at: 0, control: true});
 
       expect(screen.getByTestId('blankSpace')).toBeInTheDocument();
     });
 
-    it('shows additional inputs for multi-parameter functions', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
-      await selectByLabel('percentile(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+    it('shows additional inputs for multi-parameter functions', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
+      await selectByLabel('percentile(\u2026)', {name: 'field', at: 0});
 
       expect(screen.getAllByTestId('label')[0]).toHaveTextContent('percentile(…)');
       expect(
@@ -340,19 +283,9 @@ describe('Discover -> ColumnEditModal', function () {
       ).toBeInTheDocument();
     });
 
-    it('handles scalar field parameters', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
-      await selectByLabel('apdex(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+    it('handles scalar field parameters', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
+      await selectByLabel('apdex(\u2026)', {name: 'field', at: 0});
 
       expect(screen.getAllByRole('textbox')[1]).toHaveValue('300');
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -364,41 +297,18 @@ describe('Discover -> ColumnEditModal', function () {
       });
     });
 
-    it('handles parameter overrides', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
-      await selectByLabel('apdex(…)', {
-        name: 'field',
-        at: 0,
-      });
+    it('handles parameter overrides', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
+      await selectByLabel('apdex(…)', {name: 'field', at: 0});
 
       expect(screen.getAllByRole('textbox')[1]).toHaveValue('300');
     });
 
-    it('clears unused parameters', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
+    it('clears unused parameters', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
       // Choose percentile, then apdex which has fewer parameters and different types.
-      await selectByLabel('percentile(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
-      await selectByLabel('apdex(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('percentile(\u2026)', {name: 'field', at: 0});
+      await selectByLabel('apdex(\u2026)', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -408,24 +318,11 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('clears all unused parameters', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
+    it('clears all unused parameters', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
       // Choose percentile, then failure_rate which has no parameters.
-      await selectByLabel('percentile(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
-      await selectByLabel('failure_rate()', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('percentile(\u2026)', {name: 'field', at: 0});
+      await selectByLabel('failure_rate()', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -435,25 +332,12 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('clears all unused parameters with count_if to two parameter function', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
+    it('clears all unused parameters with count_if to two parameter function', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
       // Choose percentile, then failure_rate which has no parameters.
-      await selectByLabel('count_if(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_if(\u2026)', {name: 'field', at: 0});
       await selectByLabel('user', {name: 'parameter', at: 0});
-      await selectByLabel('count_miserable(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_miserable(\u2026)', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -462,25 +346,12 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('clears all unused parameters with count_if to one parameter function', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
+    it('clears all unused parameters with count_if to one parameter function', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
       // Choose percentile, then failure_rate which has no parameters.
-      await selectByLabel('count_if(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_if(\u2026)', {name: 'field', at: 0});
       await selectByLabel('user', {name: 'parameter', at: 0});
-      await selectByLabel('count_unique(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_unique(\u2026)', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -489,24 +360,11 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('clears all unused parameters with count_if to parameterless function', async function () {
-      mountModal(
-        {
-          columns: [columns[0]!],
-          onApply,
-          customMeasurements: {},
-        },
-        initialData
-      );
+    it('clears all unused parameters with count_if to parameterless function', async () => {
+      mountModal({columns: [columns[0]!], onApply, customMeasurements: {}}, initialData);
       // Choose percentile, then failure_rate which has no parameters.
-      await selectByLabel('count_if(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
-      await selectByLabel('count()', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_if(\u2026)', {name: 'field', at: 0});
+      await selectByLabel('count()', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -515,18 +373,9 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('updates equation errors when they change', async function () {
+    it('updates equation errors when they change', async () => {
       mountModal(
-        {
-          columns: [
-            {
-              kind: 'equation',
-              field: '1 / 0',
-            },
-          ],
-          onApply,
-          customMeasurements: {},
-        },
+        {columns: [{kind: 'equation', field: '1 / 0'}], onApply, customMeasurements: {}},
         initialData
       );
 
@@ -546,7 +395,7 @@ describe('Discover -> ColumnEditModal', function () {
       expect(await screen.findByText('Maximum operators exceeded')).toBeInTheDocument();
     });
 
-    it('resets required field to previous value if cleared', async function () {
+    it('resets required field to previous value if cleared', async () => {
       const initialColumnVal = '0.6';
       mountModal(
         {
@@ -583,15 +432,10 @@ describe('Discover -> ColumnEditModal', function () {
       ]);
     });
 
-    it('chooses the correct default parameters for the errors dataset', async function () {
+    it('chooses the correct default parameters for the errors dataset', async () => {
       mountModal(
         {
-          columns: [
-            {
-              kind: 'function',
-              function: ['count', '', undefined, undefined],
-            },
-          ],
+          columns: [{kind: 'function', function: ['count', '', undefined, undefined]}],
           onApply,
           customMeasurements: {},
           dataset: DiscoverDatasets.ERRORS,
@@ -608,15 +452,10 @@ describe('Discover -> ColumnEditModal', function () {
       expect(screen.getByDisplayValue('error')).toBeInTheDocument();
     });
 
-    it('chooses the correct default count_if parameters for the transactions dataset', async function () {
+    it('chooses the correct default count_if parameters for the transactions dataset', async () => {
       mountModal(
         {
-          columns: [
-            {
-              kind: 'function',
-              function: ['count', '', undefined, undefined],
-            },
-          ],
+          columns: [{kind: 'function', function: ['count', '', undefined, undefined]}],
           onApply,
           customMeasurements: {},
           dataset: DiscoverDatasets.TRANSACTIONS,
@@ -634,37 +473,25 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('equation automatic update', function () {
+  describe('equation automatic update', () => {
     let onApply!: jest.Mock;
-    beforeEach(function () {
+    beforeEach(() => {
       onApply = jest.fn();
     });
-    it('update simple equation columns when they change', async function () {
+    it('update simple equation columns when they change', async () => {
       mountModal(
         {
           columns: [
-            {
-              kind: 'function',
-              function: ['count_unique', 'user', undefined, undefined],
-            },
-            {
-              kind: 'function',
-              function: ['p95', '', undefined, undefined],
-            },
-            {
-              kind: 'equation',
-              field: '(p95() / count_unique(user)  ) *   100',
-            },
+            {kind: 'function', function: ['count_unique', 'user', undefined, undefined]},
+            {kind: 'function', function: ['p95', '', undefined, undefined]},
+            {kind: 'equation', field: '(p95() / count_unique(user)  ) *   100'},
           ],
           onApply,
           customMeasurements: {},
         },
         initialData
       );
-      await selectByLabel('count_if(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_if(\u2026)', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -674,14 +501,51 @@ describe('Discover -> ColumnEditModal', function () {
         {kind: 'equation', field: '(p95() / count_if(user,equals,300)  ) *   100'},
       ]);
     });
-    it('update equation with repeated columns when they change', async function () {
+    it('updates equations with quoted function arguments when function values change', async () => {
       mountModal(
         {
           columns: [
             {
               kind: 'function',
-              function: ['count_unique', 'user', undefined, undefined],
+              function: ['count_if', 'transaction.duration', 'equals', 'foo bar'],
             },
+            {kind: 'function', function: ['count', '', undefined, undefined]},
+            {
+              kind: 'equation',
+              field: 'count_if(transaction.duration,equals,"foo bar") / count()',
+            },
+          ],
+          onApply,
+          customMeasurements: {},
+        },
+        initialData
+      );
+
+      const countIfValueInput = await screen.findByDisplayValue('foo bar');
+      fireEvent.change(countIfValueInput, {target: {value: 'bar baz'}});
+      fireEvent.blur(countIfValueInput);
+
+      expect(await screen.findByDisplayValue('bar baz')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
+      expect(onApply).toHaveBeenCalledWith([
+        {
+          kind: 'function',
+          function: ['count_if', 'transaction.duration', 'equals', 'bar baz'],
+        },
+        {kind: 'function', function: ['count', '', undefined, undefined]},
+        {
+          kind: 'equation',
+          field: 'count_if(transaction.duration,equals,"bar baz") / count()',
+        },
+      ]);
+    });
+
+    it('update equation with repeated columns when they change', async () => {
+      mountModal(
+        {
+          columns: [
+            {kind: 'function', function: ['count_unique', 'user', undefined, undefined]},
             {
               kind: 'equation',
               field:
@@ -693,10 +557,7 @@ describe('Discover -> ColumnEditModal', function () {
         },
         initialData
       );
-      await selectByLabel('count()', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count()', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -705,32 +566,20 @@ describe('Discover -> ColumnEditModal', function () {
         {kind: 'equation', field: 'count() +  (count() - count()) * 5'},
       ]);
     });
-    it('handles equations with duplicate fields', async function () {
+    it('handles equations with duplicate fields', async () => {
       mountModal(
         {
           columns: [
-            {
-              kind: 'field',
-              field: 'spans.db',
-            },
-            {
-              kind: 'field',
-              field: 'spans.db',
-            },
-            {
-              kind: 'equation',
-              field: 'spans.db - spans.db',
-            },
+            {kind: 'field', field: 'spans.db'},
+            {kind: 'field', field: 'spans.db'},
+            {kind: 'equation', field: 'spans.db - spans.db'},
           ],
           onApply,
           customMeasurements: {},
         },
         initialData
       );
-      await selectByLabel('count()', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count()', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -741,32 +590,20 @@ describe('Discover -> ColumnEditModal', function () {
         {kind: 'equation', field: 'spans.db - spans.db'},
       ]);
     });
-    it('handles equations with duplicate functions', async function () {
+    it('handles equations with duplicate functions', async () => {
       mountModal(
         {
           columns: [
-            {
-              kind: 'function',
-              function: ['count', '', undefined, undefined],
-            },
-            {
-              kind: 'function',
-              function: ['count', '', undefined, undefined],
-            },
-            {
-              kind: 'equation',
-              field: 'count() - count()',
-            },
+            {kind: 'function', function: ['count', '', undefined, undefined]},
+            {kind: 'function', function: ['count', '', undefined, undefined]},
+            {kind: 'equation', field: 'count() - count()'},
           ],
           onApply,
           customMeasurements: {},
         },
         initialData
       );
-      await selectByLabel('count_unique(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_unique(\u2026)', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -776,18 +613,12 @@ describe('Discover -> ColumnEditModal', function () {
         {kind: 'equation', field: 'count() - count()'},
       ]);
     });
-    it('handles incomplete equations', async function () {
+    it('handles incomplete equations', async () => {
       mountModal(
         {
           columns: [
-            {
-              kind: 'function',
-              function: ['count', '', undefined, undefined],
-            },
-            {
-              kind: 'equation',
-              field: 'count() - count() arst count() ',
-            },
+            {kind: 'function', function: ['count', '', undefined, undefined]},
+            {kind: 'equation', field: 'count() - count() arst count() '},
           ],
           onApply,
           customMeasurements: {},
@@ -795,10 +626,7 @@ describe('Discover -> ColumnEditModal', function () {
         initialData
       );
       expect(await screen.findByTestId('arithmeticErrorWarning')).toBeInTheDocument();
-      await selectByLabel('count_unique(\u2026)', {
-        name: 'field',
-        at: 0,
-      });
+      await selectByLabel('count_unique(\u2026)', {name: 'field', at: 0});
 
       // Apply the changes so we can see the new columns.
       await userEvent.click(screen.getByRole('button', {name: 'Apply'}));
@@ -813,14 +641,10 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('adding rows', function () {
-    it('allows rows to be added, async but only up to 20', async function () {
+  describe('adding rows', () => {
+    it('allows rows to be added, async but only up to 20', async () => {
       mountModal(
-        {
-          columns: [columns[0]!],
-          onApply: jest.fn(),
-          customMeasurements: {},
-        },
+        {columns: [columns[0]!], onApply: jest.fn(), customMeasurements: {}},
         initialData
       );
       expect(await screen.findByTestId('queryField')).toBeInTheDocument();
@@ -830,18 +654,17 @@ describe('Discover -> ColumnEditModal', function () {
         expect(await screen.findAllByTestId('queryField')).toHaveLength(i);
       }
 
-      expect(screen.getByRole('button', {name: 'Add a Column'})).toBeDisabled();
+      expect(screen.getByRole('button', {name: 'Add a Column'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
     });
   });
 
-  describe('removing rows', function () {
-    it('allows rows to be removed, async but not the last one', async function () {
+  describe('removing rows', () => {
+    it('allows rows to be removed, async but not the last one', async () => {
       mountModal(
-        {
-          columns: [columns[0]!, columns[1]!],
-          onApply: jest.fn(),
-          customMeasurements: {},
-        },
+        {columns: [columns[0]!, columns[1]!], onApply: jest.fn(), customMeasurements: {}},
         initialData
       );
 
@@ -857,17 +680,10 @@ describe('Discover -> ColumnEditModal', function () {
         screen.queryByRole('button', {name: 'Drag to reorder'})
       ).not.toBeInTheDocument();
     });
-    it('does not count equations towards the count of rows', async function () {
+    it('does not count equations towards the count of rows', async () => {
       mountModal(
         {
-          columns: [
-            columns[0]!,
-            columns[1]!,
-            {
-              kind: 'equation',
-              field: '5 + 5',
-            },
-          ],
+          columns: [columns[0]!, columns[1]!, {kind: 'equation', field: '5 + 5'}],
           onApply: jest.fn(),
           customMeasurements: {},
         },
@@ -881,17 +697,10 @@ describe('Discover -> ColumnEditModal', function () {
       expect(screen.getByRole('button', {name: 'Remove column'})).toBeInTheDocument();
       expect(screen.queryAllByRole('button', {name: 'Drag to reorder'})).toHaveLength(2);
     });
-    it('handles equations being deleted', async function () {
+    it('handles equations being deleted', async () => {
       mountModal(
         {
-          columns: [
-            {
-              kind: 'equation',
-              field: '1 / 0',
-            },
-            columns[0]!,
-            columns[1]!,
-          ],
+          columns: [{kind: 'equation', field: '1 / 0'}, columns[0]!, columns[1]!],
           onApply: jest.fn(),
           customMeasurements: {},
         },
@@ -908,15 +717,11 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('apply action', function () {
+  describe('apply action', () => {
     const onApply = jest.fn();
-    it('reflects added and removed columns', async function () {
+    it('reflects added and removed columns', async () => {
       mountModal(
-        {
-          columns: [columns[0]!, columns[1]!],
-          onApply,
-          customMeasurements: {},
-        },
+        {columns: [columns[0]!, columns[1]!], onApply, customMeasurements: {}},
         initialData
       );
       expect(await screen.findAllByTestId('queryField')).toHaveLength(2);
@@ -935,8 +740,8 @@ describe('Discover -> ColumnEditModal', function () {
     });
   });
 
-  describe('custom performance metrics', function () {
-    it('allows selecting custom performance metrics in dropdown', async function () {
+  describe('custom performance metrics', () => {
+    it('allows selecting custom performance metrics in dropdown', async () => {
       render(
         <ColumnEditModal
           CloseButton={makeCloseButton(() => {})}
@@ -945,8 +750,8 @@ describe('Discover -> ColumnEditModal', function () {
           Body={stubEl()}
           organization={initialData.organization}
           columns={[columns[0]!]}
-          onApply={() => undefined}
-          closeModal={() => undefined}
+          onApply={() => {}}
+          closeModal={() => {}}
           measurementKeys={[]}
           customMeasurements={{
             'measurements.custom.kibibyte': {

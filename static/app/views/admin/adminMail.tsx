@@ -1,10 +1,15 @@
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {Button} from 'sentry/components/button';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {Fragment} from 'react';
+import {useQuery} from '@tanstack/react-query';
+
+import {Button} from '@sentry/scraps/button';
+import {toast} from '@sentry/scraps/toast';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useApi} from 'sentry/utils/useApi';
+import {BreadcrumbTitle} from 'sentry/views/settings/components/settingsBreadcrumb/breadcrumbTitle';
 
 type Data = {
   mailFrom: string;
@@ -19,9 +24,18 @@ type Data = {
 };
 
 export default function AdminMail() {
-  const {data, isPending, isError, refetch} = useApiQuery<Data>(['/internal/mail/'], {
-    staleTime: 0,
-  });
+  return (
+    <Fragment>
+      <BreadcrumbTitle title={t('Mail')} />
+      <AdminMailContent />
+    </Fragment>
+  );
+}
+
+function AdminMailContent() {
+  const {data, isPending, isError, refetch} = useQuery(
+    apiOptions.as<Data>()('/internal/mail/', {staleTime: 0})
+  );
   const api = useApi({persistInFlight: true});
 
   if (isPending) {
@@ -47,11 +61,12 @@ export default function AdminMail() {
   const sendTestEmail = async () => {
     try {
       await api.requestPromise('/internal/mail/', {method: 'POST'});
-      addSuccessMessage(t('A test email has been sent to %s', testMailEmail));
-    } catch (error) {
-      addErrorMessage(
-        error.responseJSON
-          ? error.responseJSON.error
+      toast.success(t('A test email has been sent to %s', testMailEmail));
+    } catch (error: any) {
+      const message: unknown = error.responseJSON?.error;
+      toast.error(
+        typeof message === 'string'
+          ? message
           : t('Unable to send test email. Check your server logs')
       );
     }

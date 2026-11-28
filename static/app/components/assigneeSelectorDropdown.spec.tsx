@@ -3,26 +3,25 @@ import {ProjectFixture} from 'sentry-fixture/project';
 import {TeamFixture} from 'sentry-fixture/team';
 import {UserFixture} from 'sentry-fixture/user';
 
-import {act, render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import {assignToActor, clearAssignment} from 'sentry/actionCreators/group';
 import {openInviteMembersModal} from 'sentry/actionCreators/modal';
-import AssigneeSelectorDropdown, {
-  type AssignableEntity,
-} from 'sentry/components/assigneeSelectorDropdown';
-import ConfigStore from 'sentry/stores/configStore';
-import GroupStore from 'sentry/stores/groupStore';
-import MemberListStore from 'sentry/stores/memberListStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import TeamStore from 'sentry/stores/teamStore';
+import {Client} from 'sentry/api';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {GroupStore} from 'sentry/stores/groupStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 import type {Group} from 'sentry/types/group';
 import type {Team} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import type {User} from 'sentry/types/user';
 
-jest.mock('sentry/actionCreators/modal', () => ({
-  openInviteMembersModal: jest.fn(),
-}));
+import {
+  AssigneeSelectorDropdown,
+  type AssignableEntity,
+} from './assigneeSelectorDropdown';
+
+jest.mock('sentry/actionCreators/modal', () => ({openInviteMembersModal: jest.fn()}));
 
 describe('AssigneeSelectorDropdown', () => {
   let USER_1: User;
@@ -37,70 +36,29 @@ describe('AssigneeSelectorDropdown', () => {
   let GROUP_3: Group;
 
   beforeEach(() => {
-    USER_1 = UserFixture({
-      id: '1',
-      name: 'Apple Bees',
-      email: 'applebees@example.com',
-    });
-    USER_2 = UserFixture({
-      id: '2',
-      name: 'Cert Depo',
-      email: 'cd@example.com',
-    });
-    USER_3 = UserFixture({
-      id: '3',
-      name: 'Epic Fail',
-      email: 'epicf@example.com',
-    });
-    USER_4 = UserFixture({
-      id: '4',
-      name: 'Git Hub',
-      email: 'github@example.com',
-    });
+    USER_1 = UserFixture({id: '1', name: 'Apple Bees', email: 'applebees@example.com'});
+    USER_2 = UserFixture({id: '2', name: 'Cert Depo', email: 'cd@example.com'});
+    USER_3 = UserFixture({id: '3', name: 'Epic Fail', email: 'epicf@example.com'});
+    USER_4 = UserFixture({id: '4', name: 'Git Hub', email: 'github@example.com'});
 
-    TEAM_1 = TeamFixture({
-      id: '3',
-      name: 'COOL TEAM',
-      slug: 'cool-team',
-    });
+    TEAM_1 = TeamFixture({id: '3', name: 'COOL TEAM', slug: 'cool-team'});
 
-    TEAM_2 = TeamFixture({
-      id: '4',
-      name: 'LAME TEAM',
-      slug: 'lame-team',
-    });
+    TEAM_2 = TeamFixture({id: '4', name: 'LAME TEAM', slug: 'lame-team'});
 
-    PROJECT_1 = ProjectFixture({
-      teams: [TEAM_1, TEAM_2],
-    });
+    PROJECT_1 = ProjectFixture({teams: [TEAM_1, TEAM_2]});
 
-    GROUP_1 = GroupFixture({
-      id: '1337',
-      project: PROJECT_1,
-    });
+    GROUP_1 = GroupFixture({id: '1337', project: PROJECT_1});
 
     GROUP_2 = GroupFixture({
       id: '1338',
       project: PROJECT_1,
-      owners: [
-        {
-          type: 'suspectCommit',
-          owner: `user:${USER_1.id}`,
-          date_added: '',
-        },
-      ],
+      owners: [{type: 'suspectCommit', owner: `user:${USER_1.id}`, date_added: ''}],
     });
 
     GROUP_3 = GroupFixture({
       id: '1339',
       project: PROJECT_1,
-      owners: [
-        {
-          type: 'suspectCommit',
-          owner: `user:${USER_4.id}`,
-          date_added: '',
-        },
-      ],
+      owners: [{type: 'suspectCommit', owner: `user:${USER_4.id}`, date_added: ''}],
     });
 
     TeamStore.reset();
@@ -108,12 +66,15 @@ describe('AssigneeSelectorDropdown', () => {
     GroupStore.reset();
     GroupStore.loadInitialData([GROUP_1, GROUP_2]);
 
-    jest.spyOn(MemberListStore, 'getAll').mockImplementation(() => []);
     jest.spyOn(GroupStore, 'get').mockImplementation(() => GROUP_1);
 
-    MemberListStore.reset();
-
     ProjectsStore.loadInitialData([PROJECT_1]);
+
+    MockApiClient.addMockResponse({
+      method: 'GET',
+      url: '/organizations/org-slug/members/',
+      body: [USER_1, USER_2, USER_3, USER_4].map(user => ({user})),
+    });
   });
 
   afterEach(() => {
@@ -132,20 +93,25 @@ describe('AssigneeSelectorDropdown', () => {
   const updateGroup = async (group: Group, newAssignee: AssignableEntity | null) => {
     updateGroupSpy(group, newAssignee);
     if (newAssignee) {
-      await assignToActor({
-        id: group.id,
-        orgSlug: 'org-slug',
-        actor: {id: newAssignee.id, type: newAssignee.type},
-        assignedBy: 'assignee_selector',
+      const api = new Client();
+      await api.requestPromise(`/organizations/org-slug/issues/${group.id}/`, {
+        method: 'PUT',
+        data: {
+          assignedTo: `${newAssignee.type}:${newAssignee.id}`,
+          assignedBy: 'assignee_selector',
+        },
       });
     } else {
-      await clearAssignment(group.id, 'org-slug', 'assignee_selector');
+      const api = new Client();
+      await api.requestPromise(`/organizations/org-slug/issues/${group.id}/`, {
+        method: 'PUT',
+        data: {assignedTo: '', assignedBy: 'assignee_selector'},
+      });
     }
   };
 
   describe('render with props', () => {
     it('renders members from the prop when present', async () => {
-      MemberListStore.loadInitialData([USER_1]);
       render(
         <AssigneeSelectorDropdown
           group={GROUP_1}
@@ -172,10 +138,10 @@ describe('AssigneeSelectorDropdown', () => {
       <AssigneeSelectorDropdown
         group={GROUP_1}
         loading={false}
+        memberList={[USER_1, USER_2, USER_3, USER_4]}
         onAssign={newAssignee => updateGroup(GROUP_1, newAssignee)}
       />
     );
-    act(() => MemberListStore.loadInitialData([USER_1, USER_2, USER_3, USER_4]));
     await openMenu();
     expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
 
@@ -194,13 +160,7 @@ describe('AssigneeSelectorDropdown', () => {
   });
 
   it('successfully assigns users', async () => {
-    // This is necessary in addition to passing in the same member list into the component
-    // because the avatar component uses the member list store to get the user's avatar
-    MemberListStore.loadInitialData([USER_1, USER_2, USER_3, USER_4]);
-    const assignedGroup: Group = {
-      ...GROUP_1,
-      assignedTo: {...USER_1, type: 'user'},
-    };
+    const assignedGroup: Group = {...GROUP_1, assignedTo: {...USER_1, type: 'user'}};
 
     const assignMock = MockApiClient.addMockResponse({
       method: 'PUT',
@@ -232,7 +192,7 @@ describe('AssigneeSelectorDropdown', () => {
     );
     expect(updateGroupSpy).toHaveBeenCalledWith(GROUP_1, {
       assignee: USER_1,
-      id: `${USER_1.id}`,
+      id: USER_1.id,
       type: 'user',
       suggestedAssignee: undefined,
     });
@@ -251,10 +211,7 @@ describe('AssigneeSelectorDropdown', () => {
   });
 
   it('successfully assigns teams', async () => {
-    const assignedGroup: Group = {
-      ...GROUP_1,
-      assignedTo: {...TEAM_1, type: 'team'},
-    };
+    const assignedGroup: Group = {...GROUP_1, assignedTo: {...TEAM_1, type: 'team'}};
 
     const assignMock = MockApiClient.addMockResponse({
       method: 'PUT',
@@ -285,12 +242,8 @@ describe('AssigneeSelectorDropdown', () => {
       )
     );
     expect(updateGroupSpy).toHaveBeenCalledWith(GROUP_1, {
-      assignee: {
-        id: `team:${TEAM_1.id}`,
-        name: TEAM_1.slug,
-        type: 'team',
-      },
-      id: `${TEAM_1.id}`,
+      assignee: {id: `team:${TEAM_1.id}`, name: TEAM_1.slug, type: 'team'},
+      id: TEAM_1.id,
       type: 'team',
       suggestedAssignee: undefined,
     });
@@ -309,15 +262,8 @@ describe('AssigneeSelectorDropdown', () => {
   });
 
   it('successfully switches an assignee', async () => {
-    MemberListStore.loadInitialData([USER_1, USER_2, USER_3, USER_4]);
-    const assignedGroupUser1: Group = {
-      ...GROUP_1,
-      assignedTo: {...USER_1, type: 'user'},
-    };
-    const assignedGroupUser2: Group = {
-      ...GROUP_1,
-      assignedTo: {...USER_2, type: 'user'},
-    };
+    const assignedGroupUser1: Group = {...GROUP_1, assignedTo: {...USER_1, type: 'user'}};
+    const assignedGroupUser2: Group = {...GROUP_1, assignedTo: {...USER_2, type: 'user'}};
 
     const assignMock = MockApiClient.addMockResponse({
       method: 'PUT',
@@ -349,7 +295,7 @@ describe('AssigneeSelectorDropdown', () => {
 
     expect(updateGroupSpy).toHaveBeenCalledWith(GROUP_1, {
       assignee: USER_1,
-      id: `${USER_1.id}`,
+      id: USER_1.id,
       type: 'user',
       suggestedAssignee: undefined,
     });
@@ -380,7 +326,7 @@ describe('AssigneeSelectorDropdown', () => {
     );
     expect(updateGroupSpy).toHaveBeenCalledWith(GROUP_1, {
       assignee: USER_1,
-      id: `${USER_1.id}`,
+      id: USER_1.id,
       type: 'user',
       suggestedAssignee: undefined,
     });
@@ -396,10 +342,7 @@ describe('AssigneeSelectorDropdown', () => {
   });
 
   it('successfully clears assignment', async () => {
-    const assignedGroup: Group = {
-      ...GROUP_1,
-      assignedTo: {...USER_2, type: 'user'},
-    };
+    const assignedGroup: Group = {...GROUP_1, assignedTo: {...USER_2, type: 'user'}};
 
     const assignMock = MockApiClient.addMockResponse({
       method: 'PUT',
@@ -447,20 +390,14 @@ describe('AssigneeSelectorDropdown', () => {
     await waitFor(() =>
       expect(assignMock).toHaveBeenCalledWith(
         '/organizations/org-slug/issues/1337/',
-        expect.objectContaining({
-          data: {assignedTo: '', assignedBy: 'assignee_selector'},
-        })
+        expect.objectContaining({data: {assignedTo: '', assignedBy: 'assignee_selector'}})
       )
     );
     expect(assignMock).toHaveBeenCalledTimes(1);
   });
 
   it('filters user by email and selects with keyboard', async () => {
-    MemberListStore.loadInitialData([USER_1, USER_2, USER_3, USER_4]);
-    const assignedGroup: Group = {
-      ...GROUP_2,
-      assignedTo: {...USER_2, type: 'user'},
-    };
+    const assignedGroup: Group = {...GROUP_2, assignedTo: {...USER_2, type: 'user'}};
 
     const assignMock = MockApiClient.addMockResponse({
       method: 'PUT',
@@ -479,16 +416,16 @@ describe('AssigneeSelectorDropdown', () => {
     await openMenu();
     expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
 
-    await userEvent.type(screen.getByRole('textbox'), 'Cert');
+    await userEvent.type(screen.getByRole('searchbox'), 'Cert');
 
     // 1 total item
     await waitFor(() => {
       expect(screen.getAllByRole('option')).toHaveLength(1);
     });
 
-    expect(await screen.findByText(`${USER_2.name}`)).toBeInTheDocument();
+    expect(await screen.findByText(USER_2.name)).toBeInTheDocument();
 
-    await userEvent.click(await screen.findByText(`${USER_2.name}`));
+    await userEvent.click(await screen.findByText(USER_2.name));
 
     await waitFor(() =>
       expect(assignMock).toHaveBeenLastCalledWith(
@@ -512,7 +449,6 @@ describe('AssigneeSelectorDropdown', () => {
   });
 
   it('filters users based on their email address', async () => {
-    MemberListStore.loadInitialData([USER_1, USER_2, USER_3, USER_4]);
     render(
       <AssigneeSelectorDropdown
         group={GROUP_2}
@@ -524,25 +460,20 @@ describe('AssigneeSelectorDropdown', () => {
     await openMenu();
     expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
 
-    await userEvent.type(screen.getByRole('textbox'), 'github@example.com');
+    await userEvent.type(screen.getByRole('searchbox'), 'github@example.com');
 
     // 1 total item
     await waitFor(() => {
       expect(screen.getAllByRole('option')).toHaveLength(1);
     });
 
-    expect(await screen.findByText(`${USER_4.name}`)).toBeInTheDocument();
+    expect(await screen.findByText(USER_4.name)).toBeInTheDocument();
   });
 
   it('successfully shows suggested assignees and suggestion reason', async () => {
     jest.spyOn(GroupStore, 'get').mockImplementation(() => GROUP_2);
 
-    MemberListStore.loadInitialData([USER_1, USER_2, USER_3]);
-
-    const assignedGroup: Group = {
-      ...GROUP_2,
-      assignedTo: {...USER_1, type: 'user'},
-    };
+    const assignedGroup: Group = {...GROUP_2, assignedTo: {...USER_1, type: 'user'}};
 
     const assignGroup2Mock = MockApiClient.addMockResponse({
       method: 'PUT',
@@ -558,15 +489,13 @@ describe('AssigneeSelectorDropdown', () => {
       <AssigneeSelectorDropdown
         group={GROUP_2}
         loading={false}
+        memberList={[USER_1, USER_2, USER_3]}
         onAssign={newAssignee => updateGroup(GROUP_2, newAssignee)}
       />
     );
 
     expect(screen.getByTestId('suggested-avatar-stack')).toBeInTheDocument();
-    // Hover over avatar
-    await userEvent.hover(await screen.findByTestId('letter_avatar-avatar'));
-    expect(await screen.findByText('Suggestion: Apple Bees')).toBeInTheDocument();
-    expect(await screen.findByText('commit data')).toBeInTheDocument();
+    expect(await screen.findByText('AB')).toBeInTheDocument();
 
     await openMenu();
     expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
@@ -596,50 +525,64 @@ describe('AssigneeSelectorDropdown', () => {
       />
     );
 
-    // Suggested assignees shouldn't show anymore because we assigned to the suggested actor    expect(screen.getByTestId('suggested-avatar-stack')).not.toBeInTheDocument();
+    // Suggested assignees shouldn't show anymore because we assigned to the suggested actor
+    expect(screen.queryByTestId('suggested-avatar-stack')).not.toBeInTheDocument();
 
     expect(updateGroupSpy).toHaveBeenCalledWith(GROUP_2, {
       assignee: USER_1,
-      id: `${USER_1.id}`,
+      id: USER_1.id,
       type: 'user',
       suggestedAssignee: expect.objectContaining({id: USER_1.id}),
     });
   });
 
-  it('shows the suggested assignee even if they would be cut off by the size limit', async () => {
-    jest.spyOn(GroupStore, 'get').mockImplementation(() => GROUP_3);
+  it('labels suggested owner reason on the current assignee as a suggestion', async () => {
+    const assignedGroup: Group = {
+      ...GROUP_2,
+      assignedTo: {id: USER_1.id, name: USER_1.name, type: 'user'},
+    };
 
-    MemberListStore.loadInitialData([USER_1, USER_2, USER_3, USER_4]);
+    render(
+      <AssigneeSelectorDropdown
+        group={assignedGroup}
+        loading={false}
+        memberList={[USER_1, USER_2, USER_3, USER_4]}
+        onAssign={newAssignee => updateGroup(assignedGroup, newAssignee)}
+      />
+    );
+
+    await userEvent.hover(screen.getByTestId('letter_avatar-avatar'));
+
+    expect(await screen.findByText(`Assigned to ${USER_1.name}`)).toBeInTheDocument();
+    expect(await screen.findByText('Suggested based on')).toBeInTheDocument();
+  });
+
+  it('shows the suggested assignee at the top of the menu', async () => {
+    jest.spyOn(GroupStore, 'get').mockImplementation(() => GROUP_3);
 
     render(
       <AssigneeSelectorDropdown
         group={GROUP_3}
         loading={false}
+        memberList={[USER_1, USER_2, USER_3, USER_4]}
         onAssign={newAssignee => updateGroup(GROUP_3, newAssignee)}
-        sizeLimit={2}
       />
     );
 
     expect(screen.getByTestId('suggested-avatar-stack')).toBeInTheDocument();
-    // Hover over avatar
-    await userEvent.hover(await screen.findByTestId('letter_avatar-avatar'));
-    expect(await screen.findByText('Suggestion: Git Hub')).toBeInTheDocument();
-    expect(await screen.findByText('commit data')).toBeInTheDocument();
+    expect(await screen.findByText('GH')).toBeInTheDocument();
 
     await openMenu();
-    // User 4, Git Hub, would have normally been cut off by the the size limit since it is
-    // alphabetically last, but it should still be shown because it is a suggested assignee
     const options = await screen.findAllByRole('option');
-    expect(options).toHaveLength(2);
     expect(options[0]).toHaveTextContent('GH');
   });
 
   it('shows invite member button', async () => {
-    MemberListStore.loadInitialData([USER_1, USER_2]);
     render(
       <AssigneeSelectorDropdown
         group={GROUP_1}
         loading={false}
+        memberList={[USER_1, USER_2]}
         onAssign={newAssignee => updateGroup(GROUP_1, newAssignee)}
       />
     );
@@ -650,6 +593,7 @@ describe('AssigneeSelectorDropdown', () => {
 
     await userEvent.click(await screen.findByRole('button', {name: 'Invite Member'}));
     expect(openInviteMembersModal).toHaveBeenCalled();
+    expect(screen.queryByRole('button', {name: 'Invite Member'})).not.toBeInTheDocument();
     jest.mocked(ConfigStore.get).mockRestore();
   });
 

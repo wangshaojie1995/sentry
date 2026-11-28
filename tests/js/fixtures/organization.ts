@@ -1,10 +1,9 @@
 import {OrgRoleListFixture, TeamRoleListFixture} from 'sentry-fixture/roleList';
 
+import {AutofixStoppingPoint} from 'sentry/components/events/autofix/types';
 import type {Organization} from 'sentry/types/organization';
 
-export function OrganizationFixture( params: Partial<Organization> = {}): Organization {
-
-
+export function OrganizationFixture(params: Partial<Organization> = {}): Organization {
   const slug = params.slug ?? 'org-slug';
   return {
     id: '3',
@@ -29,11 +28,7 @@ export function OrganizationFixture( params: Partial<Organization> = {}): Organi
       'alerts:read',
       'alerts:write',
     ],
-    status: {
-      id: 'active',
-      name: 'active',
-    },
-    experiments: {},
+    status: {id: 'active', name: 'active'},
     scrapeJavaScript: true,
     features: [],
     onboardingTasks: [],
@@ -43,25 +38,22 @@ export function OrganizationFixture( params: Partial<Organization> = {}): Organi
     allowMemberProjectCreation: false,
     allowSuperuserAccess: false,
     allowSharedIssues: false,
+    autoEnableCodeReview: false,
+    autoOpenPrs: false,
     attachmentsRole: 'member',
     availableRoles: [],
-    avatar: {
-      avatarType: 'default',
-      avatarUuid: null,
-      avatarUrl: null,
-    },
-    codecovAccess: false,
+    avatar: {avatarType: 'default', avatarUuid: null, avatarUrl: null},
     dataScrubber: false,
     dataScrubberDefaults: false,
     dateCreated: new Date().toISOString(),
     debugFilesRole: '',
+    defaultAutomatedRunStoppingPoint: AutofixStoppingPoint.ROOT_CAUSE,
+    defaultCodeReviewTriggers: [],
+    defaultCodingAgentIntegrationId: null,
+    defaultCodingAgent: 'seer',
     defaultRole: '',
     enhancedPrivacy: false,
     eventsMemberAdmin: false,
-    genAIConsent: false,
-    githubNudgeInvite: false,
-    githubOpenPRBot: false,
-    githubPRBot: false,
     hideAiFeatures: false,
     isDefault: false,
     isDynamicallySampled: true,
@@ -70,27 +62,26 @@ export function OrganizationFixture( params: Partial<Organization> = {}): Organi
     metricAlertsThreadFlag: false,
     openMembership: false,
     pendingAccessRequests: 0,
-    targetSampleRate: 1.0,
-    quota: {
-      accountLimit: null,
-      maxRate: null,
-      maxRateInterval: null,
-      projectLimit: null,
-    },
+    targetSampleRate: 1,
+    quota: {accountLimit: null, maxRate: null, maxRateInterval: null, projectLimit: null},
+    relayDsnEndpoint: null,
     relayPiiConfig: null,
     require2FA: false,
     requiresSso: false,
-    streamlineOnly: null,
+    streamlineOnly: true,
     safeFields: [],
     samplingMode: 'organization',
     scrubIPAddresses: false,
     sensitiveFields: [],
     aggregatedDataConsent: false,
+    enableSeerCoding: true,
     storeCrashReports: 0,
     trustedRelays: [],
-    ...params,
-
+    defaultAutofixAutomationTuning: 'off',
     orgRoleList: OrgRoleListFixture(),
     teamRoleList: TeamRoleListFixture(),
+    hasGranularReplayPermissions: false,
+    replayAccessMembers: [],
+    ...params,
   };
 }

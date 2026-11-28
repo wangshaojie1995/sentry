@@ -2,85 +2,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-
-from rest_framework.response import Response
+from typing import Any
 
 from sentry.constants import ObjectStatus
-from sentry.eventstore.models import GroupEvent
-from sentry.integrations.base import IntegrationInstallation
-from sentry.integrations.models.external_issue import ExternalIssue
-from sentry.integrations.project_management.metrics import (
-    ProjectManagementActionType,
-    ProjectManagementEvent,
-)
-from sentry.integrations.services.integration.model import RpcIntegration
+from sentry.integrations.mixins.issues import IssueBasicIntegration
+from sentry.integrations.project_management.ticket_creation import create_ticket
 from sentry.integrations.services.integration.service import integration_service
-from sentry.models.grouplink import GroupLink
-from sentry.shared_integrations.exceptions import (
-    IntegrationFormError,
-    IntegrationInstallationConfigurationError,
-)
-from sentry.silo.base import region_silo_function
-from sentry.types.rules import RuleFuture
-from sentry.utils import metrics
+from sentry.notifications.types import RuleFuture
+from sentry.notifications.utils.links import create_link_to_workflow
+from sentry.services.eventstore.models import GroupEvent
 
 logger = logging.getLogger("sentry.rules")
-
-
-@region_silo_function
-def create_link(
-    integration: RpcIntegration,
-    installation: IntegrationInstallation,
-    event: GroupEvent,
-    response: Response,
-) -> None:
-    """
-    After creating the event on a third-party service, create a link to the
-    external resource in the DB. TODO make this a transaction.
-    :param integration: Integration object.
-    :param installation: Installation object.
-    :param event: The event object that was recorded on an external service.
-    :param response: The API response from creating the new resource.
-        - key: String. The unique ID of the external resource
-        - metadata: Optional Object. Can contain `display_name`.
-    """
-
-    external_issue_key = installation.make_external_key(response)
-
-    external_issue = ExternalIssue.objects.create(
-        organization_id=event.group.project.organization_id,
-        integration_id=integration.id,
-        key=external_issue_key,
-        title=event.title,
-        description=installation.get_group_description(event.group, event),
-        metadata=response.get("metadata"),
-    )
-    GroupLink.objects.create(
-        group_id=event.group.id,
-        project_id=event.group.project_id,
-        linked_type=GroupLink.LinkedType.issue,
-        linked_id=external_issue.id,
-        relationship=GroupLink.Relationship.references,
-        data={"provider": integration.provider},
-    )
-
-
-def build_description(
-    event: GroupEvent,
-    rule_id: int,
-    installation: IntegrationInstallation,
-    generate_footer: Callable[[str], str],
-) -> str:
-    """
-    Format the description of the ticket/work item
-    """
-    project = event.group.project
-    rule_url = f"/organizations/{project.organization.slug}/alerts/rules/{project.slug}/{rule_id}/"
-
-    description: str = installation.get_group_description(event.group, event) + generate_footer(
-        rule_url
-    )
-    return description
 
 
 def create_issue(event: GroupEvent, futures: Sequence[RuleFuture]) -> None:
@@ -88,11 +20,16 @@ def create_issue(event: GroupEvent, futures: Sequence[RuleFuture]) -> None:
     organization = event.group.project.organization
 
     for future in futures:
-        rule_id = future.rule.id
-        data = future.kwargs.get("data")
+        context = future.context
+        origin = context.origin
+        action_id = context.action_id
+        data: dict[str, Any] = future.kwargs["data"]
         provider = future.kwargs.get("provider")
         integration_id = future.kwargs.get("integration_id")
-        generate_footer = future.kwargs.get("generate_footer")
+        generate_footer: Callable[[str], str] = future.kwargs["generate_footer"]
+
+        rule_id = origin.legacy_rule_id or origin.workflow_id
+        assert rule_id is not None
 
         integration = integration_service.get_integration(
             integration_id=integration_id,
@@ -105,54 +42,47 @@ def create_issue(event: GroupEvent, futures: Sequence[RuleFuture]) -> None:
             return
 
         installation = integration.get_installation(organization.id)
+
+        assert isinstance(installation, IssueBasicIntegration), (
+            "Installation must be an IssueBasicIntegration to create a ticket"
+        )
         data["title"] = installation.get_group_title(event.group, event)
-        data["description"] = build_description(event, rule_id, installation, generate_footer)
+        description = installation.get_group_description(event.group, event)
+
+        workflow_id = origin.workflow_id
+        if workflow_id is not None:
+            workflow_url = create_link_to_workflow(
+                event.group.project.organization.slug, str(workflow_id)
+            )
+            data["description"] = description + generate_footer(workflow_url)
+        else:
+            # Without a workflow there's nothing to link the footer to, so the
+            # description is created without one.
+            if not origin.is_test_notification():
+                logger.warning(
+                    "%s.rule_trigger.missing_workflow_id",
+                    provider,
+                    extra={
+                        "legacy_rule_id": origin.legacy_rule_id,
+                        "project_id": event.group.project.id,
+                        "group_id": event.group.id,
+                        "organization_id": organization.id,
+                    },
+                )
+            data["description"] = description
 
         if data.get("dynamic_form_fields"):
             del data["dynamic_form_fields"]
 
-        if ExternalIssue.objects.has_linked_issue(event, integration):
-            logger.info(
-                "%s.rule_trigger.link_already_exists",
-                provider,
-                extra={
-                    "rule_id": rule_id,
-                    "project_id": event.group.project.id,
-                    "group_id": event.group.id,
-                },
-            )
-            return
-
-        with ProjectManagementEvent(
-            action_type=ProjectManagementActionType.CREATE_EXTERNAL_ISSUE,
+        create_ticket(
             integration=integration,
-        ).capture() as lifecycle:
-            lifecycle.add_extra("provider", provider)
-            lifecycle.add_extra("integration_id", integration.id)
-            lifecycle.add_extra("rule_id", rule_id)
-
-            try:
-                response = installation.create_issue(data)
-            except IntegrationInstallationConfigurationError as e:
-                lifecycle.record_halt(e)
-                raise
-            except Exception as e:
-                if isinstance(e, IntegrationFormError):
-                    # Most of the time, these aren't explicit failures, they're
-                    # some misconfiguration of an issue field - typically Jira.
-                    lifecycle.record_halt(str(e))
-                else:
-                    # Don't pass the full exception here, as it can contain a
-                    # massive request response along with its stacktrace
-                    lifecycle.record_failure(str(e))
-
-                metrics.incr(
-                    f"{provider}.rule_trigger.create_ticket.failure",
-                    tags={
-                        "provider": provider,
-                    },
-                )
-
-                raise
-
-        create_link(integration, installation, event, response)
+            installation=installation,
+            group=event.group,
+            data=data,
+            external_issue_title=event.title,
+            external_issue_description=description,
+            metric_extras={
+                "rule_id": rule_id,
+                **({"action_id": action_id} if action_id else {}),
+            },
+        )

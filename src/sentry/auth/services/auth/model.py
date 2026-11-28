@@ -8,15 +8,20 @@ import datetime
 from collections.abc import Collection, Generator, Mapping
 from typing import TYPE_CHECKING, Any, Optional, Union
 
+from django.http.request import HttpRequest
 from pydantic.fields import Field
 
+from sentry.auth.deprecated_scope_translation import translate_deprecated_scopes
+from sentry.auth.scope_declaration import check_scope_declaration
 from sentry.hybridcloud.rpc import RpcModel
+from sentry.types.superuser import SuperuserAccess
 from sentry.users.services.user import RpcUser
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AnonymousUser
 
     from sentry.auth.provider import Provider
+    from sentry.models.authprovider import ScimTokenDisplay
 
 
 class RpcApiKey(RpcModel):
@@ -63,6 +68,7 @@ class AuthenticatedToken(RpcModel):
     organization_id: int | None = None
     application_id: int | None = None  # only relevant for ApiToken
     project_id: int | None = None  # only relevant for ProjectKey
+    superuser: SuperuserAccess | None = Field(default=None, repr=False)
 
     def token_has_org_access(self, organization_id: int) -> bool:
         return self.kind == "api_token" and self.organization_id == organization_id
@@ -115,16 +121,22 @@ class AuthenticatedToken(RpcModel):
             project_id=getattr(token, "project_id", None),
         )
 
-    def get_audit_log_data(self) -> Mapping[str, Any]:
+    def get_audit_log_data(self) -> dict[str, Any]:
         return self.audit_log_data
 
     def get_allowed_origins(self) -> list[str]:
         return self.allowed_origins
 
     def get_scopes(self) -> list[str]:
+        """The scopes the token grants, with deprecated scopes translated to granular ones."""
+        return sorted(translate_deprecated_scopes(self.scopes))
+
+    def get_stored_scopes(self) -> list[str]:
+        """The scopes stored on the token, without deprecated scope translation."""
         return self.scopes
 
     def has_scope(self, scope: str) -> bool:
+        check_scope_declaration(scope)
         if self.kind == "system":
             return True
         return scope in self.get_scopes()
@@ -147,44 +159,24 @@ class AuthenticationContext(RpcModel):
         return self.user or AnonymousUser()
 
     @contextlib.contextmanager
-    def applied_to_request(self, request: Any = None) -> Generator[Any]:
+    def applied_to_request[T: HttpRequest](self, request: T) -> Generator[T]:
         """
         Some code still reaches for the global 'env' object when determining user or auth behaviors.  This bleeds the
         current request context into that code, but makes it difficult to carry RPC authentication context in an
         isolated, controlled way.  This method allows for a context handling an RPC or inter silo behavior to assume
         the correct user and auth context provided explicitly in a context.
         """
-        from sentry.app import env
+        from sentry.auth.principal import set_request_principal  # imported at app setup
 
-        if request is None:
-            request = env.request
+        old_user = request.user
+        old_auth = request.auth
 
-        if request is None:
-            # Contexts that lack a request
-            # Note -- if a request is setup in the env after this context manager, you run the risk of bugs.
-            yield request
-            return
-
-        has_user = hasattr(request, "user")
-        has_auth = hasattr(request, "auth")
-
-        old_user = getattr(request, "user", None)
-        old_auth = getattr(request, "auth", None)
-        request.user = self._get_user()
-        request.auth = self.auth
+        set_request_principal(request, self._get_user(), self.auth)
 
         try:
             yield request
         finally:
-            if has_user:
-                request.user = old_user
-            else:
-                delattr(request, "user")
-
-            if has_auth:
-                request.auth = old_auth
-            else:
-                delattr(request, "auth")
+            set_request_principal(request, old_user, old_auth)
 
 
 class RpcAuthProviderFlags(RpcModel):
@@ -222,6 +214,13 @@ class RpcAuthProvider(RpcModel):
         from sentry.models.authprovider import get_scim_token
 
         return get_scim_token(self.flags.scim_enabled, self.organization_id, self.provider)
+
+    def get_scim_token_for_display(self) -> Optional["ScimTokenDisplay"]:
+        from sentry.models.authprovider import get_scim_token_for_display
+
+        return get_scim_token_for_display(
+            self.flags.scim_enabled, self.organization_id, self.provider
+        )
 
 
 class RpcAuthIdentity(RpcModel):

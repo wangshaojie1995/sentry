@@ -1,51 +1,19 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum, auto, unique
 from functools import lru_cache
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from django.db import models
 from django.db.models import Q, UniqueConstraint
-from django.db.models.fields.related import ForeignKey, OneToOneField
+from django.db.models.fields.related import OneToOneField
 
 from sentry.backup.helpers import EXCLUDED_APPS
 from sentry.backup.scopes import RelocationScope
 from sentry.silo.base import SiloMode
 from sentry.utils import json
-
-# We have to be careful when removing fields from our model schemas, since exports created using
-# the old-but-still-in-the-support-window versions could have those fields set in the data they
-# provide. This dict serves as a map of all fields that have been deleted on HEAD but are still
-# valid in at least one of the versions we support. For example, since our current version
-# support window is two minor versions back, if we delete a field at version 24.5.N, we must
-# include an entry in this map for that field until that version is out of the support window
-# (in this case, we can remove shim once version 24.7.0 is released).
-#
-# NOTE TO FUTURE EDITORS: please keep the `DELETED_FIELDS` dict, and the subsequent `if` clause,
-# around even if the dict is empty, to ensure that there is a ready place to pop shims into. For
-# each entry in this dict, please leave a TODO comment pointed to a github issue for removing
-# the shim, noting in the comment which self-hosted release will trigger the removal.
-DELETED_FIELDS: dict[str, set[str]] = {
-    # These fields were removed in 2024 but we need them to support exports from older sentry versions.
-    "sentry.team": {"actor", "org_role"},
-    "sentry.rule": {"owner"},
-    "sentry.alertrule": {"owner", "include_all_projects"},
-    "sentry.grouphistory": {"actor"},
-}
-
-# When models are removed from the application, they will continue to be in exports
-# from previous releases. Models in this list are elided from data as imports are processed.
-#
-# NOTE TO FUTURE EDITORS: please keep the `DELETED_MODELS` set, and the subsequent `if` clause,
-# around even if the set is empty, to ensure that there is a ready place to pop shims into. For
-# each entry in this set, please leave a TODO comment pointed to a github issue for removing
-# the shim, noting in the comment which self-hosted release will trigger the removal.
-DELETED_MODELS: set[str] = set(
-    # This model was removed in 2023, but we need to support imports from older sentry still.
-    "sentry.actor",
-)
 
 
 class NormalizedModelName:
@@ -60,10 +28,10 @@ class NormalizedModelName:
             raise TypeError("cannot create NormalizedModelName from invalid input string")
         self.__model_name = model_name.lower()
 
-    def __hash__(self):
+    def __hash__(self) -> int:
         return hash(self.__model_name)
 
-    def __eq__(self, other) -> bool:
+    def __eq__(self, other: object) -> bool:
         if other is None:
             return False
         if not isinstance(other, self.__class__):
@@ -72,7 +40,7 @@ class NormalizedModelName:
             )
         return self.__model_name == other.__model_name
 
-    def __lt__(self, other) -> bool:
+    def __lt__(self, other: object) -> bool:
         if not isinstance(other, self.__class__):
             raise TypeError(
                 "NormalizedModelName can only be compared with other NormalizedModelName"
@@ -226,7 +194,7 @@ class DependenciesJSONEncoder(json.JSONEncoder):
     """JSON serializer that outputs a detailed serialization of all models included in a
     `ModelRelations`."""
 
-    def default(self, obj):
+    def default(self, obj: object) -> Any:
         if meta := getattr(obj, "_meta", None):
             return f"{meta.app_label}.{meta.object_name}".lower()
         if isinstance(obj, ModelRelations):
@@ -277,7 +245,7 @@ class PrimaryKeyMap:
 
     mapping: dict[str, dict[int, tuple[int, ImportKind, str | None]]]
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.mapping = defaultdict(dict)
 
     def get_pk(self, model_name: NormalizedModelName, old: int) -> int | None:
@@ -439,21 +407,24 @@ def dependencies() -> dict[NormalizedModelName, ModelRelations]:
 
             # Now add a dependency for any FK relation visible to Django.
             for field in model._meta.get_fields():
-                is_nullable = getattr(field, "null", False)
+                is_nullable: bool = getattr(field, "null", False)
+                fk_field_name: str = field.name
                 if field.name != "id" and getattr(field, "unique", False):
-                    uniques.add(frozenset({field.name}))
+                    uniques.add(frozenset({fk_field_name}))
 
-                rel_model = getattr(field.remote_field, "model", None)
-                if rel_model is not None and rel_model != model:
+                fk_rel_model: type[models.base.Model] | None = getattr(
+                    field.remote_field, "model", None
+                )
+                if fk_rel_model is not None and fk_rel_model != model:
                     if isinstance(field, FlexibleForeignKey):
                         foreign_keys[field.name] = ForeignField(
-                            model=rel_model,
+                            model=fk_rel_model,
                             kind=ForeignFieldKind.FlexibleForeignKey,
                             nullable=is_nullable,
                         )
-                    elif isinstance(field, ForeignKey):
-                        foreign_keys[field.name] = ForeignField(
-                            model=rel_model,
+                    elif field.many_to_one:
+                        foreign_keys[fk_field_name] = ForeignField(
+                            model=fk_rel_model,
                             kind=ForeignFieldKind.DefaultForeignKey,
                             nullable=is_nullable,
                         )
@@ -474,22 +445,23 @@ def dependencies() -> dict[NormalizedModelName, ModelRelations]:
                 if getattr(field, "unique", False):
                     uniques.add(frozenset({field.name}))
 
-                rel_model = getattr(field.remote_field, "model", None)
-                if rel_model is not None and rel_model != model:
+                o2o_rel_model: type[models.base.Model] | None = getattr(
+                    field.remote_field, "model", None
+                )
+                if o2o_rel_model is not None and o2o_rel_model != model:
                     if isinstance(field, OneToOneCascadeDeletes):
                         foreign_keys[field.name] = ForeignField(
-                            model=rel_model,
+                            model=o2o_rel_model,
                             kind=ForeignFieldKind.OneToOneCascadeDeletes,
                             nullable=is_nullable,
                         )
-                    elif isinstance(field, OneToOneField):
+                    else:
+                        # one_to_one_fields filters to OneToOneField instances.
                         foreign_keys[field.name] = ForeignField(
-                            model=rel_model,
+                            model=o2o_rel_model,
                             kind=ForeignFieldKind.DefaultOneToOneField,
                             nullable=is_nullable,
                         )
-                    else:
-                        raise RuntimeError("Unknown one to kind")
 
             # Use some heuristics to grab numeric-only unlinked dependencies.
             simple_integer_fields = [
@@ -546,10 +518,8 @@ def dependencies() -> dict[NormalizedModelName, ModelRelations]:
     # list: the schema defines all of their foreign keys as nullable, but since these models have no
     # other models referencing them (ie, they are leaves on our dependency graph), we know that at
     # least one of those nullable relations will be present on every model.
-    model_dependencies_dict[NormalizedModelName("sentry.savedsearch")].dangling = False
     model_dependencies_dict[NormalizedModelName("sentry.servicehook")].dangling = False
     model_dependencies_dict[NormalizedModelName("sentry.snubaqueryeventtype")].dangling = False
-    model_dependencies_dict[NormalizedModelName("sentry.rulesnooze")].dangling = False
 
     # Now that all `ModelRelations` have been added to the `model_dependencies_dict`, we can circle
     # back and figure out which ones are actually dangling. We do this by marking all of the root
@@ -699,26 +669,95 @@ def get_exportable_sentry_models() -> set[type[models.base.Model]]:
     )
 
 
+def _get_org_scope_condition(model_relations: ModelRelations, organization_id: int) -> Q:
+    """
+    Finds a path from this model to Organization through FK relationships and returns a Q object
+    scoping the model to the given organization_id. Uses BFS to find the shortest path.
+
+    Only traverses real DB-level FK types (FlexibleForeignKey, DefaultForeignKey, OneToOneField
+    variants). HybridCloudForeignKey and ImplicitForeignKey are skipped because they don't support
+    Django ORM __ traversal. We skip over nullable relations to avoid generating conditions
+    that don't find any records.
+
+    Returns Q() if no path to Organization is found (caller's queries will be unscoped).
+    """
+    from sentry.models.organization import Organization
+
+    traversable = {
+        ForeignFieldKind.FlexibleForeignKey,
+        ForeignFieldKind.DefaultForeignKey,
+        ForeignFieldKind.OneToOneCascadeDeletes,
+        ForeignFieldKind.DefaultOneToOneField,
+    }
+    all_deps = dependencies()
+    visited: set[NormalizedModelName] = {get_model_name(model_relations.model)}
+    queue: deque[tuple[ModelRelations, str]] = deque([(model_relations, "")])
+
+    while queue:
+        current, prefix = queue.popleft()
+        for field_name, fk in current.foreign_keys.items():
+            if fk.model is Organization:
+                col = field_name if field_name.endswith("_id") else f"{field_name}_id"
+                return Q(**{f"{prefix}{col}": organization_id})
+            if fk.kind not in traversable:
+                continue
+            if fk.nullable:
+                continue
+            related_name = get_model_name(fk.model)
+            if related_name not in visited and related_name in all_deps:
+                visited.add(related_name)
+                traversal = field_name[:-3] if field_name.endswith("_id") else field_name
+                queue.append((all_deps[related_name], f"{prefix}{traversal}__"))
+
+    return Q()
+
+
 def merge_users_for_model_in_org(
     model: type[models.base.Model], *, organization_id: int, from_user_id: int, to_user_id: int
 ) -> None:
     """
     All instances of this model in a certain organization that reference both the organization and
     user in question will be pointed at the new user instead.
-    """
 
-    from sentry.models.organization import Organization
+    For models with unique constraints that include a user field, conflicting rows (where the
+    to_user already has a row matching the other unique fields) are deleted before the update to
+    avoid IntegrityErrors.
+    """
     from sentry.users.models.user import User
 
     model_relations = dependencies()[get_model_name(model)]
     user_refs = {k for k, v in model_relations.foreign_keys.items() if v.model == User}
-    org_refs = {
-        k if k.endswith("_id") else f"{k}_id"
-        for k, v in model_relations.foreign_keys.items()
-        if v.model == Organization
-    }
-    for_this_org = Q(**{field_name: organization_id for field_name in org_refs})
+    for_this_org = _get_org_scope_condition(model_relations, organization_id)
+
+    # model_relations.uniques only contains fields, and needs to be json encodable.
+    unique_constraints: list[tuple[frozenset[str], Q]] = []
+    for unique_fields in model._meta.unique_together:
+        unique_constraints.append((frozenset(unique_fields), Q()))
+    for constraint in model._meta.constraints:
+        if not isinstance(constraint, UniqueConstraint):
+            continue
+        unique_constraints.append((frozenset(constraint.fields), constraint.condition or Q()))
+
     for user_ref in user_refs:
-        q = for_this_org & Q(**{user_ref: from_user_id})
-        obj = model.objects.filter(q)
-        obj.update(**{user_ref: to_user_id})
+        # For any unique constraint that includes a user/user_id field, delete rows that would
+        # collide after reassignment before doing the update.
+        user_uniques = [u for u in unique_constraints if user_ref in u[0]]
+        for user_constraint in user_uniques:
+            other_fields = list(user_constraint[0] - {user_ref})
+            if not other_fields:
+                # user_ref is unique on its own, delete from_user row so that
+                # updates of to_user -> from_user don't conflict.
+                model.objects.filter(
+                    for_this_org, user_constraint[1], **{user_ref: from_user_id}
+                ).delete()
+            else:
+                for matching in model.objects.filter(
+                    for_this_org, user_constraint[1], **{user_ref: to_user_id}
+                ).values(*other_fields):
+                    model.objects.filter(
+                        for_this_org, user_constraint[1], **{user_ref: from_user_id}, **matching
+                    ).delete()
+
+        model.objects.filter(for_this_org & Q(**{user_ref: from_user_id})).update(
+            **{user_ref: to_user_id}
+        )

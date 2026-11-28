@@ -1,10 +1,13 @@
+import {explodeFieldString} from 'sentry/utils/discover/fields';
 import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
 import type {WidgetBuilderState} from 'sentry/views/dashboards/widgetBuilder/hooks/useWidgetBuilderState';
-import {convertBuilderStateToWidget} from 'sentry/views/dashboards/widgetBuilder/utils/convertBuilderStateToWidget';
 import {FieldValueKind} from 'sentry/views/discover/table/types';
+import {SpanFields} from 'sentry/views/insights/types';
 
-describe('convertBuilderStateToWidget', function () {
-  it('returns the widget with the provided widget queries state', function () {
+import {convertBuilderStateToWidget} from './convertBuilderStateToWidget';
+
+describe('convertBuilderStateToWidget', () => {
+  it('returns the widget with the provided widget queries state', () => {
     const mockState: WidgetBuilderState = {
       title: 'Test Widget',
       description: 'Test Description',
@@ -32,15 +35,18 @@ describe('convertBuilderStateToWidget', function () {
           columns: ['geo.country'],
           conditions: '',
           name: '',
+          linkedDashboards: [],
           orderby: 'geo.country',
           selectedAggregate: undefined,
         },
       ],
+      legendType: null,
       thresholds: undefined,
+      axisRange: undefined,
     });
   });
 
-  it('injects the orderby from the sort state into the widget queries', function () {
+  it('injects the orderby from the sort state into the widget queries', () => {
     const mockState: WidgetBuilderState = {
       query: ['transaction.duration:>100', 'transaction.duration:>50'],
       sort: [{field: 'geo.country', kind: 'desc'}],
@@ -52,7 +58,24 @@ describe('convertBuilderStateToWidget', function () {
     expect(widget.queries[1]!.orderby).toBe('-geo.country');
   });
 
-  it('does not convert aggregates to aliased format', function () {
+  it('saves aggregate orderby without spaces between arguments', () => {
+    const widget = convertBuilderStateToWidget({
+      dataset: WidgetType.TRACEMETRICS,
+      query: [''],
+      sort: [
+        {
+          field: 'sum_if(`environment:"prod, us"`, value, alpha_metric, counter, none)',
+          kind: 'desc',
+        },
+      ],
+    });
+
+    expect(widget.queries[0]!.orderby).toBe(
+      '-sum_if(`environment:"prod, us"`,value,alpha_metric,counter,none)'
+    );
+  });
+
+  it('does not convert aggregates to aliased format', () => {
     const mockState: WidgetBuilderState = {
       query: ['transaction.duration:>100', 'transaction.duration:>50'],
       sort: [{field: 'count()', kind: 'desc'}],
@@ -64,7 +87,7 @@ describe('convertBuilderStateToWidget', function () {
     expect(widget.queries[1]!.orderby).toBe('-count()');
   });
 
-  it('adds aliases to the widget queries', function () {
+  it('adds aliases to the widget queries', () => {
     const mockState: WidgetBuilderState = {
       fields: [
         {field: 'geo.country', alias: 'test', kind: FieldValueKind.FIELD},
@@ -78,7 +101,7 @@ describe('convertBuilderStateToWidget', function () {
     expect(widget.queries[0]!.fieldAliases).toEqual(['test', '', 'another one']);
   });
 
-  it('adds legend aliases to the widget queries', function () {
+  it('adds legend aliases to the widget queries', () => {
     const mockState: WidgetBuilderState = {
       legendAlias: ['test', 'test2'],
       query: ['transaction.duration:>100', 'transaction.duration:>50'],
@@ -104,9 +127,7 @@ describe('convertBuilderStateToWidget', function () {
   });
 
   it('sets selectedAggregate to undefined if not provided', () => {
-    const mockState: WidgetBuilderState = {
-      query: ['transaction.duration:>100'],
-    };
+    const mockState: WidgetBuilderState = {query: ['transaction.duration:>100']};
 
     const widget = convertBuilderStateToWidget(mockState);
 
@@ -116,13 +137,7 @@ describe('convertBuilderStateToWidget', function () {
   it('applies the thresholds to the widget', () => {
     const mockState: WidgetBuilderState = {
       query: ['transaction.duration:>100'],
-      thresholds: {
-        max_values: {
-          max1: 200,
-          max2: 300,
-        },
-        unit: 'milliseconds',
-      },
+      thresholds: {max_values: {max1: 200, max2: 300}, unit: 'milliseconds'},
     };
 
     const widget = convertBuilderStateToWidget(mockState);
@@ -130,14 +145,51 @@ describe('convertBuilderStateToWidget', function () {
     expect(widget.thresholds).toEqual(mockState.thresholds);
   });
 
-  it('uses the fields from widget state when displaying as a table', function () {
+  it('preserves the interval for a count time series', () => {
+    const thresholds = {max_values: {max1: 100}, unit: null, timeWindow: '10m'};
+    const widget = convertBuilderStateToWidget({
+      displayType: DisplayType.LINE,
+      yAxis: [
+        {kind: FieldValueKind.FUNCTION, function: ['count', '', undefined, undefined]},
+      ],
+      thresholds,
+    });
+
+    expect(widget.thresholds).toEqual(thresholds);
+  });
+
+  it.each([`sum(${SpanFields.SPAN_DURATION})`, 'equation|count() / 2'])(
+    'preserves the interval for %s',
+    aggregate => {
+      const thresholds = {max_values: {max1: 100}, unit: null, timeWindow: '10m'};
+      const widget = convertBuilderStateToWidget({
+        displayType: DisplayType.LINE,
+        yAxis: [explodeFieldString(aggregate)],
+        thresholds,
+      });
+
+      expect(widget.thresholds).toEqual(thresholds);
+    }
+  );
+
+  it.each([
+    ['duration', 'p95', SpanFields.SPAN_DURATION],
+    ['rate', 'eps', ''],
+  ])('removes the saved interval for a %s aggregate', (_name, functionName, field) => {
+    const widget = convertBuilderStateToWidget({
+      displayType: DisplayType.LINE,
+      yAxis: [explodeFieldString(`${functionName}(${field})`)],
+      thresholds: {max_values: {max1: 100}, unit: null, timeWindow: '10m'},
+    });
+
+    expect(widget.thresholds).toEqual({max_values: {max1: 100}, unit: null});
+  });
+
+  it('uses the fields from widget state when displaying as a table', () => {
     const mockState: WidgetBuilderState = {
       fields: [
         {field: 'geo.country', kind: FieldValueKind.FIELD},
-        {
-          function: ['count', '', undefined, undefined],
-          kind: FieldValueKind.FUNCTION,
-        },
+        {function: ['count', '', undefined, undefined], kind: FieldValueKind.FUNCTION},
       ],
       displayType: DisplayType.TABLE,
       dataset: WidgetType.TRANSACTIONS,
@@ -148,14 +200,11 @@ describe('convertBuilderStateToWidget', function () {
     expect(widget.queries[0]!.fields).toEqual(['geo.country', 'count()']);
   });
 
-  it('combines columns and aggregates into fields when producing the widget when not displayed as a table', function () {
+  it('combines columns and aggregates into fields when producing the widget when not displayed as a table', () => {
     const mockState: WidgetBuilderState = {
       fields: [{field: 'geo.country', kind: FieldValueKind.FIELD}],
       yAxis: [
-        {
-          function: ['count', '', undefined, undefined],
-          kind: FieldValueKind.FUNCTION,
-        },
+        {function: ['count', '', undefined, undefined], kind: FieldValueKind.FUNCTION},
       ],
       displayType: DisplayType.LINE,
       dataset: WidgetType.TRANSACTIONS,
@@ -166,7 +215,7 @@ describe('convertBuilderStateToWidget', function () {
     expect(widget.queries[0]!.fields).toEqual(['geo.country', 'count()']);
   });
 
-  it('ignores empty fields', function () {
+  it('ignores empty fields', () => {
     const mockState: WidgetBuilderState = {
       fields: [{field: '', kind: FieldValueKind.FIELD}],
       yAxis: [
@@ -181,7 +230,7 @@ describe('convertBuilderStateToWidget', function () {
     expect(widget.queries[0]!.columns).toEqual([]);
   });
 
-  it('ignores the sort state when producing a big number widget', function () {
+  it('ignores the sort state when producing a big number widget', () => {
     const mockState: WidgetBuilderState = {
       displayType: DisplayType.BIG_NUMBER,
       fields: [
@@ -195,5 +244,132 @@ describe('convertBuilderStateToWidget', function () {
     const widget = convertBuilderStateToWidget(mockState);
 
     expect(widget.queries[0]!.orderby).toBe('');
+  });
+
+  it('sets limit to null for table widgets so it survives JSON serialization', () => {
+    const mockState: WidgetBuilderState = {
+      displayType: DisplayType.TABLE,
+      fields: [
+        {field: 'geo.country', kind: FieldValueKind.FIELD},
+        {function: ['count', '', undefined, undefined], kind: FieldValueKind.FUNCTION},
+      ],
+      dataset: WidgetType.ERRORS,
+      limit: 10,
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget.limit).toBeNull();
+  });
+
+  it('sets limit to null for big number widgets so it survives JSON serialization', () => {
+    const mockState: WidgetBuilderState = {
+      displayType: DisplayType.BIG_NUMBER,
+      fields: [
+        {function: ['count', '', undefined, undefined], kind: FieldValueKind.FUNCTION},
+      ],
+      dataset: WidgetType.TRANSACTIONS,
+      limit: 5,
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget.limit).toBeNull();
+  });
+
+  it('uses explicit axisRange from state', () => {
+    const mockState: WidgetBuilderState = {
+      dataset: WidgetType.ERRORS,
+      displayType: DisplayType.LINE,
+      axisRange: 'dataMin',
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget.axisRange).toBe('dataMin');
+  });
+
+  it('falls back to dataset config axisRange when state.axisRange is undefined', () => {
+    const mockState: WidgetBuilderState = {
+      dataset: WidgetType.PREPROD_APP_SIZE,
+      displayType: DisplayType.LINE,
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget.axisRange).toBe('dataMin');
+  });
+
+  it('preserves explicit auto axisRange on dataset with dataMin default', () => {
+    const mockState: WidgetBuilderState = {
+      dataset: WidgetType.PREPROD_APP_SIZE,
+      displayType: DisplayType.LINE,
+      axisRange: 'auto',
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget.axisRange).toBe('auto');
+  });
+
+  it('falls back to dataset config axisRange when state.axisRange is invalid', () => {
+    const mockState: WidgetBuilderState = {
+      dataset: WidgetType.PREPROD_APP_SIZE,
+      displayType: DisplayType.LINE,
+      axisRange: 'invalid' as any,
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget.axisRange).toBe('dataMin');
+  });
+
+  it('returns stripped down widget state for text widgets', () => {
+    const mockState: WidgetBuilderState = {
+      displayType: DisplayType.TEXT,
+      title: 'Test Widget',
+      description: 'some other description',
+      textContent: 'Test text content',
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget).toEqual({
+      title: 'Test Widget',
+      description: 'Test text content',
+      displayType: DisplayType.TEXT,
+      interval: '1h',
+      queries: [],
+      widgetType: undefined,
+      limit: undefined,
+      thresholds: undefined,
+      axisRange: undefined,
+    });
+  });
+
+  it('sends null legendType when legend breakdown is not set', () => {
+    const mockState: WidgetBuilderState = {
+      dataset: WidgetType.ERRORS,
+      displayType: DisplayType.LINE,
+      legendType: undefined,
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    // legendType must be null (not undefined) so it survives JSON serialization
+    // and the backend clears the previously saved value
+    expect(widget.legendType).toBeNull();
+  });
+
+  it('preserves breakdown legendType when set', () => {
+    const mockState: WidgetBuilderState = {
+      dataset: WidgetType.ERRORS,
+      displayType: DisplayType.LINE,
+      legendType: 'breakdown',
+    };
+
+    const widget = convertBuilderStateToWidget(mockState);
+
+    expect(widget.legendType).toBe('breakdown');
   });
 });

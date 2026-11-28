@@ -26,14 +26,7 @@ default_manager.add(events.MemberRemoveAuditLogEvent())
 default_manager.add(events.MemberJoinTeamAuditLogEvent())
 default_manager.add(events.MemberLeaveTeamAuditLogEvent())
 default_manager.add(events.MemberPendingAuditLogEvent())
-default_manager.add(
-    AuditLogEvent(
-        event_id=10,
-        name="ORG_ADD",
-        api_name="org.create",
-        template="created the organization",
-    )
-)
+default_manager.add(events.OrgAddAuditLogEvent())
 default_manager.add(events.OrgEditAuditLogEvent())
 default_manager.add(
     AuditLogEvent(
@@ -103,15 +96,16 @@ default_manager.add(
     )
 )
 default_manager.add(
-    AuditLogEvent(
+    events.ProjectAcceptTransferAuditLogEvent(
         event_id=36,
         name="PROJECT_ACCEPT_TRANSFER",
         api_name="project.accept-transfer",
-        template="accepted transfer of project {slug}",
+        template="accepted transfer of project {project_slug} from {old_organization_slug} to {new_organization_slug}",
     )
 )
 default_manager.add(events.ProjectEnableAuditLogEvent())
 default_manager.add(events.ProjectDisableAuditLogEvent())
+default_manager.add(events.CustomInboundFilterAuditLogEvent())
 default_manager.add(
     AuditLogEvent(
         event_id=40,
@@ -244,6 +238,19 @@ default_manager.add(events.IntegrationEditAuditLogEvent())
 default_manager.add(events.IntegrationRemoveAuditLogEvent())
 default_manager.add(
     AuditLogEvent(
+        event_id=114,
+        name="INTEGRATION_PROJECT_MAPPINGS_UPDATE",
+        api_name="integration.project-mappings-update",
+        # `removed_project_mappings` carries the prior values of anything removed, so a
+        # mapping cleared by mistake can be rebuilt from this entry.
+        template=(
+            "updated project status mappings for the {provider} integration "
+            "({added_count} added, {updated_count} updated, {removed_count} removed)"
+        ),
+    )
+)
+default_manager.add(
+    AuditLogEvent(
         event_id=113,
         name="SENTRY_APP_ADD",
         api_name="sentry-app.add",
@@ -318,7 +325,7 @@ default_manager.add(
 default_manager.add(events.InternalIntegrationAddAuditLogEvent())
 default_manager.add(events.InternalIntegrationDisabledAuditLogEvent())
 default_manager.add(
-    AuditLogEvent(
+    events.InternalIntegrationTokenAuditLogEvent(
         event_id=135,
         name="INTERNAL_INTEGRATION_ADD_TOKEN",
         api_name="internal-integration.add-token",
@@ -326,7 +333,7 @@ default_manager.add(
     )
 )
 default_manager.add(
-    AuditLogEvent(
+    events.InternalIntegrationTokenAuditLogEvent(
         event_id=136,
         name="INTERNAL_INTEGRATION_REMOVE_TOKEN",
         api_name="internal-integration.remove-token",
@@ -347,6 +354,14 @@ default_manager.add(
         name="INVITE_REQUEST_REMOVE",
         api_name="invite-request.remove",
         template="removed the invite request for {email}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=142,
+        name="INVITE_REMOVE",
+        api_name="invite.remove",
+        template="removed the invite for {email}",
     )
 )
 default_manager.add(
@@ -556,6 +571,14 @@ default_manager.add(
 )
 default_manager.add(
     AuditLogEvent(
+        event_id=203,
+        name="UPTIME_MONITOR_DISABLE_BROKEN",
+        api_name="uptime_monitor.disable_broken",
+        template="Automatically disabled broken uptime monitor {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
         event_id=202,
         name="UPTIME_MONITOR_REMOVE",
         api_name="uptime_monitor.remove",
@@ -565,25 +588,65 @@ default_manager.add(
 default_manager.add(
     AuditLogEvent(
         event_id=210,
-        name="WORKFLOW_ENGINE_DETECTOR_ADD",
-        api_name="workflow_engine_detector.add",
-        template="added workflow engine detector {name}",
+        name="DETECTOR_ADD",
+        api_name="detector.add",
+        template="added detector {name}",
     )
 )
 default_manager.add(
     AuditLogEvent(
         event_id=211,
-        name="WORKFLOW_ENGINE_DETECTOR_EDIT",
-        api_name="workflow_engine_detector.edit",
-        template="edited workflow engine detector {name}",
+        name="DETECTOR_EDIT",
+        api_name="detector.edit",
+        template="edited detector {name}",
     )
 )
 default_manager.add(
     AuditLogEvent(
         event_id=212,
-        name="WORKFLOW_ENGINE_DETECTOR_REMOVE",
-        api_name="workflow_engine_detector.remove",
-        template="removed workflow engine detector {name}",
+        name="DETECTOR_REMOVE",
+        api_name="detector.remove",
+        template="removed detector {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=213,
+        name="WORKFLOW_ADD",
+        api_name="workflow.add",
+        template="added workflow {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=214,
+        name="WORKFLOW_EDIT",
+        api_name="workflow.edit",
+        template="edited workflow {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=215,
+        name="WORKFLOW_REMOVE",
+        api_name="workflow.remove",
+        template="removed workflow {name}",
+    )
+)
+default_manager.add(
+    events.DetectorWorkflowAuditLogEvent(
+        event_id=216,
+        name="DETECTOR_WORKFLOW_ADD",
+        api_name="detector_workflow.add",
+        template="connected detector {detector_name} to workflow {workflow_name}",
+    )
+)
+default_manager.add(
+    events.DetectorWorkflowAuditLogEvent(
+        event_id=217,
+        name="DETECTOR_WORKFLOW_REMOVE",
+        api_name="detector_workflow.remove",
+        template="disconnected detector {detector_name} from workflow {workflow_name}",
     )
 )
 
@@ -593,16 +656,6 @@ default_manager.add(
         name="MEMBER_REINVITE",
         api_name="member.reinvite",
         template="reinvited member {email}",
-    )
-)
-
-default_manager.add(events.DataSecrecyWaivedAuditLogEvent())
-
-default_manager.add(
-    AuditLogEvent(
-        event_id=1142,
-        name="DATA_SECRECY_REINSTATED",
-        api_name="data-secrecy.reinstated",
     )
 )
 
@@ -628,5 +681,154 @@ default_manager.add(
         name="PROJECT_ADD_WITH_ORIGIN",
         api_name="project.create-with-origin",
         template="created project {slug} via {origin}",
+    )
+)
+# NOTE: 1155 is defined in the private repo but not here in the public repo so we skip it.
+default_manager.add(
+    AuditLogEvent(
+        event_id=1156,
+        name="REPLAYDELETIONJOBMODEL_START",
+        api_name="replay-deletion-jobs.start",
+        template="started replay deletion job",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=1157,
+        name="REPLAYDELETIONJOBMODEL_CANCELED",
+        api_name="replay-deletion-jobs.stop",
+        template="canceled replay deletion job",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=1158,
+        name="ORG_CONSOLE_PLATFORM_EDIT",
+        api_name="org.console-platform.edit",
+        template="{console_platforms}",
+    )
+)
+default_manager.add(events.RepoSettingsEditAuditLogEvent())
+default_manager.add(
+    events.AutofixSettingsEditAuditLogEvent(
+        event_id=1160,
+        name="AUTOFIX_SETTINGS_EDIT",
+        api_name="autofix-settings.edit",
+        template="updated autofix automation settings for {project_count} projects",
+    )
+)
+default_manager.add(events.RepoAddedAuditLogEvent())
+default_manager.add(events.RepoDisabledAuditLogEvent())
+default_manager.add(events.RepoEnabledAuditLogEvent())
+default_manager.add(
+    AuditLogEvent(
+        event_id=1174,
+        name="SEER_PROJECT_REPOSITORIES_REPLACE",
+        api_name="seer-project-repositories.replace",
+        template="replaced active Seer repository configurations for project {project_slug}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=1176,
+        name="SEER_PROJECT_REPOSITORIES_UPDATE",
+        api_name="seer-project-repositories.update",
+        template="updated Seer repository configurations for project {project_slug}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=219,
+        name="DASHBOARD_ADD",
+        api_name="dashboard.create",
+        template="created dashboard {title}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=220,
+        name="DASHBOARD_EDIT",
+        api_name="dashboard.edit",
+        template="edited dashboard {title}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=221,
+        name="DASHBOARD_REMOVE",
+        api_name="dashboard.remove",
+        template="removed dashboard {title}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=222,
+        name="DASHBOARD_RESTORE",
+        api_name="dashboard.restore",
+        template="restored dashboard {title}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=223,
+        name="SERVICE_ACCOUNT_ADD",
+        api_name="service-account.create",
+        template="added service account {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=224,
+        name="SERVICE_ACCOUNT_EDIT",
+        api_name="service-account.edit",
+        template="edited service account {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=225,
+        name="SERVICE_ACCOUNT_REMOVE",
+        api_name="service-account.remove",
+        template="removed service account {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=226,
+        name="SERVICE_ACCOUNT_TOKEN_ADD",
+        api_name="service-account-token.create",
+        template="added token {name} to service account {service_account_name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=227,
+        name="SERVICE_ACCOUNT_TOKEN_REMOVE",
+        api_name="service-account-token.remove",
+        template="revoked token {name} of service account {service_account_name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=228,
+        name="FORMULA_ADD",
+        api_name="formula.create",
+        template="created formula {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=229,
+        name="FORMULA_EDIT",
+        api_name="formula.edit",
+        template="edited formula {name}",
+    )
+)
+default_manager.add(
+    AuditLogEvent(
+        event_id=230,
+        name="FORMULA_REMOVE",
+        api_name="formula.remove",
+        template="removed formula {name}",
     )
 )

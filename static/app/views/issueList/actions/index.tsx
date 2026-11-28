@@ -1,68 +1,75 @@
-import {Fragment, useEffect, useState} from 'react';
+import {Fragment, useMemo, useRef} from 'react';
 import styled from '@emotion/styled';
-import {AnimatePresence, type AnimationProps, motion} from 'framer-motion';
+import {useQueryClient} from '@tanstack/react-query';
+import {AnimatePresence, motion, type MotionNodeAnimationOptions} from 'framer-motion';
 
-import {bulkDelete, bulkUpdate, mergeGroups} from 'sentry/actionCreators/group';
+import {Alert} from '@sentry/scraps/alert';
+import {Checkbox} from '@sentry/scraps/checkbox';
+import {Flex, Grid} from '@sentry/scraps/layout';
+
+import {bulkDelete, mergeGroups} from 'sentry/actionCreators/group';
+import {useAnalyticsArea} from 'sentry/components/analyticsArea';
 import {
-  addErrorMessage,
-  addLoadingMessage,
-  clearIndicators,
-} from 'sentry/actionCreators/indicator';
-import {Alert} from 'sentry/components/alert';
-import Checkbox from 'sentry/components/checkbox';
-import IssueStreamHeaderLabel from 'sentry/components/IssueStreamHeaderLabel';
-import {Sticky} from 'sentry/components/sticky';
+  STREAM_GROUP_HEADER_LABELS,
+  StreamGroupHeaderCell,
+  StreamGroupHeaderRow,
+  type StreamGroupColumn,
+} from 'sentry/components/stream/groupColumns';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t, tct, tn} from 'sentry/locale';
-import GroupStore from 'sentry/stores/groupStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import SelectedGroupStore from 'sentry/stores/selectedGroupStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import {space} from 'sentry/styles/space';
+import {GroupStore} from 'sentry/stores/groupStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {PageFilters} from 'sentry/types/core';
 import type {Group} from 'sentry/types/group';
-import {defined} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {uniq} from 'sentry/utils/array/uniq';
-import {useBreakpoints} from 'sentry/utils/metrics/useBreakpoints';
-import {useQueryClient} from 'sentry/utils/queryClient';
-import theme from 'sentry/utils/theme';
-import useApi from 'sentry/utils/useApi';
-import useMedia from 'sentry/utils/useMedia';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useSyncedLocalStorageState} from 'sentry/utils/useSyncedLocalStorageState';
+import {useApi} from 'sentry/utils/useApi';
+import {useIsStuck} from 'sentry/utils/useIsStuck';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {
+  useIssueSelectionActions,
+  useIssueSelectionSummary,
+} from 'sentry/views/issueList/issueSelectionContext';
 import type {IssueUpdateData} from 'sentry/views/issueList/types';
-import {SAVED_SEARCHES_SIDEBAR_OPEN_LOCALSTORAGE_KEY} from 'sentry/views/issueList/utils';
+import type {IssueSortOptions} from 'sentry/views/issueList/utils';
+import {TOP_BAR_HEIGHT_CSS_VAR} from 'sentry/views/navigation/constants';
+import {useTopOffset} from 'sentry/views/navigation/useTopOffset';
 
-import ActionSet from './actionSet';
-import Headers from './headers';
-import IssueListSortOptions from './sortOptions';
-import {BULK_LIMIT, BULK_LIMIT_STR, ConfirmAction} from './utils';
+import {ActionSet} from './actionSet';
+import {BULK_LIMIT, BULK_LIMIT_STR} from './constants';
+import {TrendHeader} from './headers';
+import {ConfirmAction, invalidateIssueQueries, performBulkUpdate} from './utils';
 
 type IssueListActionsProps = {
   allResultsVisible: boolean;
+  columns: StreamGroupColumn[];
   displayReprocessingActions: boolean;
   groupIds: string[];
   onDelete: () => void;
   onSelectStatsPeriod: (period: string) => void;
-  onSortChange: (sort: string) => void;
   query: string;
   queryCount: number;
   selection: PageFilters;
-  sort: string;
+  selectionEnabled: boolean;
+  sort: IssueSortOptions;
   statsPeriod: string;
   onActionTaken?: (itemIds: string[], data: IssueUpdateData) => void;
 };
 
-const animationProps: AnimationProps = {
+const labelAnimationProps: MotionNodeAnimationOptions = {
   initial: {translateY: 8, opacity: 0},
   animate: {translateY: 0, opacity: 1},
-  exit: {translateY: -8, opacity: 0},
   transition: {duration: 0.1},
+};
+
+const actionsAnimationProps: MotionNodeAnimationOptions = {
+  ...labelAnimationProps,
+  exit: {translateY: -8, opacity: 0},
 };
 
 function ActionsBarPriority({
   anySelected,
-  narrowViewport,
+  columns,
   displayReprocessingActions,
   pageSelected,
   queryCount,
@@ -73,148 +80,162 @@ function ActionsBarPriority({
   handleDelete,
   handleMerge,
   handleUpdate,
-  sort,
+  isStuck,
+  toggleSelectAllVisible,
   selectedProjectSlug,
-  onSortChange,
+  selectionEnabled,
   onSelectStatsPeriod,
-  isSavedSearchesOpen,
   statsPeriod,
   selection,
 }: {
   allInQuerySelected: boolean;
   anySelected: boolean;
+  columns: StreamGroupColumn[];
   displayReprocessingActions: boolean;
   handleDelete: () => void;
   handleMerge: () => void;
   handleUpdate: (data: IssueUpdateData) => void;
-  isSavedSearchesOpen: boolean;
+  isStuck: boolean;
   multiSelected: boolean;
-  narrowViewport: boolean;
   onSelectStatsPeriod: (period: string) => void;
-  onSortChange: (sort: string) => void;
   pageSelected: boolean;
   query: string;
   queryCount: number;
   selectedIdsSet: Set<string>;
   selectedProjectSlug: string | undefined;
   selection: PageFilters;
-  sort: string;
+  selectionEnabled: boolean;
   statsPeriod: string;
+  toggleSelectAllVisible: () => void;
 }) {
-  const organization = useOrganization();
-  const shouldDisplayActions = anySelected && !narrowViewport;
-  const screen = useBreakpoints();
+  const shouldDisplayActions = anySelected && selectionEnabled;
 
   return (
-    <ActionsBarContainer
-      narrowHeader={organization.features.includes('issue-stream-table-layout')}
-    >
-      {!narrowViewport && (
-        <ActionsCheckbox isReprocessingQuery={displayReprocessingActions}>
-          <Checkbox
-            onChange={() => SelectedGroupStore.toggleSelectAll()}
-            checked={pageSelected || (anySelected ? 'indeterminate' : false)}
-            aria-label={pageSelected ? t('Deselect all') : t('Select all')}
-            disabled={displayReprocessingActions}
-          />
-        </ActionsCheckbox>
-      )}
-      {!displayReprocessingActions && (
-        <AnimatePresence initial={false} mode="wait">
-          {shouldDisplayActions ? (
-            <HeaderButtonsWrapper key="actions" {...animationProps}>
-              <ActionSet
-                queryCount={queryCount}
-                query={query}
-                issues={selectedIdsSet}
-                allInQuerySelected={allInQuerySelected}
-                anySelected={anySelected}
-                multiSelected={multiSelected}
-                selectedProjectSlug={selectedProjectSlug}
-                onShouldConfirm={action =>
-                  shouldConfirm(action, {pageSelected, selectedIdsSet})
-                }
-                onDelete={handleDelete}
-                onMerge={handleMerge}
-                onUpdate={handleUpdate}
-              />
-            </HeaderButtonsWrapper>
-          ) : organization.features.includes('issue-stream-table-layout') ? (
-            <NarrowHeaderButtonsWrapper>
-              <IssueStreamHeaderLabel>{t('Issue')}</IssueStreamHeaderLabel>
-              {/* Ideally we could use a smaller option, xxsmall */}
-              {screen.xsmall && <HeaderDivider />}
-            </NarrowHeaderButtonsWrapper>
-          ) : (
-            <HeaderButtonsWrapper key="sort" {...animationProps}>
-              <IssueListSortOptions sort={sort} query={query} onSelect={onSortChange} />
-            </HeaderButtonsWrapper>
-          )}
-        </AnimatePresence>
-      )}
-      <AnimatePresence initial={false} mode="wait">
-        {!anySelected ? (
-          <AnimatedHeaderItemsContainer key="headers" {...animationProps}>
-            <Headers
-              onSelectStatsPeriod={onSelectStatsPeriod}
-              selection={selection}
-              statsPeriod={statsPeriod}
-              isReprocessingQuery={displayReprocessingActions}
-              isSavedSearchesOpen={isSavedSearchesOpen}
-            />
-          </AnimatedHeaderItemsContainer>
-        ) : (
-          !organization.features.includes('issue-stream-table-layout') && (
-            <motion.div key="sort" {...animationProps}>
-              <SortDropdownMargin>
-                <IssueListSortOptions sort={sort} query={query} onSelect={onSortChange} />
-              </SortDropdownMargin>
-            </motion.div>
-          )
-        )}
+    <StreamGroupHeaderRow square={isStuck}>
+      <AnimatePresence initial={false}>
+        {columns.map(column => {
+          if (column.key === 'select') {
+            return (
+              <SelectHeaderCell key={column.key}>
+                <Flex>
+                  <Checkbox
+                    onChange={toggleSelectAllVisible}
+                    checked={pageSelected || (anySelected ? 'indeterminate' : false)}
+                    aria-label={pageSelected ? t('Deselect all') : t('Select all')}
+                    disabled={displayReprocessingActions}
+                  />
+                </Flex>
+              </SelectHeaderCell>
+            );
+          }
+
+          if (column.key === 'issue') {
+            return (
+              <StreamGroupHeaderCell
+                key={column.key}
+                column={column}
+                variant={shouldDisplayActions ? 'remaining' : undefined}
+              >
+                <AnimatePresence initial={false} mode="wait">
+                  {shouldDisplayActions ? (
+                    displayReprocessingActions ? null : (
+                      <ActionSetGrid
+                        key="actions"
+                        width={{zero: 'auto', '4xl': '50%'}}
+                        gap="xs"
+                        flow="column"
+                        justify="start"
+                        whiteSpace="nowrap"
+                        {...actionsAnimationProps}
+                      >
+                        <ActionSet
+                          queryCount={queryCount}
+                          query={query}
+                          issues={selectedIdsSet}
+                          allInQuerySelected={allInQuerySelected}
+                          anySelected={anySelected}
+                          multiSelected={multiSelected}
+                          selectedProjectSlug={selectedProjectSlug}
+                          onShouldConfirm={action =>
+                            shouldConfirm(action, {pageSelected, selectedIdsSet})
+                          }
+                          onDelete={handleDelete}
+                          onMerge={handleMerge}
+                          onUpdate={handleUpdate}
+                        />
+                      </ActionSetGrid>
+                    )
+                  ) : (
+                    <motion.div key="label" {...labelAnimationProps}>
+                      {STREAM_GROUP_HEADER_LABELS[column.key]}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </StreamGroupHeaderCell>
+            );
+          }
+
+          if (shouldDisplayActions) {
+            return null;
+          }
+
+          return (
+            <StreamGroupHeaderCell key={column.key} column={column}>
+              <motion.div {...labelAnimationProps}>
+                {column.key === 'graph' ? (
+                  <TrendHeader
+                    onSelectStatsPeriod={onSelectStatsPeriod}
+                    selection={selection}
+                    statsPeriod={statsPeriod}
+                  />
+                ) : (
+                  STREAM_GROUP_HEADER_LABELS[column.key]
+                )}
+              </motion.div>
+            </StreamGroupHeaderCell>
+          );
+        })}
       </AnimatePresence>
-    </ActionsBarContainer>
+    </StreamGroupHeaderRow>
   );
 }
 
-function IssueListActions({
+export function IssueListActions({
   allResultsVisible,
+  columns,
   displayReprocessingActions,
   groupIds,
   onActionTaken,
   onDelete,
   onSelectStatsPeriod,
-  onSortChange,
   queryCount,
   query,
   selection,
+  selectionEnabled,
   sort,
   statsPeriod,
 }: IssueListActionsProps) {
   const api = useApi();
   const queryClient = useQueryClient();
   const organization = useOrganization();
-  const {
-    pageSelected,
-    multiSelected,
-    anySelected,
-    allInQuerySelected,
-    selectedIdsSet,
-    selectedProjectSlug,
-    setAllInQuerySelected,
-  } = useSelectedGroupsState();
-  const [isSavedSearchesOpen] = useSyncedLocalStorageState(
-    SAVED_SEARCHES_SIDEBAR_OPEN_LOCALSTORAGE_KEY,
-    false
-  );
-
-  const disableActions = useMedia(
-    `(max-width: ${
-      isSavedSearchesOpen ? theme.breakpoints.xlarge : theme.breakpoints.medium
-    })`
-  );
-
+  const {setAllInQuerySelected, deselectAll, toggleSelectAllVisible} =
+    useIssueSelectionActions();
+  const {pageSelected, multiSelected, anySelected, allInQuerySelected, selectedIdsSet} =
+    useIssueSelectionSummary();
+  const selectedProjectSlug = useMemo(() => {
+    const projects = Array.from(selectedIdsSet, id => GroupStore.get(id))
+      .filter((group): group is Group => !!group?.project)
+      .map(group => group.project.slug);
+    const uniqProjects = uniq(projects);
+    return uniqProjects.length === 1 ? uniqProjects[0] : undefined;
+  }, [selectedIdsSet]);
+  const area = useAnalyticsArea();
   const numIssues = selectedIdsSet.size;
+  const stickyHeadRef = useRef<HTMLTableSectionElement>(null);
+  const {pageContentTop} = useTopOffset();
+  const isStuck = useIsStuck(stickyHeadRef, {
+    offset: Number.parseInt(pageContentTop, 10) || 0,
+  });
 
   function actionSelectedGroups(callback: (itemIds: string[] | undefined) => void) {
     const selectedIds = allInQuerySelected
@@ -223,7 +244,7 @@ function IssueListActions({
 
     callback(selectedIds);
 
-    SelectedGroupStore.deselectAll();
+    deselectAll();
   }
 
   // TODO: Remove issue.category:error filter when merging/deleting performance issues is supported
@@ -231,40 +252,30 @@ function IssueListActions({
   const queryExcludingPerformanceIssues = `${query ?? ''} issue.category:error`;
 
   function handleDelete() {
-    actionSelectedGroups(itemIds => {
-      bulkDelete(
-        api,
-        {
+    actionSelectedGroups(async itemIds => {
+      try {
+        await bulkDelete(api, {
           orgId: organization.slug,
           itemIds,
           query: queryExcludingPerformanceIssues,
+          sort,
           project: selection.projects,
           environment: selection.environments,
           ...selection.datetime,
-        },
-        {
-          complete: () => {
-            onDelete();
-          },
+        });
+      } catch {
+        // GroupStore already shows the error
+        // oxlint-disable-next-line react/todo
+      } finally {
+        if (itemIds?.length !== 0) {
+          onDelete();
         }
-      );
+      }
     });
   }
 
   function handleMerge() {
-    actionSelectedGroups(itemIds => {
-      mergeGroups(
-        api,
-        {
-          orgId: organization.slug,
-          itemIds,
-          query: queryExcludingPerformanceIssues,
-          project: selection.projects,
-          environment: selection.environments,
-          ...selection.datetime,
-        },
-        {}
-      );
+    actionSelectedGroups(async itemIds => {
       if (selection.projects[0]) {
         const trackProject = ProjectsStore.getById(`${selection.projects[0]}`);
         trackAnalytics('issues_stream.merged', {
@@ -272,121 +283,56 @@ function IssueListActions({
           project_id: trackProject?.id,
           platform: trackProject?.platform,
           items_merged: allInQuerySelected ? 'all_in_query' : itemIds?.length,
+          area,
         });
+      }
+
+      try {
+        await mergeGroups(api, {
+          orgId: organization.slug,
+          itemIds,
+          query: queryExcludingPerformanceIssues,
+          sort,
+          project: selection.projects,
+          environment: selection.environments,
+          ...selection.datetime,
+        });
+      } catch {
+        // GroupStore already shows the error
       }
     });
   }
 
-  // If all selected groups are from the same project, return the project ID.
-  // Otherwise, return the global selection projects. This is important because
-  // resolution in release requires that a project is specified, but the global
-  // selection may not have that information if My Projects is selected.
-  function getSelectedProjectIds(selectedGroupIds: string[] | undefined) {
-    if (!selectedGroupIds) {
-      return selection.projects;
-    }
-
-    const groups = selectedGroupIds.map(id => GroupStore.get(id));
-
-    const projectIds = new Set(groups.map(group => group?.project?.id).filter(defined));
-
-    if (projectIds.size === 1) {
-      return [...projectIds];
-    }
-
-    return selection.projects;
-  }
-
   function handleUpdate(data: IssueUpdateData) {
-    if ('status' in data && data.status === 'ignored') {
-      const statusDetails =
-        'ignoreCount' in data.statusDetails
-          ? 'ignoreCount'
-          : 'ignoreDuration' in data.statusDetails
-            ? 'ignoreDuration'
-            : 'ignoreUserCount' in data.statusDetails
-              ? 'ignoreUserCount'
-              : undefined;
-      trackAnalytics('issues_stream.archived', {
-        action_status_details: statusDetails,
-        action_substatus: data.substatus,
-        organization,
-      });
-    }
-
-    if ('priority' in data) {
-      trackAnalytics('issues_stream.updated_priority', {
-        organization,
-        priority: data.priority,
-      });
-    }
-
     actionSelectedGroups(itemIds => {
-      // If `itemIds` is undefined then it means we expect to bulk update all items
-      // that match the query.
-      //
-      // We need to always respect the projects selected in the global selection header:
-      // * users with no global views requires a project to be specified
-      // * users with global views need to be explicit about what projects the query will run against
-      const projectConstraints = {project: getSelectedProjectIds(itemIds)};
-
-      if (itemIds?.length) {
-        addLoadingMessage(t('Saving changes\u2026'));
-      }
-
-      bulkUpdate(
+      performBulkUpdate({
         api,
-        {
-          orgId: organization.slug,
-          itemIds,
-          data,
-          query,
-          environment: selection.environments,
-          failSilently: true,
-          ...projectConstraints,
-          ...selection.datetime,
+        data,
+        itemIds,
+        organizationSlug: organization.slug,
+        query,
+        selection,
+        sort,
+        onSuccess: updatedItemIds => {
+          onActionTaken?.(updatedItemIds ?? [], data);
+          invalidateIssueQueries({
+            itemIds: updatedItemIds,
+            organizationSlug: organization.slug,
+            queryClient,
+          });
         },
-        {
-          success: () => {
-            clearIndicators();
-            onActionTaken?.(itemIds ?? [], data);
-
-            // Prevents stale data on issue details
-            if (itemIds?.length) {
-              for (const itemId of itemIds) {
-                queryClient.invalidateQueries({
-                  queryKey: [`/organizations/${organization.slug}/issues/${itemId}/`],
-                  exact: false,
-                });
-              }
-            } else {
-              // If we're doing a full query update we invalidate all issue queries to be safe
-              queryClient.invalidateQueries({
-                predicate: apiQuery =>
-                  typeof apiQuery.queryKey[0] === 'string' &&
-                  apiQuery.queryKey[0].startsWith(
-                    `/organizations/${organization.slug}/issues/`
-                  ),
-              });
-            }
-          },
-          error: () => {
-            clearIndicators();
-            addErrorMessage(t('Unable to update issues'));
-          },
-        }
-      );
+      });
     });
   }
 
   return (
-    <StickyActions>
+    <StyledStickyHead ref={stickyHeadRef}>
       <ActionsBarPriority
+        isStuck={isStuck}
         query={query}
         queryCount={queryCount}
         selection={selection}
         statsPeriod={statsPeriod}
-        onSortChange={onSortChange}
         allInQuerySelected={allInQuerySelected}
         pageSelected={pageSelected}
         selectedIdsSet={selectedIdsSet}
@@ -394,95 +340,55 @@ function IssueListActions({
         handleDelete={handleDelete}
         handleMerge={handleMerge}
         handleUpdate={handleUpdate}
+        toggleSelectAllVisible={toggleSelectAllVisible}
         multiSelected={multiSelected}
-        narrowViewport={disableActions}
+        columns={columns}
+        selectionEnabled={selectionEnabled}
         selectedProjectSlug={selectedProjectSlug}
-        isSavedSearchesOpen={isSavedSearchesOpen}
-        sort={sort}
         anySelected={anySelected}
         onSelectStatsPeriod={onSelectStatsPeriod}
       />
       {!allResultsVisible && pageSelected && (
-        <StyledAlert type="warning" system>
-          <SelectAllNotice data-test-id="issue-list-select-all-notice">
-            {allInQuerySelected ? (
-              queryCount >= BULK_LIMIT ? (
-                tct(
-                  'Selected up to the first [count] issues that match this search query.',
-                  {
-                    count: BULK_LIMIT_STR,
-                  }
+        <SimpleTable.FullWidthRow>
+          <Alert system variant="info">
+            <Flex justify="start" wrap="wrap" gap="md">
+              {allInQuerySelected ? (
+                queryCount >= BULK_LIMIT ? (
+                  tct(
+                    'Selected up to the first [count] issues that match this search query.',
+                    {count: BULK_LIMIT_STR}
+                  )
+                ) : (
+                  tct('Selected all [count] issues that match this search query.', {
+                    count: queryCount,
+                  })
                 )
               ) : (
-                tct('Selected all [count] issues that match this search query.', {
-                  count: queryCount,
-                })
-              )
-            ) : (
-              <Fragment>
-                {tn(
-                  '%s issue on this page selected.',
-                  '%s issues on this page selected.',
-                  numIssues
-                )}
-                <SelectAllLink
-                  onClick={() => setAllInQuerySelected(true)}
-                  data-test-id="issue-list-select-all-notice-link"
-                >
-                  {queryCount >= BULK_LIMIT
-                    ? tct(
-                        'Select the first [count] issues that match this search query.',
-                        {
-                          count: BULK_LIMIT_STR,
-                        }
-                      )
-                    : tct('Select all [count] issues that match this search query.', {
-                        count: queryCount,
-                      })}
-                </SelectAllLink>
-              </Fragment>
-            )}
-          </SelectAllNotice>
-        </StyledAlert>
+                <Fragment>
+                  {tn(
+                    '%s issue on this page selected.',
+                    '%s issues on this page selected.',
+                    numIssues
+                  )}
+
+                  <a onClick={() => setAllInQuerySelected(true)}>
+                    {queryCount >= BULK_LIMIT
+                      ? tct(
+                          'Select the first [count] issues that match this search query.',
+                          {count: BULK_LIMIT_STR}
+                        )
+                      : tct('Select all [count] issues that match this search query.', {
+                          count: queryCount,
+                        })}
+                  </a>
+                </Fragment>
+              )}
+            </Flex>
+          </Alert>
+        </SimpleTable.FullWidthRow>
       )}
-    </StickyActions>
+    </StyledStickyHead>
   );
-}
-
-function useSelectedGroupsState() {
-  const [allInQuerySelected, setAllInQuerySelected] = useState(false);
-  const selectedGroupState = useLegacyStore(SelectedGroupStore);
-  const selectedIds = SelectedGroupStore.getSelectedIds();
-
-  const projects = [...selectedIds]
-    .map(id => GroupStore.get(id))
-    .filter((group): group is Group => !!group?.project)
-    .map(group => group.project.slug);
-
-  const uniqProjects = uniq(projects);
-  // we only want selectedProjectSlug set if there is 1 project
-  // more or fewer should result in a null so that the action toolbar
-  // can behave correctly.
-  const selectedProjectSlug = uniqProjects.length === 1 ? uniqProjects[0] : undefined;
-
-  const pageSelected = SelectedGroupStore.allSelected();
-  const multiSelected = SelectedGroupStore.multiSelected();
-  const anySelected = SelectedGroupStore.anySelected();
-  const selectedIdsSet = SelectedGroupStore.getSelectedIds();
-
-  useEffect(() => {
-    setAllInQuerySelected(false);
-  }, [selectedGroupState]);
-
-  return {
-    pageSelected,
-    multiSelected,
-    anySelected,
-    allInQuerySelected,
-    selectedIdsSet,
-    selectedProjectSlug,
-    setAllInQuerySelected,
-  };
 }
 
 function shouldConfirm(
@@ -506,100 +412,16 @@ function shouldConfirm(
   }
 }
 
-export const HeaderDivider = styled(motion.div)`
-  background-color: ${p => p.theme.gray200};
-  width: 1px;
-  border-radius: ${p => p.theme.borderRadius};
+const ActionSetGrid = styled(motion.create(Grid))`
+  font-weight: ${p => p.theme.font.weight.sans.regular};
 `;
 
-const StickyActions = styled(Sticky)`
-  z-index: ${p => p.theme.zIndex.issuesList.stickyHeader};
-
-  /* Remove border radius from the action bar when stuck. Without this there is
-   * a small gap where color can peek through. */
-  &[data-stuck] > div {
-    border-radius: 0;
-  }
-
-  border-bottom: 1px solid ${p => p.theme.border};
-  border-top: none;
-  border-radius: ${p => p.theme.panelBorderRadius} ${p => p.theme.panelBorderRadius} 0 0;
+const SelectHeaderCell = styled(SimpleTable.HeaderCell)`
+  padding: 0 0 0 ${p => p.theme.space.xl};
 `;
 
-const ActionsBarContainer = styled('div')<{narrowHeader: boolean}>`
-  display: flex;
-  min-height: ${p => (p.narrowHeader ? '36px' : '45px')};
-  padding-top: ${p => (p.narrowHeader ? space(0.5) : space(1))};
-  padding-bottom: ${p => (p.narrowHeader ? space(0.5) : space(1))};
-  align-items: center;
-  background: ${p => p.theme.backgroundSecondary};
-  border-radius: ${p => p.theme.panelBorderRadius} ${p => p.theme.panelBorderRadius} 0 0;
+const StyledStickyHead = styled(SimpleTable.Head)`
+  position: sticky;
+  top: var(${TOP_BAR_HEIGHT_CSS_VAR}, 0px);
+  z-index: ${p => p.theme.zIndex.header};
 `;
-
-const ActionsCheckbox = styled('div')<{isReprocessingQuery: boolean}>`
-  display: flex;
-  align-items: center;
-  padding-left: ${space(2)};
-  margin-bottom: 1px;
-  ${p => p.isReprocessingQuery && 'flex: 1'};
-`;
-
-const HeaderButtonsWrapper = styled(motion.div)`
-  @media (min-width: ${p => p.theme.breakpoints.large}) {
-    width: 50%;
-  }
-  flex: 1;
-  margin: 0 ${space(1)};
-  display: grid;
-  gap: ${space(0.5)};
-  grid-auto-flow: column;
-  justify-content: flex-start;
-  white-space: nowrap;
-`;
-
-const NarrowHeaderButtonsWrapper = styled(motion.div)`
-  @media (min-width: ${p => p.theme.breakpoints.large}) {
-    width: 50%;
-  }
-  flex: 1;
-  margin-left: ${space(1)};
-  margin-right: ${space(2)};
-  display: grid;
-  gap: ${space(0.5)};
-  grid-auto-flow: column;
-  justify-content: space-between;
-  white-space: nowrap;
-`;
-
-const SelectAllNotice = styled('div')`
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-
-  a:not([role='button']) {
-    color: ${p => p.theme.linkColor};
-    border-bottom: none;
-  }
-`;
-
-const SelectAllLink = styled('a')`
-  margin-left: ${space(1)};
-`;
-
-const SortDropdownMargin = styled('div')`
-  margin-right: ${space(1)};
-`;
-
-const AnimatedHeaderItemsContainer = styled(motion.div)`
-  display: flex;
-  align-items: center;
-`;
-
-const StyledAlert = styled(Alert)`
-  margin-bottom: 0;
-  border-bottom: none;
-`;
-
-export {IssueListActions};
-
-export default IssueListActions;

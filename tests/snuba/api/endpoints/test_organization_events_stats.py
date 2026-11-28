@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
 from datetime import timedelta
 from typing import Any, TypedDict
 from unittest import mock
 from uuid import uuid4
 
 import pytest
-from dateutil.parser import parse as parse_date
 from django.urls import reverse
+from rest_framework.response import Response
 from snuba_sdk import Entity
 from snuba_sdk.column import Column
 from snuba_sdk.conditions import Condition, Op
@@ -16,13 +17,15 @@ from snuba_sdk.function import Function
 
 from sentry.constants import MAX_TOP_EVENTS
 from sentry.issues.grouptype import ProfileFileIOGroupType
+from sentry.models.group import Group
 from sentry.models.project import Project
 from sentry.models.transaction_threshold import ProjectTransactionThreshold, TransactionMetric
 from sentry.snuba.discover import OTHER_KEY
-from sentry.testutils.cases import APITestCase, ProfilesSnubaTestCase, SnubaTestCase
+from sentry.testutils.cases import APITestCase, OurLogTestCase, ProfilesSnubaTestCase, SnubaTestCase
 from sentry.testutils.helpers.datetime import before_now
 from sentry.utils.samples import load_data
 from tests.sentry.issues.test_utils import SearchIssueTestMixin
+from tests.sentry.search.events.builder.test_discover import reject_column_resolution
 
 pytestmark = pytest.mark.sentry_metrics
 
@@ -36,7 +39,7 @@ class _EventDataDict(TypedDict):
 class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssueTestMixin):
     endpoint = "sentry-api-0-organization-events-stats"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
         self.authed_user = self.user
@@ -81,17 +84,25 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             "sentry-api-0-organization-events-stats",
             kwargs={"organization_id_or_slug": self.project.organization.slug},
         )
-        self.features = {}
+        self.features: dict[str, bool] = {}
 
-    def do_request(self, data, url=None, features=None):
+    def do_request(
+        self,
+        data: dict[str, Any],
+        url: str | None = None,
+        features: dict[str, bool] | None = None,
+    ) -> Response:
         if features is None:
             features = {"organizations:discover-basic": True}
         features.update(self.features)
         with self.feature(features):
-            return self.client.get(self.url if url is None else url, data=data, format="json")
+            response: Response[Any] = self.client.get(
+                self.url if url is None else url, data=data, format="json"
+            )
+            return response
 
     @pytest.mark.querybuilder
-    def test_simple(self):
+    def test_simple(self) -> None:
         response = self.do_request(
             {
                 "start": self.day_ago,
@@ -102,7 +113,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 2}]]
 
-    def test_generic_issue(self):
+    def test_generic_issue(self) -> None:
         _, _, group_info = self.store_search_issue(
             self.project.id,
             self.user.id,
@@ -142,7 +153,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 2}]]
 
-    def test_generic_issue_calculated_interval(self):
+    def test_generic_issue_calculated_interval(self) -> None:
         """Test that a 4h interval returns the correct generic event stats.
         This follows a different code path than 1h or 1d as the IssuePlatformTimeSeriesQueryBuilder
         does some calculation to create the time column."""
@@ -185,7 +196,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 3}], [{"count": 0}]]
 
-    def test_errors_dataset(self):
+    def test_errors_dataset(self) -> None:
         response = self.do_request(
             {
                 "start": self.day_ago,
@@ -198,7 +209,112 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 2}]]
 
-    def test_errors_dataset_no_query(self):
+    def test_errors_dataset_has_trace(self) -> None:
+        """The has:trace filters limit error stats to events containing the requested ID."""
+        traced_event = self.store_event(
+            data={
+                "event_id": uuid4().hex,
+                "message": "event with a trace",
+                "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
+                "fingerprint": ["has-trace-group"],
+                "tags": {"sentry:user": self.user.email},
+                "contexts": {
+                    "trace": {
+                        "trace_id": uuid4().hex,
+                        "span_id": uuid4().hex[:16],
+                    }
+                },
+            },
+            project_id=self.project.id,
+        )
+        untraced_event = self.store_event(
+            data={
+                "event_id": uuid4().hex,
+                "message": "event without a trace",
+                "timestamp": (self.day_ago + timedelta(hours=1, minutes=2)).isoformat(),
+                "fingerprint": ["has-trace-group"],
+                "tags": {"sentry:user": self.user2.email},
+            },
+            project_id=self.project.id,
+        )
+        assert untraced_event.group_id == traced_event.group_id
+        assert traced_event.group is not None
+
+        for trace_field in ["trace", "trace.span"]:
+            response = self.do_request(
+                {
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=2),
+                    "interval": "1h",
+                    "dataset": "errors",
+                    "project": self.project.id,
+                    "query": f"issue:{traced_event.group.qualified_short_id} has:{trace_field}",
+                    "yAxis": ["count()", "count_unique(user)"],
+                    "partial": "1",
+                },
+            )
+
+            assert response.status_code == 200, response.content
+            assert [attrs for _time, attrs in response.data["count()"]["data"]] == [
+                [{"count": 1}],
+                [{"count": 1}],
+            ]
+            assert [attrs for _time, attrs in response.data["count_unique(user)"]["data"]] == [
+                [{"count": 1}],
+                [{"count": 1}],
+            ]
+
+    def test_errors_dataset_with_environment(self) -> None:
+        environment = self.create_environment(project=self.project)
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "very bad",
+                "timestamp": (self.day_ago + timedelta(minutes=1)).isoformat(),
+                "fingerprint": ["group1"],
+                "tags": {"sentry:user": self.user.email},
+                "environment": environment.name,
+            },
+            project_id=self.project.id,
+        )
+        response = self.do_request(
+            {
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
+                "interval": "1h",
+                "dataset": "errors",
+                "query": f"environment:{environment.name.split(' ')[0]}*",
+            },
+        )
+        assert response.status_code == 200, response.content
+        assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 0}]]
+
+    def test_errors_dataset_with_list_environments(self) -> None:
+        environment = self.create_environment(project=self.project)
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "very bad",
+                "timestamp": (self.day_ago + timedelta(minutes=1)).isoformat(),
+                "fingerprint": ["group1"],
+                "tags": {"sentry:user": self.user.email},
+                "environment": environment.name,
+            },
+            project_id=self.project.id,
+        )
+        response = self.do_request(
+            {
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
+                "interval": "1h",
+                "dataset": "errors",
+                "query": f"environment:[{environment.name.split(' ')[0]}*,*{environment.name.split(' ')[-1]}]",
+            },
+        )
+        assert response.status_code == 200, response.content
+        assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 0}]]
+
+    def test_errors_dataset_no_query(self) -> None:
         response = self.do_request(
             {
                 "start": self.day_ago,
@@ -210,7 +326,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 2}]]
 
-    def test_misaligned_last_bucket(self):
+    def test_misaligned_last_bucket(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago - timedelta(minutes=30),
@@ -227,7 +343,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 2}],
         ]
 
-    def test_no_projects(self):
+    def test_no_projects(self) -> None:
         org = self.create_organization(owner=self.user)
         self.login_as(user=self.user)
 
@@ -239,7 +355,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 0
 
-    def test_user_count(self):
+    def test_user_count(self) -> None:
         self.store_event(
             data={
                 "event_id": "d" * 32,
@@ -261,7 +377,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 2}], [{"count": 1}]]
 
-    def test_discover2_backwards_compatibility(self):
+    def test_discover2_backwards_compatibility(self) -> None:
         response = self.do_request(
             data={
                 "project": self.project.id,
@@ -286,7 +402,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) > 0
 
-    def test_with_event_count_flag(self):
+    def test_with_event_count_flag(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -299,7 +415,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 2}]]
 
-    def test_performance_view_feature(self):
+    def test_without_discover_basic(self) -> None:
         response = self.do_request(
             data={
                 "end": before_now(),
@@ -308,14 +424,11 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
                 "interval": "30m",
                 "yAxis": "count()",
             },
-            features={
-                "organizations:performance-view": True,
-                "organizations:discover-basic": False,
-            },
+            features={"organizations:discover-basic": False},
         )
         assert response.status_code == 200, response.content
 
-    def test_apdex_divide_by_zero(self):
+    def test_apdex_divide_by_zero(self) -> None:
         ProjectTransactionThreshold.objects.create(
             project=self.project,
             organization=self.project.organization,
@@ -353,7 +466,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 0}],
         ]
 
-    def test_aggregate_function_apdex(self):
+    def test_aggregate_function_apdex(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
 
@@ -440,7 +553,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 0}],
         ]
 
-    def test_aggregate_function_count(self):
+    def test_aggregate_function_count(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -452,7 +565,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 2}]]
 
-    def test_invalid_aggregate(self):
+    def test_invalid_aggregate(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -463,7 +576,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         )
         assert response.status_code == 400, response.content
 
-    def test_aggregate_function_user_count(self):
+    def test_aggregate_function_user_count(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -475,7 +588,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200, response.content
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 1}], [{"count": 1}]]
 
-    def test_aggregate_invalid(self):
+    def test_aggregate_invalid(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -486,7 +599,38 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         )
         assert response.status_code == 400, response.content
 
-    def test_throughput_meta(self):
+    def test_aggregate_invalid_expression(self) -> None:
+        with reject_column_resolution("count() as invalid_alias"):
+            response = self.do_request(
+                data={
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=2),
+                    "interval": "1h",
+                    "yAxis": "count() as invalid_alias",
+                },
+            )
+        assert response.status_code == 400, response.content
+        assert response.data["detail"] == 'Invalid field "count() as invalid_alias": invalid alias'
+
+    def test_uptime_results_timeseries_unsupported(self) -> None:
+        response = self.do_request(
+            data={
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
+                "interval": "1h",
+                "yAxis": "count()",
+                "project": self.project.id,
+                "dataset": "uptime_results",
+            },
+        )
+        assert response.status_code == 400, response.content
+        assert response.data["detail"] == (
+            "Timeseries queries are not supported for dataset uptime_results. "
+            "Use the events endpoint for table queries on this dataset, "
+            "or choose a dataset that supports timeseries."
+        )
+
+    def test_throughput_meta(self) -> None:
         project = self.create_project()
         # Each of these denotes how many events to create in each hour
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -548,7 +692,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             }
             assert meta["units"] == {"time": None, axis: "1/second"}
 
-    def test_throughput_epm_hour_rollup(self):
+    def test_throughput_epm_hour_rollup(self) -> None:
         project = self.create_project()
         # Each of these denotes how many events to create in each hour
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -585,7 +729,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             for test in zip(event_counts, rows):
                 assert test[1][1][0]["count"] == test[0] / (3600.0 / 60.0)
 
-    def test_throughput_epm_day_rollup(self):
+    def test_throughput_epm_day_rollup(self) -> None:
         project = self.create_project()
         # Each of these denotes how many events to create in each minute
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -620,7 +764,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
 
             assert data[0][1][0]["count"] == sum(event_counts) / (86400.0 / 60.0)
 
-    def test_throughput_eps_minute_rollup(self):
+    def test_throughput_eps_minute_rollup(self) -> None:
         project = self.create_project()
         # Each of these denotes how many events to create in each minute
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -657,7 +801,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             for test in zip(event_counts, rows):
                 assert test[1][1][0]["count"] == test[0] / 60.0
 
-    def test_throughput_eps_no_rollup(self):
+    def test_throughput_eps_no_rollup(self) -> None:
         project = self.create_project()
         # Each of these denotes how many events to create in each minute
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -696,7 +840,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         for row in rows:
             assert row[1][0]["count"] == 1
 
-    def test_transaction_events(self):
+    def test_transaction_events(self) -> None:
         prototype = {
             "type": "transaction",
             "transaction": "api.issue.delete",
@@ -734,7 +878,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             # windows land.
             assert len(items) >= 3
 
-    def test_project_id_query_filter(self):
+    def test_project_id_query_filter(self) -> None:
         response = self.do_request(
             data={
                 "end": before_now(),
@@ -746,7 +890,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         )
         assert response.status_code == 200
 
-    def test_latest_release_query_filter(self):
+    def test_latest_release_query_filter(self) -> None:
         response = self.do_request(
             data={
                 "project": self.project.id,
@@ -759,7 +903,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         )
         assert response.status_code == 200
 
-    def test_conditional_filter(self):
+    def test_conditional_filter(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -776,7 +920,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert data[0][1][0]["count"] == 1
         assert data[2][1][0]["count"] == 1
 
-    def test_simple_multiple_yaxis(self):
+    def test_simple_multiple_yaxis(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -798,7 +942,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 2}],
         ]
 
-    def test_equation_yaxis(self):
+    def test_equation_yaxis(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -815,7 +959,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 0.02}],
         ]
 
-    def test_eps_equation(self):
+    def test_eps_equation(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -830,7 +974,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert pytest.approx(0.000556, abs=0.0001) == response.data["data"][0][1][0]["count"]
         assert pytest.approx(0.001112, abs=0.0001) == response.data["data"][1][1][0]["count"]
 
-    def test_epm_equation(self):
+    def test_epm_equation(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -845,7 +989,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert pytest.approx(0.03334, abs=0.01) == response.data["data"][0][1][0]["count"]
         assert pytest.approx(0.06667, abs=0.01) == response.data["data"][1][1][0]["count"]
 
-    def test_equation_mixed_multi_yaxis(self):
+    def test_equation_mixed_multi_yaxis(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -867,7 +1011,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 200}],
         ]
 
-    def test_equation_multi_yaxis(self):
+    def test_equation_multi_yaxis(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -889,7 +1033,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 200}],
         ]
 
-    def test_large_interval_no_drop_values(self):
+    def test_large_interval_no_drop_values(self) -> None:
         self.store_event(
             data={
                 "event_id": "d" * 32,
@@ -914,7 +1058,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert [attrs for time, attrs in response.data["data"]] == [[{"count": 0}], [{"count": 1}]]
 
     @mock.patch("sentry.snuba.discover.timeseries_query", return_value={})
-    def test_multiple_yaxis_only_one_query(self, mock_query):
+    def test_multiple_yaxis_only_one_query(self, mock_query: mock.MagicMock) -> None:
         self.do_request(
             data={
                 "project": self.project.id,
@@ -928,7 +1072,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert mock_query.call_count == 1
 
     @mock.patch("sentry.snuba.discover.bulk_snuba_queries", return_value=[{"data": []}])
-    def test_invalid_interval(self, mock_query):
+    def test_invalid_interval(self, mock_query: mock.MagicMock) -> None:
         self.do_request(
             data={
                 "end": before_now(),
@@ -955,7 +1099,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         # Should've reset to the default for 24h
         assert mock_query.mock_calls[1].args[0][0].query.granularity.granularity == 300
 
-    def test_out_of_retention(self):
+    def test_out_of_retention(self) -> None:
         with self.options({"system.event-retention-days": 10}):
             response = self.do_request(
                 data={
@@ -969,7 +1113,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 400
 
     @mock.patch("sentry.utils.snuba.quantize_time")
-    def test_quantize_dates(self, mock_quantize):
+    def test_quantize_dates(self, mock_quantize: mock.MagicMock) -> None:
         mock_quantize.return_value = before_now(days=1)
         # Don't quantize short time periods
         self.do_request(
@@ -995,7 +1139,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
 
         assert len(mock_quantize.mock_calls) == 2
 
-    def test_with_zerofill(self):
+    def test_with_zerofill(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -1012,31 +1156,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 0}],
         ]
 
-    def test_without_zerofill(self):
-        start = self.day_ago.isoformat()
-        end = (self.day_ago + timedelta(hours=2)).isoformat()
-        response = self.do_request(
-            data={
-                "start": start,
-                "end": end,
-                "interval": "30m",
-                "withoutZerofill": "1",
-            },
-            features={
-                "organizations:performance-chart-interpolation": True,
-                "organizations:discover-basic": True,
-            },
-        )
-
-        assert response.status_code == 200, response.content
-        assert [attrs for time, attrs in response.data["data"]] == [
-            [{"count": 1}],
-            [{"count": 2}],
-        ]
-        assert response.data["start"] == parse_date(start).timestamp()
-        assert response.data["end"] == parse_date(end).timestamp()
-
-    def test_comparison_error_dataset(self):
+    def test_comparison_error_dataset(self) -> None:
         self.store_event(
             data={
                 "timestamp": (self.day_ago + timedelta(days=-1, minutes=1)).isoformat(),
@@ -1072,7 +1192,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 2, "comparisonCount": 1}],
         ]
 
-    def test_comparison(self):
+    def test_comparison(self) -> None:
         self.store_event(
             data={
                 "timestamp": (self.day_ago + timedelta(days=-1, minutes=1)).isoformat(),
@@ -1107,7 +1227,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             [{"count": 2, "comparisonCount": 1}],
         ]
 
-    def test_comparison_invalid(self):
+    def test_comparison_invalid(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -1133,7 +1253,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
             assert response.status_code == 400, response.content
             assert response.data["detail"] == "Comparison period is outside retention window"
 
-    def test_equations_divide_by_zero(self):
+    def test_equations_divide_by_zero(self) -> None:
         response = self.do_request(
             data={
                 "start": self.day_ago,
@@ -1153,7 +1273,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         ]
 
     @mock.patch("sentry.search.events.builder.base.raw_snql_query")
-    def test_profiles_dataset_simple(self, mock_snql_query):
+    def test_profiles_dataset_simple(self, mock_snql_query: mock.MagicMock) -> None:
         mock_snql_query.side_effect = [{"meta": {}, "data": []}]
 
         query = {
@@ -1172,7 +1292,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         response = self.do_request(query, features={"organizations:profiling": True})
         assert response.status_code == 200, response.content
 
-    def test_tag_with_conflicting_function_alias_simple(self):
+    def test_tag_with_conflicting_function_alias_simple(self) -> None:
         for _ in range(7):
             self.store_event(
                 data={
@@ -1207,7 +1327,7 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200
         assert all([interval[1][0]["count"] == 0 for interval in response.data["data"]])
 
-    def test_group_id_tag_simple(self):
+    def test_group_id_tag_simple(self) -> None:
         event_data: _EventDataDict = {
             "data": {
                 "message": "poof",
@@ -1246,9 +1366,61 @@ class OrganizationEventsStatsEndpointTest(APITestCase, SnubaTestCase, SearchIssu
         assert response.status_code == 200
         assert all([interval[1][0]["count"] == 0 for interval in response.data["data"]])
 
+    def _store_platform_tag_collision_events(self) -> Group:
+        group = None
+        for i in range(3):
+            event = self.store_event(
+                data={
+                    "event_id": f"{i + 1}" * 32,
+                    "timestamp": (self.day_ago + timedelta(minutes=i + 1)).isoformat(),
+                    "fingerprint": ["platform-collision-group"],
+                    "tags": {"platform": "SJ1"},
+                },
+                project_id=self.project.id,
+            )
+            group = event.group
+        assert group is not None
+        return group
 
-class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
-    def setUp(self):
+    def test_platform_tag_collision_resolved_correctly(self) -> None:
+        group = self._store_platform_tag_collision_events()
+        response = self.do_request(
+            {
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
+                "interval": "1h",
+                "query": f"issue:{group.qualified_short_id} platform:SJ1",
+                "dataset": "errors",
+                "yAxis": "count()",
+            },
+        )
+        assert response.status_code == 200, response.content
+        total = sum(
+            attrs[0]["count"] for _time, attrs in response.data["data"] if attrs[0]["count"] > 0
+        )
+        assert total == 3
+
+    def test_explicit_tag_query_works(self) -> None:
+        group = self._store_platform_tag_collision_events()
+        response = self.do_request(
+            {
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
+                "interval": "1h",
+                "query": f"issue:{group.qualified_short_id} tags[platform]:SJ1",
+                "dataset": "errors",
+                "yAxis": "count()",
+            },
+        )
+        assert response.status_code == 200, response.content
+        total = sum(
+            attrs[0]["count"] for _time, attrs in response.data["data"] if attrs[0]["count"] > 0
+        )
+        assert total == 3
+
+
+class OrganizationEventsStatsTopNEventsSpans(APITestCase, SnubaTestCase):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
 
@@ -1349,7 +1521,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             kwargs={"organization_id_or_slug": self.project.organization.slug},
         )
 
-    def test_no_top_events_with_project_field(self):
+    def test_no_top_events_with_project_field(self) -> None:
         project = self.create_project()
         with self.feature(self.enabled_features):
             response = self.client.get(
@@ -1374,7 +1546,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         data = response.data["data"]
         assert [attrs for time, attrs in data] == [[{"count": 0}], [{"count": 0}]]
 
-    def test_no_top_events(self):
+    def test_no_top_events(self) -> None:
         project = self.create_project()
         with self.feature(self.enabled_features):
             response = self.client.get(
@@ -1399,7 +1571,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         # Instead, we return a single zero-filled series for an empty graph.
         assert [attrs for time, attrs in data] == [[{"count": 0}], [{"count": 0}]]
 
-    def test_no_top_events_with_multi_axis(self):
+    def test_no_top_events_with_multi_axis(self) -> None:
         project = self.create_project()
         with self.feature(self.enabled_features):
             response = self.client.get(
@@ -1429,7 +1601,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             [{"count": 0}],
         ]
 
-    def test_simple_top_events(self):
+    def test_simple_top_events(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -1451,6 +1623,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[
                 ",".join([message, self.event_data[index]["data"]["user"].get("email", "None")])
             ]
@@ -1463,7 +1636,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 3}] in [attrs for _, attrs in other["data"]]
 
-    def test_simple_top_events_meta(self):
+    def test_simple_top_events_meta(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -1495,7 +1668,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
                 "sum_transaction_duration": "millisecond",
             }
 
-    def test_simple_top_events_meta_no_alias(self):
+    def test_simple_top_events_meta_no_alias(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -1528,7 +1701,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
                 "sum(transaction.duration)": "millisecond",
             }
 
-    def test_top_events_with_projects_other(self):
+    def test_top_events_with_projects_other(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -1554,7 +1727,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert data["Other"]["order"] == 1
         assert [attrs[0]["count"] for _, attrs in data["Other"]["data"]] == [7, 6]
 
-    def test_top_events_with_projects_fields(self):
+    def test_top_events_with_projects_fields(self) -> None:
         # We need to handle the project name fields differently
         for project_field in ["project", "project.name"]:
             with self.feature(self.enabled_features):
@@ -1587,7 +1760,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
                 6,
             ], project_field
 
-    def test_tag_with_conflicting_function_alias_simple(self):
+    def test_tag_with_conflicting_function_alias_simple(self) -> None:
         event_data: _EventDataDict = {
             "data": {
                 "message": "poof",
@@ -1634,7 +1807,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
     @pytest.mark.xfail(
         reason="The response.data[Other] returns 15 locally and returns 16 or 15 remotely."
     )
-    def test_tag_with_conflicting_function_alias_with_other_single_grouping(self):
+    def test_tag_with_conflicting_function_alias_with_other_single_grouping(self) -> None:
         event_data: list[_EventDataDict] = [
             {
                 "data": {
@@ -1682,7 +1855,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             assert response.data["abc"]["data"][0][1] == [{"count": 3}]
             assert response.data["Other"]["data"][0][1] == [{"count": 16}]
 
-    def test_tag_with_conflicting_function_alias_with_other_multiple_groupings(self):
+    def test_tag_with_conflicting_function_alias_with_other_multiple_groupings(self) -> None:
         event_data: list[_EventDataDict] = [
             {
                 "data": {
@@ -1730,7 +1903,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             assert response.data["def,9001"]["data"][0][1] == [{"count": 7}]
             assert response.data["Other"]["data"][0][1] == [{"count": 25}]
 
-    def test_group_id_tag_simple(self):
+    def test_group_id_tag_simple(self) -> None:
         event_data: _EventDataDict = {
             "data": {
                 "message": "poof",
@@ -1773,7 +1946,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             assert response.status_code == 200
             assert all([interval[1][0]["count"] == 0 for interval in response.data["data"]])
 
-    def test_top_events_limits(self):
+    def test_top_events_limits(self) -> None:
         data = {
             "start": self.day_ago.isoformat(),
             "end": (self.day_ago + timedelta(hours=2)).isoformat(),
@@ -1798,7 +1971,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
     @pytest.mark.xfail(
         reason="The response is wrong whenever we have a top events timeseries on project + any other field + aggregation"
     )
-    def test_top_events_with_projects(self):
+    def test_top_events_with_projects(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -1820,6 +1993,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert len(data) == 6
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[",".join([message, event.project.slug])]
             assert results["order"] == index
             assert [{"count": self.event_data[index]["count"]}] in [
@@ -1830,9 +2004,10 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 3}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_with_issue(self):
+    def test_top_events_with_issue(self) -> None:
         # delete a group to make sure if this happens the value becomes unknown
         event_group = self.events[0].group
+        assert event_group is not None
         event_group.delete()
 
         with self.feature(self.enabled_features):
@@ -1862,6 +2037,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             if index == 0 or event.group is None:
                 issue = "unknown"
             else:
+                assert event.group.qualified_short_id is not None
                 issue = event.group.qualified_short_id
 
             results = data[",".join([issue, message])]
@@ -1874,9 +2050,10 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 1}] in [attrs for _, attrs in other["data"]]
 
-    def test_transactions_top_events_with_issue(self):
+    def test_transactions_top_events_with_issue(self) -> None:
         # delete a group to make sure if this happens the value becomes unknown
         event_group = self.events[0].group
+        assert event_group is not None
         event_group.delete()
 
         with self.feature(self.enabled_features):
@@ -1899,7 +2076,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert response.status_code == 200, response.content
         # Just asserting that this doesn't fail, issue on transactions dataset doesn't mean anything
 
-    def test_top_events_with_transaction_status(self):
+    def test_top_events_with_transaction_status(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -1922,9 +2099,10 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert "ok" in data
 
     @mock.patch("sentry.models.GroupManager.get_issues_mapping")
-    def test_top_events_with_unknown_issue(self, mock_issues_mapping):
+    def test_top_events_with_unknown_issue(self, mock_issues_mapping: mock.MagicMock) -> None:
         event = self.events[0]
         event_data = self.event_data[0]
+        assert event.group is not None
 
         # ensure that the issue mapping returns None for the issue
         mock_issues_mapping.return_value = {event.group.id: None}
@@ -1957,7 +2135,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         "sentry.search.events.builder.base.raw_snql_query",
         side_effect=[{"data": [{"issue.id": 1}], "meta": []}, {"data": [], "meta": []}],
     )
-    def test_top_events_with_issue_check_query_conditions(self, mock_query):
+    def test_top_events_with_issue_check_query_conditions(self, mock_query: mock.MagicMock) -> None:
         """ "Intentionally separate from test_top_events_with_issue
 
         This is to test against a bug where the condition for issues wasn't included and we'd be missing data for
@@ -1985,7 +2163,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             in mock_query.mock_calls[1].args[0].query.where
         )
 
-    def test_top_events_with_functions(self):
+    def test_top_events_with_functions(self) -> None:
         for dataset in ["transactions", "discover"]:
             with self.feature(self.enabled_features):
                 response = self.client.get(
@@ -2012,7 +2190,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             assert results["order"] == 0
             assert [attrs for time, attrs in results["data"]] == [[{"count": 3}], [{"count": 0}]]
 
-    def test_top_events_with_functions_on_different_transactions(self):
+    def test_top_events_with_functions_on_different_transactions(self) -> None:
         """Transaction2 has less events, but takes longer so order should be self.transaction then transaction2"""
         transaction_data = load_data("transaction")
         transaction_data["start_timestamp"] = (self.day_ago + timedelta(minutes=2)).isoformat()
@@ -2047,7 +2225,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert results["order"] == 0
         assert [attrs for time, attrs in results["data"]] == [[{"count": 1}], [{"count": 0}]]
 
-    def test_top_events_with_query(self):
+    def test_top_events_with_query(self) -> None:
         transaction_data = load_data("transaction")
         transaction_data["start_timestamp"] = (self.day_ago + timedelta(minutes=2)).isoformat()
         transaction_data["timestamp"] = (self.day_ago + timedelta(minutes=6)).isoformat()
@@ -2081,7 +2259,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             [{"count": 0}],
         ]
 
-    def test_top_events_with_negated_condition(self):
+    def test_top_events_with_negated_condition(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2105,6 +2283,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[1:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[message]
             assert results["order"] == index
             assert [{"count": self.event_data[index + 1]["count"]}] in [
@@ -2115,7 +2294,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 1}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_with_epm(self):
+    def test_top_events_with_epm(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2137,6 +2316,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[
                 ",".join([message, self.event_data[index]["data"]["user"].get("email", "None")])
             ]
@@ -2149,7 +2329,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 0.05}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_with_multiple_yaxis(self):
+    def test_top_events_with_multiple_yaxis(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2171,6 +2351,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[
                 ",".join([message, self.event_data[index]["data"]["user"].get("email", "None")])
             ]
@@ -2192,7 +2373,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert [{"count": 0.05}] in [attrs for _, attrs in other["epm()"]["data"]]
         assert [{"count": 3}] in [attrs for _, attrs in other["count()"]["data"]]
 
-    def test_top_events_with_boolean(self):
+    def test_top_events_with_boolean(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2214,6 +2395,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[",".join(["False", message])]
             assert results["order"] == index
             assert [{"count": self.event_data[index]["count"]}] in [
@@ -2224,7 +2406,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 3}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_with_error_unhandled(self):
+    def test_top_events_with_error_unhandled(self) -> None:
         self.login_as(user=self.user)
         project = self.create_project()
         prototype = load_data("android-ndk")
@@ -2254,42 +2436,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert response.status_code == 200, response.content
         assert len(data) == 2
 
-    def test_top_events_with_timestamp(self):
-        with self.feature(self.enabled_features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "start": self.day_ago.isoformat(),
-                    "end": (self.day_ago + timedelta(hours=2)).isoformat(),
-                    "interval": "1h",
-                    "yAxis": "count()",
-                    "orderby": ["-count()"],
-                    "query": "event.type:default",
-                    "field": ["count()", "message", "timestamp"],
-                    "topEvents": "5",
-                },
-                format="json",
-            )
-
-        data = response.data
-        assert response.status_code == 200, response.content
-        assert len(data) == 6
-        # Transactions won't be in the results because of the query
-        del self.events[4]
-        del self.event_data[4]
-
-        for index, event in enumerate(self.events[:5]):
-            results = data[",".join([event.message, event.timestamp])]
-            assert results["order"] == index
-            assert [{"count": self.event_data[index]["count"]}] in [
-                attrs for time, attrs in results["data"]
-            ]
-
-        other = data["Other"]
-        assert other["order"] == 5
-        assert [{"count": 1}] in [attrs for _, attrs in other["data"]]
-
-    def test_top_events_with_int(self):
+    def test_top_events_with_int(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2308,12 +2455,13 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         data = response.data
         assert response.status_code == 200, response.content
         assert len(data) == 1
+        assert self.transaction.transaction is not None
 
         results = data[",".join([self.transaction.transaction, "120000"])]
         assert results["order"] == 0
         assert [attrs for time, attrs in results["data"]] == [[{"count": 3}], [{"count": 0}]]
 
-    def test_top_events_with_user(self):
+    def test_top_events_with_user(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2343,7 +2491,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             [{"count": 0}],
         ]
 
-    def test_top_events_with_user_and_email(self):
+    def test_top_events_with_user_and_email(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2373,7 +2521,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             [{"count": 0}],
         ]
 
-    def test_top_events_with_user_display(self):
+    def test_top_events_with_user_display(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2395,6 +2543,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             user = self.event_data[index]["data"]["user"]
             results = data[
                 ",".join([message, user.get("email", None) or user.get("ip_address", "None")])
@@ -2409,7 +2558,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert [{"count": 3}] in [attrs for _, attrs in other["data"]]
 
     @pytest.mark.skip(reason="A query with group_id will not return transactions")
-    def test_top_events_none_filter(self):
+    def test_top_events_none_filter(self) -> None:
         """When a field is None in one of the top events, make sure we filter by it
 
         In this case event[4] is a transaction and has no issue
@@ -2438,6 +2587,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             if event.group is None:
                 issue = "unknown"
             else:
+                assert event.group.qualified_short_id is not None
                 issue = event.group.qualified_short_id
 
             results = data[issue]
@@ -2447,7 +2597,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             ]
 
     @pytest.mark.skip(reason="Invalid query - transaction events don't have group_id field")
-    def test_top_events_one_field_with_none(self):
+    def test_top_events_one_field_with_none(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2473,7 +2623,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert [attrs for time, attrs in results["data"]] == [[{"count": 3}], [{"count": 0}]]
         assert results["order"] == 0
 
-    def test_top_events_with_error_handled(self):
+    def test_top_events_with_error_handled(self) -> None:
         data = self.event_data[0]
         data["data"]["level"] = "error"
         data["data"]["exception"] = {
@@ -2523,7 +2673,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         results = res_data["0"]
         assert [attrs for time, attrs in results["data"]] == [[{"count": 1}], [{"count": 0}]]
 
-    def test_top_events_with_aggregate_condition(self):
+    def test_top_events_with_aggregate_condition(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2546,6 +2696,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:3]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[message]
             assert results["order"] == index
             assert [{"count": self.event_data[index]["count"]}] in [
@@ -2553,7 +2704,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             ]
 
     @pytest.mark.xfail(reason="There's only 2 rows total, which mean there shouldn't be other")
-    def test_top_events_with_to_other(self):
+    def test_top_events_with_to_other(self) -> None:
         version = "version -@'\" 1.2,3+(4)"
         version_escaped = "version -@'\\\" 1.2,3+(4)"
         # every symbol is replaced with a underscore to make the alias
@@ -2599,7 +2750,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
             event_data["count"] for event_data in self.event_data
         )
 
-    def test_top_events_with_equations(self):
+    def test_top_events_with_equations(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2621,6 +2772,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[
                 ",".join([message, self.event_data[index]["data"]["user"].get("email", "None")])
             ]
@@ -2638,7 +2790,9 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         "sentry.search.events.builder.base.raw_snql_query",
         return_value={"data": [], "meta": []},
     )
-    def test_invalid_interval(self, mock_raw_query, mock_bulk_query):
+    def test_invalid_interval(
+        self, mock_raw_query: mock.MagicMock, mock_bulk_query: mock.MagicMock
+    ) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2715,41 +2869,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         # Should've default to 24h's default of 5m
         assert mock_raw_query.mock_calls[5].args[0].query.granularity.granularity == 300
 
-    def test_top_events_timestamp_fields(self):
-        with self.feature(self.enabled_features):
-            response = self.client.get(
-                self.url,
-                format="json",
-                data={
-                    "start": self.day_ago.isoformat(),
-                    "end": (self.day_ago + timedelta(hours=2)).isoformat(),
-                    "interval": "1h",
-                    "yAxis": "count()",
-                    "orderby": ["-count()"],
-                    "field": ["count()", "timestamp", "timestamp.to_hour", "timestamp.to_day"],
-                    "topEvents": "5",
-                },
-            )
-        assert response.status_code == 200
-        data = response.data
-        assert len(data) == 3
-
-        # these are the timestamps corresponding to the events stored
-        timestamps = [
-            self.day_ago + timedelta(minutes=2),
-            self.day_ago + timedelta(hours=1, minutes=2),
-            self.day_ago + timedelta(minutes=4),
-        ]
-        timestamp_hours = [timestamp.replace(minute=0, second=0) for timestamp in timestamps]
-        timestamp_days = [timestamp.replace(hour=0, minute=0, second=0) for timestamp in timestamps]
-
-        for ts, ts_hr, ts_day in zip(timestamps, timestamp_hours, timestamp_days):
-            key = f"{ts.isoformat()},{ts_day.isoformat()},{ts_hr.isoformat()}"
-            count = sum(e["count"] for e in self.event_data if e["data"]["timestamp"] == ts)
-            results = data[key]
-            assert [{"count": count}] in [attrs for time, attrs in results["data"]]
-
-    def test_top_events_other_with_matching_columns(self):
+    def test_top_events_other_with_matching_columns(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2771,6 +2891,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
             results = data[",".join([message, "yup"])]
             assert results["order"] == index
             assert [{"count": self.event_data[index]["count"]}] in [
@@ -2781,7 +2902,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 3}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_with_field_overlapping_other_key(self):
+    def test_top_events_with_field_overlapping_other_key(self) -> None:
         transaction_data = load_data("transaction")
         transaction_data["start_timestamp"] = (self.day_ago + timedelta(minutes=2)).isoformat()
         transaction_data["timestamp"] = (self.day_ago + timedelta(minutes=6)).isoformat()
@@ -2819,7 +2940,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 4}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_can_exclude_other_series(self):
+    def test_top_events_can_exclude_other_series(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2843,7 +2964,9 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert "Other" not in response.data
 
     @pytest.mark.xfail(reason="Started failing on ClickHouse 21.8")
-    def test_top_events_with_equation_including_unselected_fields_passes_field_validation(self):
+    def test_top_events_with_equation_including_unselected_fields_passes_field_validation(
+        self,
+    ) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2867,7 +2990,7 @@ class OrganizationEventsStatsTopNEvents(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 4}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_boolean_condition_and_project_field(self):
+    def test_top_events_boolean_condition_and_project_field(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -2892,7 +3015,7 @@ class OrganizationEventsStatsProfileFunctionDatasetEndpointTest(
 ):
     endpoint = "sentry-api-0-organization-events-stats"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
 
@@ -2907,7 +3030,7 @@ class OrganizationEventsStatsProfileFunctionDatasetEndpointTest(
             kwargs={"organization_id_or_slug": self.project.organization.slug},
         )
 
-    def test_functions_dataset_simple(self):
+    def test_functions_dataset_simple(self) -> None:
         transaction_function = self.store_functions(
             [
                 {
@@ -2999,7 +3122,7 @@ class OrganizationEventsStatsTopNEventsProfileFunctionDatasetEndpointTest(
 ):
     endpoint = "sentry-api-0-organization-events-stats"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
 
@@ -3014,7 +3137,7 @@ class OrganizationEventsStatsTopNEventsProfileFunctionDatasetEndpointTest(
             kwargs={"organization_id_or_slug": self.project.organization.slug},
         )
 
-    def test_functions_dataset_simple(self):
+    def test_functions_dataset_simple(self) -> None:
         self.store_functions(
             [
                 {
@@ -3083,8 +3206,114 @@ class OrganizationEventsStatsTopNEventsProfileFunctionDatasetEndpointTest(
                 }
 
 
+class OrganizationEventsStatsTopNEventsLogs(APITestCase, SnubaTestCase, OurLogTestCase):
+    # This is implemented almost exactly the same as spans, add a simple test case for a sanity check
+    def setUp(self) -> None:
+        super().setUp()
+        self.login_as(user=self.user)
+
+        self.day_ago = before_now(days=1).replace(hour=10, minute=0, second=0, microsecond=0)
+
+        self.project = self.create_project()
+        self.logs = (
+            [
+                self.create_ourlog(
+                    {"body": "zero seconds"},
+                    timestamp=self.day_ago + timedelta(microseconds=i),
+                )
+                for i in range(10)
+            ]
+            + [
+                self.create_ourlog(
+                    {"body": "five seconds"},
+                    timestamp=self.day_ago + timedelta(seconds=5, microseconds=i),
+                )
+                for i in range(20)
+            ]
+            + [
+                self.create_ourlog(
+                    {"body": "ten seconds"},
+                    timestamp=self.day_ago + timedelta(seconds=10, microseconds=i),
+                )
+                for i in range(30)
+            ]
+            + [
+                self.create_ourlog(
+                    {"body": "fifteen seconds"},
+                    timestamp=self.day_ago + timedelta(seconds=15, microseconds=i),
+                )
+                for i in range(40)
+            ]
+            + [
+                self.create_ourlog(
+                    {"body": "twenty seconds"},
+                    timestamp=self.day_ago + timedelta(seconds=20, microseconds=i),
+                )
+                for i in range(50)
+            ]
+            + [
+                self.create_ourlog(
+                    {"body": "twenty five seconds"},
+                    timestamp=self.day_ago + timedelta(seconds=25, microseconds=i),
+                )
+                for i in range(60)
+            ]
+        )
+        self.store_eap_items(self.logs)
+
+        self.enabled_features = {
+            "organizations:discover-basic": True,
+            "organizations:ourlogs-enabled": True,
+        }
+        self.url = reverse(
+            "sentry-api-0-organization-events-stats",
+            kwargs={"organization_id_or_slug": self.project.organization.slug},
+        )
+
+    def test_simple_top_events(self) -> None:
+        with self.feature(self.enabled_features):
+            response = self.client.get(
+                self.url,
+                data={
+                    "start": self.day_ago.isoformat(),
+                    "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+                    "dataset": "logs",
+                    "interval": "1h",
+                    "yAxis": "count()",
+                    "orderby": ["-count()"],
+                    "field": ["count()", "message"],
+                    "topEvents": "5",
+                },
+                format="json",
+            )
+
+        data = response.data
+        assert response.status_code == 200, response.content
+
+        expected_message_counts_dict: defaultdict[str, int] = defaultdict(int)
+        for log in self.logs:
+            attr = log.attributes.get("sentry.body")
+            if attr is not None:
+                body = attr.string_value
+                expected_message_counts_dict[body] += 1
+
+        expected_message_counts: list[tuple[str, int]] = sorted(
+            expected_message_counts_dict.items(), key=lambda x: x[1], reverse=True
+        )
+
+        assert set(data.keys()) == {x[0] for x in expected_message_counts[:5]}.union({"Other"})
+
+        for index, (message, count) in enumerate(expected_message_counts[:5]):
+            assert [{"count": count}] in data[message]["data"][0]
+            assert data[message]["order"] == index
+
+        other = data["Other"]
+        assert other["order"] == 5
+        assert [{"count": 10}] in other["data"][0]
+
+
 class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
 
@@ -3099,7 +3328,23 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
                     "message": "poof",
                     "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
                     "user": {"email": self.user.email},
-                    "tags": {"shared-tag": "yup"},
+                    "tags": {"shared-tag": "yup", "env": "prod"},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "NameError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 0}],
+                                },
+                            },
+                            {
+                                "type": "FooError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 1}],
+                                },
+                            },
+                        ],
+                    },
                     "fingerprint": ["group1"],
                 },
                 "project": self.project2,
@@ -3111,7 +3356,23 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
                     "timestamp": (self.day_ago + timedelta(hours=1, minutes=2)).isoformat(),
                     "fingerprint": ["group2"],
                     "user": {"email": self.user2.email},
-                    "tags": {"shared-tag": "yup"},
+                    "tags": {"shared-tag": "yup", "env": "prod"},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "NameError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 0}],
+                                },
+                            },
+                            {
+                                "type": "FooError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 1}],
+                                },
+                            },
+                        ],
+                    },
                 },
                 "project": self.project2,
                 "count": 6,
@@ -3122,7 +3383,23 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
                     "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
                     "fingerprint": ["group3"],
                     "user": {"email": "foo@example.com"},
-                    "tags": {"shared-tag": "yup"},
+                    "tags": {"shared-tag": "yup", "env": "prod"},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "NameError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 0}],
+                                },
+                            },
+                            {
+                                "type": "FooError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 1}],
+                                },
+                            },
+                        ],
+                    },
                 },
                 "project": self.project,
                 "count": 5,
@@ -3133,7 +3410,17 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
                     "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
                     "fingerprint": ["group4"],
                     "user": {"email": "bar@example.com"},
-                    "tags": {"shared-tag": "yup"},
+                    "tags": {"shared-tag": "yup", "env": "prod"},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "ValueError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 0}],
+                                },
+                            },
+                        ],
+                    },
                 },
                 "project": self.project,
                 "count": 4,
@@ -3143,7 +3430,23 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
                     "message": "kinda bad",
                     "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
                     "user": {"email": self.user.email},
-                    "tags": {"shared-tag": "yup"},
+                    "tags": {"shared-tag": "yup", "env": "staging"},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "NameError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 0}],
+                                },
+                            },
+                            {
+                                "type": "FooError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 1}],
+                                },
+                            },
+                        ],
+                    },
                     "fingerprint": ["group7"],
                 },
                 "project": self.project,
@@ -3156,7 +3459,17 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
                     "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
                     "fingerprint": ["group5"],
                     "user": {"email": "bar@example.com"},
-                    "tags": {"shared-tag": "yup"},
+                    "tags": {"shared-tag": "yup", "env": "dev"},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "ValueError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 0}],
+                                },
+                            },
+                        ],
+                    },
                 },
                 "project": self.project,
                 "count": 2,
@@ -3167,7 +3480,17 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
                     "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
                     "fingerprint": ["group6"],
                     "user": {"email": "bar@example.com"},
-                    "tags": {"shared-tag": "yup"},
+                    "tags": {"shared-tag": "yup", "env": "dev"},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "ValueError",
+                                "stacktrace": {
+                                    "frames": [{"stack_level": 0}],
+                                },
+                            },
+                        ],
+                    },
                 },
                 "project": self.project,
                 "count": 1,
@@ -3190,7 +3513,7 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
             kwargs={"organization_id_or_slug": self.project.organization.slug},
         )
 
-    def test_simple_top_events(self):
+    def test_simple_top_events(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -3213,8 +3536,15 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:5]):
             message = event.message or event.transaction
+            assert message is not None
+            exception = event.get_event_metadata()["type"]
             results = data[
-                ",".join([message, self.event_data[index]["data"]["user"].get("email", "None")])
+                ",".join(
+                    [
+                        f"{message} {exception}",
+                        self.event_data[index]["data"]["user"].get("email", "None"),
+                    ]
+                )
             ]
             assert results["order"] == index
             assert [{"count": self.event_data[index]["count"]}] in [
@@ -3225,7 +3555,139 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
         assert other["order"] == 5
         assert [{"count": 3}] in [attrs for _, attrs in other["data"]]
 
-    def test_top_events_with_projects_other(self):
+    def test_top_events_empty_orderby(self) -> None:
+        """The non-RPC discover path must also treat an empty orderby as "no sort".
+
+        It fails with a different message than the RPC path ("Cannot sort by a field that is
+        not selected."), so it needs its own coverage.
+        """
+        with self.feature(self.enabled_features):
+            response = self.client.get(
+                self.url,
+                data={
+                    "start": self.day_ago.isoformat(),
+                    "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+                    "interval": "1h",
+                    "yAxis": "count()",
+                    "orderby": [""],
+                    "field": ["count()", "message", "user.email"],
+                    "dataset": "errors",
+                    "topEvents": "5",
+                },
+                format="json",
+            )
+
+        assert response.status_code == 200, response.content
+
+    def test_top_event_with_null_value(self) -> None:
+        self.store_event(
+            {
+                "message": "null-value",
+                "timestamp": (self.day_ago + timedelta(minutes=2)).isoformat(),
+                "user": {"email": self.user.email},
+                "tags": {"shared-tag": "yup", "env": "prod"},
+                "exception": {
+                    "values": [
+                        {"type": "NameError", "value": "name"},
+                        {"type": "FooError", "value": None},
+                    ]
+                },
+                "fingerprint": ["group1"],
+            },
+            project_id=self.project.id,
+        )
+        with self.feature(self.enabled_features):
+            response = self.client.get(
+                self.url,
+                data={
+                    "start": self.day_ago.isoformat(),
+                    "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+                    "interval": "1h",
+                    "yAxis": "count()",
+                    "orderby": ["-count()"],
+                    "field": ["count()", "error.value"],
+                    "query": "message:null-value",
+                    "dataset": "errors",
+                    "topEvents": "1",
+                },
+                format="json",
+            )
+
+        data = response.data
+        assert response.status_code == 200, response.content
+        assert len(data) == 1
+        assert "[name,(no value)]" in data
+        results = data["[name,(no value)]"]
+        assert results["order"] == 0
+        assert [x[1][0]["count"] for x in results["data"]] == [1, 0]
+
+    def test_top_events_with_array_field(self) -> None:
+        """
+        Test that when doing a query on top events with an array field that its handled correctly
+        """
+
+        with self.feature(self.enabled_features):
+            query_params: dict[str, Any] = {
+                "start": self.day_ago.isoformat(),
+                "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+                "interval": "1h",
+                "project": self.project.id,
+                "query": "!error.type:*Exception*",
+                "yAxis": "count_unique(user)",
+                "orderby": ["-count_unique(user)"],
+                "field": ["error.type", "count_unique(user)"],
+                "topEvents": "2",
+                "dataset": "errors",
+            }
+            response = self.client.get(
+                self.url,
+                data=query_params,
+                format="json",
+            )
+
+        assert response.status_code == 200, response.content
+
+        data = response.data
+        assert len(data) == 2
+        assert "[NameError,FooError]" in data
+        assert "[ValueError]" in data
+        assert [attrs[0]["count"] for _, attrs in data["[NameError,FooError]"]["data"]] == [2, 0]
+        assert [attrs[0]["count"] for _, attrs in data["[ValueError]"]["data"]] == [1, 0]
+
+    def test_top_events_with_stack_level(self) -> None:
+        """
+        Test that when doing a query on top events with an array field that its handled correctly
+        """
+
+        with self.feature(self.enabled_features):
+            query_params: dict[str, Any] = {
+                "start": self.day_ago.isoformat(),
+                "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+                "interval": "1h",
+                "project": self.project.id,
+                "query": "!error.type:*Exception*",
+                "yAxis": "count_unique(user)",
+                "orderby": ["-count_unique(user)"],
+                "field": ["stack.stack_level", "count_unique(user)"],
+                "topEvents": "2",
+                "dataset": "errors",
+            }
+            response = self.client.get(
+                self.url,
+                data=query_params,
+                format="json",
+            )
+
+        assert response.status_code == 200, response.content
+
+        data = response.data
+        assert len(data) == 2
+        assert "[0,1]" in data
+        assert "[0]" in data
+        assert [attrs[0]["count"] for _, attrs in data["[0,1]"]["data"]] == [2, 0]
+        assert [attrs[0]["count"] for _, attrs in data["[0]"]["data"]] == [1, 0]
+
+    def test_top_events_with_projects_other(self) -> None:
         with self.feature(self.enabled_features):
             response = self.client.get(
                 self.url,
@@ -3252,9 +3714,10 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
         assert data["Other"]["order"] == 1
         assert [attrs[0]["count"] for _, attrs in data["Other"]["data"]] == [7, 6]
 
-    def test_top_events_with_issue(self):
+    def test_top_events_with_issue(self) -> None:
         # delete a group to make sure if this happens the value becomes unknown
         event_group = self.events[0].group
+        assert event_group is not None
         event_group.delete()
 
         with self.feature(self.enabled_features):
@@ -3281,13 +3744,15 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
 
         for index, event in enumerate(self.events[:4]):
             message = event.message
+            exception = event.get_event_metadata()["type"]
             # Because we deleted the group for event 0
             if index == 0 or event.group is None:
                 issue = "unknown"
             else:
+                assert event.group.qualified_short_id is not None
                 issue = event.group.qualified_short_id
 
-            results = data[",".join([issue, message])]
+            results = data[",".join([issue, f"{message} {exception}"])]
             assert results["order"] == index
             assert [{"count": self.event_data[index]["count"]}] in [
                 attrs for time, attrs in results["data"]
@@ -3298,9 +3763,10 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
         assert [attrs[0]["count"] for _, attrs in data["Other"]["data"]] == [3, 0]
 
     @mock.patch("sentry.models.GroupManager.get_issues_mapping")
-    def test_top_events_with_unknown_issue(self, mock_issues_mapping):
+    def test_top_events_with_unknown_issue(self, mock_issues_mapping: mock.MagicMock) -> None:
         event = self.events[0]
         event_data = self.event_data[0]
+        assert event.group is not None
 
         # ensure that the issue mapping returns None for the issue
         mock_issues_mapping.return_value = {event.group.id: None}
@@ -3334,7 +3800,7 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
         "sentry.search.events.builder.base.raw_snql_query",
         side_effect=[{"data": [{"issue.id": 1}], "meta": []}, {"data": [], "meta": []}],
     )
-    def test_top_events_with_issue_check_query_conditions(self, mock_query):
+    def test_top_events_with_issue_check_query_conditions(self, mock_query: mock.MagicMock) -> None:
         """ "Intentionally separate from test_top_events_with_issue
 
         This is to test against a bug where the condition for issues wasn't included and we'd be missing data for
@@ -3371,7 +3837,7 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
             in mock_query.mock_calls[1].args[0].query.where
         )
 
-    def test_group_id_tag_simple(self):
+    def test_group_id_tag_simple(self) -> None:
         event_data: _EventDataDict = {
             "data": {
                 "message": "poof",
@@ -3414,7 +3880,7 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
             assert response.status_code == 200
             assert all([interval[1][0]["count"] == 0 for interval in response.data["data"]])
 
-    def test_top_events_with_error_unhandled(self):
+    def test_top_events_with_error_unhandled(self) -> None:
         self.login_as(user=self.user)
         project = self.create_project()
         prototype = load_data("android-ndk")
@@ -3443,3 +3909,266 @@ class OrganizationEventsStatsTopNEventsErrors(APITestCase, SnubaTestCase):
         data = response.data
         assert response.status_code == 200, response.content
         assert len(data) == 2
+
+
+class OrganizationEventsStatsErrorUpsamplingTest(APITestCase, SnubaTestCase):
+    endpoint = "sentry-api-0-organization-events-stats"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.login_as(user=self.user)
+        self.authed_user = self.user
+
+        self.day_ago = before_now(days=1).replace(hour=10, minute=0, second=0, microsecond=0)
+
+        self.project = self.create_project()
+        self.project2 = self.create_project()
+        self.user = self.create_user()
+        self.user2 = self.create_user()
+
+        # Store some error events with error_sampling context
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "very bad",
+                "type": "error",
+                "exception": [{"type": "ValueError", "value": "Something went wrong 1"}],
+                "timestamp": (self.day_ago + timedelta(minutes=1)).isoformat(),
+                "fingerprint": ["group1"],
+                "tags": {"sentry:user": self.user.email},
+                "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+            },
+            project_id=self.project.id,
+        )
+        self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "message": "oh my",
+                "type": "error",
+                "exception": [{"type": "ValueError", "value": "Something went wrong 2"}],
+                "timestamp": (self.day_ago + timedelta(hours=1, minutes=1)).isoformat(),
+                "fingerprint": ["group2"],
+                "tags": {"sentry:user": self.user2.email},
+                "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+            },
+            project_id=self.project2.id,
+        )
+        self.wait_for_event_count(self.project.id, 1)
+        self.wait_for_event_count(self.project2.id, 1)
+
+        self.url = reverse(
+            "sentry-api-0-organization-events-stats",
+            kwargs={"organization_id_or_slug": self.project.organization.slug},
+        )
+
+    @mock.patch("sentry.api.helpers.error_upsampling.options")
+    def test_error_upsampling_with_allowlisted_projects(self, mock_options: mock.MagicMock) -> None:
+        # Set up allowlisted projects
+        mock_options.get.return_value = [self.project.id, self.project2.id]
+
+        # Test with count() aggregation
+        query_params: dict[str, Any] = {
+            "start": self.day_ago.isoformat(),
+            "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+            "interval": "1h",
+            "yAxis": "count()",
+            "query": "event.type:error",
+            "project": [self.project.id, self.project2.id],
+        }
+        response = self.client.get(
+            self.url,
+            data=query_params,
+            format="json",
+        )
+
+        assert response.status_code == 200, response.content
+        data = response.data["data"]
+        meta = response.data["meta"]
+
+        assert len(data) == 2  # Two time buckets
+        assert data[0][1][0]["count"] == 10  # First bucket has 1 event
+        assert data[1][1][0]["count"] == 10  # Second bucket has 1 event
+
+        # Check that meta has the expected field structure
+        assert "count" in meta["fields"], f"Expected 'count' in meta fields, got: {meta['fields']}"
+        assert meta["fields"]["count"] == "integer", (
+            f"Expected 'count' to be 'integer' type, got: {meta['fields']['count']}"
+        )
+
+    @mock.patch("sentry.api.helpers.error_upsampling.options")
+    def test_error_upsampling_with_partial_allowlist(self, mock_options: mock.MagicMock) -> None:
+        # Set up partial allowlist - only one project is allowlisted
+        mock_options.get.return_value = [self.project.id]
+
+        query_params: dict[str, Any] = {
+            "start": self.day_ago.isoformat(),
+            "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+            "interval": "1h",
+            "yAxis": "count()",
+            "query": "event.type:error",
+            "project": [self.project.id, self.project2.id],
+        }
+        response = self.client.get(
+            self.url,
+            data=query_params,
+            format="json",
+        )
+
+        assert response.status_code == 200, response.content
+        data = response.data["data"]
+        assert len(data) == 2  # Two time buckets
+        # Should use upsampled count() since any project is allowlisted
+        assert data[0][1][0]["count"] == 10
+        assert data[1][1][0]["count"] == 10
+
+    @mock.patch("sentry.api.helpers.error_upsampling.options")
+    def test_error_upsampling_with_transaction_events(self, mock_options: mock.MagicMock) -> None:
+        # Set up allowlisted projects
+        mock_options.get.return_value = [self.project.id, self.project2.id]
+
+        # Store a transaction event
+        self.store_event(
+            data={
+                "event_id": "c" * 32,
+                "transaction": "/test",
+                "timestamp": (self.day_ago + timedelta(minutes=1)).isoformat(),
+                "type": "transaction",
+                "start_timestamp": (self.day_ago + timedelta(minutes=1)).isoformat(),
+                "contexts": {
+                    "trace": {
+                        "trace_id": "a" * 32,  # must be 32 hex chars
+                        "span_id": "a" * 16,  # must be 16 hex chars
+                        "op": "test",  # operation name, can be any string
+                    },
+                },
+            },
+            project_id=self.project.id,
+        )
+
+        query_params: dict[str, Any] = {
+            "start": self.day_ago.isoformat(),
+            "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+            "interval": "1h",
+            "yAxis": "count()",
+            "query": "event.type:transaction",
+            "project": [self.project.id, self.project2.id],
+            "dataset": "discover",
+        }
+        response = self.client.get(
+            self.url,
+            data=query_params,
+            format="json",
+        )
+
+        assert response.status_code == 200, response.content
+        data = response.data["data"]
+        assert len(data) == 2  # Two time buckets
+        # Should use regular count() for transactions
+        assert data[0][1][0]["count"] == 1
+        assert data[1][1][0]["count"] == 0
+
+    @mock.patch("sentry.api.helpers.error_upsampling.options")
+    def test_error_upsampling_with_no_allowlisted_projects(
+        self, mock_options: mock.MagicMock
+    ) -> None:
+        # Set up no allowlisted projects
+        mock_options.get.return_value = []
+
+        query_params: dict[str, Any] = {
+            "start": self.day_ago.isoformat(),
+            "end": (self.day_ago + timedelta(hours=2)).isoformat(),
+            "interval": "1h",
+            "yAxis": "count()",
+            "query": "event.type:error",
+            "project": [self.project.id, self.project2.id],
+        }
+        response = self.client.get(
+            self.url,
+            data=query_params,
+            format="json",
+        )
+
+        assert response.status_code == 200, response.content
+        data = response.data["data"]
+        assert len(data) == 2  # Two time buckets
+        # Should use regular count() since no projects are allowlisted
+        assert data[0][1][0]["count"] == 1
+        assert data[1][1][0]["count"] == 1
+
+    @mock.patch("sentry.api.helpers.error_upsampling.options")
+    def test_error_upsampling_count_unique_user_with_allowlisted_projects(
+        self, mock_options: mock.MagicMock
+    ) -> None:
+        """Test that count_unique(user) works correctly with error upsampling for Events Stats API."""
+        # Set up allowlisted projects
+        mock_options.get.return_value = [self.project.id, self.project2.id]
+
+        # Store error events with users and error_sampling context
+        # Use more precise timestamps to ensure clear bucket separation
+        event1_time = self.day_ago.replace(minute=0, second=0, microsecond=0)
+        event2_time = self.day_ago.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "Error event for user1",
+                "type": "error",
+                "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                "timestamp": event1_time.isoformat(),
+                "fingerprint": ["group1"],
+                "tags": {"sentry:user": self.user.email},
+                "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+            },
+            project_id=self.project.id,
+        )
+
+        self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "message": "Error event for user2",
+                "type": "error",
+                "exception": [{"type": "ValueError", "value": "Another error"}],
+                "timestamp": event2_time.isoformat(),
+                "fingerprint": ["group2"],
+                "tags": {"sentry:user": self.user2.email},
+                "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+            },
+            project_id=self.project2.id,
+        )
+
+        # Test with count_unique(user) aggregation
+        query_start = self.day_ago
+        query_end = self.day_ago + timedelta(hours=2)
+
+        query_params: dict[str, Any] = {
+            "start": query_start.isoformat(),
+            "end": query_end.isoformat(),
+            "interval": "1h",
+            "yAxis": "count_unique(user)",
+            "query": "event.type:error",
+            "project": [self.project.id, self.project2.id],
+        }
+        response = self.client.get(
+            self.url,
+            data=query_params,
+            format="json",
+        )
+
+        assert response.status_code == 200, response.content
+        data = response.data["data"]
+        meta = response.data["meta"]
+
+        assert len(data) == 2  # Two time buckets
+
+        # count_unique(user) should NOT be upsampled - each bucket should count its actual unique users
+        # This test verifies that user counts work correctly even with error upsampling enabled
+        assert data[0][1][0]["count"] == 1  # First bucket: 1 user (user1)
+        assert data[1][1][0]["count"] == 1  # Second bucket: 1 user (user2)
+
+        # Check that meta has the expected field structure for count_unique(user)
+        assert "count_unique_user" in meta["fields"], (
+            f"Expected 'count_unique_user' in meta fields, got: {meta['fields']}"
+        )
+        assert meta["fields"]["count_unique_user"] == "integer", (
+            f"Expected 'count_unique_user' to be 'integer' type, got: {meta['fields']['count_unique_user']}"
+        )

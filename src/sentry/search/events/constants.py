@@ -4,6 +4,12 @@ from typing import Literal, TypedDict
 from sentry.snuba.dataset import Dataset
 from sentry.utils.snuba import DATASETS
 
+NOT_HAS_FILTER_ERROR_MESSAGE = """
+"!has" filter is not supported in this search.
+"""
+RATE_LIMIT_ERROR_MESSAGE = """
+Rate limit exceeded. Please try your query with a smaller date range or fewer projects.
+"""
 TIMEOUT_ERROR_MESSAGE = """
 Query timeout. Please try again. If the problem persists try a smaller date range or fewer projects. Also consider a
 filter on the transaction field if you're filtering performance data.
@@ -15,6 +21,7 @@ filter on the transaction field or tags.
 TIMEOUT_RPC_ERROR_MESSAGE = """
 Query timeout. Please try again. If the problem persists try a smaller date range or fewer projects.
 """
+INVALID_REGEX_ERROR_MESSAGE = "Invalid regular expression. Search patterns must use RE2 syntax."
 PROJECT_THRESHOLD_CONFIG_INDEX_ALIAS = "project_threshold_config_index"
 PROJECT_THRESHOLD_OVERRIDE_CONFIG_INDEX_ALIAS = "project_threshold_override_config_index"
 PROJECT_THRESHOLD_CONFIG_ALIAS = "project_threshold_config"
@@ -22,6 +29,11 @@ TEAM_KEY_TRANSACTION_ALIAS = "team_key_transaction"
 ERROR_UNHANDLED_ALIAS = "error.unhandled"
 ERROR_HANDLED_ALIAS = "error.handled"
 EVENT_TYPE_ALIAS = "event.type"
+# On errors/issue platform events `profiler.id` resolves to a contexts map lookup rather
+# than a real column, so a missing value reads as '' instead of NULL - needs its own
+# converter that always targets the raw contexts expression, not the dataset-resolved alias.
+PROFILER_ID_ALIAS = "profiler.id"
+PROFILER_ID_CONTEXT_COLUMN = "contexts[profile.profiler_id]"
 USER_DISPLAY_ALIAS = "user.display"
 PROJECT_ALIAS = "project"
 PROJECT_NAME_ALIAS = "project.name"
@@ -60,6 +72,10 @@ SPAN_OP = "span.op"
 SPAN_DESCRIPTION = "span.description"
 SPAN_STATUS = "span.status"
 SPAN_CATEGORY = "span.category"
+TRACE = "trace"
+REPLAY_ALIAS = "replay"
+MESSAGING_OPERATION_TYPE_ALIAS = "messaging.operation.type"
+MESSAGING_OPERATION_NAME_ALIAS = "messaging.operation.name"
 
 
 class ThresholdDict(TypedDict):
@@ -105,6 +121,7 @@ WEB_VITALS_PERFORMANCE_SCORE_WEIGHTS: dict[str, float] = {
 
 MAX_TAG_KEY_LENGTH = 200
 TAG_KEY_RE = re.compile(r"^(sentry_tags|tags)\[(?P<tag>.*)\]$")
+FLAG_KEY_RE = re.compile(r"^(flags)\[(?P<flag>.*)\]$")
 
 TYPED_TAG_KEY_RE = re.compile(
     r"^(sentry_tags|tags)\[(?P<tag>.{0,200}),\s{0,200}(?P<type>.{0,200})\]$"
@@ -116,7 +133,7 @@ VALID_FIELD_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]*$")
 
 # The regex for alias here is to match any word, but exclude anything that is only digits
 # eg. 123 doesn't match, but test_123 will match
-ALIAS_REGEX = r"(\w+)?(?!\d+)\w+"
+ALIAS_REGEX = r"\d*[^\W\d]\w*"
 
 MISERY_ALPHA = 5.8875
 MISERY_BETA = 111.8625
@@ -176,7 +193,14 @@ SIZE_UNITS: dict[SizeUnit, float] = {
 }
 
 DurationUnit = Literal[
-    "nanosecond", "microsecond", "millisecond", "second", "minute", "hour", "day", "week"
+    "nanosecond",
+    "microsecond",
+    "millisecond",
+    "second",
+    "minute",
+    "hour",
+    "day",
+    "week",
 ]
 
 # event_search normalizes to seconds
@@ -193,11 +217,19 @@ DURATION_UNITS: dict[DurationUnit, float] = {
 RESULT_TYPES = RESULT_TYPES.union(SIZE_UNITS.keys())
 RESULT_TYPES = RESULT_TYPES.union(DURATION_UNITS.keys())
 PERCENT_UNITS = {"ratio", "percent"}
+NumericFieldType = Literal["number", "integer", "currency", "percentage"]
+NUMERIC_FIELD_TYPES: frozenset[NumericFieldType] = frozenset(
+    {"number", "integer", "currency", "percentage"}
+)
 
 NO_CONVERSION_FIELDS = {"start", "end"}
 # Skip total_count_alias since it queries the total count and therefore doesn't make sense in a filter
 # In these cases we should instead treat it as a tag instead
-SKIP_FILTER_RESOLUTION = {TOTAL_COUNT_ALIAS, TOTAL_TRANSACTION_DURATION_ALIAS}
+# "duration" is an internal Snuba column name for transaction.duration (UInt32).
+# Bare `duration:>3s` (without the `transaction.` prefix) causes a 500 because
+# the parser produces a string value while resolve_column maps to the raw numeric
+# column.  Forcing tag resolution makes the filter harmless instead of crashing.
+SKIP_FILTER_RESOLUTION = {TOTAL_COUNT_ALIAS, TOTAL_TRANSACTION_DURATION_ALIAS, "duration"}
 EQUALITY_OPERATORS = frozenset(["=", "IN"])
 INEQUALITY_OPERATORS = frozenset(["!=", "NOT IN"])
 ARRAY_FIELDS = {
@@ -222,6 +254,7 @@ TIMESTAMP_FIELDS = {
     "timestamp",
     "timestamp.to_hour",
     "timestamp.to_day",
+    "error.received",
 }
 NON_FAILURE_STATUS = {"ok", "cancelled", "unknown"}
 HTTP_SERVER_ERROR_STATUS = {
@@ -261,6 +294,7 @@ SEARCH_MAP = {
     "first_seen": "first_seen",
     "last_seen": "last_seen",
     "times_seen": "times_seen",
+    "user_count": "user_count",
     SEMVER_ALIAS: SEMVER_ALIAS,
     RELEASE_STAGE_ALIAS: RELEASE_STAGE_ALIAS,
 }
@@ -282,6 +316,21 @@ OPERATOR_NEGATION_MAP = {
     "NOT IN": "IN",
 }
 OPERATOR_TO_DJANGO = {">=": "gte", "<=": "lte", ">": "gt", "<": "lt", "=": "exact"}
+
+# This is a unicode character from the reserved space of unicode characters, see:
+# https://en.wikipedia.org/wiki/Private_Use_Areas for more details.
+#
+# We use this character as a prefix and suffix with our wildcard operators to avoid
+# introducing breaking changes, and leave the possibility open down to the road to add in
+# new operators. These operators are internal implementation details and should
+# not be included in product docs. Users should use `*` instead.
+WILDCARD_UNICODE = "\uf00d"
+
+WILDCARD_OPERATOR_MAP = {
+    "contains": f"{WILDCARD_UNICODE}Contains{WILDCARD_UNICODE}",
+    "starts_with": f"{WILDCARD_UNICODE}StartsWith{WILDCARD_UNICODE}",
+    "ends_with": f"{WILDCARD_UNICODE}EndsWith{WILDCARD_UNICODE}",
+}
 
 MAX_SEARCH_RELEASES = 1000
 SEMVER_EMPTY_RELEASE = "____SENTRY_EMPTY_RELEASE____"
@@ -374,6 +423,8 @@ DEFAULT_METRIC_TAGS = {
     "span.op",
     "trace.status",
     "messaging.destination.name",
+    "messaging.operation.name",
+    "messaging.operation.type",
 }
 SPAN_MESSAGING_LATENCY = "g:spans/messaging.message.receive.latency@millisecond"
 SELF_TIME_LIGHT = "d:spans/exclusive_time_light@millisecond"
@@ -438,29 +489,7 @@ METRIC_PERCENTILES = {
 }
 
 CUSTOM_MEASUREMENT_PATTERN = re.compile(r"^measurements\..+$")
-METRIC_FUNCTION_LIST_BY_TYPE = {
-    "generic_distribution": [
-        "apdex",
-        "avg",
-        "p50",
-        "p75",
-        "p90",
-        "p95",
-        "p99",
-        "p100",
-        "max",
-        "min",
-        "sum",
-        "percentile",
-        "http_error_count",
-        "http_error_rate",
-    ],
-    "generic_set": [
-        "count_miserable",
-        "user_misery",
-        "count_unique",
-    ],
-}
+
 
 # The limit in snuba currently for a single query is 131,535bytes, including room for other parameters picking 120,000
 # for now
@@ -474,6 +503,8 @@ SPANS_METRICS_FUNCTIONS = {
     "http_response_rate",
 }
 
+# Functions that are defined as SnQLFunction and need special parsing in incidents/logic.py.
+# These are not supported in the older resolve_field logic.
 METRICS_LAYER_UNSUPPORTED_TRANSACTION_METRICS_FUNCTIONS = {
     "performance_score",
     "weighted_performance_score",

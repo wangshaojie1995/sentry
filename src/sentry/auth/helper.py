@@ -4,7 +4,7 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import orjson
@@ -20,26 +20,41 @@ from django.http.response import HttpResponse, HttpResponseBase
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
-from django.views import View
-from rest_framework.request import Request
 
-from sentry import audit_log, features
+from sentry import audit_log, features, options
 from sentry.api.invite_helper import ApiInviteHelper, remove_invite_details_from_session
 from sentry.audit_log.services.log import AuditLogEvent, log_service
-from sentry.auth.email import AmbiguousUserFromEmail, resolve_email_to_user
-from sentry.auth.exceptions import IdentityNotValid
+from sentry.auth.email import AmbiguousUserFromEmail, emails_match, resolve_email_to_user
+from sentry.auth.email_verification import (
+    hash_email,
+    is_email_verified_by_trusted_provider,
+    is_verification_send_rate_limited,
+    send_signup_verification_email,
+)
+from sentry.auth.exceptions import (
+    AuthIdentityUserMismatch,
+    IdentityNotValid,
+    PipelineStateExpired,
+    ProviderMismatch,
+)
 from sentry.auth.idpmigration import (
+    SSO_VERIFICATION_KEY,
+    delete_verification_key,
     get_verification_value_from_key,
     send_one_time_account_confirm_link,
 )
 from sentry.auth.partnership_configs import ChannelName
 from sentry.auth.provider import MigratingIdentityId, Provider
 from sentry.auth.providers.fly.provider import FlyOAuth2Provider
+from sentry.auth.store import FLOW_LOGIN, FLOW_SETUP_PROVIDER, AuthHelperSessionStore
 from sentry.auth.superuser import is_active_superuser
-from sentry.hybridcloud.models.outbox import outbox_context
+from sentry.auth.view import AuthView
+from sentry.demo_mode.utils import is_demo_mode_enabled, is_demo_org, is_demo_user
+from sentry.hybridcloud.models.outbox import OutboxDatabaseError, OutboxFlushError, outbox_context
 from sentry.locks import locks
 from sentry.models.authidentity import AuthIdentity
 from sentry.models.authprovider import AuthProvider
+from sentry.models.organization import Organization
 from sentry.organizations.absolute_url import generate_organization_url
 from sentry.organizations.services.organization import (
     RpcOrganization,
@@ -48,19 +63,28 @@ from sentry.organizations.services.organization import (
     RpcOrganizationMemberFlags,
     organization_service,
 )
-from sentry.pipeline import Pipeline, PipelineSessionStore
-from sentry.pipeline.provider import PipelineProvider
+from sentry.pipeline.base import Pipeline
+from sentry.pipeline.constants import PIPELINE_STATE_TTL
+from sentry.pipeline.store import PipelineSessionStore
 from sentry.signals import sso_enabled, user_signup
-from sentry.tasks.auth import email_missing_links_control
+from sentry.tasks.auth.auth import email_missing_links_control
 from sentry.users.models.user import User
+from sentry.users.models.useremail import UserEmail
+from sentry.users.services.user.service import user_service
 from sentry.utils import auth, metrics
 from sentry.utils.audit import create_audit_entry
+from sentry.utils.cache import cache
+from sentry.utils.glob import glob_star_match
 from sentry.utils.hashlib import md5_text
 from sentry.utils.http import absolute_uri
 from sentry.utils.retries import TimedRetryPolicy
-from sentry.utils.session_store import redis_property
 from sentry.utils.urls import add_params_to_url
 from sentry.web.forms.accounts import AuthenticationForm
+from sentry.web.frontend.signup_email_verification import (
+    PENDING_EXPIRY_TEXT_SESSION_KEY,
+    PENDING_VERIFICATION_SESSION_KEY,
+    _get_signup_url,
+)
 from sentry.web.helpers import render_to_response
 
 from . import manager
@@ -82,26 +106,30 @@ ERR_NOT_AUTHED = _("You must be authenticated to link accounts.")
 
 ERR_INVALID_IDENTITY = _("The provider did not return a valid user identity.")
 
+ERR_IDENTITY_CONFLICT = _(
+    "An account already exists for this email address."
+    " Try logging in with your existing credentials instead."
+)
 
-class AuthHelperSessionStore(PipelineSessionStore):
-    redis_namespace = "auth"
+ERR_NEW_USER_SETUP_FAILED = _("Something went wrong finishing your signup. Please try again.")
 
-    @property
-    def session_key(self) -> str:
-        return "auth_key"
+ERR_USER_SUSPENDED = _("Your account has been suspended.")
 
-    flow = redis_property("flow")
-    referrer = redis_property("referrer")
+ERR_MERGE_FAILED = _(
+    "Unable to merge accounts. Please verify your email address to link your SSO identity."
+)
 
-    def mark_session(self) -> None:
-        super().mark_session()
-        self.request.session.modified = True
 
-    def is_valid(self) -> bool:
-        return super().is_valid() and self.flow in (
-            AuthHelper.FLOW_LOGIN,
-            AuthHelper.FLOW_SETUP_PROVIDER,
-        )
+class NewUserTransactionFailed(Exception):
+    pass
+
+
+def _sso_verification_required(email: str) -> bool:
+    """Check if email verification at signup is required for this email"""
+    force_emails = options.get("auth.email-verification-at-signup.force-in-experiment") or []
+    in_allowlist = any(glob_star_match(p, email) for p in force_emails)
+
+    return options.get("auth.email-verification-at-signup.sso-enabled") or in_allowlist
 
 
 @dataclass
@@ -117,20 +145,23 @@ class AuthIdentityHandler:
 
     @cached_property
     def user(self) -> User | AnonymousUser:
+        # Session identity is authoritative for authenticated users.
+        # Fetch from DB to unwrap SimpleLazyObject<RpcUser> into a real User
+        # instance that auth.login() and model operations require.
+        if self.request.user.is_authenticated:
+            return User.objects.get(id=self.request.user.id)
+        # For unauthenticated flows (e.g. is_account_verified), resolve by IdP email.
         email = self.identity.get("email")
         if email:
             try:
-                user = resolve_email_to_user(email)
+                return (
+                    resolve_email_to_user(email, organization=self.organization)
+                    or self.request.user
+                )
             except AmbiguousUserFromEmail as e:
-                user = e.users[0]
-                self.warn_about_ambiguous_email(email, e.users, user)
-            if user is not None:
-                return user
-        return (
-            User.objects.get(id=self.request.user.id)
-            if self.request.user.is_authenticated
-            else self.request.user
-        )
+                self.warn_about_ambiguous_email(email, e.users, e.users[0])
+                return e.users[0]
+        return self.request.user  # AnonymousUser
 
     @staticmethod
     def warn_about_ambiguous_email(email: str, users: Collection[User], chosen_user: User) -> None:
@@ -153,10 +184,13 @@ class AuthIdentityHandler:
             sample_rate=1.0,
             skip_internal=False,
         )
+
+        after_2fa_url = self.request.build_absolute_uri(reverse("sentry-auth-sso"))
+
         user_was_logged_in = auth.login(
             self.request,
             user,
-            after_2fa=self.request.build_absolute_uri(),
+            after_2fa=after_2fa_url,
             organization_id=self.organization.id,
         )
         if not user_was_logged_in:
@@ -181,7 +215,7 @@ class AuthIdentityHandler:
 
     def handle_existing_identity(
         self,
-        state: AuthHelperSessionStore,
+        state: PipelineSessionStore,
         auth_identity: AuthIdentity,
     ) -> HttpResponseRedirect:
         # TODO(dcramer): this is very similar to attach
@@ -217,7 +251,9 @@ class AuthIdentityHandler:
         try:
             self._login(user)
         except self._NotCompletedSecurityChecks:
-            return HttpResponseRedirect(self._get_login_redirect(subdomain))
+            return HttpResponseRedirect(
+                self._get_login_redirect(subdomain, default_to_organization=False)
+            )
 
         state.clear()
 
@@ -226,10 +262,20 @@ class AuthIdentityHandler:
             auth.set_active_org(self.request, self.organization.slug)
         return HttpResponseRedirect(self._get_login_redirect(subdomain))
 
-    def _get_login_redirect(self, subdomain: str | None) -> str:
+    def _get_login_redirect(
+        self, subdomain: str | None, *, default_to_organization: bool = True
+    ) -> str:
         # TODO(domains) Passing this method the organization should let us consolidate and simplify subdomain
         # state tracking.
-        login_redirect_url = auth.get_login_redirect(self.request)
+        if default_to_organization:
+            default_redirect_url = (
+                reverse("issues")
+                if subdomain is not None
+                else Organization.get_url(self.organization.slug)
+            )
+            login_redirect_url = auth.get_login_redirect(self.request, default=default_redirect_url)
+        else:
+            login_redirect_url = auth.get_login_redirect(self.request)
         if subdomain is not None:
             url_prefix = generate_organization_url(subdomain)
             login_redirect_url = absolute_uri(login_redirect_url, url_prefix=url_prefix)
@@ -237,11 +283,24 @@ class AuthIdentityHandler:
 
     def _handle_membership(
         self,
-        request: Request,
+        request: HttpRequest,
         organization: RpcOrganization,
         auth_identity: AuthIdentity,
     ) -> tuple[User, RpcOrganizationMember]:
         user = User.objects.get(id=auth_identity.user_id)
+
+        if is_demo_user(user) and not is_demo_org(organization):
+            sentry_sdk.capture_message(
+                "Demo user cannot be added to an organization that is not a demo organization.",
+                level="warning",
+                extras={
+                    "user_id": user.id,
+                    "organization_id": organization.id,
+                },
+            )
+            raise Exception(
+                "Demo user cannot be added to an organization that is not a demo organization."
+            )
 
         # If the user is either currently *pending* invite acceptance (as indicated
         # from the invite token and member id in the session) OR an existing invite exists on this
@@ -256,6 +315,7 @@ class AuthIdentityHandler:
             if invite_helper.invite_approved:
                 rpc_om = invite_helper.accept_invite(user)
                 assert rpc_om
+                self._set_linked_flag(rpc_om)
                 return user, rpc_om
 
             # It's possible the user has an _invite request_ that hasn't been approved yet,
@@ -302,6 +362,55 @@ class AuthIdentityHandler:
 
         return om
 
+    def _email_verified_via_pending_invite(self) -> bool:
+        """
+        A valid, approved invite token for this org in the session proves the user clicked a
+        link mailed to the invited address, treat that as sufficient proof of email ownership.
+        Not literally the same guarantee as completing the signup verification flow:
+        the invite token's own trust window (INVITE_DAYS_VALID) can outlive a single pipeline session,
+        so a click from days earlier still qualifies.
+
+        Best-effort: this only ever relaxes the verification requirement, so any failure here must fall back to
+        requiring verification as usual rather than block account creation.
+        """
+        try:
+            if self.request.user.is_authenticated:
+                # An existing (logged in) user that is invited to a new org and declines to link to the existing account
+                # ends up here.
+                # In a more complicated scenario (ex: user A is a member of org 1, user B is invited to org 1.
+                # User A's session is still active and they try to accept user B's invite - edge case but possible),
+                # if the existing (logged in) user is already a member of the org that is on the invitation,
+                # _get_invite() (used by invite_helper) looks up the invite by request.user_id first, which returns
+                # the membership for the logged-in user, not the invite that is in the session.
+                # To prevent this mix-up, bail if there is an auth'd user AND that user is already
+                # a member of the org on the invitation.
+                already_a_member = (
+                    organization_service.check_membership_by_id(
+                        user_id=self.request.user.id, organization_id=self.organization.id
+                    )
+                    is not None
+                )
+                if already_a_member:
+                    return False
+
+            invite_helper = ApiInviteHelper.from_session_or_email(
+                request=self.request,
+                organization_id=self.organization.id,
+                email=self.identity["email"],
+                logger=logger,
+            )
+            if (
+                invite_helper is None
+                or not invite_helper.valid_token
+                or not invite_helper.invite_approved
+            ):
+                return False
+            member = invite_helper.invite_context.member
+            return member is not None and emails_match(member.email, self.identity["email"])
+        except Exception:
+            logger.exception("sso.login-pipeline.invite-verification-check-failed")
+            return False
+
     def _get_auth_identity(self, **params: Any) -> AuthIdentity | None:
         try:
             return AuthIdentity.objects.get(auth_provider_id=self.auth_provider.id, **params)
@@ -312,57 +421,94 @@ class AuthIdentityHandler:
         """
         Given an already authenticated user, attach or re-attach an identity.
         """
-        # prioritize identifying by the SSO provider's user ID
-        with transaction.atomic(router.db_for_write(AuthIdentity)):
-            auth_identity = self._get_auth_identity(ident=self.identity["id"])
-            if auth_identity is None:
-                # otherwise look for an already attached identity
-                # this can happen if the SSO provider's internal ID changes
-                auth_identity = self._get_auth_identity(user_id=self.user.id)
+        if self.request.user.is_authenticated and self.request.user.id != self.user.id:
+            logger.error(
+                "sso.login-pipeline.attach-identity-user-mismatch",
+                extra={
+                    "organization_id": self.organization.id,
+                    "session_user_id": self.request.user.id,
+                    "target_user_id": self.user.id,
+                    "idp_identity_email": self.identity.get("email"),
+                },
+            )
+            # Defense in depth: shouldn't be possible to reach this point if the user is authenticated.
+            # self.user is resolved to request.user earlier in the flow.
+            raise AuthIdentityUserMismatch
 
-            if auth_identity is None:
-                auth_is_new = True
-                auth_identity = AuthIdentity.objects.create(
-                    auth_provider=self.auth_provider,
-                    user_id=self.user.id,
-                    ident=self.identity["id"],
-                    data=self.identity.get("data", {}),
-                )
-            else:
-                auth_is_new = False
+        auth_identity: AuthIdentity | None = None
+        try:
+            # This transaction is required to bind the identity to a variable
+            # when replication fails. The outbox_context is just to flag
+            # that this is an outbox-producing operation.
+            with outbox_context(transaction.atomic(router.db_for_write(AuthIdentity))):
+                # prioritize identifying by the SSO provider's user ID
+                auth_identity = self._get_auth_identity(ident=self.identity["id"])
+                if auth_identity is None:
+                    # otherwise look for an already attached identity
+                    # this can happen if the SSO provider's internal ID changes
+                    auth_identity = self._get_auth_identity(user_id=self.user.id)
 
-                # TODO(dcramer): this might leave the user with duplicate accounts,
-                # and in that kind of situation its very reasonable that we could
-                # test email addresses + is_managed to determine if we can auto
-                # merge
-                if auth_identity.user_id != self.user.id:
-                    wipe = self._wipe_existing_identity(auth_identity)
+                if auth_identity is None:
+                    assert self.user.is_authenticated
+                    auth_is_new = True
+                    auth_identity = AuthIdentity.objects.create(
+                        auth_provider=self.auth_provider,
+                        user_id=self.user.id,
+                        ident=self.identity["id"],
+                        data=self.identity.get("data", {}),
+                    )
                 else:
-                    wipe = None
+                    auth_is_new = False
 
-                now = timezone.now()
-                auth_identity.update(
-                    user_id=self.user.id,
-                    ident=self.identity["id"],
-                    data=self.provider.update_identity(
-                        new_data=self.identity.get("data", {}), current_data=auth_identity.data
-                    ),
-                    last_verified=now,
-                    last_synced=now,
-                )
+                    # TODO(dcramer): this might leave the user with duplicate accounts,
+                    # and in that kind of situation its very reasonable that we could
+                    # test email addresses + is_managed to determine if we can auto
+                    # merge
+                    if auth_identity.user_id != self.user.id:
+                        wipe = self._wipe_existing_identity(auth_identity)
+                    else:
+                        wipe = None
 
-                logger.info(
-                    "sso.login-pipeline.attach-existing-identity",
-                    extra={
-                        "wipe_result": repr(wipe),
-                        "organization_id": self.organization.id,
-                        "user_id": self.user.id,
-                        "auth_identity_user_id": auth_identity.user.id,
-                        "auth_provider_id": self.auth_provider.id,
-                        "idp_identity_id": self.identity["id"],
-                        "idp_identity_email": self.identity.get("email"),
-                    },
-                )
+                    now = timezone.now()
+                    auth_identity.update(
+                        user_id=self.user.id,
+                        ident=self.identity["id"],
+                        data=self.provider.update_identity(
+                            new_data=self.identity.get("data", {}),
+                            current_data=auth_identity.data,
+                        ),
+                        last_verified=now,
+                        last_synced=now,
+                    )
+
+                    logger.info(
+                        "sso.login-pipeline.attach-existing-identity",
+                        extra={
+                            "wipe_result": repr(wipe),
+                            "organization_id": self.organization.id,
+                            "user_id": self.user.id,
+                            "auth_identity_user_id": auth_identity.user.id,
+                            "auth_provider_id": self.auth_provider.id,
+                            "idp_identity_id": self.identity["id"],
+                            "idp_identity_email": self.identity.get("email"),
+                        },
+                    )
+        except (OutboxDatabaseError, OutboxFlushError):
+            if auth_identity is None:
+                raise
+
+            # Guard against replication fanout failures. The identity has been
+            # attached, and its outbox has been committed alongside it,
+            # guaranteeing that it will eventually be valid in all regions.
+            logger.warning(
+                "sso.login-pipeline.attach-identity.outbox-flush-failure",
+                extra={
+                    "organization_id": self.organization.id,
+                    "auth_identity_id": auth_identity.id,
+                    "auth_provider_id": self.auth_provider.id,
+                },
+                exc_info=True,
+            )
 
         if member is None:
             member = self._get_organization_member(auth_identity)
@@ -392,6 +538,7 @@ class AuthIdentityHandler:
         # so that the new identifier gets used (other we'll hit a constraint)
         # violation since one might exist for (provider, user) as well as
         # (provider, ident)
+        assert self.user.is_authenticated
         with outbox_context(transaction.atomic(router.db_for_write(AuthIdentity))):
             deletion_result = (
                 AuthIdentity.objects.exclude(id=auth_identity.id)
@@ -428,9 +575,11 @@ class AuthIdentityHandler:
 
         return render_to_response(template, default_context, self.request, status=status)
 
-    def _post_login_redirect(self) -> HttpResponseRedirect:
+    def _post_login_redirect(self, is_new_user: bool | None = None) -> HttpResponseRedirect:
         url = auth.get_login_redirect(self.request)
-        if self.request.POST.get("op") == "newuser":
+        if is_new_user is None:
+            is_new_user = self.request.POST.get("op") == "newuser"
+        if is_new_user:
             # add events that we can handle on the front end
             provider = self.auth_provider.provider if self.auth_provider else None
             params = {
@@ -448,14 +597,23 @@ class AuthIdentityHandler:
         return response
 
     def has_verified_account(self, verification_value: dict[str, Any]) -> bool:
-        return bool(
-            verification_value["email"] == self.identity["email"]
-            and verification_value["user_id"] == self.user.id
-        )
+        """Whether a one-time account-confirmation key authorizes linking this IdP
+        identity to ``self.user``: same user, same organization, same IdP identity."""
+        if self.user.id is None or verification_value.get("user_id") != self.user.id:
+            return False
+        if verification_value.get("organization_id") != self.organization.id:
+            return False
+        if verification_value.get("identity_id") != str(self.identity["id"]):
+            return False
+        stored_email = verification_value.get("email")
+        return isinstance(stored_email, str) and emails_match(stored_email, self.identity["email"])
 
     @property
     def _logged_in_user(self) -> User | None:
         """The user, if they have authenticated on this session."""
+        if is_demo_mode_enabled() and is_demo_user(self.request.user):
+            return None
+
         return self.request.user if self.request.user.is_authenticated else None
 
     @property
@@ -474,50 +632,119 @@ class AuthIdentityHandler:
             initial={"username": self._app_user and self._app_user.username},
         )
 
-    def _build_confirmation_response(self, is_new_account):
+    def _build_confirmation_response(self, is_new_account: bool) -> HttpResponse:
         existing_user, template = self._dispatch_to_confirmation(is_new_account)
+
         context = {
             "identity": self.identity,
             "provider": self.provider_name,
             "identity_display_name": self.identity.get("name") or self.identity.get("email"),
             "identity_identifier": self.identity.get("email") or self.identity.get("id"),
             "existing_user": existing_user,
+            "confirmation_url": reverse("sentry-auth-sso"),
         }
         if not self._logged_in_user:
             context["login_form"] = self._login_form
         return self._respond(f"sentry/{template}.html", context)
 
+    def _has_verified_signup_email(self, state: PipelineSessionStore) -> bool:
+        """Check if the pipeline has a verified email from the verification flow.
+
+        Consumes the marker on read so it can only be used once.
+        """
+        verified = getattr(state, "verified_email", None)
+        if not verified or not isinstance(state, AuthHelperSessionStore):
+            return False
+        state.verified_email = None
+        return verified.lower() == self.identity["email"].lower()
+
+    def _send_sso_verification_email_and_redirect(
+        self, email: str, state: PipelineSessionStore
+    ) -> HttpResponse:
+        """Send the SSO signup verification email (unless already sent for
+        this pipeline) and redirect to the pending-verification page.
+
+        If rate limited, match the rate limit response in BaseSignupVerificationView.
+        """
+        if not getattr(state, "verification_email_sent", False):
+            if is_verification_send_rate_limited(email):
+                logger.warning(
+                    "sso_signup_verification.send_rate_limited",
+                    extra={"email_hash": hash_email(email)},
+                )
+                return self._respond(
+                    "sentry/signup-verification-error.html",
+                    context={
+                        "title": "Too many attempts",
+                        "message": "Please wait a moment and try again.",
+                        "signup_url": _get_signup_url(),
+                    },
+                    status=400,
+                )
+            max_age_minutes = PIPELINE_STATE_TTL // 60
+            send_signup_verification_email(
+                email=email,
+                url_name="sentry-signup-verify-email-sso",
+                max_age_minutes=max_age_minutes,
+            )
+            self.request.session[PENDING_VERIFICATION_SESSION_KEY] = email
+            self.request.session[PENDING_EXPIRY_TEXT_SESSION_KEY] = max_age_minutes
+            # Setting this refreshes the pipeline's TTL to match the link's max_age,
+            # and stops a resubmit from re-sending or re-extending the TTL.
+            if isinstance(state, AuthHelperSessionStore):
+                state.verification_email_sent = True
+        return HttpResponseRedirect(reverse("sentry-signup-verify-email-pending"))
+
     def handle_unknown_identity(
         self,
-        state: AuthHelperSessionStore,
+        state: PipelineSessionStore,
     ) -> HttpResponse:
-        """
-        Flow is activated upon a user logging in to where an AuthIdentity is
-        not present.
+        """Handle an SSO login where no AuthIdentity exists yet for this IdP identity.
 
-        XXX(dcramer): this docstring is out of date
+        Determines whether to link an existing account or create a new one:
 
-        The flow will attempt to answer the following:
-
-        - Is there an existing user with the same email address? Should they be
-          merged?
-
-        - Is there an existing user (via authentication) that should be merged?
-
-        - Should I create a new user based on this identity?
+        - Authenticated session user who is an org member: auto-link.
+        - Unauthenticated user who proved email ownership via verification link: auto-link.
+        - Otherwise: show a confirmation page to merge, create, or log in.
         """
         op = self.request.POST.get("op")
 
         # we don't trust all IDP email verification, so users can also confirm via one time email link
         is_account_verified = False
-        if self.request.session.get("confirm_account_verification_key"):
-            verification_key = self.request.session["confirm_account_verification_key"]
+        if verification_key := self.request.session.get(SSO_VERIFICATION_KEY):
             verification_value = get_verification_value_from_key(verification_key)
             if verification_value:
                 is_account_verified = self.has_verified_account(verification_value)
 
+            logger.info(
+                "sso.login-pipeline.verified-email-existing-session-key",
+                extra={
+                    "user_id": self.user.id,
+                    "organization_id": self.organization.id,
+                    "has_verification_value": bool(verification_value),
+                },
+            )
+
+        has_verified_email = self.user.id and cache.get(f"{SSO_VERIFICATION_KEY}:{self.user.id}")
+        if has_verified_email and not verification_key:
+            logger.info(
+                "sso.login-pipeline.verified-email-missing-session-key",
+                extra={
+                    "user_id": self.user.id,
+                    "organization_id": self.organization.id,
+                },
+            )
+
         is_new_account = not self.user.is_authenticated  # stateful
-        if self._app_user and (self.identity.get("email_verified") or is_account_verified):
+        session_owns_target = (
+            self.request.user.is_authenticated and self.request.user.id == self.user.id
+        )
+        # TODO: Unauthenticated users with a trusted IdP email_verified claim
+        # now see a confirmation page instead of auto-linking. Consider restoring
+        # email_verified trust for known-trustworthy providers (Google, GitHub)
+        # or hard-code the other SAML/OAuth IdPs to always have email_verified=False.
+        # (they should always be untrusted).
+        if self._app_user and (session_owns_target or is_account_verified):
             # we only allow this flow to happen if the existing user has
             # membership, otherwise we short circuit because it might be
             # an attempt to hijack membership of another organization
@@ -547,44 +774,139 @@ class AuthIdentityHandler:
         elif not self._has_usable_password():
             is_new_account = True
 
-        if op == "confirm" and (self.request.user.id == self.user.id) or is_account_verified:
-            auth_identity = self.handle_attach_identity()
-        elif op == "newuser":
-            auth_identity = self.handle_new_user()
-        elif op == "login" and not self._logged_in_user:
-            # confirm authentication, login
-            if self._login_form.is_valid():
-                # This flow is special.  If we are going through a 2FA
-                # flow here (login returns False) we want to instruct the
-                # system to return upon completion of the 2fa flow to the
-                # current URL and continue with the dialog.
-                #
-                # If there is no 2fa we don't need to do this and can just
-                # go on.
+        created_new_user = False
+        try:
+            if op == "confirm" and (self.request.user.is_authenticated or is_account_verified):
+                auth_identity = self.handle_attach_identity()
+                if is_account_verified and verification_key:
+                    delete_verification_key(verification_key)
+            elif op == "confirm":
+                logger.info(
+                    "sso.login-pipeline.merge-failed",
+                    extra={
+                        "organization_id": self.organization.id,
+                        "email": self.identity.get("email"),
+                        "request_user_id": self.request.user.id,
+                        "resolved_user_id": self.user.id,
+                    },
+                )
+                messages.add_message(self.request, messages.ERROR, ERR_MERGE_FAILED)
+                return self._build_confirmation_response(is_new_account)
+            elif op == "newuser":
+                trusted_provider_verified = is_email_verified_by_trusted_provider(
+                    self.provider.key, self.identity
+                )
+                is_trusted = trusted_provider_verified or self._email_verified_via_pending_invite()
+                if not is_trusted and _sso_verification_required(self.identity["email"]):
+                    return self._send_sso_verification_email_and_redirect(
+                        self.identity["email"], state
+                    )
+                auth_identity = self.handle_new_user(email_verified=is_trusted)
+                if trusted_provider_verified:
+                    metrics.incr(
+                        "auth.signup.verification_email_saved",
+                        tags={"signup_method": "sso", "provider": self.provider.key},
+                        sample_rate=1.0,
+                    )
+                created_new_user = True
+            elif op is None and self._has_verified_signup_email(state):
                 try:
-                    self._login(self._login_form.get_user())
-                except self._NotCompletedSecurityChecks:
-                    return self._post_login_redirect()
+                    auth_identity = self.handle_new_user(email_verified=True)
+                except NewUserTransactionFailed:
+                    # Nothing durable was created. Reset this so a
+                    # resubmitted op=newuser can send a fresh verification
+                    # email instead of being stuck: otherwise
+                    # verification_email_sent stays True forever for this
+                    # pipeline and the retry silently bounces to signup.
+                    if isinstance(state, AuthHelperSessionStore):
+                        state.verification_email_sent = False
+                    raise
+                created_new_user = True
+            elif op == "login" and not self._logged_in_user:
+                # confirm authentication, login
+                if self._login_form.is_valid():
+                    # This flow is special.  If we are going through a 2FA
+                    # flow here (login returns False) we want to instruct the
+                    # system to return upon completion of the 2fa flow to the
+                    # current URL and continue with the dialog.
+                    #
+                    # If there is no 2fa we don't need to do this and can just
+                    # go on.
+                    try:
+                        self._login(self._login_form.get_user())
+                    except self._NotCompletedSecurityChecks:
+                        return self._post_login_redirect()
+                else:
+                    auth.log_auth_failure(self.request, self.request.POST.get("username"))
+                return self._build_confirmation_response(is_new_account)
             else:
-                auth.log_auth_failure(self.request, self.request.POST.get("username"))
+                return self._build_confirmation_response(is_new_account)
+        except AuthIdentityUserMismatch:
+            messages.add_message(self.request, messages.ERROR, ERR_UID_MISMATCH)
+            return HttpResponseRedirect(
+                reverse("sentry-auth-organization", args=[self.organization.slug])
+            )
+        except IntegrityError:
+            logger.info(
+                "sso.login-pipeline.integrity-error",
+                extra={
+                    "organization_id": self.organization.id,
+                    "email": self.identity.get("email"),
+                    "op": op,
+                },
+            )
+            messages.add_message(
+                self.request,
+                messages.ERROR,
+                ERR_IDENTITY_CONFLICT,
+            )
             return self._build_confirmation_response(is_new_account)
-        else:
+        except NewUserTransactionFailed as e:
+            email = self.identity.get("email")
+            cause = e.__cause__
+            if isinstance(cause, IntegrityError):
+                error_message = ERR_IDENTITY_CONFLICT
+            else:
+                # IntegrityError here is an expected, benign race (duplicate
+                # account). Anything else is unexpected -- capture it so a
+                # real regression in this path still becomes a Sentry issue
+                # instead of failing quietly behind a generic retry message.
+                sentry_sdk.capture_exception(cause)
+                error_message = ERR_NEW_USER_SETUP_FAILED
+            logger.info(
+                "sso.login-pipeline.new-user-transaction-failed",
+                extra={
+                    "organization_id": self.organization.id,
+                    "email_hash": hash_email(email) if email else None,
+                    "op": op,
+                    "cause": type(cause).__name__ if cause else None,
+                },
+            )
+            messages.add_message(self.request, messages.ERROR, error_message)
             return self._build_confirmation_response(is_new_account)
 
+        return self.complete_and_login(auth_identity, state, is_new_user=created_new_user)
+
+    def complete_and_login(
+        self,
+        auth_identity: AuthIdentity,
+        state: PipelineSessionStore,
+        is_new_user: bool = False,
+    ) -> HttpResponseRedirect:
+        """Log in a user after identity resolution and clean up pipeline state."""
         user = auth_identity.user
         user.backend = settings.AUTHENTICATION_BACKENDS[0]
 
-        # XXX(dcramer): this is repeated from above
         try:
             self._login(user)
         except self._NotCompletedSecurityChecks:
-            return self._post_login_redirect()
+            return self._post_login_redirect(is_new_user=is_new_user)
 
         state.clear()
 
         if not is_active_superuser(self.request):
             auth.set_active_org(self.request, self.organization.slug)
-        return self._post_login_redirect()
+        return self._post_login_redirect(is_new_user=is_new_user)
 
     @property
     def provider_name(self) -> str:
@@ -613,29 +935,77 @@ class AuthIdentityHandler:
         self.request.session.set_test_cookie()
         return None if is_new_account else self.user, "auth-confirm-identity"
 
-    def handle_new_user(self) -> AuthIdentity:
-        user = User.objects.create(
-            username=uuid4().hex,
-            email=self.identity["email"],
-            name=self.identity.get("name", "")[:200],
-        )
-
-        if settings.TERMS_URL and settings.PRIVACY_URL:
-            user.update(flags=F("flags").bitor(User.flags.newsletter_consent_prompt))
-
+    def handle_new_user(self, email_verified: bool = False) -> AuthIdentity:
+        auth_identity: AuthIdentity | None = None
         try:
-            with transaction.atomic(router.db_for_write(AuthIdentity)):
-                auth_identity = AuthIdentity.objects.create(
-                    auth_provider=self.auth_provider,
-                    user=user,
-                    ident=self.identity["id"],
-                    data=self.identity.get("data", {}),
+            # This transaction is required to bind the identity to a variable
+            # when replication fails. The outbox_context is just to flag
+            # that this is an outbox-producing operation.
+            with outbox_context(transaction.atomic(router.db_for_write(User))):
+                user = User.objects.create(
+                    username=uuid4().hex,
+                    email=self.identity["email"],
+                    name=self.identity.get("name", "")[:200],
                 )
-        except IntegrityError:
-            auth_identity = self._get_auth_identity(ident=self.identity["id"])
-            auth_identity.update(user=user, data=self.identity.get("data", {}))
 
-        user.send_confirm_emails(is_new_user=True)
+                if settings.TERMS_URL and settings.PRIVACY_URL:
+                    user.update(flags=F("flags").bitor(User.flags.newsletter_consent_prompt))
+
+                if email_verified:
+                    user_email_updated = user_service.verify_user_email(
+                        email=self.identity["email"], user_id=user.id
+                    )
+                    if not user_email_updated:
+                        # this is possible but should be very rare
+                        email_verified = False
+                        user_emails = UserEmail.objects.filter(user_id=user.id)
+                        logger.warning(
+                            "auth.handle_new_user.user_service.verify_user_email_failed",
+                            extra={
+                                "user_id": user.id,
+                                "email_hash": hash_email(self.identity["email"]),
+                                "num_user_emails": user_emails.count(),
+                                "num_verified_user_emails": user_emails.filter(
+                                    is_verified=True
+                                ).count(),
+                            },
+                        )
+
+                try:
+                    auth_identity = AuthIdentity.objects.get(
+                        auth_provider=self.auth_provider,
+                        ident=self.identity["id"],
+                    )
+                    # Use AuthIdentity's custom .update() to log field changes.
+                    auth_identity.update(user=user, data=self.identity.get("data", {}))
+                except AuthIdentity.DoesNotExist:
+                    auth_identity = AuthIdentity.objects.create(
+                        auth_provider=self.auth_provider,
+                        user=user,
+                        ident=self.identity["id"],
+                        data=self.identity.get("data", {}),
+                    )
+        except (OutboxDatabaseError, OutboxFlushError) as e:
+            if auth_identity is None:
+                raise NewUserTransactionFailed from e
+
+            # Guard against replication fanout failures. The user and identity
+            # have been created, and their outboxes have been committed alongside
+            # them, guaranteeing that they will eventually be valid in all regions.
+            logger.warning(
+                "auth.handle_new_user.outbox-flush-failure",
+                extra={
+                    "organization_id": self.organization.id,
+                    "user_id": user.id,
+                    "auth_identity_id": auth_identity.id,
+                },
+                exc_info=True,
+            )
+        except Exception as e:
+            raise NewUserTransactionFailed from e
+
+        if not email_verified:
+            user.send_confirm_emails(is_new_user=True)
         provider = self.auth_provider.provider if self.auth_provider else None
         user_signup.send_robust(
             sender=self.handle_new_user,
@@ -650,7 +1020,7 @@ class AuthIdentityHandler:
         return auth_identity
 
 
-class AuthHelper(Pipeline):
+class AuthHelper(Pipeline[AuthProvider, AuthHelperSessionStore]):
     """
     Helper class which is passed into AuthView's.
 
@@ -671,13 +1041,7 @@ class AuthHelper(Pipeline):
        it with their account (thus creating a new account).
     """
 
-    # logging in or registering
-    FLOW_LOGIN = 1
-    # configuring the provider
-    FLOW_SETUP_PROVIDER = 2
-
     pipeline_name = "pipeline"
-    provider_manager = manager
     provider_model_cls = AuthProvider
     session_store_cls = AuthHelperSessionStore
 
@@ -727,56 +1091,81 @@ class AuthHelper(Pipeline):
 
         # Override superclass's type hints to be narrower
         self.organization: RpcOrganization = self.organization
-        self.provider: Provider = self.provider
 
-    def get_provider(self, provider_key: str | None, **kwargs) -> PipelineProvider:
+    def _get_provider(self, provider_key: str | None) -> Provider:
         if self.provider_model:
-            return cast(PipelineProvider, self.provider_model.get_provider())
+            return self.provider_model.get_provider()
         elif provider_key:
-            return super().get_provider(provider_key)
+            return manager.get(provider_key)
         else:
             raise NotImplementedError
 
-    def get_pipeline_views(self) -> Sequence[View]:
+    @cached_property
+    def provider(self) -> Provider:
+        ret = self._get_provider(self._provider_key)
+        ret.set_pipeline(self)
+        ret.update_config(self.config)
+        return ret
+
+    def get_pipeline_views(self) -> Sequence[AuthView]:
         assert isinstance(self.provider, Provider)
-        if self.flow == self.FLOW_LOGIN:
+        if self.flow == FLOW_LOGIN:
             return self.provider.get_auth_pipeline()
-        elif self.flow == self.FLOW_SETUP_PROVIDER:
+        elif self.flow == FLOW_SETUP_PROVIDER:
             return self.provider.get_setup_pipeline()
         else:
             raise NotImplementedError
 
     def is_valid(self) -> bool:
-        return super().is_valid() and self.state.flow in (self.FLOW_LOGIN, self.FLOW_SETUP_PROVIDER)
+        return super().is_valid() and self.state.flow in (FLOW_LOGIN, FLOW_SETUP_PROVIDER)
 
     def get_initial_state(self) -> Mapping[str, Any]:
         state = dict(super().get_initial_state())
         state.update({"flow": self.flow, "referrer": self.referrer})
         return state
 
-    def get_redirect_url(self) -> str:
-        return absolute_uri(reverse("sentry-auth-sso"))
+    def resolve_identity(self) -> Mapping[str, Any]:
+        """Fetch pipeline state, validate provider, and build identity.
 
-    def dispatch_to(self, step: View) -> HttpResponseBase:
-        return step.dispatch(request=self.request, helper=self)
+        Raises PipelineStateExpired if state is missing/expired,
+        ProviderMismatch if the pipeline provider doesn't match the org's auth provider,
+        IdentityNotValid if the provider can't build a valid identity.
+        """
+        data: Mapping[str, Any] | None = self.fetch_state()
+        if not data:
+            raise PipelineStateExpired()
+
+        # Check for provider mismatch - user authenticated with a different
+        # provider than what the organization requires. Can happen when a user
+        # has multiple SSO sessions in different tabs.
+        provider_key = data.get("provider_key")
+        if (
+            self.state.flow == FLOW_LOGIN
+            and self.provider_model
+            and provider_key
+            and provider_key != self.provider_model.provider
+        ):
+            raise ProviderMismatch(actual=provider_key, expected=self.provider_model.provider)
+
+        return self.provider.build_identity(data)
 
     def finish_pipeline(self) -> HttpResponseBase:
-        data = self.fetch_state()
-
-        # The state data may have expired, in which case the state data will
-        # simply be None.
-        if not data:
-            return self.error(ERR_INVALID_IDENTITY)
-
         try:
-            identity = self.provider.build_identity(data)
+            identity = self.resolve_identity()
+        except PipelineStateExpired:
+            return self.error(ERR_INVALID_IDENTITY)
+        except ProviderMismatch as e:
+            return self._handle_provider_mismatch(
+                provider_key=e.actual,
+                expected_provider_key=e.expected,
+            )
         except IdentityNotValid as error:
             return self.error(str(error) or ERR_INVALID_IDENTITY)
 
-        if self.state.flow == self.FLOW_LOGIN:
+        if self.state.flow == FLOW_LOGIN:
             # create identity and authenticate the user
             response = self._finish_login_pipeline(identity)
-        elif self.state.flow == self.FLOW_SETUP_PROVIDER:
+        elif self.state.flow == FLOW_SETUP_PROVIDER:
             # Configuring the SSO Auth provider
             response = self._finish_setup_pipeline(identity)
         else:
@@ -784,7 +1173,51 @@ class AuthHelper(Pipeline):
 
         return response
 
+    def _handle_provider_mismatch(
+        self,
+        provider_key: str,
+        expected_provider_key: str,
+    ) -> HttpResponseRedirect:
+        """
+        Handle when user authenticated with a different provider than required.
+
+        This happens when a user starts SSO for an org (e.g., "sentry" which requires Okta)
+        but authenticates with a different provider (e.g., Google). We redirect them back
+        to the org's login page to use the correct SSO provider.
+        """
+        logger.info(
+            "sso.provider-mismatch",
+            extra={
+                "organization_id": self.organization.id,
+                "expected_provider": expected_provider_key,
+                "actual_provider": provider_key,
+            },
+        )
+
+        metrics.incr(
+            "sso.provider_mismatch",
+            tags={
+                "expected_provider": expected_provider_key,
+                "actual_provider": provider_key,
+            },
+        )
+
+        # Clear the invalid pipeline state
+        self.clear_session()
+
+        expected_name = getattr(self.provider, "name", expected_provider_key)
+        messages.add_message(
+            self.request,
+            messages.WARNING,
+            f"This organization requires {expected_name} SSO. Please sign in with your organization's SSO provider.",
+        )
+
+        # Redirect to org-specific login to initiate correct SSO
+        redirect_uri = reverse("sentry-auth-organization", args=[self.organization.slug])
+        return HttpResponseRedirect(redirect_uri)
+
     def auth_handler(self, identity: Mapping[str, Any]) -> AuthIdentityHandler:
+        assert self.provider_model is not None
         return AuthIdentityHandler(
             auth_provider=self.provider_model,
             provider=self.provider,
@@ -844,16 +1277,45 @@ class AuthHelper(Pipeline):
                 return auth_handler.handle_unknown_identity(self.state)
 
             # If the User attached to this AuthIdentity is not active,
-            # we want to clobber the old account and take it over, rather than
-            # getting logged into the inactive account.
+            # always route through handle_unknown_identity which enforces
+            # email verification, membership validation, and user confirmation.
             if not auth_identity.user.is_active:
-                # Current user is also not logged in, so we have to
-                # assume unknown.
-                if not self.request.user.is_authenticated:
-                    return auth_handler.handle_unknown_identity(self.state)
-                auth_identity = auth_handler.handle_attach_identity()
+                logger.info(
+                    "sso.login-pipeline.inactive-user-identity",
+                    extra={
+                        "auth_identity_id": auth_identity.id,
+                        "inactive_user_id": auth_identity.user_id,
+                        "request_user_authenticated": self.request.user.is_authenticated,
+                        "organization_id": self.organization.id,
+                    },
+                )
+                return auth_handler.handle_unknown_identity(self.state)
 
-            return auth_handler.handle_existing_identity(self.state, auth_identity)
+            if getattr(auth_identity.user, "is_suspended", False):
+                logger.info(
+                    "sso.login-pipeline.suspended-user",
+                    extra={
+                        "auth_identity_id": auth_identity.id,
+                        "user_id": auth_identity.user_id,
+                        "organization_id": self.organization.id,
+                        "ip_address": self.request.META.get("REMOTE_ADDR"),
+                    },
+                )
+                auth.record_suspended_user_rejection("sso_finish")
+                return self.error(ERR_USER_SUSPENDED)
+
+            try:
+                return auth_handler.handle_existing_identity(self.state, auth_identity)
+            except IntegrityError:
+                logger.info(
+                    "sso.login-pipeline.integrity-error",
+                    extra={
+                        "organization_id": self.organization.id,
+                        "email": identity.get("email"),
+                        "auth_identity_id": auth_identity.id,
+                    },
+                )
+                return self.error(ERR_IDENTITY_CONFLICT)
 
     def _finish_setup_pipeline(self, identity: Mapping[str, Any]) -> HttpResponseRedirect:
         """
@@ -922,11 +1384,11 @@ class AuthHelper(Pipeline):
     def error(self, message: str | _StrPromise) -> HttpResponseRedirect:
         redirect_uri = "/"
 
-        if self.state.flow == self.FLOW_LOGIN:
+        if self.state.flow == FLOW_LOGIN:
             # create identity and authenticate the user
             redirect_uri = reverse("sentry-auth-organization", args=[self.organization.slug])
 
-        elif self.state.flow == self.FLOW_SETUP_PROVIDER:
+        elif self.state.flow == FLOW_SETUP_PROVIDER:
             redirect_uri = reverse(
                 "sentry-organization-auth-settings", args=[self.organization.slug]
             )
@@ -959,6 +1421,7 @@ class AuthHelper(Pipeline):
                 "flow": self.state.flow,
                 "provider": self.provider.key,
                 "error_message": message,
+                "organization_id": self.organization.id if self.organization else None,
             },
         )
 

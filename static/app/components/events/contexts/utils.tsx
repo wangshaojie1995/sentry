@@ -1,48 +1,49 @@
-import {Fragment} from 'react';
-import styled from '@emotion/styled';
+import type {Theme} from '@emotion/react';
+import {SvgIcon} from '@sentry/icons/svgIcon';
 import type {Location} from 'history';
-import moment from 'moment-timezone';
-import logoUnknown from 'sentry-logos/logo-unknown.svg';
 
-import UserAvatar from 'sentry/components/avatar/userAvatar';
+import {UserAvatar} from '@sentry/scraps/avatar';
+
 import {DeviceName} from 'sentry/components/deviceName';
-import {
-  ContextIcon,
-  type ContextIconProps,
-  getLogoImage,
-} from 'sentry/components/events/contexts/contextIcon';
-import {getAppContextData} from 'sentry/components/events/contexts/knownContext/app';
-import {getBrowserContextData} from 'sentry/components/events/contexts/knownContext/browser';
-import {getCloudResourceContextData} from 'sentry/components/events/contexts/knownContext/cloudResource';
-import {getCultureContextData} from 'sentry/components/events/contexts/knownContext/culture';
-import {getDeviceContextData} from 'sentry/components/events/contexts/knownContext/device';
-import {getGPUContextData} from 'sentry/components/events/contexts/knownContext/gpu';
-import {getMemoryInfoContext} from 'sentry/components/events/contexts/knownContext/memoryInfo';
-import {getMissingInstrumentationContextData} from 'sentry/components/events/contexts/knownContext/missingInstrumentation';
-import {getOperatingSystemContextData} from 'sentry/components/events/contexts/knownContext/os';
-import {getProfileContextData} from 'sentry/components/events/contexts/knownContext/profile';
-import {getReplayContextData} from 'sentry/components/events/contexts/knownContext/replay';
-import {getRuntimeContextData} from 'sentry/components/events/contexts/knownContext/runtime';
-import {getStateContextData} from 'sentry/components/events/contexts/knownContext/state';
-import {getThreadPoolInfoContext} from 'sentry/components/events/contexts/knownContext/threadPoolInfo';
-import {getTraceContextData} from 'sentry/components/events/contexts/knownContext/trace';
-import {getUserContextData} from 'sentry/components/events/contexts/knownContext/user';
+import {userContextToActor} from 'sentry/components/events/interfaces/utils';
+import {t} from 'sentry/locale';
+import type {Event} from 'sentry/types/event';
+import type {KeyValueListData, KeyValueListDataItem} from 'sentry/types/group';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
+import {defined} from 'sentry/utils/defined';
+
+import {getAccessibilityContextData} from './knownContext/accessibility';
+import {getAppContextData} from './knownContext/app';
+import {getARTContextData} from './knownContext/art';
+import {getBrowserContextData} from './knownContext/browser';
+import {getCloudResourceContextData} from './knownContext/cloudResource';
+import {getCultureContextData} from './knownContext/culture';
+import {getDartContextData} from './knownContext/dartContext';
+import {getDeviceContextData} from './knownContext/device';
+import {getFlutterContextData} from './knownContext/flutterContext';
+import {getGPUContextData} from './knownContext/gpu';
+import {getGPUCrashContextData} from './knownContext/gpuCrash';
+import {getMemoryInfoContext} from './knownContext/memoryInfo';
+import {getMissingInstrumentationContextData} from './knownContext/missingInstrumentation';
+import {getOperatingSystemContextData} from './knownContext/os';
+import {getProfileContextData} from './knownContext/profile';
+import {getReactNativeContextData} from './knownContext/reactNativeContext';
+import {getReplayContextData} from './knownContext/replay';
+import {getRuntimeContextData} from './knownContext/runtime';
+import {getStateContextData} from './knownContext/state';
+import {getThreadPoolInfoContext} from './knownContext/threadPoolInfo';
+import {getTraceContextData} from './knownContext/trace';
+import {getUserContextData} from './knownContext/user';
+import {getWERContextData} from './knownContext/wer';
 import {
   getPlatformContextData,
   getPlatformContextIcon,
   getPlatformContextTitle,
   PLATFORM_CONTEXT_KEYS,
-} from 'sentry/components/events/contexts/platformContext/utils';
-import {userContextToActor} from 'sentry/components/events/interfaces/utils';
-import StructuredEventData from 'sentry/components/structuredEventData';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Event} from 'sentry/types/event';
-import type {KeyValueListData, KeyValueListDataItem} from 'sentry/types/group';
-import type {Organization} from 'sentry/types/organization';
-import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
-import commonTheme from 'sentry/utils/theme';
+} from './platformContext/utils';
+import {ContextIcon, getLogoImage, type ContextIconProps} from './contextIcon';
+import {getContextKeys, getContextMeta} from './dataUtils';
 
 /**
  * Generates the class name used for contexts
@@ -81,9 +82,9 @@ export function generateIconName(
   const formattedName = name
     .split(/\d/)[0]!
     .toLowerCase()
-    .replace(/[^a-z0-9\-]+/g, '-')
-    .replace(/\-+$/, '')
-    .replace(/^\-+/, '');
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+$/, '')
+    .replace(/^-+/, '');
 
   if (formattedName === 'edge' && version) {
     const majorVersion = version.split('.')[0]!;
@@ -99,39 +100,9 @@ export function generateIconName(
   return formattedName;
 }
 
-export function getRelativeTimeFromEventDateCreated(
-  eventDateCreated: string,
-  timestamp?: string,
-  showTimestamp = true
-) {
-  if (!defined(timestamp)) {
-    return timestamp;
-  }
+type KnownDataDetails = Omit<KeyValueListDataItem, 'key'> | undefined;
 
-  const dateTime = moment(timestamp);
-
-  if (!dateTime.isValid()) {
-    return timestamp;
-  }
-
-  const relativeTime = `(${dateTime.from(eventDateCreated, true)} ${t(
-    'before this event'
-  )})`;
-
-  if (!showTimestamp) {
-    return <RelativeTime>{relativeTime}</RelativeTime>;
-  }
-
-  return (
-    <Fragment>
-      {timestamp}
-      <RelativeTime>{relativeTime}</RelativeTime>
-    </Fragment>
-  );
-}
-
-export type KnownDataDetails = Omit<KeyValueListDataItem, 'key'> | undefined;
-
+// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters
 export function getKnownData<Data, DataType>({
   data,
   knownDataTypes,
@@ -168,55 +139,14 @@ export function getKnownData<Data, DataType>({
         return null;
       }
 
-      return {
-        key: type,
-        ...knownDataDetails,
-        value: knownDataDetails.value,
-      };
+      return {key: type, ...knownDataDetails, value: knownDataDetails.value};
     })
     .filter(defined);
 }
 
-export function getKnownStructuredData(
-  knownData: KeyValueListData,
-  meta: Record<string, any>
-): KeyValueListData {
-  return knownData.map(kd => ({
-    ...kd,
-    value: (
-      <StructuredEventData data={kd.value} meta={meta?.[kd.key]} withAnnotatedText />
-    ),
-  }));
-}
-
-export function getUnknownData({
-  allData,
-  knownKeys,
-  meta,
-}: {
-  allData: Record<string, any>;
-  knownKeys: string[];
-  meta?: NonNullable<Event['_meta']>[keyof Event['_meta']];
-}): KeyValueListData {
-  return Object.entries(allData)
-    .filter(
-      ([key]) =>
-        key !== 'type' &&
-        key !== 'title' &&
-        !knownKeys.includes(key) &&
-        (typeof allData[key] !== 'number' && !allData[key] ? !!meta?.[key]?.[''] : true)
-    )
-    .map(([key, value]) => ({
-      key,
-      value,
-      subject: key,
-      meta: meta?.[key]?.[''],
-    }));
-}
-
 /**
  * Returns the type of a given context, after coercing from its type and alias.
- * - 'type' refers the the `type` key on it's data blob. This is usually overridden by the SDK for known types, but not always.
+ * - 'type' refers to the `type` key on it's data blob. This is usually overridden by the SDK for known types, but not always.
  * - 'alias' refers to the key on event.contexts. This can be set by the user, but we have to depend on it for some contexts.
  */
 export function getContextType({alias, type}: {alias: string; type?: string}): string {
@@ -224,23 +154,6 @@ export function getContextType({alias, type}: {alias: string; type?: string}): s
     return alias;
   }
   return type === 'default' ? alias : type;
-}
-
-/**
- * Omit certain keys from ever being displayed on context items.
- * All custom context (and some known context) has the type:default so we remove it.
- */
-export function getContextKeys({
-  data,
-  hiddenKeys = [],
-}: {
-  data: Record<string, any>;
-  hiddenKeys?: string[];
-}): string[] {
-  const hiddenKeySet = new Set(hiddenKeys);
-  return Object.keys(data).filter(
-    ctxKey => ctxKey !== 'type' && !hiddenKeySet.has(ctxKey)
-  );
 }
 
 export function getContextTitle({
@@ -262,9 +175,16 @@ export function getContextTitle({
     return getPlatformContextTitle({platform: alias});
   }
 
+  if (alias === 'client_os') {
+    // To differentiate from `os` and avoid confusion with two items called "Operating System"
+    return t('Client Operating System');
+  }
+
   switch (contextType) {
     case 'app':
       return t('App');
+    case 'art':
+      return t('Android Runtime');
     case 'device':
       return t('Device');
     case 'browser':
@@ -275,10 +195,14 @@ export function getContextTitle({
       return t('Feedback');
     case 'os':
       return t('Operating System');
+    case 'wer':
+      return t('Windows Error Reporting');
     case 'user':
       return t('User');
     case 'gpu':
       return t('Graphics Processing Unit');
+    case 'gpu_crash':
+      return t('GPU Crash');
     case 'runtime':
       return t('Runtime');
     case 'trace':
@@ -308,24 +232,18 @@ export function getContextTitle({
       return t('Profile');
     case 'replay':
       return t('Replay');
+    case 'ota_updates':
+      return t('OTA Updates');
+    case 'react_native_context':
+      return t('React Native');
+    case 'accessibility':
+      return t('Accessibility');
+    case 'flutter_context':
+      return t('Flutter');
+    case 'dart_context':
+      return t('Dart');
     default:
       return contextType;
-  }
-}
-
-export function getContextMeta(event: Event, contextType: string): Record<string, any> {
-  const defaultMeta = event._meta?.contexts?.[contextType] ?? {};
-  switch (contextType) {
-    case 'memory_info': // Current
-    case 'Memory Info': // Legacy
-      return event._meta?.contexts?.['Memory Info'] ?? defaultMeta;
-    case 'threadpool_info': // Current
-    case 'ThreadPool Info': // Legacy
-      return event._meta?.contexts?.['ThreadPool Info'] ?? defaultMeta;
-    case 'user':
-      return event._meta?.user ?? defaultMeta;
-    default:
-      return defaultMeta;
   }
 }
 
@@ -336,6 +254,7 @@ export function getContextIcon({
   contextIconProps = {},
 }: {
   alias: string;
+  theme: Theme;
   type: string;
   contextIconProps?: Partial<ContextIconProps>;
   value?: Record<string, any>;
@@ -363,21 +282,21 @@ export function getContextIcon({
       break;
     case 'user': {
       const user = userContextToActor(value);
-      const iconSize = commonTheme.iconNumberSizes[contextIconProps?.size ?? 'xl'];
-      return <UserAvatar user={user} size={iconSize} gravatar={false} />;
+      const iconSize = SvgIcon.ICON_SIZES[contextIconProps?.size ?? 'xl'];
+      return <UserAvatar user={user} size={parseInt(iconSize, 10)} />;
     }
     case 'gpu':
       iconName = generateIconName(value?.vendor_name ? value?.vendor_name : value?.name);
       break;
-    default:
-      break;
+  }
+  if (contextType === 'wer') {
+    iconName = 'windows';
   }
   if (iconName.length === 0) {
     return null;
   }
 
-  const imageName = getLogoImage(iconName);
-  if (imageName === logoUnknown) {
+  if (getLogoImage(iconName) === null) {
     return null;
   }
   return <ContextIcon name={iconName} {...contextIconProps} />;
@@ -393,9 +312,9 @@ export function getFormattedContextData({
 }: {
   contextType: string;
   contextValue: any;
-  event: Event;
   location: Location;
   organization: Organization;
+  event?: Event;
   project?: Project;
 }): KeyValueListData {
   const meta = getContextMeta(event, contextType);
@@ -407,6 +326,8 @@ export function getFormattedContextData({
   switch (contextType) {
     case 'app':
       return getAppContextData({data: contextValue, event, meta});
+    case 'art':
+      return getARTContextData({data: contextValue, meta});
     case 'device':
       return getDeviceContextData({data: contextValue, event, meta});
     case 'memory_info': // Current
@@ -418,10 +339,14 @@ export function getFormattedContextData({
       return getOperatingSystemContextData({data: contextValue, meta});
     case 'runtime':
       return getRuntimeContextData({data: contextValue, meta});
+    case 'wer':
+      return getWERContextData({data: contextValue, meta});
     case 'user':
       return getUserContextData({data: contextValue, meta});
     case 'gpu':
       return getGPUContextData({data: contextValue, meta});
+    case 'gpu_crash':
+      return getGPUCrashContextData({data: contextValue, meta});
     case 'trace':
       return getTraceContextData({
         data: contextValue,
@@ -452,6 +377,14 @@ export function getFormattedContextData({
       return getCultureContextData({data: contextValue, meta});
     case 'missing_instrumentation':
       return getMissingInstrumentationContextData({data: contextValue, meta});
+    case 'accessibility':
+      return getAccessibilityContextData({data: contextValue, meta});
+    case 'react_native_context':
+      return getReactNativeContextData({data: contextValue, meta});
+    case 'flutter_context':
+      return getFlutterContextData({data: contextValue, meta});
+    case 'dart_context':
+      return getDartContextData({data: contextValue, meta});
     default:
       return getContextKeys({data: contextValue}).map(ctxKey => ({
         key: ctxKey,
@@ -461,6 +394,34 @@ export function getFormattedContextData({
       }));
   }
 }
+
+function shortRuntimeVersion(version: string) {
+  // Ruby runtime version looks like:
+  // - `ruby 3.2.6 (2024-10-30 revision 63aeb018eb) [arm64-darwin23]`
+  // - `ruby 2.6.10p210 (2022-04-12 revision 67958) [universal.arm64e-darwin24]`
+  if (version.startsWith('ruby') && version.length > 25) {
+    // Extract everything from "ruby" until the first opening parenthesis
+    // This will include both the version number and any patch level
+    const match = version.match(/^ruby\s+(.*?)(?:\s+\(|$)/);
+    return match ? match[1]?.trim() : version;
+  }
+  // TODO: handle other long runtime versions
+
+  return version;
+}
+
+function shortOperatingSystemVersion(version: string) {
+  // Darwin version looks like `Darwin Kernel Version 24.3.0: Thu Jan 2 20:24:24 PST 2025; root:xnu-11215.81.4~3/RELEASE_ARM64_T6030`
+  if (version.startsWith('Darwin Kernel Version') && version.length > 25) {
+    const match = version.match(/Darwin Kernel Version (\d+\.\d+\.\d+).+RELEASE_(.+)/);
+    // Return just the version number and release type
+    return match ? `${match[1]} (RELEASE_${match[2]})` : version;
+  }
+  // TODO: handle other long operating system versions
+
+  return version;
+}
+
 /**
  * Reimplemented as util function from legacy summaries deleted in this PR - https://github.com/getsentry/sentry/pull/71695/files
  * Consildated into one function and neglects any meta annotations since those will be rendered in the proper contexts section.
@@ -472,14 +433,10 @@ export function getContextSummary({
 }: {
   type: string;
   value?: Record<string, any>;
-}): {
-  subtitle: React.ReactNode;
-  title: React.ReactNode;
-  subtitleType?: string;
-} {
+}): {subtitle: React.ReactNode; title: React.ReactNode; subtitleType?: string} {
   let title: React.ReactNode = null;
   let subtitle: React.ReactNode = null;
-  let subtitleType: string | undefined = undefined;
+  let subtitleType: string | undefined;
   switch (type) {
     case 'device':
       title = (
@@ -507,8 +464,8 @@ export function getContextSummary({
     case 'os':
     case 'client_os':
       title = data?.name ?? null;
-      if (defined(data?.version) && typeof data?.version === 'string') {
-        subtitle = data?.version;
+      if (typeof data?.version === 'string') {
+        subtitle = shortOperatingSystemVersion(data?.version);
         subtitleType = t('Version');
       } else if (defined(data?.kernel_version)) {
         subtitle = data?.kernel_version;
@@ -534,13 +491,16 @@ export function getContextSummary({
         subtitleType = t('Username');
       }
       if (title === subtitle) {
-        return {
-          title,
-          subtitle: null,
-        };
+        return {title, subtitle: null};
       }
       break;
     case 'runtime':
+      title = data?.name ?? null;
+      if (typeof data?.version === 'string') {
+        subtitle = shortRuntimeVersion(data?.version);
+        subtitleType = t('Version');
+      }
+      break;
     case 'browser':
       title = data?.name ?? null;
       if (defined(data?.version)) {
@@ -548,19 +508,9 @@ export function getContextSummary({
         subtitleType = t('Version');
       }
       break;
-    default:
-      break;
   }
-  return {
-    title,
-    subtitle,
-    subtitleType,
-  };
+  return {title, subtitle, subtitleType};
 }
 
-const RelativeTime = styled('span')`
-  color: ${p => p.theme.subText};
-  margin-left: ${space(0.5)};
-`;
-
-export const CONTEXT_DOCS_LINK = `https://docs.sentry.io/platform-redirect/?next=/enriching-events/context/`;
+export const CONTEXT_DOCS_LINK =
+  'https://docs.sentry.io/platform-redirect/?next=/enriching-events/context/';

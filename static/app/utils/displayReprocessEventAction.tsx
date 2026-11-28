@@ -1,10 +1,10 @@
 import type {EntryException, Event, ExceptionValue, Thread} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
-import type {PlatformKey} from 'sentry/types/project';
+import type {PlatformKey} from 'sentry/types/platform';
 import type {StacktraceType} from 'sentry/types/stacktrace';
 
 /** All platforms that always use Debug Files. */
-const DEBUG_FILE_PLATFORMS: Set<PlatformKey> = new Set([
+const DEBUG_FILE_PLATFORMS = new Set<PlatformKey>([
   'objc',
   'cocoa',
   'swift',
@@ -12,7 +12,7 @@ const DEBUG_FILE_PLATFORMS: Set<PlatformKey> = new Set([
   'c',
 ]);
 /** Other platforms that may use Debug Files. */
-const MAYBE_DEBUG_FILE_PLATFORMS: Set<PlatformKey> = new Set(['csharp', 'java']);
+const MAYBE_DEBUG_FILE_PLATFORMS = new Set<PlatformKey>(['csharp', 'java']);
 
 /**
  * Returns whether to display the "Reprocess Event" action.
@@ -33,7 +33,10 @@ export function displayReprocessEventAction(event: Event | null): boolean {
   }
 
   const hasDebugImages = (event?.entries ?? []).some(
-    entry => entry.type === EntryType.DEBUGMETA && entry.data.images.length > 0
+    entry =>
+      entry.type === EntryType.DEBUGMETA &&
+      Array.isArray(entry.data?.images) &&
+      entry.data.images.length > 0
   );
 
   // Otherwise, check alternative platforms if they actually have Debug Files

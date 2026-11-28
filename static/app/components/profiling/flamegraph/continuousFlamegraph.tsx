@@ -10,21 +10,10 @@ import {
 import * as Sentry from '@sentry/react';
 import {mat3, vec2} from 'gl-matrix';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import {FlamegraphContextMenu} from 'sentry/components/profiling/flamegraph/flamegraphContextMenu';
-import {FlamegraphOptionsMenu} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphOptionsMenu';
-import {FlamegraphSearch} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphSearch';
-import type {FlamegraphThreadSelectorProps} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphThreadSelector';
-import {FlamegraphThreadSelector} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphThreadSelector';
-import {FlamegraphToolbar} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphToolbar';
-import type {FlamegraphViewSelectMenuProps} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphViewSelectMenu';
-import {FlamegraphViewSelectMenu} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphViewSelectMenu';
-import {FlamegraphZoomView} from 'sentry/components/profiling/flamegraph/flamegraphZoomView';
-import {FlamegraphZoomViewMinimap} from 'sentry/components/profiling/flamegraph/flamegraphZoomViewMinimap';
+import {toast} from '@sentry/scraps/toast';
+
 import {t} from 'sentry/locale';
-import type {EntrySpans, EventTransaction} from 'sentry/types/event';
-import {EntryType} from 'sentry/types/event';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import {
   CanvasPoolManager,
   useCanvasScheduler,
@@ -49,6 +38,7 @@ import {
   initializeFlamegraphRenderer,
   useResizeCanvasObserver,
 } from 'sentry/utils/profiling/gl/utils';
+import type {TransactionSpan} from 'sentry/utils/profiling/hooks/useTransactionAsSpans';
 import type {ProfileGroup} from 'sentry/utils/profiling/profile/importProfile';
 import type {Profile} from 'sentry/utils/profiling/profile/profile';
 import {FlamegraphRenderer2D} from 'sentry/utils/profiling/renderers/flamegraphRenderer2D';
@@ -60,74 +50,75 @@ import {Rect} from 'sentry/utils/profiling/speedscope';
 import type {UIFrameMeasurements} from 'sentry/utils/profiling/uiFrames';
 import {UIFrames} from 'sentry/utils/profiling/uiFrames';
 import {
+  formatTo,
   fromNanoJoulesToWatts,
   type ProfilingFormatterUnit,
 } from 'sentry/utils/profiling/units/units';
-import {formatTo} from 'sentry/utils/profiling/units/units';
 import {useDevicePixelRatio} from 'sentry/utils/useDevicePixelRatio';
 import {useMemoWithPrevious} from 'sentry/utils/useMemoWithPrevious';
-import {useProfileGroup} from 'sentry/views/profiling/profileGroupProvider';
+import {useProfileGroup} from 'sentry/views/explore/profiling/profileGroupProvider';
 import {
   useProfiles,
   useProfileTransaction,
-} from 'sentry/views/profiling/profilesProvider';
+} from 'sentry/views/explore/profiling/profilesProvider';
+import {SpanFields} from 'sentry/views/insights/types';
 
 import {FlamegraphDrawer} from './flamegraphDrawer/flamegraphDrawer';
 import {FlamegraphWarnings} from './flamegraphOverlays/FlamegraphWarnings';
+import {FlamegraphOptionsMenu} from './flamegraphToolbar/flamegraphOptionsMenu';
+import {FlamegraphSearch} from './flamegraphToolbar/flamegraphSearch';
+import type {FlamegraphThreadSelectorProps} from './flamegraphToolbar/flamegraphThreadSelector';
+import {FlamegraphThreadSelector} from './flamegraphToolbar/flamegraphThreadSelector';
+import {FlamegraphToolbar} from './flamegraphToolbar/flamegraphToolbar';
+import type {FlamegraphViewSelectMenuProps} from './flamegraphToolbar/flamegraphViewSelectMenu';
+import {FlamegraphViewSelectMenu} from './flamegraphToolbar/flamegraphViewSelectMenu';
 import {useViewKeyboardNavigation} from './interactions/useViewKeyboardNavigation';
 import {FlamegraphChart} from './flamegraphChart';
+import {FlamegraphContextMenu} from './flamegraphContextMenu';
 import {FlamegraphLayout} from './flamegraphLayout';
 import {FlamegraphSpans} from './flamegraphSpans';
 import {FlamegraphUIFrames} from './flamegraphUIFrames';
+import {FlamegraphZoomView} from './flamegraphZoomView';
+import {FlamegraphZoomViewMinimap} from './flamegraphZoomViewMinimap';
 
-function collectAllSpanEntriesFromTransaction(
-  transaction: EventTransaction
-): EntrySpans['data'] {
-  if (!transaction.entries.length) {
-    return [];
-  }
-
-  const spans = transaction.entries.filter(
-    (e): e is EntrySpans => e.type === EntryType.SPANS
-  );
-
-  let allSpans: EntrySpans['data'] = [];
-
-  for (const span of spans) {
-    allSpans = allSpans.concat(span.data);
-  }
-
-  return allSpans;
-}
+const PROFILE_TYPE = 'continuous profile' as const;
 
 function getMaxConfigSpace(
   profileGroup: ProfileGroup,
-  transaction: EventTransaction | null,
+  transactionSpan: TransactionSpan | undefined,
   unit: ProfilingFormatterUnit | string,
-  [start, end]: [number, number] | [null, null]
+  [start, end]: readonly [number, number] | readonly [null, null]
 ): Rect {
-  const maxProfileDuration = Math.max(...profileGroup.profiles.map(p => p.duration));
+  // Use the end position of each profile (startedAt offset + duration) rather than
+  // just duration, so profiles that start late in the window don't get clipped.
+  const maxProfileEnd = Math.max(
+    ...profileGroup.profiles.map(p =>
+      start === null ? p.duration : p.startedAt - start + p.duration
+    )
+  );
   const spaceDuration = start !== null && end !== null ? end - start : 0;
 
-  if (transaction) {
+  if (transactionSpan) {
     // TODO: Adjust the alignment based on the profile's timestamp if it does
     // not match the transaction's start timestamp
-    const transactionDuration = transaction.endTimestamp - transaction.startTimestamp;
+    const transactionDuration =
+      transactionSpan[SpanFields.PRECISE_FINISH_TS] -
+      transactionSpan[SpanFields.PRECISE_START_TS];
     // On most platforms, profile duration < transaction duration, however
     // there is one beloved platform where that is not true; android.
     // Hence, we should take the max of the two to ensure both the transaction
     // and profile are fully visible to the user.
     const duration = Math.max(
       formatTo(transactionDuration, 'seconds', unit),
-      maxProfileDuration,
+      maxProfileEnd,
       spaceDuration
     );
     return new Rect(0, 0, duration, 0);
   }
 
   // No transaction was found, so best we can do is align it to the starting
-  // position of the profiles - find the max of profile durations
-  return new Rect(0, 0, Math.max(maxProfileDuration, spaceDuration), 0);
+  // position of the profiles - find the max end position across all profiles
+  return new Rect(0, 0, Math.max(maxProfileEnd, spaceDuration), 0);
 }
 
 function getProfileOffset(
@@ -135,23 +126,23 @@ function getProfileOffset(
   startedAtMs: number | null
 ): Rect {
   if (!profile || !startedAtMs) {
-    return Rect.Empty();
+    return Rect.empty();
   }
 
   return new Rect(profile.startedAt - startedAtMs, 0, 0, 0);
 }
 
 function getTransactionOffset(
-  transaction: EventTransaction | null,
+  transactionSpan: TransactionSpan | undefined,
   profileTimestamp: number,
   startedAtMs: number | null
 ): Rect {
-  if (!transaction || !startedAtMs) {
-    return Rect.Empty();
+  if (!transactionSpan || !startedAtMs) {
+    return Rect.empty();
   }
 
   return new Rect(
-    transaction.startTimestamp * 1e3 - profileTimestamp - startedAtMs,
+    transactionSpan[SpanFields.PRECISE_START_TS] * 1e3 - profileTimestamp - startedAtMs,
     0,
     0,
     0
@@ -165,10 +156,7 @@ function convertContinuousProfileMeasurementsToUIFrames(
     return undefined;
   }
 
-  const measurements: UIFrameMeasurements = {
-    unit: measurement.unit,
-    values: [],
-  };
+  const measurements: UIFrameMeasurements = {unit: measurement.unit, values: []};
 
   for (let i = 0; i < measurement.values.length; i++) {
     const value = measurement.values[i]!;
@@ -176,10 +164,7 @@ function convertContinuousProfileMeasurementsToUIFrames(
 
     const elapsedNanoseconds = next.elapsed_since_start_ns - value.elapsed_since_start_ns;
 
-    measurements.values.push({
-      elapsed: elapsedNanoseconds / 1e9,
-      value: value.value,
-    });
+    measurements.values.push({elapsed: elapsedNanoseconds / 1e9, value: value.value});
   }
 
   return measurements;
@@ -214,8 +199,8 @@ function findLongestMatchingFrame(
       longestFrame = frame;
     }
 
-    for (let i = 0; i < frame.children.length; i++) {
-      frames.push(frame.children[i]!);
+    for (const child of frame.children) {
+      frames.push(child);
     }
   }
 
@@ -239,7 +224,7 @@ function decodeConfigSpace(): [number, number] {
   return [startedAtMs, endedAtMs];
 }
 
-const LOADING_OR_FALLBACK_FLAMEGRAPH = FlamegraphModel.Empty();
+const LOADING_OR_FALLBACK_FLAMEGRAPH = FlamegraphModel.empty();
 const LOADING_OR_FALLBACK_UIFRAMES = UIFrames.Empty;
 const LOADING_OR_FALLBACK_SPAN_TREE = SpanTree.Empty;
 const LOADING_OR_FALLBACK_BATTERY_CHART = FlamegraphChartModel.Empty;
@@ -254,7 +239,7 @@ export function ContinuousFlamegraph(): ReactElement {
 
   const profiles = useProfiles();
   const profileGroup = useProfileGroup();
-  const segment = useProfileTransaction();
+  const transactionResult = useProfileTransaction();
 
   const profileTimestamp = useMemo(() => {
     return (
@@ -262,9 +247,9 @@ export function ContinuousFlamegraph(): ReactElement {
     );
   }, [profileGroup]);
 
-  const configSpaceQueryParam: [number, number] = useMemo(() => {
+  const configSpaceQueryParam = useMemo(() => {
     const [startedAtMs, endedAtMs] = decodeConfigSpace();
-    return [startedAtMs - profileTimestamp, endedAtMs - profileTimestamp];
+    return [startedAtMs - profileTimestamp, endedAtMs - profileTimestamp] as const;
   }, [profileTimestamp]);
 
   const flamegraphTheme = useFlamegraphTheme();
@@ -332,19 +317,23 @@ export function ContinuousFlamegraph(): ReactElement {
     return profileGroup.profiles.find(p => p.threadId === flamegraphProfiles.threadId);
   }, [profileGroup, flamegraphProfiles.threadId]);
 
-  const spanTree: SpanTree = useMemo(() => {
-    if (segment.type === 'resolved' && segment.data) {
+  const spanTree = useMemo(() => {
+    if (!transactionResult.isPending && transactionResult.data.transactionSpan) {
       return new SpanTree(
-        segment.data,
-        collectAllSpanEntriesFromTransaction(segment.data)
+        transactionResult.data.transactionSpan,
+        transactionResult.data.childSpans
       );
     }
 
     return LOADING_OR_FALLBACK_SPAN_TREE;
-  }, [segment]);
+  }, [
+    transactionResult.isPending,
+    transactionResult.data.transactionSpan,
+    transactionResult.data.childSpans,
+  ]);
 
   const spanChart = useMemo(() => {
-    if (!profile) {
+    if (!profile || !spanTree || !transactionResult.isEnabled) {
       return null;
     }
 
@@ -352,12 +341,19 @@ export function ContinuousFlamegraph(): ReactElement {
       unit: profile.unit,
       configSpace: getMaxConfigSpace(
         profileGroup,
-        segment.type === 'resolved' ? segment.data : null,
+        transactionResult.data.transactionSpan,
         profile.unit,
         configSpaceQueryParam
       ),
     });
-  }, [spanTree, profile, profileGroup, segment, configSpaceQueryParam]);
+  }, [
+    spanTree,
+    profile,
+    profileGroup,
+    transactionResult.isEnabled,
+    transactionResult.data.transactionSpan,
+    configSpaceQueryParam,
+  ]);
 
   const flamegraph = useMemo(() => {
     if (typeof flamegraphProfiles.threadId !== 'number') {
@@ -370,9 +366,19 @@ export function ContinuousFlamegraph(): ReactElement {
       return LOADING_OR_FALLBACK_FLAMEGRAPH;
     }
 
+    // Wait for the transaction to finish loading, regardless of the results.
+    // Otherwise, the rendered profile will probably shift once the transaction loads.
+    if (transactionResult.isEnabled && transactionResult.isPending) {
+      return LOADING_OR_FALLBACK_FLAMEGRAPH;
+    }
+
     const span = Sentry.withScope(scope => {
       scope.setTag('sorting', sorting.split(' ').join('_'));
       scope.setTag('view', view.split(' ').join('_'));
+      scope.setAttributes({
+        sorting: sorting.split(' ').join('_'),
+        view: view.split(' ').join('_'),
+      });
 
       return Sentry.startInactiveSpan({
         op: 'import',
@@ -386,7 +392,7 @@ export function ContinuousFlamegraph(): ReactElement {
       sort: sorting,
       configSpace: getMaxConfigSpace(
         profileGroup,
-        segment.type === 'resolved' ? segment.data : null,
+        transactionResult.data.transactionSpan,
         profile.unit,
         configSpaceQueryParam
       ),
@@ -401,7 +407,9 @@ export function ContinuousFlamegraph(): ReactElement {
     sorting,
     flamegraphProfiles.threadId,
     view,
-    segment,
+    transactionResult.data.transactionSpan,
+    transactionResult.isEnabled,
+    transactionResult.isPending,
     configSpaceQueryParam,
   ]);
 
@@ -598,7 +606,14 @@ export function ContinuousFlamegraph(): ReactElement {
           minWidth: flamegraph.profile.minFrameDuration,
           barHeight: flamegraphTheme.SIZES.BAR_HEIGHT,
           depthOffset: flamegraphTheme.SIZES.FLAMEGRAPH_DEPTH_OFFSET,
-          configSpaceTransform: getProfileOffset(profile, configSpaceQueryParam[0]),
+          configSpaceTransform:
+            // For continuous flamegraphs, we only want to adjust when the sorting is
+            // call order. This is because we need to offset it to align with the
+            // specified start/end but when sorting by left heavy or alphabetical,
+            // we always align it at 0.
+            sorting === 'call order'
+              ? getProfileOffset(profile, configSpaceQueryParam[0])
+              : undefined,
         },
       });
 
@@ -674,14 +689,7 @@ export function ContinuousFlamegraph(): ReactElement {
 
     // We skip position.view dependency because it will go into an infinite loop
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      flamegraph,
-      flamegraphCanvas,
-      flamegraphTheme,
-      profile,
-      segment,
-      configSpaceQueryParam,
-    ]
+    [flamegraph, flamegraphCanvas, flamegraphTheme, profile, configSpaceQueryParam]
   );
 
   const uiFramesView = useMemoWithPrevious<CanvasView<UIFrames> | null>(
@@ -748,9 +756,7 @@ export function ContinuousFlamegraph(): ReactElement {
       // the total range is rendered and perfectly aligned from top to bottom.
       newView.setConfigView(
         flamegraphView.configView.withHeight(newView.configView.height),
-        {
-          width: {min: 1},
-        }
+        {width: {min: 1}}
       );
 
       return newView;
@@ -793,9 +799,7 @@ export function ContinuousFlamegraph(): ReactElement {
       // the total range is rendered and perfectly aligned from top to bottom.
       newView.setConfigView(
         flamegraphView.configView.withHeight(newView.configView.height),
-        {
-          width: {min: 1},
-        }
+        {width: {min: 1}}
       );
 
       return newView;
@@ -838,9 +842,7 @@ export function ContinuousFlamegraph(): ReactElement {
       // the total range is rendered and perfectly aligned from top to bottom.
       newView.setConfigView(
         flamegraphView.configView.withHeight(newView.configView.height),
-        {
-          width: {min: 1},
-        }
+        {width: {min: 1}}
       );
 
       return newView;
@@ -871,7 +873,7 @@ export function ContinuousFlamegraph(): ReactElement {
           barHeight: flamegraphTheme.SIZES.SPANS_BAR_HEIGHT,
           depthOffset: flamegraphTheme.SIZES.SPANS_DEPTH_OFFSET,
           configSpaceTransform: getTransactionOffset(
-            segment.type === 'resolved' ? segment.data : null,
+            transactionResult.data.transactionSpan,
             profileTimestamp,
             configSpaceQueryParam[0]
           ),
@@ -893,7 +895,7 @@ export function ContinuousFlamegraph(): ReactElement {
       flamegraphTheme.SIZES,
       profileTimestamp,
       configSpaceQueryParam,
-      segment,
+      transactionResult.data.transactionSpan,
     ]
   );
 
@@ -931,7 +933,7 @@ export function ContinuousFlamegraph(): ReactElement {
   // when we register/unregister these top level listeners.
   useLayoutEffect(() => {
     if (!flamegraphCanvas || !flamegraphView) {
-      return undefined;
+      return;
     }
 
     // This code below manages the synchronization of the config views between spans and flamegraph
@@ -1194,18 +1196,13 @@ export function ContinuousFlamegraph(): ReactElement {
     return [spansCanvasRef];
   }, [spansCanvasRef]);
 
-  const spansCanvasBounds = useResizeCanvasObserver(
-    spansCanvases,
-    canvasPoolManager,
-    spansCanvas,
-    spansView
-  );
+  useResizeCanvasObserver(spansCanvases, canvasPoolManager, spansCanvas, spansView);
 
   const uiFramesCanvases = useMemo(() => {
     return [uiFramesCanvasRef];
   }, [uiFramesCanvasRef]);
 
-  const uiFramesCanvasBounds = useResizeCanvasObserver(
+  useResizeCanvasObserver(
     uiFramesCanvases,
     canvasPoolManager,
     uiFramesCanvas,
@@ -1216,7 +1213,7 @@ export function ContinuousFlamegraph(): ReactElement {
     return [batteryChartCanvasRef];
   }, [batteryChartCanvasRef]);
 
-  const batteryChartCanvasBounds = useResizeCanvasObserver(
+  useResizeCanvasObserver(
     batteryChartCanvases,
     canvasPoolManager,
     batteryChartCanvas,
@@ -1227,7 +1224,7 @@ export function ContinuousFlamegraph(): ReactElement {
     return [cpuChartCanvasRef];
   }, [cpuChartCanvasRef]);
 
-  const cpuChartCanvasBounds = useResizeCanvasObserver(
+  useResizeCanvasObserver(
     cpuChartCanvases,
     canvasPoolManager,
     cpuChartCanvas,
@@ -1237,7 +1234,8 @@ export function ContinuousFlamegraph(): ReactElement {
   const memoryChartCanvases = useMemo(() => {
     return [memoryChartCanvasRef];
   }, [memoryChartCanvasRef]);
-  const memoryChartCanvasBounds = useResizeCanvasObserver(
+
+  useResizeCanvasObserver(
     memoryChartCanvases,
     canvasPoolManager,
     memoryChartCanvas,
@@ -1248,7 +1246,7 @@ export function ContinuousFlamegraph(): ReactElement {
     return [flamegraphCanvasRef, flamegraphOverlayCanvasRef];
   }, [flamegraphCanvasRef, flamegraphOverlayCanvasRef]);
 
-  const flamegraphCanvasBounds = useResizeCanvasObserver(
+  useResizeCanvasObserver(
     flamegraphCanvases,
     canvasPoolManager,
     flamegraphCanvas,
@@ -1262,20 +1260,12 @@ export function ContinuousFlamegraph(): ReactElement {
 
     const renderer = initializeFlamegraphRenderer(
       [FlamegraphRendererWebGL, FlamegraphRenderer2D],
-      [
-        flamegraphCanvasRef,
-        flamegraph,
-        flamegraphTheme,
-        {
-          colorCoding,
-          draw_border: true,
-        },
-      ]
+      [flamegraphCanvasRef, flamegraph, flamegraphTheme, {colorCoding, draw_border: true}]
     );
 
     if (renderer === null) {
       Sentry.captureException('Failed to initialize a flamegraph renderer');
-      addErrorMessage('Failed to initialize renderer');
+      toast.error('Failed to initialize renderer');
       return null;
     }
 
@@ -1382,28 +1372,18 @@ export function ContinuousFlamegraph(): ReactElement {
 
           // if we find the frame on the active thread, it always takes priority
           if (newScore > 0 && currentProfile.threadId === threadID) {
-            return {
-              frame,
-              threadId: currentProfile.threadId,
-              isActiveThread: true,
-            };
+            return {frame, threadId: currentProfile.threadId, isActiveThread: true};
           }
 
           return newScore <= oldScore
             ? prevCandidate
-            : {
-                frame,
-                threadId: currentProfile.threadId,
-              };
+            : {frame, threadId: currentProfile.threadId};
         },
         null
       );
 
       if (defined(candidate)) {
-        dispatch({
-          type: 'set thread id',
-          payload: candidate.threadId,
-        });
+        dispatch({type: 'set thread id', payload: candidate.threadId});
         return;
       }
     }
@@ -1411,10 +1391,7 @@ export function ContinuousFlamegraph(): ReactElement {
     // fall back case, when we finally load the active profile index from the profile,
     // make sure we update the thread id so that it is show first
     if (defined(threadID)) {
-      dispatch({
-        type: 'set thread id',
-        payload: threadID,
-      });
+      dispatch({type: 'set thread id', payload: threadID});
     }
   }, [profileGroup, highlightFrames, flamegraphProfiles.threadId, dispatch, sorting]);
 
@@ -1431,6 +1408,7 @@ export function ContinuousFlamegraph(): ReactElement {
           profileGroup={profileGroup}
           threadId={flamegraphProfiles.threadId}
           onThreadIdChange={onThreadIdChange}
+          profileType={PROFILE_TYPE}
         />
         <FlamegraphViewSelectMenu
           view={view}
@@ -1443,7 +1421,10 @@ export function ContinuousFlamegraph(): ReactElement {
           flamegraphs={flamegraphs}
           canvasPoolManager={canvasPoolManager}
         />
-        <FlamegraphOptionsMenu canvasPoolManager={canvasPoolManager} />
+        <FlamegraphOptionsMenu
+          canvasPoolManager={canvasPoolManager}
+          profileType={PROFILE_TYPE}
+        />
       </FlamegraphToolbar>
 
       <FlamegraphLayout
@@ -1451,7 +1432,6 @@ export function ContinuousFlamegraph(): ReactElement {
           hasUIFrames ? (
             <FlamegraphUIFrames
               status={profiles.type}
-              canvasBounds={uiFramesCanvasBounds}
               canvasPoolManager={canvasPoolManager}
               setUIFramesCanvasRef={setUIFramesCanvasRef}
               uiFramesCanvasRef={uiFramesCanvasRef}
@@ -1469,7 +1449,6 @@ export function ContinuousFlamegraph(): ReactElement {
               chartCanvasRef={batteryChartCanvasRef}
               chartCanvas={batteryChartCanvas}
               setChartCanvasRef={setBatteryChartCanvasRef}
-              canvasBounds={batteryChartCanvasBounds}
               chartView={batteryChartView}
               canvasPoolManager={canvasPoolManager}
               chart={batteryChart}
@@ -1491,7 +1470,6 @@ export function ContinuousFlamegraph(): ReactElement {
               chartCanvasRef={memoryChartCanvasRef}
               chartCanvas={memoryChartCanvas}
               setChartCanvasRef={setMemoryChartCanvasRef}
-              canvasBounds={memoryChartCanvasBounds}
               chartView={memoryChartView}
               canvasPoolManager={canvasPoolManager}
               chart={memoryChart}
@@ -1517,7 +1495,6 @@ export function ContinuousFlamegraph(): ReactElement {
               chartCanvasRef={cpuChartCanvasRef}
               chartCanvas={cpuChartCanvas}
               setChartCanvasRef={setCpuChartCanvasRef}
-              canvasBounds={cpuChartCanvasBounds}
               chartView={cpuChartView}
               canvasPoolManager={canvasPoolManager}
               chart={CPUChart}
@@ -1539,14 +1516,13 @@ export function ContinuousFlamegraph(): ReactElement {
         spans={
           spanChart ? (
             <FlamegraphSpans
-              canvasBounds={spansCanvasBounds}
               spanChart={spanChart}
               spansCanvas={spansCanvas}
               spansCanvasRef={spansCanvasRef}
               setSpansCanvasRef={setSpansCanvasRef}
               canvasPoolManager={canvasPoolManager}
               spansView={spansView}
-              spansRequestState={segment}
+              spansRequestState={transactionResult}
             />
           ) : null
         }
@@ -1572,7 +1548,6 @@ export function ContinuousFlamegraph(): ReactElement {
             <FlamegraphZoomView
               scheduler={scheduler}
               profileGroup={profileGroup}
-              canvasBounds={flamegraphCanvasBounds}
               canvasPoolManager={canvasPoolManager}
               flamegraph={flamegraph}
               flamegraphRenderer={flamegraphRenderer}
@@ -1583,12 +1558,12 @@ export function ContinuousFlamegraph(): ReactElement {
               setFlamegraphCanvasRef={setFlamegraphCanvasRef}
               setFlamegraphOverlayCanvasRef={setFlamegraphOverlayCanvasRef}
               contextMenu={FlamegraphContextMenu}
+              profileType={PROFILE_TYPE}
             />
           </Fragment>
         }
         flamegraphDrawer={
           <FlamegraphDrawer
-            profileTransaction={null}
             profileGroup={profileGroup}
             getFrameColor={getFrameColor}
             referenceNode={referenceNode}
@@ -1628,9 +1603,5 @@ function formatProfileSeriesMeasurement({
       elapsed: offset,
     });
   }
-  return {
-    name,
-    unit: unit ?? measurement?.unit,
-    values,
-  };
+  return {name, unit: unit ?? measurement?.unit, values};
 }

@@ -25,20 +25,16 @@ export type SaveQueryEventParameters = {
 };
 
 export type DiscoverEventParameters = SaveQueryEventParameters & {
-  'discover_search.failed': {
-    error: string;
-    search_source: string;
-    search_type: string;
-  };
+  'discover_search.failed': {error: string; search_source: string; search_type: string};
   'discover_search.success': {
     has_results: boolean;
     search_source: string;
     search_type: string;
   };
-  'discover_v2.add_equation': {};
-  'discover_v2.build_new_query': {};
+  'discover_v2.add_equation': Record<string, unknown>;
+  'discover_v2.build_new_query': Record<string, unknown>;
   'discover_v2.change_sort': {sort: string};
-  'discover_v2.column_editor.open': {};
+  'discover_v2.column_editor.open': Record<string, unknown>;
   'discover_v2.create_alert_clicked': {status: string};
   'discover_v2.prebuilt_query_click': {query_name?: string};
   'discover_v2.quick_context_add_column': {column: string};
@@ -50,34 +46,32 @@ export type DiscoverEventParameters = SaveQueryEventParameters & {
   'discover_v2.quick_context_update_query': {queryKey: string};
   'discover_v2.remove_default': {source: 'homepage' | 'prebuilt-query' | 'saved-query'};
   'discover_v2.results.cellaction': {action: string};
-  'discover_v2.results.download_csv': {};
-  'discover_v2.results.drilldown': {};
-  'discover_v2.results.toggle_tag_facets': {};
-  'discover_v2.save_existing_query_failed': SaveQueryParams & {error: string};
-  'discover_v2.saved_query_click': {};
+  'discover_v2.results.download_csv': Record<string, unknown>;
+  'discover_v2.results.drilldown': Record<string, unknown>;
+  'discover_v2.results.toggle_tag_facets': Record<string, unknown>;
+  'discover_v2.saved_query_click': Record<string, unknown>;
   'discover_v2.set_as_default': {
     source: 'homepage' | 'prebuilt-query' | 'saved-query' | 'context-menu';
     // For breaking down context-menu events
     type?: 'prebuilt-query' | 'saved-query';
   };
-  'discover_v2.tour.advance': {duration: number; step: number};
-  'discover_v2.tour.close': {duration: number; step: number};
-  'discover_v2.tour.start': {};
-  'discover_v2.update_columns': {};
-  'discover_v2.view_saved_queries': {};
+  'discover_v2.update_columns': Record<string, unknown>;
+  'discover_v2.view_saved_queries': Record<string, unknown>;
   'discover_v2.y_axis_change': {y_axis_value: string[]};
+  'errors.save_query_modal': {
+    action: 'submit';
+    save_type: 'save_new_query' | 'rename_query';
+    ui_source: 'errors';
+  };
 };
 
-export type DiscoverEventKey = keyof DiscoverEventParameters;
+type DiscoverEventKey = keyof DiscoverEventParameters;
 
 export const discoverEventMap: Record<DiscoverEventKey, string | null> = {
   'discover_v2.add_equation': 'Dicoverv2: Equation added',
   'discover_v2.build_new_query': 'Discoverv2: Build a new Discover Query',
   'discover_v2.change_sort': 'Discoverv2: Sort By Changed',
   'discover_v2.prebuilt_query_click': 'Discoverv2: Click a pre-built query',
-  'discover_v2.tour.advance': 'Discoverv2: Tour Advance',
-  'discover_v2.tour.close': 'Discoverv2: Tour Close',
-  'discover_v2.tour.start': 'Discoverv2: Tour Start',
   'discover_v2.saved_query_click': 'Discoverv2: Click a saved query',
   'discover_v2.view_saved_queries': 'Discoverv2: Click Saved Queries button',
   'discover_v2.set_as_default': 'Discoverv2: Click set as default',
@@ -116,4 +110,5 @@ export const discoverEventMap: Record<DiscoverEventKey, string | null> = {
   'discover_v2.update_columns': 'Discoverv2: Update columns',
   'discover_search.failed': 'Discover Search: Failed',
   'discover_search.success': 'Discover Search: Succeeded',
+  'errors.save_query_modal': 'Errors: Save Query Modal',
 };

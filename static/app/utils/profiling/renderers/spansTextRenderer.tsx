@@ -1,20 +1,22 @@
 import type {mat3} from 'gl-matrix';
 
+import {lowerBound} from 'sentry/utils/array/lowerBound';
+import {upperBound} from 'sentry/utils/array/upperBound';
 import type {FlamegraphSearch} from 'sentry/utils/profiling/flamegraph/flamegraphStateProvider/reducers/flamegraphSearch';
+import type {FlamegraphTheme} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
 import {
   computeHighlightedBounds,
-  ELLIPSIS,
   getContext,
-  lowerBound,
   resizeCanvasToDisplaySize,
-  upperBound,
 } from 'sentry/utils/profiling/gl/utils';
-import {TextRenderer} from 'sentry/utils/profiling/renderers/textRenderer';
 import type {SpanChart, SpanChartNode} from 'sentry/utils/profiling/spanChart';
+import type {Rect} from 'sentry/utils/profiling/speedscope';
+import {findRangeBinarySearch} from 'sentry/utils/profiling/speedscope';
+import {trimTextCenter} from 'sentry/utils/string/trimTextCenter';
+import {ELLIPSIS} from 'sentry/utils/string/unicode';
+import {SpanFields} from 'sentry/views/insights/types';
 
-import type {FlamegraphTheme} from '../flamegraph/flamegraphTheme';
-import type {Rect} from '../speedscope';
-import {findRangeBinarySearch, trimTextCenter} from '../speedscope';
+import {TextRenderer} from './textRenderer';
 
 class SpansTextRenderer extends TextRenderer {
   spanChart: SpanChart;
@@ -51,9 +53,7 @@ class SpansTextRenderer extends TextRenderer {
 
     const TOP_BOUNDARY = configView.top - 1;
     const BOTTOM_BOUNDARY = configView.bottom + 1;
-    const HIGHLIGHT_BACKGROUND_COLOR = `rgb(${this.theme.COLORS.HIGHLIGHTED_LABEL_COLOR.join(
-      ', '
-    )})`;
+    const HIGHLIGHT_BACKGROUND_COLOR = this.theme.COLORS.HIGHLIGHTED_LABEL_COLOR;
     const HAS_SEARCH_RESULTS = flamegraphSearchResults.size > 0;
     const TEXT_Y_POSITION = FONT_SIZE / 2 - BASELINE_OFFSET;
 
@@ -140,13 +140,14 @@ class SpansTextRenderer extends TextRenderer {
       );
 
       if (HAS_SEARCH_RESULTS) {
-        const frameResults = flamegraphSearchResults.get(span.node.span.span_id);
+        const frameResults = flamegraphSearchResults.get(
+          span.node.span[SpanFields.SPAN_ID]
+        );
 
         if (frameResults) {
           this.context.fillStyle = HIGHLIGHT_BACKGROUND_COLOR;
 
-          for (let i = 0; i < frameResults.match.length; i++) {
-            const match = frameResults.match[i]!;
+          for (const match of frameResults.match) {
             const highlightedBounds = computeHighlightedBounds(match, trim);
 
             const frontMatter = trim.text.slice(0, highlightedBounds[0]);

@@ -34,6 +34,10 @@ export type NavigationItem = {
    */
   description?: string;
   /**
+   * Icon shown next to the page in the command palette.
+   */
+  icon?: ReactElement;
+  /**
    * A string identifier for the navigation item. May be used in hooks to
    * augment navigation items.
    */
@@ -42,6 +46,10 @@ export type NavigationItem = {
    * Is this the index settings page for this navigation config.
    */
   index?: boolean;
+  /**
+   * Additional search keywords for this item (e.g. aliases or common abbreviations).
+   */
+  keywords?: string[];
   /**
    * Should clicking on the sidebar generate an analytics event
    */
@@ -53,9 +61,25 @@ export type NavigationItem = {
 };
 
 export type NavigationSection = {
+  /**
+   * Unique identifier for the navigation section, used to save collapsed state
+   */
+  id: string;
   items: NavigationItem[];
   /**
    * Heading of the navigation section
    */
   name: string;
+};
+
+/**
+ * Settings metadata a route can declare on its `handle`.
+ */
+export type SettingsRouteHandle = {
+  /**
+   * Where to go when the user picks a different project while on this route.
+   * Drops entity-specific params (e.g. `:keyId`) so the destination exists for
+   * every project. Shared by the sidebar project selector and breadcrumbs.
+   */
+  settingsProjectSwitch?: {switchTo: string};
 };

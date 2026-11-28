@@ -1,30 +1,34 @@
-import styled from '@emotion/styled';
+import {useTheme} from '@emotion/react';
 import startCase from 'lodash/startCase';
 
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import type {ContextValue} from 'sentry/components/events/contexts';
+import {Flex} from '@sentry/scraps/layout';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
 import {
-  getContextIcon,
-  getContextMeta,
-  getContextTitle,
-  getContextType,
-  getFormattedContextData,
-} from 'sentry/components/events/contexts/utils';
-import KeyValueData, {
-  type KeyValueDataContentProps,
-} from 'sentry/components/keyValueData';
+  KeyValueTableCard,
+  KeyValueTableDataRow,
+  type KeyValueTableDataRowProps,
+} from 'sentry/components/tables/keyValueTable';
 import type {Event} from 'sentry/types/event';
-import type {Group, KeyValueListDataItem} from 'sentry/types/group';
+import type {KeyValueListDataItem} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
 import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import type {ContextValue} from './contextItems';
+import {getContextMeta} from './dataUtils';
+import {
+  getContextIcon,
+  getContextTitle,
+  getContextType,
+  getFormattedContextData,
+} from './utils';
 
 interface ContextCardProps {
   alias: string;
-  event: Event;
   type: string;
-  group?: Group;
+  event?: Event;
   project?: Project;
   value?: ContextValue;
 }
@@ -39,11 +43,19 @@ interface ContextCardContentConfig {
   includeAliasInSubject?: boolean;
 }
 
-export interface ContextCardContentProps {
+interface ContextCardContentProps {
   item: KeyValueListDataItem;
   meta: Record<string, any>;
   alias?: string;
   config?: ContextCardContentConfig;
+}
+
+function getContextItemMeta(
+  meta: Record<string, any> | undefined,
+  key: string
+): Pick<KeyValueTableDataRowProps, 'errors' | 'meta'> {
+  const itemMeta = meta?.[key];
+  return {meta: itemMeta, errors: itemMeta?.['']?.err ?? []};
 }
 
 export function ContextCardContent({
@@ -57,13 +69,12 @@ export function ContextCardContent({
   if (contextKey === 'type') {
     return null;
   }
-  const contextMeta = meta?.[contextKey];
-  const contextErrors = contextMeta?.['']?.err ?? [];
+  const {meta: contextMeta, errors: contextErrors} = getContextItemMeta(meta, contextKey);
   const contextSubject =
     config?.includeAliasInSubject && alias ? `${startCase(alias)}: ${subject}` : subject;
 
   return (
-    <KeyValueData.Content
+    <KeyValueTableDataRow
       item={{...item, subject: contextSubject}}
       meta={contextMeta}
       errors={config?.disableErrors ? [] : contextErrors}
@@ -73,15 +84,11 @@ export function ContextCardContent({
   );
 }
 
-export default function ContextCard({
-  alias,
-  event,
-  type,
-  project,
-  value = {},
-}: ContextCardProps) {
+export function ContextCard({alias, event, type, project, value = {}}: ContextCardProps) {
   const location = useLocation();
   const organization = useOrganization();
+  const theme = useTheme();
+
   if (isEmptyObject(value)) {
     return null;
   }
@@ -96,21 +103,16 @@ export default function ContextCard({
     location,
   });
 
-  const contentItems = contextItems.map<KeyValueDataContentProps>(item => {
-    const itemMeta: KeyValueDataContentProps['meta'] = meta?.[item?.key];
-    const itemErrors: KeyValueDataContentProps['errors'] = itemMeta?.['']?.err ?? [];
-    return {
-      item,
-      meta: itemMeta,
-      errors: itemErrors,
-    };
-  });
+  const contentItems = contextItems.map<KeyValueTableDataRowProps>(item => ({
+    item,
+    ...getContextItemMeta(meta, item.key),
+  }));
 
   return (
-    <KeyValueData.Card
+    <KeyValueTableCard
       contentItems={contentItems}
       title={
-        <Title>
+        <Flex justify="between" align="center">
           <div>{getContextTitle({alias, type, value})}</div>
           <div style={{minWidth: 14}}>
             <ErrorBoundary customComponent={null}>
@@ -118,21 +120,14 @@ export default function ContextCard({
                 alias,
                 type,
                 value,
-                contextIconProps: {
-                  size: 'sm',
-                },
+                contextIconProps: {size: 'sm'},
+                theme,
               })}
             </ErrorBoundary>
           </div>
-        </Title>
+        </Flex>
       }
       sortAlphabetically
     />
   );
 }
-
-const Title = styled('div')`
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-`;

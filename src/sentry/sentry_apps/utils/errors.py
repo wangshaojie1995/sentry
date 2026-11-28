@@ -1,11 +1,23 @@
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any, TypedDict
+
+import sentry_sdk
+from rest_framework.response import Response
+
+from sentry.apidocs.descriptions import ApiDescription
 
 
 class SentryAppErrorType(Enum):
     CLIENT = "client"
     INTEGRATOR = "integrator"
     SENTRY = "sentry"
+
+
+class SentryAppPublicErrorBody(TypedDict, total=False):
+    detail: Annotated[str, ApiDescription("Error message")]
+    context: Annotated[
+        dict[str, Any], ApiDescription("Additional public details about the error, if any")
+    ]
 
 
 class SentryAppBaseError(Exception):
@@ -26,8 +38,24 @@ class SentryAppBaseError(Exception):
         self.webhook_context = webhook_context or {}
         self.message = message
 
+    def to_public_dict(self) -> SentryAppPublicErrorBody:
+        error_body: SentryAppPublicErrorBody = {"detail": self.message}
+        if public_context := self.public_context:
+            error_body.update({"context": public_context})
 
-# Represents a user/client error that occured during a Sentry App process
+        return error_body
+
+    def response_from_exception(self) -> Response:
+        response: dict[str, Any] = {"detail": self.message}
+        if public_context := self.public_context:
+            response.update({"context": public_context})
+        return Response(response, status=self.status_code)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}: message={self.message} status_code={self.status_code} error_type={self.error_type}"
+
+
+# Represents a user/client error that occurred during a Sentry App process
 class SentryAppError(SentryAppBaseError):
     error_type = SentryAppErrorType.CLIENT
     status_code = 400
@@ -43,3 +71,18 @@ class SentryAppIntegratorError(SentryAppBaseError):
 class SentryAppSentryError(SentryAppBaseError):
     error_type = SentryAppErrorType.SENTRY
     status_code = 500
+
+    def to_public_dict(self) -> SentryAppPublicErrorBody:
+        error_id = sentry_sdk.capture_exception(self, level="info")
+        return {
+            "detail": f"An issue occurred during the integration platform process. Sentry error ID: {error_id}"
+        }
+
+    def response_from_exception(self) -> Response:
+        sentry_sdk.capture_exception(self)
+        response: dict[str, Any] = {
+            "detail": "Something went wrong during the custom integration process!"
+        }
+        if public_context := self.public_context:
+            response.update({"context": public_context})
+        return Response(response, status=self.status_code)

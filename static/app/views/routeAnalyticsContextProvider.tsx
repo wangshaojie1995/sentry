@@ -1,12 +1,9 @@
 import {createContext, useMemo} from 'react';
+import {useMatches} from 'react-router';
 
-import HookStore from 'sentry/stores/hookStore';
-import type {RouteContextInterface} from 'sentry/types/legacyReactRouter';
+import {getOverride} from 'sentry/overrideRegistry';
 import type {Organization} from 'sentry/types/organization';
 import {useLocation} from 'sentry/utils/useLocation';
-import {useParams} from 'sentry/utils/useParams';
-import useRouter from 'sentry/utils/useRouter';
-import {useRoutes} from 'sentry/utils/useRoutes';
 
 const DEFAULT_CONTEXT = {
   setDisableRouteAnalytics: () => {},
@@ -34,18 +31,13 @@ export const RouteAnalyticsContext = createContext<{
 }>(DEFAULT_CONTEXT);
 
 interface Props {
-  children?: React.ReactNode;
+  children: React.ReactNode;
 }
 
-export default function RouteAnalyticsContextProvider({children}: Props) {
-  const useRouteActivatedHook = HookStore.get('react-hook:route-activated')[0];
+export function RouteAnalyticsContextProvider({children}: Props) {
+  const useRouteActivatedHook = getOverride('react-hook:route-activated');
 
-  const context: RouteContextInterface = {
-    params: useParams(),
-    routes: useRoutes(),
-    router: useRouter(),
-    location: useLocation(),
-  };
+  const context = {location: useLocation(), matches: useMatches()};
 
   const {
     setDisableRouteAnalytics,
@@ -53,7 +45,7 @@ export default function RouteAnalyticsContextProvider({children}: Props) {
     setOrganization,
     setEventNames,
     previousUrl,
-  } = useRouteActivatedHook?.(context) || DEFAULT_CONTEXT;
+  } = useRouteActivatedHook?.(context) || DEFAULT_CONTEXT; // oxlint-disable-line react/hooks -- Hook comes from the override registry, which is populated before React renders.
 
   const memoizedValue = useMemo(
     () => ({
@@ -72,9 +64,5 @@ export default function RouteAnalyticsContextProvider({children}: Props) {
     ]
   );
 
-  return (
-    <RouteAnalyticsContext.Provider value={memoizedValue}>
-      {children}
-    </RouteAnalyticsContext.Provider>
-  );
+  return <RouteAnalyticsContext value={memoizedValue}>{children}</RouteAnalyticsContext>;
 }

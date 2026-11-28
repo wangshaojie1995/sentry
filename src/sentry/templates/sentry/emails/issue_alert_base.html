@@ -54,8 +54,8 @@
     <span>
       <span class="text-desktop-only">Errors are half the story.</span> Start tracking latency across your application.
     </span>
-    <a href="{% absolute_uri '/organizations/{}/performance/' group.project.organization.slug %}?project={{ group.project.id }}&referrer=alert_email" class="banner-action">
-      <b style="font-weight: bold;">Set up Performance</b>
+    <a href="{% absolute_uri '/organizations/{}/explore/traces/' group.project.organization.slug %}?project={{ group.project.id }}&referrer=alert_email" class="banner-action">
+      <b style="font-weight: bold;">Set up Tracing</b>
     </a>
   </div>
 </div>
@@ -80,11 +80,13 @@
     {% if enhanced_privacy %}
       <div class="event">
         <div class="event-id">ID: {{ event.event_id }}</div>
-          {% if timezone %}
-            <div class="event-date">{{ event.datetime|timezone:timezone|date:"N j, Y, g:i:s a e"}}</div>
-          {% else %}
-            <div class="event-date">{{ event.datetime|date:"N j, Y, g:i:s a e"}}</div>
-          {% endif %}
+          <div class="event-date">
+            {% if clock_24_hours %}
+              {% if timezone %}{{ event.datetime|timezone:timezone|date:"N j, Y, H:i:s e"}}{% else %}{{ event.datetime|date:"N j, Y, H:i:s e"}}{% endif %}
+            {% else %}
+              {% if timezone %}{{ event.datetime|timezone:timezone|date:"N j, Y, g:i:s a e"}}{% else %}{{ event.datetime|date:"N j, Y, g:i:s a e"}}{% endif %}
+            {% endif %}
+          </div>
       </div>
 
       <div class="notice">Details about this issue are not shown in this notification since enhanced privacy
@@ -163,11 +165,13 @@
       {% if not is_new_design %}
         <div class="event">
           <div class="event-id">ID: {{ event.event_id }}</div>
-            {% if timezone %}
-                <div class="event-date">{{ event.datetime|timezone:timezone|date:"N j, Y, g:i:s a e"}}</div>
-            {% else %}
-                <div class="event-date">{{ event.datetime|date:"N j, Y, g:i:s a e"}}</div>
-            {% endif %}
+            <div class="event-date">
+              {% if clock_24_hours %}
+                {% if timezone %}{{ event.datetime|timezone:timezone|date:"N j, Y, H:i:s e"}}{% else %}{{ event.datetime|date:"N j, Y, H:i:s e"}}{% endif %}
+              {% else %}
+                {% if timezone %}{{ event.datetime|timezone:timezone|date:"N j, Y, g:i:s a e"}}{% else %}{{ event.datetime|date:"N j, Y, g:i:s a e"}}{% endif %}
+              {% endif %}
+            </div>
         </div>
       {% endif %}
 
@@ -206,10 +210,10 @@
               <tr>
                 <th>Start Time</th>
                 <td>
-                  {% if timezone %}
-                    {{ event.datetime|timezone:timezone|date:"N j, Y, g:i:s a e"}}
+                  {% if clock_24_hours %}
+                    {% if timezone %}{{ event.datetime|timezone:timezone|date:"N j, Y, H:i:s e"}}{% else %}{{ event.datetime|date:"N j, Y, H:i:s e"}}{% endif %}
                   {% else %}
-                    {{ event.datetime|date:"N j, Y, g:i:s a e"}}
+                    {% if timezone %}{{ event.datetime|timezone:timezone|date:"N j, Y, g:i:s a e"}}{% else %}{{ event.datetime|date:"N j, Y, g:i:s a e"}}{% endif %}
                   {% endif %}
                 </td>
               </tr>
@@ -224,28 +228,7 @@
       </div>
 
 
-      {% if commits %}
-      <div class="committers">
-        <h3 class="title" style="margin-bottom: 10px">Suspect Commits</h3>
-        <table class="table commit-table">
-        {% for commit in commits %}
-          <tr>
-            <td style="padding:0;width:32px;">{% email_avatar commit.author.name commit.author.email 32 %}</td>
-            <td>
-              <h5 class="truncate">{{ commit.subject }}</h5>
-              <div><small>{{ commit.shortId }}&nbsp;&mdash;&nbsp;
-                {% if commit.author %}
-                  <strong>{{ commit.author.name }}</strong>
-                {% else %}
-                  <strong>Unknown Author</strong>
-                {% endif %}
-              </small></div>
-            </td>
-          </tr>
-        {% endfor %}
-        </table>
-      </div>
-      {% endif %}
+      {% include "sentry/emails/_suspect_commits.html" %}
 
       {% block table %}{% endblock %}
 
@@ -281,7 +264,7 @@
         <ul class="tag-list">
         {% for tag_key, tag_value in tags %}
           <li>
-              <strong>{{ tag_key|as_tag_alias }}</strong>
+              <strong>{{ tag_key|as_tag_alias|sanitize_periods }}</strong>
               <em>=</em>
               <span>
               {% with query=tag_key|as_tag_alias|add:":\""|add:tag_value|add:"\""|urlencode %}
@@ -295,9 +278,6 @@
     {% endif %}
 
     <p class="info-box">
-      {% if snooze_alert %}
-         <a class='mute' href="{% absolute_uri snooze_alert_url %}">Mute this alert</a>
-      {% endif %}
       This email was triggered by
       {% for rule in rules %}
           <a href="{% absolute_uri rule.status_url %}">{{ rule.label }}</a>{% if not forloop.last %}, {% endif %}
@@ -308,10 +288,8 @@
         <div class="logo-container">
             <img src="{% static 'sentry/images/logos/logo-slack.svg' %}" class="logo" alt="Slack"/>
             <img src="{% static 'sentry/images/logos/logo-pagerduty.svg' %}" class="logo" alt="PagerDuty"/>
-            <img src="{% static 'sentry/images/logos/logo-msteams.svg' %}" class="logo" alt="MS Teams"/>
-            <img src="{% static 'sentry/images/logos/logo-opsgenie.svg' %}" class="logo" alt="OpsGenie"/>
-            <img src="{% static 'sentry/images/logos/logo-twilio.svg' %}" class="logo" alt="Twilio"/>
-            <img src="{% static 'sentry/images/logos/logo-victorops.svg' %}" class="logo" alt="VictorOps"/>
+            <img src="{% static 'sentry/images/logos/logo-msteams.svg' %}" class="logo" alt="Microsoft Teams"/>
+            <img src="{% static 'sentry/images/logos/logo-opsgenie.svg' %}" class="logo" alt="Opsgenie"/>
         </div>
         <p class="align-center">
             <a href="{% absolute_uri 'settings/{}/integrations/?referrer=alert_email' group.project.organization.slug %}">{{ "Get this alert wherever you work" }}</a>

@@ -1,51 +1,31 @@
 import {useCallback, useRef} from 'react';
 
 import {useReplayContext} from 'sentry/components/replays/replayContext';
-import useCurrentHoverTime from 'sentry/utils/replays/playback/providers/useCurrentHoverTime';
+import {useReplayReader} from 'sentry/utils/replays/playback/providers/replayReaderProvider';
+import {useCurrentHoverTime} from 'sentry/utils/replays/playback/providers/useCurrentHoverTime';
 
 type RecordType = {
   offsetMs: number;
-  data?:
-    | Record<string, any>
-    | {
-        nodeId: number;
-        label?: string;
-      }
-    | {
-        element: {
-          element: string;
-          target: string[];
-        };
-        label: string;
-      };
+  data?: Record<string, any> | {nodeId: number; label?: string};
 };
 
 function getNodeIdAndLabel(record: RecordType) {
   if (!record.data || typeof record.data !== 'object') {
-    return undefined;
+    return;
   }
   const data = record.data;
-  if (
-    'element' in data &&
-    'target' in data.element &&
-    Array.isArray(data.element.target)
-  ) {
-    return {
-      selector: data.element.target.join(' '),
-      annotation: data.label,
-    };
-  }
   if ('nodeId' in data) {
     return {nodeIds: [data.nodeId], annotation: record.data.label};
   }
   if ('nodeIds' in data) {
     return {nodeIds: data.nodeIds, annotation: record.data.label};
   }
-  return undefined;
+  return;
 }
 
-function useCrumbHandlers() {
-  const {replay, clearAllHighlights, addHighlight, removeHighlight, setCurrentTime} =
+export function useCrumbHandlers() {
+  const replay = useReplayReader();
+  const {clearAllHighlights, addHighlight, removeHighlight, setCurrentTime} =
     useReplayContext();
   const [, setCurrentHoverTime] = useCurrentHoverTime();
   const startTimestampMs = replay?.getReplay()?.started_at?.getTime() || 0;
@@ -53,10 +33,7 @@ function useCrumbHandlers() {
   const mouseEnterCallback = useRef<{
     id: RecordType | null;
     timeoutId: NodeJS.Timeout | null;
-  }>({
-    id: null,
-    timeoutId: null,
-  });
+  }>({id: null, timeoutId: null});
 
   const onMouseEnter = useCallback(
     (record: RecordType, nodeId?: number) => {
@@ -115,11 +92,5 @@ function useCrumbHandlers() {
     [setCurrentTime]
   );
 
-  return {
-    onMouseEnter,
-    onMouseLeave,
-    onClickTimestamp,
-  };
+  return {onMouseEnter, onMouseLeave, onClickTimestamp};
 }
-
-export default useCrumbHandlers;

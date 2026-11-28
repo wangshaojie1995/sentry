@@ -1,34 +1,40 @@
 import styled from '@emotion/styled';
-import isEqual from 'lodash/isEqual';
-import pick from 'lodash/pick';
+import {useQuery} from '@tanstack/react-query';
 
-import Feature from 'sentry/components/acl/feature';
-import {Alert} from 'sentry/components/alert';
-import {Breadcrumbs} from 'sentry/components/breadcrumbs';
-import {LinkButton} from 'sentry/components/button';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
+import {Alert} from '@sentry/scraps/alert';
+import {LinkButton} from '@sentry/scraps/button';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {Grid, Stack} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import type {SelectValue} from '@sentry/scraps/select';
+import {Switch} from '@sentry/scraps/switch';
+
+import {Feature} from 'sentry/components/acl/feature';
 import * as Layout from 'sentry/components/layouts/thirds';
-import SearchBar from 'sentry/components/searchBar';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import Switch from 'sentry/components/switchButton';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {SelectValue} from 'sentry/types/core';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import type {NewQuery, Organization, SavedQuery} from 'sentry/types/organization';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SearchBar} from 'sentry/components/searchBar';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {t, tct} from 'sentry/locale';
+import type {SavedQuery} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import EventView from 'sentry/utils/discover/eventView';
+import {apiOptions, selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {EventView} from 'sentry/utils/discover/eventView';
 import {getDiscoverLandingUrl} from 'sentry/utils/discover/urls';
 import {decodeScalar} from 'sentry/utils/queryString';
-import withOrganization from 'sentry/utils/withOrganization';
-import {getSavedQueryWithDataset} from 'sentry/views/discover/savedQuery/utils';
+import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {TopBar} from 'sentry/views/navigation/topBar';
 
-import QueryList from './queryList';
-import {getPrebuiltQueries, setRenderPrebuilt, shouldRenderPrebuilt} from './utils';
+import {getSavedQueryWithDataset} from './savedQuery/utils';
+import {makeDiscoverPathname} from './pathnames';
+import {QueryList} from './queryList';
+import {getPrebuiltQueries} from './utils';
 
-const SORT_OPTIONS: Array<SelectValue<string>> = [
+const SORT_OPTIONS = [
   {label: t('My Queries'), value: 'myqueries'},
   {label: t('Recently Edited'), value: '-dateUpdated'},
   {label: t('Query Name (A-Z)'), value: 'name'},
@@ -37,132 +43,122 @@ const SORT_OPTIONS: Array<SelectValue<string>> = [
   {label: t('Most Outdated'), value: 'dateUpdated'},
   {label: t('Most Popular'), value: 'mostPopular'},
   {label: t('Recently Viewed'), value: 'recentlyViewed'},
-];
+] as const satisfies Array<SelectValue<string>>;
 
-type Props = {
-  organization: Organization;
-} & RouteComponentProps<{}, {}> &
-  DeprecatedAsyncComponent['props'];
+function NoAccess() {
+  return (
+    <Stack flex={1} padding="2xl 3xl">
+      <Alert.Container>
+        <Alert variant="warning" showIcon={false}>
+          {t("You don't have access to this feature")}
+        </Alert>
+      </Alert.Container>
+    </Stack>
+  );
+}
 
-type State = {
-  savedQueries: SavedQuery[] | null;
-  savedQueriesPageLinks: string;
-} & DeprecatedAsyncComponent['state'];
+const useActiveSort = () => {
+  const location = useLocation();
+  const urlSort = decodeScalar(location.query.sort, 'myqueries');
+  return SORT_OPTIONS.find(item => item.value === urlSort) || SORT_OPTIONS[0];
+};
 
-class DiscoverLanding extends DeprecatedAsyncComponent<Props, State> {
-  state: State = {
-    // AsyncComponent state
-    loading: true,
-    reloading: false,
-    error: false,
-    errors: {},
+const useSavedSearchQuery = () => {
+  const location = useLocation();
+  return decodeScalar(location.query.query, '').trim();
+};
 
-    // local component state
-    renderPrebuilt: shouldRenderPrebuilt(),
-    savedQueries: null,
-    savedQueriesPageLinks: '',
+const useDiscoverLandingQuery = (renderPrebuilt: boolean) => {
+  const organization = useOrganization();
+  const location = useLocation();
+  const activeSort = useActiveSort();
+
+  const views = getPrebuiltQueries(organization);
+  const searchQuery = useSavedSearchQuery();
+
+  const cursor = decodeScalar(location.query.cursor);
+  let perPage = 9;
+
+  if (!cursor && renderPrebuilt) {
+    // invariant: we're on the first page
+
+    if (searchQuery && searchQuery.length > 0) {
+      const needleSearch = searchQuery.toLowerCase();
+
+      const numOfPrebuiltQueries = views.reduce((sum, view) => {
+        const newQuery = getSavedQueryWithDataset(view)!;
+        const eventView = EventView.fromNewQueryWithLocation(newQuery, location);
+
+        // if a search is performed on the list of queries, we filter
+        // on the pre-built queries
+        if (eventView.name?.toLowerCase().includes(needleSearch)) {
+          return sum + 1;
+        }
+
+        return sum;
+      }, 0);
+
+      perPage = Math.max(1, perPage - numOfPrebuiltQueries);
+    } else {
+      perPage = Math.max(1, perPage - views.length);
+    }
+  }
+
+  const queryParams: (typeof location)['query'] = {
+    cursor,
+    query: `version:2 name:"${searchQuery}"`,
+    per_page: perPage.toString(),
+    sortBy: activeSort.value,
+  };
+  if (!cursor) {
+    delete queryParams.cursor;
+  }
+
+  return useQuery({
+    ...apiOptions.as<SavedQuery[]>()(
+      '/organizations/$organizationIdOrSlug/discover/saved/',
+      {path: {organizationIdOrSlug: organization.slug}, query: queryParams, staleTime: 0}
+    ),
+    select: selectJsonWithHeaders,
+  });
+};
+
+const RENDER_PREBUILT_KEY = 'discover-render-prebuilt';
+
+function DiscoverLanding() {
+  const navigate = useNavigate();
+  const organization = useOrganization();
+  const location = useLocation();
+  const activeSort = useActiveSort();
+  const savedSearchQuery = useSavedSearchQuery();
+
+  const [renderPrebuilt, setRenderPrebuilt] = useLocalStorageState(
+    RENDER_PREBUILT_KEY,
+    false
+  );
+
+  const {
+    status,
+    error,
+    data: savedQueriesResponse,
+    refetch: refreshSavedQueries,
+  } = useDiscoverLandingQuery(renderPrebuilt);
+
+  const savedQueries = savedQueriesResponse?.json ?? [];
+  const savedQueriesPageLinks = savedQueriesResponse?.headers.Link;
+
+  const to = makeDiscoverPathname({path: '/homepage/', organization});
+
+  const handleSortChange = (value: string) => {
+    trackAnalytics('discover_v2.change_sort', {organization, sort: value});
+    navigate({
+      pathname: location.pathname,
+      query: {...location.query, cursor: undefined, sort: value},
+    });
   };
 
-  shouldReload = true;
-
-  getSavedQuerySearchQuery(): string {
-    const {location} = this.props;
-
-    return decodeScalar(location.query.query, '').trim();
-  }
-
-  getActiveSort() {
-    const {location} = this.props;
-
-    const urlSort = decodeScalar(location.query.sort, 'myqueries');
-    return SORT_OPTIONS.find(item => item.value === urlSort) || SORT_OPTIONS[0];
-  }
-
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization, location} = this.props;
-
-    const views = getPrebuiltQueries(organization);
-    const searchQuery = this.getSavedQuerySearchQuery();
-
-    const cursor = decodeScalar(location.query.cursor);
-    let perPage = 9;
-
-    const canRenderPrebuilt = this.state
-      ? this.state.renderPrebuilt
-      : shouldRenderPrebuilt();
-
-    if (!cursor && canRenderPrebuilt) {
-      // invariant: we're on the first page
-
-      if (searchQuery && searchQuery.length > 0) {
-        const needleSearch = searchQuery.toLowerCase();
-
-        const numOfPrebuiltQueries = views.reduce((sum, view) => {
-          const newQuery = organization.features.includes(
-            'performance-discover-dataset-selector'
-          )
-            ? (getSavedQueryWithDataset(view) as NewQuery)
-            : view;
-          const eventView = EventView.fromNewQueryWithLocation(newQuery, location);
-
-          // if a search is performed on the list of queries, we filter
-          // on the pre-built queries
-          if (eventView.name?.toLowerCase().includes(needleSearch)) {
-            return sum + 1;
-          }
-
-          return sum;
-        }, 0);
-
-        perPage = Math.max(1, perPage - numOfPrebuiltQueries);
-      } else {
-        perPage = Math.max(1, perPage - views.length);
-      }
-    }
-
-    const queryParams: Props['location']['query'] = {
-      cursor,
-      query: `version:2 name:"${searchQuery}"`,
-      per_page: perPage.toString(),
-      sortBy: this.getActiveSort()!.value,
-    };
-    if (!cursor) {
-      delete queryParams.cursor;
-    }
-
-    return [
-      [
-        'savedQueries',
-        `/organizations/${organization.slug}/discover/saved/`,
-        {
-          query: queryParams,
-        },
-      ],
-    ];
-  }
-
-  componentDidUpdate(prevProps: Props) {
-    const PAYLOAD_KEYS = ['sort', 'cursor', 'query'] as const;
-
-    const payloadKeysChanged = !isEqual(
-      pick(prevProps.location.query, PAYLOAD_KEYS),
-      pick(this.props.location.query, PAYLOAD_KEYS)
-    );
-
-    // if any of the query strings relevant for the payload has changed,
-    // we re-fetch data
-    if (payloadKeysChanged) {
-      this.fetchData();
-    }
-  }
-
-  handleQueryChange = () => {
-    this.fetchData({reloading: true});
-  };
-
-  handleSearchQuery = (searchQuery: string) => {
-    const {location} = this.props;
-    browserHistory.push({
+  const handleSearchQuery = (searchQuery: string) => {
+    navigate({
       pathname: location.pathname,
       query: {
         ...location.query,
@@ -172,152 +168,108 @@ class DiscoverLanding extends DeprecatedAsyncComponent<Props, State> {
     });
   };
 
-  handleSortChange = (value: string) => {
-    const {location, organization} = this.props;
-    trackAnalytics('discover_v2.change_sort', {organization, sort: value});
-    browserHistory.push({
-      pathname: location.pathname,
-      query: {
-        ...location.query,
-        cursor: undefined,
-        sort: value,
-      },
-    });
-  };
-
-  renderActions() {
-    const activeSort = this.getActiveSort();
-    const {renderPrebuilt, savedQueries} = this.state;
-
-    return (
-      <StyledActions>
-        <StyledSearchBar
-          defaultQuery=""
-          query={this.getSavedQuerySearchQuery()}
-          placeholder={t('Search saved queries')}
-          onSearch={this.handleSearchQuery}
-        />
-        <PrebuiltSwitch>
-          Show Prebuilt
-          <Switch
-            isActive={renderPrebuilt}
-            isDisabled={renderPrebuilt && (savedQueries ?? []).length === 0}
-            size="lg"
-            toggle={this.togglePrebuilt}
+  return (
+    <Feature
+      organization={organization}
+      features="discover-query"
+      renderDisabled={() => <NoAccess />}
+    >
+      <SentryDocumentTitle title={t('Errors')} orgSlug={organization.slug}>
+        <Stack flex={1}>
+          <TopBar.Slot
+            name="breadcrumbs"
+            title={{type: 'page-title', label: t('Saved Queries')}}
+            items={[
+              {type: 'link', label: t('Errors'), to: getDiscoverLandingUrl(organization)},
+            ]}
           />
-        </PrebuiltSwitch>
-        <CompactSelect
-          triggerProps={{prefix: t('Sort By')}}
-          value={activeSort!.value}
-          options={SORT_OPTIONS}
-          onChange={opt => this.handleSortChange(opt.value)}
-          position="bottom-end"
-        />
-      </StyledActions>
-    );
-  }
-
-  togglePrebuilt = () => {
-    const {renderPrebuilt} = this.state;
-
-    this.setState({renderPrebuilt: !renderPrebuilt}, () => {
-      setRenderPrebuilt(!renderPrebuilt);
-      this.fetchData({reloading: true});
-    });
-  };
-
-  renderNoAccess() {
-    return (
-      <Layout.Page withPadding>
-        <Alert type="warning">{t("You don't have access to this feature")}</Alert>
-      </Layout.Page>
-    );
-  }
-
-  renderBody() {
-    const {location, organization, router} = this.props;
-    const {savedQueries, savedQueriesPageLinks, renderPrebuilt} = this.state;
-
-    return (
-      <QueryList
-        pageLinks={savedQueriesPageLinks}
-        savedQueries={savedQueries ?? []}
-        savedQuerySearchQuery={this.getSavedQuerySearchQuery()}
-        renderPrebuilt={renderPrebuilt}
-        location={location}
-        organization={organization}
-        onQueryChange={this.handleQueryChange}
-        router={router}
-      />
-    );
-  }
-
-  renderBreadcrumbs() {
-    return (
-      <Breadcrumbs
-        crumbs={[
-          {
-            key: 'discover-homepage',
-            label: t('Discover'),
-            to: getDiscoverLandingUrl(this.props.organization),
-          },
-          {
-            key: 'discover-saved-queries',
-            label: t('Saved Queries'),
-          },
-        ]}
-      />
-    );
-  }
-
-  render() {
-    const {organization} = this.props;
-    const to = `/organizations/${organization.slug}/discover/homepage/`;
-
-    return (
-      <Feature
-        organization={organization}
-        features="discover-query"
-        renderDisabled={this.renderNoAccess}
-      >
-        <SentryDocumentTitle title={t('Discover')} orgSlug={organization.slug}>
-          <Layout.Page>
-            <Layout.Header>
-              <Layout.HeaderContent>{this.renderBreadcrumbs()}</Layout.HeaderContent>
-              <Layout.HeaderActions>
+          <Layout.Body>
+            <Layout.Main width="full">
+              <Grid
+                columns={{zero: 'auto', xl: 'auto max-content min-content max-content'}}
+                gap="xl"
+                align="center"
+                marginBottom="xl"
+              >
+                <StyledSearchBar
+                  defaultQuery=""
+                  query={savedSearchQuery}
+                  placeholder={t('Search saved queries')}
+                  onSearch={handleSearchQuery}
+                />
+                <PrebuiltSwitch>
+                  Show Prebuilt
+                  <Switch
+                    checked={renderPrebuilt}
+                    disabled={renderPrebuilt && savedQueries.length === 0}
+                    size="lg"
+                    onChange={() => setRenderPrebuilt(!renderPrebuilt)}
+                  />
+                </PrebuiltSwitch>
+                <CompactSelect
+                  trigger={triggerProps => (
+                    <OverlayTrigger.Button {...triggerProps} prefix={t('Sort By')} />
+                  )}
+                  value={activeSort.value}
+                  options={SORT_OPTIONS}
+                  onChange={opt => handleSortChange(opt.value)}
+                  position="bottom-end"
+                />
                 <LinkButton
                   data-test-id="build-new-query"
                   to={to}
-                  size="sm"
-                  priority="primary"
+                  variant="primary"
                   onClick={() => {
-                    trackAnalytics('discover_v2.build_new_query', {
-                      organization,
-                    });
+                    trackAnalytics('discover_v2.build_new_query', {organization});
                   }}
                 >
                   {t('Build a new query')}
                 </LinkButton>
-              </Layout.HeaderActions>
-            </Layout.Header>
-            <Layout.Body>
-              <Layout.Main fullWidth>
-                {this.renderActions()}
-                {this.renderComponent()}
-              </Layout.Main>
-            </Layout.Body>
-          </Layout.Page>
-        </SentryDocumentTitle>
-      </Feature>
-    );
-  }
+              </Grid>
+              {status === 'pending' ? (
+                <LoadingIndicator />
+              ) : status === 'error' ? (
+                <LoadingError message={error.message} />
+              ) : (
+                <Stack gap="xl">
+                  {organization.features.includes('expose-migrated-discover-queries') && (
+                    <Alert variant="info">
+                      {tct(
+                        'Your saved transactions queries are no longer available in this UI. Try them out in the [exploreLink:Explore Queries] page instead.',
+                        {
+                          exploreLink: (
+                            <Link
+                              to={`/organizations/${organization.slug}/explore/saved-queries/`}
+                            />
+                          ),
+                        }
+                      )}
+                    </Alert>
+                  )}
+                  <QueryList
+                    pageLinks={savedQueriesPageLinks ?? ''}
+                    savedQueries={savedQueries}
+                    savedQuerySearchQuery={savedSearchQuery}
+                    renderPrebuilt={renderPrebuilt}
+                    location={location}
+                    organization={organization}
+                    refetchSavedQueries={refreshSavedQueries}
+                  />
+                </Stack>
+              )}
+            </Layout.Main>
+          </Layout.Body>
+        </Stack>
+      </SentryDocumentTitle>
+    </Feature>
+  );
 }
 
 const PrebuiltSwitch = styled('label')`
   display: flex;
   align-items: center;
-  gap: ${space(1.5)};
-  font-weight: ${p => p.theme.fontWeightNormal};
+  gap: ${p => p.theme.space.lg};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
   margin: 0;
 `;
 
@@ -325,17 +277,4 @@ const StyledSearchBar = styled(SearchBar)`
   flex-grow: 1;
 `;
 
-const StyledActions = styled('div')`
-  display: grid;
-  gap: ${space(2)};
-  grid-template-columns: auto max-content min-content;
-  align-items: center;
-  margin-bottom: ${space(2)};
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    grid-template-columns: auto;
-  }
-`;
-
-export default withOrganization(DiscoverLanding);
-export {DiscoverLanding};
+export default DiscoverLanding;

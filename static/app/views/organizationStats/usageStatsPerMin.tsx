@@ -1,17 +1,18 @@
 import styled from '@emotion/styled';
+import {useQuery} from '@tanstack/react-query';
 
 import {t} from 'sentry/locale';
-import type {DataCategoryInfo} from 'sentry/types/core';
-import {Outcome} from 'sentry/types/core';
+import type {DataCategory} from 'sentry/types/core';
+import {DataCategoryExact, Outcome} from 'sentry/types/core';
 import type {Organization} from 'sentry/types/organization';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 
 import type {UsageSeries} from './types';
 import {formatUsageWithUnits, getFormatUsageOptions} from './utils';
 
 type Props = {
-  dataCategory: DataCategoryInfo['plural'];
-  dataCategoryApiName: DataCategoryInfo['apiName'];
+  dataCategory: DataCategory;
+  dataCategoryApiName: DataCategoryExact;
   organization: Organization;
   projectIds: number[];
 };
@@ -26,7 +27,7 @@ type Props = {
  * We're going with this approach for simplicity sake. By keeping the range
  * as small as possible, this call is quite fast.
  */
-function UsageStatsPerMin({
+export function UsageStatsPerMin({
   organization,
   projectIds,
   dataCategory,
@@ -36,22 +37,18 @@ function UsageStatsPerMin({
     data: orgStats,
     isPending,
     isError,
-  } = useApiQuery<UsageSeries>(
-    [
-      `/organizations/${organization.slug}/stats_v2/`,
-      {
-        query: {
-          statsPeriod: '5m', // Any value <1h will return current hour's data
-          interval: '1m',
-          groupBy: ['category', 'outcome'],
-          project: projectIds,
-          field: ['sum(quantity)'],
-        },
+  } = useQuery(
+    apiOptions.as<UsageSeries>()('/organizations/$organizationIdOrSlug/stats_v2/', {
+      path: {organizationIdOrSlug: organization.slug},
+      query: {
+        statsPeriod: '5m', // Any value <1h will return current hour's data
+        interval: '1m',
+        groupBy: ['category', 'outcome'],
+        project: projectIds,
+        field: ['sum(quantity)'],
       },
-    ],
-    {
       staleTime: 0,
-    }
+    })
   );
 
   if (isPending || isError || !orgStats || orgStats.intervals.length === 0) {
@@ -67,13 +64,12 @@ function UsageStatsPerMin({
     const eventsLastMin = groups.reduce((count, group) => {
       const {category, outcome} = group.by;
 
-      if (dataCategoryApiName === 'span_indexed') {
-        if (category !== 'span_indexed' || outcome !== Outcome.ACCEPTED) {
+      if (dataCategoryApiName === DataCategoryExact.SPAN_INDEXED) {
+        if (category !== DataCategoryExact.SPAN_INDEXED || outcome !== Outcome.ACCEPTED) {
           return count;
         }
       } else {
-        // HACK: The backend enum are singular, but the frontend enums are plural
-        if (!dataCategory.includes(`${category}`) || outcome !== Outcome.ACCEPTED) {
+        if (dataCategoryApiName !== category || outcome !== Outcome.ACCEPTED) {
           return count;
         }
       }
@@ -96,10 +92,8 @@ function UsageStatsPerMin({
   );
 }
 
-export default UsageStatsPerMin;
-
 const Wrapper = styled('div')`
   display: inline-block;
-  color: ${p => p.theme.success};
-  font-size: ${p => p.theme.fontSizeMedium};
+  color: ${p => p.theme.tokens.content.success};
+  font-size: ${p => p.theme.font.size.md};
 `;

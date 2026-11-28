@@ -4,21 +4,19 @@ import styled from '@emotion/styled';
 import {mergeProps} from '@react-aria/utils';
 import type {ListState} from '@react-stately/list';
 import type {Node} from '@react-types/shared';
+import {IconClose} from '@sentry/icons/close';
 
-import InteractionStateLayer from 'sentry/components/interactionStateLayer';
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
+import {InteractionStateLayer} from 'sentry/components/interactionStateLayer';
+import {useSearchQueryBuilderState} from 'sentry/components/searchQueryBuilder/context';
 import {useQueryBuilderGridItem} from 'sentry/components/searchQueryBuilder/hooks/useQueryBuilderGridItem';
-import {InvalidTokenTooltip} from 'sentry/components/searchQueryBuilder/tokens/invalidTokenTooltip';
-import {
-  shiftFocusToChild,
-  useShiftFocusToChild,
-} from 'sentry/components/searchQueryBuilder/tokens/utils';
 import type {
   InvalidReason,
   ParseResultToken,
 } from 'sentry/components/searchSyntax/parser';
-import {IconClose} from 'sentry/icons';
 import {t} from 'sentry/locale';
+
+import {InvalidTokenTooltip} from './invalidTokenTooltip';
+import {shiftFocusToChild, useShiftFocusToChild} from './utils';
 
 type DeletableTokenProps = {
   children: React.ReactNode;
@@ -38,7 +36,7 @@ export function DeletableToken({
   invalid,
 }: DeletableTokenProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const {dispatch} = useSearchQueryBuilder();
+  const {dispatch} = useSearchQueryBuilderState();
   const {rowProps, gridCellProps} = useQueryBuilderGridItem(item, state, ref);
   const {shiftFocusProps} = useShiftFocusToChild(item, state);
 
@@ -85,14 +83,15 @@ export function DeletableToken({
 }
 
 const FloatingCloseButton = styled('button')`
-  background: ${p => p.theme.background};
+  background: ${p => p.theme.tokens.background.primary};
   outline: none;
   user-select: none;
   padding: 0;
   border: none;
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
   border-radius: 2px 2px 0 0;
-  box-shadow: 0 0 0 1px ${p => p.theme.innerBorder};
+  /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+  box-shadow: 0 0 0 1px ${p => p.theme.tokens.border.secondary};
   display: flex;
   align-items: center;
   justify-content: center;
@@ -105,11 +104,11 @@ const FloatingCloseButton = styled('button')`
   &:hover {
     outline: none;
     border: none;
-    background: ${p => p.theme.button.default.backgroundActive};
+    background: ${p => p.theme.tokens.background.primary};
   }
 
   &:focus-visible {
-    box-shadow: 0 0 0 1px ${p => p.theme.innerBorder};
+    box-shadow: 0 0 0 1px ${p => p.theme.tokens.focus.default};
   }
 `;
 
@@ -127,19 +126,19 @@ const Wrapper = styled('div')`
   }
 
   &[aria-selected='true'] {
-    background-color: ${p => p.theme.gray100};
+    background-color: ${p => p.theme.colors.gray100};
   }
 
   &[aria-invalid='true'] {
-    color: ${p => p.theme.red400};
+    color: ${p => p.theme.colors.red500};
   }
 
   /* Need to hide visually but keep focusable */
   &:not(:hover):not(:focus-within) {
-    color: ${p => p.theme.subText};
+    color: ${p => p.theme.tokens.content.secondary};
 
     &[aria-invalid='true'] {
-      color: ${p => p.theme.red400};
+      color: ${p => p.theme.colors.red500};
     }
 
     ${FloatingCloseButton} {
@@ -160,6 +159,6 @@ const HoverFocusBorder = styled('div')`
 
   &:focus-within,
   &:hover {
-    box-shadow: 0 0 0 1px ${p => p.theme.innerBorder};
+    box-shadow: 0 0 0 1px ${p => p.theme.tokens.focus.default};
   }
 `;

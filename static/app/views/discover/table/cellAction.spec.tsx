@@ -1,13 +1,15 @@
-import type {Location} from 'history';
 import {LocationFixture} from 'sentry-fixture/locationFixture';
 
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+
+import {Link} from '@sentry/scraps/link';
 
 import type {TableDataRow} from 'sentry/utils/discover/discoverQuery';
-import EventView from 'sentry/utils/discover/eventView';
+import {EventView} from 'sentry/utils/discover/eventView';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import CellAction, {Actions, updateQuery} from 'sentry/views/discover/table/cellAction';
-import type {TableColumn} from 'sentry/views/discover/table/types';
+
+import {Actions, CellAction, updateQuery} from './cellAction';
+import type {TableColumn} from './types';
 
 const defaultData: TableDataRow = {
   transaction: 'best-transaction',
@@ -28,33 +30,38 @@ const defaultData: TableDataRow = {
   id: '42',
 };
 
-function renderComponent({
+function ExampleCellAction({
   eventView,
   handleCellAction = jest.fn(),
   columnIndex = 0,
+  column,
   data = defaultData,
+  pin,
 }: {
   eventView: EventView;
+  column?: TableColumn<string>;
   columnIndex?: number;
   data?: TableDataRow;
   handleCellAction?: (
     action: Actions,
-    value: React.ReactText | null[] | string[] | null
+    value: string | number | null[] | string[] | null
   ) => void;
+  pin?: React.ReactNode;
 }) {
-  return render(
+  return (
     <CellAction
       dataRow={data}
-      column={eventView.getColumns()[columnIndex]!}
+      column={column ?? eventView.getColumns()[columnIndex]!}
       handleCellAction={handleCellAction}
+      pin={pin}
     >
       <strong>some content</strong>
     </CellAction>
   );
 }
 
-describe('Discover -> CellAction', function () {
-  const location: Location = LocationFixture({
+describe('Discover -> CellAction', () => {
+  const location = LocationFixture({
     query: {
       id: '42',
       name: 'best query',
@@ -87,16 +94,124 @@ describe('Discover -> CellAction', function () {
     await userEvent.click(screen.getByRole('button', {name: 'Actions'}));
   }
 
-  describe('hover menu button', function () {
-    it('shows no menu by default', function () {
-      renderComponent({eventView: view});
+  describe('hover menu button', () => {
+    it('shows no menu by default', () => {
+      render(<ExampleCellAction eventView={view} />);
       expect(screen.getByRole('button', {name: 'Actions'})).toBeInTheDocument();
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    });
+
+    it('keeps the trigger revealed while the menu is open', async () => {
+      render(<ExampleCellAction eventView={view} />);
+      const trigger = screen.getByRole('button', {name: 'Actions'});
+      const action = trigger.closest('[data-reveal-on-hover]');
+
+      expect(action).not.toHaveAttribute('data-reveal-on-hover-visible');
+
+      await userEvent.hover(screen.getByText('some content'));
+      await userEvent.click(trigger);
+      await userEvent.unhover(screen.getByText('some content'));
+
+      expect(screen.getByRole('menu')).toBeInTheDocument();
+      expect(action).toHaveAttribute('data-reveal-on-hover-visible');
+
+      await userEvent.keyboard('{Escape}');
+      expect(action).not.toHaveAttribute('data-reveal-on-hover-visible');
     });
   });
 
-  describe('opening the menu', function () {
-    it('toggles the menu on click', async function () {
-      renderComponent({eventView: view});
+  describe('opening the menu', () => {
+    it('does not open the menu when clicking cell content', async () => {
+      render(<ExampleCellAction eventView={view} />);
+
+      await userEvent.click(screen.getByText('some content'));
+
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', {name: 'Actions'})).not.toHaveTextContent(
+        'some content'
+      );
+    });
+
+    it('opens the menu with the keyboard and returns focus on close', async () => {
+      render(<ExampleCellAction eventView={view} />);
+
+      await userEvent.tab();
+      expect(screen.getByRole('button', {name: 'Actions'})).toHaveFocus();
+      await userEvent.keyboard('{Enter}');
+      expect(screen.getByRole('menu')).toBeInTheDocument();
+
+      await userEvent.keyboard('{Escape}');
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.getByRole('button', {name: 'Actions'})).toHaveFocus()
+      );
+    });
+
+    it('allows normal link navigation without opening the menu', async () => {
+      const {router} = render(
+        <CellAction
+          dataRow={defaultData}
+          column={view.getColumns()[0]!}
+          handleCellAction={jest.fn()}
+        >
+          <Link to="/cell-destination/">Open transaction</Link>
+        </CellAction>
+      );
+
+      await userEvent.click(screen.getByRole('link', {name: 'Open transaction'}));
+
+      expect(router.location.pathname).toBe('/cell-destination/');
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    });
+
+    it('keeps buttons inside the cell separate from the actions trigger', async () => {
+      const onClick = jest.fn();
+      render(
+        <CellAction
+          dataRow={defaultData}
+          column={view.getColumns()[0]!}
+          handleCellAction={jest.fn()}
+        >
+          <button type="button" onClick={onClick}>
+            Cell button
+          </button>
+        </CellAction>
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'Cell button'}));
+
+      expect(onClick).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    });
+
+    it('keeps internal navigation in the cell when opening the menu with the keyboard', async () => {
+      render(
+        <CellAction
+          dataRow={defaultData}
+          column={view.getColumns()[0]!}
+          handleCellAction={jest.fn()}
+        >
+          <Link to="/cell-destination/">Open transaction</Link>
+        </CellAction>
+      );
+
+      await userEvent.tab();
+      expect(screen.getByRole('link', {name: 'Open transaction'})).toHaveFocus();
+      await userEvent.tab();
+      expect(screen.getByRole('button', {name: 'Actions'})).toHaveFocus();
+      await userEvent.keyboard('{Enter}');
+
+      expect(screen.getByRole('link', {name: 'Open transaction'})).toHaveAttribute(
+        'href',
+        '/cell-destination/'
+      );
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Open link'})
+      ).not.toBeInTheDocument();
+    });
+
+    it('toggles the menu on click', async () => {
+      render(<ExampleCellAction eventView={view} />);
       await openMenu();
       expect(
         screen.getByRole('menuitemradio', {name: 'Add to filter'})
@@ -104,23 +219,23 @@ describe('Discover -> CellAction', function () {
     });
   });
 
-  describe('per cell actions', function () {
+  describe('per cell actions', () => {
     let handleCellAction!: jest.Mock;
 
-    beforeEach(function () {
+    beforeEach(() => {
       handleCellAction = jest.fn();
     });
 
-    it('add button appends condition', async function () {
-      renderComponent({eventView: view, handleCellAction});
+    it('add button appends condition', async () => {
+      render(<ExampleCellAction eventView={view} handleCellAction={handleCellAction} />);
       await openMenu();
       await userEvent.click(screen.getByRole('menuitemradio', {name: 'Add to filter'}));
 
       expect(handleCellAction).toHaveBeenCalledWith('add', 'best-transaction');
     });
 
-    it('exclude button adds condition', async function () {
-      renderComponent({eventView: view, handleCellAction});
+    it('exclude button adds condition', async () => {
+      render(<ExampleCellAction eventView={view} handleCellAction={handleCellAction} />);
       await openMenu();
       await userEvent.click(
         screen.getByRole('menuitemradio', {name: 'Exclude from filter'})
@@ -129,13 +244,13 @@ describe('Discover -> CellAction', function () {
       expect(handleCellAction).toHaveBeenCalledWith('exclude', 'best-transaction');
     });
 
-    it('exclude button appends exclusions', async function () {
+    it('exclude button appends exclusions', async () => {
       const excludeView = EventView.fromLocation(
-        LocationFixture({
-          query: {...location.query, query: '!transaction:nope'},
-        })
+        LocationFixture({query: {...location.query, query: '!transaction:nope'}})
       );
-      renderComponent({eventView: excludeView, handleCellAction});
+      render(
+        <ExampleCellAction eventView={excludeView} handleCellAction={handleCellAction} />
+      );
       await openMenu();
       await userEvent.click(
         screen.getByRole('menuitemradio', {name: 'Exclude from filter'})
@@ -144,8 +259,14 @@ describe('Discover -> CellAction', function () {
       expect(handleCellAction).toHaveBeenCalledWith('exclude', 'best-transaction');
     });
 
-    it('go to release button goes to release health page', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 3});
+    it('go to release button goes to release health page', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={3}
+        />
+      );
       await openMenu();
       await userEvent.click(screen.getByRole('menuitemradio', {name: 'Go to release'}));
 
@@ -155,8 +276,14 @@ describe('Discover -> CellAction', function () {
       );
     });
 
-    it('greater than button adds condition', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 2});
+    it('greater than button adds condition', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={2}
+        />
+      );
       await openMenu();
       await userEvent.click(
         screen.getByRole('menuitemradio', {name: 'Show values greater than'})
@@ -168,8 +295,14 @@ describe('Discover -> CellAction', function () {
       );
     });
 
-    it('less than button adds condition', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 2});
+    it('less than button adds condition', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={2}
+        />
+      );
       await openMenu();
       await userEvent.click(
         screen.getByRole('menuitemradio', {name: 'Show values less than'})
@@ -181,26 +314,112 @@ describe('Discover -> CellAction', function () {
       );
     });
 
-    it('error.handled with null adds condition', async function () {
-      renderComponent({
-        eventView: view,
-        handleCellAction,
-        columnIndex: 7,
-        data: defaultData,
-      });
+    it('does not offer link actions for wildcard URLs', async () => {
+      const urlView = EventView.fromLocation(
+        LocationFixture({query: {...location.query, field: ['url']}})
+      );
+
+      render(
+        <CellAction
+          dataRow={{id: '1', url: 'http://*/v1/api/auth/register'}}
+          column={urlView.getColumns()[0]!}
+          handleCellAction={handleCellAction}
+        >
+          <strong>http://*/v1/api/auth/register</strong>
+        </CellAction>
+      );
+
+      await openMenu();
+
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Open external link'})
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Open link'})
+      ).not.toBeInTheDocument();
+    });
+
+    it('does not offer open link for invalid external anchors', async () => {
+      const urlView = EventView.fromLocation(
+        LocationFixture({query: {...location.query, field: ['url']}})
+      );
+      const wildcardUrl = 'http://*/v1/api/auth/register';
+
+      render(
+        <CellAction
+          dataRow={{id: '1'}}
+          column={urlView.getColumns()[0]!}
+          handleCellAction={handleCellAction}
+        >
+          <a href={wildcardUrl}>{wildcardUrl}</a>
+        </CellAction>
+      );
+
+      await openMenu();
+
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Open external link'})
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Open link'})
+      ).not.toBeInTheDocument();
+    });
+
+    it('keeps external links in the cell without duplicate menu actions', async () => {
+      const urlView = EventView.fromLocation(
+        LocationFixture({query: {...location.query, field: ['url']}})
+      );
+      const fullUrl = 'https://example.com/v1/api/auth/register';
+
+      render(
+        <CellAction
+          dataRow={{id: '1', url: '/v1/api/auth/register'}}
+          column={urlView.getColumns()[0]!}
+          handleCellAction={handleCellAction}
+        >
+          <a href={fullUrl}>/v1/api/auth/register</a>
+        </CellAction>
+      );
+
+      expect(screen.getByRole('link', {name: '/v1/api/auth/register'})).toHaveAttribute(
+        'href',
+        fullUrl
+      );
+
+      await openMenu();
+
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Open external link'})
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Open link'})
+      ).not.toBeInTheDocument();
+    });
+
+    it('error.handled with null adds condition', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={7}
+          data={defaultData}
+        />
+      );
       await openMenu();
       await userEvent.click(screen.getByRole('menuitemradio', {name: 'Add to filter'}));
 
       expect(handleCellAction).toHaveBeenCalledWith('add', 1);
     });
 
-    it('error.type with array values adds condition', async function () {
-      renderComponent({
-        eventView: view,
-        handleCellAction,
-        columnIndex: 8,
-        data: defaultData,
-      });
+    it('error.type with array values adds condition', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={8}
+          data={defaultData}
+        />
+      );
       await openMenu();
       await userEvent.click(screen.getByRole('menuitemradio', {name: 'Add to filter'}));
 
@@ -212,25 +431,27 @@ describe('Discover -> CellAction', function () {
       ]);
     });
 
-    it('error.handled with 0 adds condition', async function () {
-      renderComponent({
-        eventView: view,
-        handleCellAction,
-        columnIndex: 7,
-        data: {
-          ...defaultData,
-          // @ts-expect-error TODO: Fix this type
-          'error.handled': ['0'],
-        },
-      });
+    it('error.handled with 0 adds condition', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={7}
+          data={{
+            ...defaultData,
+            // @ts-expect-error TODO: Fix this type
+            'error.handled': ['0'],
+          }}
+        />
+      );
       await openMenu();
       await userEvent.click(screen.getByRole('menuitemradio', {name: 'Add to filter'}));
 
       expect(handleCellAction).toHaveBeenCalledWith('add', ['0']);
     });
 
-    it('show appropriate actions for string cells', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 0});
+    it('show appropriate actions for string cells', async () => {
+      render(<ExampleCellAction eventView={view} handleCellAction={handleCellAction} />);
       await openMenu();
 
       expect(
@@ -247,8 +468,66 @@ describe('Discover -> CellAction', function () {
       ).not.toBeInTheDocument();
     });
 
-    it('show appropriate actions for string cells with null values', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 4});
+    it('does not offer filter actions for array cells', async () => {
+      // Array attributes only support an `includes` filter, which the cell
+      // action can't express, so the add/exclude filter actions are hidden.
+      const arrayColumn: TableColumn<string> = {
+        key: 'tags[my.tags,array]',
+        name: 'tags[my.tags,array]',
+        type: 'array',
+        isSortable: false,
+        column: {kind: 'field', field: 'tags[my.tags,array]'},
+        width: undefined,
+      };
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          column={arrayColumn}
+          data={{
+            ...defaultData,
+            // @ts-expect-error TODO: Fix this type
+            'tags[my.tags,array]': ['foo', 'bar'],
+          }}
+        />
+      );
+      await openMenu();
+
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Add to filter'})
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Exclude from filter'})
+      ).not.toBeInTheDocument();
+      // Non-filter actions remain available.
+      expect(
+        screen.getByRole('menuitemradio', {name: 'Copy to clipboard'})
+      ).toBeInTheDocument();
+    });
+
+    it('offers filter actions for null array cells', async () => {
+      // A null array field still supports a `has`/`!has` existence filter, so
+      // the add/exclude filter actions remain available for null values.
+      const arrayColumn: TableColumn<string> = {
+        key: 'tags[my.tags,array]',
+        name: 'tags[my.tags,array]',
+        type: 'array',
+        isSortable: false,
+        column: {kind: 'field', field: 'tags[my.tags,array]'},
+        width: undefined,
+      };
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          column={arrayColumn}
+          data={{
+            ...defaultData,
+            // @ts-expect-error TODO: Fix this type
+            'tags[my.tags,array]': null,
+          }}
+        />
+      );
       await openMenu();
 
       expect(
@@ -259,8 +538,32 @@ describe('Discover -> CellAction', function () {
       ).toBeInTheDocument();
     });
 
-    it('show appropriate actions for number cells', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 1});
+    it('show appropriate actions for string cells with null values', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={4}
+        />
+      );
+      await openMenu();
+
+      expect(
+        screen.getByRole('menuitemradio', {name: 'Add to filter'})
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('menuitemradio', {name: 'Exclude from filter'})
+      ).toBeInTheDocument();
+    });
+
+    it('show appropriate actions for number cells', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={1}
+        />
+      );
       await openMenu();
 
       expect(
@@ -277,8 +580,14 @@ describe('Discover -> CellAction', function () {
       ).toBeInTheDocument();
     });
 
-    it('show appropriate actions for date cells', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 2});
+    it('show appropriate actions for date cells', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={2}
+        />
+      );
       await openMenu();
 
       expect(
@@ -295,8 +604,14 @@ describe('Discover -> CellAction', function () {
       ).toBeInTheDocument();
     });
 
-    it('show appropriate actions for release cells', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 3});
+    it('show appropriate actions for release cells', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={3}
+        />
+      );
       await openMenu();
 
       expect(
@@ -304,14 +619,16 @@ describe('Discover -> CellAction', function () {
       ).toBeInTheDocument();
     });
 
-    it('show appropriate actions for empty release cells', async function () {
-      renderComponent({
-        eventView: view,
-        handleCellAction,
-        columnIndex: 3,
-        // @ts-expect-error TODO: Fix this type
-        data: {...defaultData, release: null},
-      });
+    it('show appropriate actions for empty release cells', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={3}
+          // @ts-expect-error TODO: Fix this type
+          data={{...defaultData, release: null}}
+        />
+      );
       await openMenu();
 
       expect(
@@ -319,8 +636,14 @@ describe('Discover -> CellAction', function () {
       ).not.toBeInTheDocument();
     });
 
-    it('show appropriate actions for measurement cells', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 5});
+    it('show appropriate actions for measurement cells', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={5}
+        />
+      );
       await openMenu();
 
       expect(
@@ -337,17 +660,19 @@ describe('Discover -> CellAction', function () {
       ).toBeInTheDocument();
     });
 
-    it('show appropriate actions for empty measurement cells', async function () {
-      renderComponent({
-        eventView: view,
-        handleCellAction,
-        columnIndex: 5,
-        data: {
-          ...defaultData,
-          // @ts-expect-error TODO: Fix this type
-          'measurements.fcp': null,
-        },
-      });
+    it('show appropriate actions for empty measurement cells', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={5}
+          data={{
+            ...defaultData,
+            // @ts-expect-error TODO: Fix this type
+            'measurements.fcp': null,
+          }}
+        />
+      );
       await openMenu();
 
       expect(
@@ -364,8 +689,14 @@ describe('Discover -> CellAction', function () {
       ).not.toBeInTheDocument();
     });
 
-    it('show appropriate actions for numeric function cells', async function () {
-      renderComponent({eventView: view, handleCellAction, columnIndex: 6});
+    it('show appropriate actions for numeric function cells', async () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={6}
+        />
+      );
       await openMenu();
 
       expect(
@@ -376,32 +707,59 @@ describe('Discover -> CellAction', function () {
       ).toBeInTheDocument();
     });
 
-    it('show appropriate actions for empty numeric function cells', function () {
-      renderComponent({
-        eventView: view,
-        handleCellAction,
-        columnIndex: 6,
-        data: {
-          ...defaultData,
-          // @ts-expect-error TODO: Fix this type
-          'percentile(measurements.fcp, 0.5)': null,
-        },
-      });
+    it('show appropriate actions for empty numeric function cells', () => {
+      render(
+        <ExampleCellAction
+          eventView={view}
+          handleCellAction={handleCellAction}
+          columnIndex={6}
+          data={{
+            ...defaultData,
+            // @ts-expect-error TODO: Fix this type
+            'percentile(measurements.fcp, 0.5)': null,
+          }}
+        />
+      );
       expect(screen.queryByRole('button', {name: 'Actions'})).not.toBeInTheDocument();
+    });
+  });
+
+  describe('pin prop', () => {
+    it('renders the pin element', () => {
+      render(
+        <ExampleCellAction eventView={view} pin={<button type="button">pin me</button>} />
+      );
+
+      expect(screen.getByRole('button', {name: 'pin me'})).toBeInTheDocument();
+    });
+
+    it('does not open the menu when clicking the pin', async () => {
+      const onClick = jest.fn();
+      render(
+        <ExampleCellAction
+          eventView={view}
+          pin={
+            <button type="button" onClick={onClick}>
+              pin me
+            </button>
+          }
+        />
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'pin me'}));
+      expect(onClick).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
     });
   });
 });
 
-describe('updateQuery()', function () {
+describe('updateQuery()', () => {
   const columnA: TableColumn<keyof TableDataRow> = {
     key: 'a',
     name: 'a',
     type: 'number',
     isSortable: false,
-    column: {
-      kind: 'field',
-      field: 'a',
-    },
+    column: {kind: 'field', field: 'a'},
     width: -1,
   };
 
@@ -410,14 +768,11 @@ describe('updateQuery()', function () {
     name: 'b',
     type: 'number',
     isSortable: false,
-    column: {
-      kind: 'field',
-      field: 'b',
-    },
+    column: {kind: 'field', field: 'b'},
     width: -1,
   };
 
-  it('modifies the query with has/!has', function () {
+  it('modifies the query with has/!has', () => {
     let results = new MutableSearch([]);
     // @ts-expect-error TODO: Fix this type
     updateQuery(results, Actions.ADD, columnA, null);
@@ -435,7 +790,7 @@ describe('updateQuery()', function () {
     expect(results.formatString()).toBe('!has:a');
   });
 
-  it('modifies the query with additions', function () {
+  it('modifies the query with additions', () => {
     const results = new MutableSearch([]);
     updateQuery(results, Actions.ADD, columnA, '1');
     expect(results.formatString()).toBe('a:1');
@@ -447,7 +802,7 @@ describe('updateQuery()', function () {
     expect(results.formatString()).toBe('b:1 a:2 a:1 a:3');
   });
 
-  it('modifies the query with exclusions', function () {
+  it('modifies the query with exclusions', () => {
     const results = new MutableSearch([]);
     updateQuery(results, Actions.EXCLUDE, columnA, '1');
     expect(results.formatString()).toBe('!a:1');
@@ -459,29 +814,29 @@ describe('updateQuery()', function () {
     expect(results.formatString()).toBe('!b:1 !a:1 !a:2 !a:3');
   });
 
-  it('modifies the query with a mix of additions and exclusions', function () {
+  it('modifies the query with a mix of additions and exclusions', () => {
     const results = new MutableSearch([]);
     updateQuery(results, Actions.ADD, columnA, '1');
     expect(results.formatString()).toBe('a:1');
     updateQuery(results, Actions.ADD, columnB, '2');
     expect(results.formatString()).toBe('a:1 b:2');
     updateQuery(results, Actions.EXCLUDE, columnA, '3');
-    expect(results.formatString()).toBe('b:2 !a:3');
+    expect(results.formatString()).toBe('a:1 b:2 !a:3');
     updateQuery(results, Actions.EXCLUDE, columnB, '4');
-    expect(results.formatString()).toBe('!a:3 !b:4');
+    expect(results.formatString()).toBe('a:1 b:2 !a:3 !b:4');
     results.addFilterValues('!a', ['*dontescapeme*'], false);
-    expect(results.formatString()).toBe('!a:3 !b:4 !a:*dontescapeme*');
+    expect(results.formatString()).toBe('a:1 b:2 !a:3 !b:4 !a:*dontescapeme*');
     updateQuery(results, Actions.EXCLUDE, columnA, '*escapeme*');
     expect(results.formatString()).toBe(
-      '!b:4 !a:3 !a:*dontescapeme* !a:"\\*escapeme\\*"'
+      'a:1 b:2 !b:4 !a:3 !a:*dontescapeme* !a:"\\*escapeme\\*"'
     );
     updateQuery(results, Actions.ADD, columnA, '5');
-    expect(results.formatString()).toBe('!b:4 a:5');
+    expect(results.formatString()).toBe('b:2 !b:4 a:5');
     updateQuery(results, Actions.ADD, columnB, '6');
     expect(results.formatString()).toBe('a:5 b:6');
   });
 
-  it('modifies the query with greater/less than', function () {
+  it('modifies the query with greater/less than', () => {
     const results = new MutableSearch([]);
     updateQuery(results, Actions.SHOW_GREATER_THAN, columnA, 1);
     expect(results.formatString()).toBe('a:>1');
@@ -493,7 +848,7 @@ describe('updateQuery()', function () {
     expect(results.formatString()).toBe('a:<4');
   });
 
-  it('modifies the query with greater/less than on duration fields', function () {
+  it('modifies the query with greater/less than on duration fields', () => {
     const columnADuration: TableColumn<keyof TableDataRow> = {
       ...columnA,
       type: 'duration',
@@ -510,13 +865,13 @@ describe('updateQuery()', function () {
     expect(results.formatString()).toBe('a:<4.12ms');
   });
 
-  it('does not error for special actions', function () {
+  it('does not error for special actions', () => {
     const results = new MutableSearch([]);
     updateQuery(results, Actions.RELEASE, columnA, '');
     updateQuery(results, Actions.DRILLDOWN, columnA, '');
   });
 
-  it('errors for unknown actions', function () {
+  it('errors for unknown actions', () => {
     const results = new MutableSearch([]);
     // @ts-expect-error TODO: Fix this type
     expect(() => updateQuery(results, 'unknown', columnA, '')).toThrow();

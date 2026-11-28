@@ -1,4 +1,5 @@
 import {vec2} from 'gl-matrix';
+import {ThemeFixture} from 'sentry-fixture/theme';
 
 import {
   makeCanvasMock,
@@ -7,18 +8,16 @@ import {
 } from 'sentry-test/profiling/utils';
 
 import {CanvasView} from 'sentry/utils/profiling/canvasView';
+import type {Flamegraph} from 'sentry/utils/profiling/flamegraph';
 import type {FlamegraphSearch} from 'sentry/utils/profiling/flamegraph/flamegraphStateProvider/reducers/flamegraphSearch';
-import {
-  LightFlamegraphTheme,
-  LightFlamegraphTheme as theme,
-} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
+import {makeLightFlamegraphTheme} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
 import {FlamegraphCanvas} from 'sentry/utils/profiling/flamegraphCanvas';
-import {FlamegraphRendererWebGL} from 'sentry/utils/profiling/renderers/flamegraphRendererWebGL';
+import {getFlamegraphFrameSearchId} from 'sentry/utils/profiling/flamegraphFrame';
 import {Rect} from 'sentry/utils/profiling/speedscope';
 
-import type {Flamegraph} from '../flamegraph';
-import {getFlamegraphFrameSearchId} from '../flamegraphFrame';
+import {FlamegraphRendererWebGL} from './flamegraphRendererWebGL';
 
+const theme = makeLightFlamegraphTheme(ThemeFixture());
 const originalDpr = window.devicePixelRatio;
 
 describe('flamegraphRendererWebGL', () => {
@@ -44,8 +43,8 @@ describe('flamegraphRendererWebGL', () => {
           ...theme,
           COLORS: {
             ...theme.COLORS,
-            // @ts-expect-error overridee the colors implementation
-            STACK_TO_COLOR: () => {
+            // @ts-expect-error override the colors implementation
+            stackToColor: () => {
               const colorMap = new Map<string, number[]>([['f0', [1, 0, 0, 1]]]);
               return {
                 colorBuffer: [
@@ -108,15 +107,13 @@ describe('flamegraphRendererWebGL', () => {
   });
 
   it('inits shaders', () => {
-    const VERTEX = `void main() { gl_Position = vec4(pos, 0.0, 1.0); }`;
-    const FRAGMENT = `void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }`;
+    const VERTEX = 'void main() { gl_Position = vec4(pos, 0.0, 1.0); }';
+    const FRAGMENT = 'void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }';
 
     const context = makeContextMock({
       createShader: jest.fn().mockReturnValueOnce(VERTEX).mockReturnValueOnce(FRAGMENT),
     });
-    const canvas = makeCanvasMock({
-      getContext: jest.fn().mockReturnValue(context),
-    });
+    const canvas = makeCanvasMock({getContext: jest.fn().mockReturnValue(context)});
 
     const flamegraph = makeFlamegraph();
 
@@ -142,7 +139,7 @@ describe('flamegraphRendererWebGL', () => {
     const renderer = new FlamegraphRendererWebGL(canvas, flamegraph, theme);
 
     expect(renderer.getColorForFrame(flamegraph.frames[0]!)).toEqual([
-      0.9625, 0.7125, 0.7125,
+      1, 0.6775000000000001, 0.6775000000000001,
     ]);
     expect(
       renderer.getColorForFrame({
@@ -155,7 +152,7 @@ describe('flamegraphRendererWebGL', () => {
         start: 0,
         end: 0,
       })
-    ).toEqual(LightFlamegraphTheme.COLORS.FRAME_FALLBACK_COLOR);
+    ).toEqual(theme.COLORS.FRAME_FALLBACK_COLOR);
   });
 
   it('getHoveredNode', () => {
@@ -190,35 +187,17 @@ describe('flamegraphRendererWebGL', () => {
   describe('draw', () => {
     it('sets search results buffer', () => {
       const context = makeContextMock();
-      const canvas = makeCanvasMock({
-        getContext: jest.fn().mockReturnValue(context),
-      });
+      const canvas = makeCanvasMock({getContext: jest.fn().mockReturnValue(context)});
 
       const flamegraph = makeFlamegraph(
         {
           startValue: 0,
           endValue: 100,
           events: [
-            {
-              type: 'O',
-              frame: 0,
-              at: 0,
-            },
-            {
-              type: 'C',
-              frame: 0,
-              at: 1,
-            },
-            {
-              type: 'O',
-              frame: 1,
-              at: 1,
-            },
-            {
-              type: 'C',
-              frame: 1,
-              at: 2,
-            },
+            {type: 'O', frame: 0, at: 0},
+            {type: 'C', frame: 0, at: 1},
+            {type: 'O', frame: 1, at: 1},
+            {type: 'C', frame: 1, at: 2},
           ],
         },
         [{name: 'f0'}, {name: 'f1'}]
@@ -253,35 +232,17 @@ describe('flamegraphRendererWebGL', () => {
 
     it('draws all frames', () => {
       const context = makeContextMock();
-      const canvas = makeCanvasMock({
-        getContext: jest.fn().mockReturnValue(context),
-      });
+      const canvas = makeCanvasMock({getContext: jest.fn().mockReturnValue(context)});
 
       const flamegraph = makeFlamegraph(
         {
           startValue: 0,
           endValue: 100,
           events: [
-            {
-              type: 'O',
-              frame: 0,
-              at: 0,
-            },
-            {
-              type: 'C',
-              frame: 0,
-              at: 1,
-            },
-            {
-              type: 'O',
-              frame: 1,
-              at: 1,
-            },
-            {
-              type: 'C',
-              frame: 1,
-              at: 2,
-            },
+            {type: 'O', frame: 0, at: 0},
+            {type: 'C', frame: 0, at: 1},
+            {type: 'O', frame: 1, at: 1},
+            {type: 'C', frame: 1, at: 2},
           ],
         },
         [{name: 'f0'}, {name: 'f1'}]

@@ -1,48 +1,48 @@
 import {Fragment} from 'react';
 
-import {addLoadingMessage} from 'sentry/actionCreators/indicator';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {toast} from '@sentry/scraps/toast';
+
 import {
   changeOrganizationSlug,
   removeAndRedirectToRemainingOrganization,
   updateOrganization,
 } from 'sentry/actionCreators/organizations';
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import FieldGroup from 'sentry/components/forms/fieldGroup';
-import List from 'sentry/components/list';
-import ListItem from 'sentry/components/list/listItem';
-import Panel from 'sentry/components/panels/panel';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {FieldGroup} from 'sentry/components/forms/fieldGroup';
+import {List} from 'sentry/components/list';
+import {ListItem} from 'sentry/components/list/listItem';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import type {Organization} from 'sentry/types/organization';
-import {trackAnalytics} from 'sentry/utils/analytics';
-import useApi from 'sentry/utils/useApi';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
+import {useApi} from 'sentry/utils/useApi';
 import {useNavigate} from 'sentry/utils/useNavigate';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
-import PermissionAlert from 'sentry/views/settings/organization/permissionAlert';
-import {OrganizationRegionAction} from 'sentry/views/settings/organizationGeneralSettings/organizationRegionAction';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {TextBlock} from 'sentry/views/settings/components/text/textBlock';
+import {OrganizationPermissionAlert} from 'sentry/views/settings/organization/organizationPermissionAlert';
+import {getSettingsScopeTitle} from 'sentry/views/settings/settingsScope';
+import {useSettingsV3} from 'sentry/views/settings/useSettingsV3';
 
-import OrganizationSettingsForm from './organizationSettingsForm';
+import {defaultEnableSeerFeaturesValue} from './aiFeatureSettings';
+import {OrganizationSettingsForm} from './organizationSettingsForm';
 
 export default function OrganizationGeneralSettings() {
   const api = useApi();
   const organization = useOrganization();
   const {projects} = useProjects();
   const navigate = useNavigate();
-
+  const settingsV3 = useSettingsV3();
   const removeConfirmMessage = (
     <Fragment>
       <TextBlock>
         {tct(
           'Removing the organization, [name] is permanent and cannot be undone! Are you sure you want to continue?',
-          {
-            name: organization && <strong>{organization.name}</strong>,
-          }
+          {name: organization && <strong>{organization.name}</strong>}
         )}
       </TextBlock>
 
@@ -63,24 +63,17 @@ export default function OrganizationGeneralSettings() {
 
   const handleSaveForm: React.ComponentProps<
     typeof OrganizationSettingsForm
-  >['onSave'] = (prevData: Organization, updated: Organization) => {
+  >['onSave'] = (prevData, updated) => {
     if (updated.slug && updated.slug !== prevData.slug) {
       changeOrganizationSlug(prevData, updated);
 
       if (ConfigStore.get('features').has('system:multi-region')) {
         const {organizationUrl} = updated.links;
-        window.location.replace(`${organizationUrl}/settings/organization/`);
+        testableWindowLocation.replace(`${organizationUrl}/settings/organization/`);
       } else {
         navigate(`/settings/${updated.slug}/`, {replace: true});
       }
     } else {
-      if (prevData.codecovAccess !== updated.codecovAccess) {
-        trackAnalytics('organization_settings.codecov_access_updated', {
-          organization: updated,
-          has_access: updated.codecovAccess,
-        });
-      }
-
       // This will update OrganizationStore (as well as OrganizationsStore
       // which is slightly incorrect because it has summaries vs a detailed org)
       updateOrganization(updated);
@@ -92,7 +85,7 @@ export default function OrganizationGeneralSettings() {
       return;
     }
 
-    addLoadingMessage();
+    toast.loading(t('Saving changes...'));
     removeAndRedirectToRemainingOrganization(api, {
       navigate,
       orgId: organization.slug,
@@ -101,21 +94,25 @@ export default function OrganizationGeneralSettings() {
     });
   };
 
-  const organizationRegionInfo = OrganizationRegionAction({
-    organization,
-  });
-
   return (
     <Fragment>
-      <SentryDocumentTitle title={t('General Settings')} orgSlug={organization.slug} />
+      <SentryDocumentTitle
+        title={settingsV3 ? getSettingsScopeTitle('org') : t('General Settings')}
+        orgSlug={organization.slug}
+      />
       <div>
         <SettingsPageHeader
-          title={t('Organization Settings')}
-          action={organizationRegionInfo}
+          title={settingsV3 ? t('General') : t('Organization Settings')}
         />
-        <PermissionAlert />
+        <OrganizationPermissionAlert />
 
-        <OrganizationSettingsForm initialData={organization} onSave={handleSaveForm} />
+        <OrganizationSettingsForm
+          initialData={{
+            ...organization,
+            hideAiFeatures: defaultEnableSeerFeaturesValue(organization),
+          }}
+          onSave={handleSaveForm}
+        />
 
         {organization.access.includes('org:admin') && !organization.isDefault && (
           <Panel>
@@ -133,7 +130,7 @@ export default function OrganizationGeneralSettings() {
                   message={removeConfirmMessage}
                   onConfirm={handleConfirmRemoveOrg}
                 >
-                  <Button priority="danger">{t('Remove Organization')}</Button>
+                  <Button variant="danger">{t('Remove Organization')}</Button>
                 </Confirm>
               </div>
             </FieldGroup>

@@ -1,7 +1,7 @@
-import {formatSecondsToClock} from 'sentry/utils/duration/formatSecondsToClock';
-import type {Duration, Unit} from 'sentry/utils/duration/types';
+import {formatSecondsToClock} from './formatSecondsToClock';
+import type {Duration, Unit} from './types';
 
-export type Format =
+type Format =
   // example: `3,600`
   | 'count-locale'
   // example: `86400`
@@ -62,7 +62,7 @@ const PRECISION_FACTORS: Record<Unit, number> = {
  *
  * A timespan is expressed a `number` and a `unit` pair -> [value, unit]
  */
-export default function formatDuration({
+export function formatDuration({
   precision,
   style,
   duration: [value, unit],
@@ -90,7 +90,7 @@ export default function formatDuration({
       const str = formatSecondsToClock(valueInSec, {padAll});
       const [head, tail] = str.split('.');
       return includeMs
-        ? [head, precision === 'ms' ? tail ?? '000' : '000'].join('.')
+        ? [head, precision === 'ms' ? (tail ?? '000') : '000'].join('.')
         : String(head);
     }
     case 'ISO8601': {
@@ -119,16 +119,16 @@ export default function formatDuration({
               incr += minutes * PRECISION_FACTORS.min;
               const seconds = Math.floor(msToPrecision(ms - incr, 'sec'));
 
-              if (precision !== 'sec') {
+              if (precision === 'sec') {
+                output.push(seconds ? String(seconds) + 'S' : '');
+              } else {
                 incr += seconds * PRECISION_FACTORS.sec;
                 const milliseconds = Math.floor(msToPrecision(ms - incr, 'ms'));
-                output.push(seconds || milliseconds ? String(seconds) : '');
                 output.push(
-                  milliseconds ? '.' + milliseconds.toString().padStart(3, '0') : ''
+                  seconds || milliseconds ? String(seconds) : '',
+                  milliseconds ? '.' + milliseconds.toString().padStart(3, '0') : '',
+                  seconds || milliseconds ? 'S' : ''
                 );
-                output.push(seconds || milliseconds ? 'S' : '');
-              } else {
-                output.push(seconds ? String(seconds) + 'S' : '');
               }
             }
           }

@@ -1,6 +1,7 @@
-import {Component, isValidElement} from 'react';
+import {isValidElement, memo, useRef, useState} from 'react';
 import type {Theme} from '@emotion/react';
 import {withTheme} from '@emotion/react';
+import {IconWarning} from '@sentry/icons/warning';
 import type {
   EChartsOption,
   LegendComponentOption,
@@ -8,36 +9,22 @@ import type {
   XAXisComponentOption,
   YAXisComponentOption,
 } from 'echarts';
-import type {Query} from 'history';
+import type {Location, Query} from 'history';
 import isEqual from 'lodash/isEqual';
 
 import type {Client} from 'sentry/api';
-import type {AreaChartProps} from 'sentry/components/charts/areaChart';
-import {AreaChart} from 'sentry/components/charts/areaChart';
-import type {BarChartProps} from 'sentry/components/charts/barChart';
-import {BarChart} from 'sentry/components/charts/barChart';
-import type {ZoomRenderProps} from 'sentry/components/charts/chartZoom';
-import ChartZoom from 'sentry/components/charts/chartZoom';
-import ErrorPanel from 'sentry/components/charts/errorPanel';
-import type {LineChartProps} from 'sentry/components/charts/lineChart';
-import {LineChart} from 'sentry/components/charts/lineChart';
-import ReleaseSeries from 'sentry/components/charts/releaseSeries';
-import TransitionChart from 'sentry/components/charts/transitionChart';
-import TransparentLoadingMask from 'sentry/components/charts/transparentLoadingMask';
-import {getInterval, RELEASE_LINES_THRESHOLD} from 'sentry/components/charts/utils';
-import {IconWarning} from 'sentry/icons';
+import {useDroppedDataBand} from 'sentry/components/droppedData/band/useDroppedDataBand';
+import type {DroppedDataProps} from 'sentry/components/droppedData/types';
 import {t} from 'sentry/locale';
 import type {DateString} from 'sentry/types/core';
-import type {Series} from 'sentry/types/echarts';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
+import type {ReactEchartsRef, Series} from 'sentry/types/echarts';
 import type {OrganizationSummary} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import {
   axisLabelFormatter,
   axisLabelFormatterUsingAggregateOutputType,
   tooltipFormatter,
 } from 'sentry/utils/discover/charts';
-import type {TableDataWithTitle} from 'sentry/utils/discover/discoverQuery';
 import type {AggregationOutputType} from 'sentry/utils/discover/fields';
 import {
   aggregateMultiPlotType,
@@ -47,8 +34,24 @@ import {
 } from 'sentry/utils/discover/fields';
 import type {DiscoverDatasets} from 'sentry/utils/discover/types';
 import {decodeList, decodeScalar} from 'sentry/utils/queryString';
+import {ellipsize} from 'sentry/utils/string/ellipsize';
 
-import EventsRequest from './eventsRequest';
+import {useBandTooltips} from './bands/bandTooltip';
+import {mergeChartBands} from './bands/mergeChartBands';
+import type {AreaChartProps} from './areaChart';
+import {AreaChart} from './areaChart';
+import type {BarChartProps} from './barChart';
+import {BarChart} from './barChart';
+import type {ZoomRenderProps} from './chartZoom';
+import ChartZoom from './chartZoom';
+import {ErrorPanel} from './errorPanel';
+import {EventsRequest} from './eventsRequest';
+import type {LineChartProps} from './lineChart';
+import {LineChart} from './lineChart';
+import {useReleaseSeries} from './releaseSeries';
+import {TransitionChart} from './transitionChart';
+import {TransparentLoadingMask} from './transparentLoadingMask';
+import {getInterval, RELEASE_LINES_THRESHOLD} from './utils';
 
 type ChartComponent =
   | React.ComponentType<BarChartProps>
@@ -61,7 +64,6 @@ type ChartProps = {
   previousSeriesNames: string[];
   reloading: boolean;
   stacked: boolean;
-  tableData: TableDataWithTitle[];
   theme: Theme;
   timeseriesData: Series[];
   yAxis: string;
@@ -78,6 +80,7 @@ type ChartProps = {
    * a list of series names that are also disableable.
    */
   disableableSeries?: string[];
+  droppedData?: DroppedDataProps;
   forceChartType?: string;
   fromDiscover?: boolean;
   height?: number;
@@ -100,72 +103,43 @@ type ChartProps = {
   topEvents?: number;
 };
 
-type State = {
-  forceUpdate: boolean;
-  seriesSelection: Record<string, boolean>;
-};
+function Chart({
+  theme,
+  loading: _loading,
+  reloading: _reloading,
+  yAxis,
+  releaseSeries,
+  zoomRenderProps,
+  timeseriesData,
+  previousTimeseriesData,
+  showLegend,
+  legendOptions,
+  chartOptions: chartOptionsProp,
+  currentSeriesNames,
+  previousSeriesNames,
+  seriesTransformer,
+  previousSeriesTransformer,
+  colors,
+  height,
+  timeframe,
+  topEvents,
+  timeseriesResultsTypes,
+  additionalSeries,
+  showDaily,
+  chartComponent,
+  forceChartType,
+  disableableSeries = [],
+  droppedData,
+  ...props
+}: ChartProps) {
+  const [seriesSelection, setSeriesSelection] = useState<Record<string, boolean>>({});
+  const chartRef = useRef<ReactEchartsRef>(null);
+  const droppedDataBand = useDroppedDataBand({droppedData});
+  const bands = useBandTooltips([droppedDataBand], {chartRef, utc: zoomRenderProps.utc});
 
-class Chart extends Component<ChartProps, State> {
-  state: State = {
-    seriesSelection: {},
-    forceUpdate: false,
-  };
-
-  shouldComponentUpdate(nextProps: ChartProps, nextState: State) {
-    if (nextState.forceUpdate) {
-      return true;
-    }
-
-    if (!isEqual(this.state.seriesSelection, nextState.seriesSelection)) {
-      return true;
-    }
-
-    if (nextProps.reloading || !nextProps.timeseriesData) {
-      return false;
-    }
-
-    if (
-      isEqual(this.props.timeseriesData, nextProps.timeseriesData) &&
-      isEqual(this.props.releaseSeries, nextProps.releaseSeries) &&
-      isEqual(this.props.previousTimeseriesData, nextProps.previousTimeseriesData) &&
-      isEqual(this.props.tableData, nextProps.tableData) &&
-      isEqual(this.props.additionalSeries, nextProps.additionalSeries)
-    ) {
-      return false;
-    }
-
-    return true;
-  }
-
-  getChartComponent(): ChartComponent {
-    const {showDaily, timeseriesData, yAxis, chartComponent, forceChartType} = this.props;
-
-    if (defined(chartComponent)) {
-      return chartComponent;
-    }
-
-    if (showDaily) {
-      return BarChart;
-    }
-
-    if (timeseriesData.length > 1) {
-      switch (forceChartType || aggregateMultiPlotType(yAxis)) {
-        case 'line':
-          return LineChart;
-        case 'area':
-          return AreaChart;
-        default:
-          throw new Error(`Unknown multi plot type for ${yAxis}`);
-      }
-    }
-
-    return AreaChart;
-  }
-
-  handleLegendSelectChanged = (legendChange: any) => {
-    const {disableableSeries = []} = this.props;
+  function handleLegendSelectChanged(legendChange: any) {
     const {selected} = legendChange;
-    const seriesSelection = Object.keys(selected).reduce(
+    const newSeriesSelection = Object.keys(selected).reduce<Record<string, boolean>>(
       (state, key) => {
         // we only want them to be able to disable the Releases&Other series,
         // and not any of the other possible series here
@@ -174,185 +148,172 @@ class Chart extends Component<ChartProps, State> {
         state[key] = disableable ? selected[key] : true;
         return state;
       },
-      {} as Record<string, boolean>
+      {}
     );
 
-    // we have to force an update here otherwise ECharts will
-    // update its internal state and disable the series
-    this.setState({seriesSelection, forceUpdate: true}, () =>
-      this.setState({forceUpdate: false})
-    );
-  };
+    setSeriesSelection(newSeriesSelection);
+  }
 
-  render() {
-    const {
-      theme,
-      loading: _loading,
-      reloading: _reloading,
-      yAxis,
-      releaseSeries,
-      zoomRenderProps,
-      timeseriesData,
-      previousTimeseriesData,
-      showLegend,
-      legendOptions,
-      chartOptions: chartOptionsProp,
-      currentSeriesNames,
-      previousSeriesNames,
-      seriesTransformer,
-      previousSeriesTransformer,
-      colors,
-      height,
-      timeframe,
-      topEvents,
-      timeseriesResultsTypes,
-      additionalSeries,
-      ...props
-    } = this.props;
-    const {seriesSelection} = this.state;
+  const multiPlotType =
+    !defined(chartComponent) && !showDaily && timeseriesData.length > 1
+      ? forceChartType || aggregateMultiPlotType(yAxis)
+      : null;
+  if (multiPlotType !== null && multiPlotType !== 'line' && multiPlotType !== 'area') {
+    throw new Error(`Unknown multi plot type for ${yAxis}`);
+  }
+  const ChartComponent =
+    chartComponent ??
+    (showDaily ? BarChart : multiPlotType === 'line' ? LineChart : AreaChart);
 
-    const ChartComponent = this.getChartComponent();
+  const data = [
+    ...(currentSeriesNames.length > 0 ? currentSeriesNames : [t('Current')]),
+    ...(additionalSeries ? additionalSeries.map(series => series.name as string) : []),
+  ];
 
-    const data = [
-      ...(currentSeriesNames.length > 0 ? currentSeriesNames : [t('Current')]),
-      ...(additionalSeries ? additionalSeries.map(series => series.name as string) : []),
-    ];
-
-    if (defined(previousTimeseriesData)) {
-      data.push(
-        ...(previousSeriesNames.length > 0 ? previousSeriesNames : [t('Previous')])
-      );
-    }
-
-    const releasesLegend = t('Releases');
-
-    const hasOther = topEvents && topEvents + 1 === timeseriesData.length;
-    if (hasOther) {
-      data.push('Other');
-    }
-
-    if (Array.isArray(releaseSeries) && releaseSeries.length > 0) {
-      data.push(releasesLegend);
-    }
-
-    // Temporary fix to improve performance on pages with a high number of releases.
-    const releases = releaseSeries?.[0];
-    const hideReleasesByDefault =
-      Array.isArray(releaseSeries) &&
-      (releases as any)?.markLine?.data &&
-      (releases as any).markLine.data.length >= RELEASE_LINES_THRESHOLD;
-
-    const selected = !Array.isArray(releaseSeries)
-      ? seriesSelection
-      : Object.keys(seriesSelection).length === 0 && hideReleasesByDefault
-        ? {[releasesLegend]: false}
-        : seriesSelection;
-
-    const legend = showLegend
-      ? {
-          right: 16,
-          top: 12,
-          data,
-          selected,
-          ...(legendOptions ?? {}),
-        }
-      : undefined;
-
-    let series = Array.isArray(releaseSeries)
-      ? [...timeseriesData, ...releaseSeries]
-      : timeseriesData;
-    let previousSeries = previousTimeseriesData;
-
-    if (seriesTransformer) {
-      series = seriesTransformer(series);
-    }
-
-    if (previousSeriesTransformer) {
-      previousSeries = previousSeries?.map(
-        prev => previousSeriesTransformer(prev) as Series
-      );
-    }
-    const chartColors = timeseriesData.length
-      ? colors?.slice(0, series.length) ?? [
-          ...(theme.charts.getColorPalette(
-            timeseriesData.length - 2 - (hasOther ? 1 : 0)
-          ) ?? []),
-        ]
-      : undefined;
-    if (chartColors?.length && hasOther) {
-      chartColors.push(theme.chartOther);
-    }
-    const chartOptions = {
-      colors: chartColors,
-      grid: {
-        left: '24px',
-        right: '24px',
-        top: '32px',
-        bottom: '12px',
-      },
-      seriesOptions: {
-        showSymbol: false,
-      },
-      tooltip: {
-        trigger: 'axis' as const,
-        truncate: 80,
-        valueFormatter: (value: number, label?: string) => {
-          const aggregateName = label
-            ?.replace(/^previous /, '')
-            .split(':')
-            .pop()
-            ?.trim();
-          if (aggregateName) {
-            return timeseriesResultsTypes
-              ? tooltipFormatter(value, timeseriesResultsTypes[aggregateName])
-              : tooltipFormatter(value, aggregateOutputType(aggregateName));
-          }
-          return tooltipFormatter(value, 'number');
-        },
-      },
-      xAxis: timeframe
-        ? {
-            min: timeframe.start,
-            max: timeframe.end,
-          }
-        : undefined,
-      yAxis: {
-        axisLabel: {
-          color: theme.chartLabel,
-          formatter: (value: number) => {
-            if (timeseriesResultsTypes) {
-              // Check to see if all series output types are the same. If not, then default to number.
-              const outputType =
-                new Set(Object.values(timeseriesResultsTypes)).size === 1
-                  ? timeseriesResultsTypes[yAxis]!
-                  : 'number';
-              return axisLabelFormatterUsingAggregateOutputType(value, outputType);
-            }
-            return axisLabelFormatter(value, aggregateOutputType(yAxis));
-          },
-        },
-      },
-      ...(chartOptionsProp ?? {}),
-      animation: typeof ChartComponent === typeof BarChart ? false : undefined,
-    };
-
-    return (
-      <ChartComponent
-        {...props}
-        {...zoomRenderProps}
-        {...chartOptions}
-        legend={legend}
-        onLegendSelectChanged={this.handleLegendSelectChanged}
-        series={series}
-        previousPeriod={previousSeries ? previousSeries : undefined}
-        height={height}
-        additionalSeries={additionalSeries}
-      />
+  if (defined(previousTimeseriesData)) {
+    data.push(
+      ...(previousSeriesNames.length > 0 ? previousSeriesNames : [t('Previous')])
     );
   }
+
+  const releasesLegend = t('Releases');
+
+  const hasOther = topEvents && topEvents + 1 === timeseriesData.length;
+  if (hasOther) {
+    data.push('Other');
+  }
+
+  if (Array.isArray(releaseSeries) && releaseSeries.length > 0) {
+    data.push(releasesLegend);
+  }
+
+  // Temporary fix to improve performance on pages with a high number of releases.
+  const releases = releaseSeries?.[0];
+  const hideReleasesByDefault =
+    Array.isArray(releaseSeries) &&
+    (releases as any)?.markLine?.data &&
+    (releases as any).markLine.data.length >= RELEASE_LINES_THRESHOLD;
+
+  const selected = Array.isArray(releaseSeries)
+    ? Object.keys(seriesSelection).length === 0 && hideReleasesByDefault
+      ? {[releasesLegend]: false}
+      : seriesSelection
+    : seriesSelection;
+
+  const legend = showLegend
+    ? {right: 16, top: 12, data, selected, ...legendOptions}
+    : undefined;
+
+  let series = Array.isArray(releaseSeries)
+    ? [...timeseriesData, ...releaseSeries]
+    : timeseriesData;
+  let previousSeries = previousTimeseriesData;
+
+  if (seriesTransformer) {
+    series = seriesTransformer(series);
+  }
+
+  if (previousSeriesTransformer) {
+    previousSeries = previousSeries?.map(prev => previousSeriesTransformer(prev)!);
+  }
+  const chartColors = timeseriesData.length
+    ? (colors?.slice(0, series.length) ??
+      theme.chart.getColorPalette(timeseriesData.length - 1 - (hasOther ? 1 : 0)).slice())
+    : undefined;
+  if (chartColors?.length && hasOther) {
+    chartColors.push(theme.tokens.content.secondary);
+  }
+  const timeframeXAxis = timeframe
+    ? {min: timeframe.start, max: timeframe.end}
+    : undefined;
+  const defaultYAxis = {
+    axisLabel: {
+      color: theme.tokens.content.secondary,
+      formatter: (value: number) => {
+        if (timeseriesResultsTypes) {
+          const outputType =
+            new Set(Object.values(timeseriesResultsTypes)).size === 1
+              ? timeseriesResultsTypes[yAxis]!
+              : 'number';
+          return axisLabelFormatterUsingAggregateOutputType(value, outputType);
+        }
+        return axisLabelFormatter(value, aggregateOutputType(yAxis));
+      },
+    },
+  };
+
+  const band = mergeChartBands(
+    {
+      grid: {left: '24px', right: '24px', top: '32px', bottom: 12},
+      xAxis: timeframeXAxis,
+      yAxes: [chartOptionsProp?.yAxis ?? defaultYAxis],
+      series: additionalSeries,
+    },
+    bands
+  );
+
+  const chartOptions = {
+    colors: chartColors,
+    grid: band.grid,
+    seriesOptions: {showSymbol: false},
+    tooltip: {
+      trigger: 'axis' as const,
+      truncate: 80,
+      valueFormatter: (value: number, label?: string) => {
+        const aggregateName = label
+          ?.replace(/^previous /, '')
+          .split(':')
+          .pop()
+          ?.trim();
+        if (aggregateName) {
+          return timeseriesResultsTypes
+            ? tooltipFormatter(value, timeseriesResultsTypes[aggregateName])
+            : tooltipFormatter(value, aggregateOutputType(aggregateName));
+        }
+        return tooltipFormatter(value);
+      },
+    },
+    xAxis: band.xAxis,
+    yAxis: defaultYAxis,
+    ...chartOptionsProp,
+    yAxes: band.yAxes.length > 1 ? band.yAxes : undefined,
+    animation: typeof ChartComponent === typeof BarChart ? false : undefined,
+  };
+
+  return (
+    <ChartComponent
+      {...props}
+      {...zoomRenderProps}
+      {...chartOptions}
+      ref={chartRef}
+      legend={legend}
+      onLegendSelectChanged={handleLegendSelectChanged}
+      onClick={band.onClick}
+      series={series}
+      previousPeriod={previousSeries ? previousSeries : undefined}
+      height={height}
+      additionalSeries={band.series}
+    />
+  );
 }
 
-const ThemedChart = withTheme(Chart);
+const ThemedChart = memo(withTheme(Chart), (prevProps, nextProps) => {
+  if (nextProps.reloading || !nextProps.timeseriesData) {
+    return true;
+  }
+
+  if (
+    isEqual(prevProps.timeseriesData, nextProps.timeseriesData) &&
+    isEqual(prevProps.releaseSeries, nextProps.releaseSeries) &&
+    isEqual(prevProps.previousTimeseriesData, nextProps.previousTimeseriesData) &&
+    isEqual(prevProps.additionalSeries, nextProps.additionalSeries) &&
+    isEqual(prevProps.droppedData, nextProps.droppedData)
+  ) {
+    return true;
+  }
+
+  return false;
+});
 
 export type EventsChartProps = {
   api: Client;
@@ -364,6 +325,7 @@ export type EventsChartProps = {
    * Environment condition.
    */
   environments: string[];
+  location: Location;
   organization: OrganizationSummary;
   /**
    * Project ids
@@ -373,7 +335,6 @@ export type EventsChartProps = {
    * The discover query string to find events with.
    */
   query: string;
-  router: InjectedRouter;
   /**
    * Absolute start date.
    */
@@ -460,10 +421,6 @@ export type EventsChartProps = {
    * Should datetimes be formatted in UTC?
    */
   utc?: boolean | null;
-  /**
-   * Whether or not to zerofill results
-   */
-  withoutZerofill?: boolean;
 } & Pick<
   ChartProps,
   | 'seriesTransformer'
@@ -471,6 +428,7 @@ export type EventsChartProps = {
   | 'showLegend'
   | 'minutesThresholdToDisplaySeconds'
   | 'disableableSeries'
+  | 'droppedData'
   | 'legendOptions'
   | 'chartOptions'
   | 'chartComponent'
@@ -478,229 +436,190 @@ export type EventsChartProps = {
   | 'fromDiscover'
 >;
 
-type ChartDataProps = {
-  errored: boolean;
-  loading: boolean;
-  reloading: boolean;
-  zoomRenderProps: ZoomRenderProps;
-  previousTimeseriesData?: Series[] | null;
-  releaseSeries?: Series[];
-  results?: Series[];
-  tableData?: TableDataWithTitle[];
-  timeframe?: {end: number; start: number};
-  timeseriesData?: Series[];
-  timeseriesResultsTypes?: Record<string, AggregationOutputType>;
-  topEvents?: number;
-};
+export function EventsChart(props: EventsChartProps) {
+  const {
+    api,
+    organization,
+    period,
+    utc,
+    query,
+    location,
+    start,
+    end,
+    projects,
+    environments,
+    showLegend,
+    minutesThresholdToDisplaySeconds,
+    yAxis,
+    disablePrevious,
+    disableReleases,
+    emphasizeReleases,
+    currentSeriesName: currentName,
+    previousSeriesName: previousName,
+    seriesTransformer,
+    previousSeriesTransformer,
+    field,
+    interval,
+    showDaily,
+    topEvents,
+    orderby,
+    confirmedQuery,
+    colors,
+    chartHeader,
+    legendOptions,
+    chartOptions,
+    preserveReleaseQueryParams,
+    releaseQueryExtra,
+    disableableSeries,
+    droppedData,
+    chartComponent,
+    usePageZoom,
+    height,
+    fromDiscover,
+    additionalSeries,
+    loadingAdditionalSeries,
+    reloadingAdditionalSeries,
+    dataset,
+    ...restProps
+  } = props;
 
-class EventsChart extends Component<EventsChartProps> {
-  isStacked() {
-    const {topEvents, yAxis} = this.props;
-    return (
-      (typeof topEvents === 'number' && topEvents > 0) ||
-      (Array.isArray(yAxis) && yAxis.length > 1)
-    );
-  }
+  const isStacked =
+    (typeof topEvents === 'number' && topEvents > 0) ||
+    (Array.isArray(yAxis) && yAxis.length > 1);
 
-  render() {
-    const {
-      api,
-      organization,
-      period,
-      utc,
-      query,
-      router,
-      start,
-      end,
-      projects,
-      environments,
-      showLegend,
-      minutesThresholdToDisplaySeconds,
-      yAxis,
-      disablePrevious,
-      disableReleases,
-      emphasizeReleases,
-      currentSeriesName: currentName,
-      previousSeriesName: previousName,
-      seriesTransformer,
-      previousSeriesTransformer,
-      field,
-      interval,
-      showDaily,
-      topEvents,
-      orderby,
-      confirmedQuery,
-      colors,
-      chartHeader,
-      legendOptions,
-      chartOptions,
-      preserveReleaseQueryParams,
-      releaseQueryExtra,
-      disableableSeries,
-      chartComponent,
-      usePageZoom,
-      height,
-      withoutZerofill,
-      fromDiscover,
-      additionalSeries,
-      loadingAdditionalSeries,
-      reloadingAdditionalSeries,
-      dataset,
-      ...props
-    } = this.props;
+  // Include previous only on relative dates (defaults to relative if no start and end)
+  const includePrevious = !disablePrevious && !start && !end;
 
-    // Include previous only on relative dates (defaults to relative if no start and end)
-    const includePrevious = !disablePrevious && !start && !end;
+  const forceChartType = decodeScalar(location.query.forceChartType);
+  const yAxisArray = decodeList(yAxis);
+  const yAxisSeriesNames = yAxisArray.map(name => {
+    const yAxisLabel = name && isEquation(name) ? getEquation(name) : name;
+    return ellipsize(yAxisLabel, 60);
+  });
 
-    const forceChartType = decodeScalar(router.location.query.forceChartType);
-    const yAxisArray = decodeList(yAxis);
-    const yAxisSeriesNames = yAxisArray.map(name => {
-      let yAxisLabel = name && isEquation(name) ? getEquation(name) : name;
-      if (yAxisLabel && yAxisLabel.length > 60) {
-        yAxisLabel = yAxisLabel.substring(0, 60) + '...';
-      }
-      return yAxisLabel;
-    });
+  const previousSeriesNames = previousName
+    ? [previousName]
+    : yAxisSeriesNames.map(name => t('previous %s', name));
+  const currentSeriesNames = currentName ? [currentName] : yAxisSeriesNames;
 
-    const previousSeriesNames = previousName
-      ? [previousName]
-      : yAxisSeriesNames.map(name => t('previous %s', name));
-    const currentSeriesNames = currentName ? [currentName] : yAxisSeriesNames;
+  const intervalVal = showDaily ? '1d' : interval || getInterval(props, 'high');
 
-    const intervalVal = showDaily ? '1d' : interval || getInterval(this.props, 'high');
+  const {releaseSeries} = useReleaseSeries({
+    utc,
+    period,
+    start,
+    end,
+    projects,
+    environments,
+    emphasizeReleases,
+    preserveQueryParams: preserveReleaseQueryParams,
+    queryExtra: releaseQueryExtra,
+    enabled: !disableReleases,
+  });
 
-    let chartImplementation = ({
-      zoomRenderProps,
-      releaseSeries,
-      errored,
-      loading,
-      reloading,
-      results,
-      timeseriesData,
-      previousTimeseriesData,
-      timeframe,
-      tableData,
-      timeseriesResultsTypes,
-    }: ChartDataProps) => {
-      if (errored) {
+  return (
+    <ChartZoom
+      period={period}
+      start={start}
+      end={end}
+      utc={utc}
+      usePageDate={usePageZoom}
+      {...restProps}
+    >
+      {zoomRenderProps => {
         return (
-          <ErrorPanel>
-            <IconWarning color="gray300" size="lg" />
-          </ErrorPanel>
-        );
-      }
-      const seriesData = results ? results : timeseriesData;
-
-      return (
-        <TransitionChart
-          loading={loading}
-          reloading={reloading || !!reloadingAdditionalSeries}
-          height={height ? `${height}px` : undefined}
-        >
-          <TransparentLoadingMask visible={reloading || !!reloadingAdditionalSeries} />
-
-          {isValidElement(chartHeader) && chartHeader}
-
-          <ThemedChart
-            forceChartType={forceChartType}
-            zoomRenderProps={zoomRenderProps}
-            loading={loading || !!loadingAdditionalSeries}
-            reloading={reloading || !!reloadingAdditionalSeries}
-            showLegend={showLegend}
-            minutesThresholdToDisplaySeconds={minutesThresholdToDisplaySeconds}
-            releaseSeries={releaseSeries || []}
-            timeseriesData={seriesData ?? []}
-            previousTimeseriesData={previousTimeseriesData}
+          <EventsRequest
+            {...restProps}
+            api={api}
+            organization={organization}
+            period={period}
+            project={projects}
+            environment={environments}
+            start={start}
+            end={end}
+            interval={intervalVal}
+            query={query}
+            includePrevious={includePrevious}
             currentSeriesNames={currentSeriesNames}
             previousSeriesNames={previousSeriesNames}
-            seriesTransformer={seriesTransformer}
-            additionalSeries={additionalSeries}
-            previousSeriesTransformer={previousSeriesTransformer}
-            stacked={this.isStacked()}
-            yAxis={yAxisArray[0]!}
-            showDaily={showDaily}
-            colors={colors}
-            legendOptions={legendOptions}
-            chartOptions={chartOptions}
-            disableableSeries={disableableSeries}
-            chartComponent={chartComponent}
-            height={height}
-            timeframe={timeframe}
+            yAxis={yAxis}
+            field={field}
+            orderby={orderby}
             topEvents={topEvents}
-            tableData={tableData ?? []}
-            fromDiscover={fromDiscover}
-            timeseriesResultsTypes={timeseriesResultsTypes}
-          />
-        </TransitionChart>
-      );
-    };
+            confirmedQuery={confirmedQuery}
+            partial
+            dataset={dataset}
+          >
+            {eventData => {
+              const {
+                errored,
+                loading,
+                reloading,
+                results,
+                timeseriesData,
+                previousTimeseriesData,
+                timeframe,
+                timeseriesResultsTypes,
+              } = eventData;
 
-    if (!disableReleases) {
-      const previousChart = chartImplementation;
-      chartImplementation = chartProps => (
-        <ReleaseSeries
-          utc={utc}
-          period={period}
-          start={start}
-          end={end}
-          projects={projects}
-          environments={environments}
-          emphasizeReleases={emphasizeReleases}
-          preserveQueryParams={preserveReleaseQueryParams}
-          queryExtra={releaseQueryExtra}
-        >
-          {({releaseSeries}) => previousChart({...chartProps, releaseSeries})}
-        </ReleaseSeries>
-      );
-    }
+              if (errored) {
+                return (
+                  <ErrorPanel>
+                    <IconWarning variant="muted" size="lg" />
+                  </ErrorPanel>
+                );
+              }
 
-    return (
-      <ChartZoom
-        period={period}
-        start={start}
-        end={end}
-        utc={utc}
-        usePageDate={usePageZoom}
-        {...props}
-      >
-        {zoomRenderProps => {
-          return (
-            <EventsRequest
-              {...props}
-              api={api}
-              organization={organization}
-              period={period}
-              project={projects}
-              environment={environments}
-              start={start}
-              end={end}
-              interval={intervalVal}
-              query={query}
-              includePrevious={includePrevious}
-              currentSeriesNames={currentSeriesNames}
-              previousSeriesNames={previousSeriesNames}
-              yAxis={yAxis}
-              field={field}
-              orderby={orderby}
-              topEvents={topEvents}
-              confirmedQuery={confirmedQuery}
-              partial
-              // Cannot do interpolation when stacking series
-              withoutZerofill={withoutZerofill && !this.isStacked()}
-              dataset={dataset}
-            >
-              {eventData => {
-                return chartImplementation({
-                  ...eventData,
-                  zoomRenderProps,
-                });
-              }}
-            </EventsRequest>
-          );
-        }}
-      </ChartZoom>
-    );
-  }
+              const seriesData = results ?? timeseriesData;
+
+              return (
+                <TransitionChart
+                  loading={loading || !!loadingAdditionalSeries}
+                  reloading={reloading || !!reloadingAdditionalSeries}
+                  height={height ? `${height}px` : undefined}
+                >
+                  <TransparentLoadingMask
+                    visible={reloading || !!reloadingAdditionalSeries}
+                  />
+
+                  {isValidElement(chartHeader) && chartHeader}
+
+                  <ThemedChart
+                    forceChartType={forceChartType}
+                    zoomRenderProps={zoomRenderProps}
+                    loading={loading || !!loadingAdditionalSeries}
+                    reloading={reloading || !!reloadingAdditionalSeries}
+                    showLegend={showLegend}
+                    minutesThresholdToDisplaySeconds={minutesThresholdToDisplaySeconds}
+                    releaseSeries={releaseSeries}
+                    timeseriesData={seriesData ?? []}
+                    previousTimeseriesData={previousTimeseriesData}
+                    currentSeriesNames={currentSeriesNames}
+                    previousSeriesNames={previousSeriesNames}
+                    seriesTransformer={seriesTransformer}
+                    additionalSeries={additionalSeries}
+                    previousSeriesTransformer={previousSeriesTransformer}
+                    stacked={isStacked}
+                    yAxis={yAxisArray[0]!}
+                    showDaily={showDaily}
+                    colors={colors}
+                    legendOptions={legendOptions}
+                    chartOptions={chartOptions}
+                    disableableSeries={disableableSeries}
+                    droppedData={droppedData}
+                    chartComponent={chartComponent}
+                    height={height}
+                    timeframe={timeframe}
+                    topEvents={topEvents}
+                    fromDiscover={fromDiscover}
+                    timeseriesResultsTypes={timeseriesResultsTypes}
+                  />
+                </TransitionChart>
+              );
+            }}
+          </EventsRequest>
+        );
+      }}
+    </ChartZoom>
+  );
 }
-
-export default EventsChart;

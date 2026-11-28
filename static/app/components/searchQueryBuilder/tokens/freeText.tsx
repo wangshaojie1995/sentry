@@ -1,44 +1,65 @@
-import {Fragment, useCallback, useRef, useState} from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import styled from '@emotion/styled';
 import {mergeProps} from '@react-aria/utils';
 import {Item, Section} from '@react-stately/collections';
 import type {ListState} from '@react-stately/list';
 import type {KeyboardEvent, Node} from '@react-types/shared';
 
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import {useQueryBuilderGridItem} from 'sentry/components/searchQueryBuilder/hooks/useQueryBuilderGridItem';
-import {replaceTokensWithPadding} from 'sentry/components/searchQueryBuilder/hooks/useQueryBuilderState';
-import {SearchQueryBuilderCombobox} from 'sentry/components/searchQueryBuilder/tokens/combobox';
-import {useFilterKeyListBox} from 'sentry/components/searchQueryBuilder/tokens/filterKeyListBox/useFilterKeyListBox';
-import {InvalidTokenTooltip} from 'sentry/components/searchQueryBuilder/tokens/invalidTokenTooltip';
-import {useSortedFilterKeyItems} from 'sentry/components/searchQueryBuilder/tokens/useSortedFilterKeyItems';
+import {parseNaturalLanguageToQuery} from 'sentry/components/searchQueryBuilder/askSeerCombobox/utils';
 import {
-  getInitialFilterText,
-  itemIsSection,
-  useShiftFocusToChild,
-} from 'sentry/components/searchQueryBuilder/tokens/utils';
+  useSearchQueryBuilderAI,
+  useSearchQueryBuilderConfig,
+  useSearchQueryBuilderInteraction,
+  useSearchQueryBuilderLayout,
+  useSearchQueryBuilderState,
+} from 'sentry/components/searchQueryBuilder/context';
+import {useQueryBuilderGridItem} from 'sentry/components/searchQueryBuilder/hooks/useQueryBuilderGridItem';
 import type {
   FieldDefinitionGetter,
   FocusOverride,
 } from 'sentry/components/searchQueryBuilder/types';
 import {
   collapseTextTokens,
+  getFieldDefinitionForFilterKey,
   parseTokenKey,
   recentSearchTypeToLabel,
 } from 'sentry/components/searchQueryBuilder/utils';
 import {
   InvalidReason,
-  type ParseResultToken,
   parseSearch,
+  TermOperator,
   Token,
+  type ParseResultToken,
   type TokenResult,
 } from 'sentry/components/searchSyntax/parser';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import type {TagCollection} from 'sentry/types/group';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import type {FieldDefinition} from 'sentry/utils/fields';
 import {FieldKind, FieldValueType} from 'sentry/utils/fields';
 import {isCtrlKeyPressed} from 'sentry/utils/isCtrlKeyPressed';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import type {FilterKeyItem} from './filterKeyListBox/types';
+import {useFilterKeyListBox} from './filterKeyListBox/useFilterKeyListBox';
+import {createConvertHumanizedItem} from './filterKeyListBox/utils';
+import {SearchQueryBuilderCombobox} from './combobox';
+import {InvalidTokenTooltip} from './invalidTokenTooltip';
+import {useSortedFilterKeyItems} from './useSortedFilterKeyItems';
+import {
+  getInitialFilterText,
+  itemIsSection,
+  resolveFilterKey,
+  useShiftFocusToChild,
+} from './utils';
 
 type SearchQueryBuilderInputProps = {
   item: Node<ParseResultToken>;
@@ -48,7 +69,7 @@ type SearchQueryBuilderInputProps = {
 
 type SearchQueryBuilderInputInternalProps = {
   item: Node<ParseResultToken>;
-  rowRef: React.RefObject<HTMLDivElement>;
+  rowRef: React.RefObject<HTMLDivElement | null>;
   state: ListState<ParseResultToken>;
   token: TokenResult<Token.FREE_TEXT>;
 };
@@ -98,13 +119,88 @@ function replaceFocusedWordWithFilter(
   value: string,
   cursorPosition: number,
   key: string,
-  getFieldDefinition: FieldDefinitionGetter
+  getFieldDefinition: FieldDefinitionGetter,
+  negated = false
 ) {
+  // A negated filter always reads as "is not", so skip the default comparison
+  const filterText = getInitialFilterText(
+    key,
+    getFieldDefinition(key),
+    negated ? TermOperator.DEFAULT : undefined
+  );
   return replaceFocusedWord(
     value,
     cursorPosition,
-    getInitialFilterText(key, getFieldDefinition(key))
+    negated ? `!${filterText}` : filterText
   );
+}
+
+const NUMERIC_COMPARISON_VALUE_TYPES = new Set<FieldValueType>([
+  FieldValueType.INTEGER,
+  FieldValueType.NUMBER,
+  FieldValueType.CURRENCY,
+  FieldValueType.DURATION,
+  FieldValueType.SIZE,
+  FieldValueType.PERCENTAGE,
+]);
+
+const COMPARISON_SHORTCUT_OPERATORS = [
+  TermOperator.GREATER_THAN,
+  TermOperator.LESS_THAN,
+  TermOperator.EQUAL,
+] as const;
+
+function getNumericComparisonFilterShortcut({
+  value,
+  cursorPosition,
+  getSuggestedFilterKey,
+  getFieldDefinition,
+  filterKeys,
+}: {
+  cursorPosition: number;
+  filterKeys: TagCollection;
+  getFieldDefinition: FieldDefinitionGetter;
+  getSuggestedFilterKey: (key: string) => string | null;
+  value: string;
+}) {
+  const word = getWordAtCursorPosition(value, cursorPosition);
+  const operator = COMPARISON_SHORTCUT_OPERATORS.find(op => word.endsWith(op));
+
+  if (!operator) {
+    return null;
+  }
+
+  const key = word.slice(0, -operator.length);
+  if (!key || key.endsWith('!')) {
+    return null;
+  }
+
+  const filterKey = getSuggestedFilterKey(key) ?? key;
+  const fieldDefinition = getFieldDefinitionForFilterKey(
+    filterKey,
+    getFieldDefinition,
+    filterKeys
+  );
+  const valueType = fieldDefinition?.valueType;
+  if (
+    !fieldDefinition ||
+    fieldDefinition.kind === FieldKind.FUNCTION ||
+    !valueType ||
+    !NUMERIC_COMPARISON_VALUE_TYPES.has(valueType)
+  ) {
+    return null;
+  }
+
+  return {
+    fieldDefinition,
+    filterKey,
+    operator,
+    text: replaceFocusedWord(
+      value,
+      cursorPosition,
+      getInitialFilterText(filterKey, fieldDefinition, operator)
+    ),
+  };
 }
 
 function countPreviousItemsOfType({
@@ -115,7 +211,11 @@ function countPreviousItemsOfType({
   type: Token;
 }) {
   const itemKeys = [...state.collection.getKeys()];
-  const currentIndex = itemKeys.indexOf(state.selectionManager.focusedKey);
+  const focusedKey = state.selectionManager.focusedKey;
+  if (!focusedKey) {
+    return 0;
+  }
+  const currentIndex = itemKeys.indexOf(focusedKey);
 
   return itemKeys.slice(0, currentIndex).reduce<number>((count, next) => {
     if (next.toString().includes(type)) {
@@ -125,21 +225,24 @@ function countPreviousItemsOfType({
   }, 0);
 }
 
-function calculateNextFocusForFilter(state: ListState<ParseResultToken>): FocusOverride {
+function calculateNextFocusForFilter(
+  state: ListState<ParseResultToken>,
+  definition: FieldDefinition | null
+): FocusOverride {
   const numPreviousFilterItems = countPreviousItemsOfType({state, type: Token.FILTER});
 
-  return {
-    itemKey: `${Token.FILTER}:${numPreviousFilterItems}`,
-    part: 'value',
-  };
+  let part: FocusOverride['part'] = 'value';
+  if (definition?.kind === FieldKind.FUNCTION && definition.parameters?.length) {
+    part = 'key';
+  }
+
+  return {itemKey: `${Token.FILTER}:${numPreviousFilterItems}`, part};
 }
 
 function calculateNextFocusForInsertedToken(item: Node<ParseResultToken>): FocusOverride {
   const {index} = parseTokenKey(item.key.toString());
 
-  return {
-    itemKey: `${Token.FREE_TEXT}:${index + 1}`,
-  };
+  return {itemKey: `${Token.FREE_TEXT}:${index + 1}`};
 }
 
 function calculateNextFocusForCommittedCustomValue({
@@ -164,9 +267,7 @@ function calculateNextFocusForCommittedCustomValue({
     return undefined;
   }
 
-  return {
-    itemKey: `${tokenType}:${index + diff}`,
-  };
+  return {itemKey: `${tokenType}:${index + diff}`};
 }
 
 function shouldHideInvalidTooltip({
@@ -225,51 +326,122 @@ function HiddenText({
   );
 }
 
+/**
+ * Best-effort local conversion of "humanized ESQ" into a real ESQ query.
+ * Runs on every keystroke; returns null when the feature is off or the input
+ * isn't cleanly invertible, so the existing Seer path is left unchanged.
+ */
+function useHumanizedEsqSuggestion(
+  filterKeys: TagCollection,
+  inputValue: string
+): string | null {
+  const organization = useOrganization();
+  const hasHumanizedEsq = organization.features.includes(
+    'search-query-builder-humanized-esq'
+  );
+
+  return useMemo(() => {
+    if (!hasHumanizedEsq) {
+      return null;
+    }
+    const trimmed = inputValue.trim();
+    if (!trimmed) {
+      return null;
+    }
+    const esq = parseNaturalLanguageToQuery(trimmed, key => Boolean(filterKeys[key]));
+    return esq && esq !== trimmed ? esq : null;
+  }, [hasHumanizedEsq, inputValue, filterKeys]);
+}
+
 function SearchQueryBuilderInputInternal({
   item,
   token,
   state,
   rowRef,
 }: SearchQueryBuilderInputInternalProps) {
-  const organization = useOrganization();
   const inputRef = useRef<HTMLInputElement>(null);
+  const restoreFocusAfterBlurRef = useRef(false);
   const trimmedTokenValue = token.text.trim();
   const [isOpen, setIsOpen] = useState(false);
   const [inputValue, setInputValue] = useState(trimmedTokenValue);
   const [selectionIndex, setSelectionIndex] = useState(0);
 
+  const organization = useOrganization();
+  const enableNumberOperatorConversion = organization.features.includes(
+    'search-query-builder-number-operator-conversion'
+  );
+
   const updateSelectionIndex = useCallback(() => {
     setSelectionIndex(inputRef.current?.selectionStart ?? 0);
   }, []);
+
+  const filterValue = getWordAtCursorPosition(inputValue, selectionIndex);
+
+  const {query, dispatch, handleSearch} = useSearchQueryBuilderState();
+  const {
+    filterKeys,
+    getFieldDefinition,
+    getSuggestedFilterKey,
+    placeholder,
+    searchSource,
+    recentSearches,
+    replaceRawSearchKeys,
+  } = useSearchQueryBuilderConfig();
+  const {currentInputValueRef} = useSearchQueryBuilderLayout();
+  const {
+    defaultToAskSeerOnFreeTextSearch,
+    setAutoSubmitFromCurrentQuery,
+    setAutoSubmitSeer,
+    setDisplayAskSeer,
+  } = useSearchQueryBuilderAI();
+  const {consumeReopenDropdownOnQueryClear, reopenDropdownOnQueryClear} =
+    useSearchQueryBuilderInteraction();
 
   const resetInputValue = useCallback(() => {
     setInputValue(trimmedTokenValue);
     updateSelectionIndex();
   }, [trimmedTokenValue, updateSelectionIndex]);
 
-  const filterValue = getWordAtCursorPosition(inputValue, selectionIndex);
-
-  const {
-    query,
-    filterKeys,
-    dispatch,
-    getFieldDefinition,
-    handleSearch,
-    placeholder,
-    searchSource,
-    recentSearches,
-  } = useSearchQueryBuilder();
-
   const {customMenu, sectionItems, maxOptions, onKeyDownCapture} = useFilterKeyListBox({
     filterValue,
   });
-  const sortedFilteredItems = useSortedFilterKeyItems({
-    filterValue,
-    inputValue,
-    includeSuggestions: true,
+  const {items: sortedFilteredItems, isLoading: isLoadingFilterKeys} =
+    useSortedFilterKeyItems({filterValue, inputValue, includeSuggestions: true});
+
+  const humanizedEsqSuggestion = useHumanizedEsqSuggestion(filterKeys, inputValue);
+
+  // A valid conversion must surface the Convert row in the flat list. When the
+  // input ends in a space the word-at-cursor is empty, which would otherwise
+  // swap in the exploration menu and hide the row — so suppress that menu while
+  // we have a suggestion (the user is finishing a query, not browsing keys).
+  const effectiveCustomMenu = humanizedEsqSuggestion ? undefined : customMenu;
+  const baseItems = effectiveCustomMenu ? sectionItems : sortedFilteredItems;
+  const items = humanizedEsqSuggestion
+    ? [createConvertHumanizedItem(humanizedEsqSuggestion), ...baseItems]
+    : baseItems;
+  const shouldReopenDropdownOnFocus =
+    reopenDropdownOnQueryClear && query === '' && trimmedTokenValue === '';
+  const hasFilter = [...state.collection].some(collectionItem => {
+    const collectionValue = collectionItem.value;
+    return collectionValue?.type === Token.FILTER;
   });
 
-  const items = customMenu ? sectionItems : sortedFilteredItems;
+  useLayoutEffect(() => {
+    // React Aria only restores focus when the collection's focused key changes. A raw
+    // text blur updates this token in place, so restore the input focus explicitly.
+    if (restoreFocusAfterBlurRef.current && inputRef.current) {
+      restoreFocusAfterBlurRef.current = false;
+      inputRef.current.focus();
+    }
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
+  }, [trimmedTokenValue]);
+
+  useEffect(() => {
+    if (shouldReopenDropdownOnFocus && inputRef.current === document.activeElement) {
+      consumeReopenDropdownOnQueryClear();
+      setIsOpen(true);
+    }
+  }, [shouldReopenDropdownOnFocus, consumeReopenDropdownOnQueryClear]);
 
   // When token value changes, reset the input value
   const [prevValue, setPrevValue] = useState(inputValue);
@@ -277,6 +449,11 @@ function SearchQueryBuilderInputInternal({
     setPrevValue(trimmedTokenValue);
     setInputValue(trimmedTokenValue);
   }
+
+  // Update the ref when inputValue changes for ask seer
+  useEffect(() => {
+    currentInputValueRef.current = inputValue;
+  }, [inputValue, currentInputValueRef]);
 
   const onKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -350,19 +527,69 @@ function SearchQueryBuilderInputInternal({
         .replace('\n', '')
         .trim();
 
+      const comparisonShortcut = getNumericComparisonFilterShortcut({
+        value: clipboardText,
+        cursorPosition: clipboardText.length,
+        getSuggestedFilterKey,
+        getFieldDefinition,
+        filterKeys,
+      });
+
+      if (enableNumberOperatorConversion && comparisonShortcut) {
+        dispatch({
+          type: 'UPDATE_FREE_TEXT_ON_COLON',
+          tokens: [token],
+          text: comparisonShortcut.text,
+          focusOverride: calculateNextFocusForFilter(
+            state,
+            comparisonShortcut.fieldDefinition
+          ),
+          shouldCommitQuery: false,
+        });
+        resetInputValue();
+        return;
+      }
+
       dispatch({
-        type: 'REPLACE_TOKENS_WITH_TEXT',
+        type: 'REPLACE_TOKENS_WITH_TEXT_ON_PASTE',
         tokens: [token],
         text: clipboardText,
       });
       resetInputValue();
     },
-    [dispatch, resetInputValue, token]
+    [
+      dispatch,
+      enableNumberOperatorConversion,
+      filterKeys,
+      getFieldDefinition,
+      getSuggestedFilterKey,
+      resetInputValue,
+      state,
+      token,
+    ]
   );
 
   const onClick = useCallback(() => {
     updateSelectionIndex();
   }, [updateSelectionIndex]);
+
+  const renderItem = useCallback(
+    (keyItem: FilterKeyItem) =>
+      itemIsSection(keyItem) ? (
+        <Section title={keyItem.label} key={keyItem.key}>
+          {keyItem.options.map(child => (
+            <Item {...child} key={child.key}>
+              {child.label}
+            </Item>
+          ))}
+        </Section>
+      ) : (
+        <Item {...keyItem} key={keyItem.key}>
+          {keyItem.label}
+        </Item>
+      ),
+    []
+  );
 
   return (
     <Fragment>
@@ -374,9 +601,10 @@ function SearchQueryBuilderInputInternal({
         isOpen={isOpen}
       />
       <SearchQueryBuilderCombobox
-        customMenu={customMenu}
+        customMenu={effectiveCustomMenu}
         ref={inputRef}
         items={items}
+        isLoading={isLoadingFilterKeys}
         placeholder={query === '' ? placeholder : undefined}
         onOptionSelected={option => {
           if (option.type === 'recent-query') {
@@ -385,26 +613,65 @@ function SearchQueryBuilderInputInternal({
               query: option.value,
               focusOverride: {itemKey: 'end'},
             });
-            handleSearch(option.value);
+            return;
+          }
+
+          if (option.type === 'convert-humanized') {
+            // Replace only the focused free-text token with the converted ESQ,
+            // leaving any other filters/tokens in the query intact.
+            dispatch({
+              type: 'UPDATE_FREE_TEXT_ON_SELECT',
+              tokens: [token],
+              text: option.value,
+              shouldCommitQuery: true,
+              focusOverride: calculateNextFocusForInsertedToken(item),
+            });
+            resetInputValue();
+            return;
+          }
+
+          if (option.type === 'logic-filter') {
+            dispatch({
+              type: 'UPDATE_FREE_TEXT_ON_SELECT',
+              tokens: [token],
+              text: option.value,
+              shouldCommitQuery: true,
+              focusOverride: calculateNextFocusForInsertedToken(item),
+            });
+            resetInputValue();
             return;
           }
 
           if (option.type === 'raw-search') {
-            dispatch({type: 'UPDATE_FREE_TEXT', tokens: [token], text: option.value});
+            dispatch({
+              type: 'UPDATE_FREE_TEXT_ON_SELECT',
+              tokens: [token],
+              text: option.value,
+              shouldCommitQuery: true,
+            });
             resetInputValue();
-
-            // Because the query does not change until a subsequent render,
-            // we need to do the replacement that is does in the reducer here
-            handleSearch(replaceTokensWithPadding(query, [token], option.value));
             return;
           }
 
           if (option.type === 'filter-value' && option.textValue) {
             dispatch({
-              type: 'UPDATE_FREE_TEXT',
+              type: 'UPDATE_FREE_TEXT_ON_SELECT',
               tokens: [token],
               text: replaceFocusedWord(inputValue, selectionIndex, option.textValue),
               focusOverride: calculateNextFocusForInsertedToken(item),
+              shouldCommitQuery: true,
+            });
+            resetInputValue();
+            return;
+          }
+
+          if (option.type === 'raw-search-filter-is-value' && option.textValue) {
+            dispatch({
+              type: 'UPDATE_FREE_TEXT_ON_SELECT',
+              tokens: [token],
+              text: option.textValue,
+              focusOverride: calculateNextFocusForInsertedToken(item),
+              shouldCommitQuery: true,
             });
             resetInputValue();
             return;
@@ -413,7 +680,7 @@ function SearchQueryBuilderInputInternal({
           const value = option.value;
 
           dispatch({
-            type: 'UPDATE_FREE_TEXT',
+            type: 'UPDATE_FREE_TEXT_ON_SELECT',
             tokens: [token],
             text: replaceFocusedWordWithFilter(
               inputValue,
@@ -421,10 +688,13 @@ function SearchQueryBuilderInputInternal({
               value,
               getFieldDefinition
             ),
-            focusOverride: calculateNextFocusForFilter(state),
+            focusOverride: calculateNextFocusForFilter(state, getFieldDefinition(value)),
+            shouldCommitQuery: false,
           });
           resetInputValue();
-          const selectedKey = filterKeys[value];
+          const selectedKey = Object.hasOwn(filterKeys, value)
+            ? filterKeys[value]
+            : undefined;
           trackAnalytics('search.key_autocompleted', {
             organization,
             search_type: recentSearchTypeToLabel(recentSearches),
@@ -437,37 +707,67 @@ function SearchQueryBuilderInputInternal({
             new_experience: true,
           });
         }}
-        onCustomValueBlurred={value => {
+        onCustomValueBlurred={(value, event) => {
+          const focusOverride = calculateNextFocusForCommittedCustomValue({
+            currentFocusedKey: item.key.toString(),
+            value,
+          });
+          if (event) {
+            restoreFocusAfterBlurRef.current = Boolean(
+              replaceRawSearchKeys?.length &&
+              !focusOverride &&
+              !event.relatedTarget &&
+              value.trim() !== trimmedTokenValue
+            );
+          }
           dispatch({
-            type: 'UPDATE_FREE_TEXT',
+            type: 'UPDATE_FREE_TEXT_ON_BLUR',
             tokens: [token],
             text: value,
-            focusOverride: calculateNextFocusForCommittedCustomValue({
-              currentFocusedKey: item.key.toString(),
-              value,
-            }),
+            focusOverride,
+            shouldCommitQuery: false,
           });
           resetInputValue();
         }}
         onCustomValueCommitted={value => {
+          if (
+            defaultToAskSeerOnFreeTextSearch &&
+            value.trim().split(/\s+/).length >= 2 &&
+            !hasFilter
+          ) {
+            setAutoSubmitFromCurrentQuery(true);
+            setAutoSubmitSeer(true);
+            setDisplayAskSeer(true);
+            return;
+          }
+
+          // if we haven't changed anything, just search
+          if (value.trim() === trimmedTokenValue) {
+            handleSearch(query);
+            return;
+          }
+
+          // Otherwise, commit the query (which will trigger a search)
           dispatch({
-            type: 'UPDATE_FREE_TEXT',
+            type: 'UPDATE_FREE_TEXT_ON_COMMIT',
             tokens: [token],
             text: value,
             focusOverride: calculateNextFocusForCommittedCustomValue({
               currentFocusedKey: item.key.toString(),
               value,
             }),
+            shouldCommitQuery: true,
           });
           resetInputValue();
-
-          // Because the query does not change until a subsequent render,
-          // we need to do the replacement that is does in the reducer here
-          handleSearch(replaceTokensWithPadding(query, [token], value));
         }}
         onExit={() => {
           if (inputValue !== token.value.trim()) {
-            dispatch({type: 'UPDATE_FREE_TEXT', tokens: [token], text: inputValue});
+            dispatch({
+              type: 'UPDATE_FREE_TEXT_ON_EXIT',
+              tokens: [token],
+              text: inputValue,
+              shouldCommitQuery: false,
+            });
             resetInputValue();
           }
         }}
@@ -477,42 +777,125 @@ function SearchQueryBuilderInputInternal({
         onInputChange={e => {
           // Parse text to see if this keystroke would have created any tokens.
           // Add a trailing quote in case the user wants to wrap with quotes.
-          const parsedText = parseSearch(e.target.value + '"');
+          const rawValue = e.target.value;
+          const parsedText = parseSearch(rawValue + '"');
 
-          if (
-            parsedText?.some(
+          const parenIndex =
+            parsedText?.findIndex(
               textToken =>
                 textToken.type === Token.L_PAREN || textToken.type === Token.R_PAREN
-            )
-          ) {
+            ) ?? -1;
+
+          if (parenIndex > -1) {
+            // There's a chance they're trying to type a function.
+            // If so we should autocomplete it as a function.
+            const paren = parsedText![parenIndex]!;
+            if (paren.type === Token.L_PAREN) {
+              const maybeSpaces = parsedText![parenIndex - 1];
+              const maybeFunction = parsedText![parenIndex - 2];
+              if (
+                maybeSpaces?.type === Token.SPACES &&
+                maybeSpaces.value === '' &&
+                maybeFunction?.type === Token.FREE_TEXT &&
+                getFieldDefinition(maybeFunction.value)?.kind === FieldKind.FUNCTION
+              ) {
+                dispatch({
+                  type: 'UPDATE_FREE_TEXT_ON_FUNCTION',
+                  tokens: [token],
+                  text: replaceFocusedWordWithFilter(
+                    inputValue,
+                    selectionIndex,
+                    filterValue,
+                    getFieldDefinition
+                  ),
+                  focusOverride: calculateNextFocusForFilter(
+                    state,
+                    getFieldDefinition(filterValue)
+                  ),
+                  shouldCommitQuery: false,
+                });
+                resetInputValue();
+                return;
+              }
+            }
+
+            // It's not a function so treat it as just a parenthesis
             dispatch({
-              type: 'UPDATE_FREE_TEXT',
+              type: 'UPDATE_FREE_TEXT_ON_PARENTHESIS',
               tokens: [token],
               text: e.target.value,
               focusOverride: calculateNextFocusForInsertedToken(item),
+              shouldCommitQuery: false,
             });
             resetInputValue();
             return;
           }
 
-          if (
-            parsedText?.some(
-              textToken =>
-                textToken.type === Token.FILTER && textToken.key.text === filterValue
-            )
-          ) {
-            const filterKey = filterValue;
+          const cursorPosition = e.target.selectionStart ?? rawValue.length;
+          const comparisonShortcut = getNumericComparisonFilterShortcut({
+            value: rawValue,
+            cursorPosition,
+            getSuggestedFilterKey,
+            getFieldDefinition,
+            filterKeys,
+          });
+
+          if (enableNumberOperatorConversion && comparisonShortcut) {
+            const {fieldDefinition, filterKey, text} = comparisonShortcut;
             const key = filterKeys[filterKey];
             dispatch({
-              type: 'UPDATE_FREE_TEXT',
+              type: 'UPDATE_FREE_TEXT_ON_COLON',
+              tokens: [token],
+              text,
+              focusOverride: calculateNextFocusForFilter(state, fieldDefinition),
+              shouldCommitQuery: false,
+            });
+            resetInputValue();
+            trackAnalytics('search.key_manually_typed', {
+              organization,
+              search_type: recentSearchTypeToLabel(recentSearches),
+              search_source: searchSource,
+              item_name: filterKey,
+              item_kind: key?.kind ?? FieldKind.FIELD,
+              item_value_type: fieldDefinition.valueType ?? FieldValueType.STRING,
+              new_experience: true,
+            });
+            return;
+          }
+
+          const typedFilter = parsedText?.find(
+            (textToken): textToken is TokenResult<Token.FILTER> =>
+              textToken.type === Token.FILTER &&
+              `${textToken.negated ? '!' : ''}${textToken.key.text}` === filterValue
+          );
+
+          if (typedFilter) {
+            // The key text leaves out the `!`, so `!key:` gets the same field
+            // definition as `key:`
+            const filterKey = resolveFilterKey({
+              key: typedFilter.key.text,
+              filterKeys,
+              getSuggestedFilterKey,
+              loadedItems: sortedFilteredItems,
+            });
+            const key = Object.hasOwn(filterKeys, filterKey)
+              ? filterKeys[filterKey]
+              : undefined;
+            dispatch({
+              type: 'UPDATE_FREE_TEXT_ON_COLON',
               tokens: [token],
               text: replaceFocusedWordWithFilter(
                 inputValue,
                 selectionIndex,
                 filterKey,
-                getFieldDefinition
+                getFieldDefinition,
+                typedFilter.negated
               ),
-              focusOverride: calculateNextFocusForFilter(state),
+              focusOverride: calculateNextFocusForFilter(
+                state,
+                getFieldDefinition(filterKey)
+              ),
+              shouldCommitQuery: false,
             });
             resetInputValue();
             trackAnalytics('search.key_manually_typed', {
@@ -534,6 +917,13 @@ function SearchQueryBuilderInputInternal({
         onKeyDown={onKeyDown}
         onKeyDownCapture={onKeyDownCapture}
         onOpenChange={setIsOpen}
+        onSearchQueryClear={() => setInputValue('')}
+        openOnFocus={shouldReopenDropdownOnFocus}
+        onFocus={() => {
+          if (shouldReopenDropdownOnFocus) {
+            consumeReopenDropdownOnQueryClear();
+          }
+        }}
         tabIndex={item.key === state.selectionManager.focusedKey ? 0 : -1}
         maxOptions={maxOptions}
         onPaste={onPaste}
@@ -549,21 +939,12 @@ function SearchQueryBuilderInputInternal({
           state.collection.getLastKey() === item.key ? 'query-builder-input' : undefined
         }
       >
-        {keyItem =>
-          itemIsSection(keyItem) ? (
-            <Section title={keyItem.label} key={keyItem.key}>
-              {keyItem.options.map(child => (
-                <Item {...child} key={child.key}>
-                  {child.label}
-                </Item>
-              ))}
-            </Section>
-          ) : (
-            <Item {...keyItem} key={keyItem.key}>
-              {keyItem.label}
-            </Item>
-          )
-        }
+        {/* `useComboBoxState` inside the combo box component eagerly iterates
+        `children`, which can be very slow if there are many items. If the combo
+        box is not even open, do not pass any `children`. This prevents the
+        combo box from iterating anything while it's closed, which improves
+        render performance when the combo box is closed. */}
+        {isOpen ? renderItem : null}
       </SearchQueryBuilderCombobox>
     </Fragment>
   );
@@ -585,12 +966,20 @@ export function SearchQueryBuilderFreeText({
 
   const isInvalid = Boolean(token.invalid);
 
+  // The empty slot before a leading filter takes no room until it has focus, so
+  // the first row of a wrapped query starts where the later rows do.
+  const isEmptyLeadingSlot =
+    state.collection.getFirstKey() === item.key &&
+    state.collection.getLastKey() !== item.key &&
+    token.value.trim() === '';
+
   return (
     <Row
       {...mergeProps(rowProps, shiftFocusProps)}
       ref={ref}
       tabIndex={-1}
       aria-invalid={isInvalid}
+      data-empty-leading-slot={isEmptyLeadingSlot ? 'true' : undefined}
     >
       <GridCell {...gridCellProps} onClick={e => e.stopPropagation()}>
         <SearchQueryBuilderInputInternal
@@ -615,9 +1004,15 @@ const Row = styled('div')`
     flex-grow: 1;
   }
 
+  &[data-empty-leading-slot='true']:not(:focus-within) {
+    width: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+
   &[aria-invalid='true'] {
     input {
-      color: ${p => p.theme.red400};
+      color: ${p => p.theme.colors.red500};
     }
   }
 
@@ -625,17 +1020,11 @@ const Row = styled('div')`
     [data-hidden-text='true']::before {
       content: '';
       position: absolute;
-      left: ${space(0.5)};
-      right: ${space(0.5)};
+      left: ${p => p.theme.space.xs};
+      right: ${p => p.theme.space.xs};
       top: 0;
       bottom: 0;
-      background-color: ${p => p.theme.gray100};
-    }
-  }
-
-  input {
-    &::selection {
-      background-color: ${p => p.theme.gray100};
+      background-color: ${p => p.theme.colors.gray100};
     }
   }
 `;
@@ -648,7 +1037,7 @@ const GridCell = styled('div')`
   width: 100%;
 
   input {
-    padding: 0 ${space(0.5)};
+    padding: 0 ${p => p.theme.space.xs};
     min-width: 9px;
     width: 100%;
   }
@@ -664,7 +1053,7 @@ const PositionedTooltip = styled(InvalidTokenTooltip)`
 const InvisibleText = styled('div')`
   position: relative;
   color: transparent;
-  padding: 0 ${space(0.5)};
+  padding: 0 ${p => p.theme.space.xs};
   min-width: 9px;
   height: 100%;
 `;

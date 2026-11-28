@@ -5,23 +5,39 @@ from collections.abc import Callable, Iterator
 from typing import Any, Protocol, TypedDict, TypeVar
 
 from django.http.request import HttpHeaders
+from django.utils.crypto import constant_time_compare
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
 from sentry.flags.models import (
     ACTION_MAP,
     CREATED_BY_TYPE_MAP,
+    PROVIDER_MAP,
     FlagAuditLogModel,
     FlagWebHookSigningSecretModel,
 )
 from sentry.silo.base import SiloLimit
+from sentry.timeseries_annotations.producers.feature_flag_change import (
+    record_feature_flag_change_as_annotation,
+)
+from sentry.utils.safe import get_path
 
 
 def write(rows: list["FlagAuditLogRow"]) -> None:
+    """Persist FlagAuditLog rows, then best-effort fan out timeseries annotations.
+
+    Annotation failures must never fail the FlagLog write (inbound-filter pattern).
+    """
+    if not rows:
+        return
+
     try:
-        FlagAuditLogModel.objects.bulk_create(FlagAuditLogModel(**row) for row in rows)
+        created = FlagAuditLogModel.objects.bulk_create([FlagAuditLogModel(**row) for row in rows])
     except SiloLimit.AvailabilityError:
-        pass
+        return
+
+    for flag_log in created:
+        record_feature_flag_change_as_annotation(flag_log)
 
 
 """Provider definitions.
@@ -38,7 +54,7 @@ T = TypeVar("T", contravariant=True)
 
 
 class FlagAuditLogRow(TypedDict):
-    """A complete flag audit log row instance."""
+    """A complete flag audit log row instance. Corresponds to the FlagAuditLogModel."""
 
     action: int
     created_at: datetime.datetime
@@ -46,6 +62,7 @@ class FlagAuditLogRow(TypedDict):
     created_by_type: int | None
     flag: str
     organization_id: int
+    provider: int  # This is only nullable in the model for backwards compatibility.
     tags: dict[str, Any]
 
 
@@ -54,7 +71,9 @@ class ProviderProtocol(Protocol[T]):
     provider_name: str
     signature: str | None
 
-    def __init__(self, organization_id: int, signature: str | None) -> None: ...
+    def __init__(
+        self, organization_id: int, signature: str | None, request_timestamp: str | None
+    ) -> None: ...
     def handle(self, message: T) -> list[FlagAuditLogRow]: ...
     def validate(self, message_bytes: bytes) -> bool: ...
 
@@ -62,7 +81,7 @@ class ProviderProtocol(Protocol[T]):
 class DeserializationError(Exception):
     """The request body could not be deserialized."""
 
-    def __init__(self, errors):
+    def __init__(self, errors: Any) -> None:
         self.errors = errors
 
 
@@ -93,8 +112,12 @@ class LaunchDarklyItemSerializer(serializers.Serializer):
     accesses = serializers.ListField(required=True)
     date = serializers.IntegerField(required=True)
     member = serializers.DictField(required=False, allow_null=True)
-    name = serializers.CharField(max_length=100, required=True)
+    name = serializers.CharField(max_length=256, required=True)
     description = serializers.CharField(allow_blank=True, required=True)
+    # Additive only — accept so LD payloads with these keys (including null) are not dropped.
+    comment = serializers.CharField(allow_blank=True, required=False, allow_null=True)
+    currentVersion = serializers.DictField(required=False, allow_null=True)
+    previousVersion = serializers.DictField(required=False, allow_null=True)
 
 
 SUPPORTED_LAUNCHDARKLY_ACTIONS = {
@@ -121,7 +144,9 @@ SUPPORTED_LAUNCHDARKLY_ACTIONS = {
 class LaunchDarklyProvider:
     provider_name = "launchdarkly"
 
-    def __init__(self, organization_id: int, signature: str | None) -> None:
+    def __init__(
+        self, organization_id: int, signature: str | None, _request_timestamp: str | None = None
+    ) -> None:
         self.organization_id = organization_id
         self.signature = signature
 
@@ -141,6 +166,23 @@ class LaunchDarklyProvider:
         else:
             created_by = None
 
+        # Keep FlagLog tags close to prior behavior: changelog `description` plus
+        # simple additive copies. Resource parsing / version-derived annotation
+        # enrichment lives in the timeseries annotation producer.
+        tags: dict[str, Any] = {"description": result["description"]}
+        tags["change_type"] = access["action"]
+        if resource := (access.get("resource") or "").strip():
+            tags["resource"] = resource
+        current = result.get("currentVersion") or {}
+        previous = result.get("previousVersion") or {}
+        if flag_description := current.get("description") or previous.get("description"):
+            tags["flag_description"] = flag_description
+        # Opaque validated blob for the producer (kind / targeting / etc.).
+        if current:
+            tags["current_version"] = current
+        if comment := (result.get("comment") or "").strip():
+            tags["comment"] = comment
+
         return [
             {
                 "action": _handle_launchdarkly_actions(access["action"]),
@@ -151,7 +193,8 @@ class LaunchDarklyProvider:
                 "created_by_type": CREATED_BY_TYPE_MAP["email"] if created_by else None,
                 "flag": result["name"],
                 "organization_id": self.organization_id,
-                "tags": {"description": result["description"]},
+                "provider": PROVIDER_MAP["launchdarkly"],
+                "tags": tags,
             }
         ]
 
@@ -193,7 +236,15 @@ class GenericItemSerializer(serializers.Serializer):
     change_id = serializers.IntegerField(required=True)
     created_at = serializers.DateTimeField(required=True)
     created_by = GenericItemCreatedBySerializer(required=True)
-    flag = serializers.CharField(required=True, max_length=100)
+    flag = serializers.CharField(required=True, max_length=256)
+    # Additive optional fields — accept so payloads with these keys (incl. null) are not dropped.
+    description = serializers.CharField(allow_blank=True, required=False, allow_null=True)
+    flag_description = serializers.CharField(allow_blank=True, required=False, allow_null=True)
+    tags = serializers.DictField(
+        child=serializers.CharField(allow_blank=True),
+        required=False,
+        allow_null=True,
+    )
 
 
 class GenericMetaSerializer(serializers.Serializer):
@@ -208,7 +259,9 @@ class GenericRequestSerializer(serializers.Serializer):
 class GenericProvider:
     provider_name = "generic"
 
-    def __init__(self, organization_id: int, signature: str | None) -> None:
+    def __init__(
+        self, organization_id: int, signature: str | None, _request_timestamp: str | None = None
+    ) -> None:
         self.organization_id = organization_id
         self.signature = signature
 
@@ -222,6 +275,12 @@ class GenericProvider:
         for item in serializer.validated_data["data"]:
             if item["change_id"] not in seen:
                 seen.add(item["change_id"])
+                # Simple additive copies onto FlagLog tags (no annotation helpers).
+                tags: dict[str, Any] = dict(item.get("tags") or {})
+                if description := (item.get("description") or "").strip():
+                    tags["description"] = description
+                if flag_description := (item.get("flag_description") or "").strip():
+                    tags["flag_description"] = flag_description
                 result.append(
                     {
                         "action": ACTION_MAP[item["action"]],
@@ -230,7 +289,8 @@ class GenericProvider:
                         "created_by_type": CREATED_BY_TYPE_MAP[item["created_by"]["type"]],
                         "flag": item["flag"],
                         "organization_id": self.organization_id,
-                        "tags": {},
+                        "provider": PROVIDER_MAP["generic"],
+                        "tags": tags,
                     }
                 )
 
@@ -266,7 +326,7 @@ SUPPORTED_UNLEASH_ACTIONS = {
 
 class UnleashItemSerializer(serializers.Serializer):
     # Technically featureName is not required by Unleash, but for all the actions we care about, it should exist.
-    featureName = serializers.CharField(max_length=100, required=True)
+    featureName = serializers.CharField(max_length=256, required=True)
     createdAt = serializers.DateTimeField(
         required=True,
         input_formats=["iso-8601"],
@@ -281,6 +341,10 @@ class UnleashItemSerializer(serializers.Serializer):
     )
     project = serializers.CharField(required=False, allow_null=True)
     environment = serializers.CharField(required=False, allow_null=True)
+    # Official Unleash events put purpose text on data.description; top-level is rare.
+    # `data` shadows Serializer.data — same ignore as GenericRequestSerializer.
+    data = serializers.DictField(required=False, allow_null=True)  # type: ignore[assignment]
+    description = serializers.CharField(allow_blank=True, required=False, allow_null=True)
 
 
 def _get_user(validated_event: dict[str, Any]) -> tuple[str, int]:
@@ -292,15 +356,17 @@ def _get_user(validated_event: dict[str, Any]) -> tuple[str, int]:
     except ValidationError:
         pass
 
-    if "createdByUserId" in validated_event:
-        return validated_event["createdByUserId"], CREATED_BY_TYPE_MAP["id"]
+    if validated_event.get("createdByUserId") is not None:
+        return str(validated_event["createdByUserId"]), CREATED_BY_TYPE_MAP["id"]
     return created_by, CREATED_BY_TYPE_MAP["name"]
 
 
 class UnleashProvider:
     provider_name = "unleash"
 
-    def __init__(self, organization_id: int, signature: str | None) -> None:
+    def __init__(
+        self, organization_id: int, signature: str | None, _request_timestamp: str | None = None
+    ) -> None:
         self.organization_id = organization_id
         self.signature = signature
 
@@ -325,6 +391,12 @@ class UnleashProvider:
         if result.get("environment"):
             tags["environment"] = result.get("environment")
 
+        # Purpose text: prefer top-level description, else Unleash data.description.
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        flag_description = (result.get("description") or data.get("description") or "").strip()
+        if flag_description:
+            tags["flag_description"] = flag_description
+
         return [
             {
                 "action": _handle_unleash_actions(action),
@@ -333,6 +405,7 @@ class UnleashProvider:
                 "created_by_type": created_by_type,
                 "flag": result["featureName"],
                 "organization_id": self.organization_id,
+                "provider": PROVIDER_MAP["unleash"],
                 "tags": tags,
             }
         ]
@@ -355,6 +428,126 @@ def _handle_unleash_actions(action: str) -> int:
         return ACTION_MAP["updated"]
 
 
+"""Statsig provider."""
+
+SUPPORTED_STATSIG_EVENTS = {"statsig::config_change"}
+
+# Case-insensitive set. Config_change is subclassed by the type of Statsig
+# feature. There's "Gate", "Experiment", and more. Feature gates are boolean
+# release flags, but all other types are unstructured JSON. To reduce noise,
+# Gate is the only type we audit for now.
+SUPPORTED_STATSIG_TYPES = {
+    "gate",
+}
+
+
+class StatsigEventSerializer(serializers.Serializer):
+    eventName = serializers.CharField(required=True)
+    timestamp = serializers.CharField(required=True)
+    metadata = serializers.DictField(required=True)
+    user = serializers.DictField(required=False, allow_null=True)
+    userID = serializers.CharField(required=False, allow_blank=True)
+
+
+class StatsigItemSerializer(serializers.Serializer):
+    data = serializers.ListField(child=StatsigEventSerializer(), required=True)  # type: ignore[assignment]
+
+
+class StatsigProvider:
+    provider_name = "statsig"
+    version = "v0"
+
+    def __init__(
+        self,
+        organization_id: int,
+        signature: str | None,
+        request_timestamp: str | None,
+    ) -> None:
+        self.organization_id = organization_id
+        self.signature = signature
+        self.request_timestamp = request_timestamp
+
+        # Strip the signature's version prefix. For example, signature format for v0 is "v0+{hash}"
+        prefix_len = len(self.version) + 1
+        if signature and len(signature) > prefix_len:
+            self.signature = signature[prefix_len:]
+
+    def handle(self, message: dict[str, Any]) -> list[FlagAuditLogRow]:
+        serializer = StatsigItemSerializer(data=message)
+        if not serializer.is_valid():
+            raise DeserializationError(serializer.errors)
+
+        events = serializer.validated_data["data"]
+        audit_logs = []
+        for event in events:
+            event_name = event["eventName"]
+
+            if event_name not in SUPPORTED_STATSIG_EVENTS:
+                continue
+
+            metadata = event.get("metadata") or {}
+            flag = metadata.get("name")
+            statsig_type = metadata.get("type")
+            action = (metadata.get("action") or "").lower()
+
+            if (
+                not flag
+                or not statsig_type
+                or statsig_type.lower() not in SUPPORTED_STATSIG_TYPES
+                or action not in ACTION_MAP
+            ):
+                continue
+
+            action = ACTION_MAP[action]
+
+            # Prioritize email > id > name for created_by.
+            if created_by := get_path(event, "user", "email"):
+                created_by_type = CREATED_BY_TYPE_MAP["email"]
+            elif created_by := event.get("userID") or get_path(event, "user", "userID"):
+                created_by_type = CREATED_BY_TYPE_MAP["id"]
+            elif created_by := get_path(event, "user", "name"):
+                created_by_type = CREATED_BY_TYPE_MAP["name"]
+            else:
+                created_by, created_by_type = None, None
+
+            created_at_ms = float(event["timestamp"])
+            created_at = datetime.datetime.fromtimestamp(created_at_ms / 1000.0, datetime.UTC)
+
+            tags = {}
+            if projectName := metadata.get("projectName"):
+                tags["projectName"] = projectName
+            if projectID := metadata.get("projectID"):
+                tags["projectID"] = projectID
+            if environments := metadata.get("environments"):
+                tags["environments"] = environments
+
+            audit_logs.append(
+                FlagAuditLogRow(
+                    action=action,
+                    created_at=created_at,
+                    created_by=created_by,
+                    created_by_type=created_by_type,
+                    flag=flag,
+                    organization_id=self.organization_id,
+                    provider=PROVIDER_MAP["statsig"],
+                    tags=tags,
+                )
+            )
+
+        return audit_logs
+
+    def validate(self, message_bytes: bytes) -> bool:
+        if self.request_timestamp is None:
+            return False
+
+        signature_basestring = f"{self.version}:{self.request_timestamp}:".encode() + message_bytes
+
+        validator = PayloadSignatureValidator(
+            self.organization_id, self.provider_name, signature_basestring, self.signature
+        )
+        return validator.validate()
+
+
 """Flagpole provider."""
 
 
@@ -365,7 +558,7 @@ class FlagAuditLogItem(TypedDict):
     flag: str
     created_at: datetime.datetime
     created_by: str
-    tags: dict[str, str]
+    tags: dict[str, Any]
 
 
 def handle_flag_pole_event_internal(items: list[FlagAuditLogItem], organization_id: int) -> None:
@@ -378,6 +571,7 @@ def handle_flag_pole_event_internal(items: list[FlagAuditLogItem], organization_
                 "created_by_type": CREATED_BY_TYPE_MAP["name"],
                 "flag": item["flag"],
                 "organization_id": organization_id,
+                "provider": PROVIDER_MAP["flagpole"],
                 "tags": item["tags"],
             }
             for item in items
@@ -389,10 +583,11 @@ def handle_flag_pole_event_internal(items: list[FlagAuditLogItem], organization_
 
 
 class AuthTokenValidator:
-    """Abstract payload validator.
+    """Abstract validator for injecting dependencies in tests. Use this when a
+    provider does not support signing.
 
-    Similar to the SecretValidator class below, except we do not need
-    to validate the authorization string.
+    Similar to the PayloadSignatureValidator class below, except we do not
+    validate the authorization string with the payload.
     """
 
     def __init__(
@@ -412,14 +607,14 @@ class AuthTokenValidator:
             return False
 
         for secret in self.secret_finder(self.organization_id, self.provider):
-            if secret == self.signature:
+            if constant_time_compare(secret, self.signature):
                 return True
 
         return False
 
 
 class PayloadSignatureValidator:
-    """Abstract payload validator.
+    """Abstract payload validator. Uses HMAC-SHA256 by default.
 
     Allows us to inject dependencies for differing use cases. Specifically
     the test suite.
@@ -429,14 +624,14 @@ class PayloadSignatureValidator:
         self,
         organization_id: int,
         provider: str,
-        request_body: bytes,
+        message: bytes,
         signature: str | None,
         secret_finder: Callable[[int, str], Iterator[str]] | None = None,
         secret_validator: Callable[[str, bytes], str] | None = None,
     ) -> None:
         self.organization_id = organization_id
         self.provider = provider
-        self.request_body = request_body
+        self.message = message
         self.signature = signature
         self.secret_finder = secret_finder or _query_signing_secrets
         self.secret_validator = secret_validator or hmac_sha256_hex_digest
@@ -446,7 +641,7 @@ class PayloadSignatureValidator:
             return False
 
         for secret in self.secret_finder(self.organization_id, self.provider):
-            if self.secret_validator(secret, self.request_body) == self.signature:
+            if constant_time_compare(self.secret_validator(secret, self.message), self.signature):
                 return True
         return False
 
@@ -459,5 +654,5 @@ def _query_signing_secrets(organization_id: int, provider: str) -> Iterator[str]
         yield model.secret
 
 
-def hmac_sha256_hex_digest(key: str, message: bytes):
+def hmac_sha256_hex_digest(key: str, message: bytes) -> str:
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()

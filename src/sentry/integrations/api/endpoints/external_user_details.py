@@ -10,48 +10,58 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.organization import OrganizationEndpoint
 from sentry.api.serializers import serialize
+from sentry.api.utils import to_valid_int_id
 from sentry.apidocs.constants import RESPONSE_BAD_REQUEST, RESPONSE_FORBIDDEN, RESPONSE_NO_CONTENT
 from sentry.apidocs.examples.integration_examples import IntegrationExamples
 from sentry.apidocs.parameters import GlobalParams, OrganizationParams
+from sentry.apidocs.response_types import ValidationErrorResponse, as_validation_errors
 from sentry.integrations.api.bases.external_actor import (
     ExternalActorEndpointMixin,
+    ExternalUserPermission,
     ExternalUserSerializer,
 )
-from sentry.integrations.api.serializers.models.external_actor import ExternalActorSerializer
+from sentry.integrations.api.serializers.models.external_actor import (
+    ExternalActorResponse,
+    ExternalActorSerializer,
+)
 from sentry.integrations.models.external_actor import ExternalActor
 from sentry.models.organization import Organization
 
 logger = logging.getLogger(__name__)
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Integrations"])
 class ExternalUserDetailsEndpoint(OrganizationEndpoint, ExternalActorEndpointMixin):
+    owner = ApiOwner.INTEGRATION_PLATFORM
+    permission_classes = (ExternalUserPermission,)
     publish_status = {
         "DELETE": ApiPublishStatus.PUBLIC,
         "PUT": ApiPublishStatus.PUBLIC,
     }
-    owner = ApiOwner.ENTERPRISE
+    idempotent_methods = frozenset({"PUT"})
 
     def convert_args(
         self,
         request: Request,
         organization_id_or_slug: int | str,
-        external_user_id: int,
+        external_user_id: str,
         *args: Any,
         **kwargs: Any,
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         args, kwargs = super().convert_args(request, organization_id_or_slug, *args, **kwargs)
         kwargs["external_user"] = self.get_external_actor_or_404(
-            external_user_id, kwargs["organization"]
+            to_valid_int_id("external_user_id", external_user_id, raise_404=True),
+            kwargs["organization"],
         )
         return args, kwargs
 
     @extend_schema(
-        operation_id="Update an External User",
+        operation_id="updateOrganizationExternalUser",
+        summary="Update an External User",
         parameters=[GlobalParams.ORG_ID_OR_SLUG, OrganizationParams.EXTERNAL_USER_ID],
         request=ExternalUserSerializer,
         responses={
@@ -63,7 +73,7 @@ class ExternalUserDetailsEndpoint(OrganizationEndpoint, ExternalActorEndpointMix
     )
     def put(
         self, request: Request, organization: Organization, external_user: ExternalActor
-    ) -> Response:
+    ) -> Response[ExternalActorResponse] | Response[ValidationErrorResponse]:
         """
         Update a user in an external provider that is currently linked to a Sentry user.
         """
@@ -76,16 +86,20 @@ class ExternalUserDetailsEndpoint(OrganizationEndpoint, ExternalActorEndpointMix
             partial=True,
         )
         if serializer.is_valid():
-            updated_external_user = serializer.save()
+            updated_external_user: ExternalActor = serializer.save()
 
             return Response(
-                serialize(updated_external_user, request.user), status=status.HTTP_200_OK
+                serialize(
+                    updated_external_user, request.user, serializer=ExternalActorSerializer()
+                ),
+                status=status.HTTP_200_OK,
             )
 
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return Response(as_validation_errors(serializer), status=status.HTTP_400_BAD_REQUEST)
 
     @extend_schema(
-        operation_id="Delete an External User",
+        operation_id="deleteOrganizationExternalUser",
+        summary="Delete an External User",
         parameters=[GlobalParams.ORG_ID_OR_SLUG, OrganizationParams.EXTERNAL_USER_ID],
         request=None,
         responses={
@@ -96,7 +110,7 @@ class ExternalUserDetailsEndpoint(OrganizationEndpoint, ExternalActorEndpointMix
     )
     def delete(
         self, request: Request, organization: Organization, external_user: ExternalActor
-    ) -> Response:
+    ) -> Response[None]:
         """
         Delete the link between a user from an external provider and a Sentry user.
         """

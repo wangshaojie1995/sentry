@@ -1,4 +1,7 @@
+from typing import Any
+
 from django.core.exceptions import SuspiciousOperation
+from rest_framework.exceptions import ParseError
 
 
 class InvalidData(Exception):
@@ -14,10 +17,10 @@ class InvalidRequest(Exception):
 
 
 class InvalidOrigin(InvalidRequest):
-    def __init__(self, origin):
+    def __init__(self, origin: str) -> None:
         self.origin = origin
 
-    def __str__(self):
+    def __str__(self) -> str:
         return "Invalid origin: '%s'" % self.origin
 
 
@@ -42,7 +45,7 @@ class PluginIdentityRequired(PluginError):
 
 
 class InvalidIdentity(Exception):
-    def __init__(self, message="", identity=None):
+    def __init__(self, message: str = "", identity: object | None = None) -> None:
         super().__init__(message)
         self.identity = identity
 
@@ -60,7 +63,33 @@ class ApiTokenLimitError(Exception):
 
 
 class InvalidSearchQuery(Exception):
+    extra: dict[str, Any] | None = None
     pass
+
+
+class InvalidFunctionArgumentQuery(InvalidSearchQuery):
+    """A query function rejected one of its arguments.
+
+    Carries the function and the argument as written so API clients can tell which
+    expression to fix without parsing the message, plus an optional `hint` that
+    suggests a fix when one is known.
+    """
+
+    def __init__(
+        self, message: str, *, function: str, argument: str, hint: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.function = function
+        self.argument = argument
+        self.hint = hint
+
+
+class SearchQueryParseError(InvalidSearchQuery):
+    """The search query string failed to parse or validate.
+
+    Lets API clients tell a rejected `query` parameter apart from other invalid
+    query errors without parsing the message.
+    """
 
 
 class IncompatibleMetricsQuery(Exception):
@@ -89,5 +118,18 @@ class HashDiscarded(Exception):
         self.tombstone_id = tombstone_id
 
 
-class InvalidParams(Exception):
+class InvalidParams(ParseError):
+    """Inherits from ParseError so DRF automatically returns a 400 response
+    when this exception is unhandled in a view."""
+
     pass
+
+
+class MissingTTL(Exception):
+    def __init__(self, key: str) -> None:
+        super().__init__(
+            f"Refusing to write {key!r} with no expiry. Every new Redis key sets a TTL, or is "
+            "registered with Infrastructure Engineering as accepted durable data. There is no "
+            "opt-out at the callsite: "
+            "https://develop.sentry.dev/backend/application-domains/redis/"
+        )

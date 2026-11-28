@@ -1,7 +1,5 @@
 ---
-created: '2024-11-08T22:03:16.036167+00:00'
-creator: sentry
-source: tests/sentry/grouping/test_fingerprinting.py
+source: tests/sentry/grouping/test_fingerprinting.py::test_event_hash_variant
 ---
 config:
   rules:
@@ -14,8 +12,8 @@ config:
       - DatabaseUnavailable
     - - module
       - io.sentry.example.*
-    text: type:"DatabaseUnavailable" module:"io.sentry.example.*" -> "{{ type }}{{
-      module }}"
+    text: type:"DatabaseUnavailable" module:"io.sentry.example.*" -> "{{ type }}",
+      "{{ module }}"
   version: 1
 fingerprint:
 - '{{ type }}'
@@ -25,11 +23,17 @@ variants:
   app:
     component:
       contributes: false
-      hint: custom fingerprint takes precedence
+      hint: ignored because custom server fingerprint takes precedence
+    contributes: false
+    hint: ignored because custom server fingerprint takes precedence
+    key: app_exception_message
     type: component
-  custom_fingerprint:
+  custom_server_fingerprint:
+    contributes: true
+    hint: null
+    key: custom_server_fingerprint
     matched_rule: type:"DatabaseUnavailable" module:"io.sentry.example.*" -> "{{ type
-      }}{{ module }}"
+      }}", "{{ module }}"
     type: custom_fingerprint
     values:
     - DatabaseUnavailable
@@ -37,5 +41,8 @@ variants:
   system:
     component:
       contributes: false
-      hint: custom fingerprint takes precedence
+      hint: ignored because custom server fingerprint takes precedence
+    contributes: false
+    hint: ignored because custom server fingerprint takes precedence
+    key: system_exception_message
     type: component

@@ -1,35 +1,38 @@
 import type {ComponentProps} from 'react';
-import {Fragment, useCallback, useState} from 'react';
+import {Fragment, useState} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import Confirm from 'sentry/components/confirm';
-import {Flex} from 'sentry/components/container/flex';
-import {DateTime} from 'sentry/components/dateTime';
-import KeyValueData from 'sentry/components/keyValueData';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {useHotkeys} from '@sentry/scraps/hotkey';
+import {Stack, Grid} from '@sentry/scraps/layout';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+
+import {ImageViewer} from 'sentry/components/events/attachmentViewers/imageViewer';
+import {webmMimeTypes} from 'sentry/components/events/attachmentViewers/previewAttachmentTypes';
+import {VideoViewer} from 'sentry/components/events/attachmentViewers/videoViewer';
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {EventAttachment} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
 import {formatBytesBase2} from 'sentry/utils/bytes/formatBytesBase2';
-import {useHotkeys} from 'sentry/utils/useHotkeys';
-import useOrganization from 'sentry/utils/useOrganization';
+import {defined} from 'sentry/utils/defined';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import ImageVisualization from './imageVisualization';
-import ScreenshotPagination from './screenshotPagination';
-
-export const MAX_SCREENSHOTS_PER_PAGE = 20;
+import {ScreenshotPagination} from './screenshotPagination';
 
 interface ScreenshotModalProps extends ModalRenderProps {
   downloadUrl: string;
+  /**
+   * The target screenshot attachment to show.
+   */
   eventAttachment: EventAttachment;
   projectSlug: Project['slug'];
   /**
-   * Enables pagination of screenshots.
+   * All attachments to enable pagination, will be filtered to image
+   * attachments automatically.
    */
   attachments?: EventAttachment[];
   /**
@@ -40,7 +43,7 @@ interface ScreenshotModalProps extends ModalRenderProps {
   onDownload?: () => void;
 }
 
-export default function ScreenshotModal({
+export function ScreenshotModal({
   eventAttachment,
   attachments = [],
   projectSlug,
@@ -54,39 +57,34 @@ export default function ScreenshotModal({
 }: ScreenshotModalProps) {
   const organization = useOrganization();
 
-  const [currentEventAttachment, setCurrentAttachment] =
-    useState<EventAttachment>(eventAttachment);
+  const screenshots = attachments.filter(({name}) => name.includes('screenshot'));
 
-  const currentAttachmentIndex = attachments.findIndex(
+  const [currentEventAttachment, setCurrentAttachment] = useState(eventAttachment);
+
+  const currentAttachmentIndex = screenshots.findIndex(
     attachment => attachment.id === currentEventAttachment.id
   );
-  const paginateItems = useCallback(
-    (delta: number) => {
-      if (attachments.length) {
-        const newIndex = currentAttachmentIndex + delta;
-        if (newIndex >= 0 && newIndex < attachments.length) {
-          setCurrentAttachment(attachments[newIndex]!);
-        }
+  const paginateItems = (delta: number) => {
+    if (screenshots.length) {
+      const newIndex = currentAttachmentIndex + delta;
+      if (newIndex >= 0 && newIndex < screenshots.length) {
+        setCurrentAttachment(screenshots[newIndex]!);
       }
-    },
-    [attachments, currentAttachmentIndex]
-  );
+    }
+  };
 
-  useHotkeys(
-    [
-      {match: 'right', callback: () => paginateItems(1)},
-      {match: 'left', callback: () => paginateItems(-1)},
-    ],
-    [paginateItems]
-  );
+  useHotkeys([
+    {hotkey: 'ArrowRight', callback: () => paginateItems(1)},
+    {hotkey: 'ArrowLeft', callback: () => paginateItems(-1)},
+  ]);
 
   const {dateCreated, size, mimetype} = currentEventAttachment;
 
   let paginationProps: ComponentProps<typeof ScreenshotPagination> | null = null;
-  if (attachments.length > 1 && defined(currentAttachmentIndex)) {
+  if (screenshots.length > 1 && defined(currentAttachmentIndex)) {
     paginationProps = {
       previousDisabled: currentAttachmentIndex === 0,
-      nextDisabled: currentAttachmentIndex === attachments.length - 1,
+      nextDisabled: currentAttachmentIndex === screenshots.length - 1,
       onPrevious: () => {
         paginateItems(-1);
       },
@@ -95,10 +93,14 @@ export default function ScreenshotModal({
       },
       headerText: tct('[currentScreenshotIndex] of [totalScreenshotCount]', {
         currentScreenshotIndex: currentAttachmentIndex + 1,
-        totalScreenshotCount: attachments.length,
+        totalScreenshotCount: screenshots.length,
       }),
     };
   }
+
+  const AttachmentComponent = webmMimeTypes.includes(currentEventAttachment.mimetype)
+    ? VideoViewer
+    : ImageViewer;
 
   return (
     <Fragment>
@@ -106,16 +108,18 @@ export default function ScreenshotModal({
         <h5>{t('Screenshot')}</h5>
       </Header>
       <Body>
-        <Flex column gap={space(1.5)}>
+        <Stack gap="lg">
           {defined(paginationProps) && <ScreenshotPagination {...paginationProps} />}
-          <StyledImageVisualization
-            attachment={currentEventAttachment}
-            orgSlug={organization.slug}
-            projectSlug={projectSlug}
-            eventId={currentEventAttachment.event_id}
-          />
-          <KeyValueData.Card
-            title={eventAttachment.name}
+          <AttachmentComponentWrapper>
+            <AttachmentComponent
+              attachment={currentEventAttachment}
+              orgSlug={organization.slug}
+              projectSlug={projectSlug}
+              eventId={currentEventAttachment.event_id}
+            />
+          </AttachmentComponentWrapper>
+          <KeyValueTableCard
+            title={currentEventAttachment.name}
             contentItems={[
               {
                 item: {
@@ -136,22 +140,14 @@ export default function ScreenshotModal({
                   value: <DateTime date={dateCreated} />,
                 },
               },
-              {
-                item: {key: 'size', subject: t('Size'), value: formatBytesBase2(size)},
-              },
-              {
-                item: {
-                  key: 'mimetype',
-                  subject: t('MIME Type'),
-                  value: mimetype,
-                },
-              },
+              {item: {key: 'size', subject: t('Size'), value: formatBytesBase2(size)}},
+              {item: {key: 'mimetype', subject: t('MIME Type'), value: mimetype}},
             ]}
           />
-        </Flex>
+        </Stack>
       </Body>
       <Footer>
-        <ButtonBar gap={1}>
+        <Grid flow="column" align="center" gap="md">
           {onDelete && (
             <Confirm
               confirmText={t('Delete')}
@@ -159,28 +155,33 @@ export default function ScreenshotModal({
               priority="danger"
               onConfirm={onDelete}
             >
-              <Button priority="danger">{t('Delete')}</Button>
+              <Button variant="danger">{t('Delete')}</Button>
             </Confirm>
           )}
           <LinkButton onClick={onDownload} href={downloadUrl}>
             {t('Download')}
           </LinkButton>
-        </ButtonBar>
+        </Grid>
       </Footer>
     </Fragment>
   );
 }
 
-const StyledImageVisualization = styled(ImageVisualization)`
-  border-bottom: 0;
-  img {
+const AttachmentComponentWrapper = styled('div')`
+  & > img,
+  & > video {
+    max-width: 100%;
     max-height: calc(100vh - 300px);
+    width: 100%;
+    height: auto;
+    object-fit: contain;
+    border-radius: ${p => p.theme.radius.md};
   }
 `;
 
 export const modalCss = css`
   width: auto;
   height: 100%;
-  max-width: 700px;
+  max-width: min(90vw, 1500px);
   margin-top: 0 !important;
 `;

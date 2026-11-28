@@ -1,39 +1,38 @@
 import * as Sentry from '@sentry/react';
+import type {eventWithTime} from '@sentry/rrweb';
 import memoize from 'lodash/memoize';
-import {type Duration, duration} from 'moment-timezone';
+import {duration, type Duration} from 'moment-timezone';
 
-import {defined} from 'sentry/utils';
-import domId from 'sentry/utils/domId';
-import localStorageWrapper from 'sentry/utils/localStorage';
-import clamp from 'sentry/utils/number/clamp';
-import extractDomNodes from 'sentry/utils/replays/extractDomNodes';
-import hydrateBreadcrumbs, {
-  replayInitBreadcrumb,
-} from 'sentry/utils/replays/hydrateBreadcrumbs';
-import hydrateErrors from 'sentry/utils/replays/hydrateErrors';
-import hydrateFrames from 'sentry/utils/replays/hydrateFrames';
-import {
-  clipEndFrame,
-  recordingEndFrame,
-} from 'sentry/utils/replays/hydrateRRWebRecordingFrames';
-import hydrateSpans from 'sentry/utils/replays/hydrateSpans';
-import {replayTimestamps} from 'sentry/utils/replays/replayDataUtils';
-import replayerStepper from 'sentry/utils/replays/replayerStepper';
+import {defined} from 'sentry/utils/defined';
+import type {FeedbackEvent} from 'sentry/utils/feedback/types';
+import {localStorageWrapper} from 'sentry/utils/localStorage';
+import {clamp} from 'sentry/utils/number/clamp';
+import type {HydratedReplayRecord} from 'sentry/views/explore/replays/types';
+
+import type {Extraction} from './extractDomNodes';
+import {extractDomNodes} from './extractDomNodes';
+import {hydrateBreadcrumbs, replayInitBreadcrumb} from './hydrateBreadcrumbs';
+import {hydrateErrors} from './hydrateErrors';
+import {hydrateFrames} from './hydrateFrames';
+import {clipEndFrame, recordingEndFrame} from './hydrateRRWebRecordingFrames';
+import {hydrateSpans} from './hydrateSpans';
+import {replayTimestamps} from './replayDataUtils';
+import {replayerDomQuery} from './replayerDomQuery';
 import type {
   BreadcrumbFrame,
   ClipWindow,
   ErrorFrame,
   fullSnapshotEvent,
   incrementalSnapshotEvent,
-  MemoryFrame,
   OptionFrame,
+  RawReplayError,
   RecordingFrame,
+  ReplayFrame,
   serializedNodeWithId,
-  SlowClickFrame,
   SpanFrame,
   VideoEvent,
   WebVitalFrame,
-} from 'sentry/utils/replays/types';
+} from './types';
 import {
   BreadcrumbCategories,
   EventType,
@@ -43,13 +42,15 @@ import {
   isDeadClick,
   isDeadRageClick,
   isMetaFrame,
+  isMemoryFrame,
   isPaintFrame,
+  isSlowClickFrame,
   isTouchEndFrame,
+  isTouchMoveFrame,
   isTouchStartFrame,
   isWebVitalFrame,
   NodeType,
-} from 'sentry/utils/replays/types';
-import type {ReplayError, ReplayRecord} from 'sentry/views/replays/types';
+} from './types';
 
 interface ReplayReaderParams {
   /**
@@ -66,7 +67,7 @@ interface ReplayReaderParams {
    * Error instances could be frontend, backend, or come from the error platform
    * like performance-errors or replay-errors
    */
-  errors: ReplayError[] | undefined;
+  errors: RawReplayError[] | undefined;
 
   /**
    * Is replay data still fetching?
@@ -76,7 +77,7 @@ interface ReplayReaderParams {
   /**
    * The root Replay event, created at the start of the browser session.
    */
-  replayRecord: ReplayRecord | undefined;
+  replayRecord: HydratedReplayRecord | undefined;
 
   /**
    * If provided, the replay will be clipped to this window.
@@ -84,9 +85,14 @@ interface ReplayReaderParams {
   clipWindow?: ClipWindow;
 
   /**
-   * The org's feature flags
+   * Relates to the setting of the clip window. If the event timestamp is before the replay started,
+   * the clip window will be set to the start of the replay.
    */
-  featureFlags?: string[];
+  eventTimestampMs?: number;
+  /**
+   * Feedbacks in this replay
+   */
+  feedbackEvents?: FeedbackEvent[];
 }
 
 type RequiredNotNull<T> = {
@@ -126,6 +132,54 @@ function removeDuplicateClicks(frames: BreadcrumbFrame[]) {
 const DUPLICATE_NAV_THRESHOLD_MS = 2;
 
 /**
+ * How much of the replay to show when the event happened before it started.
+ */
+const EVENT_BEFORE_REPLAY_CLIP_MS = 10 * 1000;
+
+const UNUSABLE_CLIP_WINDOW_MESSAGES = {
+  invalid_timestamps:
+    'replay.clip_window.invalid_timestamps: Clip window is not a real time range, playing the whole replay instead',
+  outside_replay:
+    'replay.clip_window.outside_replay: Clip window does not overlap the replay, playing the whole replay instead',
+} as const;
+
+/**
+ * Report a clip window that could not be applied, so a caller passing a
+ * timestamp that has nothing to do with the replay is visible rather than
+ * silently widened to the whole recording.
+ */
+function reportUnusableClipWindow(
+  reason: keyof typeof UNUSABLE_CLIP_WINDOW_MESSAGES,
+  {
+    clipWindow,
+    eventTimestampMs,
+    replayEnd,
+    replayId,
+    replayStart,
+  }: {
+    clipWindow: ClipWindow;
+    replayEnd: number;
+    replayId: string;
+    replayStart: number;
+    eventTimestampMs?: number;
+  }
+) {
+  Sentry.logger.error(UNUSABLE_CLIP_WINDOW_MESSAGES[reason], {
+    replay_id: replayId,
+    event_timestamp_ms: eventTimestampMs,
+    requested_start_timestamp_ms: clipWindow.startTimestampMs,
+    requested_end_timestamp_ms: clipWindow.endTimestampMs,
+    replay_start_timestamp_ms: replayStart,
+    replay_end_timestamp_ms: replayEnd,
+    // How far outside the recording the window fell, to separate a window that
+    // just missed from one pointing at an unrelated time.
+    ms_after_replay_end: clipWindow.startTimestampMs - replayEnd,
+    ms_before_replay_start: replayStart - clipWindow.endTimestampMs,
+    url: window.location.href,
+  });
+}
+
+/**
  * Return a list of BreadcrumbFrames, where any navigation crumb is removed if
  * there is a matching navigation.* span to replace it.
  *
@@ -151,14 +205,18 @@ function removeDuplicateNavCrumbs(
   return otherBreadcrumbFrames.concat(uniqueNavCrumbs);
 }
 
-export default class ReplayReader {
+const MISSING_META_ERROR = 'Missing Meta Frame';
+const MISSING_FULL_SNAPSHOT_ERROR = 'Missing Full Snapshot Frame';
+
+export class ReplayReader {
   static factory({
     attachments,
     errors,
+    feedbackEvents,
     replayRecord,
     clipWindow,
-    featureFlags,
     fetching,
+    eventTimestampMs,
   }: ReplayReaderParams) {
     if (!attachments || !replayRecord || !errors) {
       return null;
@@ -168,10 +226,11 @@ export default class ReplayReader {
       return new ReplayReader({
         attachments,
         errors,
+        feedbackEvents,
         replayRecord,
-        featureFlags,
         fetching,
         clipWindow,
+        eventTimestampMs,
       });
     } catch (err) {
       Sentry.captureException(err);
@@ -183,10 +242,11 @@ export default class ReplayReader {
       return new ReplayReader({
         attachments: [],
         errors: [],
-        featureFlags,
+        feedbackEvents,
         fetching,
         replayRecord,
         clipWindow,
+        eventTimestampMs,
       });
     }
   }
@@ -194,12 +254,13 @@ export default class ReplayReader {
   private constructor({
     attachments,
     errors,
-    featureFlags,
+    feedbackEvents,
     fetching,
     replayRecord,
     clipWindow,
+    eventTimestampMs,
   }: RequiredNotNull<ReplayReaderParams>) {
-    this._cacheKey = domId('replayReader-');
+    this._cacheKey = 'replayReader-' + Math.random().toString(36).substring(2, 12);
     this._fetching = fetching;
 
     if (replayRecord.is_archived) {
@@ -218,6 +279,8 @@ export default class ReplayReader {
     const {breadcrumbFrames, optionFrame, rrwebFrames, spanFrames, videoFrames} =
       hydrateFrames(attachments);
 
+    let readerReplayRecord = replayRecord;
+
     if (localStorageWrapper.getItem('REPLAY-BACKEND-TIMESTAMPS') !== '1') {
       // TODO(replays): We should get correct timestamps from the backend instead
       // of having to fix them up here.
@@ -233,19 +296,25 @@ export default class ReplayReader {
         finishedAtDelta: endTimestampMs - replayRecord.finished_at.getTime(),
       };
 
-      replayRecord.started_at = new Date(startTimestampMs);
-      replayRecord.finished_at = new Date(endTimestampMs);
-      replayRecord.duration = duration(
-        replayRecord.finished_at.getTime() - replayRecord.started_at.getTime()
-      );
+      const startedAt = new Date(startTimestampMs);
+      const finishedAt = new Date(endTimestampMs);
+      readerReplayRecord = {
+        ...replayRecord,
+        started_at: startedAt,
+        finished_at: finishedAt,
+        duration: duration(finishedAt.getTime() - startedAt.getTime()),
+      };
     }
 
     // Hydrate the data we were given
-    this._replayRecord = replayRecord;
-    this._featureFlags = featureFlags;
+    this._replayRecord = readerReplayRecord;
     // Errors don't need to be sorted here, they will be merged with breadcrumbs
     // and spans in the getter and then sorted together.
-    const {errorFrames, feedbackFrames} = hydrateErrors(replayRecord, errors);
+    const {errorFrames, feedbackFrames} = hydrateErrors(
+      this._replayRecord,
+      errors,
+      feedbackEvents
+    );
     this._errors = errorFrames.sort(sortFrames);
     // RRWeb Events are not sorted here, they are fetched in sorted order.
     this._sortedRRWebEvents = rrwebFrames;
@@ -253,12 +322,17 @@ export default class ReplayReader {
     // Breadcrumbs must be sorted. Crumbs like `slowClick` and `multiClick` will
     // have the same timestamp as the click breadcrumb, but will be emitted a
     // few seconds later.
-    this._sortedBreadcrumbFrames = hydrateBreadcrumbs(replayRecord, breadcrumbFrames)
+    this._sortedBreadcrumbFrames = hydrateBreadcrumbs(
+      this._replayRecord,
+      breadcrumbFrames
+    )
       .concat(feedbackFrames)
       .sort(sortFrames);
     // Spans must be sorted so components like the Timeline and Network Chart
     // can have an easier time to render.
-    this._sortedSpanFrames = hydrateSpans(replayRecord, spanFrames).sort(sortFrames);
+    this._sortedSpanFrames = hydrateSpans(this._replayRecord, spanFrames).sort(
+      sortFrames
+    );
     this._optionFrame = optionFrame;
 
     // Insert extra records to satisfy minimum requirements for the UI
@@ -268,29 +342,23 @@ export default class ReplayReader {
     //
     // We fake the start time so that the timelines of these UI components and
     // the replay recording all match up
-    this._sortedBreadcrumbFrames.unshift(replayInitBreadcrumb(replayRecord));
-    const startTimestampMs = replayRecord.started_at.getTime();
+    this._sortedBreadcrumbFrames.unshift(replayInitBreadcrumb(this._replayRecord));
+    const startTimestampMs = this._replayRecord.started_at.getTime();
     const firstMeta = rrwebFrames.find(frame => frame.type === EventType.Meta);
     const firstSnapshot = rrwebFrames.find(
       frame => frame.type === EventType.FullSnapshot
     );
     if (firstMeta && firstSnapshot && firstMeta.timestamp > startTimestampMs) {
-      this._sortedRRWebEvents.unshift({
-        ...firstSnapshot,
-        timestamp: startTimestampMs,
-      });
-      this._sortedRRWebEvents.unshift({
-        ...firstMeta,
-        timestamp: startTimestampMs,
-      });
+      this._sortedRRWebEvents.unshift({...firstSnapshot, timestamp: startTimestampMs});
+      this._sortedRRWebEvents.unshift({...firstMeta, timestamp: startTimestampMs});
     }
 
-    this._sortedRRWebEvents.push(recordingEndFrame(replayRecord));
+    this._sortedRRWebEvents.push(recordingEndFrame(this._replayRecord));
 
-    this._duration = replayRecord.duration;
+    this._duration = this._replayRecord.duration;
 
     if (clipWindow) {
-      this._applyClipWindow(clipWindow);
+      this._applyClipWindow(clipWindow, eventTimestampMs);
     }
   }
 
@@ -299,30 +367,85 @@ export default class ReplayReader {
   private _cacheKey: string;
   private _duration: Duration = duration(0);
   private _errors: ErrorFrame[] = [];
-  private _featureFlags: string[] | undefined = [];
-  private _fetching: boolean = true;
+  private _fetching = true;
   private _optionFrame: undefined | OptionFrame;
-  private _replayRecord: ReplayRecord;
+  private _replayRecord: HydratedReplayRecord;
   private _sortedBreadcrumbFrames: BreadcrumbFrame[] = [];
   private _sortedRRWebEvents: RecordingFrame[] = [];
   private _sortedSpanFrames: SpanFrame[] = [];
   private _startOffsetMs = 0;
   private _videoEvents: VideoEvent[] = [];
   private _clipWindow: ClipWindow | undefined = undefined;
+  private _errorBeforeReplayStart = false;
+  private _replayerQuery: ReturnType<
+    typeof replayerDomQuery<ReplayFrame | RecordingFrame, Extraction>
+  > | null = null;
 
-  private _applyClipWindow = (clipWindow: ClipWindow) => {
-    const clipStartTimestampMs = clamp(
-      clipWindow.startTimestampMs,
-      this._replayRecord.started_at.getTime(),
-      this._replayRecord.finished_at.getTime()
-    );
-    const clipEndTimestampMs = clamp(
-      clipWindow.endTimestampMs,
-      clipStartTimestampMs,
-      this._replayRecord.finished_at.getTime()
+  private _applyClipWindow = (clipWindow: ClipWindow, eventTimestampMs?: number) => {
+    let clipStartTimestampMs: number;
+    let clipEndTimestampMs: number;
+    const replayStart = this._replayRecord.started_at.getTime();
+    const replayEnd = this._replayRecord.finished_at.getTime();
+
+    // An event before the replay started still describes a moment in it, so it
+    // keeps its own handling below rather than being treated as out of range.
+    const isEventBeforeReplayStart = Boolean(
+      eventTimestampMs && eventTimestampMs < replayStart
     );
 
-    this._duration = duration(clipEndTimestampMs - clipStartTimestampMs);
+    // Nothing guarantees the requested window has anything to do with this
+    // replay. Seer has the model supply the event timestamp as free text, and
+    // it has landed minutes past the end of the recording; a window that misses
+    // the replay entirely clamps both edges onto the same instant and leaves a
+    // zero-length clip. Downstream that reads as "nothing to play" — callers
+    // branch on `getDurationMs() <= 0` and render a static preview instead of
+    // the player — so the whole replay is both the honest answer and the useful
+    // one. A window that merely overhangs one end still clips to the overlap.
+    const isRealTimeRange =
+      Number.isFinite(clipWindow.startTimestampMs) &&
+      Number.isFinite(clipWindow.endTimestampMs);
+    const overlapsReplay =
+      clipWindow.startTimestampMs < replayEnd && clipWindow.endTimestampMs > replayStart;
+
+    if (!isEventBeforeReplayStart && !(isRealTimeRange && overlapsReplay)) {
+      // Only once the replay is loaded: `replayTimestamps()` widens these bounds
+      // as attachments arrive, so a window that misses a half-loaded replay can
+      // still turn out to be clippable.
+      if (!this._fetching) {
+        reportUnusableClipWindow(
+          isRealTimeRange ? 'outside_replay' : 'invalid_timestamps',
+          {
+            clipWindow,
+            eventTimestampMs,
+            replayEnd,
+            replayStart,
+            replayId: this._replayRecord.id,
+          }
+        );
+      }
+      return;
+    }
+
+    if (isEventBeforeReplayStart) {
+      // error event for this clip is before the replay started.
+      // use the start of the replay as the start of the clip.
+      // set the clip to be at most 10 seconds long.
+      clipStartTimestampMs = replayStart;
+      clipEndTimestampMs = Math.min(replayStart + EVENT_BEFORE_REPLAY_CLIP_MS, replayEnd);
+      this._errorBeforeReplayStart = true;
+    } else {
+      clipStartTimestampMs = clamp(clipWindow.startTimestampMs, replayStart, replayEnd);
+      clipEndTimestampMs = clamp(
+        clipWindow.endTimestampMs,
+        clipStartTimestampMs,
+        replayEnd
+      );
+    }
+
+    const clipDuration = clipEndTimestampMs - clipStartTimestampMs;
+    // Non-zero unless the replay itself has no duration, which the window
+    // check above cannot do anything about.
+    this._duration = duration(clipDuration);
 
     // For video replays, we need to bypass setting the global offset (_startOffsetMs)
     // because it messes with the playback time by causing it
@@ -341,10 +464,7 @@ export default class ReplayReader {
       const updateVideoFrameOffsets = <T extends {offsetMs: number}>(frames: T[]) => {
         const offset = clipStartTimestampMs - this._replayRecord.started_at.getTime();
 
-        return frames.map(frame => ({
-          ...frame,
-          offsetMs: frame.offsetMs - offset,
-        }));
+        return frames.map(frame => ({...frame, offsetMs: frame.offsetMs - offset}));
       };
 
       this._errors = updateVideoFrameOffsets(
@@ -421,35 +541,56 @@ export default class ReplayReader {
       this.getRRWebFrames().length < 2
         ? `Replay has ${this.getRRWebFrames().length} frames`
         : null,
-      !this.getRRWebFrames().some(frame => frame.type === EventType.Meta)
-        ? 'Missing Meta Frame'
-        : null,
+      this.getRRWebFrames().some(frame => frame.type === EventType.Meta)
+        ? null
+        : MISSING_META_ERROR,
+      this.isVideoReplay() ||
+      this.getRRWebFrames().some(frame => frame.type === EventType.FullSnapshot)
+        ? null
+        : MISSING_FULL_SNAPSHOT_ERROR,
     ].filter(defined);
   });
   hasProcessingErrors = () => {
     return this.processingErrors().length;
   };
 
-  getExtractDomNodes = memoize(
-    async ({withoutStyles}: {withoutStyles?: boolean} = {}) => {
-      if (this._fetching) {
-        return null;
-      }
-      const {onVisitFrame, shouldVisitFrame} = extractDomNodes;
-
-      const results = await replayerStepper({
-        frames: this.getDOMFrames(),
-        rrwebEvents: withoutStyles
-          ? this.getRRWebFramesWithoutStyles()
-          : this.getRRWebFrames(),
-        startTimestampMs: this.getReplay().started_at.getTime() ?? 0,
-        onVisitFrame,
-        shouldVisitFrame,
-      });
-
-      return results;
-    }
+  /**
+   * Processing errors only break the player. The other tabs read breadcrumbs,
+   * spans, and errors, so the page stays useful while any of those exist.
+   */
+  hasTimelineData = memoize(
+    () =>
+      this.getRRWebFrames().some(frame => frame.type !== EventType.Custom) ||
+      this._sortedBreadcrumbFrames.some(frame => frame.category !== 'replay.init') ||
+      this._sortedSpanFrames.length > 0 ||
+      this._errors.length > 0
   );
+
+  isMissingFullSnapshot = () =>
+    this.processingErrors().includes(MISSING_FULL_SNAPSHOT_ERROR);
+
+  isMissingMeta = () => this.processingErrors().includes(MISSING_META_ERROR);
+
+  domQuery = () => {
+    if (this._replayerQuery) {
+      return this._replayerQuery;
+    }
+
+    this._replayerQuery = replayerDomQuery({
+      rrwebEvents: this.getRRWebFramesForDomExtraction(),
+      startTimestampMs: this.getReplay().started_at.getTime() ?? 0,
+      onVisitFrame: extractDomNodes.onVisitFrame,
+    });
+
+    return this._replayerQuery;
+  };
+
+  getDomNodesForFrame = ({frame}: {frame: ReplayFrame}): Extraction | null => {
+    if (this._fetching) {
+      return null;
+    }
+    return this.domQuery()?.getResult(frame) ?? null;
+  };
 
   getClipWindow = () => this._clipWindow;
 
@@ -459,6 +600,11 @@ export default class ReplayReader {
   getDurationMs = () => {
     return this._duration.asMilliseconds();
   };
+
+  /**
+   * @returns Whether the error happened before the replay started
+   */
+  getErrorBeforeReplayStart = () => this._errorBeforeReplayStart;
 
   getStartOffsetMs = () => this._startOffsetMs;
 
@@ -480,9 +626,14 @@ export default class ReplayReader {
 
   getRRWebFrames = () => this._sortedRRWebEvents;
 
+  clampNextFrame = (currEvent: eventWithTime, nextEvent: eventWithTime) => {
+    nextEvent.timestamp = Math.max(nextEvent.timestamp, currEvent.timestamp + 750);
+  };
+
   getRRWebFramesWithSnapshots = memoize(() => {
     const eventsWithSnapshots: RecordingFrame[] = [];
     const events = this._sortedRRWebEvents;
+
     events.forEach((e, index) => {
       // For taps, sometimes the timestamp difference between TouchStart
       // and TouchEnd is too small. This clamps the tap to a min time
@@ -490,7 +641,19 @@ export default class ReplayReader {
       if (isTouchStartFrame(e) && index < events.length - 2) {
         const nextEvent = events[index + 1]!;
         if (isTouchEndFrame(nextEvent)) {
-          nextEvent.timestamp = Math.max(nextEvent.timestamp, e.timestamp + 500);
+          this.clampNextFrame(e, nextEvent);
+        }
+
+        // Do the same thing if the next event is a TouchMove
+        if (isTouchMoveFrame(nextEvent)) {
+          this.clampNextFrame(e, nextEvent);
+
+          if (index < events.length - 3) {
+            const nextNextEvent = events[index + 2]!;
+            if (isTouchEndFrame(nextNextEvent)) {
+              this.clampNextFrame(nextEvent, nextNextEvent);
+            }
+          }
         }
       }
       eventsWithSnapshots.push(e);
@@ -516,18 +679,13 @@ export default class ReplayReader {
                   type: NodeType.Element,
                   id: 2,
                   tagName: 'html',
-                  attributes: {
-                    lang: 'en',
-                  },
+                  attributes: {lang: 'en'},
                   childNodes: [],
                 },
               ],
               id: 0,
             },
-            initialOffset: {
-              top: 0,
-              left: 0,
-            },
+            initialOffset: {top: 0, left: 0},
           },
           timestamp: e.timestamp,
         });
@@ -537,32 +695,45 @@ export default class ReplayReader {
   });
 
   /**
-   * Filter out style mutations as they can cause perf problems especially when
-   * used in replayStepper
+   * Do not include style mutation content as they can cause perf problems when
+   * used in replayStepper. However, we need to keep the nodes itself as to not affect the tree structure.
+   *
+   * Skip media interaction events as they are unnecessary to the
+   * stepper. Prevents errors with `play()` (https://developer.chrome.com/blog/play-request-was-interrupted)
    */
-  getRRWebFramesWithoutStyles = memoize(() => {
-    return this.getRRWebFrames().map(e => {
-      if (
-        e.type === EventType.IncrementalSnapshot &&
-        'source' in e.data &&
-        e.data.source === IncrementalSource.Mutation
-      ) {
-        return {
-          ...e,
-          data: {
-            ...e.data,
-            adds: e.data.adds.filter(
-              add =>
-                !(
-                  (add.node.type === 3 && add.node.isStyle) ||
-                  (add.node.type === 2 && add.node.tagName === 'style')
-                )
-            ),
-          },
-        };
-      }
-      return e;
-    });
+  getRRWebFramesForDomExtraction = memoize(() => {
+    return this.getRRWebFrames()
+      .filter(
+        ({data, type}) =>
+          type !== EventType.IncrementalSnapshot ||
+          data.source !== IncrementalSource.MediaInteraction
+      )
+      .map(e => {
+        if (
+          e.type === EventType.IncrementalSnapshot &&
+          'source' in e.data &&
+          e.data.source === IncrementalSource.Mutation
+        ) {
+          return {
+            ...e,
+            data: {
+              ...e.data,
+              adds: e.data.adds.map(add => {
+                if (add.node.type === 3 && add.node.isStyle) {
+                  return {...add, node: {...add.node, textContent: ''}};
+                }
+
+                if (add.node.type === 2 && add.node.tagName === 'style') {
+                  return {...add, node: {...add.node, attributes: {}, childNodes: []}};
+                }
+
+                return add;
+              }),
+            },
+          };
+        }
+        return e;
+      });
   });
 
   getRRwebTouchEvents = memoize(() =>
@@ -596,11 +767,9 @@ export default class ReplayReader {
   );
 
   getMobileNavigationFrames = memoize(() =>
-    [
-      ...this._sortedBreadcrumbFrames.filter(frame =>
-        ['replay.init', 'navigation'].includes(frame.category)
-      ),
-    ].sort(sortFrames)
+    this._sortedBreadcrumbFrames
+      .filter(frame => ['replay.init', 'navigation'].includes(frame.category))
+      .toSorted(sortFrames)
   );
 
   getNetworkFrames = memoize(() =>
@@ -618,7 +787,7 @@ export default class ReplayReader {
             frame =>
               !(
                 (frame.category === 'ui.slowClickDetected' &&
-                  !isDeadClick(frame as SlowClickFrame)) ||
+                  !(isSlowClickFrame(frame) && isDeadClick(frame))) ||
                 frame.category === 'ui.multiClick'
               )
           )
@@ -629,9 +798,7 @@ export default class ReplayReader {
     ].sort(sortFrames)
   );
 
-  getMemoryFrames = memoize(() =>
-    this._sortedSpanFrames.filter((frame): frame is MemoryFrame => frame.op === 'memory')
-  );
+  getMemoryFrames = memoize(() => this._sortedSpanFrames.filter(isMemoryFrame));
 
   getCustomFrames = memoize(() =>
     this._sortedBreadcrumbFrames.filter(
@@ -665,6 +832,26 @@ export default class ReplayReader {
     )
   );
 
+  getSummaryChapterFrames = memoize(() => {
+    return [
+      ...this.getPerfFrames(),
+      ...this.getCustomFrames(),
+      ...this._sortedBreadcrumbFrames.filter(frame =>
+        [
+          'replay.hydrate-error',
+          'replay.mutations',
+          'feedback',
+          'device.battery',
+          'device.connectivity',
+          'device.orientation',
+          'app.foreground',
+          'app.background',
+        ].includes(frame.category)
+      ),
+      ...this._errors,
+    ].sort(sortFrames);
+  });
+
   getPerfFrames = memoize(() => {
     const crumbs = removeDuplicateClicks(
       this._sortedBreadcrumbFrames.filter(
@@ -672,9 +859,7 @@ export default class ReplayReader {
           ['navigation', 'ui.click', 'ui.tap', 'ui.swipe', 'ui.scroll'].includes(
             frame.category
           ) ||
-          (frame.category === 'ui.slowClickDetected' &&
-            (isDeadClick(frame as SlowClickFrame) ||
-              isDeadRageClick(frame as SlowClickFrame)))
+          (isSlowClickFrame(frame) && (isDeadClick(frame) || isDeadRageClick(frame)))
       )
     );
     const spans = this._sortedSpanFrames.filter(frame =>
@@ -685,29 +870,25 @@ export default class ReplayReader {
   });
 
   getWebVitalFrames = memoize(() => {
-    if (this._featureFlags?.includes('session-replay-web-vitals')) {
-      // sort by largest timestamp first to easily find the last CLS in a burst
-      const allWebVitals = this._sortedSpanFrames.filter(isWebVitalFrame).reverse();
-      let lastTimestamp = 0;
-      const groupedCls: WebVitalFrame[] = [];
+    // sort by largest timestamp first to easily find the last CLS in a burst
+    const allWebVitals = this._sortedSpanFrames.filter(isWebVitalFrame).reverse();
+    let lastTimestamp = 0;
+    const groupedCls: WebVitalFrame[] = [];
 
-      for (const frame of allWebVitals) {
-        if (isCLSFrame(frame)) {
-          if (lastTimestamp === frame.timestampMs) {
-            groupedCls.push(frame);
-          } else {
-            lastTimestamp = frame.timestampMs;
-          }
+    for (const frame of allWebVitals) {
+      if (isCLSFrame(frame)) {
+        if (lastTimestamp === frame.timestampMs) {
+          groupedCls.push(frame);
+        } else {
+          lastTimestamp = frame.timestampMs;
         }
       }
-      return allWebVitals
-        .filter(
-          frame =>
-            !groupedCls.includes(frame) && frame.description !== 'first-input-delay'
-        )
-        .reverse();
     }
-    return [];
+    return allWebVitals
+      .filter(
+        frame => !groupedCls.includes(frame) && frame.description !== 'first-input-delay'
+      )
+      .reverse();
   });
 
   getVideoEvents = () => this._videoEvents;
@@ -724,7 +905,11 @@ export default class ReplayReader {
     return Boolean(this._sortedRRWebEvents.filter(findCanvas).length);
   });
 
+  isFetching = () => this._fetching;
+
   isVideoReplay = () => this.getVideoEvents().length > 0;
+
+  isNetworkCaptureBodySetup = () => Boolean(this.getSDKOptions()?.networkCaptureBodies);
 
   isNetworkDetailsSetup = memoize(() => {
     const sdkOptions = this.getSDKOptions();
@@ -764,7 +949,7 @@ function findCanvasInMutation(event: incrementalSnapshotEvent) {
   }
 
   return event.data.adds.find(
-    add => add.node && add.node.type === 2 && add.node.tagName === 'canvas'
+    add => add.node?.type === 2 && add.node.tagName === 'canvas'
   );
 }
 

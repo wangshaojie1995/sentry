@@ -5,11 +5,12 @@ import {TeamFixture} from 'sentry-fixture/team';
 import {act, render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
 import * as TeamKeyTransactionManager from 'sentry/components/performance/teamKeyTransactionsManager';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import TeamStore from 'sentry/stores/teamStore';
-import TeamKeyTransactionField from 'sentry/utils/discover/teamKeyTransactionField';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 
-describe('TeamKeyTransactionField', function () {
+import {TeamKeyTransactionFieldWrapper as TeamKeyTransactionField} from './teamKeyTransactionField';
+
+describe('TeamKeyTransactionField', () => {
   const organization = OrganizationFixture();
   const teams = [
     TeamFixture({id: '1', slug: 'team1', name: 'Team 1'}),
@@ -17,13 +18,13 @@ describe('TeamKeyTransactionField', function () {
   ];
   const project = ProjectFixture({teams});
 
-  beforeEach(function () {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     act(() => ProjectsStore.loadInitialData([project]));
     act(() => TeamStore.loadInitialData(teams));
   });
 
-  it('renders with all teams checked', async function () {
+  it('renders with all teams checked', async () => {
     const getTeamKeyTransactionsMock = MockApiClient.addMockResponse({
       method: 'GET',
       url: `/organizations/${organization.slug}/key-transactions-list/`,
@@ -62,7 +63,7 @@ describe('TeamKeyTransactionField', function () {
     expect(teamTwoOption).toHaveAttribute('aria-selected', 'true');
   });
 
-  it('renders with some teams checked', async function () {
+  it('renders with some teams checked', async () => {
     const getTeamKeyTransactionsMock = MockApiClient.addMockResponse({
       method: 'GET',
       url: `/organizations/${organization.slug}/key-transactions-list/`,
@@ -104,15 +105,11 @@ describe('TeamKeyTransactionField', function () {
     expect(teamTwoOption).toHaveAttribute('aria-selected', 'false');
   });
 
-  it('renders with no teams checked', async function () {
+  it('renders with no teams checked', async () => {
     const getTeamKeyTransactionsMock = MockApiClient.addMockResponse({
       method: 'GET',
       url: `/organizations/${organization.slug}/key-transactions-list/`,
-      body: teams.map(({id}) => ({
-        team: id,
-        count: 0,
-        keyed: [],
-      })),
+      body: teams.map(({id}) => ({team: id, count: 0, keyed: []})),
     });
 
     render(
@@ -143,15 +140,11 @@ describe('TeamKeyTransactionField', function () {
     expect(teamTwoOption).toHaveAttribute('aria-selected', 'false');
   });
 
-  it('should be able to check one team', async function () {
+  it('should be able to check one team', async () => {
     MockApiClient.addMockResponse({
       method: 'GET',
       url: `/organizations/${organization.slug}/key-transactions-list/`,
-      body: teams.map(({id}) => ({
-        team: id,
-        count: 0,
-        keyed: [],
-      })),
+      body: teams.map(({id}) => ({team: id, count: 0, keyed: []})),
     });
 
     const postTeamKeyTransactionsMock = MockApiClient.addMockResponse({
@@ -197,7 +190,7 @@ describe('TeamKeyTransactionField', function () {
     expect(teamOneOption).toHaveAttribute('aria-selected', 'true');
   });
 
-  it('should be able to uncheck one team', async function () {
+  it('should be able to uncheck one team', async () => {
     MockApiClient.addMockResponse({
       method: 'GET',
       url: `/organizations/${organization.slug}/key-transactions-list/`,
@@ -251,15 +244,11 @@ describe('TeamKeyTransactionField', function () {
     expect(teamOneOption).toHaveAttribute('aria-selected', 'false');
   });
 
-  it('should be able to check all with my teams', async function () {
+  it('should be able to check all with my teams', async () => {
     MockApiClient.addMockResponse({
       method: 'GET',
       url: `/organizations/${organization.slug}/key-transactions-list/`,
-      body: teams.map(({id}) => ({
-        team: id,
-        count: 0,
-        keyed: [],
-      })),
+      body: teams.map(({id}) => ({team: id, count: 0, keyed: []})),
     });
 
     const postTeamKeyTransactionsMock = MockApiClient.addMockResponse({
@@ -308,7 +297,7 @@ describe('TeamKeyTransactionField', function () {
     expect(teamTwoOption).toHaveAttribute('aria-selected', 'true');
   });
 
-  it('should be able to uncheck all with my teams', async function () {
+  it('should be able to uncheck all with my teams', async () => {
     MockApiClient.addMockResponse({
       method: 'GET',
       url: `/organizations/${organization.slug}/key-transactions-list/`,

@@ -8,10 +8,10 @@ from datetime import timedelta
 from typing import Any
 from urllib.parse import urlparse
 
-from django.http.request import HttpRequest, QueryDict
+from django.http.request import QueryDict
 
-from sentry import analytics, features
-from sentry.api import client
+from sentry import analytics, features, options
+from sentry.api.client import client
 from sentry.charts import backend as charts
 from sentry.charts.types import ChartType
 from sentry.discover.arithmetic import is_equation
@@ -20,7 +20,8 @@ from sentry.integrations.messaging.metrics import (
     MessagingInteractionType,
 )
 from sentry.integrations.models.integration import Integration
-from sentry.integrations.services.integration import integration_service
+from sentry.integrations.services.integration import RpcIntegration, integration_service
+from sentry.integrations.slack.analytics import SlackIntegrationChartUnfurl
 from sentry.integrations.slack.message_builder.discover import SlackDiscoverMessageBuilder
 from sentry.integrations.slack.spec import SlackMessagingSpec
 from sentry.integrations.slack.unfurl.types import Handler, UnfurlableUrl, UnfurledUrl
@@ -29,6 +30,7 @@ from sentry.models.organization import Organization
 from sentry.search.events.filter import to_list
 from sentry.snuba.referrer import Referrer
 from sentry.users.models.user import User
+from sentry.users.services.user import RpcUser
 from sentry.utils.dates import (
     get_interval_from_range,
     parse_stats_period,
@@ -116,25 +118,25 @@ def is_aggregate(field: str) -> bool:
 
 
 def unfurl_discover(
-    request: HttpRequest,
-    integration: Integration,
+    integration: Integration | RpcIntegration,
     links: list[UnfurlableUrl],
-    user: User | None = None,
+    user: User | RpcUser | None = None,
 ) -> UnfurledUrl:
-    event = MessagingInteractionEvent(
+    with MessagingInteractionEvent(
         MessagingInteractionType.UNFURL_DISCOVER, SlackMessagingSpec(), user=user
-    )
-    with event.capture():
+    ).capture() as lifecycle:
+        lifecycle.add_extras({"integration_id": integration.id})
         return _unfurl_discover(integration, links, user)
 
 
 def _unfurl_discover(
-    integration: Integration,
+    integration: Integration | RpcIntegration,
     links: list[UnfurlableUrl],
-    user: User | None = None,
+    user: User | RpcUser | None = None,
 ) -> UnfurledUrl:
     org_integrations = integration_service.get_organization_integrations(
-        integration_id=integration.id
+        integration_id=integration.id,
+        using_replica=options.get("integration_service.get_integration.using_replica"),
     )
     organizations = Organization.objects.filter(
         id__in=[oi.organization_id for oi in org_integrations]
@@ -164,7 +166,7 @@ def _unfurl_discover(
                 )
 
             except Exception:
-                _logger.exception("Failed to load saved query for unfurl")
+                _logger.warning("Failed to load saved query for unfurl")
             else:
                 saved_query = response.data
 
@@ -174,7 +176,11 @@ def _unfurl_discover(
             params.getlist("sort")
             or (to_list(saved_query["orderby"]) if saved_query.get("orderby") else []),
         )
-        params.setlist("name", params.getlist("name") or to_list(saved_query.get("name")))
+        params.setlist(
+            "name",
+            params.getlist("name")
+            or (to_list(saved_query["name"]) if saved_query.get("name") else []),
+        )
 
         query_dataset = saved_query.get("queryDataset")
         if query_dataset is not None:
@@ -187,14 +193,16 @@ def _unfurl_discover(
             or (to_list(saved_query_dataset) if saved_query_dataset else []),
         )
 
-        fields = params.getlist("field") or to_list(saved_query.get("fields"))
+        fields = params.getlist("field") or (
+            to_list(saved_query["fields"]) if saved_query.get("fields") else []
+        )
         # Mimic Discover to pick the first aggregate as the yAxis option if
         # one isn't specified.
         axis_options = [field for field in fields if is_aggregate(field)] + [DEFAULT_AXIS_OPTION]
         params.setlist(
             "yAxis", params.getlist("yAxis") or to_list(saved_query.get("yAxis", axis_options[0]))
         )
-        params.setlist("field", params.getlist("field") or to_list(saved_query.get("fields")))
+        params.setlist("field", fields)
 
         params.setlist(
             "project",
@@ -277,7 +285,7 @@ def _unfurl_discover(
                 params=params,
             )
         except Exception:
-            _logger.exception("Failed to load %s for unfurl", endpoint)
+            _logger.warning("Failed to load %s for unfurl", endpoint)
             continue
 
         chart_data = {"seriesName": params.get("yAxis"), "stats": resp.data}
@@ -287,7 +295,7 @@ def _unfurl_discover(
         try:
             url = charts.generate_chart(style, chart_data)
         except RuntimeError:
-            _logger.exception("Failed to generate chart for discover unfurl")
+            _logger.warning("Failed to generate chart for discover unfurl")
             continue
 
         unfurls[link.url] = SlackDiscoverMessageBuilder(
@@ -298,10 +306,11 @@ def _unfurl_discover(
     first_org_integration = org_integrations[0] if len(org_integrations) > 0 else None
     if first_org_integration is not None and hasattr(first_org_integration, "id"):
         analytics.record(
-            "integrations.slack.chart_unfurl",
-            organization_id=first_org_integration.organization_id,
-            user_id=user.id if user else None,
-            unfurls_count=len(unfurls),
+            SlackIntegrationChartUnfurl(
+                organization_id=first_org_integration.organization_id,
+                user_id=user.id if user else None,
+                unfurls_count=len(unfurls),
+            )
         )
 
     return unfurls
@@ -331,8 +340,21 @@ customer_domain_discover_link_regex = re.compile(
     r"^https?\://(?P<org_slug>[^.]+?)\.(?#url_prefix)[^/]+/discover/(results|homepage)"
 )
 
+explore_link_regex = re.compile(
+    r"^https?\://(?#url_prefix)[^/]+/organizations/(?P<org_slug>[^/]+)/explore/discover/(results|homepage)"
+)
+
+customer_domain_explore_link_regex = re.compile(
+    r"^https?\://(?P<org_slug>[^.]+?)\.(?#url_prefix)[^/]+/explore/discover/(results|homepage)"
+)
+
 discover_handler = Handler(
     fn=unfurl_discover,
-    matcher=[discover_link_regex, customer_domain_discover_link_regex],
+    matcher=[
+        discover_link_regex,
+        customer_domain_discover_link_regex,
+        explore_link_regex,
+        customer_domain_explore_link_regex,
+    ],
     arg_mapper=map_discover_query_args,
 )

@@ -12,7 +12,7 @@ from django.conf import settings
 from django.utils import timezone
 
 import sentry
-from sentry import tsdb
+from sentry import options, tsdb
 from sentry.debug.utils.packages import get_all_package_versions
 from sentry.http import safe_urlopen, safe_urlread
 from sentry.locks import locks
@@ -24,6 +24,7 @@ from sentry.snuba.outcomes import (
     run_outcomes_query_totals,
 )
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import selfhosted_tasks
 from sentry.tsdb.base import TSDBModel
 from sentry.utils import json
 
@@ -33,8 +34,6 @@ logger = logging.getLogger(__name__)
 
 
 def get_install_id() -> str:
-    from sentry import options
-
     install_id = options.get("sentry:install-id")
     if not install_id:
         install_id = sha1(uuid4().bytes).hexdigest()
@@ -66,7 +65,7 @@ def get_events_24h() -> int:
     end = timezone.now()
     sum_events = 0
     for organization_id in organization_ids:
-        events_per_org_24h = tsdb.backend.get_sums(
+        events_per_org_24h = tsdb.backend.get_timeseries_sums(
             model=TSDBModel.organization_total_received,
             keys=[organization_id],
             start=end - timedelta(hours=24),
@@ -102,7 +101,10 @@ def get_category_event_count_24h() -> dict[str, int]:
     return event_categories_count
 
 
-@instrumented_task(name="sentry.tasks.send_beacon", queue="update")
+@instrumented_task(
+    name="sentry.tasks.send_beacon",
+    namespace=selfhosted_tasks,
+)
 def send_beacon() -> None:
     """
     Send a Beacon to a remote server operated by the Sentry team.
@@ -203,8 +205,11 @@ def send_beacon() -> None:
         ).update(is_active=False)
 
 
-@instrumented_task(name="sentry.tasks.send_beacon_metric", queue="update")
-def send_beacon_metric(metrics: list[dict[str, Any]], **kwargs: object) -> None:
+@instrumented_task(
+    name="sentry.tasks.send_beacon_metric",
+    namespace=selfhosted_tasks,
+)
+def send_beacon_metric(metrics: list[dict[str, Any]], **kwargs: Any) -> None:
     install_id = get_install_id()
 
     if should_skip_beacon(install_id):

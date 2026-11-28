@@ -5,23 +5,28 @@ import orjson
 import responses
 from django.core.exceptions import ValidationError
 
+from sentry.analytics.events.alert_sent import AlertSentEvent
 from sentry.integrations.discord.actions.issue_alert.form import DiscordNotifyServiceForm
 from sentry.integrations.discord.actions.issue_alert.notification import DiscordNotifyServiceAction
-from sentry.integrations.discord.client import DISCORD_BASE_URL, MESSAGE_URL
+from sentry.integrations.discord.analytics import DiscordIntegrationNotificationSent
+from sentry.integrations.discord.client import CHANNEL_URL, DISCORD_BASE_URL, MESSAGE_URL
 from sentry.integrations.discord.message_builder import LEVEL_TO_COLOR
 from sentry.integrations.discord.message_builder.base.component import DiscordComponentCustomIds
 from sentry.integrations.messaging.message_builder import (
     build_attachment_title,
     build_footer,
-    get_title_link,
 )
 from sentry.integrations.services.integration import integration_service
-from sentry.integrations.types import EventLifecycleOutcome, ExternalProviders
+from sentry.integrations.types import EventLifecycleOutcome
 from sentry.models.group import GroupStatus
 from sentry.models.release import Release
 from sentry.shared_integrations.exceptions import ApiError, ApiRateLimitedError, ApiTimeoutError
 from sentry.testutils.asserts import assert_slo_metric
 from sentry.testutils.cases import RuleTestCase, TestCase
+from sentry.testutils.helpers.analytics import (
+    assert_any_analytics_event,
+    assert_last_analytics_event,
+)
 from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.skips import requires_snuba
 
@@ -31,7 +36,7 @@ pytestmark = [requires_snuba]
 class DiscordIssueAlertTest(RuleTestCase):
     rule_cls = DiscordNotifyServiceAction
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.guild_id = "guild-id"
         self.channel_id = "12345678910"
         self.discord_user_id = "user1234"
@@ -45,7 +50,7 @@ class DiscordIssueAlertTest(RuleTestCase):
         self.identity = self.create_identity(
             user=self.user, identity_provider=self.provider, external_id=self.discord_user_id
         )
-        self.event = self.store_event(
+        event = self.store_event(
             data={
                 "event_id": "a" * 32,
                 "message": "Event message",
@@ -53,6 +58,8 @@ class DiscordIssueAlertTest(RuleTestCase):
             },
             project_id=self.project.id,
         )
+        assert event.group is not None
+        self.group_event = event.for_group(event.group)
         self.tags = "environment, user"
         self.rule = self.get_rule(
             data={
@@ -70,9 +77,9 @@ class DiscordIssueAlertTest(RuleTestCase):
         )
 
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
-    def assert_lifecycle_metrics(self, mock_record_event):
+    def assert_lifecycle_metrics(self, mock_record_event: mock.MagicMock) -> None:
         notification_uuid = str(uuid4())
-        self.rule.after(self.event, notification_uuid=notification_uuid)
+        self.rule.after(self.group_event, notification_uuid=notification_uuid)
 
         assert_slo_metric(mock_record_event)
 
@@ -80,8 +87,10 @@ class DiscordIssueAlertTest(RuleTestCase):
         "sentry.integrations.discord.client.DiscordClient.send_message", side_effect=Exception
     )
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
-    def assert_lifecycle_metrics_failure(self, mock_record_event, mock_send_message):
-        self.rule.after(self.event)
+    def assert_lifecycle_metrics_failure(
+        self, mock_record_event: mock.MagicMock, mock_send_message: mock.MagicMock
+    ) -> None:
+        self.rule.after(self.group_event)
         assert_slo_metric(mock_record_event, EventLifecycleOutcome.FAILURE)
 
     @mock.patch(
@@ -89,8 +98,10 @@ class DiscordIssueAlertTest(RuleTestCase):
         side_effect=ApiRateLimitedError(text="Rate limited"),
     )
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
-    def assert_lifecycle_metrics_halt_for_rate_limit(self, mock_record_event, mock_send_message):
-        self.rule.after(self.event)
+    def assert_lifecycle_metrics_halt_for_rate_limit(
+        self, mock_record_event: mock.MagicMock, mock_send_message: mock.MagicMock
+    ) -> None:
+        self.rule.after(self.group_event)
         assert_slo_metric(mock_record_event, EventLifecycleOutcome.HALTED)
 
     @mock.patch(
@@ -99,9 +110,9 @@ class DiscordIssueAlertTest(RuleTestCase):
     )
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     def assert_lifecycle_metrics_halt_for_missing_access(
-        self, mock_record_event, mock_send_message
-    ):
-        self.rule.after(self.event)
+        self, mock_record_event: mock.MagicMock, mock_send_message: mock.MagicMock
+    ) -> None:
+        self.rule.after(self.group_event)
         assert_slo_metric(mock_record_event, EventLifecycleOutcome.HALTED)
 
     @mock.patch(
@@ -110,84 +121,85 @@ class DiscordIssueAlertTest(RuleTestCase):
     )
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     def assert_lifecycle_metrics_failure_for_other_api_error(
-        self, mock_record_event, mock_send_message
-    ):
-        self.rule.after(self.event)
+        self, mock_record_event: mock.MagicMock, mock_send_message: mock.MagicMock
+    ) -> None:
+        self.rule.after(self.group_event)
         assert_slo_metric(mock_record_event, EventLifecycleOutcome.FAILURE)
 
     @responses.activate
     @mock.patch("sentry.analytics.record")
-    def test_basic(self, mock_record):
+    def test_basic(self, mock_record: mock.MagicMock) -> None:
         notification_uuid = str(uuid4())
-        results = list(self.rule.after(self.event, notification_uuid=notification_uuid))
+        results = list(self.rule.after(self.group_event, notification_uuid=notification_uuid))
         assert len(results) == 1
 
-        results[0].callback(self.event, futures=[])
+        results[0].callback(self.group_event, futures=[])
 
         body = responses.calls[0].request.body
         data = orjson.loads(body)
 
         embed = data["embeds"][0]
         assert embed == {
-            "title": build_attachment_title(self.event.group),
-            "url": get_title_link(
-                self.event.group,
-                self.event,
-                False,
-                False,
-                None,
-                ExternalProviders.DISCORD,
-                notification_uuid=notification_uuid,
-            ),
+            "title": build_attachment_title(self.group_event.group),
             "color": LEVEL_TO_COLOR["error"],
-            "footer": {"text": build_footer(self.event.group, self.event.project, None, "{text}")},
+            "footer": {
+                "text": build_footer(
+                    self.group_event.group, self.group_event.project, "{text}", None
+                )
+            },
             "fields": [],
-            "timestamp": self.event.timestamp,
+            "timestamp": self.group_event.timestamp,
         }
 
         buttons = data["components"][0]["components"]
         assert (
-            buttons[0]["custom_id"] == f"{DiscordComponentCustomIds.RESOLVE}:{self.event.group.id}"
+            buttons[0]["custom_id"]
+            == f"{DiscordComponentCustomIds.RESOLVE}:{self.group_event.group.id}"
         )
         assert (
-            buttons[1]["custom_id"] == f"{DiscordComponentCustomIds.ARCHIVE}:{self.event.group.id}"
+            buttons[1]["custom_id"]
+            == f"{DiscordComponentCustomIds.ARCHIVE}:{self.group_event.group.id}"
         )
         assert (
             buttons[2]["custom_id"]
-            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.event.group.id}"
+            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.group_event.group.id}"
         )
-        mock_record.assert_any_call(
-            "integrations.discord.notification_sent",
-            category="issue_alert",
-            organization_id=self.organization.id,
-            project_id=self.project.id,
-            group_id=self.event.group_id,
-            notification_uuid=notification_uuid,
-            alert_id=None,
+        assert_any_analytics_event(
+            mock_record,
+            DiscordIntegrationNotificationSent(
+                category="issue_alert",
+                organization_id=self.organization.id,
+                project_id=self.project.id,
+                group_id=self.group_event.group_id,
+                notification_uuid=notification_uuid,
+                alert_id=None,
+            ),
         )
-        mock_record.assert_called_with(
-            "alert.sent",
-            provider="discord",
-            alert_id="",
-            alert_type="issue_alert",
-            organization_id=self.organization.id,
-            project_id=self.project.id,
-            external_id=self.channel_id,
-            notification_uuid=notification_uuid,
+        assert_last_analytics_event(
+            mock_record,
+            AlertSentEvent(
+                provider="discord",
+                alert_id="",
+                alert_type="issue_alert",
+                organization_id=self.organization.id,
+                project_id=self.project.id,
+                external_id=self.channel_id,
+                notification_uuid=notification_uuid,
+            ),
         )
 
     @responses.activate
-    def test_has_releases(self):
+    def test_has_releases(self) -> None:
         release = Release.objects.create(
             organization_id=self.organization.id,
             version="1.0",
         )
         release.add_project(self.project)
 
-        results = list(self.rule.after(self.event))
+        results = list(self.rule.after(self.group_event))
         assert len(results) == 1
 
-        results[0].callback(self.event, futures=[])
+        results[0].callback(self.group_event, futures=[])
 
         body = responses.calls[0].request.body
         data = orjson.loads(body)
@@ -195,14 +207,15 @@ class DiscordIssueAlertTest(RuleTestCase):
         buttons = data["components"][0]["components"]
         assert (
             buttons[0]["custom_id"]
-            == f"{DiscordComponentCustomIds.RESOLVE_DIALOG}:{self.event.group.id}"
+            == f"{DiscordComponentCustomIds.RESOLVE_DIALOG}:{self.group_event.group.id}"
         )
         assert (
-            buttons[1]["custom_id"] == f"{DiscordComponentCustomIds.ARCHIVE}:{self.event.group.id}"
+            buttons[1]["custom_id"]
+            == f"{DiscordComponentCustomIds.ARCHIVE}:{self.group_event.group.id}"
         )
         assert (
             buttons[2]["custom_id"]
-            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.event.group.id}"
+            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.group_event.group.id}"
         )
 
     @responses.activate
@@ -210,11 +223,11 @@ class DiscordIssueAlertTest(RuleTestCase):
         "sentry.integrations.discord.message_builder.issues.Group.get_status",
         return_value=GroupStatus.RESOLVED,
     )
-    def test_resolved(self, mock_get_status):
-        results = list(self.rule.after(self.event))
+    def test_resolved(self, mock_get_status: mock.MagicMock) -> None:
+        results = list(self.rule.after(self.group_event))
         assert len(results) == 1
 
-        results[0].callback(self.event, futures=[])
+        results[0].callback(self.group_event, futures=[])
 
         body = responses.calls[0].request.body
         data = orjson.loads(body)
@@ -222,14 +235,15 @@ class DiscordIssueAlertTest(RuleTestCase):
         buttons = data["components"][0]["components"]
         assert (
             buttons[0]["custom_id"]
-            == f"{DiscordComponentCustomIds.UNRESOLVE}:{self.event.group.id}"
+            == f"{DiscordComponentCustomIds.UNRESOLVE}:{self.group_event.group.id}"
         )
         assert (
-            buttons[1]["custom_id"] == f"{DiscordComponentCustomIds.ARCHIVE}:{self.event.group.id}"
+            buttons[1]["custom_id"]
+            == f"{DiscordComponentCustomIds.ARCHIVE}:{self.group_event.group.id}"
         )
         assert (
             buttons[2]["custom_id"]
-            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.event.group.id}"
+            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.group_event.group.id}"
         )
 
     @responses.activate
@@ -237,58 +251,45 @@ class DiscordIssueAlertTest(RuleTestCase):
         "sentry.integrations.discord.message_builder.issues.Group.get_status",
         return_value=GroupStatus.IGNORED,
     )
-    def test_ignored(self, mock_get_status):
-        results = list(self.rule.after(self.event))
+    def test_ignored(self, mock_get_status: mock.MagicMock) -> None:
+        results = list(self.rule.after(self.group_event))
         assert len(results) == 1
 
-        results[0].callback(self.event, futures=[])
+        results[0].callback(self.group_event, futures=[])
 
         body = responses.calls[0].request.body
         data = orjson.loads(body)
 
         buttons = data["components"][0]["components"]
         assert (
-            buttons[0]["custom_id"] == f"{DiscordComponentCustomIds.RESOLVE}:{self.event.group.id}"
+            buttons[0]["custom_id"]
+            == f"{DiscordComponentCustomIds.RESOLVE}:{self.group_event.group.id}"
         )
         assert (
             buttons[1]["custom_id"]
-            == f"{DiscordComponentCustomIds.MARK_ONGOING}:{self.event.group.id}"
+            == f"{DiscordComponentCustomIds.MARK_ONGOING}:{self.group_event.group.id}"
         )
         assert (
             buttons[2]["custom_id"]
-            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.event.group.id}"
+            == f"{DiscordComponentCustomIds.ASSIGN_DIALOG}:{self.group_event.group.id}"
         )
 
     @responses.activate
-    def test_feature_flag_disabled(self):
-        results = list(self.rule.after(self.event))
+    def test_feature_flag_disabled(self) -> None:
+        results = list(self.rule.after(self.group_event))
         assert len(results) == 1
-        results[0].callback(self.event, futures=[])
+        results[0].callback(self.group_event, futures=[])
 
         responses.assert_call_count(f"{MESSAGE_URL.format(channel_id=self.channel_id)}", 0)
 
     @responses.activate
-    def test_integration_removed(self):
+    def test_integration_removed(self) -> None:
         integration_service.delete_integration(integration_id=self.discord_integration.id)
-        results = list(self.rule.after(self.event))
+        results = list(self.rule.after(self.group_event))
         assert len(results) == 0
 
     @responses.activate
-    @mock.patch(
-        "sentry.integrations.discord.actions.issue_alert.form.validate_channel_id",
-        return_value=None,
-    )
-    def test_get_form_instance(self, mock_validate_channel_id):
-        form = self.rule.get_form_instance()
-        form.full_clean()
-        assert form.is_valid()
-        assert int(form.cleaned_data["server"]) == self.discord_integration.id
-        assert form.cleaned_data["channel_id"] == self.channel_id
-        assert form.cleaned_data["tags"] == self.tags
-        assert mock_validate_channel_id.call_count == 1
-
-    @responses.activate
-    def test_label(self):
+    def test_label(self) -> None:
         label = self.rule.render_label()
         assert (
             label
@@ -297,7 +298,7 @@ class DiscordIssueAlertTest(RuleTestCase):
 
 
 class DiscordNotifyServiceFormTest(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.guild_id = "guild-id"
         self.channel_id = "12345678910"
         self.discord_integration = self.create_integration(
@@ -322,7 +323,7 @@ class DiscordNotifyServiceFormTest(TestCase):
             integrations=self.integrations,
         )
 
-    def test_has_choices(self):
+    def test_has_choices(self) -> None:
         form = DiscordNotifyServiceForm(integrations=self.integrations)
         assert form.fields["server"].choices == [  # type: ignore[attr-defined]
             (self.discord_integration.id, self.discord_integration.name),
@@ -333,21 +334,28 @@ class DiscordNotifyServiceFormTest(TestCase):
         "sentry.integrations.discord.actions.issue_alert.form.validate_channel_id",
         return_value=None,
     )
-    def test_valid(self, mock_validate_channel_id):
+    def test_valid(self, mock_validate_channel_id: mock.MagicMock) -> None:
         self.form.full_clean()
         assert self.form.is_valid()
         assert mock_validate_channel_id.call_count == 1
 
+    @responses.activate
     @mock.patch(
         "sentry.integrations.discord.actions.issue_alert.form.get_channel_id_from_url",
         return_value="",
     )
-    def test_no_channel_id(self, mock_get_channel_id_from_url):
+    def test_no_channel_id(self, mock_get_channel_id_from_url: mock.MagicMock) -> None:
+        responses.add(
+            responses.GET,
+            f"{DISCORD_BASE_URL}{CHANNEL_URL.format(channel_id='')}",
+            status=400,
+        )
         self.form.full_clean()
         assert not self.form.is_valid()
         assert mock_get_channel_id_from_url.call_count == 1
+        assert len(responses.calls) == 1
 
-    def test_no_server(self):
+    def test_no_server(self) -> None:
         form = DiscordNotifyServiceForm(integrations=self.integrations)
         form.full_clean()
         assert not form.is_valid()
@@ -356,7 +364,7 @@ class DiscordNotifyServiceFormTest(TestCase):
         "sentry.integrations.discord.actions.issue_alert.form.validate_channel_id",
         return_value=None,
     )
-    def test_no_tags(self, mock_validate_channel_id):
+    def test_no_tags(self, mock_validate_channel_id: mock.MagicMock) -> None:
         self.form.full_clean()
         assert self.form.is_valid()
         assert mock_validate_channel_id.call_count == 1
@@ -365,7 +373,7 @@ class DiscordNotifyServiceFormTest(TestCase):
         "sentry.integrations.discord.actions.issue_alert.form.validate_channel_id",
         side_effect=ValidationError("bad"),
     )
-    def test_invalid_channel_id(self, mock_validate_channel_id):
+    def test_invalid_channel_id(self, mock_validate_channel_id: mock.MagicMock) -> None:
         self.form.full_clean()
         assert not self.form.is_valid()
         assert mock_validate_channel_id.call_count == 1
@@ -374,7 +382,7 @@ class DiscordNotifyServiceFormTest(TestCase):
         "sentry.integrations.discord.actions.issue_alert.form.validate_channel_id",
         side_effect=ApiTimeoutError("Discord channel lookup timed out"),
     )
-    def test_channel_id_lookup_timeout(self, mock_validate_channel_id):
+    def test_channel_id_lookup_timeout(self, mock_validate_channel_id: mock.MagicMock) -> None:
         form = DiscordNotifyServiceForm(
             data={
                 "server": self.discord_integration.id,
@@ -388,7 +396,7 @@ class DiscordNotifyServiceFormTest(TestCase):
         assert not form.is_valid()
         assert mock_validate_channel_id.call_count == 1
 
-    def test_get_channel_id_bad(self):
+    def test_get_channel_id_bad(self) -> None:
         form = DiscordNotifyServiceForm(
             data={
                 "server": self.discord_integration.id,
@@ -405,7 +413,7 @@ class DiscordNotifyServiceFormTest(TestCase):
         "sentry.integrations.discord.actions.issue_alert.form.validate_channel_id",
         return_value=None,
     )
-    def test_get_channel_id_updates(self, mock_validate_channel_id):
+    def test_get_channel_id_updates(self, mock_validate_channel_id: mock.MagicMock) -> None:
         form = DiscordNotifyServiceForm(
             data={
                 "server": self.discord_integration.id,

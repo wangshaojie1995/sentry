@@ -1,94 +1,108 @@
-import {Fragment} from 'react';
-import uniqBy from 'lodash/uniqBy';
+import {skipToken, useQuery, useMutation} from '@tanstack/react-query';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {openModal} from 'sentry/actionCreators/modal';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
+import {useModal} from '@sentry/scraps/modal';
+import {toast} from '@sentry/scraps/toast';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
 import type {
   ExternalActorMapping,
   ExternalActorMappingOrSuggestion,
   Integration,
 } from 'sentry/types/integrations';
-import type {WithRouterProps} from 'sentry/types/legacyReactRouter';
-import type {Organization, Team} from 'sentry/types/organization';
-import {sentryNameToOption} from 'sentry/utils/integrationUtil';
-import withOrganization from 'sentry/utils/withOrganization';
-// eslint-disable-next-line no-restricted-imports
-import withSentryRouter from 'sentry/utils/withSentryRouter';
+import type {Team} from 'sentry/types/organization';
+import {apiOptions, selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import IntegrationExternalMappingForm from './integrationExternalMappingForm';
-import IntegrationExternalMappings from './integrationExternalMappings';
+import {IntegrationExternalMappingForm} from './integrationExternalMappingForm';
+import {IntegrationExternalMappings} from './integrationExternalMappings';
 
-type Props = DeprecatedAsyncComponent['props'] &
-  WithRouterProps & {
-    integration: Integration;
-    organization: Organization;
+type Props = {integration: Integration};
+
+export function IntegrationExternalTeamMappings(props: Props) {
+  const {openModal} = useModal();
+
+  const {integration} = props;
+  const organization = useOrganization();
+  const location = useLocation();
+  // We paginate on this query, since we're filtering by hasExternalTeams:true
+  const {
+    data: teamsResponse,
+    refetch: refetchTeams,
+    isPending: isTeamsPending,
+    isError: isTeamsError,
+  } = useQuery({
+    ...apiOptions.as<Team[]>()('/organizations/$organizationIdOrSlug/teams/', {
+      path: {organizationIdOrSlug: organization.slug},
+      query: {...location.query, hasExternalTeams: 'true'},
+      staleTime: 0,
+    }),
+    select: selectJsonWithHeaders,
+  });
+  const teams = teamsResponse?.json ?? [];
+  const teamsPageLinks = teamsResponse?.headers.Link ?? '';
+  // We use this query as defaultOptions to reduce identical API calls
+  const {
+    data: initialResults = [],
+    refetch: refetchInitialResults,
+    isPending: isInitialResultsPending,
+    isError: isInitialResultsError,
+  } = useQuery(
+    apiOptions.as<Team[]>()('/organizations/$organizationIdOrSlug/teams/', {
+      path: {organizationIdOrSlug: organization.slug},
+      staleTime: 0,
+    })
+  );
+
+  const fetchData = () => {
+    return Promise.all([refetchTeams(), refetchInitialResults()]);
   };
 
-type State = DeprecatedAsyncComponent['state'] & {
-  initialResults: Team[];
-  queryResults: {
-    // For inline forms, the mappingKey will be the external name (since multiple will be rendered at one time)
-    // For the modal form, the mappingKey will be this.modalMappingKey (since only one modal form is rendered at any time)
-    [mappingKey: string]: Team[];
-  };
-  teams: Team[];
-};
-
-class IntegrationExternalTeamMappings extends DeprecatedAsyncComponent<Props, State> {
-  getDefaultState() {
-    return {
-      ...super.getDefaultState(),
-      teams: [],
-      initialResults: [],
-      queryResults: {},
-    };
-  }
-
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization, location} = this.props;
-    return [
-      // We paginate on this query, since we're filtering by hasExternalTeams:true
-      [
-        'teams',
-        `/organizations/${organization.slug}/teams/`,
-        {query: {...location?.query, query: 'hasExternalTeams:true'}},
-      ],
-      // We use this query as defaultOptions to reduce identical API calls
-      ['initialResults', `/organizations/${organization.slug}/teams/`],
-    ];
-  }
-
-  handleDelete = async (mapping: ExternalActorMapping) => {
-    try {
-      const {organization} = this.props;
-      const {teams} = this.state;
+  const deleteMutation = useMutation({
+    mutationFn: (mapping: ExternalActorMapping) => {
       const team = teams.find(item => item.id === mapping.teamId);
       if (!team) {
         throw new Error('Cannot find correct team slug.');
       }
-      const endpoint = `/teams/${organization.slug}/${team.slug}/external-teams/${mapping.id}/`;
-
-      await this.api.requestPromise(endpoint, {
+      return fetchMutation({
+        url: getApiUrl(
+          '/teams/$organizationIdOrSlug/$teamIdOrSlug/external-teams/$externalTeamId/',
+          {
+            path: {
+              organizationIdOrSlug: organization.slug,
+              teamIdOrSlug: team.slug,
+              externalTeamId: mapping.id,
+            },
+          }
+        ),
         method: 'DELETE',
       });
-      // remove config and update state
-      addSuccessMessage(t('Deletion successful'));
-      this.fetchData();
-    } catch {
-      // no 4xx errors should happen on delete
-      addErrorMessage(t('An error occurred'));
-    }
+    },
+    onSuccess: () => {
+      toast.success(t('Deletion successful'));
+      fetchData();
+    },
+    onError: () => {
+      toast.error(t('An error occurred'));
+    },
+  });
+
+  if (isTeamsPending || isInitialResultsPending) {
+    return <LoadingIndicator />;
+  }
+  if (isTeamsError || isInitialResultsError) {
+    return <LoadingError onRetry={() => fetchData()} />;
+  }
+
+  const handleSubmitSuccess = () => {
+    fetchData();
   };
 
-  handleSubmitSuccess = () => {
-    this.fetchData();
-  };
-
-  get mappings() {
-    const {integration} = this.props;
-    const {teams} = this.state;
+  const mappings = () => {
     const externalTeamMappings = teams.reduce<ExternalActorMapping[]>((acc, team) => {
       const {externalTeams} = team;
       acc.push(
@@ -99,111 +113,68 @@ class IntegrationExternalTeamMappings extends DeprecatedAsyncComponent<Props, St
       return acc;
     }, []);
     return externalTeamMappings.sort((a, b) => parseInt(a.id, 10) - parseInt(b.id, 10));
-  }
-
-  modalMappingKey = '__MODAL_RESULTS__';
-
-  get dataEndpoint() {
-    const {organization} = this.props;
-    return `/organizations/${organization.slug}/teams/`;
-  }
-
-  get defaultTeamOptions() {
-    const {initialResults} = this.state;
-    return this.sentryNamesMapper(initialResults).map(sentryNameToOption);
-  }
-
-  getBaseFormEndpoint(mapping?: ExternalActorMappingOrSuggestion) {
-    if (!mapping) {
-      return '';
-    }
-    const {organization} = this.props;
-    const {queryResults, initialResults} = this.state;
-    const fieldResults =
-      queryResults[mapping.externalName] ?? queryResults[this.modalMappingKey];
-    const team =
-      // First, search for the team in the query results...
-      fieldResults?.find(item => item.id === mapping.teamId) ??
-      // Then in the initial results, if nothing was found.
-      initialResults?.find(item => item.id === mapping.teamId);
-    return `/teams/${organization.slug}/${team?.slug ?? ''}/external-teams/`;
-  }
-
-  sentryNamesMapper(teams: Team[]) {
-    return teams.map(({id, slug}) => ({id, name: slug}));
-  }
-
-  /**
-   * This method combines the results from searches made on a form dropping repeated entries
-   * that have identical 'id's. This is because we need the result of the search query when
-   * the user submits to get the team slug, but it won't always be the last query they've made.
-   *
-   * If they search (but not select) after making a selection, and we didn't keep a running collection of results,
-   * we wouldn't have the team to generate the endpoint from.
-   */
-  combineResultsById = (resultList1: any, resultList2: any) => {
-    return uniqBy([...resultList1, ...resultList2], 'id');
   };
 
-  handleResults = (results: any, mappingKey?: string) => {
-    if (mappingKey) {
-      const {queryResults} = this.state;
-      this.setState({
-        queryResults: {
-          ...queryResults,
-          // Ensure we always have a team to pull the slug from
-          [mappingKey]: this.combineResultsById(results, queryResults[mappingKey] ?? []),
-        },
+  const defaultTeamOptions = () => {
+    return initialResults.map(({id, slug}) => ({value: {id, name: slug}, label: slug}));
+  };
+
+  const getBaseFormEndpoint = (mapping?: ExternalActorMappingOrSuggestion) => {
+    if (!mapping) {
+      return getApiUrl('/teams/$organizationIdOrSlug/$teamIdOrSlug/external-teams/', {
+        path: skipToken,
       });
     }
+    // Search both initialResults and teams (filtered by hasExternalTeams).
+    // Fall back to sentryName from the mutation data for teams found via search
+    // that aren't in either list.
+    const team =
+      initialResults?.find(item => item.id === mapping.teamId) ??
+      teams.find(item => item.id === mapping.teamId);
+    const teamSlug = team?.slug ?? ('sentryName' in mapping ? mapping.sentryName : '');
+    const externalTeamId = 'id' in mapping ? mapping.id : null;
+    return externalTeamId
+      ? getApiUrl(
+          '/teams/$organizationIdOrSlug/$teamIdOrSlug/external-teams/$externalTeamId/',
+          {
+            path: {
+              organizationIdOrSlug: organization.slug,
+              teamIdOrSlug: teamSlug,
+              externalTeamId,
+            },
+          }
+        )
+      : getApiUrl('/teams/$organizationIdOrSlug/$teamIdOrSlug/external-teams/', {
+          path: {organizationIdOrSlug: organization.slug, teamIdOrSlug: teamSlug},
+        });
   };
 
-  openModal = (mapping?: ExternalActorMappingOrSuggestion) => {
-    const {integration} = this.props;
-    openModal(({Body, Header, closeModal}) => (
-      <Fragment>
-        <Header closeButton>{t('Configure External Team Mapping')}</Header>
-        <Body>
-          <IntegrationExternalMappingForm
-            type="team"
-            integration={integration}
-            dataEndpoint={this.dataEndpoint}
-            getBaseFormEndpoint={map => this.getBaseFormEndpoint(map)}
-            defaultOptions={this.defaultTeamOptions}
-            mapping={mapping}
-            mappingKey={this.modalMappingKey}
-            sentryNamesMapper={this.sentryNamesMapper}
-            onCancel={closeModal}
-            onResults={this.handleResults}
-            onSubmitSuccess={() => {
-              this.handleSubmitSuccess();
-              closeModal();
-            }}
-          />
-        </Body>
-      </Fragment>
+  const onCreate = () => {
+    openModal(modalProps => (
+      <IntegrationExternalMappingForm
+        {...modalProps}
+        type="team"
+        integration={integration}
+        getBaseFormEndpoint={map => getBaseFormEndpoint(map)}
+        defaultOptions={defaultTeamOptions()}
+        onSubmitSuccess={handleSubmitSuccess}
+      />
     ));
   };
 
-  renderBody() {
-    const {integration} = this.props;
-    const {teamsPageLinks} = this.state;
-    return (
-      <IntegrationExternalMappings
-        type="team"
-        integration={integration}
-        mappings={this.mappings}
-        dataEndpoint={this.dataEndpoint}
-        getBaseFormEndpoint={mapping => this.getBaseFormEndpoint(mapping)}
-        defaultOptions={this.defaultTeamOptions}
-        sentryNamesMapper={this.sentryNamesMapper}
-        onCreate={this.openModal}
-        onDelete={this.handleDelete}
-        pageLinks={teamsPageLinks}
-        onResults={this.handleResults}
-      />
-    );
-  }
+  return (
+    <IntegrationExternalMappings
+      type="team"
+      integration={integration}
+      mappings={mappings()}
+      getBaseFormEndpoint={mapping => getBaseFormEndpoint(mapping)}
+      defaultOptions={defaultTeamOptions()}
+      onCreate={onCreate}
+      onDelete={deleteMutation.mutate}
+      onSubmitSuccess={async () => {
+        await fetchData();
+      }}
+      pageLinks={teamsPageLinks}
+    />
+  );
 }
-
-export default withSentryRouter(withOrganization(IntegrationExternalTeamMappings));

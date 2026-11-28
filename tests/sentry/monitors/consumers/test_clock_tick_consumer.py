@@ -6,10 +6,12 @@ from arroyo.backends.local.backend import LocalBroker
 from arroyo.backends.local.storages.memory import MemoryMessageStorage
 from arroyo.commit import ONCE_PER_SECOND
 from arroyo.processing.processor import StreamProcessor
+from arroyo.processing.strategies import ProcessingStrategy
 from arroyo.types import BrokerValue, Message, Partition, Topic
 from django.test.utils import override_settings
 from django.utils import timezone
 
+import sentry.testutils.thread_leaks.pytest as thread_leaks
 from sentry.monitors.clock_dispatch import try_monitor_clock_tick
 from sentry.monitors.consumers.clock_tasks_consumer import MonitorClockTasksStrategyFactory
 from sentry.monitors.consumers.clock_tick_consumer import (
@@ -22,7 +24,6 @@ from sentry.monitors.models import (
     MonitorCheckIn,
     MonitorEnvironment,
     MonitorStatus,
-    MonitorType,
     ScheduleType,
 )
 from sentry.monitors.system_incidents import DecisionResult, TickAnomalyDecision
@@ -32,7 +33,7 @@ from sentry.testutils.helpers.options import override_options
 partition = Partition(Topic("test"), 0)
 
 
-def create_consumer():
+def create_consumer() -> ProcessingStrategy[KafkaPayload]:
     factory = MonitorClockTickStrategyFactory()
     commit = mock.Mock()
     return factory.create_with_partitions(commit, {partition: 0})
@@ -43,10 +44,10 @@ def create_consumer():
 @mock.patch("sentry.monitors.consumers.clock_tick_consumer.process_clock_tick_for_system_incidents")
 @override_options({"crons.system_incidents.use_decisions": True})
 def test_simple(
-    mock_process_clock_tick_for_system_incidents,
-    mock_dispatch_check_timeout,
-    mock_dispatch_check_missing,
-):
+    mock_process_clock_tick_for_system_incidents: mock.MagicMock,
+    mock_dispatch_check_timeout: mock.MagicMock,
+    mock_dispatch_check_missing: mock.MagicMock,
+) -> None:
     consumer = create_consumer()
 
     ts = timezone.now().replace(second=0, microsecond=0)
@@ -80,11 +81,11 @@ def test_simple(
 @mock.patch("sentry.monitors.consumers.clock_tick_consumer.process_clock_tick_for_system_incidents")
 @override_options({"crons.system_incidents.use_decisions": True})
 def test_incident_mark_unknown(
-    mock_process_clock_tick_for_system_incidents,
-    mock_dispatch_check_timeout,
-    mock_dispatch_check_missing,
-    mock_dispatch_mark_unknown,
-):
+    mock_process_clock_tick_for_system_incidents: mock.MagicMock,
+    mock_dispatch_check_timeout: mock.MagicMock,
+    mock_dispatch_check_missing: mock.MagicMock,
+    mock_dispatch_mark_unknown: mock.MagicMock,
+) -> None:
     """
     Test that during an incident we mark in-progress check-ins as unknown and
     do NOT dispatch mark timeouts.
@@ -117,8 +118,9 @@ def test_incident_mark_unknown(
 
 
 class MonitorsClockTickEndToEndTest(TestCase):
+    @thread_leaks.thread_leak_allowlist(reason="monitors", issue=97032)
     @override_settings(SENTRY_EVENTSTREAM="sentry.eventstream.kafka.KafkaEventStream")
-    def test_end_to_end(self):
+    def test_end_to_end(self) -> None:
         ts = timezone.now().replace(second=0, microsecond=0)
 
         broker: LocalBroker[KafkaPayload] = LocalBroker(MemoryMessageStorage())
@@ -134,7 +136,6 @@ class MonitorsClockTickEndToEndTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=self.organization.id,
             project_id=self.project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule": "* * * * *",
                 "schedule_type": ScheduleType.CRONTAB,
@@ -150,10 +151,8 @@ class MonitorsClockTickEndToEndTest(TestCase):
             next_checkin=ts - timedelta(minutes=1),
             next_checkin_latest=ts,
         )
-        checkin = MonitorCheckIn.objects.create(
-            monitor=monitor,
+        checkin = self.create_monitor_checkin(
             monitor_environment=monitor_environment,
-            project_id=self.project.id,
             status=CheckInStatus.IN_PROGRESS,
             date_added=ts - timedelta(minutes=1),
             timeout_at=ts,

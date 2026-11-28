@@ -1,8 +1,9 @@
 import {cloneElement, useCallback, useMemo, useRef} from 'react';
 import styled from '@emotion/styled';
 
+import {Flex, Stack} from '@sentry/scraps/layout';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {FlamegraphPreferences} from 'sentry/utils/profiling/flamegraph/flamegraphStateProvider/reducers/flamegraphPreferences';
 import type {FlamegraphTheme} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
 import {useFlamegraphPreferences} from 'sentry/utils/profiling/flamegraph/hooks/useFlamegraphPreferences';
@@ -17,7 +18,6 @@ import {CollapsibleTimeline, CollapsibleTimelineLabel} from './collapsibleTimeli
 // 30px is the min height to where the drawer can still be resized
 const MIN_FLAMEGRAPH_DRAWER_DIMENSIONS: [number, number] = [680, 30];
 const FLAMEGRAPH_DRAWER_INITIAL_HEIGHT = 166;
-const TIMELINE_LABEL_HEIGHT = 20;
 const EMPTY_TIMELINE_HEIGHT = 80;
 
 interface FlamegraphLayoutProps {
@@ -57,10 +57,10 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
 
       if (isSidebarLayout) {
         flamegraphDrawerRef.current.style.width = `${maybeOldSize ?? newSize}px`;
-        flamegraphDrawerRef.current.style.height = `100%`;
+        flamegraphDrawerRef.current.style.height = '100%';
       } else {
         flamegraphDrawerRef.current.style.height = `${maybeOldSize ?? newSize}px`;
-        flamegraphDrawerRef.current.style.width = `100%`;
+        flamegraphDrawerRef.current.style.width = '100%';
       }
     };
 
@@ -107,41 +107,26 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
 
   const onOpenUIFrames = useCallback(
     () =>
-      dispatch({
-        type: 'toggle timeline',
-        payload: {timeline: 'ui_frames', value: true},
-      }),
+      dispatch({type: 'toggle timeline', payload: {timeline: 'ui_frames', value: true}}),
     [dispatch]
   );
 
   const onCloseUIFrames = useCallback(
     () =>
-      dispatch({
-        type: 'toggle timeline',
-        payload: {timeline: 'ui_frames', value: false},
-      }),
+      dispatch({type: 'toggle timeline', payload: {timeline: 'ui_frames', value: false}}),
     [dispatch]
   );
 
   const onOpenCpuChart = useCallback(() => {
-    dispatch({
-      type: 'toggle timeline',
-      payload: {timeline: 'cpu_chart', value: true},
-    });
+    dispatch({type: 'toggle timeline', payload: {timeline: 'cpu_chart', value: true}});
   }, [dispatch]);
 
   const onCloseCpuChart = useCallback(() => {
-    dispatch({
-      type: 'toggle timeline',
-      payload: {timeline: 'cpu_chart', value: false},
-    });
+    dispatch({type: 'toggle timeline', payload: {timeline: 'cpu_chart', value: false}});
   }, [dispatch]);
 
   const onOpenMemoryChart = useCallback(() => {
-    dispatch({
-      type: 'toggle timeline',
-      payload: {timeline: 'memory_chart', value: true},
-    });
+    dispatch({type: 'toggle timeline', payload: {timeline: 'memory_chart', value: true}});
   }, [dispatch]);
 
   const onCloseMemoryChart = useCallback(() => {
@@ -171,16 +156,16 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
       (spansTreeDepth + flamegraphTheme.SIZES.SPANS_DEPTH_OFFSET) *
         flamegraphTheme.SIZES.SPANS_BAR_HEIGHT,
       flamegraphTheme.SIZES.MAX_SPANS_HEIGHT
-    ) + TIMELINE_LABEL_HEIGHT;
+    ) + flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT;
 
   return (
-    <FlamegraphLayoutContainer>
+    <Flex flex="1 1 100%">
       <FlamegraphGrid layout={layout}>
         <MinimapContainer
           containerHeight={
             timelines.minimap
               ? flamegraphTheme.SIZES.MINIMAP_HEIGHT
-              : TIMELINE_LABEL_HEIGHT
+              : flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT
           }
         >
           <CollapsibleTimeline
@@ -197,7 +182,7 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
             containerHeight={
               timelines.ui_frames
                 ? flamegraphTheme.SIZES.UI_FRAMES_HEIGHT
-                : TIMELINE_LABEL_HEIGHT
+                : flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT
             }
           >
             <CollapsibleTimeline
@@ -215,7 +200,7 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
             containerHeight={
               timelines.battery_chart
                 ? flamegraphTheme.SIZES.BATTERY_CHART_HEIGHT
-                : TIMELINE_LABEL_HEIGHT
+                : flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT
             }
           >
             <CollapsibleTimeline
@@ -233,7 +218,7 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
             containerHeight={
               timelines.memory_chart
                 ? flamegraphTheme.SIZES.MEMORY_CHART_HEIGHT
-                : TIMELINE_LABEL_HEIGHT
+                : flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT
             }
           >
             <CollapsibleTimeline
@@ -251,7 +236,7 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
             containerHeight={
               timelines.cpu_chart
                 ? flamegraphTheme.SIZES.CPU_CHART_HEIGHT
-                : TIMELINE_LABEL_HEIGHT
+                : flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT
             }
           >
             <CollapsibleTimeline
@@ -272,11 +257,11 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
                 ? props.spansTreeDepth
                   ? spansTimelineHeight
                   : EMPTY_TIMELINE_HEIGHT
-                : TIMELINE_LABEL_HEIGHT
+                : flamegraphTheme.SIZES.TIMELINE_LABEL_HEIGHT
             }
           >
             <CollapsibleTimeline
-              title={t('Transaction')}
+              title={t('Trace')}
               open={timelines.transaction_spans}
               onOpen={onOpenSpans}
               onClose={onCloseSpans}
@@ -285,18 +270,18 @@ export function FlamegraphLayout(props: FlamegraphLayoutProps) {
             </CollapsibleTimeline>
           </SpansContainer>
         ) : null}
-        <ZoomViewContainer>
+        <Stack flex="1 1 100%" position="relative" area="flamegraph">
           <ProfileLabel>{t('Profile')}</ProfileLabel>
           {props.flamegraph}
-        </ZoomViewContainer>
+        </Stack>
         <FlamegraphDrawerContainer ref={flamegraphDrawerRef} layout={layout}>
           {cloneElement(props.flamegraphDrawer, {
             onResize: onMouseDown,
             onResizeReset: onDoubleClick,
-          })}
+          } as any)}
         </FlamegraphDrawerContainer>
       </FlamegraphGrid>
-    </FlamegraphLayoutContainer>
+    </Flex>
   );
 }
 
@@ -306,25 +291,18 @@ const ProfileLabel = styled(CollapsibleTimelineLabel)`
   left: 0;
   background: linear-gradient(
     90deg,
-    ${p => p.theme.backgroundSecondary} 0%,
-    ${p => p.theme.backgroundSecondary} 80%,
+    ${p => p.theme.tokens.background.secondary} 0%,
+    ${p => p.theme.tokens.background.secondary} 80%,
     transparent 100%
   );
-  padding-right: ${space(2)};
+  padding-right: ${p => p.theme.space.xl};
   z-index: 1;
   /* Visually align with the grid */
   transform: translateY(1px);
 `;
 
-const FlamegraphLayoutContainer = styled('div')`
-  display: flex;
-  flex: 1 1 100%;
-`;
-
-const FlamegraphGrid = styled('div')<{
-  layout?: FlamegraphPreferences['layout'];
-}>`
-  background-color: ${p => p.theme.background};
+const FlamegraphGrid = styled('div')<{layout?: FlamegraphPreferences['layout']}>`
+  background-color: ${p => p.theme.tokens.background.primary};
   display: grid;
   width: 100%;
   grid-template-rows: ${({layout}) =>
@@ -337,8 +315,8 @@ const FlamegraphGrid = styled('div')<{
     layout === 'table bottom'
       ? '100%'
       : layout === 'table left'
-        ? `min-content auto`
-        : `auto min-content`};
+        ? 'min-content auto'
+        : 'auto min-content'};
 
   /* false positive for grid layout */
   /* stylelint-disable */
@@ -385,14 +363,6 @@ const MinimapContainer = styled('div')<{
   grid-area: minimap;
   display: flex;
   flex-direction: column;
-`;
-
-const ZoomViewContainer = styled('div')`
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 100%;
-  grid-area: flamegraph;
-  position: relative;
 `;
 
 const SpansContainer = styled('div')<{

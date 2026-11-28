@@ -6,14 +6,12 @@ from django.db import models
 from django.utils import timezone
 
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import Model, region_silo_model
+from sentry.db.models import Model, cell_silo_model
 from sentry.db.models.fields.bounded import BoundedBigIntegerField
 from sentry.db.models.manager.base import BaseManager
 from sentry.sentry_metrics.configuration import MAX_INDEXED_COLUMN_LENGTH, UseCaseKey
 
 logger = logging.getLogger(__name__)
-
-from collections.abc import Mapping
 
 
 class BaseIndexer(Model):
@@ -31,7 +29,7 @@ class BaseIndexer(Model):
         abstract = True
 
 
-@region_silo_model
+@cell_silo_model
 class StringIndexer(BaseIndexer):
     __relocation_scope__ = RelocationScope.Excluded
 
@@ -43,25 +41,6 @@ class StringIndexer(BaseIndexer):
         ]
 
 
-@region_silo_model
-class PerfStringIndexer(BaseIndexer):
-    __relocation_scope__ = RelocationScope.Excluded
-    use_case_id = models.CharField(max_length=120)
-
-    class Meta:
-        db_table = "sentry_perfstringindexer"
-        app_label = "sentry"
-        constraints = [
-            models.UniqueConstraint(
-                fields=["string", "organization_id", "use_case_id"],
-                name="perf_unique_org_string_usecase",
-            ),
-        ]
-
-
-IndexerTable = type[BaseIndexer]
-
-TABLE_MAPPING: Mapping[UseCaseKey, IndexerTable] = {
+TABLE_MAPPING: dict[UseCaseKey, type[BaseIndexer]] = {
     UseCaseKey.RELEASE_HEALTH: StringIndexer,
-    UseCaseKey.PERFORMANCE: PerfStringIndexer,
 }

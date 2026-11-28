@@ -1,28 +1,45 @@
-import {fetchMutation, useMutation, useQueryClient} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
+import {useMutation, useQueryClient} from '@tanstack/react-query';
+
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 type TData = unknown;
 type TError = unknown;
 type TVariables = {projectSlug: string; replayId: string};
-type TContext = unknown;
 
-import useOrganization from 'sentry/utils/useOrganization';
-
-export default function useMarkReplayViewed() {
+export function useMarkReplayViewed() {
   const organization = useOrganization();
-  const api = useApi({
-    persistInFlight: false,
-  });
   const queryClient = useQueryClient();
 
-  return useMutation<TData, TError, TVariables, TContext>({
+  return useMutation<TData, TError, TVariables>({
     mutationFn: ({projectSlug, replayId}) => {
-      const url = `/projects/${organization.slug}/${projectSlug}/replays/${replayId}/viewed-by/`;
-      return fetchMutation(api)(['POST', url]);
+      const url = getApiUrl(
+        '/projects/$organizationIdOrSlug/$projectIdOrSlug/replays/$replayId/viewed-by/',
+        {
+          path: {
+            organizationIdOrSlug: organization.slug,
+            projectIdOrSlug: projectSlug,
+            replayId,
+          },
+        }
+      );
+      return fetchMutation({method: 'POST', url});
     },
     onSuccess(_data, {projectSlug, replayId}) {
-      const url = `/projects/${organization.slug}/${projectSlug}/replays/${replayId}/viewed-by/`;
-      queryClient.refetchQueries({queryKey: [url]});
+      queryClient.refetchQueries(
+        apiOptions.queryFilter(
+          '/projects/$organizationIdOrSlug/$projectIdOrSlug/replays/$replayId/viewed-by/',
+          {
+            path: {
+              organizationIdOrSlug: organization.slug,
+              projectIdOrSlug: projectSlug,
+              replayId,
+            },
+          }
+        )
+      );
     },
     retry: false,
   });

@@ -1,6 +1,7 @@
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 
-from sentry.monitors.models import CheckInStatus, MonitorCheckIn
+from sentry.monitors.models import CheckInStatus, MonitorEnvironment
 from sentry.testutils.cases import MonitorTestCase
 from sentry.testutils.helpers.datetime import freeze_time
 
@@ -11,22 +12,26 @@ from sentry.testutils.helpers.datetime import freeze_time
 class BaseMonitorStatsTest(MonitorTestCase):
     __test__ = False
 
-    def add_checkin(self, offset, duration=None, env=None, status=None):
+    def add_checkin(
+        self,
+        offset: Mapping[str, int],
+        duration: int | None = None,
+        env: MonitorEnvironment | None = None,
+        status: int | None = None,
+    ) -> None:
         if status is None:
             status = CheckInStatus.OK
         if env is None:
             env = self.env_prod
 
-        MonitorCheckIn.objects.create(
-            monitor=self.monitor,
+        self.create_monitor_checkin(
             monitor_environment=env,
-            project_id=self.project.id,
             duration=duration,
             date_added=self.monitor.date_added + timedelta(**offset),
             status=status,
         )
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
         self.monitor = self._create_monitor()
@@ -64,7 +69,7 @@ class BaseMonitorStatsTest(MonitorTestCase):
             status=CheckInStatus.TIMEOUT,
         )
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         resp = self.get_success_response(
             self.organization.slug,
             self.monitor.slug,
@@ -91,7 +96,7 @@ class BaseMonitorStatsTest(MonitorTestCase):
         assert hour_two["timeout"] == 2
         assert hour_two["unknown"] == 0
 
-    def test_simple_environment(self):
+    def test_simple_environment(self) -> None:
         resp = self.get_success_response(
             self.organization.slug,
             self.monitor.slug,
@@ -118,7 +123,7 @@ class BaseMonitorStatsTest(MonitorTestCase):
         assert hour_two["timeout"] == 1
         assert hour_two["unknown"] == 0
 
-    def test_multiple_environment(self):
+    def test_multiple_environment(self) -> None:
         resp = self.get_success_response(
             self.organization.slug,
             self.monitor.slug,
@@ -145,7 +150,7 @@ class BaseMonitorStatsTest(MonitorTestCase):
         assert hour_two["timeout"] == 2
         assert hour_two["unknown"] == 0
 
-    def test_bad_monitorenvironment(self):
+    def test_bad_monitorenvironment(self) -> None:
         self.create_environment(name="empty", project=self.project)
         resp = self.get_success_response(
             self.organization.slug,
@@ -172,3 +177,15 @@ class BaseMonitorStatsTest(MonitorTestCase):
         assert hour_two["error"] == 0
         assert hour_two["timeout"] == 0
         assert hour_two["unknown"] == 0
+
+    def test_bucket_limit(self) -> None:
+        self.get_error_response(
+            self.organization.slug,
+            self.monitor.slug,
+            **{
+                "since": 0,
+                "until": self.until.timestamp(),
+                "resolution": "10s",
+            },
+            status_code=400,
+        )

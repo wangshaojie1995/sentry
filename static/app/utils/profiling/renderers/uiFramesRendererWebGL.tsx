@@ -13,11 +13,11 @@ import {
   resizeCanvasToDisplaySize,
   safeGetContext,
 } from 'sentry/utils/profiling/gl/utils';
-import {UIFramesRenderer} from 'sentry/utils/profiling/renderers/UIFramesRenderer';
 import {Rect} from 'sentry/utils/profiling/speedscope';
 import type {UIFrames} from 'sentry/utils/profiling/uiFrames';
 
 import {uiFramesFragment, uiFramesVertext} from './shaders';
+import {UIFramesRenderer} from './UIFramesRenderer';
 
 // These are both mutable and are used to avoid unnecessary allocations during rendering.
 const PHYSICAL_SPACE_PX = new Rect(0, 0, 1, 1);
@@ -33,27 +33,19 @@ class UIFramesRendererWebGL extends UIFramesRenderer {
   frame_types: Float32Array = new Float32Array();
   bounds: Float32Array = new Float32Array();
 
-  colorMap: Map<string | number, number[]> = new Map();
+  colorMap = new Map<string | number, number[]>();
 
   attributes: {
     a_bounds: number | null;
     a_frame_type: number | null;
     a_position: number | null;
-  } = {
-    a_bounds: null,
-    a_frame_type: null,
-    a_position: null,
-  };
+  } = {a_bounds: null, a_frame_type: null, a_position: null};
 
   uniforms: {
     u_border_width: WebGLUniformLocation | null;
     u_model: WebGLUniformLocation | null;
     u_projection: WebGLUniformLocation | null;
-  } = {
-    u_border_width: null,
-    u_model: null,
-    u_projection: null,
-  };
+  } = {u_border_width: null, u_model: null, u_projection: null};
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -161,16 +153,8 @@ class UIFramesRendererWebGL extends UIFramesRenderer {
       throw new Error('Uninitialized WebGL context');
     }
 
-    this.uniforms = {
-      u_border_width: null,
-      u_model: null,
-      u_projection: null,
-    };
-    this.attributes = {
-      a_position: null,
-      a_bounds: null,
-      a_frame_type: null,
-    };
+    this.uniforms = {u_border_width: null, u_model: null, u_projection: null};
+    this.attributes = {a_position: null, a_bounds: null, a_frame_type: null};
 
     const vertexShader = createShader(
       this.ctx,
@@ -229,7 +213,7 @@ class UIFramesRendererWebGL extends UIFramesRenderer {
     this.ctx.useProgram(this.program);
   }
 
-  getColorForFrame(type: 'frozen' | 'slow'): [number, number, number, number] {
+  getColorForFrame(type: 'frozen' | 'slow') {
     if (type === 'frozen') {
       return this.theme.COLORS.UI_FRAME_COLOR_FROZEN;
     }

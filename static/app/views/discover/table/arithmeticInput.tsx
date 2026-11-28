@@ -1,192 +1,169 @@
-import {createRef, Fragment, PureComponent} from 'react';
+import {Fragment, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import styled from '@emotion/styled';
 import isEqual from 'lodash/isEqual';
 
-import type {InputProps} from 'sentry/components/input';
-import Input from 'sentry/components/input';
+import type {InputProps} from '@sentry/scraps/input';
+import {Input} from '@sentry/scraps/input';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Column} from 'sentry/utils/discover/fields';
-import {generateFieldAsString, isLegalEquationColumn} from 'sentry/utils/discover/fields';
+import {
+  generateEquationFieldAsString,
+  isLegalEquationColumn,
+} from 'sentry/utils/discover/fields';
 
 const NONE_SELECTED = -1;
 
-type DropdownOption = {
-  active: boolean;
-  kind: 'field' | 'operator';
+type DropdownOption = {active: boolean; kind: 'field' | 'operator'; value: string};
+
+type DropdownOptionGroup = {options: DropdownOption[]; title: string};
+
+type Props = InputProps & {
+  onUpdate: (value: string) => void;
   value: string;
-};
-
-type DropdownOptionGroup = {
-  options: DropdownOption[];
-  title: string;
-};
-
-type DefaultProps = {
-  options: Column[];
   className?: string;
+  hideFieldOptions?: boolean;
+  options?: Column[];
 };
 
-type Props = DefaultProps &
-  InputProps & {
-    onUpdate: (value: string) => void;
-    value: string;
-    hideFieldOptions?: boolean;
-  };
+export function ArithmeticInput({
+  options = [],
+  onUpdate,
+  value,
+  className,
+  hideFieldOptions,
+  ...inputProps
+}: Props) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const pendingFocusRef = useRef<number | null>(null);
 
-type State = {
-  activeSelection: number;
-  dropdownOptionGroups: DropdownOptionGroup[];
-  dropdownVisible: boolean;
-  partialTerm: string | null;
-  query: string;
-  rawOptions: Column[];
-};
+  const [query, setQuery] = useState(value);
+  const [partialTerm, setPartialTerm] = useState<string | null>(null);
+  const [dropdownVisible, setDropdownVisible] = useState(false);
+  const [activeSelection, setActiveSelection] = useState(NONE_SELECTED);
 
-export default class ArithmeticInput extends PureComponent<Props, State> {
-  static defaultProps: DefaultProps = {
-    options: [],
-  };
+  // Derived-state pattern: reset activeSelection when options change (deep equality),
+  // mirroring getDerivedStateFromProps. Setting state during render is React's
+  // recommended approach for this pattern and avoids a useEffect.
+  const [prevOptions, setPrevOptions] = useState(options);
+  if (!isEqual(prevOptions, options)) {
+    setPrevOptions(options);
+    setActiveSelection(NONE_SELECTED);
+  }
 
-  static getDerivedStateFromProps(props: Readonly<Props>, state: State): State {
-    const changed = !isEqual(state.rawOptions, props.options);
-
-    if (changed) {
-      return {
-        ...state,
-        rawOptions: props.options,
-        dropdownOptionGroups: makeOptions(
-          props.options,
-          state.partialTerm,
-          props.hideFieldOptions
-        ),
-        activeSelection: NONE_SELECTED,
-      };
+  // Apply pending focus position after query state update
+  useLayoutEffect(() => {
+    if (pendingFocusRef.current !== null) {
+      const position = pendingFocusRef.current;
+      pendingFocusRef.current = null;
+      inputRef.current?.focus();
+      inputRef.current?.setSelectionRange(position, position);
     }
+  }, [query]);
 
-    return {...state};
+  const dropdownOptionGroups = useMemo(() => {
+    const groups = makeOptions(options, partialTerm, hideFieldOptions);
+    if (activeSelection >= 0) {
+      const flattenedOptions = groups.flatMap(group => group.options);
+      if (flattenedOptions[activeSelection]) {
+        flattenedOptions[activeSelection]!.active = true;
+      }
+    }
+    return groups;
+  }, [options, partialTerm, hideFieldOptions, activeSelection]);
+
+  function blur() {
+    inputRef.current?.blur();
   }
 
-  state: State = {
-    query: this.props.value,
-    partialTerm: null,
-    rawOptions: this.props.options,
-    dropdownVisible: false,
-    dropdownOptionGroups: makeOptions(
-      this.props.options,
-      null,
-      this.props.hideFieldOptions
-    ),
-    activeSelection: NONE_SELECTED,
-  };
-
-  input = createRef<HTMLInputElement>();
-
-  blur = () => {
-    this.input.current?.blur();
-  };
-
-  focus = (position: number) => {
-    this.input.current?.focus();
-    this.input.current?.setSelectionRange(position, position);
-  };
-
-  getCursorPosition(): number {
-    return this.input.current?.selectionStart ?? -1;
+  function getCursorPosition(): number {
+    return inputRef.current?.selectionStart ?? -1;
   }
 
-  splitQuery() {
-    const {query} = this.state;
-    const currentPosition = this.getCursorPosition();
+  function splitQuery(currentQuery: string, cursorPosition?: number) {
+    const currentPosition = cursorPosition ?? getCursorPosition();
 
     // The current term is delimited by whitespaces. So if no spaces are found,
     // the entire string is taken to be 1 term.
     //
     // TODO: add support for when there are no spaces
 
-    const matches = [...query.substring(0, currentPosition).matchAll(/\s|^/g)];
+    const matches = [...currentQuery.substring(0, currentPosition).matchAll(/\s|^/g)];
     const match = matches[matches.length - 1]!;
     const startOfTerm = match[0] === '' ? 0 : (match.index || 0) + 1;
 
-    const cursorOffset = query.slice(currentPosition).search(/\s|$/);
+    const cursorOffset = currentQuery.slice(currentPosition).search(/\s|$/);
     const endOfTerm = currentPosition + (cursorOffset === -1 ? 0 : cursorOffset);
 
     return {
       startOfTerm,
       endOfTerm,
-      prefix: query.substring(0, startOfTerm),
-      term: query.substring(startOfTerm, endOfTerm),
-      suffix: query.substring(endOfTerm),
+      prefix: currentQuery.substring(0, startOfTerm),
+      term: currentQuery.substring(startOfTerm, endOfTerm),
+      suffix: currentQuery.substring(endOfTerm),
     };
   }
 
-  handleChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const query = event.target.value.replace('\n', '');
-    this.setState({query}, this.updateAutocompleteOptions);
-  };
+  function updateAutocompleteOptions(currentQuery: string, cursorPosition?: number) {
+    const {term} = splitQuery(currentQuery, cursorPosition);
+    const newPartialTerm = term || null;
+    setPartialTerm(newPartialTerm);
+  }
 
-  handleClick = () => {
-    this.updateAutocompleteOptions();
-  };
-
-  handleFocus = () => {
-    this.setState({dropdownVisible: true});
-  };
-
-  handleBlur = () => {
-    this.props.onUpdate(this.state.query);
-    this.setState({dropdownVisible: false});
-  };
-
-  getSelection(selection: number): DropdownOption | null {
-    const {dropdownOptionGroups} = this.state;
-
+  function getSelection(selection: number): DropdownOption | null {
     for (const group of dropdownOptionGroups) {
       if (selection >= group.options.length) {
         selection -= group.options.length;
         continue;
       }
-
       return group.options[selection]!;
     }
-
     return null;
   }
 
-  handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    const {key} = event;
+  function handleChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const newQuery = event.target.value.replace('\n', '');
+    setQuery(newQuery);
+    updateAutocompleteOptions(newQuery);
+  }
 
-    const {options, hideFieldOptions} = this.props;
-    const {activeSelection, partialTerm} = this.state;
+  function handleClick() {
+    updateAutocompleteOptions(query);
+  }
+
+  function handleFocus() {
+    setDropdownVisible(true);
+  }
+
+  function handleBlur() {
+    onUpdate(query);
+    setDropdownVisible(false);
+  }
+
+  function handleKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    const {key} = event;
     const startedSelection = activeSelection >= 0;
 
     // handle arrow navigation
     if (key === 'ArrowDown' || key === 'ArrowUp') {
       event.preventDefault();
 
-      const newOptionGroups = makeOptions(options, partialTerm, hideFieldOptions);
-      const flattenedOptions = newOptionGroups.flatMap(group => group.options);
+      const flattenedOptions = dropdownOptionGroups.flatMap(group => group.options);
       if (flattenedOptions.length === 0) {
         return;
       }
 
-      let newSelection: any;
-      if (!startedSelection) {
-        newSelection = key === 'ArrowUp' ? flattenedOptions.length - 1 : 0;
-      } else {
+      let newSelection: number;
+      if (startedSelection) {
         newSelection =
           key === 'ArrowUp'
             ? (activeSelection - 1 + flattenedOptions.length) % flattenedOptions.length
             : (activeSelection + 1) % flattenedOptions.length;
+      } else {
+        newSelection = key === 'ArrowUp' ? flattenedOptions.length - 1 : 0;
       }
-      // This is modifying the `active` value of the references so make sure to
-      // use `newOptionGroups` at the end.
-      flattenedOptions[newSelection]!.active = true;
 
-      this.setState({
-        activeSelection: newSelection,
-        dropdownOptionGroups: newOptionGroups,
-      });
+      setActiveSelection(newSelection);
       return;
     }
 
@@ -194,24 +171,25 @@ export default class ArithmeticInput extends PureComponent<Props, State> {
     if (startedSelection && (key === 'Tab' || key === 'Enter')) {
       event.preventDefault();
 
-      const selection = this.getSelection(activeSelection);
+      const selection = getSelection(activeSelection);
       if (selection) {
-        this.handleSelect(selection);
+        // oxlint-disable-next-line react/todo
+        handleSelect(selection);
       }
       return;
     }
 
     if (key === 'Enter') {
-      this.blur();
+      blur();
       return;
     }
 
     if (key === 'ArrowLeft' || key === 'ArrowRight') {
-      this.updateAutocompleteOptions();
+      updateAutocompleteOptions(query);
     }
-  };
+  }
 
-  handleKeyUp = (event: React.KeyboardEvent<HTMLInputElement>) => {
+  function handleKeyUp(event: React.KeyboardEvent<HTMLInputElement>) {
     // Other keys are managed at handleKeyDown function
     if (event.key !== 'Escape') {
       return;
@@ -219,86 +197,64 @@ export default class ArithmeticInput extends PureComponent<Props, State> {
 
     event.preventDefault();
 
-    const {activeSelection} = this.state;
     const startedSelection = activeSelection >= 0;
 
     if (!startedSelection) {
-      this.blur();
+      blur();
       return;
     }
-  };
-
-  handleSelect = (option: DropdownOption) => {
-    const {prefix, suffix} = this.splitQuery();
-
-    this.setState(
-      {
-        // make sure to insert a space after the autocompleted term
-        query: `${prefix}${option.value} ${suffix}`,
-        activeSelection: NONE_SELECTED,
-      },
-      () => {
-        // updating the query will cause the input to lose focus
-        // and make sure to move the cursor behind the space after
-        // the end of the autocompleted term
-        this.focus(prefix.length + option.value.length + 1);
-        this.updateAutocompleteOptions();
-      }
-    );
-  };
-
-  updateAutocompleteOptions() {
-    const {options, hideFieldOptions} = this.props;
-
-    const {term} = this.splitQuery();
-    const partialTerm = term || null;
-
-    this.setState({
-      dropdownOptionGroups: makeOptions(options, partialTerm, hideFieldOptions),
-      partialTerm,
-    });
   }
 
-  render() {
-    const {onUpdate: _onUpdate, options: _options, className, ...props} = this.props;
-    const {dropdownVisible, dropdownOptionGroups} = this.state;
+  function handleSelect(option: DropdownOption) {
+    const {prefix, suffix} = splitQuery(query);
+    const newQuery = `${prefix}${option.value} ${suffix}`;
+    // The cursor will land after the autocompleted term + the inserted space
+    const focusPosition = prefix.length + option.value.length + 1;
 
-    return (
-      <Container isOpen={dropdownVisible} className={className}>
-        <Input
-          {...props}
-          ref={this.input}
-          autoComplete="off"
-          className="form-control"
-          value={this.state.query}
-          onClick={this.handleClick}
-          onChange={this.handleChange}
-          onBlur={this.handleBlur}
-          onFocus={this.handleFocus}
-          onKeyDown={this.handleKeyDown}
-          spellCheck={false}
-        />
-        <TermDropdown
-          isOpen={dropdownVisible}
-          optionGroups={dropdownOptionGroups}
-          handleSelect={this.handleSelect}
-        />
-      </Container>
-    );
+    // Schedule cursor move to run after the DOM commits
+    pendingFocusRef.current = focusPosition;
+
+    setQuery(newQuery);
+    setActiveSelection(NONE_SELECTED);
+    // Compute partialTerm using the known future cursor position so we don't
+    // rely on the stale DOM cursor (the cursor hasn't moved yet at this point)
+    updateAutocompleteOptions(newQuery, focusPosition);
   }
+
+  return (
+    <Container isOpen={dropdownVisible} className={className}>
+      <Input
+        {...inputProps}
+        ref={inputRef}
+        autoComplete="off"
+        className="form-control"
+        value={query}
+        onClick={handleClick}
+        onChange={handleChange}
+        onBlur={handleBlur}
+        onFocus={handleFocus}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
+        spellCheck={false}
+      />
+      <TermDropdown
+        isOpen={dropdownVisible}
+        optionGroups={dropdownOptionGroups}
+        handleSelect={handleSelect}
+      />
+    </Container>
+  );
 }
 
 const Container = styled('div')<{isOpen: boolean}>`
-  background: ${p => p.theme.background};
+  background: ${p => p.theme.tokens.background.primary};
   position: relative;
 
   border-radius: ${p =>
-    p.isOpen
-      ? `${p.theme.borderRadius} ${p.theme.borderRadius} 0 0`
-      : p.theme.borderRadius};
+    p.isOpen ? `${p.theme.radius.md} ${p.theme.radius.md} 0 0` : p.theme.radius.md};
 
   .show-sidebar & {
-    background: ${p => p.theme.backgroundSecondary};
+    background: ${p => p.theme.tokens.background.secondary};
   }
 `;
 
@@ -329,9 +285,11 @@ function TermDropdown({isOpen, optionGroups, handleSelect}: TermDropdownProps) {
                       // prevent the blur event on the input from firing
                       onMouseDown={event => event.preventDefault()}
                       // scroll into view if it is the active element
-                      ref={element =>
-                        option.active && element?.scrollIntoView?.({block: 'nearest'})
-                      }
+                      ref={element => {
+                        if (option.active) {
+                          element?.scrollIntoView?.({block: 'nearest'});
+                        }
+                      }}
                       aria-label={option.value}
                     >
                       <DropdownItemTitleWrapper>{option.value}</DropdownItemTitleWrapper>
@@ -359,7 +317,7 @@ function makeFieldOptions(
     .map(option => ({
       kind: 'field' as const,
       active: false,
-      value: generateFieldAsString(option),
+      value: generateEquationFieldAsString(option),
     }))
     .filter(({value}) => {
       if (fieldValues.has(value)) {
@@ -370,25 +328,15 @@ function makeFieldOptions(
     })
     .filter(({value}) => (partialTerm ? value.includes(partialTerm) : true));
 
-  return {
-    title: 'Fields',
-    options,
-  };
+  return {title: 'Fields', options};
 }
 
 function makeOperatorOptions(partialTerm: string | null): DropdownOptionGroup {
   const options = ['+', '-', '*', '/', '(', ')']
     .filter(operator => (partialTerm ? operator.includes(partialTerm) : true))
-    .map(operator => ({
-      kind: 'operator' as const,
-      active: false,
-      value: operator,
-    }));
+    .map(operator => ({kind: 'operator' as const, active: false, value: operator}));
 
-  return {
-    title: 'Operators',
-    options,
-  };
+  return {title: 'Operators', options};
 }
 
 function makeOptions(
@@ -411,11 +359,11 @@ const DropdownContainer = styled('div')<{isOpen: boolean}>`
   left: -1px;
   right: -1px;
   z-index: ${p => p.theme.zIndex.dropdown};
-  background: ${p => p.theme.backgroundElevated};
-  box-shadow: ${p => p.theme.dropShadowHeavy};
-  border: 1px solid ${p => p.theme.border};
-  border-radius: ${p => p.theme.borderRadius};
-  margin-top: ${space(1)};
+  background: ${p => p.theme.tokens.background.primary};
+  box-shadow: ${p => p.theme.shadow.high};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  border-radius: ${p => p.theme.radius.md};
+  margin-top: ${p => p.theme.space.md};
   max-height: 300px;
   overflow-y: auto;
 `;
@@ -428,7 +376,7 @@ const DropdownItemsList = styled('ul')`
 
 const ListItem = styled('li')`
   &:not(:last-child) {
-    border-bottom: 1px solid ${p => p.theme.innerBorder};
+    border-bottom: 1px solid ${p => p.theme.tokens.border.secondary};
   }
 `;
 
@@ -436,47 +384,53 @@ const DropdownTitle = styled('header')`
   display: flex;
   align-items: center;
 
-  background-color: ${p => p.theme.backgroundSecondary};
-  color: ${p => p.theme.gray300};
-  font-weight: ${p => p.theme.fontWeightNormal};
-  font-size: ${p => p.theme.fontSizeMedium};
+  background-color: ${p => p.theme.tokens.background.secondary};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
+  font-size: ${p => p.theme.font.size.md};
 
   margin: 0;
-  padding: ${space(1)} ${space(2)};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space.xl};
 
   & > svg {
-    margin-right: ${space(1)};
+    margin-right: ${p => p.theme.space.md};
   }
 `;
 
 const DropdownListItem = styled(ListItem)`
   scroll-margin: 40px 0;
-  font-size: ${p => p.theme.fontSizeLarge};
-  padding: ${space(1)} ${space(2)};
+  font-size: ${p => p.theme.font.size.lg};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space.xl};
   cursor: pointer;
 
-  &:hover,
+  &:hover {
+    background: ${p => p.theme.tokens.interactive.transparent.neutral.background.hover};
+  }
   &.active {
-    background: ${p => p.theme.hover};
+    background: ${p => p.theme.tokens.interactive.transparent.neutral.background.active};
   }
 `;
 
 const DropdownItemTitleWrapper = styled('div')`
-  color: ${p => p.theme.textColor};
-  font-weight: ${p => p.theme.fontWeightNormal};
-  font-size: ${p => p.theme.fontSizeMedium};
+  color: ${p => p.theme.tokens.content.primary};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
+  font-size: ${p => p.theme.font.size.md};
   margin: 0;
-  line-height: ${p => p.theme.text.lineHeightHeading};
-  ${p => p.theme.overflowEllipsis};
+  line-height: ${p => p.theme.font.lineHeight.default};
+  display: block;
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 `;
 
 const Info = styled('div')`
   display: flex;
-  padding: ${space(1)} ${space(2)};
-  font-size: ${p => p.theme.fontSizeLarge};
-  color: ${p => p.theme.gray300};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space.xl};
+  font-size: ${p => p.theme.font.size.lg};
+  color: ${p => p.theme.tokens.content.secondary};
 
   &:not(:last-child) {
-    border-bottom: 1px solid ${p => p.theme.innerBorder};
+    border-bottom: 1px solid ${p => p.theme.tokens.border.secondary};
   }
 `;

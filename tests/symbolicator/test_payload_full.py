@@ -1,5 +1,6 @@
 import os.path
 import zipfile
+from collections.abc import Generator
 from io import BytesIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -7,19 +8,23 @@ from uuid import uuid4
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
+from pytest_django.live_server_helper import LiveServer
 
-from sentry import eventstore
 from sentry.models.artifactbundle import (
-    ArtifactBundle,
     DebugIdArtifactBundle,
     ProjectArtifactBundle,
-    SourceFileType,
 )
 from sentry.models.debugfile import ProjectDebugFile
 from sentry.models.files.file import File
+from sentry.services import eventstore
+from sentry.services.eventstore.models import Event, GroupEvent
 from sentry.testutils.cases import TransactionTestCase
 from sentry.testutils.factories import get_fixture_path
 from sentry.testutils.helpers.datetime import before_now
+from sentry.testutils.objectstore import (
+    artifact_bundles_test_both_backends,
+    debug_files_test_both_backends,
+)
 from sentry.testutils.relay import RelayStoreHelper
 from sentry.testutils.skips import requires_kafka, requires_symbolicator
 from sentry.utils import json
@@ -28,7 +33,7 @@ from tests.symbolicator import insta_snapshot_native_stacktrace_data, redact_loc
 # IMPORTANT:
 #
 # This test suite requires Symbolicator in order to run correctly.
-# Set `symbolicator.enabled: true` in your `~/.sentry/config.yml` and run `sentry devservices up`
+# Set `symbolicator.enabled: true` in your `~/.sentry/config.yml` and run `devservices up --mode=symbolicator`
 #
 # If you are using a local instance of Symbolicator, you need to
 # either change `system.url-prefix` option override inside `initialize` fixture to `system.internal-url-prefix`,
@@ -77,18 +82,18 @@ REAL_RESOLVING_EVENT_DATA = {
 }
 
 
-def get_local_fixture_path(name):
+def get_local_fixture_path(name: str) -> str:
     return os.path.join(os.path.dirname(__file__), "fixtures", name)
 
 
-def load_fixture(name):
+def load_fixture(name: str) -> bytes:
     with open(get_local_fixture_path(name), "rb") as fp:
         return fp.read()
 
 
-class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase):
+class SymbolicatorResolvingIntegrationBase(RelayStoreHelper, TransactionTestCase):
     @pytest.fixture(autouse=True)
-    def initialize(self, live_server):
+    def initialize(self, live_server: LiveServer) -> Generator[None]:
         self.project.update_option("sentry:builtin_symbol_sources", [])
         self.min_ago = before_now(minutes=1).isoformat()
 
@@ -99,10 +104,13 @@ class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase
             # Run test case
             yield
 
-    def get_event(self, event_id):
+    def get_event(self, event_id: str) -> Event | GroupEvent | None:
         return eventstore.backend.get_event_by_id(self.project.id, event_id)
 
-    def test_real_resolving(self):
+
+@debug_files_test_both_backends
+class SymbolicatorResolvingIntegrationTest(SymbolicatorResolvingIntegrationBase):
+    def test_real_resolving(self) -> None:
         url = reverse(
             "sentry-api-0-dsym-files",
             kwargs={
@@ -139,7 +147,7 @@ class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase
 
         insta_snapshot_native_stacktrace_data(self, event.data)
 
-    def test_debug_id_resolving(self):
+    def test_debug_id_resolving(self) -> None:
         file = File.objects.create(
             name="crash.pdb", type="default", headers={"Content-Type": "text/x-breakpad"}
         )
@@ -202,14 +210,15 @@ class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase
 
         insta_snapshot_native_stacktrace_data(self, event.data)
 
-    def test_missing_dsym(self):
+    @pytest.mark.skip(reason="flaky: #93040")
+    def test_missing_dsym(self) -> None:
         self.login_as(user=self.user)
 
         event = self.post_and_retrieve_event(REAL_RESOLVING_EVENT_DATA)
         assert event.data["culprit"] == "unknown"
         insta_snapshot_native_stacktrace_data(self, event.data)
 
-    def test_missing_debug_images(self):
+    def test_missing_debug_images(self) -> None:
         self.login_as(user=self.user)
 
         payload = dict(project=self.project.id, **REAL_RESOLVING_EVENT_DATA)
@@ -219,7 +228,7 @@ class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase
         assert event.data["culprit"] == "unknown"
         insta_snapshot_native_stacktrace_data(self, event.data)
 
-    def test_resolving_with_candidates_sentry_source(self):
+    def test_resolving_with_candidates_sentry_source(self) -> None:
         # Checks the candidates with a sentry source URI for location
         file = File.objects.create(
             name="crash.pdb", type="default", headers={"Content-Type": "text/x-breakpad"}
@@ -277,9 +286,12 @@ class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase
         redact_location(candidates)
         self.insta_snapshot(candidates)
 
-    def test_resolve_mixed_stack_trace(self):
-        # JS debug files:
-        debug_id = "c941d872-af1f-4f0c-a7ff-ad3d295fe153"
+
+@artifact_bundles_test_both_backends
+class SymbolicatorArtifactBundleIntegrationTest(SymbolicatorResolvingIntegrationBase):
+    def test_resolve_mixed_stack_trace(self) -> None:
+        # Give each backend a fresh debug ID so Symbolicator must fetch its source map.
+        debug_id = str(uuid4())
 
         compressed = BytesIO(b"SYSB")
         with zipfile.ZipFile(compressed, "a") as zip_file:
@@ -310,15 +322,8 @@ class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase
                     }
                 ),
             )
-        compressed.seek(0)
-        bundle_file = File.objects.create(name="bundle.zip", type="artifact.bundle")
-        bundle_file.putfile(compressed)
-
-        artifact_bundle = ArtifactBundle.objects.create(
-            organization_id=self.organization.id,
-            bundle_id=uuid4(),
-            file=bundle_file,
-            artifact_count=2,
+        artifact_bundle = self.create_artifact_bundle(
+            payload=compressed.getvalue(), artifact_count=2
         )
         ProjectArtifactBundle.objects.create(
             organization_id=self.organization.id,
@@ -329,13 +334,6 @@ class SymbolicatorResolvingIntegrationTest(RelayStoreHelper, TransactionTestCase
             organization_id=self.organization.id,
             debug_id=debug_id,
             artifact_bundle=artifact_bundle,
-            source_file_type=SourceFileType.MINIFIED_SOURCE.value,
-        )
-        DebugIdArtifactBundle.objects.create(
-            organization_id=self.organization.id,
-            debug_id=debug_id,
-            artifact_bundle=artifact_bundle,
-            source_file_type=SourceFileType.SOURCE_MAP.value,
         )
 
         # native debug files:

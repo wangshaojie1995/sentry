@@ -15,7 +15,7 @@ from .base import JiraWebhookBase
 
 @control_silo_endpoint
 class JiraSentryUninstalledWebhook(JiraWebhookBase):
-    owner = ApiOwner.INTEGRATIONS
+    owner = ApiOwner.PROJECT_MANAGEMENT_INTEGRATIONS
     publish_status = {
         "POST": ApiPublishStatus.PRIVATE,
     }
@@ -23,7 +23,7 @@ class JiraSentryUninstalledWebhook(JiraWebhookBase):
     Webhook hit by Jira whenever someone uninstalls the Sentry integration from their Jira instance.
     """
 
-    def post(self, request: Request, *args, **kwargs) -> Response:
+    def post(self, request: Request, *args: object, **kwargs: object) -> Response:
         token = self.get_token(request)
         rpc_integration = get_integration_from_jwt(
             token=token,
@@ -35,6 +35,7 @@ class JiraSentryUninstalledWebhook(JiraWebhookBase):
         integration = Integration.objects.get(id=rpc_integration.id)
         bind_org_context_from_integration(integration.id, {"webhook": "uninstalled"})
         sentry_sdk.set_tag("integration_id", integration.id)
+        sentry_sdk.set_attribute("integration_id", integration.id)
 
         integration.update(status=ObjectStatus.DISABLED)
 

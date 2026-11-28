@@ -9,7 +9,11 @@
         "negated": false,
         "key": {"type": "keySimple", "value": "event.type", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": "transaction", "quoted": false}
+        "value": {
+          "type": "valueText",
+          "value": "transaction",
+          "quoted": false
+        }
       },
       {"type": "spaces", "value": "   "},
       {

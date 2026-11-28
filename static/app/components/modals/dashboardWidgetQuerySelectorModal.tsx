@@ -1,54 +1,45 @@
 import {Fragment} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
+import {IconSearch} from '@sentry/icons/search';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import type {Client} from 'sentry/api';
-import {Button} from 'sentry/components/button';
-import Input from 'sentry/components/input';
-import Link from 'sentry/components/links/link';
-import {IconChevron, IconSearch} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {Input} from '@sentry/scraps/input';
+import {Flex} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {PageFilters} from 'sentry/types/core';
 import type {Organization} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import withApi from 'sentry/utils/withApi';
-import withPageFilters from 'sentry/utils/withPageFilters';
-import type {Widget} from 'sentry/views/dashboards/types';
+import type {DashboardFilters, Widget} from 'sentry/views/dashboards/types';
 import {getWidgetDiscoverUrl} from 'sentry/views/dashboards/utils';
 
 export type DashboardWidgetQuerySelectorModalOptions = {
+  dashboardFilters: DashboardFilters | undefined;
   organization: Organization;
   widget: Widget;
-  isMetricsData?: boolean;
 };
 
-type Props = ModalRenderProps &
-  DashboardWidgetQuerySelectorModalOptions & {
-    api: Client;
-    organization: Organization;
-    selection: PageFilters;
-  };
+type Props = ModalRenderProps & DashboardWidgetQuerySelectorModalOptions;
 
 function DashboardWidgetQuerySelectorModal(props: Props) {
-  const {organization, widget, selection, isMetricsData, Body, Header} = props;
+  const {organization, widget, Body, Header, dashboardFilters} = props;
+  const {selection} = usePageFilters();
 
   const renderQueries = () => {
     const querySearchBars = widget.queries.map((query, index) => {
       const discoverLocation = getWidgetDiscoverUrl(
-        {
-          ...widget,
-          queries: [query],
-        },
+        {...widget, queries: [query]},
+        dashboardFilters,
         selection,
-        organization,
-        0,
-        isMetricsData
+        organization
       );
       return (
         <Fragment key={index}>
-          <QueryContainer>
+          <Flex marginBottom="md">
             <Container>
               <SearchLabel htmlFor="smart-search-input" aria-label={t('Search events')}>
                 <IconSearch />
@@ -57,7 +48,7 @@ function DashboardWidgetQuerySelectorModal(props: Props) {
             </Container>
             <Link to={discoverLocation}>
               <OpenInDiscoverButton
-                priority="primary"
+                variant="primary"
                 icon={<IconChevron size="xs" direction="right" />}
                 onClick={() => {
                   trackAnalytics('dashboards_views.query_selector.selected', {
@@ -65,10 +56,10 @@ function DashboardWidgetQuerySelectorModal(props: Props) {
                     widget_type: widget.displayType,
                   });
                 }}
-                aria-label={t('Open in Discover')}
+                aria-label={t('Open in Explore')}
               />
             </Link>
-          </QueryContainer>
+          </Flex>
         </Fragment>
       );
     });
@@ -83,7 +74,7 @@ function DashboardWidgetQuerySelectorModal(props: Props) {
       <Body>
         <p>
           {t(
-            'Multiple queries were used to create this widget visualization. Which query would you like to view in Discover?'
+            'Multiple queries were used to create this widget visualization. Which query would you like to view in Explore?'
           )}
         </p>
         {renderQueries()}
@@ -102,33 +93,28 @@ const StyledInput = styled(Input)`
     cursor: default;
   }
 `;
-const QueryContainer = styled('div')`
-  display: flex;
-  margin-bottom: ${space(1)};
-`;
 const OpenInDiscoverButton = styled(Button)`
-  margin-left: ${space(1)};
+  margin-left: ${p => p.theme.space.md};
 `;
 
 const Container = styled('div')`
-  border: 1px solid ${p => p.theme.border};
-  box-shadow: inset ${p => p.theme.dropShadowMedium};
-  background: ${p => p.theme.backgroundSecondary};
-  padding: 7px ${space(1)};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  background: ${p => p.theme.tokens.background.secondary};
+  padding: 7px ${p => p.theme.space.md};
   position: relative;
   display: grid;
   grid-template-columns: max-content 1fr max-content;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   align-items: start;
   flex-grow: 1;
-  border-radius: ${p => p.theme.borderRadius};
+  border-radius: ${p => p.theme.radius.md};
 `;
 
 const SearchLabel = styled('label')`
   display: flex;
-  padding: ${space(0.5)} 0;
+  padding: ${p => p.theme.space.xs} 0;
   margin: 0;
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 export const modalCss = css`
@@ -137,4 +123,4 @@ export const modalCss = css`
   margin: 70px auto;
 `;
 
-export default withApi(withPageFilters(DashboardWidgetQuerySelectorModal));
+export default DashboardWidgetQuerySelectorModal;

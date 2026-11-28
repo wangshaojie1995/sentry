@@ -1,15 +1,14 @@
-import {useCallback} from 'react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
-import {DifferentialFlamegraphNegationSwitch} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/differentialFlamegraphNegationSwitch';
-import {FlamegraphSearch} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/flamegraphSearch';
+import {Button} from '@sentry/scraps/button';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {CanvasPoolManager} from 'sentry/utils/profiling/canvasScheduler';
 import type {DifferentialFlamegraph} from 'sentry/utils/profiling/differentialFlamegraph';
 
+import {DifferentialFlamegraphNegationSwitch} from './differentialFlamegraphNegationSwitch';
 import {DifferentialFlamegraphSettingsButton} from './differentialFlamegraphSettingsButton';
+import {FlamegraphSearch} from './flamegraphSearch';
 
 const EMPTY_SPANS: any = [];
 
@@ -22,9 +21,9 @@ interface DifferentialFlamegraphProps {
   onNegatedChange: (source: boolean) => void;
 }
 export function DifferentialFlamegraphToolbar(props: DifferentialFlamegraphProps) {
-  const onResetZoom = useCallback(() => {
+  const onResetZoom = () => {
     props.canvasPoolManager.dispatch('reset zoom', []);
-  }, [props.canvasPoolManager]);
+  };
 
   return (
     <DifferentialFlamegraphToolbarContainer>
@@ -48,11 +47,11 @@ export function DifferentialFlamegraphToolbar(props: DifferentialFlamegraphProps
   );
 }
 
-export const DifferentialFlamegraphToolbarContainer = styled('div')`
+const DifferentialFlamegraphToolbarContainer = styled('div')`
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: ${space(1)};
-  gap: ${space(1)};
-  border-bottom: 1px solid ${p => p.theme.border};
+  padding: ${p => p.theme.space.md};
+  gap: ${p => p.theme.space.md};
+  border-bottom: 1px solid ${p => p.theme.tokens.border.primary};
 `;

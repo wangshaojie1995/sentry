@@ -2,37 +2,51 @@ import {Fragment, useMemo} from 'react';
 import styled from '@emotion/styled';
 import pick from 'lodash/pick';
 
-import _EventsRequest from 'sentry/components/charts/eventsRequest';
+import {EventsRequest} from 'sentry/components/charts/eventsRequest';
 import {getInterval, getPreviousSeriesName} from 'sentry/components/charts/utils';
 import {t} from 'sentry/locale';
 import {axisLabelFormatter} from 'sentry/utils/discover/charts';
-import DiscoverQuery from 'sentry/utils/discover/discoverQuery';
+import {DiscoverQuery} from 'sentry/utils/discover/discoverQuery';
 import {aggregateOutputType} from 'sentry/utils/discover/fields';
-import type {Transform} from 'sentry/utils/performance/contexts/genericQueryBatcher';
-import {QueryBatchNode} from 'sentry/utils/performance/contexts/genericQueryBatcher';
-import {useMEPSettingContext} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
 import {usePageAlert} from 'sentry/utils/performance/contexts/pageAlert';
+import {useMEPSettingContext} from 'sentry/utils/performance/contexts/useMEPSettingContext';
+import {useApi} from 'sentry/utils/useApi';
 import {useLocation} from 'sentry/utils/useLocation';
-import withApi from 'sentry/utils/withApi';
-import DurationChart from 'sentry/views/performance/charts/chart';
+import {useInsightsEap} from 'sentry/views/insights/common/utils/useEap';
+import {Chart as DurationChart} from 'sentry/views/performance/charts/chart';
+import {GenericPerformanceWidget} from 'sentry/views/performance/landing/widgets/components/performanceWidget';
+import {transformDiscoverToSingleValue} from 'sentry/views/performance/landing/widgets/transforms/transformDiscoverToSingleValue';
+import {transformEventsRequestToArea} from 'sentry/views/performance/landing/widgets/transforms/transformEventsToArea';
+import type {
+  PerformanceWidgetProps,
+  QueryDefinition,
+  WidgetDataResult,
+} from 'sentry/views/performance/landing/widgets/types';
+import {
+  eventsRequestQueryProps,
+  getMEPQueryParams,
+  QUERY_LIMIT_PARAM,
+} from 'sentry/views/performance/landing/widgets/utils';
 
-import {GenericPerformanceWidget} from '../components/performanceWidget';
-import {transformDiscoverToSingleValue} from '../transforms/transformDiscoverToSingleValue';
-import {transformEventsRequestToArea} from '../transforms/transformEventsToArea';
-import type {PerformanceWidgetProps, QueryDefinition, WidgetDataResult} from '../types';
-import {eventsRequestQueryProps, getMEPQueryParams, QUERY_LIMIT_PARAM} from '../utils';
+import {EAP_QUERY_PARAMS} from './settings';
 
 type DataType = {
   chart: WidgetDataResult & ReturnType<typeof transformEventsRequestToArea>;
-  overall: WidgetDataResult & ReturnType<typeof transformDiscoverToSingleValue>;
+  overall: WidgetDataResult;
 };
 
 export function SingleFieldAreaWidget(props: PerformanceWidgetProps) {
+  const api = useApi();
   const location = useLocation();
-  const {ContainerActions, InteractiveTitle} = props;
+  const {InteractiveTitle} = props;
   const globalSelection = props.eventView.getPageFilters();
-  const {setPageError} = usePageAlert();
+  const {setPageDanger} = usePageAlert();
   const mepSetting = useMEPSettingContext();
+  const useEap = useInsightsEap();
+
+  const queryExtras = useEap
+    ? {...getMEPQueryParams(mepSetting), ...EAP_QUERY_PARAMS}
+    : getMEPQueryParams(mepSetting);
 
   if (props.fields.length !== 1) {
     throw new Error(`Single field area can only accept a single field (${props.fields})`);
@@ -43,32 +57,26 @@ export function SingleFieldAreaWidget(props: PerformanceWidgetProps) {
     () => ({
       fields: props.fields[0]!,
       component: provided => (
-        <QueryBatchNode batchProperty="yAxis" transform={unmergeIntoIndividualResults}>
-          {({queryBatching}) => (
-            <EventsRequest
-              {...pick(provided, eventsRequestQueryProps)}
-              limit={1}
-              queryBatching={queryBatching}
-              includePrevious
-              includeTransformedData
-              partial
-              currentSeriesNames={[field!]}
-              previousSeriesNames={[getPreviousSeriesName(field!)]}
-              query={provided.eventView.getQueryWithAdditionalConditions()}
-              interval={getInterval(
-                {
-                  start: provided.start,
-                  end: provided.end,
-                  period: provided.period,
-                },
-                'medium'
-              )}
-              hideError
-              onError={setPageError}
-              queryExtras={getMEPQueryParams(mepSetting)}
-            />
-          )}
-        </QueryBatchNode>
+        <EventsRequest
+          {...pick(provided, eventsRequestQueryProps)}
+          api={api}
+          includeAllArgs={false}
+          limit={1}
+          includePrevious
+          includeTransformedData
+          partial
+          currentSeriesNames={[field!]}
+          previousSeriesNames={[getPreviousSeriesName(field!)]}
+          query={provided.eventView.getQueryWithAdditionalConditions()}
+          interval={getInterval({
+            start: provided.start,
+            end: provided.end,
+            period: provided.period,
+          })}
+          hideError
+          onError={setPageDanger}
+          queryExtras={queryExtras}
+        />
       ),
       transform: transformEventsRequestToArea,
     }),
@@ -86,18 +94,13 @@ export function SingleFieldAreaWidget(props: PerformanceWidgetProps) {
         eventView.fields = props.fields.map(fieldName => ({field: fieldName}));
 
         return (
-          <QueryBatchNode batchProperty="field">
-            {({queryBatching}) => (
-              <DiscoverQuery
-                {...provided}
-                limit={QUERY_LIMIT_PARAM}
-                queryBatching={queryBatching}
-                eventView={eventView}
-                location={location}
-                queryExtras={getMEPQueryParams(mepSetting)}
-              />
-            )}
-          </QueryBatchNode>
+          <DiscoverQuery
+            {...provided}
+            limit={QUERY_LIMIT_PARAM}
+            eventView={eventView}
+            location={location}
+            queryExtras={queryExtras}
+          />
         );
       },
       transform: transformDiscoverToSingleValue,
@@ -106,10 +109,7 @@ export function SingleFieldAreaWidget(props: PerformanceWidgetProps) {
     [props.chartSetting, mepSetting.memoizationKey]
   );
 
-  const Queries = {
-    chart: chartQuery,
-    overall: overallQuery,
-  };
+  const Queries = {chart: chartQuery, overall: overallQuery};
 
   return (
     <GenericPerformanceWidget<DataType>
@@ -147,7 +147,6 @@ export function SingleFieldAreaWidget(props: PerformanceWidgetProps) {
               })}
             </Fragment>
           ) : null}
-          {ContainerActions && <ContainerActions {...provided.widgetData.chart} />}
         </Fragment>
       )}
       Queries={Queries}
@@ -170,23 +169,12 @@ export function SingleFieldAreaWidget(props: PerformanceWidgetProps) {
   );
 }
 
-const EventsRequest = withApi(_EventsRequest);
-export const Subtitle = styled('span')`
-  color: ${p => p.theme.gray300};
-  font-size: ${p => p.theme.fontSizeMedium};
+const Subtitle = styled('span')`
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.md};
 `;
 
-export const HighlightNumber = styled('div')<{color?: string}>`
+const HighlightNumber = styled('div')<{color?: string}>`
   color: ${p => p.color};
-  font-size: ${p => p.theme.fontSizeExtraLarge};
+  font-size: ${p => p.theme.font.size.xl};
 `;
-
-const unmergeIntoIndividualResults: Transform = (response, queryDefinition) => {
-  const propertyName = Array.isArray(
-    queryDefinition.requestQueryObject.query[queryDefinition.batchProperty]
-  )
-    ? queryDefinition.requestQueryObject.query[queryDefinition.batchProperty][0]
-    : queryDefinition.requestQueryObject.query[queryDefinition.batchProperty];
-
-  return response[propertyName];
-};

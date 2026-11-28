@@ -3,32 +3,49 @@ from __future__ import annotations
 import enum
 import logging
 from abc import ABC, abstractmethod
-from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from operator import attrgetter
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
-from sentry.eventstore.models import GroupEvent
+from sentry import features
+from sentry.auth.principal import RequestPrincipal, acting_user_id, has_user
 from sentry.integrations.base import IntegrationInstallation
 from sentry.integrations.models.external_issue import ExternalIssue
+from sentry.integrations.models.integration import Integration
+from sentry.integrations.project_management.metrics import (
+    InboundStatusSyncFailureReason,
+    ProjectManagementActionType,
+    ProjectManagementEvent,
+)
 from sentry.integrations.services.assignment_source import AssignmentSource
 from sentry.integrations.services.integration import integration_service
 from sentry.integrations.tasks.sync_status_inbound import (
     sync_status_inbound as sync_status_inbound_task,
 )
-from sentry.integrations.utils.sync import where_should_sync
+from sentry.integrations.types import EventLifecycleOutcome, IntegrationIssueConfigField
+from sentry.integrations.utils.external_issues import maybe_generate_external_issue_details
+from sentry.integrations.utils.status_sync import INTEGRATION_PROVIDER_KEY
 from sentry.issues.grouptype import GroupCategory
+from sentry.issues.issue_occurrence import IssueOccurrence
+from sentry.models.activity import Activity
 from sentry.models.group import Group
-from sentry.models.grouplink import GroupLink
+from sentry.models.organization import Organization
 from sentry.models.project import Project
-from sentry.notifications.utils import get_notification_group_title
-from sentry.silo.base import all_silo_function
-from sentry.users.models.user import User
+from sentry.services.eventstore.models import Event, GroupEvent
+from sentry.shared_integrations.exceptions import IntegrationError, IntegrationFormError
+from sentry.silo.base import all_silo_function, cell_silo_function
 from sentry.users.services.user import RpcUser
 from sentry.users.services.user_option import get_option_from_list, user_option_service
+
+IssuePayload: TypeAlias = Mapping[str, Any]
+IssueDefaults: TypeAlias = dict[str, Any]
+IssueSearchResults: TypeAlias = list[dict[str, Any]] | dict[str, Any]
 from sentry.utils.http import absolute_uri
 from sentry.utils.safe import safe_execute
+
+if TYPE_CHECKING:
+    from sentry.integrations.services.integration import RpcIntegration
 
 logger = logging.getLogger("sentry.integrations.issues")
 MAX_CHAR = 50
@@ -63,11 +80,17 @@ class ResolveSyncAction(enum.Enum):
 
 
 class IssueBasicIntegration(IntegrationInstallation, ABC):
-    def should_sync(self, attribute, sync_source: AssignmentSource | None = None):
+    def should_sync(self, attribute: str, sync_source: AssignmentSource | None = None) -> bool:
         return False
 
-    def get_group_title(self, group, event, **kwargs):
-        return get_notification_group_title(group, event, **kwargs)
+    def get_group_title(
+        self, group: Group | None, event: Event | GroupEvent | None, **kwargs: object
+    ) -> str:
+        # Imported lazily to avoid a circular import: sentry.notifications.utils
+        # imports sentry.utils.committers -> sentry.api.serializers -> this module.
+        from sentry.notifications.utils import get_notification_group_title
+
+        return get_notification_group_title(group, event, **kwargs)  # type: ignore[arg-type]
 
     @abstractmethod
     def get_issue_url(self, key: str) -> str:
@@ -76,7 +99,10 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
         """
         raise NotImplementedError
 
-    def get_group_body(self, group, event, **kwargs):
+    def get_group_body(
+        self, group: Group, event: Event | GroupEvent | None, **kwargs: object
+    ) -> str:
+        assert event is not None
         result = []
         for interface in event.interfaces.values():
             output = safe_execute(interface.to_string, event)
@@ -84,15 +110,14 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
                 result.append(output)
         return "\n\n".join(result)
 
-    def get_feedback_issue_body(self, event: GroupEvent) -> str:
+    def get_feedback_issue_body(self, occurrence: IssueOccurrence) -> str:
         messages = []
         others = []
-        if event.occurrence:
-            for evidence in event.occurrence.evidence_display:
-                if evidence.name == "message":
-                    messages.append(evidence)
-                else:
-                    others.append(evidence)
+        for evidence in occurrence.evidence_display:
+            if evidence.name == "message":
+                messages.append(evidence)
+            else:
+                others.append(evidence)
 
         body = ""
         for message in messages:
@@ -106,25 +131,28 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
 
         return body.rstrip("\n")  # remove the last new line
 
-    def get_group_link(self, group, **kwargs):
-        params = {}
+    def get_group_link(self, group: Group, **kwargs: object) -> list[str]:
+        params: dict[str, Any] = {}
         if kwargs.get("link_referrer"):
             params["referrer"] = kwargs.get("link_referrer")
+        issue_label = group.qualified_short_id or "an issue"
 
         if group.issue_category == GroupCategory.FEEDBACK:
             return [
-                "Sentry Feedback: [{}]({})\n".format(
-                    group.qualified_short_id, absolute_uri(group.get_absolute_url(params=params))
-                )
+                f"Sentry Feedback: {self.format_link(issue_label, absolute_uri(group.get_absolute_url(params=params)))}\n"
             ]
 
         return [
-            "Sentry Issue: [{}]({})".format(
-                group.qualified_short_id, absolute_uri(group.get_absolute_url(params=params))
-            )
+            f"Sentry Issue: {self.format_link(issue_label, absolute_uri(group.get_absolute_url(params=params)))}"
         ]
 
-    def get_group_description(self, group, event, **kwargs):
+    @staticmethod
+    def format_link(text: str, url: str) -> str:
+        return f"[{text}]({url})"
+
+    def get_group_description(
+        self, group: Group, event: GroupEvent | None, **kwargs: object
+    ) -> str:
         output = self.get_group_link(group, **kwargs)
         if (
             event
@@ -133,7 +161,7 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
             and group.issue_category == GroupCategory.FEEDBACK
         ):
             body = ""
-            body = self.get_feedback_issue_body(event)
+            body = self.get_feedback_issue_body(event.occurrence)
             output.extend([body])
         else:
             body = self.get_group_body(group, event)
@@ -143,8 +171,8 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
 
     @all_silo_function
     def get_create_issue_config(
-        self, group: Group | None, user: User, **kwargs
-    ) -> list[dict[str, Any]]:
+        self, group: Group | None, user: RequestPrincipal, **kwargs: object
+    ) -> list[IntegrationIssueConfigField]:
         """
         These fields are used to render a form for the user,
         and are then passed in the format of:
@@ -159,25 +187,38 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
 
         event = group.get_latest_event()
 
+        default_title = self.get_group_title(group, event, **kwargs)
+        default_description = self.get_group_description(group, event, **kwargs)
+
+        llm_details = maybe_generate_external_issue_details(group=group, user=user, event=event)
+        title = llm_details["title"] if llm_details["title"] else default_title
+        description = (
+            f"**{default_title}**\n\n{llm_details['description']}\n\n---\n\n{default_description}"
+            if llm_details["description"]
+            else default_description
+        )
+
         return [
             {
                 "name": "title",
                 "label": "Title",
-                "default": self.get_group_title(group, event, **kwargs),
+                "default": title,
                 "type": "string",
                 "required": True,
             },
             {
                 "name": "description",
                 "label": "Description",
-                "default": self.get_group_description(group, event, **kwargs),
+                "default": description,
                 "type": "textarea",
                 "autosize": True,
                 "maxRows": 10,
             },
         ]
 
-    def get_link_issue_config(self, group, **kwargs):
+    def get_link_issue_config(
+        self, group: Group, **kwargs: object
+    ) -> list[IntegrationIssueConfigField]:
         """
         Used by the `GroupIntegrationDetailsEndpoint` to create an
         `ExternalIssue` using title/description obtained from calling
@@ -193,14 +234,16 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
         """
         return []
 
-    def get_persisted_user_default_config_fields(self):
+    def get_persisted_user_default_config_fields(self) -> Sequence[str]:
         """
         Returns a list of field names that should have their last used values
         persisted on a per-project, per-user basis.
         """
         return []
 
-    def store_issue_last_defaults(self, project: Project, user: RpcUser | User, data):
+    def store_issue_last_defaults(
+        self, project: Project, user: RequestPrincipal, data: IssuePayload
+    ) -> None:
         """
         Stores the last used field defaults on a per-project basis. This
         accepts a dict of values that will be filtered to keys returned by
@@ -222,13 +265,16 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
             new_config.setdefault("project_issue_defaults", {}).setdefault(
                 str(project.id), {}
             ).update(project_defaults)
-            self.org_integration = integration_service.update_organization_integration(
+            org_integration = integration_service.update_organization_integration(
                 org_integration_id=self.org_integration.id,
                 config=new_config,
             )
+            if org_integration is not None:
+                self.org_integration = org_integration
 
         user_persisted_fields = self.get_persisted_user_default_config_fields()
-        if user_persisted_fields:
+        # Per-user defaults need a person, which a service account isn't.
+        if user_persisted_fields and has_user(user):
             user_defaults = {k: v for k, v in data.items() if k in user_persisted_fields}
             user_option_key = dict(key="issue:defaults", project_id=project.id)
             options = user_option_service.get_many(
@@ -241,7 +287,7 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
                     user_id=user.id, value=new_user_defaults, **user_option_key
                 )
 
-    def get_defaults(self, project: Project, user: User):
+    def get_defaults(self, project: Project, user: RequestPrincipal) -> IssueDefaults:
         project_defaults = (
             {}
             if not self.org_integration
@@ -250,9 +296,14 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
             )
         )
 
+        # Only a user has saved defaults of their own.
+        user_id = acting_user_id(user)
+        if user_id is None:
+            return project_defaults
+
         user_option_value = get_option_from_list(
             user_option_service.get_many(
-                filter={"user_ids": [user.id], "keys": ["issue:defaults"], "project_id": project.id}
+                filter={"user_ids": [user_id], "keys": ["issue:defaults"], "project_id": project.id}
             ),
             key="issue:defaults",
             default={},
@@ -263,7 +314,7 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
         return {**project_defaults, **user_defaults}
 
     @abstractmethod
-    def create_issue(self, data, **kwargs):
+    def create_issue(self, data: IssuePayload, **kwargs: object) -> IssuePayload:
         """
         Create an issue via the provider's API and return the issue key,
         title and description.
@@ -281,8 +332,14 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
         """
         raise NotImplementedError
 
+    def get_issue_link_data(self, url: str) -> dict[str, str]:
+        """Translate an issue URL into the provider's existing link form fields."""
+        raise IntegrationFormError(
+            {"externalIssue": "Issue URLs are not supported by this integration"}
+        )
+
     @abstractmethod
-    def get_issue(self, issue_id, **kwargs):
+    def get_issue(self, issue_id: str | int, **kwargs: object) -> IssuePayload:
         """
         Get an issue via the provider's API and return the issue key,
         title and description.
@@ -301,10 +358,14 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def search_issues(self, query: str | None, **kwargs) -> list[dict[str, Any]] | dict[str, Any]:
+    def search_issues(self, query: str | None, **kwargs: object) -> IssueSearchResults:
         raise NotImplementedError
 
-    def after_link_issue(self, external_issue, **kwargs):
+    def after_link_issue(
+        self,
+        external_issue: ExternalIssue,
+        **kwargs: Any,
+    ) -> None:
         """
         Takes the external issue that has been linked via `get_issue`.
 
@@ -312,13 +373,14 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
         a comment for a linked issue.
         """
 
-    def make_external_key(self, data):
+    def make_external_key(self, data: IssuePayload) -> str:
         """
         Takes result of `get_issue` or `create_issue` and returns the formatted key
         """
-        return data["key"]
+        key = data["key"]
+        return key
 
-    def get_issue_display_name(self, external_issue):
+    def get_issue_display_name(self, external_issue: ExternalIssue) -> str:
         """
         Returns the display name of the issue.
 
@@ -327,29 +389,9 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
         """
         return ""
 
-    def get_annotations_for_group_list(self, group_list):
-        group_links = GroupLink.objects.filter(
-            group_id__in=[group.id for group in group_list],
-            project_id__in=list({group.project.id for group in group_list}),
-            linked_type=GroupLink.LinkedType.issue,
-            relationship=GroupLink.Relationship.references,
-        )
-
-        external_issues = ExternalIssue.objects.filter(
-            id__in=[group_link.linked_id for group_link in group_links],
-            integration_id=self.model.id,
-        )
-
-        # group annotations by group id
-        annotations_by_group_id = defaultdict(list)
-        for group_link in group_links:
-            issues_for_group = filter(lambda x: x.id == group_link.linked_id, external_issues)
-            annotations = self.map_external_issues_to_annotations(issues_for_group)
-            annotations_by_group_id[group_link.group_id].extend(annotations)
-
-        return annotations_by_group_id
-
-    def map_external_issues_to_annotations(self, external_issues):
+    def map_external_issues_to_annotations(
+        self, external_issues: Iterable[ExternalIssue]
+    ) -> list[dict[str, str]]:
         annotations = []
         for ei in external_issues:
             link = self.get_issue_url(ei.key)
@@ -358,14 +400,56 @@ class IssueBasicIntegration(IntegrationInstallation, ABC):
 
         return annotations
 
-    def get_comment_id(self, comment):
-        return comment["id"]
+    def get_comment_id(self, comment: IssuePayload) -> str:
+        comment_id = comment["id"]
+        return comment_id
 
-    def create_comment(self, issue_id, user_id, group_note):
+    def create_comment(
+        self, issue_id: str, user_id: int, group_note: Activity
+    ) -> IssuePayload | None:
+        return None
+
+    def update_comment(
+        self, issue_id: str, user_id: int, group_note: Activity
+    ) -> IssuePayload | None:
         pass
 
-    def update_comment(self, issue_id, user_id, group_note):
-        pass
+
+@cell_silo_function
+def where_should_sync(
+    integration: RpcIntegration | Integration,
+    key: str,
+    organization_id: int | None = None,
+) -> Sequence[Organization]:
+    """
+    Given an integration, get the list of organizations where the sync type in
+    `key` is enabled. If an optional `organization_id` is passed, then only
+    check the integration for that organization.
+    """
+    kwargs = dict()
+    if organization_id is not None:
+        kwargs["id"] = organization_id
+        ois = integration_service.get_organization_integrations(
+            integration_id=integration.id, organization_id=organization_id
+        )
+    else:
+        ois = integration_service.get_organization_integrations(integration_id=integration.id)
+
+    ois_by_org_id = {oi.organization_id: oi for oi in ois}
+    organizations = Organization.objects.filter(id__in=ois_by_org_id)
+    ret = []
+    for organization in organizations.filter(**kwargs):
+        if features.has("organizations:integrations-issue-sync", organization):
+            installation = integration.get_installation(organization_id=organization.id)
+            # Reuse the org integration fetched above instead of another RPC per org.
+            installation.org_integration = ois_by_org_id[organization.id]
+            if isinstance(installation, IssueBasicIntegration) and installation.should_sync(key):
+                ret.append(organization)
+    return ret
+
+
+class IntegrationSyncTargetNotFound(IntegrationError):
+    pass
 
 
 class IssueSyncIntegration(IssueBasicIntegration, ABC):
@@ -405,13 +489,8 @@ class IssueSyncIntegration(IssueBasicIntegration, ABC):
 
     @abstractmethod
     def sync_status_outbound(
-        self,
-        external_issue,
-        is_resolved,
-        project_id,
-        assignment_source: AssignmentSource | None = None,
-        **kwargs,
-    ):
+        self, external_issue: ExternalIssue, is_resolved: bool, project_id: int
+    ) -> None:
         """
         Propagate a sentry issue's status to a linked issue's status.
         """
@@ -434,16 +513,35 @@ class IssueSyncIntegration(IssueBasicIntegration, ABC):
         if not where_should_sync(self.model, "inbound_status", self.organization_id):
             return None
 
-        sync_status_inbound_task.apply_async(
-            kwargs={
-                "integration_id": self.model.id,
-                "organization_id": self.organization_id,
-                "issue_key": issue_key,
-                "data": data,
-            }
+        event = ProjectManagementEvent(
+            action_type=ProjectManagementActionType.INBOUND_STATUS_SYNC,
+            integration=self.model,
         )
+        log_context = {
+            "integration_id": self.model.id,
+            "organization_id": self.organization_id,
+            "issue_key": issue_key,
+        }
+        event.record_outcome(EventLifecycleOutcome.STARTED, extra=log_context)
 
-    def migrate_issues(self):
+        try:
+            sync_status_inbound_task.apply_async(
+                kwargs={
+                    "integration_id": self.model.id,
+                    "organization_id": self.organization_id,
+                    "issue_key": issue_key,
+                    "data": {**data, INTEGRATION_PROVIDER_KEY: self.model.provider},
+                }
+            )
+        except Exception as error:
+            event.record_outcome(
+                EventLifecycleOutcome.FAILURE,
+                outcome_reason=InboundStatusSyncFailureReason.ENQUEUE_FAILED,
+                extra={**log_context, "exception_summary": repr(error)},
+            )
+            raise
+
+    def migrate_issues(self) -> None:
         """
         Migrate the corresponding plugin's issues to the integration and disable the plugins.
         """

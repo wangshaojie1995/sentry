@@ -17,10 +17,6 @@ DATABASES = {
     }
 }
 
-# You should not change this setting after your database has been created
-# unless you have altered all schemas first
-SENTRY_USE_BIG_INTS = True
-
 # If you're expecting any kind of real traffic on Sentry, we highly recommend
 # configuring the CACHES and Redis settings
 
@@ -52,16 +48,6 @@ DEBUG = %(debug_flag)s
 
 # A primary cache is required for things such as processing events
 SENTRY_CACHE = 'sentry.cache.redis.RedisCache'
-
-#########
-# Queue #
-#########
-
-# See https://develop.sentry.dev/services/queue/ for more information on
-# configuring your queue broker and workers. Sentry relies on a Python
-# framework called Celery to manage queues.
-
-BROKER_URL = 'redis://localhost:6379'
 
 ###############
 # Rate Limits #
@@ -99,7 +85,7 @@ SENTRY_QUOTAS = 'sentry.quotas.redis.RedisQuota'
 # The TSDB is used for building charts as well as making things like per-rate
 # alerts possible.
 
-SENTRY_TSDB = 'sentry.tsdb.redissnuba.RedisSnubaTSDB'
+SENTRY_TSDB = 'sentry.tsdb.snuba.SnubaTSDB'
 
 ###########
 # Digests #
@@ -123,5 +109,12 @@ SENTRY_WEB_HOST = '0.0.0.0'
 SENTRY_WEB_PORT = 9000
 SENTRY_WEB_OPTIONS = {
     # 'workers': 1,  # the number of web workers
-    # 'protocol': 'uwsgi',  # Enable uwsgi protocol instead of http
 }
+
+##############
+# Devserver #
+##############
+
+# Exclude logs caused by Relay polling every 100ms.
+# Makes it rather hard to use Python debugger
+DEVSERVER_REQUEST_LOG_EXCLUDES = ["/api/0/relays/projectconfigs/"]

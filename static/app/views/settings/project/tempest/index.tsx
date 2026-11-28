@@ -1,166 +1,131 @@
-import {Fragment, useMemo} from 'react';
+import {Fragment} from 'react';
+import {IconClose} from '@sentry/icons/close';
+import {parseAsBoolean, parseAsInteger, parseAsStringLiteral, useQueryStates} from 'nuqs';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {openAddTempestCredentialsModal} from 'sentry/actionCreators/modal';
-import Alert from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import Form from 'sentry/components/forms/form';
-import JsonForm from 'sentry/components/forms/jsonForm';
-import List from 'sentry/components/list';
-import ListItem from 'sentry/components/list/listItem';
-import {PanelTable} from 'sentry/components/panels/panelTable';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {Tooltip} from 'sentry/components/tooltip';
+import {Alert} from '@sentry/scraps/alert';
+import {Flex} from '@sentry/scraps/layout';
+import {Tabs} from '@sentry/scraps/tabs';
+
+import {RequestSdkAccessButton} from 'sentry/components/gameConsole/RequestSdkAccessButton';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import type {Organization} from 'sentry/types/organization';
-import type {Project} from 'sentry/types/project';
-import {handleXhrErrorResponse} from 'sentry/utils/handleXhrErrorResponse';
-import {useMutation} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
 import {hasTempestAccess} from 'sentry/utils/tempest/features';
-import useApi from 'sentry/utils/useApi';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import {useFetchTempestCredentials} from 'sentry/views/settings/project/tempest/hooks/useFetchTempestCredentials';
-import {MessageType} from 'sentry/views/settings/project/tempest/types';
-import {useHasTempestWriteAccess} from 'sentry/views/settings/project/tempest/utils/access';
+import {useDismissAlert} from 'sentry/utils/useDismissAlert';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {useProjectSettingsOutlet} from 'sentry/views/settings/project/projectSettingsLayout';
 
-import {CredentialRow} from './CredentialRow';
+import {DevKitSettings} from './DevKitSettings';
+import {PlayStationSettings} from './PlayStationSettings';
 
-interface Props {
-  organization: Organization;
-  project: Project;
-}
+const TABS = ['retail', 'devkit-crashes'] as const;
 
-export default function TempestSettings({organization, project}: Props) {
-  const hasWriteAccess = useHasTempestWriteAccess();
-  const {
-    data: tempestCredentials,
-    isLoading,
-    invalidateCredentialsCache,
-  } = useFetchTempestCredentials(organization, project);
+type Tab = (typeof TABS)[number];
 
-  const api = useApi();
-  const {mutate: handleRemoveCredential, isPending: isRemoving} = useMutation<
-    {},
-    RequestError,
-    {id: number}
-  >({
-    mutationFn: ({id}) =>
-      api.requestPromise(
-        `/projects/${organization.slug}/${project.slug}/tempest-credentials/${id}/`,
-        {
-          method: 'DELETE',
-        }
-      ),
-    onSuccess: () => {
-      addSuccessMessage(t('Removed the credentials.'));
-      invalidateCredentialsCache();
-    },
-    onError: error => {
-      const message = t('Failed to remove the credentials.');
-      handleXhrErrorResponse(message, error);
-      addErrorMessage(message);
-    },
+const TAB_LABELS: Record<Tab, string> = {
+  retail: t('Retail'),
+  'devkit-crashes': t('DevKit'),
+};
+
+const PS5_WARNING_DISMISS_KEY = 'tempest-ps5-warning-dismissed';
+
+export default function TempestSettings() {
+  const organization = useOrganization();
+  const {project} = useProjectSettingsOutlet();
+  const [{tab: tabParam}, setQueryParams] = useQueryStates({
+    tab: parseAsStringLiteral(TABS),
+    guidedStep: parseAsInteger,
+    setupInstructions: parseAsBoolean,
   });
+  const {dismiss: dismissPS5Warning, isDismissed: isPS5WarningDismissed} =
+    useDismissAlert({key: PS5_WARNING_DISMISS_KEY});
 
-  const credentialErrors = useMemo(() => {
-    return tempestCredentials?.filter(
-      credential => credential.messageType === MessageType.ERROR && credential.message
+  const tab = tabParam ?? 'devkit-crashes';
+
+  const handleTabChange = (newTab: Tab) => {
+    setQueryParams(
+      {
+        tab: newTab,
+        // Reset guided step when switching tabs to avoid cross-tab bleed
+        guidedStep: null,
+        // setupInstructions is only available on the retail tab
+        setupInstructions: null,
+      },
+      {history: 'push'}
     );
-  }, [tempestCredentials]);
+  };
 
   if (!hasTempestAccess(organization)) {
-    return <Alert type="warning">{t("You don't have access to this feature")}</Alert>;
+    return (
+      <Alert.Container>
+        <Alert variant="warning" showIcon={false}>
+          {t("You don't have access to this feature")}
+        </Alert>
+      </Alert.Container>
+    );
   }
+
+  const getPageTitle = () => {
+    switch (tab) {
+      case 'devkit-crashes':
+        return t('DevKit Crashes');
+      case 'retail':
+      default:
+        return t('Retail');
+    }
+  };
 
   return (
     <Fragment>
-      <SentryDocumentTitle title={t('PlayStation')} />
-      <SettingsPageHeader
-        title={t('PlayStation')}
-        action={addNewCredentials(hasWriteAccess, organization, project)}
-      />
+      <SentryDocumentTitle title={getPageTitle()} />
+      <SettingsPageHeader title={getPageTitle()} />
 
-      {credentialErrors && credentialErrors?.length > 0 && (
-        <Alert type="error" showIcon>
-          {t('There was a problem with following credentials:')}
-          <List symbol="bullet">
-            {credentialErrors.map(credential => (
-              <ListItem key={credential.id}>
-                {credential.clientId} - {credential.message}
-              </ListItem>
-            ))}
-          </List>
-        </Alert>
+      {!isPS5WarningDismissed && (
+        <div>
+          <Alert.Container>
+            <Alert
+              variant="warning"
+              trailingItems={
+                <Alert.Button
+                  variant="transparent"
+                  icon={<IconClose />}
+                  onClick={dismissPS5Warning}
+                  aria-label={t('Dismiss Alert')}
+                  tooltipProps={{title: t('Dismiss Alert')}}
+                />
+              }
+            >
+              {t(
+                "Currently Sentry only supports PlayStation 5. If you're looking for PS4 support, please let us know!"
+              )}
+            </Alert>
+          </Alert.Container>
+        </div>
       )}
 
-      <Form
-        apiMethod="PUT"
-        apiEndpoint={`/projects/${organization.slug}/${project.slug}/`}
-        initialData={{
-          tempestFetchScreenshots: project?.tempestFetchScreenshots,
-        }}
-        saveOnBlur
-        hideFooter
-      >
-        <JsonForm
-          forms={[
-            {
-              title: t('General Settings'),
-              fields: [
-                {
-                  name: 'tempestFetchScreenshots',
-                  type: 'boolean',
-                  label: t('Attach Screenshots'),
-                  help: t('Attach screenshots to issues.'),
-                },
-              ],
-            },
-          ]}
+      <Flex align="center" justify="between" style={{marginBottom: '1rem'}}>
+        <Tabs value={tab} onChange={handleTabChange}>
+          {({TabList}) => (
+            <TabList>
+              {TABS.map(key => (
+                <TabList.Item key={key}>{TAB_LABELS[key]}</TabList.Item>
+              ))}
+            </TabList>
+          )}
+        </Tabs>
+        <RequestSdkAccessButton
+          gamingPlatform="playstation"
+          organization={organization}
+          projectId={project.id}
+          origin="project-settings"
         />
-      </Form>
+      </Flex>
 
-      <PanelTable
-        headers={[
-          t('Client ID'),
-          t('Client Secret'),
-          t('Created At'),
-          t('Created By'),
-          '',
-        ]}
-        isLoading={isLoading}
-        isEmpty={!tempestCredentials?.length}
-      >
-        {tempestCredentials?.map(credential => (
-          <CredentialRow
-            key={credential.id}
-            credential={credential}
-            isRemoving={isRemoving}
-            removeCredential={hasWriteAccess ? handleRemoveCredential : undefined}
-          />
-        ))}
-      </PanelTable>
+      {tab === 'devkit-crashes' ? (
+        <DevKitSettings organization={organization} project={project} />
+      ) : (
+        <PlayStationSettings organization={organization} project={project} />
+      )}
     </Fragment>
   );
 }
-
-const addNewCredentials = (
-  hasWriteAccess: boolean,
-  organization: Organization,
-  project: Project
-) => (
-  <Tooltip
-    title={t('You must be an organization admin to add new credentials.')}
-    disabled={hasWriteAccess}
-  >
-    <Button
-      priority="primary"
-      size="sm"
-      data-test-id="create-new-credentials"
-      disabled={!hasWriteAccess}
-      onClick={() => openAddTempestCredentialsModal({organization, project})}
-    >
-      {t('Add Credentials')}
-    </Button>
-  </Tooltip>
-);

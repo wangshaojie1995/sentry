@@ -1,11 +1,10 @@
 from typing import Any, Never
-from unittest import mock
+from unittest import TestCase, mock
 
 import pytest
 
 from sentry.exceptions import InvalidConfiguration
 from sentry.ratelimits.leaky_bucket import LeakyBucketLimitInfo, LeakyBucketRateLimiter
-from sentry.testutils.cases import TestCase
 from sentry.testutils.helpers.datetime import freeze_time
 
 
@@ -141,7 +140,6 @@ class LeakyBucketRateLimiterTest(TestCase):
 
     def test_get_bucket_state(self) -> None:
         with freeze_time("2077-09-13"):
-
             info = self.limiter.get_bucket_state("foo")
             assert info.current_level == 0.0
             assert info.wait_time == 0.0
@@ -162,6 +160,15 @@ class LeakyBucketRateLimiterTest(TestCase):
                 caplog.clear()
                 assert not self.limiter.is_limited("foo")
                 assert "Could not determine leaky bucket limiter state" in caplog.text
+
+            fail_closed_limiter = LeakyBucketRateLimiter(
+                burst_limit=5,
+                drip_rate=2,
+                key="foo",
+                fail_open=False,
+            )
+            with pytest.raises(LeakyBucketRateLimiter.Unavailable):
+                fail_closed_limiter.is_limited()
 
         with mock.patch.object(self.limiter, "client") as redis_client:
             redis_client.side_effect = Exception("Boom")

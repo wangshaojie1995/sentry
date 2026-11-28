@@ -1,16 +1,15 @@
 import type {Location} from 'history';
 
 import type {Client} from 'sentry/api';
-import type BaseChart from 'sentry/components/charts/baseChart';
-import type {RenderProps} from 'sentry/components/charts/eventsRequest';
+import type {BaseChart} from 'sentry/components/charts/baseChart';
 import type {DateString} from 'sentry/types/core';
 import type {Organization, OrganizationSummary} from 'sentry/types/organization';
-import type EventView from 'sentry/utils/discover/eventView';
+import type {EventView} from 'sentry/utils/discover/eventView';
 
 import type {PerformanceWidgetContainerTypes} from './components/performanceWidgetContainer';
 import type {ChartDefinition, PerformanceWidgetSetting} from './widgetDefinitions';
 
-export enum VisualizationDataState {
+enum VisualizationDataState {
   ERROR = 'error',
   LOADING = 'loading',
   EMPTY = 'empty',
@@ -18,13 +17,8 @@ export enum VisualizationDataState {
 }
 
 export enum GenericPerformanceWidgetDataType {
-  HISTOGRAM = 'histogram',
   AREA = 'area',
-  VITALS = 'vitals',
   LINE_LIST = 'line_list',
-  TRENDS = 'trends',
-  STACKED_AREA = 'stacked_area',
-  PERFORMANCE_SCORE = 'performance_score',
   SLOW_SCREENS_BY_TTID = 'slow_screens_by_ttid',
   PERFORMANCE_SCORE_LIST = 'performance_score_list',
   SLOW_SCREENS_BY_COLD_START = 'slow_screens_by_cold_start',
@@ -32,7 +26,6 @@ export enum GenericPerformanceWidgetDataType {
 }
 
 export type PerformanceWidgetProps = {
-  ContainerActions: React.ComponentType<{isLoading: boolean}> | null;
   chartDefinition: ChartDefinition;
   chartHeight: number;
 
@@ -42,7 +35,6 @@ export type PerformanceWidgetProps = {
 
   organization: Organization;
   title: string;
-  titleTooltip: string;
   InteractiveTitle?: React.ComponentType<{isLoading: boolean}> | null;
 
   chartColor?: string;
@@ -57,14 +49,12 @@ export interface WidgetDataResult {
   isErrored: boolean;
   isLoading: boolean;
 }
-export interface WidgetDataConstraint {
-  [dataKey: string]: WidgetDataResult | undefined;
-}
+export type WidgetDataConstraint = Record<string, WidgetDataResult | undefined>;
 
-export type QueryChildren = {
+type QueryChildren = {
   children: (props: any) => React.ReactNode; // TODO(k-fish): Fix any type.
 };
-export type QueryFC<T extends WidgetDataConstraint> = React.ComponentType<
+type QueryFC<T extends WidgetDataConstraint> = React.ComponentType<
   QueryChildren & {
     eventView: EventView;
     orgSlug: string;
@@ -96,7 +86,7 @@ export type QueryDefinition<
   ) => S; // TODO(k-fish): Fix any type.
   enabled?: (data: T) => boolean;
 };
-export type Queries<T extends WidgetDataConstraint> = Record<
+type Queries<T extends WidgetDataConstraint> = Record<
   string,
   QueryDefinition<T, T[string]>
 >;
@@ -118,15 +108,11 @@ type Visualization<T> = {
 
 type Visualizations<T extends WidgetDataConstraint> = ReadonlyArray<Visualization<T>>; // Readonly because of index being used for React key.
 
-type HeaderActions<T> = React.ComponentType<{
-  widgetData: T;
-}>;
+type HeaderActions<T> = React.ComponentType<{widgetData: T}>;
 
 type InteractiveTitle<T> = React.ComponentType<{widgetData: T}>;
 
-type Subtitle<T> = React.ComponentType<{
-  widgetData: T;
-}>;
+type Subtitle<T> = React.ComponentType<{widgetData: T}>;
 
 export type GenericPerformanceWidgetProps<T extends WidgetDataConstraint> = {
   Queries: Queries<T>;
@@ -142,7 +128,6 @@ export type GenericPerformanceWidgetProps<T extends WidgetDataConstraint> = {
 
   // Header;
   title: string;
-  titleTooltip: string;
   EmptyComponent?: React.ComponentType<{height?: number}>;
   HeaderActions?: HeaderActions<T>;
 
@@ -158,16 +143,11 @@ export type GenericPerformanceWidgetProps<T extends WidgetDataConstraint> = {
   containerType?: PerformanceWidgetContainerTypes;
 };
 
-export type GenericPerformanceWithData<T extends WidgetDataConstraint> =
-  GenericPerformanceWidgetProps<T> & WidgetDataProps<T>;
-
 export type WidgetDataProps<T> = {
   removeWidgetDataForKey: (dataKey: string) => void;
   setWidgetDataForKey: (dataKey: string, result?: WidgetDataResult) => void;
   widgetData: T;
 };
-
-export type EventsRequestChildrenProps = RenderProps;
 
 export type QueryDefinitionWithKey<T extends WidgetDataConstraint> = QueryDefinition<
   T,

@@ -1,5 +1,6 @@
-import type {ApiQueryKey, UseApiQueryOptions} from 'sentry/utils/queryClient';
-import {keepPreviousData, useApiQuery} from 'sentry/utils/queryClient';
+import {keepPreviousData, useQuery} from '@tanstack/react-query';
+
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 
 interface FetchIssueCountsParameters {
   environment: string[];
@@ -7,30 +8,26 @@ interface FetchIssueCountsParameters {
   project: number[];
   query: string[];
   end?: string | null;
-  groupStatsPeriod?: string | null;
-  sort?: string;
   start?: string | null;
   statsPeriod?: string | null;
-  useGroupSnubaDataset?: boolean;
 }
 
-export const makeFetchIssueCounts = ({
+const fetchIssueCountsOptions = ({
   orgSlug,
   ...requestParams
-}: FetchIssueCountsParameters): ApiQueryKey => [
-  `/organizations/${orgSlug}/issues-count/`,
-  {
-    query: requestParams,
-  },
-];
+}: FetchIssueCountsParameters) =>
+  apiOptions.as<Record<string, number>>()(
+    '/organizations/$organizationIdOrSlug/issues-count/',
+    {
+      path: {organizationIdOrSlug: orgSlug},
+      query: requestParams,
+      staleTime: 180000, // 3 minutes
+    }
+  );
 
-export const useFetchIssueCounts = (
-  params: FetchIssueCountsParameters,
-  options: Partial<UseApiQueryOptions<Record<string, number>>> = {}
-) => {
-  return useApiQuery<Record<string, number>>(makeFetchIssueCounts(params), {
-    staleTime: 180000, // 3 minutes
+export const useFetchIssueCounts = (params: FetchIssueCountsParameters) => {
+  return useQuery({
+    ...fetchIssueCountsOptions(params),
     placeholderData: keepPreviousData,
-    ...options,
   });
 };

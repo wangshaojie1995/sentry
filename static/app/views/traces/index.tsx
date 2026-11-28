@@ -1,24 +1,33 @@
-import Feature from 'sentry/components/acl/feature';
+import {Outlet} from 'react-router';
+
+import {Feature} from 'sentry/components/acl/feature';
 import {NoAccess} from 'sentry/components/noAccess';
-import NoProjectMessage from 'sentry/components/noProjectMessage';
-import useOrganization from 'sentry/utils/useOrganization';
+import {NoProjectMessage} from 'sentry/components/noProjectMessage';
+import {Redirect} from 'sentry/components/redirect';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useRedirectNavigationV2Routes} from 'sentry/views/navigation/useRedirectNavigationV2Routes';
 
-export const TRACE_EXPLORER_DOCS_URL = 'https://docs.sentry.io/product/explore/traces/';
-
-interface Props {
-  children: React.ReactNode;
-}
-
-export default function TracesPage({children}: Props) {
+export default function TracesPage() {
   const organization = useOrganization();
+
+  const redirectPath = useRedirectNavigationV2Routes({
+    oldPathPrefix: '/traces/',
+    newPathPrefix: '/explore/traces/',
+  });
+
+  if (redirectPath) {
+    return <Redirect to={redirectPath} />;
+  }
 
   return (
     <Feature
-      features={['performance-trace-explorer']}
+      features={['visibility-explore-view']}
       organization={organization}
       renderDisabled={NoAccess}
     >
-      <NoProjectMessage organization={organization}>{children}</NoProjectMessage>
+      <NoProjectMessage organization={organization}>
+        <Outlet />
+      </NoProjectMessage>
     </Feature>
   );
 }

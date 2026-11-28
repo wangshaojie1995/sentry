@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, TypeVar, cast
 
 from rest_framework import serializers, status
 from rest_framework.request import Request
@@ -8,19 +8,23 @@ from rest_framework.response import Response
 
 from sentry.api.fields import AvatarField
 from sentry.api.serializers import serialize
+from sentry.db.models.base import Model
 from sentry.models.avatars.base import AvatarBase
 from sentry.models.avatars.control_base import ControlAvatarBase
 
 AvatarT = TypeVar("AvatarT", bound=AvatarBase)
 
 
-class AvatarSerializer(serializers.Serializer):
+AvatarObjectT = TypeVar("AvatarObjectT", bound=Model)
+
+
+class AvatarSerializer(serializers.Serializer[dict[str, Any]]):
     avatar_photo = AvatarField(required=False)
     avatar_type = serializers.ChoiceField(
         choices=(("upload", "upload"), ("gravatar", "gravatar"), ("letter_avatar", "letter_avatar"))
     )
 
-    def validate(self, attrs):
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         attrs = super().validate(attrs)
         if attrs.get("avatar_type") == "upload":
             model_type = self.context["type"]
@@ -44,9 +48,9 @@ class AvatarSerializer(serializers.Serializer):
         return attrs
 
 
-class AvatarMixin(Generic[AvatarT]):
+class AvatarMixin(Generic[AvatarT, AvatarObjectT]):
     object_type: ClassVar[str]
-    serializer_cls: ClassVar[type[serializers.Serializer]] = AvatarSerializer
+    serializer_cls: ClassVar[type[serializers.Serializer[dict[str, Any]]]] = AvatarSerializer
 
     @property
     def model(self) -> type[AvatarT]:
@@ -56,13 +60,15 @@ class AvatarMixin(Generic[AvatarT]):
         obj = kwargs.pop(self.object_type, None)
         return Response(serialize(obj, request.user, **kwargs))
 
-    def get_serializer_context(self, obj, **kwargs: Any):
+    def get_serializer_context(self, obj: AvatarObjectT, **kwargs: Any) -> dict[str, Any]:
         return {"type": self.model, "kwargs": {self.object_type: obj}}
 
-    def get_avatar_filename(self, obj):
+    def get_avatar_filename(self, obj: AvatarObjectT) -> str:
         return f"{obj.id}.png"
 
-    def parse(self, request: Request, **kwargs: Any) -> tuple[Any, serializers.Serializer]:
+    def parse(
+        self, request: Request, **kwargs: Any
+    ) -> tuple[AvatarObjectT, serializers.Serializer[dict[str, Any]]]:
         obj = kwargs.pop(self.object_type, None)
 
         serializer = self.serializer_cls(
@@ -70,7 +76,12 @@ class AvatarMixin(Generic[AvatarT]):
         )
         return (obj, serializer)
 
-    def save_avatar(self, obj: Any, serializer: serializers.Serializer, **kwargs: Any) -> AvatarT:
+    def save_avatar(
+        self,
+        obj: AvatarObjectT,
+        serializer: serializers.Serializer[dict[str, Any]],
+        **kwargs: Any,
+    ) -> AvatarT:
         result = serializer.validated_data
 
         return self.model.save_avatar(
@@ -81,10 +92,10 @@ class AvatarMixin(Generic[AvatarT]):
             color=result.get("color"),
         )
 
-    def put(self, request: Request, **kwargs: Any) -> Response:
+    def put(self, request: Request, **kwargs: Any) -> Response[dict[str, object]]:
         obj, serializer = self.parse(request, **kwargs)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         self.save_avatar(obj, serializer)
         obj = kwargs.pop(self.object_type, None)  # serialize doesn't like these params
-        return Response(serialize(obj, request.user, **kwargs))
+        return Response(cast(dict[str, object], serialize(obj, request.user, **kwargs)))

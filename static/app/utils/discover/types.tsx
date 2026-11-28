@@ -1,5 +1,6 @@
+import type {SelectValue} from '@sentry/scraps/select';
+
 import {t} from 'sentry/locale';
-import type {SelectValue} from 'sentry/types/core';
 import {Dataset} from 'sentry/views/alerts/rules/metric/types';
 
 export const TOP_N = 5;
@@ -15,21 +16,37 @@ export enum DisplayModes {
 
 export enum DiscoverDatasets {
   DISCOVER = 'discover',
+  ENRICHMENT_ATTRIBUTES = 'enrichment_attributes',
   ERRORS = 'errors',
   METRICS = 'metrics',
   METRICS_ENHANCED = 'metricsEnhanced',
   ISSUE_PLATFORM = 'issuePlatform',
   OURLOGS = 'ourlogs',
-  SPANS_EAP = 'spans',
-  SPANS_EAP_RPC = 'spansRpc',
-  SPANS_INDEXED = 'spansIndexed',
-  SPANS_METRICS = 'spansMetrics',
+  PREPROD_SIZE = 'preprodSize',
+  SPANS = 'spans',
   TRANSACTIONS = 'transactions',
+  TRACEMETRICS = 'tracemetrics',
 }
 
 export const DiscoverDatasetsToDatasetMap = {
   [DiscoverDatasets.ERRORS]: Dataset.ERRORS,
   [DiscoverDatasets.TRANSACTIONS]: Dataset.TRANSACTIONS,
+};
+
+// Public, user-facing name for each dataset, used in URLs. Keeps internal keys
+// (ourlogs, tracemetrics) out of user-facing URLs.
+export const DiscoverDatasetToUrlParam: Record<DiscoverDatasets, string> = {
+  [DiscoverDatasets.DISCOVER]: 'discover',
+  [DiscoverDatasets.ENRICHMENT_ATTRIBUTES]: 'enrichment_attributes',
+  [DiscoverDatasets.ERRORS]: 'errors',
+  [DiscoverDatasets.METRICS]: 'metrics',
+  [DiscoverDatasets.METRICS_ENHANCED]: 'metricsEnhanced',
+  [DiscoverDatasets.ISSUE_PLATFORM]: 'issuePlatform',
+  [DiscoverDatasets.OURLOGS]: 'logs',
+  [DiscoverDatasets.PREPROD_SIZE]: 'preprodSize',
+  [DiscoverDatasets.SPANS]: 'spans',
+  [DiscoverDatasets.TRANSACTIONS]: 'transactions',
+  [DiscoverDatasets.TRACEMETRICS]: 'metrics',
 };
 
 export enum SavedQueryDatasets {
@@ -43,6 +60,8 @@ export enum DatasetSource {
   UNKNOWN = 'unknown',
   INFERRED = 'inferred',
   FORCED = 'forced',
+  SPAN_MIGRATION = 'span_migration_version_1',
+  SPAN_MIGRATION_V2 = 'span_migration_version_2',
 }
 
 export const TOP_EVENT_MODES: string[] = [DisplayModes.TOP5, DisplayModes.DAILYTOP5];
@@ -55,14 +74,14 @@ export const INTERVAL_DISPLAY_MODES: string[] = [
   DisplayModes.BAR,
 ];
 
-export const DISPLAY_MODE_OPTIONS: Array<SelectValue<string>> = [
+export const DISPLAY_MODE_OPTIONS = [
   {value: DisplayModes.DEFAULT, label: t('Total Period')},
   {value: DisplayModes.PREVIOUS, label: t('Previous Period')},
   {value: DisplayModes.TOP5, label: t('Top 5 Period')},
   {value: DisplayModes.DAILY, label: t('Total Daily')},
   {value: DisplayModes.DAILYTOP5, label: t('Top 5 Daily')},
   {value: DisplayModes.BAR, label: t('Bar Chart')},
-];
+] satisfies Array<SelectValue<string>>;
 
 /**
  * The chain of fallback display modes to try to use when one is disabled.
@@ -94,47 +113,22 @@ export const MULTI_Y_AXIS_SUPPORTED_DISPLAY_MODES = [
 ];
 
 export const CONDITIONS_ARGUMENTS: Array<{value: string; label?: string}> = [
-  {
-    label: 'is equal to',
-    value: 'equals',
-  },
-  {
-    label: 'is not equal to',
-    value: 'notEquals',
-  },
-  {
-    label: 'is less than',
-    value: 'less',
-  },
-  {
-    label: 'is greater than',
-    value: 'greater',
-  },
-  {
-    label: 'is less than or equal to',
-    value: 'lessOrEquals',
-  },
-  {
-    label: 'is greater than or equal to',
-    value: 'greaterOrEquals',
-  },
+  {label: 'is equal to', value: 'equals'},
+  {label: 'is not equal to', value: 'notEquals'},
+  {label: 'is less than', value: 'less'},
+  {label: 'is greater than', value: 'greater'},
+  {label: 'is less than or equal to', value: 'lessOrEquals'},
+  {label: 'is greater than or equal to', value: 'greaterOrEquals'},
+];
+
+export const EQUALITY_CONDITIONS_ARGUMENTS: Array<{value: string; label?: string}> = [
+  {label: 'is equal to', value: 'equals'},
+  {label: 'is not equal to', value: 'notEquals'},
 ];
 
 export const WEB_VITALS_QUALITY: Array<{value: string; label?: string}> = [
-  {
-    label: 'good',
-    value: 'good',
-  },
-  {
-    label: 'meh',
-    value: 'meh',
-  },
-  {
-    label: 'poor',
-    value: 'poor',
-  },
-  {
-    label: 'any',
-    value: 'any',
-  },
+  {label: 'good', value: 'good'},
+  {label: 'meh', value: 'meh'},
+  {label: 'poor', value: 'poor'},
+  {label: 'any', value: 'any'},
 ];

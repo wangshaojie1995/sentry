@@ -2,28 +2,26 @@ from __future__ import annotations
 
 import logging
 from fnmatch import fnmatch
+from typing import Any
 
-import sentry_sdk
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.http import Http404, HttpRequest, HttpResponse, HttpResponseRedirect
 from django.middleware.csrf import get_token as get_csrf_token
 from django.urls import resolve
-from rest_framework.request import Request
 
 from sentry import features, options
-from sentry.api.utils import generate_region_url
+from sentry.api.utils import generate_locality_url
+from sentry.models.organization import Organization
 from sentry.organizations.absolute_url import customer_domain_path, generate_organization_url
 from sentry.organizations.services.organization import organization_service
-from sentry.types.region import (
-    find_all_multitenant_region_names,
-    get_region_by_name,
-    subdomain_is_region,
+from sentry.types.cell import (
+    find_all_multitenant_locality_names,
+    subdomain_is_locality,
 )
-from sentry.users.services.user.model import RpcUser
 from sentry.utils.http import is_using_customer_domain, query_string
 from sentry.web.client_config import get_client_config
-from sentry.web.frontend.base import BaseView, ControlSiloOrganizationView
+from sentry.web.frontend.base import BaseView, ControlSiloOrganizationView, control_silo_view
 from sentry.web.helpers import render_to_response
 
 logger = logging.getLogger(__name__)
@@ -36,8 +34,20 @@ NON_CUSTOMER_DOMAIN_URL_NAMES = [
     "sentry-account-*",
 ]
 
+# Organization subdomains also host auth flows outside multi-region, so these routes are
+# primary-domain-only when customer domains are enabled.
+MULTI_REGION_NON_CUSTOMER_DOMAIN_URL_NAMES = [
+    "sentry-login",
+    "sentry-auth-organization",
+    "sentry-oauth-authorize",
+    "sentry-oauth-device",
+    "sentry-project-wizard-fetch",
+]
 
-def resolve_redirect_url(request: HttpRequest | Request, org_slug: str, user_id=None):
+
+def resolve_redirect_url(
+    request: HttpRequest, org_slug: str, user_id: int | None = None
+) -> str | None:
     org_context = organization_service.get_organization_by_slug(
         slug=org_slug,
         only_visible=False,
@@ -53,8 +63,8 @@ def resolve_redirect_url(request: HttpRequest | Request, org_slug: str, user_id=
     return None
 
 
-def resolve_activeorg_redirect_url(request: HttpRequest | Request) -> str | None:
-    user: AnonymousUser | RpcUser | None = getattr(request, "user", None)
+def resolve_activeorg_redirect_url(request: HttpRequest) -> str | None:
+    user = request.user
     if not user or isinstance(user, AnonymousUser):
         return None
     session = request.session
@@ -67,7 +77,7 @@ def resolve_activeorg_redirect_url(request: HttpRequest | Request) -> str | None
 
 
 class ReactMixin:
-    def meta_tags(self, request: Request, **kwargs):
+    def meta_tags(self, request: HttpRequest, **kwargs: Any) -> dict[str, str]:
         return {}
 
     def preconnect(self) -> list[str]:
@@ -77,16 +87,18 @@ class ReactMixin:
         return preconnects
 
     def dns_prefetch(self) -> list[str]:
-        regions = find_all_multitenant_region_names()
-        domains = []
-        if len(regions) < 2:
-            return domains
-        for region_name in regions:
-            region = get_region_by_name(region_name)
-            domains.append(generate_region_url(region.name))
-        return domains
+        localities = find_all_multitenant_locality_names()
+        if len(localities) < 2:
+            return []
+        return [generate_locality_url(locality_name) for locality_name in localities]
 
-    def handle_react(self, request: Request, **kwargs) -> HttpResponse:
+    def handle_react(
+        self,
+        request: HttpRequest,
+        *,
+        organization: Organization | None = None,
+        **kwargs: Any,
+    ) -> HttpResponse:
         org_context = getattr(self, "active_organization", None)
         react_config = get_client_config(request, org_context)
 
@@ -118,10 +130,15 @@ class ReactMixin:
         # page. So there's no point in rendering a random `<input>` field.
         get_csrf_token(request)
 
+        assert request.resolver_match is not None
         url_name = request.resolver_match.url_name
         url_is_non_customer_domain = (
             any(fnmatch(url_name, p) for p in NON_CUSTOMER_DOMAIN_URL_NAMES) if url_name else False
         )
+        if url_name and features.has("system:multi-region"):
+            url_is_non_customer_domain = url_is_non_customer_domain or any(
+                fnmatch(url_name, pattern) for pattern in MULTI_REGION_NON_CUSTOMER_DOMAIN_URL_NAMES
+            )
 
         # If a customer domain is being used, and if a non-customer domain url_name is
         # encountered, we redirect the user to sentryUrl.
@@ -136,7 +153,7 @@ class ReactMixin:
             return HttpResponseRedirect(redirect_url)
 
         # We don't allow HTML pages to be served from region domains.
-        if request.subdomain and subdomain_is_region(request):
+        if request.subdomain and subdomain_is_locality(request):
             redirect_url = resolve_activeorg_redirect_url(request)
             if redirect_url:
                 logger.info(
@@ -174,22 +191,16 @@ class ReactMixin:
 
         response = render_to_response("sentry/base-react.html", context=context, request=request)
 
-        try:
-            if "x-sentry-browser-profiling" in request.headers or (
-                getattr(request, "organization", None) is not None
-                and features.has("organizations:profiling-browser", request.organization)
-            ):
-                response["Document-Policy"] = "js-profiling"
-        except Exception as error:
-            sentry_sdk.capture_exception(error)
+        response["Document-Policy"] = "js-profiling"
 
         return response
 
 
-# TODO(dcramer): once we implement basic auth hooks in React we can make this
-# generic
+# While most of our HTML views are rendered in control silo,
+# our tests frequently redirect to HTML views
+@control_silo_view
 class ReactPageView(ControlSiloOrganizationView, ReactMixin):
-    def handle_auth_required(self, request: Request, *args, **kwargs) -> HttpResponse:
+    def handle_auth_required(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
         # If user is a superuser (but not active, because otherwise this method would never be called)
         # Then allow client to handle the route and respond to any API request errors
         if request.user.is_superuser:
@@ -198,11 +209,16 @@ class ReactPageView(ControlSiloOrganizationView, ReactMixin):
         # For normal users, let parent class handle (e.g. redirect to login page)
         return super().handle_auth_required(request, *args, **kwargs)
 
-    def handle(self, request: HttpRequest, organization, **kwargs) -> HttpResponse:
-        request.organization = organization
-        return self.handle_react(request)
+    def handle(
+        self,
+        request: HttpRequest,
+        organization: Organization,
+        **kwargs: Any,
+    ) -> HttpResponse:
+        return self.handle_react(request, organization=organization)
 
 
+@control_silo_view
 class GenericReactPageView(BaseView, ReactMixin):
-    def handle(self, request: HttpRequest, **kwargs) -> HttpResponse:
+    def handle(self, request: HttpRequest, **kwargs: Any) -> HttpResponse:
         return self.handle_react(request, **kwargs)

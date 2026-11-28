@@ -1,39 +1,54 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconAdd} from '@sentry/icons/add';
+import {IconUser} from '@sentry/icons/user';
 import uniqBy from 'lodash/uniqBy';
 
-import {openInviteMembersModal} from 'sentry/actionCreators/modal';
-import ActorAvatar from 'sentry/components/avatar/actorAvatar';
-import SuggestedAvatarStack from 'sentry/components/avatar/suggestedAvatarStack';
-import {Button} from 'sentry/components/button';
+import {
+  ActorAvatar,
+  type BaseAvatarProps,
+  getTeamAvatarProps,
+  getUserAvatarProps,
+} from '@sentry/scraps/avatar';
+import {AvatarButton} from '@sentry/scraps/avatarButton';
 import {
   CompactSelect,
+  MenuComponents,
   type SelectOption,
   type SelectOptionOrSection,
-} from 'sentry/components/compactSelect';
-import DropdownButton from 'sentry/components/dropdownButton';
-import {TeamBadge} from 'sentry/components/idBadge/teamBadge';
-import UserBadge from 'sentry/components/idBadge/userBadge';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconAdd, IconUser} from 'sentry/icons';
+} from '@sentry/scraps/compactSelect';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {OverlayTrigger, type TriggerProps} from '@sentry/scraps/overlayTrigger';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {openInviteMembersModal} from 'sentry/actionCreators/modal';
 import {t, tct, tn} from 'sentry/locale';
-import MemberListStore from 'sentry/stores/memberListStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import {space} from 'sentry/styles/space';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Actor} from 'sentry/types/core';
 import type {Group, SuggestedOwnerReason} from 'sentry/types/group';
 import type {Team} from 'sentry/types/organization';
 import type {User} from 'sentry/types/user';
 import {buildTeamId} from 'sentry/utils';
+import {useNewIssuePriorityAndAssigneeUI} from 'sentry/utils/useNewIssuePriorityAndAssigneeUI';
 import {useUser} from 'sentry/utils/useUser';
+
+import {TeamBadge} from './idBadge/teamBadge';
+import {UserBadge} from './idBadge/userBadge';
+import {
+  AssignedTooltip,
+  type AssignmentDetails,
+  UnassignedTooltip,
+} from './assigneeBadge';
+import {LoadingIndicator} from './loadingIndicator';
+import {SuggestedAvatarStack} from './suggestedAvatarStack';
 
 const suggestedReasonTable: Record<SuggestedOwnerReason, string> = {
   suspectCommit: t('Suspect Commit'),
   ownershipRule: t('Ownership Rule'),
   projectOwnership: t('Ownership Rule'),
+  seerSuggested: t('Seer Suggestion'),
   // TODO: codeowners may no longer exist
   codeowners: t('Codeowners'),
 };
@@ -51,19 +66,18 @@ export type SuggestedAssignee = Actor & {
   suggestedReasonText?: React.ReactNode;
 };
 
-type AssignableTeam = {
-  display: string;
-  email: string;
-  id: string;
-  team: Team;
+type AssignableTeam = {display: string; email: string; id: string; team: Team};
+
+export type AssigneeGroup = Pick<Group, 'assignedTo' | 'id' | 'owners'> & {
+  project: Pick<Group['project'], 'id' | 'slug'>;
 };
 
-export interface AssigneeSelectorDropdownProps {
+interface AssigneeSelectorDropdownProps {
   /**
    * The group (issue) that the assignee selector is for
    * TODO: generalize this for alerts
    */
-  group: Group;
+  group: AssigneeGroup;
   /**
    * If true, there will be a loading indicator in the menu header.
    */
@@ -72,6 +86,7 @@ export interface AssigneeSelectorDropdownProps {
    * Additional items to render in the menu footer
    */
   additionalMenuFooterItems?: React.ReactNode;
+  assignmentDetails?: AssignmentDetails;
   /**
    * Additional styles to apply to the dropdown
    */
@@ -80,10 +95,6 @@ export interface AssigneeSelectorDropdownProps {
    * Optional list of members to populate the dropdown with.
    */
   memberList?: User[];
-  /**
-   * If true, the chevron to open the dropdown will not be shown
-   */
-  noDropdown?: boolean;
   /**
    * Callback for when an assignee is selected from the dropdown.
    * The parent component should update the group with the new assignee
@@ -99,20 +110,17 @@ export interface AssigneeSelectorDropdownProps {
    */
   owners?: Array<Omit<SuggestedAssignee, 'assignee'>>;
   /**
-   * Maximum number of teams/users to display in the dropdown
+   * Show the assignee name next to the avatar.
    */
-  sizeLimit?: number;
+  showLabel?: boolean;
   /**
    * Optional trigger for the assignee selector. If nothing passed in,
    * the default trigger will be used
    */
-  trigger?: (
-    props: Omit<React.HTMLAttributes<HTMLElement>, 'children'>,
-    isOpen: boolean
-  ) => React.ReactNode;
+  trigger?: (props: TriggerProps, isOpen: boolean) => React.ReactNode;
 }
 
-export function AssigneeAvatar({
+function AssigneeAvatar({
   assignedTo,
   suggestedActors = [],
 }: {
@@ -120,13 +128,14 @@ export function AssigneeAvatar({
   suggestedActors?: SuggestedAssignee[];
 }) {
   const suggestedReasons: Record<SuggestedOwnerReason, React.ReactNode> = {
-    suspectCommit: tct('Based on [commit:commit data]', {
+    suspectCommit: tct('Suggested based on [commit:commit data]', {
       commit: (
         <TooltipSubExternalLink href="https://docs.sentry.io/product/sentry-basics/integrate-frontend/configure-scms/" />
       ),
     }),
     ownershipRule: t('Matching Issue Owners Rule'),
     projectOwnership: t('Matching Issue Owners Rule'),
+    seerSuggested: t('Seer Suggestion'),
     codeowners: t('Matching Codeowners Rule'),
   };
   const assignedToSuggestion = suggestedActors.find(actor => actor.id === assignedTo?.id);
@@ -136,19 +145,21 @@ export function AssigneeAvatar({
       <ActorAvatar
         actor={assignedTo}
         className="avatar"
-        size={24}
         tooltip={
-          <TooltipWrapper>
-            {tct('Assigned to [name]', {
-              name: assignedTo.type === 'team' ? `#${assignedTo.name}` : assignedTo.name,
-            })}
+          <Stack gap="xs" align="start">
+            <Text as="div" align="left" wrap="nowrap">
+              {tct('Assigned to [name]', {
+                name:
+                  assignedTo.type === 'team' ? `#${assignedTo.name}` : assignedTo.name,
+              })}
+            </Text>
             {assignedToSuggestion &&
               suggestedReasons[assignedToSuggestion.suggestedReason] && (
-                <TooltipSubtext>
+                <Text as="div" align="left" variant="muted">
                   {suggestedReasons[assignedToSuggestion.suggestedReason]}
-                </TooltipSubtext>
+                </Text>
               )}
-          </TooltipWrapper>
+          </Stack>
         }
       />
     );
@@ -160,18 +171,19 @@ export function AssigneeAvatar({
       <SuggestedAvatarStack
         size={26}
         owners={suggestedActors}
-        tooltipOptions={{isHoverable: true}}
         tooltip={
-          <TooltipWrapper>
-            <div>
+          <Stack gap="xs" align="start">
+            <Text as="div" align="left" wrap="nowrap">
               {tct('Suggestion: [name]', {
                 name: actor.type === 'team' ? `#${actor.name}` : actor.name,
               })}
               {suggestedActors.length > 1 &&
                 tn(' + %s other', ' + %s others', suggestedActors.length - 1)}
-            </div>
-            <TooltipSubtext>{suggestedReasons[actor.suggestedReason]}</TooltipSubtext>
-          </TooltipWrapper>
+            </Text>
+            <Text as="div" align="left" variant="muted">
+              {suggestedReasons[actor.suggestedReason]}
+            </Text>
+          </Stack>
         }
       />
     );
@@ -179,12 +191,13 @@ export function AssigneeAvatar({
 
   return (
     <Tooltip
-      isHoverable
       skipWrapper
       title={
-        <TooltipWrapper>
-          <div>{t('Unassigned')}</div>
-          <TooltipSubtext>
+        <Stack gap="xs" align="start">
+          <Text as="div" align="left">
+            {t('Unassigned')}
+          </Text>
+          <Text as="div" align="left" variant="muted">
             {tct(
               'You can auto-assign issues by adding [issueOwners:Issue Owner rules].',
               {
@@ -193,102 +206,130 @@ export function AssigneeAvatar({
                 ),
               }
             )}
-          </TooltipSubtext>
-        </TooltipWrapper>
+          </Text>
+        </Stack>
       }
     >
-      <StyledIconUser data-test-id="unassigned" size="md" color="gray400" />
+      <StyledIconUser data-test-id="unassigned" size="md" variant="primary" />
     </Tooltip>
   );
 }
 
-export default function AssigneeSelectorDropdown({
+function AvatarButtonTooltip({
+  assignedTo,
+  assignmentDetails,
+  suggestedActors,
+}: {
+  suggestedActors: SuggestedAssignee[];
+  assignedTo?: Actor | null;
+  assignmentDetails?: AssignmentDetails;
+}) {
+  if (assignedTo) {
+    return (
+      <AssignedTooltip assignedTo={assignedTo} assignmentDetails={assignmentDetails} />
+    );
+  }
+
+  const suggestion = suggestedActors[0];
+  if (suggestion) {
+    return (
+      <Stack gap="xs" align="start">
+        <Text as="div" align="left" wrap="nowrap">
+          {tct('Suggestion: [name]', {
+            name: suggestion.type === 'team' ? `#${suggestion.name}` : suggestion.name,
+          })}
+          {suggestedActors.length > 1 &&
+            tn(' + %s other', ' + %s others', suggestedActors.length - 1)}
+        </Text>
+        <Text as="div" align="left" variant="muted">
+          {suggestion.suggestedReasonText ??
+            suggestedReasonTable[suggestion.suggestedReason]}
+        </Text>
+      </Stack>
+    );
+  }
+
+  return <UnassignedTooltip />;
+}
+
+function isAssignableTeam(assignee: AssignableTeam | User): assignee is AssignableTeam {
+  return 'team' in assignee;
+}
+
+function getAvatarButtonAvatar({
+  actor,
+  assignee,
+  suggested,
+}: {
+  actor: Actor;
+  suggested: boolean;
+  assignee?: AssignableTeam | User;
+}): BaseAvatarProps {
+  const avatar =
+    actor.type === 'user'
+      ? getUserAvatarProps(assignee && !isAssignableTeam(assignee) ? assignee : actor)
+      : assignee && isAssignableTeam(assignee)
+        ? getTeamAvatarProps(assignee.team)
+        : {
+            type: 'letter_avatar' as const,
+            identifier: actor.name,
+            name: actor.name,
+            title: actor.name,
+          };
+
+  return {...avatar, round: actor.type === 'user', suggested};
+}
+
+export function AssigneeSelectorDropdown({
+  assignmentDetails,
   className,
   group,
   loading,
   memberList,
-  noDropdown = false,
   onAssign,
   onClear,
   owners,
-  sizeLimit = 150,
+  showLabel = false,
   trigger,
   additionalMenuFooterItems,
 }: AssigneeSelectorDropdownProps) {
-  const memberLists = useLegacyStore(MemberListStore);
+  const shouldUseNewUI = useNewIssuePriorityAndAssigneeUI();
   const sessionUser = useUser();
 
-  const currentMemberList = memberList ?? memberLists?.members ?? [];
+  const currentMemberList = memberList ?? [];
 
   const getSuggestedAssignees = (): SuggestedAssignee[] => {
     const currAssignableTeams = getAssignableTeams();
+    // Use owners from the group if no owners are provided
+    const suggestedOwners =
+      owners ??
+      uniqBy(group.owners ?? [], owner => owner.owner).map(suggestion => {
+        const [type, id] = suggestion.owner.split(':') as [Actor['type'], string];
+        return {
+          id,
+          type,
+          name: '',
+          suggestedReason: suggestion.type,
+          suggestedReasonText: suggestedReasonTable[suggestion.type],
+        };
+      });
 
-    if (owners !== undefined) {
-      // Add team or user from store
-      return owners
-        .map<SuggestedAssignee | null>(owner => {
-          if (owner.type === 'user') {
-            const member = currentMemberList.find(user => user.id === owner.id);
-            if (member) {
-              return {
-                ...owner,
-                assignee: member,
-              };
-            }
-          }
-          if (owner.type === 'team') {
-            const matchingTeam = currAssignableTeams.find(
-              assignableTeam => assignableTeam.team.id === owner.id
-            );
-            if (matchingTeam) {
-              return {
-                ...owner,
-                assignee: matchingTeam,
-              };
-            }
-          }
-
-          return null;
-        })
-        .filter((owner): owner is SuggestedAssignee => !!owner);
-    }
-
-    const suggestedOwners = group.owners ?? [];
-    if (!suggestedOwners) {
-      return [];
-    }
-
-    const uniqueSuggestions = uniqBy(suggestedOwners, owner => owner.owner);
-    return uniqueSuggestions
-      .map<SuggestedAssignee | null>(suggestion => {
-        const [suggestionType, suggestionId] = suggestion.owner.split(':') as [
-          string,
-          string,
-        ];
-        const suggestedReasonText = suggestedReasonTable[suggestion.type];
-        if (suggestionType === 'user') {
-          const member = currentMemberList.find(user => user.id === suggestionId);
+    return suggestedOwners
+      .map<SuggestedAssignee | null>(owner => {
+        if (owner.type === 'user') {
+          const member = currentMemberList.find(user => user.id === owner.id);
           if (member) {
-            return {
-              id: suggestionId,
-              type: 'user',
-              name: member.name,
-              suggestedReason: suggestion.type,
-              suggestedReasonText,
-              assignee: member,
-            };
+            return {...owner, name: owner.name || member.name, assignee: member};
           }
-        } else if (suggestionType === 'team') {
+        }
+        if (owner.type === 'team') {
           const matchingTeam = currAssignableTeams.find(
-            assignableTeam => assignableTeam.id === suggestion.owner
+            assignableTeam => assignableTeam.team.id === owner.id
           );
           if (matchingTeam) {
             return {
-              id: suggestionId,
-              type: 'team',
-              name: matchingTeam.team.name,
-              suggestedReason: suggestion.type,
-              suggestedReasonText,
+              ...owner,
+              name: owner.name || matchingTeam.team.name,
               assignee: matchingTeam,
             };
           }
@@ -311,7 +352,7 @@ export default function AssigneeSelectorDropdown({
       }));
   };
 
-  const handleSelect = (selectedOption: SelectOption<string> | null) => {
+  const handleSelect = (selectedOption: SelectOption<string> | undefined) => {
     // selectedOption is falsey when the option selected is already selected, or when the clear button is clicked
     if (!selectedOption) {
       if (onClear && group.assignedTo) {
@@ -325,29 +366,20 @@ export default function AssigneeSelectorDropdown({
     let assignee: User | Actor;
 
     if (type === 'user') {
-      assignee = currentMemberList.find(member => member.id === assigneeId) as User;
+      assignee = currentMemberList.find(member => member.id === assigneeId)!;
     } else {
       const assignedTeam = getAssignableTeams().find(
         assignableTeam => assignableTeam.team.id === assigneeId
-      ) as AssignableTeam;
+      )!;
       // Convert AssingableTeam to Actor
-      assignee = {
-        id: assignedTeam.id,
-        name: assignedTeam.team.slug,
-        type: 'team',
-      };
+      assignee = {id: assignedTeam.id, name: assignedTeam.team.slug, type: 'team'};
     }
     // Assignee is guaranteed to exist here, but we check to satisfy the type-checker
     if (assignee && onAssign) {
       const suggestedAssignee = getSuggestedAssignees().find(
         actor => actor.type === type && actor.id === assignee.id
       );
-      onAssign({
-        assignee,
-        id: assigneeId,
-        type,
-        suggestedAssignee,
-      });
+      onAssign({assignee, id: assigneeId, type, suggestedAssignee});
     }
   };
 
@@ -475,11 +507,11 @@ export default function AssigneeSelectorDropdown({
 
     // Remove suggested assignees from the member list and team list to avoid duplicates
     memList = memList.filter(
-      user => !suggestedUsers.find(suggested => suggested.id === user.id)
+      user => !suggestedUsers.some(suggested => suggested.id === user.id)
     );
     assignableTeamList = assignableTeamList.filter(
       assignableTeam =>
-        !suggestedTeams.find(suggested => suggested.id === assignableTeam.team.id)
+        !suggestedTeams.some(suggested => suggested.id === assignableTeam.team.id)
     );
 
     const memberOptions = {
@@ -508,10 +540,59 @@ export default function AssigneeSelectorDropdown({
     return options;
   };
 
-  const makeTrigger = (
-    props: Omit<React.HTMLAttributes<HTMLElement>, 'children'>,
-    isOpen: boolean
-  ) => {
+  const makeTrigger = (props: TriggerProps) => {
+    if (shouldUseNewUI) {
+      const suggestedActors = getSuggestedAssignees();
+      const actor = group.assignedTo ?? suggestedActors[0];
+      const assignee = group.assignedTo
+        ? group.assignedTo.type === 'user'
+          ? currentMemberList.find(member => member.id === group.assignedTo?.id)
+          : getAssignableTeams().find(team => team.team.id === group.assignedTo?.id)
+        : suggestedActors[0]?.assignee;
+      const triggerLabel = loading
+        ? t('Loading…')
+        : actor
+          ? `${actor.type === 'team' ? '#' : ''}${actor.name}`
+          : t('Unassigned');
+      const tooltipTitle = (
+        <AvatarButtonTooltip
+          assignedTo={group.assignedTo}
+          assignmentDetails={assignmentDetails}
+          suggestedActors={suggestedActors}
+        />
+      );
+
+      const avatarButton = (
+        <AvatarButton
+          {...props}
+          aria-label={t('Modify issue assignee: %s', triggerLabel)}
+          avatar={
+            actor
+              ? getAvatarButtonAvatar({actor, assignee, suggested: !group.assignedTo})
+              : undefined
+          }
+          busy={loading}
+          data-test-id="assignee-selector"
+          disabled={loading}
+          size="xs"
+          tooltipProps={showLabel ? undefined : {maxWidth: 300, title: tooltipTitle}}
+        />
+      );
+
+      if (!showLabel) {
+        return avatarButton;
+      }
+
+      return (
+        <Tooltip maxWidth={300} skipWrapper title={tooltipTitle}>
+          <Flex as="label" align="center" gap="sm" htmlFor={props.id}>
+            {avatarButton}
+            <AssigneeLabel ellipsis>{triggerLabel}</AssigneeLabel>
+          </Flex>
+        </Tooltip>
+      );
+    }
+
     const avatarElement = (
       <AssigneeAvatar
         assignedTo={group.assignedTo}
@@ -523,64 +604,60 @@ export default function AssigneeSelectorDropdown({
         {loading && (
           <LoadingIndicator mini style={{height: '24px', margin: 0, marginRight: 11}} />
         )}
-        {!loading && !noDropdown && (
-          <AssigneeDropdownButton
-            borderless
-            size="sm"
-            isOpen={isOpen}
+        {!loading && (
+          <AssigneeTrigger
+            variant="transparent"
             data-test-id="assignee-selector"
             {...props}
           >
             {avatarElement}
-          </AssigneeDropdownButton>
+          </AssigneeTrigger>
         )}
-        {!loading && noDropdown && avatarElement}
       </Fragment>
     );
   };
 
-  const footerInviteButton = (
-    <FooterWrapper>
-      <Button
-        size="xs"
-        aria-label={t('Invite Member')}
-        disabled={loading}
-        onClick={(event: React.MouseEvent<HTMLAnchorElement, MouseEvent>) => {
-          event.preventDefault();
-          openInviteMembersModal({source: 'assignee_selector'});
-        }}
-        icon={<IconAdd isCircled />}
-      >
-        {t('Invite Member')}
-      </Button>
-      {additionalMenuFooterItems}
-    </FooterWrapper>
-  );
-
   return (
     <AssigneeWrapper>
       <CompactSelect
-        searchable
+        style={shouldUseNewUI ? {display: 'flex'} : undefined}
+        search={{placeholder: 'Search users or teams...'}}
         clearable
         className={className}
         menuWidth={275}
         position="bottom-end"
-        disallowEmptySelection={false}
         onClick={e => e.stopPropagation()}
         value={
           group.assignedTo
-            ? `${group.assignedTo?.type === 'user' ? 'user:' : 'team:'}${group.assignedTo.id}`
+            ? `${group.assignedTo?.type === 'user' ? 'user:' : 'team:'}${
+                group.assignedTo.id
+              }`
             : ''
         }
         menuTitle={t('Assignee')}
-        searchPlaceholder="Search users or teams..."
         size="sm"
         onChange={handleSelect}
         options={makeAllOptions()}
         trigger={trigger ?? makeTrigger}
-        menuFooter={footerInviteButton}
-        sizeLimit={sizeLimit}
+        menuFooter={({closeOverlay}) => (
+          <Flex gap="md">
+            <MenuComponents.CTAButton
+              disabled={loading}
+              onClick={(event: React.MouseEvent<HTMLButtonElement>) => {
+                event.preventDefault();
+                closeOverlay();
+                openInviteMembersModal({source: 'assignee_selector'});
+              }}
+              icon={<IconAdd />}
+            >
+              {t('Invite Member')}
+            </MenuComponents.CTAButton>
+            {additionalMenuFooterItems}
+          </Flex>
+        )}
+        sizeLimit={150}
         sizeLimitMessage="Use search to find more users and teams..."
+        strategy="fixed"
       />
     </AssigneeWrapper>
   );
@@ -589,37 +666,28 @@ export default function AssigneeSelectorDropdown({
 const AssigneeWrapper = styled('div')`
   display: flex;
   justify-content: flex-end;
+  text-align: left;
 `;
 
-const AssigneeDropdownButton = styled(DropdownButton)`
+const AssigneeTrigger = styled(OverlayTrigger.Button)`
   z-index: 0;
-  padding-left: ${space(0.5)};
-  padding-right: ${space(0.5)};
+  padding-left: ${p => p.theme.space.xs};
+  padding-right: ${p => p.theme.space.xs};
+`;
+
+const AssigneeLabel = styled(Text)`
+  max-width: 114px;
 `;
 
 const StyledIconUser = styled(IconUser)`
   margin-right: 2px;
 `;
 
-const TooltipWrapper = styled('div')`
-  text-align: left;
-`;
-
 const TooltipSubExternalLink = styled(ExternalLink)`
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
   text-decoration: underline;
 
   :hover {
-    color: ${p => p.theme.subText};
+    color: ${p => p.theme.tokens.content.secondary};
   }
-`;
-
-const TooltipSubtext = styled('div')`
-  color: ${p => p.theme.subText};
-`;
-
-const FooterWrapper = styled('div')`
-  display: flex;
-  gap: ${space(1)};
-  align-items: center;
 `;

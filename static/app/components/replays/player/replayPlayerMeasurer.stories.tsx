@@ -1,12 +1,13 @@
 import {Fragment} from 'react';
 
-import NegativeSpaceContainer from 'sentry/components/container/negativeSpaceContainer';
-import ReplaySlugChooser from 'sentry/components/replays/player/__stories__/replaySlugChooser';
-import ReplayPlayer from 'sentry/components/replays/player/replayPlayer';
-import ReplayPlayerMeasurer from 'sentry/components/replays/player/replayPlayerMeasurer';
-import storyBook from 'sentry/stories/storyBook';
+import {NegativeSpaceContainer} from 'sentry/components/container/negativeSpaceContainer';
+import * as Storybook from 'sentry/stories';
 
-export default storyBook('ReplayPlayerMeasurer', story => {
+import {ReplaySlugChooser} from './__stories__/replaySlugChooser';
+import {ReplayPlayer} from './replayPlayer';
+import {ReplayPlayerMeasurer} from './replayPlayerMeasurer';
+
+export default Storybook.story('ReplayPlayerMeasurer', story => {
   story('measure=both, the default, container has fixed height', () => {
     function Example() {
       return (
@@ -28,7 +29,7 @@ export default storyBook('ReplayPlayerMeasurer', story => {
           </p>
 
           <NegativeSpaceContainer style={{height: 500}}>
-            <ReplayPlayerMeasurer measure="both">
+            <ReplayPlayerMeasurer>
               {style => <ReplayPlayer style={style} />}
             </ReplayPlayerMeasurer>
           </NegativeSpaceContainer>

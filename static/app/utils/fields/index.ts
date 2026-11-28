@@ -1,22 +1,35 @@
 import {t} from 'sentry/locale';
-import type {TagCollection} from 'sentry/types/group';
-import {SpanIndexedField} from 'sentry/views/insights/types';
+import {
+  CONDITIONS_ARGUMENTS,
+  EQUALITY_CONDITIONS_ARGUMENTS,
+  WEB_VITALS_QUALITY,
+} from 'sentry/utils/discover/types';
+import {OurLogKnownFieldKey} from 'sentry/views/explore/logs/types';
+import {TraceMetricKnownFieldKey} from 'sentry/views/explore/metrics/types';
+import {SpanFields} from 'sentry/views/insights/types';
+import {METRICS_ARTIFACT_TYPES} from 'sentry/views/settings/project/preprod/types';
 
-import {CONDITIONS_ARGUMENTS, WEB_VITALS_QUALITY} from '../discover/types';
+import {applyAttributeSearchFieldOverrides} from './applyAttributeSearchFieldOverrides';
+import {ATTRIBUTE_SEARCH_SECONDARY_ALIASES} from './getAttributeSearchSecondaryAliases';
+import {ATTRIBUTE_SEARCH_FIELD_DEFINITIONS} from './getFieldDefinitionFromAttributeSearchMetadata';
+import {mergeAttributeSearchMetadata} from './mergeAttributeSearchMetadata';
+import {pickAttributeSearchFieldDefinitions} from './pickAttributeSearchFieldDefinitions';
+import {
+  FieldKind,
+  FieldValueType,
+  type AggregateParameter,
+  type FieldDefinition,
+} from './types';
+
+export {
+  ATTRIBUTE_SEARCH_SECONDARY_ALIASES,
+  FieldKind,
+  FieldValueType,
+  type AggregateParameter,
+  type FieldDefinition,
+};
+
 // Don't forget to update https://docs.sentry.io/product/sentry-basics/search/searchable-properties/ for any changes made here
-
-export enum FieldKind {
-  TAG = 'tag',
-  MEASUREMENT = 'measurement',
-  BREAKDOWN = 'breakdown',
-  FIELD = 'field',
-  ISSUE_FIELD = 'issue_field',
-  EVENT_FIELD = 'event_field',
-  FUNCTION = 'function',
-  EQUATION = 'equation',
-  METRICS = 'metric',
-  NUMERIC_METRICS = 'numeric_metric',
-}
 
 export enum FieldKey {
   AGE = 'age',
@@ -25,6 +38,7 @@ export enum FieldKey {
   BOOKMARKS = 'bookmarks',
   BROWSER_NAME = 'browser.name',
   CULPRIT = 'culprit',
+  DEVICE = 'device',
   DEVICE_ARCH = 'device.arch',
   DEVICE_BATTERY_LEVEL = 'device.battery_level',
   DEVICE_BRAND = 'device.brand',
@@ -72,11 +86,15 @@ export enum FieldKey {
   ISSUE = 'issue',
   ISSUE_CATEGORY = 'issue.category',
   ISSUE_PRIORITY = 'issue.priority',
+  ISSUE_PROGRESS = 'issue.progress',
+  ISSUE_SEER_ACTIONABILITY = 'issue.seer_actionability',
+  ISSUE_SEER_LAST_RUN = 'issue.seer_last_run',
   ISSUE_TYPE = 'issue.type',
   LAST_SEEN = 'lastSeen',
   LEVEL = 'level',
   LOCATION = 'location',
   MESSAGE = 'message',
+  MONITOR = 'monitor',
   OS = 'os',
   OS_BUILD = 'os.build',
   OS_KERNEL_VERSION = 'os.kernel_version',
@@ -86,9 +104,11 @@ export enum FieldKey {
   PLATFORM = 'platform',
   PLATFORM_NAME = 'platform.name',
   PROFILE_ID = 'profile.id',
+  PROFILER_ID = 'profiler.id',
   PROJECT = 'project',
   RELEASE = 'release',
   RELEASE_BUILD = 'release.build',
+  RELEASE_CREATED = 'release.created',
   RELEASE_PACKAGE = 'release.package',
   RELEASE_STAGE = 'release.stage',
   RELEASE_VERSION = 'release.version',
@@ -105,11 +125,14 @@ export enum FieldKey {
   STACK_PACKAGE = 'stack.package',
   STACK_RESOURCE = 'stack.resource',
   STACK_STACK_LEVEL = 'stack.stack_level',
+  STATUS = 'status',
+  SYMBOLICATED_IN_APP = 'symbolicated_in_app',
   TIMESTAMP = 'timestamp',
   TIMESTAMP_TO_DAY = 'timestamp.to_day',
   TIMESTAMP_TO_HOUR = 'timestamp.to_hour',
   TIMES_SEEN = 'timesSeen',
   TITLE = 'title',
+  USER_COUNT = 'userCount',
   TOTAL_COUNT = 'total.count',
   TRACE = 'trace',
   TRACE_PARENT_SPAN = 'trace.parent_span',
@@ -119,6 +142,7 @@ export enum FieldKey {
   TRANSACTION_DURATION = 'transaction.duration',
   TRANSACTION_OP = 'transaction.op',
   TRANSACTION_STATUS = 'transaction.status',
+  TYPE = 'type',
   UNREAL_CRASH_TYPE = 'unreal.crash_type',
   USER = 'user',
   USER_DISPLAY = 'user.display',
@@ -129,21 +153,115 @@ export enum FieldKey {
   USER_SEGMENT = 'user.segment',
   APP_IN_FOREGROUND = 'app.in_foreground',
   FUNCTION_DURATION = 'function.duration',
+  OTA_UPDATES_CHANNEL = 'ota_updates.channel',
+  OTA_UPDATES_RUNTIME_VERSION = 'ota_updates.runtime_version',
+  OTA_UPDATES_UPDATE_ID = 'ota_updates.update_id',
 }
 
-export enum FieldValueType {
-  BOOLEAN = 'boolean',
-  DATE = 'date',
-  DURATION = 'duration',
-  INTEGER = 'integer',
-  NUMBER = 'number',
-  PERCENTAGE = 'percentage',
-  STRING = 'string',
-  NEVER = 'never',
-  SIZE = 'size',
-  RATE = 'rate',
-  PERCENT_CHANGE = 'percent_change',
-}
+type SharedFieldKey =
+  | FieldKey.EVENT_TIMESTAMP
+  | FieldKey.HAS
+  | FieldKey.HTTP_REFERER
+  | FieldKey.MESSAGE
+  | FieldKey.PLATFORM_NAME
+  | FieldKey.PROJECT
+  | FieldKey.REPLAY_ID
+  | FieldKey.TIMESTAMP
+  | FieldKey.TITLE
+  | FieldKey.TRACE
+  | FieldKey.TRACE_PARENT_SPAN
+  | FieldKey.TRACE_SPAN;
+
+type ErrorFieldKey =
+  | FieldKey.AGE
+  | FieldKey.ASSIGNED
+  | FieldKey.ASSIGNED_OR_SUGGESTED
+  | FieldKey.BOOKMARKS
+  | FieldKey.CULPRIT
+  | FieldKey.ERROR_HANDLED
+  | FieldKey.ERROR_MECHANISM
+  | FieldKey.ERROR_UNHANDLED
+  | FieldKey.ERROR_VALUE
+  | FieldKey.ERROR_RECEIVED
+  | FieldKey.ERROR_MAIN_THREAD
+  | FieldKey.EVENT_TYPE
+  | FieldKey.FIRST_RELEASE
+  | FieldKey.FIRST_SEEN
+  | FieldKey.IS
+  | FieldKey.ISSUE
+  | FieldKey.ISSUE_CATEGORY
+  | FieldKey.ISSUE_PRIORITY
+  | FieldKey.ISSUE_PROGRESS
+  | FieldKey.ISSUE_SEER_ACTIONABILITY
+  | FieldKey.ISSUE_SEER_LAST_RUN
+  | FieldKey.ISSUE_TYPE
+  | FieldKey.LAST_SEEN
+  | FieldKey.LEVEL
+  | FieldKey.LOCATION
+  | FieldKey.MONITOR
+  | FieldKey.STACK_ABS_PATH
+  | FieldKey.STACK_COLNO
+  | FieldKey.STACK_FILENAME
+  | FieldKey.STACK_FUNCTION
+  | FieldKey.STACK_IN_APP
+  | FieldKey.STACK_LINENO
+  | FieldKey.STACK_MODULE
+  | FieldKey.STACK_PACKAGE
+  | FieldKey.STACK_RESOURCE
+  | FieldKey.STACK_STACK_LEVEL
+  | FieldKey.STATUS
+  | FieldKey.SYMBOLICATED_IN_APP
+  | FieldKey.TIMES_SEEN
+  | FieldKey.TYPE
+  | FieldKey.USER_COUNT
+  | FieldKey.UNREAL_CRASH_TYPE;
+
+type DeviceFieldKey = FieldKey.DEVICE | FieldKey.DEVICE_ARCH | FieldKey.DEVICE_UUID;
+
+type GeoFieldKey =
+  | FieldKey.GEO_CITY
+  | FieldKey.GEO_COUNTRY_CODE
+  | FieldKey.GEO_REGION
+  | FieldKey.GEO_SUBDIVISION;
+
+type OsFieldKey =
+  | FieldKey.OS
+  | FieldKey.OS_DISTRIBUTION_NAME
+  | FieldKey.OS_DISTRIBUTION_VERSION;
+
+type ReleaseFieldKey =
+  | FieldKey.RELEASE_BUILD
+  | FieldKey.RELEASE_CREATED
+  | FieldKey.RELEASE_PACKAGE
+  | FieldKey.RELEASE_STAGE
+  | FieldKey.RELEASE_VERSION;
+
+type TransactionFieldKey =
+  | FieldKey.TIMESTAMP_TO_DAY
+  | FieldKey.TIMESTAMP_TO_HOUR
+  | FieldKey.TOTAL_COUNT
+  | FieldKey.TRACE_CLIENT_SAMPLE_RATE
+  | FieldKey.TRANSACTION_DURATION
+  | FieldKey.TRANSACTION_OP
+  | FieldKey.TRANSACTION_STATUS;
+
+type UserFieldKey = FieldKey.USER | FieldKey.USER_DISPLAY | FieldKey.USER_SEGMENT;
+
+type ProfileFieldKey = FieldKey.FUNCTION_DURATION;
+
+type OTAFieldKey =
+  | FieldKey.OTA_UPDATES_CHANNEL
+  | FieldKey.OTA_UPDATES_RUNTIME_VERSION
+  | FieldKey.OTA_UPDATES_UPDATE_ID;
+
+/**
+ * What to say about an attribute the field definition registry does not define.
+ */
+export const DEFAULT_TAG_DESCRIPTION = t('A tag sent with one or more events');
+
+export const DEFAULT_ATTRIBUTE_DESCRIPTION = t(
+  'An attribute sent with one or more events'
+);
 
 export enum WebVital {
   FP = 'measurements.fp',
@@ -203,6 +321,12 @@ export enum SpanOpBreakdown {
   SPANS_UI = 'spans.ui',
 }
 
+enum SpanHttpField {
+  HTTP_DECODED_RESPONSE_CONTENT_LENGTH = 'http.decoded_response_content_length',
+  HTTP_RESPONSE_CONTENT_LENGTH = 'http.response_content_length',
+  HTTP_RESPONSE_TRANSFER_SIZE = 'http.response_transfer_size',
+}
+
 export enum AggregationKey {
   COUNT = 'count',
   COUNT_UNIQUE = 'count_unique',
@@ -211,6 +335,9 @@ export enum AggregationKey {
   COUNT_WEB_VITALS = 'count_web_vitals',
   EPS = 'eps',
   EPM = 'epm',
+  SAMPLE_COUNT = 'sample_count',
+  SAMPLE_EPS = 'sample_eps',
+  SAMPLE_EPM = 'sample_epm',
   FAILURE_COUNT = 'failure_count',
   MIN = 'min',
   MAX = 'max',
@@ -224,11 +351,13 @@ export enum AggregationKey {
   P100 = 'p100',
   PERCENTILE = 'percentile',
   AVG = 'avg',
+  AVG_IF = 'avg_if',
   APDEX = 'apdex',
   USER_MISERY = 'user_misery',
   FAILURE_RATE = 'failure_rate',
   LAST_SEEN = 'last_seen',
   PERFORMANCE_SCORE = 'performance_score',
+  OPPORTUNITY_SCORE = 'opportunity_score',
 }
 
 export enum IsFieldValues {
@@ -241,90 +370,35 @@ export enum IsFieldValues {
   REGRESSED = 'regressed',
   ASSIGNED = 'assigned',
   UNASSIGNED = 'unassigned',
-  FOR_REVIEW = 'for_review',
   LINKED = 'linked',
   UNLINKED = 'unlinked',
 }
 
-export type AggregateColumnParameter = {
-  /**
-   * The types of columns that are valid for this parameter.
-   * Can pass a list of FieldValueTypes or a predicate function.
-   */
-  columnTypes:
-    | FieldValueType[]
-    | ((field: {key: string; valueType: FieldValueType}) => boolean);
-  kind: 'column';
-  name: string;
-  required: boolean;
-  defaultValue?: string;
+const IsFieldDescriptions: Record<IsFieldValues, string> = {
+  [IsFieldValues.RESOLVED]: t('Issues marked as fixed'),
+  [IsFieldValues.UNRESOLVED]: t('Issues still active and needing attention'),
+  [IsFieldValues.ARCHIVED]: t('Issues that have been archived'),
+  [IsFieldValues.ESCALATING]: t(
+    'Issues occurring significantly more often than they used to'
+  ),
+  [IsFieldValues.NEW]: t('Issues that first occurred in the last 7 days'),
+  [IsFieldValues.ONGOING]: t(
+    'Unresolved issues that are no longer new, regressed, or escalating'
+  ),
+  [IsFieldValues.REGRESSED]: t('Issues resolved then occurred again'),
+  [IsFieldValues.ASSIGNED]: t('Issues assigned to a team member'),
+  [IsFieldValues.UNASSIGNED]: t('Issues not assigned to anyone'),
+  [IsFieldValues.LINKED]: t('Issues linked via an integration'),
+  [IsFieldValues.UNLINKED]: t('Issues not linked via an integration'),
 };
 
-export type AggregateValueParameter = {
-  dataType: FieldValueType;
-  kind: 'value';
-  name: string;
-  required: boolean;
-  defaultValue?: string;
-  options?: Array<{value: string; label?: string}>;
-  placeholder?: string;
-};
-
-export type AggregateParameter = AggregateColumnParameter | AggregateValueParameter;
-
-export type ParameterDependentValueType = (
-  parameters: Array<string | null>
-) => FieldValueType;
-
-export interface FieldDefinition {
-  kind: FieldKind;
-  valueType: FieldValueType | null;
-  /**
-   * Allow all comparison operators to be used with this field.
-   * Useful for fields like `release.version` which accepts text, but
-   * can also be used with operators like `>=` or `<`.
-   */
-  allowComparisonOperators?: boolean;
-  /**
-   * Allow wildcard (*) matching for this field.
-   * This is only valid for string fields and will default to true.
-   * Note that the `disallowWilcard` setting will override this.
-   */
-  allowWildcard?: boolean;
-  /**
-   * Default value for the field
-   */
-  defaultValue?: string;
-  /**
-   * Is this field being deprecated
-   */
-  deprecated?: boolean;
-  /**
-   * Description of the field
-   */
-  desc?: string;
-  /**
-   * Feature flag that indicates gating of the field from use
-   */
-  featureFlag?: string;
-  /**
-   * Additional keywords used when filtering via autocomplete
-   */
-  keywords?: string[];
-  /**
-   * Only valid for aggregate fields.
-   * Modifies the value type based on the parameters passed to the function.
-   */
-  parameterDependentValueType?: ParameterDependentValueType;
-  /**
-   * Only valid for aggregate fields.
-   * Defines the number and type of parameters that the function accepts.
-   */
-  parameters?: AggregateParameter[];
-  /**
-   * Potential values for the field
-   */
-  values?: string[];
+export function getIsFieldDescriptionFromValue(
+  isFieldValue: IsFieldValues
+): string | undefined {
+  if (isFieldValue in IsFieldDescriptions) {
+    return IsFieldDescriptions[isFieldValue];
+  }
+  return undefined;
 }
 
 type ColumnValidator = (field: {key: string; valueType: FieldValueType}) => boolean;
@@ -352,6 +426,12 @@ function validateForNumericAggregate(
 function getDynamicFieldValueType(parameters: Array<string | null>): FieldValueType {
   const column = parameters[0];
   const fieldDef = column ? getFieldDefinition(column) : null;
+  return fieldDef?.valueType ?? FieldValueType.NUMBER;
+}
+
+function getSpanDynamicFieldValueType(parameters: Array<string | null>): FieldValueType {
+  const column = parameters[0];
+  const fieldDef = column ? _getFieldFromMappings('span', column) : null;
   return fieldDef?.valueType ?? FieldValueType.NUMBER;
 }
 
@@ -428,7 +508,12 @@ export const AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
         name: 'column',
         kind: 'column',
         columnTypes: validateAndDenyListColumns(
-          [FieldValueType.STRING, FieldValueType.NUMBER, FieldValueType.DURATION],
+          [
+            FieldValueType.STRING,
+            FieldValueType.NUMBER,
+            FieldValueType.DURATION,
+            FieldValueType.INTEGER,
+          ],
           ['id', 'issue', 'user.display']
         ),
         defaultValue: 'transaction.duration',
@@ -489,6 +574,24 @@ export const AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
   },
   [AggregationKey.EPM]: {
     desc: t('Events per minute'),
+    kind: FieldKind.FUNCTION,
+    valueType: FieldValueType.NUMBER,
+    parameters: [],
+  },
+  [AggregationKey.SAMPLE_COUNT]: {
+    desc: t('Raw sample count'),
+    kind: FieldKind.FUNCTION,
+    valueType: FieldValueType.INTEGER,
+    parameters: [],
+  },
+  [AggregationKey.SAMPLE_EPS]: {
+    desc: t('Raw sample EPS'),
+    kind: FieldKind.FUNCTION,
+    valueType: FieldValueType.NUMBER,
+    parameters: [],
+  },
+  [AggregationKey.SAMPLE_EPM]: {
+    desc: t('Raw sample EPM'),
     kind: FieldKind.FUNCTION,
     valueType: FieldValueType.NUMBER,
     parameters: [],
@@ -759,6 +862,47 @@ export const AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
       },
     ],
   },
+  [AggregationKey.AVG_IF]: {
+    desc: t('Returns averages for a selected field, for events matching a condition'),
+    kind: FieldKind.FUNCTION,
+    valueType: null,
+    parameterDependentValueType: getDynamicFieldValueType,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: validateForNumericAggregate([
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.PERCENTAGE,
+        ]),
+        defaultValue: 'transaction.duration',
+        required: true,
+      },
+      {
+        name: 'condition_column',
+        kind: 'column',
+        columnTypes: [FieldValueType.STRING],
+        defaultValue: 'transaction',
+        required: true,
+      },
+      {
+        name: 'condition',
+        kind: 'value',
+        dataType: FieldValueType.STRING,
+        defaultValue: EQUALITY_CONDITIONS_ARGUMENTS[0]!.value,
+        options: EQUALITY_CONDITIONS_ARGUMENTS,
+        required: true,
+      },
+      {
+        name: 'value',
+        kind: 'value',
+        dataType: FieldValueType.STRING,
+        defaultValue: '/',
+        required: true,
+      },
+    ],
+  },
   [AggregationKey.APDEX]: {
     desc: t('Performance score based on a duration threshold'),
     kind: FieldKind.FUNCTION,
@@ -798,12 +942,40 @@ export const AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
   [AggregationKey.PERFORMANCE_SCORE]: {
     desc: t('Returns the performance score for a given web vital'),
     kind: FieldKind.FUNCTION,
-    valueType: FieldValueType.NUMBER,
+    valueType: FieldValueType.SCORE,
     parameters: [
       {
         name: 'value',
         kind: 'column',
-        columnTypes: [FieldValueType.NUMBER],
+        columnTypes: validateAllowedColumns([
+          'measurements.score.total',
+          'measurements.score.lcp',
+          'measurements.score.fcp',
+          'measurements.score.inp',
+          'measurements.score.cls',
+          'measurements.score.ttfb',
+        ]),
+        defaultValue: 'measurements.score.total',
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.OPPORTUNITY_SCORE]: {
+    desc: t('Returns the opportunity score for a given web vital'),
+    kind: FieldKind.FUNCTION,
+    valueType: FieldValueType.SCORE,
+    parameters: [
+      {
+        name: 'value',
+        kind: 'column',
+        columnTypes: validateAllowedColumns([
+          'measurements.score.total',
+          'measurements.score.lcp',
+          'measurements.score.fcp',
+          'measurements.score.inp',
+          'measurements.score.cls',
+          'measurements.score.ttfb',
+        ]),
         defaultValue: 'measurements.score.total',
         required: true,
       },
@@ -812,14 +984,14 @@ export const AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
 };
 
 // TODO: Extend the two lists below with more options upon backend support
-export const ALLOWED_EXPLORE_VISUALIZE_FIELDS: SpanIndexedField[] = [
-  SpanIndexedField.SPAN_DURATION,
-  SpanIndexedField.SPAN_SELF_TIME,
+export const ALLOWED_EXPLORE_VISUALIZE_FIELDS: SpanFields[] = [
+  SpanFields.SPAN_DURATION, // DO NOT RE-ORDER: the first element is used as the default
+  SpanFields.SPAN_SELF_TIME,
 ];
 
 export const ALLOWED_EXPLORE_VISUALIZE_AGGREGATES: AggregationKey[] = [
+  AggregationKey.COUNT, // DO NOT RE-ORDER: the first element is used as the default
   AggregationKey.AVG,
-  AggregationKey.COUNT,
   AggregationKey.P50,
   AggregationKey.P75,
   AggregationKey.P90,
@@ -829,9 +1001,259 @@ export const ALLOWED_EXPLORE_VISUALIZE_AGGREGATES: AggregationKey[] = [
   AggregationKey.SUM,
   AggregationKey.MIN,
   AggregationKey.MAX,
+  AggregationKey.COUNT_UNIQUE,
+  AggregationKey.EPM,
+  AggregationKey.EPS,
+  AggregationKey.FAILURE_RATE,
+  AggregationKey.FAILURE_COUNT,
+  AggregationKey.PERFORMANCE_SCORE,
+  AggregationKey.OPPORTUNITY_SCORE,
 ];
 
-export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
+/**
+ * Aggregates that EAP generates an `_if` combinator for. Used by Explore series
+ * filters and equation builders. See `SPAN_AGGREGATE_COMBINATORS` and
+ * `LOG_AGGREGATE_COMBINATORS` under `src/sentry/search/eap/`.
+ */
+export const EXPLORE_FILTERABLE_AGGREGATES: AggregationKey[] = [
+  AggregationKey.COUNT,
+  AggregationKey.COUNT_UNIQUE,
+  AggregationKey.SUM,
+  AggregationKey.AVG,
+  AggregationKey.MIN,
+  AggregationKey.MAX,
+  AggregationKey.P50,
+  AggregationKey.P75,
+  AggregationKey.P90,
+  AggregationKey.P95,
+  AggregationKey.P99,
+  AggregationKey.P100,
+];
+
+/**
+ * EAP conditional aggregates offered in the Explore equation builder
+ * (`avg_if(\`span.op:db\`,span.duration)`). The first argument is a backtick-wrapped
+ * search filter, followed by the base aggregate's parameters.
+ */
+export const ALLOWED_EXPLORE_EQUATION_CONDITIONAL_AGGREGATES: string[] =
+  EXPLORE_FILTERABLE_AGGREGATES.map(name => `${name}_if`);
+
+/**
+ * Aggregates offered in the Explore equation builder. Discover `avg_if` / `count_if`
+ * are replaced by the EAP `_if` combinators (`avg_if`, `count_if`, `sum_if`, …).
+ */
+export const ALLOWED_EXPLORE_EQUATION_AGGREGATES: string[] = [
+  ...ALLOWED_EXPLORE_VISUALIZE_AGGREGATES,
+  ...ALLOWED_EXPLORE_EQUATION_CONDITIONAL_AGGREGATES,
+  AggregationKey.APDEX,
+  AggregationKey.USER_MISERY,
+];
+
+const LOG_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
+  ...AGGREGATION_FIELDS,
+  [AggregationKey.COUNT]: {
+    ...AGGREGATION_FIELDS[AggregationKey.COUNT],
+    valueType: FieldValueType.INTEGER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.STRING,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+        ],
+        defaultValue: OurLogKnownFieldKey.MESSAGE,
+        required: false,
+      },
+    ],
+  },
+  [AggregationKey.COUNT_UNIQUE]: {
+    ...AGGREGATION_FIELDS[AggregationKey.COUNT_UNIQUE],
+    valueType: FieldValueType.INTEGER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [FieldValueType.STRING],
+        required: true,
+        defaultValue: OurLogKnownFieldKey.MESSAGE,
+      },
+    ],
+  },
+  [AggregationKey.SUM]: {
+    ...AGGREGATION_FIELDS[AggregationKey.SUM],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.AVG]: {
+    ...AGGREGATION_FIELDS[AggregationKey.AVG],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.P50]: {
+    ...AGGREGATION_FIELDS[AggregationKey.P50],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.P75]: {
+    ...AGGREGATION_FIELDS[AggregationKey.P75],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.P90]: {
+    ...AGGREGATION_FIELDS[AggregationKey.P90],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.P95]: {
+    ...AGGREGATION_FIELDS[AggregationKey.P95],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.P99]: {
+    ...AGGREGATION_FIELDS[AggregationKey.P99],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.MAX]: {
+    ...AGGREGATION_FIELDS[AggregationKey.MAX],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.MIN]: {
+    ...AGGREGATION_FIELDS[AggregationKey.MIN],
+    valueType: FieldValueType.NUMBER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.INTEGER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+          FieldValueType.SIZE,
+        ],
+        required: true,
+      },
+    ],
+  },
+};
+
+const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = {
   ...AGGREGATION_FIELDS,
   [AggregationKey.COUNT]: {
     ...AGGREGATION_FIELDS[AggregationKey.COUNT],
@@ -840,18 +1262,34 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
       {
         name: 'column',
         kind: 'column',
-        columnTypes: validateForNumericAggregate([
-          FieldValueType.DURATION,
-          FieldValueType.NUMBER,
-          FieldValueType.PERCENTAGE,
-        ]),
+        columnTypes: function ({key, valueType}) {
+          return (
+            key === SpanFields.SPAN_DURATION &&
+            (valueType === FieldValueType.DURATION || valueType === FieldValueType.NUMBER)
+          );
+        },
+        defaultLabel: 'spans',
         defaultValue: 'span.duration',
         required: false,
       },
     ],
   },
+  [AggregationKey.COUNT_UNIQUE]: {
+    ...AGGREGATION_FIELDS[AggregationKey.COUNT_UNIQUE],
+    valueType: FieldValueType.INTEGER,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: [FieldValueType.STRING],
+        defaultValue: 'span.op',
+        required: true,
+      },
+    ],
+  },
   [AggregationKey.MIN]: {
     ...AGGREGATION_FIELDS[AggregationKey.MIN],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -862,6 +1300,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.DATE,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
@@ -870,6 +1309,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.MAX]: {
     ...AGGREGATION_FIELDS[AggregationKey.MAX],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -880,6 +1320,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.DATE,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
@@ -888,6 +1329,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.SUM]: {
     ...AGGREGATION_FIELDS[AggregationKey.SUM],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -896,6 +1338,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         required: true,
         defaultValue: 'span.duration',
@@ -904,6 +1347,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.AVG]: {
     ...AGGREGATION_FIELDS[AggregationKey.AVG],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -912,14 +1356,16 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
       },
     ],
   },
-  [AggregationKey.P50]: {
-    ...AGGREGATION_FIELDS[AggregationKey.P50],
+  [AggregationKey.AVG_IF]: {
+    ...AGGREGATION_FIELDS[AggregationKey.AVG_IF],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -928,6 +1374,47 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
+        ]),
+        defaultValue: 'span.duration',
+        required: true,
+      },
+      {
+        name: 'condition_column',
+        kind: 'column',
+        columnTypes: [FieldValueType.STRING],
+        defaultValue: 'span.op',
+        required: true,
+      },
+      {
+        name: 'condition',
+        kind: 'value',
+        dataType: FieldValueType.STRING,
+        defaultValue: EQUALITY_CONDITIONS_ARGUMENTS[0]!.value,
+        options: EQUALITY_CONDITIONS_ARGUMENTS,
+        required: true,
+      },
+      {
+        name: 'value',
+        kind: 'value',
+        dataType: FieldValueType.STRING,
+        defaultValue: 'db',
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.P50]: {
+    ...AGGREGATION_FIELDS[AggregationKey.P50],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: validateForNumericAggregate([
+          FieldValueType.DURATION,
+          FieldValueType.NUMBER,
+          FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
@@ -936,6 +1423,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.P75]: {
     ...AGGREGATION_FIELDS[AggregationKey.P75],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -944,6 +1432,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
@@ -952,6 +1441,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.P90]: {
     ...AGGREGATION_FIELDS[AggregationKey.P90],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -960,6 +1450,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
@@ -968,6 +1459,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.P95]: {
     ...AGGREGATION_FIELDS[AggregationKey.P95],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -976,6 +1468,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
@@ -984,6 +1477,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.P99]: {
     ...AGGREGATION_FIELDS[AggregationKey.P99],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -992,6 +1486,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
@@ -1000,6 +1495,7 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
   },
   [AggregationKey.P100]: {
     ...AGGREGATION_FIELDS[AggregationKey.P100],
+    parameterDependentValueType: getSpanDynamicFieldValueType,
     parameters: [
       {
         name: 'column',
@@ -1008,13 +1504,117 @@ export const SPAN_AGGREGATION_FIELDS: Record<AggregationKey, FieldDefinition> = 
           FieldValueType.DURATION,
           FieldValueType.NUMBER,
           FieldValueType.PERCENTAGE,
+          FieldValueType.CURRENCY,
         ]),
         defaultValue: 'span.duration',
         required: true,
       },
     ],
   },
+  [AggregationKey.COUNT_IF]: {
+    ...AGGREGATION_FIELDS[AggregationKey.COUNT_IF],
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: () => {
+          return true;
+        },
+        defaultValue: 'span.duration',
+        required: true,
+      },
+      {
+        name: 'value',
+        kind: 'value',
+        dataType: FieldValueType.STRING,
+        defaultValue: 'greater',
+        options: CONDITIONS_ARGUMENTS,
+        required: true,
+      },
+      {
+        name: 'value',
+        kind: 'value',
+        dataType: FieldValueType.STRING,
+        defaultValue: '300',
+        required: true,
+      },
+    ],
+  },
+  [AggregationKey.APDEX]: {
+    ...AGGREGATION_FIELDS[AggregationKey.APDEX],
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: validateForNumericAggregate([FieldValueType.DURATION]),
+        defaultValue: 'span.duration',
+        required: true,
+      },
+      {
+        name: 'value',
+        kind: 'value',
+        dataType: FieldValueType.NUMBER,
+        defaultValue: '300',
+        required: true,
+      },
+    ],
+  },
+
+  [AggregationKey.USER_MISERY]: {
+    ...AGGREGATION_FIELDS[AggregationKey.USER_MISERY],
+    parameters: [
+      {
+        name: 'column',
+        kind: 'column',
+        columnTypes: validateForNumericAggregate([FieldValueType.DURATION]),
+        defaultValue: 'span.duration',
+        required: true,
+      },
+      {
+        name: 'value',
+        kind: 'value',
+        dataType: FieldValueType.NUMBER,
+        defaultValue: '300',
+        required: true,
+      },
+    ],
+  },
 };
+
+export const NO_ARGUMENT_SPAN_AGGREGATES: AggregationKey[] = Object.entries(
+  SPAN_AGGREGATION_FIELDS
+)
+  .filter(([_, field]) => field.parameters?.length === 0)
+  .map(([key]) => key as AggregationKey);
+
+/**
+ * Prepend the EAP `_if` search filter argument to a base span aggregate definition.
+ * Empty backticks are the default so the tokenizer keeps a filter slot until the user
+ * fills it in: `avg_if(``,span.duration)`.
+ */
+function withConditionalFilterParameter(definition: FieldDefinition): FieldDefinition {
+  return {
+    ...definition,
+    parameters: [
+      {
+        name: 'filter',
+        kind: 'value',
+        dataType: FieldValueType.STRING,
+        defaultValue: '``',
+        required: true,
+      },
+      ...(definition.parameters ?? []),
+    ],
+  };
+}
+
+const SPAN_CONDITIONAL_AGGREGATION_FIELDS: Record<string, FieldDefinition> =
+  Object.fromEntries(
+    EXPLORE_FILTERABLE_AGGREGATES.map(name => [
+      `${name}_if`,
+      withConditionalFilterParameter(SPAN_AGGREGATION_FIELDS[name]),
+    ])
+  );
 
 export const MEASUREMENT_FIELDS: Record<WebVital | MobileVital, FieldDefinition> = {
   [WebVital.FP]: {
@@ -1095,12 +1695,12 @@ export const MEASUREMENT_FIELDS: Record<WebVital | MobileVital, FieldDefinition>
   [MobileVital.STALL_TOTAL_TIME]: {
     desc: t('Total stall duration (React Native)'),
     kind: FieldKind.METRICS,
-    valueType: FieldValueType.PERCENTAGE,
+    valueType: FieldValueType.DURATION,
   },
   [MobileVital.STALL_LONGEST_TIME]: {
     desc: t('Duration of slowest Javascript event loop (React Native)'),
     kind: FieldKind.METRICS,
-    valueType: FieldValueType.INTEGER,
+    valueType: FieldValueType.DURATION,
   },
   [MobileVital.STALL_PERCENTAGE]: {
     desc: t('Total stall duration out of the total transaction duration (React Native)'),
@@ -1126,7 +1726,7 @@ export const MEASUREMENT_FIELDS: Record<WebVital | MobileVital, FieldDefinition>
   },
 };
 
-export const SPAN_OP_FIELDS: Record<SpanOpBreakdown, FieldDefinition> = {
+const SPAN_OP_FIELDS: Record<SpanOpBreakdown, FieldDefinition> = {
   [SpanOpBreakdown.SPANS_BROWSER]: {
     desc: t('Cumulative time based on the browser operation'),
     kind: FieldKind.METRICS,
@@ -1154,97 +1754,110 @@ export const SPAN_OP_FIELDS: Record<SpanOpBreakdown, FieldDefinition> = {
   },
 };
 
-type TraceFields =
-  | SpanIndexedField.IS_TRANSACTION
-  | SpanIndexedField.SPAN_ACTION
-  | SpanIndexedField.SPAN_DESCRIPTION
-  | SpanIndexedField.SPAN_DOMAIN
-  | SpanIndexedField.SPAN_DURATION
-  | SpanIndexedField.SPAN_GROUP
-  | SpanIndexedField.SPAN_MODULE
-  | SpanIndexedField.SPAN_OP
-  // TODO: Remove self time field when it is deprecated
-  | SpanIndexedField.SPAN_SELF_TIME
-  | SpanIndexedField.SPAN_STATUS
-  | SpanIndexedField.RESPONSE_CODE;
-
-export const TRACE_FIELD_DEFINITIONS: Record<TraceFields, FieldDefinition> = {
+const TRACE_FIELD_DEFINITIONS: Record<string, FieldDefinition> = {
+  ...pickAttributeSearchFieldDefinitions([
+    SpanFields.SPAN_ACTION,
+    SpanFields.SPAN_DOMAIN,
+    SpanFields.SPAN_GROUP,
+    SpanFields.SPAN_CATEGORY,
+    SpanFields.SPAN_OP,
+    SpanFields.NORMALIZED_DESCRIPTION,
+    SpanFields.SPAN_STATUS,
+    SpanFields.SPAN_STATUS_CODE,
+    SpanFields.CACHE_HIT,
+  ]),
   /** Indexed Fields */
-  [SpanIndexedField.SPAN_ACTION]: {
-    desc: t(
-      'The type of span action, e.g `SELECT` for a SQL span or `POST` for an HTTP span'
-    ),
+  [SpanFields.SPAN_DESCRIPTION]: {
+    desc: t('Description of the span’s operation'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
-  [SpanIndexedField.SPAN_DESCRIPTION]: {
-    desc: t('Parameterized and scrubbed description of the span'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [SpanIndexedField.SPAN_DOMAIN]: {
-    desc: t(
-      'General scope of the span’s action, i.e. the tables involved in a `db` span or the host name in an `http` span'
-    ),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [SpanIndexedField.SPAN_DURATION]: {
+  [SpanFields.SPAN_DURATION]: {
     desc: t('The total time taken by the span'),
     kind: FieldKind.METRICS,
     valueType: FieldValueType.DURATION,
   },
-  [SpanIndexedField.SPAN_GROUP]: {
-    desc: t('Unique hash of the span’s description'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [SpanIndexedField.SPAN_MODULE]: {
-    desc: t(
-      'The Insights module that the span is associated with, e.g `cache`, `db`, `http`, etc.'
-    ),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [SpanIndexedField.SPAN_OP]: {
-    desc: t('The operation of the span, e.g `http.client`, `middleware`'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [SpanIndexedField.SPAN_SELF_TIME]: {
+  [SpanFields.SPAN_SELF_TIME]: {
     desc: t('The duration of the span excluding the duration of its child spans'),
     kind: FieldKind.METRICS,
     valueType: FieldValueType.DURATION,
   },
-  [SpanIndexedField.SPAN_STATUS]: {
-    desc: t('Status of the operation the span represents'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [SpanIndexedField.RESPONSE_CODE]: {
-    desc: t('The HTTP response status code'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [SpanIndexedField.IS_TRANSACTION]: {
+  [SpanFields.IS_TRANSACTION]: {
     desc: t('The span is also a transaction'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.BOOLEAN,
   },
 };
 
-type AllEventFieldKeys =
-  | keyof typeof AGGREGATION_FIELDS
-  | keyof typeof MEASUREMENT_FIELDS
-  | keyof typeof SPAN_OP_FIELDS
-  | keyof typeof TRACE_FIELD_DEFINITIONS
-  | FieldKey;
+const SHARED_FIELD_KEY: Record<SharedFieldKey, FieldDefinition> = {
+  [FieldKey.EVENT_TIMESTAMP]: {
+    desc: t('Date and time of the event'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.DATE,
+  },
+  [FieldKey.HTTP_REFERER]: {
+    desc: t('The web page the resource was requested from'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.MESSAGE]: {
+    desc: t('Error message or transaction name'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.PLATFORM_NAME]: {
+    desc: t('Name of the platform'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.PROJECT]: {
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.HAS]: {
+    desc: t('Determines if a tag or field exists in an event'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.REPLAY_ID]: {
+    desc: t('The ID of an associated Session Replay'),
+    kind: FieldKind.TAG,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.TIMESTAMP]: {
+    desc: t('The time an event finishes'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.DATE,
+  },
+  [FieldKey.TITLE]: {
+    desc: t('Error or transaction name identifier'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.TRACE]: {
+    desc: t('The trace identification number'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.TRACE_PARENT_SPAN]: {
+    desc: t('Span identification number of the parent to the event'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.TRACE_SPAN]: {
+    desc: t('Span identification number of the root span'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+};
 
-const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
-  ...AGGREGATION_FIELDS,
-  ...MEASUREMENT_FIELDS,
-  ...SPAN_OP_FIELDS,
-  ...TRACE_FIELD_DEFINITIONS,
+const ERROR_FIELD_DEFINITION: Record<ErrorFieldKey, FieldDefinition> = {
   [FieldKey.AGE]: {
     desc: t('The age of the issue in relative time'),
     kind: FieldKind.FIELD,
@@ -1262,116 +1875,14 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     valueType: FieldValueType.STRING,
     allowWildcard: false,
   },
-  [FieldKey.CULPRIT]: {
-    deprecated: true,
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
   [FieldKey.BOOKMARKS]: {
     desc: t('The issues bookmarked by a user ID'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
     allowWildcard: false,
   },
-  [FieldKey.BROWSER_NAME]: {
-    desc: t('Name of the browser'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_ARCH]: {
-    desc: t('CPU architecture'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_BATTERY_LEVEL]: {
-    desc: t('Indicates remaining battery life'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_BRAND]: {
-    desc: t('Brand of device'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_CHARGING]: {
-    desc: t('Charging at the time of the event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.BOOLEAN,
-  },
-  [FieldKey.DEVICE_CLASS]: {
-    desc: t('The estimated performance level of the device, graded low, medium, or high'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_FAMILY]: {
-    desc: t('Model name across generations'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_LOCALE]: {
-    desc: t("The locale of the user's device"),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_MODEL_ID]: {
-    desc: t('Internal hardware revision'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_NAME]: {
-    desc: t('Descriptor details'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_ONLINE]: {
-    desc: t('Online at the time of the event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.BOOLEAN,
-  },
-  [FieldKey.DEVICE_ORIENTATION]: {
-    desc: t('Portrait or landscape view '),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_SCREEN_DENSITY]: {
-    desc: t('Pixel density of the device screen'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_SCREEN_DPI]: {
-    desc: t('Dots per inch of the device screen'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_SCREEN_HEIGHT_PIXELS]: {
-    desc: t('Height of the device screen in pixels'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_SCREEN_WIDTH_PIXELS]: {
-    desc: t('Width of the device screen in pixels'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DEVICE_SIMULATOR]: {
-    desc: t('Indicates if it occured on a simulator'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.BOOLEAN,
-  },
-  [FieldKey.DEVICE_UUID]: {
-    desc: t('Unique device identifier'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.DIST]: {
-    desc: t(
-      'Distinguishes between build or deployment variants of the same release of an application.'
-    ),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.ENVIRONMENT]: {
-    desc: t('The environment the event was seen in'),
+  [FieldKey.CULPRIT]: {
+    deprecated: true,
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
@@ -1382,11 +1893,6 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
   },
   [FieldKey.ERROR_MECHANISM]: {
     desc: t('The mechanism that created the error'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.ERROR_TYPE]: {
-    desc: t('The type of exception'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
@@ -1410,60 +1916,20 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     kind: FieldKind.FIELD,
     valueType: FieldValueType.BOOLEAN,
   },
-  [FieldKey.EVENT_TIMESTAMP]: {
-    desc: t('Date and time of the event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.DATE,
-  },
   [FieldKey.EVENT_TYPE]: {
     desc: t('Type of event (Errors, transactions, csp and default)'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
-  [FieldKey.GEO_CITY]: {
-    desc: t('Full name of the city'),
+  [FieldKey.FIRST_RELEASE]: {
+    desc: t('Issues first seen in a given release'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
-  [FieldKey.GEO_COUNTRY_CODE]: {
-    desc: t('Country code based on ISO 3166-1'),
+  [FieldKey.FIRST_SEEN]: {
+    desc: t('Issues first seen at a given time'),
     kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.GEO_REGION]: {
-    desc: t('Full name of the country'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.GEO_SUBDIVISION]: {
-    desc: t('Full name of the subdivision'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.HTTP_METHOD]: {
-    desc: t('Method of the request that created the event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.HTTP_REFERER]: {
-    desc: t('The web page the resource was requested from'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.HTTP_STATUS_CODE]: {
-    desc: t('Type of response (i.e., 200, 404)'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.HTTP_URL]: {
-    desc: t('Full URL of the request without parameters'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.ID]: {
-    desc: t('The event identification number'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
+    valueType: FieldValueType.DATE,
   },
   [FieldKey.IS]: {
     desc: t('The properties of an issue (i.e. Resolved, unresolved)'),
@@ -1471,6 +1937,7 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     valueType: FieldValueType.STRING,
     defaultValue: 'unresolved',
     allowWildcard: false,
+    values: Object.values(IsFieldValues),
   },
   [FieldKey.ISSUE]: {
     desc: t('The issue identification short code'),
@@ -1488,6 +1955,24 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     desc: t('The priority of the issue'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.ISSUE_PROGRESS]: {
+    desc: t('How far along an issue is toward resolution'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.ISSUE_SEER_ACTIONABILITY]: {
+    desc: t('How easily you can fix the issue with a code change, estimated by Seer'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [FieldKey.ISSUE_SEER_LAST_RUN]: {
+    desc: t('The last time Seer attempted to auto-fix the issue'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.DATE,
     allowWildcard: false,
   },
   [FieldKey.ISSUE_TYPE]: {
@@ -1511,119 +1996,11 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
-  [FieldKey.MESSAGE]: {
-    desc: t('Error message or transaction name'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.OS]: {
-    desc: t('Build and kernel version'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.OS_BUILD]: {
-    desc: t('Name of the build'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.OS_KERNEL_VERSION]: {
-    desc: t('Version number'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.OS_DISTRIBUTION_NAME]: {
-    desc: t('Distribution name'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.OS_DISTRIBUTION_VERSION]: {
-    desc: t('Distribution version number'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.PLATFORM]: {
-    desc: t('Name of the platform'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.PLATFORM_NAME]: {
-    desc: t('Name of the platform'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.PROFILE_ID]: {
-    desc: t('The ID of an associated profile'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.PROJECT]: {
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.FIRST_RELEASE]: {
-    desc: t('Issues first seen in a given release'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.FIRST_SEEN]: {
-    desc: t('Issues first seen at a given time'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.DATE,
-  },
-  [FieldKey.HAS]: {
-    desc: t('Determines if a tag or field exists in an event'),
+  [FieldKey.MONITOR]: {
+    desc: t('The monitor that triggered the issue'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
     allowWildcard: false,
-  },
-  [FieldKey.OS_NAME]: {
-    desc: t('Name of the Operating System'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.RELEASE]: {
-    desc: t('The version of your code deployed to an environment'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.RELEASE_BUILD]: {
-    desc: t('The full version number that identifies the iteration'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-    allowComparisonOperators: true,
-  },
-  [FieldKey.RELEASE_PACKAGE]: {
-    desc: t('The identifier unique to the project or application'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-    allowComparisonOperators: true,
-  },
-  [FieldKey.RELEASE_STAGE]: {
-    desc: t('Stage of usage (i.e., adopted, replaced, low)'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-    allowComparisonOperators: true,
-  },
-  [FieldKey.RELEASE_VERSION]: {
-    desc: t('An abbreviated version number of the build'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-    allowComparisonOperators: true,
-  },
-  [FieldKey.REPLAY_ID]: {
-    desc: t('The ID of an associated Session Replay'),
-    kind: FieldKind.TAG,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.SDK_NAME]: {
-    desc: t('Name of the platform that sent the event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.SDK_VERSION]: {
-    desc: t('Version of the platform that sent the event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
   },
   [FieldKey.STACK_ABS_PATH]: {
     desc: t('Absolute path to the source file'),
@@ -1675,17 +2052,138 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     kind: FieldKind.FIELD,
     valueType: FieldValueType.NUMBER,
   },
+  [FieldKey.SYMBOLICATED_IN_APP]: {
+    desc: t('Indicates if all in-app frames are symbolicated'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.BOOLEAN,
+  },
+  [FieldKey.STATUS]: {
+    desc: t('Status of the issue'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
   [FieldKey.TIMES_SEEN]: {
     desc: t('Total number of events'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.NUMBER,
     keywords: ['count'],
   },
-  [FieldKey.TIMESTAMP]: {
-    desc: t('The time an event finishes'),
+  [FieldKey.TYPE]: {
+    desc: t('Type of event (Errors, transactions, csp and default)'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.USER_COUNT]: {
+    desc: t('Number of unique users affected'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.NUMBER,
+    keywords: ['users', 'affected'],
+  },
+  [FieldKey.UNREAL_CRASH_TYPE]: {
+    desc: t('Crash type of an Unreal event'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+};
+
+const DEVICE_FIELD_DEFINITION: Record<DeviceFieldKey, FieldDefinition> = {
+  [FieldKey.DEVICE]: {
+    desc: t('The device that the event was seen on'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.DEVICE_ARCH]: {
+    desc: t('CPU architecture'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.DEVICE_UUID]: {
+    desc: t('Unique device identifier'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+};
+
+const GEO_FIELD_DEFINITIONS: Record<GeoFieldKey, FieldDefinition> = {
+  [FieldKey.GEO_CITY]: {
+    desc: t('Full name of the city'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.GEO_COUNTRY_CODE]: {
+    desc: t('Country code based on ISO 3166-1'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.GEO_REGION]: {
+    desc: t('Full name of the country'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.GEO_SUBDIVISION]: {
+    desc: t('Full name of the subdivision'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+};
+
+const OS_FIELD_DEFINITIONS: Record<OsFieldKey, FieldDefinition> = {
+  [FieldKey.OS]: {
+    desc: t('Build and kernel version'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.OS_DISTRIBUTION_NAME]: {
+    desc: t('Distribution name'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.OS_DISTRIBUTION_VERSION]: {
+    desc: t('Distribution version number'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+};
+
+const RELEASE_FIELD_DEFINITION: Record<ReleaseFieldKey, FieldDefinition> = {
+  [FieldKey.RELEASE_BUILD]: {
+    desc: t('The full version number that identifies the iteration'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowComparisonOperators: true,
+    allowWildcard: false,
+  },
+  [FieldKey.RELEASE_CREATED]: {
+    desc: t('The date the release was created'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.DATE,
   },
+  [FieldKey.RELEASE_PACKAGE]: {
+    desc: t('The identifier unique to the project or application'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowComparisonOperators: true,
+    allowWildcard: false,
+  },
+  [FieldKey.RELEASE_STAGE]: {
+    desc: t('Stage of usage (i.e., adopted, replaced, low)'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowComparisonOperators: true,
+    allowWildcard: false,
+  },
+  [FieldKey.RELEASE_VERSION]: {
+    desc: t('An abbreviated version number of the build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowComparisonOperators: true,
+    allowMultipleValues: false,
+    disallowWildcardOperators: true,
+  },
+};
+
+const TRANSACTION_FIELD_DEFINITIONS: Record<TransactionFieldKey, FieldDefinition> = {
   [FieldKey.TIMESTAMP_TO_HOUR]: {
     desc: t('Rounded down to the nearest hour'),
     kind: FieldKind.FIELD,
@@ -1696,43 +2194,13 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     kind: FieldKind.FIELD,
     valueType: FieldValueType.DATE,
   },
-  [FieldKey.TITLE]: {
-    desc: t('Error or transaction name identifier'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.TRACE]: {
-    desc: t('The trace identification number'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
   [FieldKey.TOTAL_COUNT]: {
     desc: t('The total number of events for the current query'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.NUMBER,
   },
-  [FieldKey.TRACE_PARENT_SPAN]: {
-    desc: t('Span identification number of the parent to the event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.TRACE_SPAN]: {
-    desc: t('Span identification number of the root span'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
   [FieldKey.TRACE_CLIENT_SAMPLE_RATE]: {
     desc: t('Sample rate of the trace in the SDK between 0 and 1'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.TRANSACTION]: {
-    desc: t('Error or transaction name identifier'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.TRANSACTION_OP]: {
-    desc: t('Short code identifying the type of operation the span is measuring'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
@@ -1741,16 +2209,19 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     kind: FieldKind.FIELD,
     valueType: FieldValueType.DURATION,
   },
+  [FieldKey.TRANSACTION_OP]: {
+    desc: t('Short code identifying the type of operation the span is measuring'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
   [FieldKey.TRANSACTION_STATUS]: {
     desc: t('Describes the status of the span/transaction'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
-  [FieldKey.UNREAL_CRASH_TYPE]: {
-    desc: t('Crash type of an Unreal event'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
+};
+
+const USER_FIELD_DEFINITIONS: Record<UserFieldKey, FieldDefinition> = {
   [FieldKey.USER]: {
     desc: t('User identification value'),
     kind: FieldKind.FIELD,
@@ -1761,36 +2232,14 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
-  [FieldKey.USER_EMAIL]: {
-    desc: t('Email address of the user'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.USER_ID]: {
-    desc: t('Application specific internal identifier of the user'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.USER_IP]: {
-    desc: t('IP Address of the user'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FieldKey.USER_USERNAME]: {
-    desc: t('Username of the user'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
   [FieldKey.USER_SEGMENT]: {
     desc: t('Segment of the user'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
-  [FieldKey.APP_IN_FOREGROUND]: {
-    desc: t('Indicates if the app is in the foreground or background'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.BOOLEAN,
-  },
+};
+
+const PROFILE_FIELD_DEFINITIONS: Record<ProfileFieldKey, FieldDefinition> = {
   [FieldKey.FUNCTION_DURATION]: {
     desc: t('Duration of the function'),
     kind: FieldKind.FIELD,
@@ -1798,9 +2247,324 @@ const EVENT_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
   },
 };
 
-const SPAN_FIELD_DEFINITIONS: Record<AllEventFieldKeys, FieldDefinition> = {
-  ...EVENT_FIELD_DEFINITIONS,
-  ...SPAN_AGGREGATION_FIELDS,
+const OTA_FIELD_DEFINITIONS: Record<OTAFieldKey, FieldDefinition> = {
+  [FieldKey.OTA_UPDATES_CHANNEL]: {
+    desc: t('The channel name of the build from EAS Update'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.OTA_UPDATES_RUNTIME_VERSION]: {
+    desc: t('The runtime version of the current build from EAS Update'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [FieldKey.OTA_UPDATES_UPDATE_ID]: {
+    desc: t('The UUID that uniquely identifies the update.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+};
+
+/**
+ * Product-specific extras conventions don't carry (wildcard, kind, unit).
+ * Only applied to keys already present on a map — never injects new keys.
+ */
+const FIELD_DEFINITION_OVERRIDES: Record<string, Partial<FieldDefinition>> = {
+  [FieldKey.ID]: {allowWildcard: false},
+  [FieldKey.PROFILE_ID]: {allowWildcard: false},
+  [FieldKey.PROFILER_ID]: {allowWildcard: false},
+  [FieldKey.DEVICE_CLASS]: {allowWildcard: false},
+  [FieldKey.RELEASE]: {allowWildcard: false},
+  [SpanHttpField.HTTP_DECODED_RESPONSE_CONTENT_LENGTH]: {kind: FieldKind.MEASUREMENT},
+  [SpanHttpField.HTTP_RESPONSE_CONTENT_LENGTH]: {kind: FieldKind.MEASUREMENT},
+  [SpanHttpField.HTTP_RESPONSE_TRANSFER_SIZE]: {kind: FieldKind.MEASUREMENT},
+  [SpanFields.GEN_AI_COST_INPUT_TOKENS]: {valueType: FieldValueType.CURRENCY},
+  [SpanFields.GEN_AI_COST_OUTPUT_TOKENS]: {valueType: FieldValueType.CURRENCY},
+  [SpanFields.GEN_AI_COST_TOTAL_TOKENS]: {valueType: FieldValueType.CURRENCY},
+  [OurLogKnownFieldKey.REPLAY_ID]: {kind: FieldKind.TAG, allowWildcard: false},
+};
+
+const EVENT_FIELD_DEFINITIONS = applyAttributeSearchFieldOverrides(
+  {
+    // Only FieldKeys that exist in conventions — do not spread the full 780-key map
+    // onto event search (that would make `getFieldDefinition('http.route')` succeed).
+    ...pickAttributeSearchFieldDefinitions(Object.values(FieldKey)),
+    ...AGGREGATION_FIELDS,
+    ...MEASUREMENT_FIELDS,
+    ...SPAN_OP_FIELDS,
+    ...TRACE_FIELD_DEFINITIONS,
+    ...SHARED_FIELD_KEY,
+    ...ERROR_FIELD_DEFINITION,
+    ...DEVICE_FIELD_DEFINITION,
+    ...GEO_FIELD_DEFINITIONS,
+    ...OS_FIELD_DEFINITIONS,
+    ...RELEASE_FIELD_DEFINITION,
+    ...TRANSACTION_FIELD_DEFINITIONS,
+    ...USER_FIELD_DEFINITIONS,
+    ...PROFILE_FIELD_DEFINITIONS,
+    ...OTA_FIELD_DEFINITIONS,
+  },
+  {
+    ...FIELD_DEFINITION_OVERRIDES,
+    [FieldKey.ID]: {
+      ...FIELD_DEFINITION_OVERRIDES[FieldKey.ID],
+      desc: t('The event identification number'),
+    },
+    [FieldKey.TRANSACTION]: {desc: t('Error or transaction name identifier')},
+    [FieldKey.HTTP_URL]: {desc: t('Full URL of the request without parameters')},
+  }
+);
+
+const SPAN_FIELD_DEFINITIONS = applyAttributeSearchFieldOverrides(
+  {
+    ...ATTRIBUTE_SEARCH_FIELD_DEFINITIONS,
+    ...EVENT_FIELD_DEFINITIONS,
+    ...SPAN_AGGREGATION_FIELDS,
+    [SpanFields.NAME]: {
+      desc: t(
+        'The span name. A short, human-readable identifier for the operation being performed by the span.'
+      ),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.STRING,
+    },
+  },
+  FIELD_DEFINITION_OVERRIDES
+);
+
+const PREPROD_FIELD_DEFINITIONS: Record<string, FieldDefinition> = {
+  app_id: {
+    desc: t('The bundle identifier of the application'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  app_name: {
+    desc: t('The display name of the application'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  artifact_type: {
+    desc: t('The type of artifact component (e.g., main app, watch app, app clip)'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    values: [...METRICS_ARTIFACT_TYPES],
+  },
+  build_configuration_name: {
+    desc: t('The name of the build configuration (e.g., Debug, Release)'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  platform_name: {
+    desc: t('The platform the build targets (e.g., apple, android)'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  build_number: {
+    desc: t('The build number assigned to this build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  build_version: {
+    desc: t('The version string of the build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  git_head_ref: {
+    desc: t('The Git branch of the HEAD commit associated with a build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  git_base_ref: {
+    desc: t('The Git branch of the base commit for comparison associated with a build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  git_head_sha: {
+    desc: t('The Git SHA of the HEAD commit associated with a build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  git_base_sha: {
+    desc: t('The Git SHA of the base commit for comparison associated with a build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  git_head_repo_name: {
+    desc: t('The repository name for the HEAD commit associated with a build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  git_pr_number: {
+    desc: t('The pull request number associated with a build'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  image_count: {
+    desc: t('The number of images in the snapshot'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  images_added: {
+    desc: t('Number of images added compared to the base snapshot'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  images_changed: {
+    desc: t('Number of images changed compared to the base snapshot'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  images_removed: {
+    desc: t('Number of images removed compared to the base snapshot'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  images_renamed: {
+    desc: t('Number of images renamed compared to the base snapshot'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  images_skipped: {
+    desc: t('Number of images skipped during snapshot comparison'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  images_unchanged: {
+    desc: t('Number of images unchanged compared to the base snapshot'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+  },
+  install_groups: {
+    desc: t('The install groups this build distribution belongs to'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  snapshot_status: {
+    desc: t('Status of the snapshot in the comparison pipeline'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+    values: [
+      'approved',
+      'auto_approved',
+      'base',
+      'failed',
+      'no_base',
+      'pending',
+      'processing',
+      'requires_approval',
+    ],
+  },
+};
+
+const LOG_FIELD_DEFINITIONS = applyAttributeSearchFieldOverrides(
+  {
+    ...ATTRIBUTE_SEARCH_FIELD_DEFINITIONS,
+    ...LOG_AGGREGATION_FIELDS,
+    ...EVENT_FIELD_DEFINITIONS,
+    [OurLogKnownFieldKey.CODE_LINE_NUMBER]: {
+      desc: t(
+        'The line number in %s best representing the operation. It SHOULD point within the code unit named in %s.',
+        OurLogKnownFieldKey.CODE_FILE_PATH,
+        OurLogKnownFieldKey.CODE_FUNCTION_NAME
+      ),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.INTEGER,
+    },
+    [OurLogKnownFieldKey.MESSAGE]: {
+      desc: t('Log message'),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.STRING,
+    },
+    [OurLogKnownFieldKey.PARENT_SPAN_ID]: {
+      desc: t(
+        'The span id of the span that was active when the log was collected. This should not be set if there was no active span.'
+      ),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.STRING,
+      allowWildcard: false,
+    },
+    [OurLogKnownFieldKey.PAYLOAD_SIZE]: {
+      desc: t('The size of the log payload in bytes.'),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.SIZE,
+    },
+    [OurLogKnownFieldKey.SEVERITY]: {
+      desc: t('The severity level of the log.'),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.STRING,
+    },
+    [OurLogKnownFieldKey.SPAN_ID]: {
+      desc: t('The associated span ID of the log.'),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.STRING,
+      allowWildcard: false,
+    },
+    [OurLogKnownFieldKey.TEMPLATE]: {
+      desc: t('The parameterized template string.'),
+      kind: FieldKind.FIELD,
+      valueType: FieldValueType.STRING,
+    },
+  },
+  FIELD_DEFINITION_OVERRIDES
+);
+
+const TRACEMETRIC_FIELD_DEFINITIONS: Record<string, FieldDefinition> = {
+  ...ATTRIBUTE_SEARCH_FIELD_DEFINITIONS,
+  [FieldKey.TIMESTAMP]: {
+    desc: t('The time the metric was recorded'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.DATE,
+  },
+  [TraceMetricKnownFieldKey.ID]: {
+    desc: t('The unique identifier.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [TraceMetricKnownFieldKey.METRIC_NAME]: {
+    desc: t('The name of the metric.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [TraceMetricKnownFieldKey.METRIC_TYPE]: {
+    desc: t('The type of the metric: counter, gauge, or distribution.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [TraceMetricKnownFieldKey.METRIC_UNIT]: {
+    desc: t('The unit of the metric value, such as millisecond or byte.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [TraceMetricKnownFieldKey.METRIC_VALUE]: {
+    desc: t('The value recorded for this metric sample.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.NUMBER,
+  },
+  [TraceMetricKnownFieldKey.OBSERVED_TIMESTAMP_PRECISE]: {
+    desc: t('The timestamp at which an envelope was received by Relay, in nanoseconds.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.NUMBER,
+  },
+  [TraceMetricKnownFieldKey.PROJECT]: {
+    desc: t('The project slug.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [TraceMetricKnownFieldKey.SPAN_ID]: {
+    desc: t('The connected span ID.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
+  [TraceMetricKnownFieldKey.TRACE]: {
+    desc: t('The connected trace ID.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+    allowWildcard: false,
+  },
 };
 
 export const ISSUE_PROPERTY_FIELDS: FieldKey[] = [
@@ -1814,11 +2578,16 @@ export const ISSUE_PROPERTY_FIELDS: FieldKey[] = [
   FieldKey.IS,
   FieldKey.ISSUE_CATEGORY,
   FieldKey.ISSUE_PRIORITY,
+  FieldKey.ISSUE_PROGRESS,
+  FieldKey.ISSUE_SEER_ACTIONABILITY,
+  FieldKey.ISSUE_SEER_LAST_RUN,
   FieldKey.ISSUE_TYPE,
   FieldKey.ISSUE,
   FieldKey.LAST_SEEN,
+  FieldKey.MONITOR,
   FieldKey.RELEASE_STAGE,
   FieldKey.TIMES_SEEN,
+  FieldKey.USER_COUNT,
 ];
 
 // Should match Snuba columns defined in sentry/snuba/events.py
@@ -1829,8 +2598,8 @@ export const ISSUE_EVENT_PROPERTY_FIELDS: FieldKey[] = [
   FieldKey.DEVICE_CLASS,
   FieldKey.DEVICE_FAMILY,
   FieldKey.DEVICE_LOCALE,
-  FieldKey.DEVICE_LOCALE,
   FieldKey.DEVICE_MODEL_ID,
+  FieldKey.DEVICE_NAME,
   FieldKey.DEVICE_ORIENTATION,
   FieldKey.DEVICE_UUID,
   FieldKey.DIST,
@@ -1858,6 +2627,7 @@ export const ISSUE_EVENT_PROPERTY_FIELDS: FieldKey[] = [
   FieldKey.OS_DISTRIBUTION_NAME,
   FieldKey.OS_DISTRIBUTION_VERSION,
   FieldKey.PLATFORM_NAME,
+  FieldKey.PROFILER_ID,
   FieldKey.RELEASE_BUILD,
   FieldKey.RELEASE_PACKAGE,
   FieldKey.RELEASE_VERSION,
@@ -1870,6 +2640,7 @@ export const ISSUE_EVENT_PROPERTY_FIELDS: FieldKey[] = [
   FieldKey.STACK_MODULE,
   FieldKey.STACK_PACKAGE,
   FieldKey.STACK_STACK_LEVEL,
+  FieldKey.SYMBOLICATED_IN_APP,
   FieldKey.TIMESTAMP,
   FieldKey.TITLE,
   FieldKey.TRACE,
@@ -1879,6 +2650,9 @@ export const ISSUE_EVENT_PROPERTY_FIELDS: FieldKey[] = [
   FieldKey.USER_ID,
   FieldKey.USER_IP,
   FieldKey.USER_USERNAME,
+  FieldKey.OTA_UPDATES_CHANNEL,
+  FieldKey.OTA_UPDATES_RUNTIME_VERSION,
+  FieldKey.OTA_UPDATES_UPDATE_ID,
 ];
 
 export const ISSUE_FIELDS: FieldKey[] = [
@@ -1895,14 +2669,14 @@ export const ISSUE_FIELDS: FieldKey[] = [
  * Search locations are defined in sentry/snuba/events.py, anything that
  * references a tag should not be defined here.
  */
-export const ISSUE_EVENT_FIELDS_THAT_MAY_CONFLICT_WITH_TAGS: Set<FieldKey> = new Set([
+export const ISSUE_EVENT_FIELDS_THAT_MAY_CONFLICT_WITH_TAGS = new Set<FieldKey>([
   FieldKey.APP_IN_FOREGROUND,
   FieldKey.DEVICE_ARCH,
   FieldKey.DEVICE_BRAND,
   FieldKey.DEVICE_CLASS,
   FieldKey.DEVICE_LOCALE,
-  FieldKey.DEVICE_LOCALE,
   FieldKey.DEVICE_MODEL_ID,
+  FieldKey.DEVICE_NAME,
   FieldKey.DEVICE_ORIENTATION,
   FieldKey.DEVICE_UUID,
   FieldKey.ERROR_HANDLED,
@@ -1928,6 +2702,7 @@ export const ISSUE_EVENT_FIELDS_THAT_MAY_CONFLICT_WITH_TAGS: Set<FieldKey> = new
   FieldKey.OS_DISTRIBUTION_NAME,
   FieldKey.OS_DISTRIBUTION_VERSION,
   FieldKey.PLATFORM_NAME,
+  FieldKey.PROFILER_ID,
   FieldKey.RELEASE_BUILD,
   FieldKey.RELEASE_PACKAGE,
   FieldKey.RELEASE_VERSION,
@@ -1939,6 +2714,7 @@ export const ISSUE_EVENT_FIELDS_THAT_MAY_CONFLICT_WITH_TAGS: Set<FieldKey> = new
   FieldKey.STACK_MODULE,
   FieldKey.STACK_PACKAGE,
   FieldKey.STACK_STACK_LEVEL,
+  FieldKey.STATUS,
   FieldKey.TIMESTAMP,
   FieldKey.TITLE,
   FieldKey.TRACE,
@@ -1947,6 +2723,9 @@ export const ISSUE_EVENT_FIELDS_THAT_MAY_CONFLICT_WITH_TAGS: Set<FieldKey> = new
   FieldKey.USER_ID,
   FieldKey.USER_IP,
   FieldKey.USER_USERNAME,
+  FieldKey.OTA_UPDATES_CHANNEL,
+  FieldKey.OTA_UPDATES_RUNTIME_VERSION,
+  FieldKey.OTA_UPDATES_UPDATE_ID,
 ]);
 
 /**
@@ -2028,6 +2807,7 @@ export const DISCOVER_FIELDS = [
   FieldKey.STACK_COLNO,
   FieldKey.STACK_LINENO,
   FieldKey.STACK_STACK_LEVEL,
+  FieldKey.SYMBOLICATED_IN_APP,
   // contexts.key and contexts.value omitted on purpose.
 
   // App context fields
@@ -2044,11 +2824,12 @@ export const DISCOVER_FIELDS = [
   FieldKey.TRACE_CLIENT_SAMPLE_RATE,
 
   FieldKey.PROFILE_ID,
+  FieldKey.PROFILER_ID,
 
   // Meta field that returns total count, usually for equations
   FieldKey.TOTAL_COUNT,
 
-  // Field alises defined in src/sentry/api/event_search.py
+  // Field aliases defined in src/sentry/api/event_search.py
   FieldKey.PROJECT,
   FieldKey.ISSUE,
   FieldKey.USER_DISPLAY,
@@ -2059,28 +2840,45 @@ export const DISCOVER_FIELDS = [
   SpanOpBreakdown.SPANS_HTTP,
   SpanOpBreakdown.SPANS_RESOURCE,
   SpanOpBreakdown.SPANS_UI,
+
+  // Expo Updates fields
+  FieldKey.OTA_UPDATES_CHANNEL,
+  FieldKey.OTA_UPDATES_RUNTIME_VERSION,
+  FieldKey.OTA_UPDATES_UPDATE_ID,
 ];
 
-export enum ReplayFieldKey {
+enum ReplayFieldKey {
   ACTIVITY = 'activity',
   BROWSER_NAME = 'browser.name',
   BROWSER_VERSION = 'browser.version',
   COUNT_DEAD_CLICKS = 'count_dead_clicks',
-  COUNT_RAGE_CLICKS = 'count_rage_clicks',
   COUNT_ERRORS = 'count_errors',
+  COUNT_INFOS = 'count_infos',
+  COUNT_RAGE_CLICKS = 'count_rage_clicks',
+  COUNT_SCREENS = 'count_screens',
   COUNT_SEGMENTS = 'count_segments',
+  COUNT_TRACES = 'count_traces',
   COUNT_URLS = 'count_urls',
+  COUNT_WARNINGS = 'count_warnings',
   DURATION = 'duration',
   ERROR_IDS = 'error_ids',
+  IS_ARCHIVED = 'is_archived',
   OS_NAME = 'os.name',
   OS_VERSION = 'os.version',
+  REPLAY_TYPE = 'replay_type',
+  SCREEN = 'screen',
+  SCREENS = 'screens',
   SEEN_BY_ME = 'seen_by_me',
   URLS = 'urls',
   URL = 'url',
+  USER_GEO_CITY = 'user.geo.city',
+  USER_GEO_COUNTRY_CODE = 'user.geo.country_code',
+  USER_GEO_REGION = 'user.geo.region',
+  USER_GEO_SUBDIVISION = 'user.geo.subdivision',
   VIEWED_BY_ME = 'viewed_by_me',
 }
 
-export enum ReplayClickFieldKey {
+enum ReplayClickFieldKey {
   CLICK_ALT = 'click.alt',
   CLICK_CLASS = 'click.class',
   CLICK_ID = 'click.id',
@@ -2096,6 +2894,12 @@ export enum ReplayClickFieldKey {
   CLICK_COMPONENT_NAME = 'click.component_name',
 }
 
+enum ReplayTapFieldKey {
+  TAP_MESSAGE = 'tap.message',
+  TAP_VIEW_ID = 'tap.view_id',
+  TAP_VIEW_CLASS = 'tap.view_class',
+}
+
 /**
  * Some fields inside the ReplayRecord type are intentionally omitted:
  * `environment` -> Not backend support, omitted because we have a dropdown for it
@@ -2109,10 +2913,14 @@ export const REPLAY_FIELDS = [
   ReplayFieldKey.BROWSER_NAME,
   ReplayFieldKey.BROWSER_VERSION,
   ReplayFieldKey.COUNT_DEAD_CLICKS,
-  ReplayFieldKey.COUNT_RAGE_CLICKS,
   ReplayFieldKey.COUNT_ERRORS,
+  ReplayFieldKey.COUNT_INFOS,
+  ReplayFieldKey.COUNT_RAGE_CLICKS,
+  ReplayFieldKey.COUNT_SCREENS,
   ReplayFieldKey.COUNT_SEGMENTS,
+  ReplayFieldKey.COUNT_TRACES,
   ReplayFieldKey.COUNT_URLS,
+  ReplayFieldKey.COUNT_WARNINGS,
   FieldKey.DEVICE_BRAND,
   FieldKey.DEVICE_FAMILY,
   FieldKey.DEVICE_MODEL_ID,
@@ -2121,10 +2929,14 @@ export const REPLAY_FIELDS = [
   ReplayFieldKey.DURATION,
   ReplayFieldKey.ERROR_IDS,
   FieldKey.ID,
+  ReplayFieldKey.IS_ARCHIVED,
   ReplayFieldKey.OS_NAME,
   ReplayFieldKey.OS_VERSION,
   FieldKey.PLATFORM,
   FieldKey.RELEASE,
+  ReplayFieldKey.REPLAY_TYPE,
+  ReplayFieldKey.SCREEN,
+  ReplayFieldKey.SCREENS,
   FieldKey.SDK_NAME,
   FieldKey.SDK_VERSION,
   ReplayFieldKey.SEEN_BY_ME,
@@ -2135,49 +2947,95 @@ export const REPLAY_FIELDS = [
   FieldKey.USER_ID,
   FieldKey.USER_IP,
   FieldKey.USER_USERNAME,
+  ReplayFieldKey.USER_GEO_CITY,
+  ReplayFieldKey.USER_GEO_COUNTRY_CODE,
+  ReplayFieldKey.USER_GEO_REGION,
+  ReplayFieldKey.USER_GEO_SUBDIVISION,
   ReplayFieldKey.VIEWED_BY_ME,
+  FieldKey.OTA_UPDATES_CHANNEL,
+  FieldKey.OTA_UPDATES_RUNTIME_VERSION,
+  FieldKey.OTA_UPDATES_UPDATE_ID,
 ];
 
-const REPLAY_FIELD_DEFINITIONS: Record<ReplayFieldKey, FieldDefinition> = {
+export const REPLAY_TAG_ALIASES = {
+  [ReplayFieldKey.SCREEN]: ReplayFieldKey.URL,
+  [ReplayFieldKey.SCREENS]: ReplayFieldKey.URL,
+  [ReplayFieldKey.URLS]: ReplayFieldKey.URL,
+};
+
+const SMALL_INTEGER_VALUES = ['1', '10', '100', '1000'];
+
+const REPLAY_FIELD_DEFINITIONS: Record<string, FieldDefinition> = {
+  ...pickAttributeSearchFieldDefinitions(Object.values(ReplayFieldKey)),
   [ReplayFieldKey.ACTIVITY]: {
     desc: t('Amount of activity in the replay from 0 to 10'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.INTEGER,
-  },
-  [ReplayFieldKey.BROWSER_NAME]: {
-    desc: t('Name of the browser'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [ReplayFieldKey.BROWSER_VERSION]: {
-    desc: t('Version number of the browser'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
   },
   [ReplayFieldKey.COUNT_DEAD_CLICKS]: {
     desc: t('Number of dead clicks in the replay'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
   },
   [ReplayFieldKey.COUNT_RAGE_CLICKS]: {
     desc: t('Number of rage clicks in the replay'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
   },
   [ReplayFieldKey.COUNT_ERRORS]: {
-    desc: t('Number of errors in the replay'),
+    desc: t('Number of issues in the replay with level=error'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
+  },
+  [ReplayFieldKey.COUNT_INFOS]: {
+    desc: t('Number of issues in the replay with level=info'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
+  },
+  [ReplayFieldKey.COUNT_SCREENS]: {
+    desc: t('Number of screens visited within the replay. Alias of count_urls.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
   },
   [ReplayFieldKey.COUNT_SEGMENTS]: {
     desc: t('Number of segments in the replay'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
+  },
+  [ReplayFieldKey.COUNT_TRACES]: {
+    desc: t('Number of traces in the replay'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
   },
   [ReplayFieldKey.COUNT_URLS]: {
     desc: t('Number of urls visited within the replay'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
+  },
+  [ReplayFieldKey.COUNT_WARNINGS]: {
+    desc: t('Number of issues in the replay with level=warning'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.INTEGER,
+    defaultValue: SMALL_INTEGER_VALUES[0],
+    values: SMALL_INTEGER_VALUES,
   },
   [ReplayFieldKey.DURATION]: {
     desc: t('Duration of the replay, in seconds'),
@@ -2188,26 +3046,41 @@ const REPLAY_FIELD_DEFINITIONS: Record<ReplayFieldKey, FieldDefinition> = {
     desc: t('Error instance'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
+    allowWildcard: false,
   },
-  [ReplayFieldKey.OS_NAME]: {
-    desc: t('Name of the Operating System'),
+  [ReplayFieldKey.IS_ARCHIVED]: {
+    desc: t('Whether the replay has been archived'),
     kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
+    valueType: FieldValueType.BOOLEAN,
   },
-  [ReplayFieldKey.OS_VERSION]: {
-    desc: t('Version number of the Operating System'),
+  [ReplayFieldKey.REPLAY_TYPE]: {
+    desc: t('The replay recording mode - "session" or "buffer"'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
   },
   [ReplayFieldKey.SEEN_BY_ME]: {
-    desc: t('Whether you have seen this replay before (true/false)'),
+    desc: t(
+      'Whether you have seen this replay before. Alias of viewed_by_me. (true/false)'
+    ),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.BOOLEAN,
   },
+  [ReplayFieldKey.SCREEN]: {
+    desc: t('A screen visited within the replay. Alias of url.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [ReplayFieldKey.SCREENS]: {
+    desc: t('List of screens that were visited within the replay. Alias of urls.'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
   [ReplayFieldKey.URL]: {
+    // Replay URL is the visited page, not the deprecated alias of url.full.
     desc: t('A url visited within the replay'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
+    deprecated: false,
   },
   [ReplayFieldKey.URLS]: {
     desc: t('List of urls that were visited within the replay'),
@@ -2215,7 +3088,7 @@ const REPLAY_FIELD_DEFINITIONS: Record<ReplayFieldKey, FieldDefinition> = {
     valueType: FieldValueType.STRING,
   },
   [ReplayFieldKey.VIEWED_BY_ME]: {
-    desc: t('Whether you have seen this replay before (true/false)'),
+    desc: t('Whether you have seen this replay before. Alias of seen_by_me (true/false)'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.BOOLEAN,
   },
@@ -2235,6 +3108,12 @@ export const REPLAY_CLICK_FIELDS = [
   ReplayClickFieldKey.CLICK_TITLE,
   ReplayClickFieldKey.CLICK_TESTID,
   ReplayClickFieldKey.CLICK_COMPONENT_NAME,
+];
+
+export const REPLAY_TAP_FIELDS = [
+  ReplayTapFieldKey.TAP_MESSAGE,
+  ReplayTapFieldKey.TAP_VIEW_ID,
+  ReplayTapFieldKey.TAP_VIEW_CLASS,
 ];
 
 // This is separated out from REPLAY_FIELD_DEFINITIONS so that it is feature-flaggable
@@ -2270,6 +3149,7 @@ const REPLAY_CLICK_FIELD_DEFINITIONS: Record<ReplayClickFieldKey, FieldDefinitio
     ),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
+    allowWildcard: false,
   },
   [ReplayClickFieldKey.DEAD_SELECTOR]: {
     desc: t(
@@ -2277,6 +3157,7 @@ const REPLAY_CLICK_FIELD_DEFINITIONS: Record<ReplayClickFieldKey, FieldDefinitio
     ),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
+    allowWildcard: false,
   },
   [ReplayClickFieldKey.RAGE_SELECTOR]: {
     desc: t(
@@ -2284,6 +3165,7 @@ const REPLAY_CLICK_FIELD_DEFINITIONS: Record<ReplayClickFieldKey, FieldDefinitio
     ),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
+    allowWildcard: false,
   },
   [ReplayClickFieldKey.CLICK_TAG]: {
     desc: t('`tag` of an element that was clicked'),
@@ -2312,45 +3194,62 @@ const REPLAY_CLICK_FIELD_DEFINITIONS: Record<ReplayClickFieldKey, FieldDefinitio
   },
 };
 
+const REPLAY_TAP_FIELD_DEFINITIONS: Record<ReplayTapFieldKey, FieldDefinition> = {
+  [ReplayTapFieldKey.TAP_MESSAGE]: {
+    desc: t('`Message` of an element that was tapped'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [ReplayTapFieldKey.TAP_VIEW_CLASS]: {
+    desc: t('`View Class` of an element that was tapped'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+  [ReplayTapFieldKey.TAP_VIEW_ID]: {
+    desc: t('`View ID` of an element that was tapped'),
+    kind: FieldKind.FIELD,
+    valueType: FieldValueType.STRING,
+  },
+};
+
 export enum FeedbackFieldKey {
+  AI_CATEGORIZATION_LABELS = 'ai_categorization.labels',
   BROWSER_NAME = 'browser.name',
-  BROWSER_VERSION = 'browser.version',
-  EMAIL = 'contact_email',
   LOCALE_LANG = 'locale.lang',
   LOCALE_TIMEZONE = 'locale.timezone',
   MESSAGE = 'message',
-  NAME = 'name',
   OS_NAME = 'os.name',
   OS_VERSION = 'os.version',
   URL = 'url',
 }
 
 export const FEEDBACK_FIELDS = [
+  FeedbackFieldKey.AI_CATEGORIZATION_LABELS,
   FieldKey.ASSIGNED,
   FeedbackFieldKey.BROWSER_NAME,
-  FeedbackFieldKey.BROWSER_VERSION,
   FieldKey.DEVICE_BRAND,
   FieldKey.DEVICE_FAMILY,
-  FieldKey.DEVICE_MODEL_ID,
   FieldKey.DEVICE_NAME,
   FieldKey.DIST,
-  FeedbackFieldKey.EMAIL,
   FieldKey.ENVIRONMENT,
+  FieldKey.GEO_CITY,
+  FieldKey.GEO_COUNTRY_CODE,
+  FieldKey.GEO_REGION,
+  FieldKey.GEO_SUBDIVISION,
+  FieldKey.HAS,
   FieldKey.ID,
   FieldKey.IS,
   FieldKey.LEVEL,
   FeedbackFieldKey.LOCALE_LANG,
   FeedbackFieldKey.LOCALE_TIMEZONE,
   FeedbackFieldKey.MESSAGE,
-  FeedbackFieldKey.NAME,
   FeedbackFieldKey.OS_NAME,
   FeedbackFieldKey.OS_VERSION,
-  FieldKey.PLATFORM,
+  FieldKey.PLATFORM_NAME,
   FieldKey.SDK_NAME,
   FieldKey.SDK_VERSION,
   FieldKey.TIMESTAMP,
   FieldKey.TRACE,
-  FieldKey.TRANSACTION,
   FeedbackFieldKey.URL,
   FieldKey.USER_EMAIL,
   FieldKey.USER_ID,
@@ -2358,21 +3257,13 @@ export const FEEDBACK_FIELDS = [
   FieldKey.USER_USERNAME,
 ];
 
-const FEEDBACK_FIELD_DEFINITIONS: Record<FeedbackFieldKey, FieldDefinition> = {
-  [FeedbackFieldKey.BROWSER_NAME]: {
-    desc: t('Name of the browser'),
-    kind: FieldKind.FIELD,
+const FEEDBACK_FIELD_DEFINITIONS: Record<string, FieldDefinition> = {
+  ...pickAttributeSearchFieldDefinitions(Object.values(FeedbackFieldKey)),
+  [FeedbackFieldKey.AI_CATEGORIZATION_LABELS]: {
+    desc: t('AI-generated labels for categorizing feedback'),
+    kind: FieldKind.TAG,
     valueType: FieldValueType.STRING,
-  },
-  [FeedbackFieldKey.BROWSER_VERSION]: {
-    desc: t('Version number of the browser'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FeedbackFieldKey.EMAIL]: {
-    desc: t('Contact email of the user writing the feedback'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
+    allowWildcard: true,
   },
   [FeedbackFieldKey.LOCALE_LANG]: {
     desc: t('Language preference of the user'),
@@ -2385,105 +3276,301 @@ const FEEDBACK_FIELD_DEFINITIONS: Record<FeedbackFieldKey, FieldDefinition> = {
     valueType: FieldValueType.STRING,
   },
   [FeedbackFieldKey.MESSAGE]: {
-    desc: t('Message written by the user providing feedback'),
+    desc: t(
+      'Message written by the user providing feedback. Search is case insensitive and supports substrings.'
+    ),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
-  },
-  [FeedbackFieldKey.NAME]: {
-    desc: t('Name of the user writing feedback'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FeedbackFieldKey.OS_NAME]: {
-    desc: t('Name of the operating system'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
-  },
-  [FeedbackFieldKey.OS_VERSION]: {
-    desc: t('Version number of the operating system'),
-    kind: FieldKind.FIELD,
-    valueType: FieldValueType.STRING,
+    allowWildcard: true,
   },
   [FeedbackFieldKey.URL]: {
+    // Feedback URL is the page that triggered the feedback, not url.full.
     desc: t('URL of the page that the feedback is triggered on'),
     kind: FieldKind.FIELD,
     valueType: FieldValueType.STRING,
+    deprecated: false,
   },
 };
 
-export const getFieldDefinition = (
+function _getFieldFromMappings(
+  type:
+    | 'event'
+    | 'replay'
+    | 'replay_click'
+    | 'feedback'
+    | 'preprod'
+    | 'span'
+    | 'log'
+    | 'uptime'
+    | 'tracemetric' = 'event',
   key: string,
-  type: 'event' | 'replay' | 'replay_click' | 'feedback' | 'span' = 'event',
   kind?: FieldKind
-): FieldDefinition | null => {
+): FieldDefinition | undefined | null {
   switch (type) {
     case 'replay':
-      if (key in REPLAY_FIELD_DEFINITIONS) {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+      if (Object.hasOwn(REPLAY_FIELD_DEFINITIONS, key)) {
         return REPLAY_FIELD_DEFINITIONS[key];
       }
-      if (key in REPLAY_CLICK_FIELD_DEFINITIONS) {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-        return REPLAY_CLICK_FIELD_DEFINITIONS[key];
+      if (Object.hasOwn(REPLAY_CLICK_FIELD_DEFINITIONS, key)) {
+        return REPLAY_CLICK_FIELD_DEFINITIONS[
+          key as keyof typeof REPLAY_CLICK_FIELD_DEFINITIONS
+        ];
+      }
+      if (Object.hasOwn(REPLAY_TAP_FIELD_DEFINITIONS, key)) {
+        return REPLAY_TAP_FIELD_DEFINITIONS[
+          key as keyof typeof REPLAY_TAP_FIELD_DEFINITIONS
+        ];
       }
       if (REPLAY_FIELDS.includes(key as FieldKey)) {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-        return EVENT_FIELD_DEFINITIONS[key];
+        if (Object.hasOwn(EVENT_FIELD_DEFINITIONS, key)) {
+          return EVENT_FIELD_DEFINITIONS[key as FieldKey];
+        }
       }
       return null;
     case 'feedback':
-      if (key in FEEDBACK_FIELD_DEFINITIONS) {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+      if (Object.hasOwn(FEEDBACK_FIELD_DEFINITIONS, key)) {
         return FEEDBACK_FIELD_DEFINITIONS[key];
       }
       if (FEEDBACK_FIELDS.includes(key as FieldKey)) {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-        return EVENT_FIELD_DEFINITIONS[key];
+        if (Object.hasOwn(EVENT_FIELD_DEFINITIONS, key)) {
+          return EVENT_FIELD_DEFINITIONS[key as FieldKey];
+        }
       }
       return null;
-    case 'span':
-      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-      if (SPAN_FIELD_DEFINITIONS[key]) {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+    case 'preprod':
+      if (Object.hasOwn(PREPROD_FIELD_DEFINITIONS, key)) {
+        return PREPROD_FIELD_DEFINITIONS[key];
+      }
+      if (Object.hasOwn(SPAN_FIELD_DEFINITIONS, key)) {
         return SPAN_FIELD_DEFINITIONS[key];
+      }
+
+      if (kind === FieldKind.MEASUREMENT) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.NUMBER};
+      }
+
+      if (kind === FieldKind.TAG) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.STRING};
+      }
+
+      if (kind === FieldKind.BOOLEAN) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.BOOLEAN};
+      }
+
+      if (kind === FieldKind.ARRAY) {
+        return {kind: FieldKind.ARRAY, valueType: FieldValueType.STRING};
+      }
+
+      return null;
+
+    case 'span':
+      if (Object.hasOwn(SPAN_FIELD_DEFINITIONS, key)) {
+        return SPAN_FIELD_DEFINITIONS[key] ?? null;
       }
 
       // In EAP we have numeric tags that can be passed as parameters to
       // aggregate functions. We assign value type based on kind, so that we can filter
       // on them when suggesting function parameters.
       if (kind === FieldKind.MEASUREMENT) {
-        return {
-          kind: FieldKind.FIELD,
-          valueType: FieldValueType.NUMBER,
-        };
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.NUMBER};
       }
 
       if (kind === FieldKind.TAG) {
-        return {
-          kind: FieldKind.FIELD,
-          valueType: FieldValueType.STRING,
-        };
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.STRING};
+      }
+
+      if (kind === FieldKind.BOOLEAN) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.BOOLEAN};
+      }
+
+      if (kind === FieldKind.ARRAY) {
+        return {kind: FieldKind.ARRAY, valueType: FieldValueType.STRING};
       }
 
       return null;
+
+    case 'log':
+      if (Object.hasOwn(LOG_FIELD_DEFINITIONS, key)) {
+        return LOG_FIELD_DEFINITIONS[key];
+      }
+
+      // In EAP we have numeric tags that can be passed as parameters to
+      // aggregate functions. We assign value type based on kind, so that we can filter
+      // on them when suggesting function parameters.
+      if (kind === FieldKind.MEASUREMENT) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.NUMBER};
+      }
+
+      if (kind === FieldKind.TAG) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.STRING};
+      }
+
+      if (kind === FieldKind.BOOLEAN) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.BOOLEAN};
+      }
+
+      if (kind === FieldKind.ARRAY) {
+        return {kind: FieldKind.ARRAY, valueType: FieldValueType.STRING};
+      }
+
+      return null;
+
+    case 'tracemetric':
+      if (Object.hasOwn(TRACEMETRIC_FIELD_DEFINITIONS, key)) {
+        return TRACEMETRIC_FIELD_DEFINITIONS[key];
+      }
+
+      // In EAP we have numeric tags that can be passed as parameters to
+      // aggregate functions. We assign value type based on kind, so that we can filter
+      // on them when suggesting function parameters.
+      if (kind === FieldKind.MEASUREMENT) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.NUMBER};
+      }
+
+      if (kind === FieldKind.TAG) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.STRING};
+      }
+
+      if (kind === FieldKind.BOOLEAN) {
+        return {kind: FieldKind.FIELD, valueType: FieldValueType.BOOLEAN};
+      }
+
+      if (kind === FieldKind.ARRAY) {
+        return {kind: FieldKind.ARRAY, valueType: FieldValueType.STRING};
+      }
+
+      return null;
+
     case 'event':
     default:
-      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-      return EVENT_FIELD_DEFINITIONS[key] ?? null;
+      if (Object.hasOwn(EVENT_FIELD_DEFINITIONS, key)) {
+        return EVENT_FIELD_DEFINITIONS[key];
+      }
+      return null;
   }
+}
+
+export type GetFieldDefinitionType =
+  | 'event'
+  | 'replay'
+  | 'replay_click'
+  | 'feedback'
+  | 'preprod'
+  | 'span'
+  | 'log'
+  | 'uptime'
+  | 'tracemetric';
+
+const TYPED_TAG_KEY_RE = /tags\[(\S*),(\S*)\]/;
+
+export function isTypedTagKey(key: string): boolean {
+  return TYPED_TAG_KEY_RE.test(key);
+}
+
+/**
+ * Returns the `@sentry/conventions` definition matching both the name and type of a
+ * `tags[<name>,<type>]` key, or null if there is none.
+ */
+function getTypedTagKeyConventionDefinition(key: string): FieldDefinition | null {
+  const [, name, keyType] = key.match(TYPED_TAG_KEY_RE) ?? [];
+  if (!name || !Object.hasOwn(ATTRIBUTE_SEARCH_FIELD_DEFINITIONS, name)) {
+    return null;
+  }
+
+  const convention = ATTRIBUTE_SEARCH_FIELD_DEFINITIONS[name]!;
+  const {valueType} = convention;
+  // The backend stores every numeric convention (duration, size, ...) as `number`.
+  const storedType =
+    valueType === FieldValueType.STRING ||
+    valueType === FieldValueType.BOOLEAN ||
+    valueType === FieldValueType.ARRAY
+      ? valueType
+      : FieldValueType.NUMBER;
+  if (storedType !== keyType) {
+    return null;
+  }
+
+  return {...convention, valueType: storedType};
+}
+
+function getMappedFieldDefinition(
+  key: string,
+  type: GetFieldDefinitionType,
+  kind?: FieldKind
+): FieldDefinition | null {
+  const definition = _getFieldFromMappings(type, key, kind);
+  if (definition) {
+    return mergeAttributeSearchMetadata(key, definition, {
+      keepLocalDescription:
+        type === 'event' ||
+        type === 'replay' ||
+        type === 'feedback' ||
+        (type === 'tracemetric' && key === TraceMetricKnownFieldKey.ID),
+    });
+  }
+
+  if (type === 'span' || type === 'log' || type === 'tracemetric') {
+    return Object.hasOwn(ATTRIBUTE_SEARCH_FIELD_DEFINITIONS, key)
+      ? (ATTRIBUTE_SEARCH_FIELD_DEFINITIONS[key] ?? null)
+      : null;
+  }
+
+  return null;
+}
+
+export const getFieldDefinition = (
+  key: string,
+  type: GetFieldDefinitionType = 'event',
+  kind?: FieldKind
+): FieldDefinition | null => {
+  const definition = getMappedFieldDefinition(key, type, kind);
+  const isTraceItem = type === 'span' || type === 'log' || type === 'tracemetric';
+  if (definition?.desc || !isTraceItem) {
+    return definition;
+  }
+
+  return getTypedTagKeyConventionDefinition(key) ?? definition;
 };
 
-export function makeTagCollection(fieldKeys: FieldKey[]): TagCollection {
-  return Object.fromEntries(
-    fieldKeys.map(fieldKey => [
-      fieldKey,
-      {
-        key: fieldKey,
-        name: fieldKey,
-        kind: getFieldDefinition(fieldKey)?.kind,
-      },
-    ])
-  );
+/**
+ * Span field definitions for the Explore equation builder. `_if` combinators use the
+ * EAP filter-first signature (`avg_if(\`span.op:db\`,span.duration)`), including
+ * `count_if`.
+ *
+ * Existing Discover-style calls (`avg_if(span.duration,span.op,equals,db)`) keep the
+ * Discover definition so editing them does not reinterpret the first column as a filter.
+ * EAP-only `_if`s without a Discover definition keep the filter-first signature.
+ */
+export function getExploreEquationFieldDefinition(
+  key: string,
+  kind?: FieldKind,
+  attributeTexts?: readonly string[]
+): FieldDefinition | null {
+  const conditionalDefinition = SPAN_CONDITIONAL_AGGREGATION_FIELDS[key];
+  if (conditionalDefinition) {
+    if (usesDiscoverStyleConditionalAggregateArgs(attributeTexts)) {
+      // Only Discover-defined `_if`s (`avg_if`/`count_if`) should stay on the Discover
+      // arity. EAP-only combinators (`sum_if`, …) have no Discover definition — keep
+      // the filter-first signature even when the first arg is not backtick-wrapped yet.
+      return getFieldDefinition(key, 'span', kind) ?? conditionalDefinition;
+    }
+    return conditionalDefinition;
+  }
+  return getFieldDefinition(key, 'span', kind);
+}
+
+/**
+ * Discover `_if` aggregates put a column first. EAP filter-first forms wrap the first
+ * argument in backticks (`\`span.op:db\`` or empty `` ` ` ``).
+ */
+function usesDiscoverStyleConditionalAggregateArgs(
+  attributeTexts: readonly string[] | undefined
+): boolean {
+  if (!attributeTexts?.length) {
+    return false;
+  }
+  const first = attributeTexts[0]!.trim();
+  return !(first.startsWith('`') && first.endsWith('`'));
 }
 
 export function isDeviceClass(key: any): boolean {
@@ -2491,3 +3578,40 @@ export function isDeviceClass(key: any): boolean {
 }
 
 export const DEVICE_CLASS_TAG_VALUES = ['high', 'medium', 'low'];
+
+export function classifyTagKey(key: string): FieldKind {
+  const result = key.match(TYPED_TAG_KEY_RE);
+
+  if (result?.[2] === 'number') {
+    return FieldKind.MEASUREMENT;
+  }
+
+  if (result?.[2] === 'boolean') {
+    return FieldKind.BOOLEAN;
+  }
+
+  return FieldKind.TAG;
+}
+
+/**
+ * The trace item attribute type a {@link FieldKind} corresponds to. Inverse of
+ * `fieldKindFromFieldType`.
+ */
+export function attributeTypeFromKind(
+  kind: FieldKind | undefined
+): 'string' | 'number' | 'boolean' {
+  if (kind === FieldKind.MEASUREMENT) {
+    return 'number';
+  }
+
+  if (kind === FieldKind.BOOLEAN) {
+    return 'boolean';
+  }
+
+  return 'string';
+}
+
+export function prettifyTagKey(key: string): string {
+  const result = key.match(TYPED_TAG_KEY_RE);
+  return result?.[1] ?? key;
+}

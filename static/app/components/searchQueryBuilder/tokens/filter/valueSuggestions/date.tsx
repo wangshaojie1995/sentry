@@ -1,14 +1,14 @@
 import styled from '@emotion/styled';
+import {IconArrow} from '@sentry/icons/arrow';
 
-import type {SuggestionSection} from 'sentry/components/searchQueryBuilder/tokens/filter/valueSuggestions/types';
 import {
   TermOperator,
   Token,
   type TokenResult,
 } from 'sentry/components/searchSyntax/parser';
-import {IconArrow} from 'sentry/icons';
 import {t, tn} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+
+import type {SuggestionSection} from './types';
 
 const RELATIVE_DATE_INPUT_REGEX = /^(\d+)\s*([mhdw]?)/;
 const RELATIVE_DATE_UNITS = ['m', 'h', 'd', 'w'] as const;
@@ -118,10 +118,10 @@ export function getRelativeDateSuggestions(
 
 const AbsoluteDateOption = styled('div')`
   display: flex;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   align-items: center;
 
   svg {
-    color: ${p => p.theme.gray300};
+    color: ${p => p.theme.tokens.content.secondary};
   }
 `;

@@ -1,91 +1,173 @@
-import {lazy, Suspense, useCallback, useEffect, useRef} from 'react';
-import {ThemeProvider} from '@emotion/react';
+import {lazy, Suspense, useCallback, useEffect} from 'react';
+import {Outlet} from 'react-router';
 import styled from '@emotion/styled';
+import {useStore} from 'zustand';
+
+import {GlobalModal} from '@sentry/scraps/modal';
 
 import {
   displayDeployPreviewAlert,
   displayExperimentalSpaAlert,
 } from 'sentry/actionCreators/developmentAlerts';
 import {fetchGuides} from 'sentry/actionCreators/guides';
-import {openCommandPalette} from 'sentry/actionCreators/modal';
 import {fetchOrganizations} from 'sentry/actionCreators/organizations';
-import {initApiClientErrorHandling} from 'sentry/api';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import {GlobalDrawer} from 'sentry/components/globalDrawer';
-import GlobalModal from 'sentry/components/globalModal';
-import Hook from 'sentry/components/hook';
-import Indicators from 'sentry/components/indicators';
-import {DEPLOY_PREVIEW_CONFIG, EXPERIMENTAL_SPA} from 'sentry/constants';
-import AlertStore from 'sentry/stores/alertStore';
-import ConfigStore from 'sentry/stores/configStore';
-import GuideStore from 'sentry/stores/guideStore';
-import HookStore from 'sentry/stores/hookStore';
-import OrganizationsStore from 'sentry/stores/organizationsStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import {isDemoModeEnabled} from 'sentry/utils/demoMode';
-import isValidOrgSlug from 'sentry/utils/isValidOrgSlug';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {Override} from 'sentry/components/override';
+import {getOverride} from 'sentry/overrideRegistry';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {GuideStore} from 'sentry/stores/guideStore';
+import {OrganizationsStore} from 'sentry/stores/organizationsStore';
+import type {Config} from 'sentry/types/system';
+import {isValidOrgSlug} from 'sentry/utils/isValidOrgSlug';
 import {onRenderCallback, Profiler} from 'sentry/utils/performanceForSentry';
-import useApi from 'sentry/utils/useApi';
-import {useColorscheme} from 'sentry/utils/useColorscheme';
-import {GlobalFeedbackForm} from 'sentry/utils/useFeedbackForm';
-import {useHotkeys} from 'sentry/utils/useHotkeys';
+import {shouldPreloadData} from 'sentry/utils/shouldPreloadData';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
+import {useApi} from 'sentry/utils/useApi';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
 import {useUser} from 'sentry/utils/useUser';
-import type {InstallWizardProps} from 'sentry/views/admin/installWizard';
-import {AsyncSDKIntegrationContextProvider} from 'sentry/views/app/asyncSDKIntegrationProvider';
-import LastKnownRouteContextProvider from 'sentry/views/lastKnownRouteContextProvider';
-import {OrganizationContextProvider} from 'sentry/views/organizationContext';
-import RouteAnalyticsContextProvider from 'sentry/views/routeAnalyticsContextProvider';
 
-import SystemAlerts from './systemAlerts';
+import {AppProviders} from './appProviders';
+import {useGlobalAlerts} from './globalAlerts';
 
-type Props = {
-  children: React.ReactNode;
-} & RouteComponentProps<{orgId?: string}, {}>;
-
-const InstallWizard = lazy(
-  () => import('sentry/views/admin/installWizard')
-  // TODO(TS): DeprecatedAsyncComponent prop types are doing something weird
-) as unknown as React.ComponentType<InstallWizardProps>;
+const InstallWizard = lazy(() => import('sentry/views/admin/installWizard'));
 const NewsletterConsent = lazy(() => import('sentry/views/newsletterConsent'));
 const BeaconConsent = lazy(() => import('sentry/views/beaconConsent'));
 
 /**
- * App is the root level container for all uathenticated routes.
+ * Runs the App's startup alert effects (deploy preview / SPA banners, server
+ * health checks, forwarded Django messages). Lives inside AppProviders so it
+ * can consume the GlobalAlertProvider context.
  */
-function App({children, params}: Props) {
-  useColorscheme();
+function AppAlerts() {
+  const {addAlert} = useGlobalAlerts();
+  const api = useApi();
+  const config = useStore(ConfigStore);
+  const preloadData = shouldPreloadData(config);
 
+  useEffect(() => {
+    displayDeployPreviewAlert(addAlert);
+    displayExperimentalSpaAlert(addAlert);
+  }, [addAlert]);
+
+  useEffect(() => {
+    if (!preloadData || !config.isSelfHosted) {
+      return;
+    }
+    api
+      .requestPromise('/internal/health/')
+      .then(data => {
+        data?.problems?.forEach?.((problem: any) => {
+          const {id, message, url} = problem;
+          const variant = problem.severity === 'critical' ? 'danger' : 'warning';
+          addAlert({id, message, variant, url, opaque: true});
+        });
+      })
+      .catch(() => {
+        // TODO: do something?
+      });
+  }, [api, config.isSelfHosted, preloadData, addAlert]);
+
+  useEffect(() => {
+    if (!preloadData) {
+      return;
+    }
+    // Show system-level alerts that were forwarded by the initial client config request
+    config.messages.forEach(msg =>
+      addAlert({
+        message: msg.message,
+        variant:
+          // These are django message level tags that need to be mapped to our alert variant types.
+          // See client config in ./src/sentry/web/client_config.py
+          msg.level === 'error' ? 'danger' : msg.level === 'debug' ? 'muted' : msg.level,
+        neverExpire: true,
+      })
+    );
+  }, [config.messages, preloadData, addAlert]);
+
+  return null;
+}
+
+type AppBodyProps = {
+  beaconConsentPrompt: boolean | undefined;
+  clearNewsletterConsent: () => void;
+  clearUpgrade: () => void;
+  displayInstallWizard: boolean | undefined;
+  isOrgSlugValid: boolean;
+  newsletterConsentPrompt: boolean | undefined;
+  organizationSlug: string | undefined;
+  partnershipAgreementPrompt: Config['partnershipAgreementPrompt'];
+};
+
+function AppBody({
+  beaconConsentPrompt,
+  clearNewsletterConsent,
+  clearUpgrade,
+  displayInstallWizard,
+  isOrgSlugValid,
+  newsletterConsentPrompt,
+  organizationSlug,
+  partnershipAgreementPrompt,
+}: AppBodyProps) {
+  if (displayInstallWizard) {
+    return (
+      <Suspense fallback={null}>
+        <InstallWizard onConfigured={clearUpgrade} />
+      </Suspense>
+    );
+  }
+
+  if (beaconConsentPrompt) {
+    return (
+      <Suspense fallback={null}>
+        <BeaconConsent
+          onSubmitSuccess={() => {
+            ConfigStore.set('shouldShowBeaconConsentPrompt', false);
+          }}
+        />
+      </Suspense>
+    );
+  }
+
+  if (partnershipAgreementPrompt) {
+    return (
+      <Suspense fallback={null}>
+        <Override
+          name="component:partnership-agreement"
+          partnerDisplayName={partnershipAgreementPrompt.partnerDisplayName}
+          agreements={partnershipAgreementPrompt.agreements}
+          onSubmitSuccess={() => {
+            ConfigStore.set('partnershipAgreementPrompt', null);
+          }}
+          organizationSlug={organizationSlug}
+        />
+      </Suspense>
+    );
+  }
+
+  if (newsletterConsentPrompt) {
+    return (
+      <Suspense fallback={null}>
+        <NewsletterConsent onSubmitSuccess={clearNewsletterConsent} />
+      </Suspense>
+    );
+  }
+
+  if (!isOrgSlugValid) {
+    return null;
+  }
+
+  return <Outlet />;
+}
+
+/**
+ * App is the root level container for all authenticated routes.
+ */
+export function App() {
   const api = useApi();
   const user = useUser();
-  const config = useLegacyStore(ConfigStore);
-
-  // Command palette global-shortcut
-  useHotkeys(
-    [
-      {
-        match: ['command+shift+p', 'command+k', 'ctrl+shift+p', 'ctrl+k'],
-        includeInputs: true,
-        callback: () => openCommandPalette(),
-      },
-    ],
-    []
-  );
-
-  // Theme toggle global shortcut
-  useHotkeys(
-    [
-      {
-        match: ['command+shift+l', 'ctrl+shift+l'],
-        includeInputs: true,
-        callback: () =>
-          ConfigStore.set('theme', config.theme === 'light' ? 'dark' : 'light'),
-      },
-    ],
-    [config.theme]
-  );
+  const config = useStore(ConfigStore);
+  const preloadData = shouldPreloadData(config);
 
   /**
    * Loads the users organization list into the OrganizationsStore
@@ -99,32 +181,8 @@ function App({children, params}: Props) {
     }
   }, [api]);
 
-  /**
-   * Creates Alerts for any internal health problems
-   */
-  const checkInternalHealth = useCallback(async () => {
-    // For saas deployments we have more robust ways of checking application health.
-    if (!config.isSelfHosted) {
-      return;
-    }
-    let data: any = null;
-
-    try {
-      data = await api.requestPromise('/internal/health/');
-    } catch {
-      // TODO: do something?
-    }
-
-    data?.problems?.forEach?.((problem: any) => {
-      const {id, message, url} = problem;
-      const type = problem.severity === 'critical' ? 'error' : 'warning';
-
-      AlertStore.addAlert({id, message, type, url, opaque: true});
-    });
-  }, [api, config.isSelfHosted]);
-
   const {sentryUrl} = ConfigStore.get('links');
-  const {orgId} = params;
+  const {orgId} = useParams<{orgId?: string}>();
   const isOrgSlugValid = orgId ? isValidOrgSlug(orgId) : true;
 
   useEffect(() => {
@@ -133,57 +191,35 @@ function App({children, params}: Props) {
     }
 
     if (!isOrgSlugValid) {
-      window.location.replace(sentryUrl);
+      testableWindowLocation.replace(sentryUrl);
       return;
     }
   }, [orgId, sentryUrl, isOrgSlugValid]);
 
   // Update guide store on location change
   const location = useLocation();
+  // oxlint-disable-next-line react/exhaustive-effect-dependencies
   useEffect(() => GuideStore.onURLChange(), [location]);
 
   useEffect(() => {
     // Skip loading organization-related data before the user is logged in,
     // because it triggers a 401 error in the UI.
-    if (!config.shouldPreloadData) {
-      return undefined;
+    if (!preloadData) {
+      return;
     }
 
     loadOrganizations();
-    checkInternalHealth();
-
-    // Show system-level alerts
-    config.messages.forEach(msg =>
-      AlertStore.addAlert({message: msg.message, type: msg.level, neverExpire: true})
-    );
-
-    // The app is running in deploy preview mode
-    if (DEPLOY_PREVIEW_CONFIG) {
-      displayDeployPreviewAlert();
-    }
-
-    // The app is running in local SPA mode
-    if (!DEPLOY_PREVIEW_CONFIG && EXPERIMENTAL_SPA) {
-      displayExperimentalSpaAlert();
-    }
 
     // Set the user for analytics
     if (user) {
-      HookStore.get('analytics:init-user').map(cb => cb(user));
+      getOverride('analytics:init-user')?.(user);
     }
 
-    initApiClientErrorHandling();
     fetchGuides();
 
-    // When the app is unloaded clear the organizationst list
+    // When the app is unloaded clear the organizations list
     return () => OrganizationsStore.load([]);
-  }, [
-    loadOrganizations,
-    checkInternalHealth,
-    config.messages,
-    user,
-    config.shouldPreloadData,
-  ]);
+  }, [loadOrganizations, user, preloadData]);
 
   function clearUpgrade() {
     ConfigStore.set('needsUpgrade', false);
@@ -194,10 +230,6 @@ function App({children, params}: Props) {
     ConfigStore.set('user', {...user, flags});
   }
 
-  function clearBeaconConsentPrompt() {
-    ConfigStore.set('shouldShowBeaconConsentPrompt', false);
-  }
-
   const displayInstallWizard =
     user?.isSuperuser && config.needsUpgrade && config.isSelfHosted;
   const newsletterConsentPrompt = user?.flags?.newsletter_consent_prompt;
@@ -205,116 +237,35 @@ function App({children, params}: Props) {
   const beaconConsentPrompt =
     user?.isSuperuser && config.isSelfHosted && config.shouldShowBeaconConsentPrompt;
 
-  function renderBody() {
-    if (displayInstallWizard) {
-      return (
-        <Suspense fallback={null}>
-          <InstallWizard onConfigured={clearUpgrade} />
-        </Suspense>
-      );
-    }
-
-    if (beaconConsentPrompt) {
-      return (
-        <Suspense fallback={null}>
-          <BeaconConsent onSubmitSuccess={clearBeaconConsentPrompt} />
-        </Suspense>
-      );
-    }
-
-    if (partnershipAgreementPrompt) {
-      return (
-        <Suspense fallback={null}>
-          <Hook
-            name="component:partnership-agreement"
-            partnerDisplayName={partnershipAgreementPrompt.partnerDisplayName}
-            agreements={partnershipAgreementPrompt.agreements}
-            onSubmitSuccess={() => ConfigStore.set('partnershipAgreementPrompt', null)}
-            organizationSlug={config.customerDomain?.subdomain}
-          />
-        </Suspense>
-      );
-    }
-
-    if (newsletterConsentPrompt) {
-      return (
-        <Suspense fallback={null}>
-          <NewsletterConsent onSubmitSuccess={clearNewsletterConsent} />
-        </Suspense>
-      );
-    }
-
-    if (!isOrgSlugValid) {
-      return null;
-    }
-
-    return children;
-  }
-
-  const renderOrganizationContextProvider = useCallback(
-    (content: React.ReactNode) => {
-      // Skip loading organization-related data before the user is logged in,
-      // because it triggers a 401 error in the UI.
-      if (!config.shouldPreloadData) {
-        return content;
-      }
-      return <OrganizationContextProvider>{content}</OrganizationContextProvider>;
-    },
-    [config.shouldPreloadData]
-  );
-
-  // Used to restore focus to the container after closing the modal
-  const mainContainerRef = useRef<HTMLDivElement>(null);
-  const handleModalClose = useCallback(() => mainContainerRef.current?.focus?.(), []);
-
   return (
     <Profiler id="App" onRender={onRenderCallback}>
-      <LastKnownRouteContextProvider>
-        <RouteAnalyticsContextProvider>
-          {renderOrganizationContextProvider(
-            <ChonkThemeProvider>
-              <AsyncSDKIntegrationContextProvider>
-                <GlobalFeedbackForm>
-                  <GlobalDrawer>
-                    <MainContainer tabIndex={-1} ref={mainContainerRef}>
-                      <GlobalModal onClose={handleModalClose} />
-                      <SystemAlerts className="messages-container" />
-                      <Indicators className="indicators-container" />
-                      <ErrorBoundary>{renderBody()}</ErrorBoundary>
-                    </MainContainer>
-                  </GlobalDrawer>
-                </GlobalFeedbackForm>
-              </AsyncSDKIntegrationContextProvider>
-            </ChonkThemeProvider>
-          )}
-        </RouteAnalyticsContextProvider>
-      </LastKnownRouteContextProvider>
+      <AppProviders preloadData={preloadData}>
+        <MainContainer tabIndex={-1}>
+          <Override name="component:feedback-init" />
+          <AppAlerts />
+          <GlobalModal />
+          <Override name="component:replay-init" />
+          <ErrorBoundary>
+            <AppBody
+              beaconConsentPrompt={beaconConsentPrompt}
+              clearUpgrade={clearUpgrade}
+              clearNewsletterConsent={clearNewsletterConsent}
+              displayInstallWizard={displayInstallWizard}
+              isOrgSlugValid={isOrgSlugValid}
+              newsletterConsentPrompt={newsletterConsentPrompt}
+              organizationSlug={config.customerDomain?.subdomain}
+              partnershipAgreementPrompt={partnershipAgreementPrompt}
+            />
+          </ErrorBoundary>
+        </MainContainer>
+      </AppProviders>
     </Profiler>
   );
 }
-
-/**
- * Temporary functionality for new UI2 theme rollout
- */
-
-const chonkTheme = {isChonk: true};
-
-function ChonkThemeProvider({children}: {children: React.ReactNode}) {
-  const organization = useOrganization({allowNull: true});
-
-  return organization?.features.includes('chonk-ui') ? (
-    <ThemeProvider theme={chonkTheme}>{children}</ThemeProvider>
-  ) : (
-    children
-  );
-}
-
-export default App;
 
 const MainContainer = styled('div')`
   display: flex;
   flex-direction: column;
   min-height: 100vh;
   outline: none;
-  padding-top: ${p => (isDemoModeEnabled() ? p.theme.demo.headerSize : 0)};
 `;

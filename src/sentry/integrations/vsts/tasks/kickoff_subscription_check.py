@@ -1,25 +1,27 @@
 from datetime import timedelta
 from time import time
 
+from taskbroker_client.retry import Retry
+
 from sentry.constants import ObjectStatus
 from sentry.integrations.models.organization_integration import OrganizationIntegration
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.silo.base import SiloMode
-from sentry.tasks.base import instrumented_task, retry
+from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import integrations_control_tasks
 
 
 @instrumented_task(
     name="sentry.integrations.vsts.tasks.kickoff_vsts_subscription_check",
-    queue="integrations.control",
-    default_retry_delay=60 * 5,
-    max_retries=5,
+    namespace=integrations_control_tasks,
+    retry=Retry(times=5, delay=60 * 5, on=(Exception,)),
     silo_mode=SiloMode.CONTROL,
 )
-@retry()
 def kickoff_vsts_subscription_check() -> None:
     from sentry.integrations.vsts.tasks import vsts_subscription_check
 
     organization_integrations = OrganizationIntegration.objects.filter(
-        integration__provider="vsts",
+        integration__provider=IntegrationProviderSlug.AZURE_DEVOPS.value,
         integration__status=ObjectStatus.ACTIVE,
         status=ObjectStatus.ACTIVE,
     ).select_related("integration")

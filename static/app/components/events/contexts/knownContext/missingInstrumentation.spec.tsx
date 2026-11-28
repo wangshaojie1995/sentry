@@ -2,11 +2,12 @@ import {EventFixture} from 'sentry-fixture/event';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ContextCard from 'sentry/components/events/contexts/contextCard';
+import {ContextCard} from 'sentry/components/events/contexts/contextCard';
+
 import {
   getMissingInstrumentationContextData,
   type MissingInstrumentationContext,
-} from 'sentry/components/events/contexts/knownContext/missingInstrumentation';
+} from './missingInstrumentation';
 
 const MOCK_MISSING_INSTRUMENTATION_CONTEXT: MissingInstrumentationContext = {
   package: 'express',
@@ -17,53 +18,28 @@ const MOCK_MISSING_INSTRUMENTATION_CONTEXT: MissingInstrumentationContext = {
 };
 
 const MOCK_REDACTION = {
-  ['package']: {
+  package: {
     '': {
-      chunks: [
-        {
-          remark: 'x',
-          rule_id: 'project:0',
-          text: '',
-          type: 'redaction',
-        },
-      ],
+      chunks: [{remark: 'x', rule_id: 'project:0', text: '', type: 'redaction'}],
       len: 7,
       rem: [['project:0', 'x', 0, 0]],
     },
   },
 };
 
-describe('MissingInstrumentationContext', function () {
-  it('returns formatted data correctly', function () {
+describe('MissingInstrumentationContext', () => {
+  it('returns formatted data correctly', () => {
     expect(
       getMissingInstrumentationContextData({data: MOCK_MISSING_INSTRUMENTATION_CONTEXT})
     ).toEqual([
-      {
-        key: 'package',
-        subject: 'Package w/o Instrumentation',
-        value: 'express',
-      },
-      {
-        key: 'javascript.is_cjs',
-        subject: 'From CommonJS Module?',
-        value: true,
-      },
-      {
-        key: 'extra_data',
-        subject: 'extra_data',
-        value: 'something',
-        meta: undefined,
-      },
-      {
-        key: 'unknown_key',
-        subject: 'unknown_key',
-        value: 123,
-        meta: undefined,
-      },
+      {key: 'package', subject: 'Package w/o Instrumentation', value: 'express'},
+      {key: 'javascript.is_cjs', subject: 'From CommonJS Module?', value: true},
+      {key: 'extra_data', subject: 'extra_data', value: 'something', meta: undefined},
+      {key: 'unknown_key', subject: 'unknown_key', value: 123, meta: undefined},
     ]);
   });
 
-  it('renders with meta annotations correctly', function () {
+  it('renders with meta annotations correctly', () => {
     const event = EventFixture({
       _meta: {contexts: {missing_instrumentation: MOCK_REDACTION}},
     });
@@ -71,8 +47,8 @@ describe('MissingInstrumentationContext', function () {
     render(
       <ContextCard
         event={event}
-        type={'missing_instrumentation'}
-        alias={'missing_instrumentation'}
+        type="missing_instrumentation"
+        alias="missing_instrumentation"
         value={{...MOCK_MISSING_INSTRUMENTATION_CONTEXT, package: ''}}
       />
     );

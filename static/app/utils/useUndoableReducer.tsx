@@ -1,5 +1,7 @@
-import type {ReducerAction, ReducerState} from 'react';
+import type {ReducerState} from 'react';
 import {useMemo, useReducer} from 'react';
+
+import type {ReducerAction} from 'sentry/types/reducerAction';
 
 export type UndoableNode<S> = {
   current: S;
@@ -7,13 +9,9 @@ export type UndoableNode<S> = {
   previous: UndoableNode<S> | undefined;
 };
 
-type UndoAction = {
-  type: 'undo';
-};
+type UndoAction = {type: 'undo'};
 
-type RedoAction = {
-  type: 'redo';
-};
+type RedoAction = {type: 'redo'};
 
 export type UndoableReducerAction<A> = UndoAction | RedoAction | A;
 
@@ -71,10 +69,7 @@ export function makeUndoableReducer<R extends React.Reducer<any, any>>(
 type UndoableReducerState<R extends React.Reducer<ReducerState<R>, ReducerAction<R>>> = [
   ReducerState<R>,
   React.Dispatch<UndoableReducerAction<ReducerAction<R>>>,
-  {
-    nextState: ReducerState<R> | undefined;
-    previousState: ReducerState<R> | undefined;
-  },
+  {nextState: ReducerState<R> | undefined; previousState: ReducerState<R> | undefined},
 ];
 
 export function useUndoableReducer<
@@ -86,13 +81,14 @@ export function useUndoableReducer<
     next: undefined,
   });
 
-  const value: UndoableReducerState<R> = useMemo(() => {
+  return useMemo(() => {
     return [
       state.current,
       dispatch,
       {previousState: state.previous?.current, nextState: state.next?.current},
-    ];
+    ] as const;
+    // `state.current` is a reducer field rather than a ref, but React Compiler reads
+    // the `.current` access as one and cannot reconcile it with `state` here.
+    // oxlint-disable-next-line react/preserve-manual-memoization
   }, [state, dispatch]);
-
-  return value;
 }

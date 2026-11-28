@@ -6,24 +6,19 @@ from arroyo.types import Message
 from django.conf import settings
 from sentry_kafka_schemas.codecs import Codec
 from sentry_kafka_schemas.schema_types.ingest_metrics_v1 import IngestMetric
+from sentry_sdk import traces
+from sentry_sdk.scope import Scope
 
 from sentry.conf.types.kafka_definition import Topic, get_topic_codec
-from sentry.sentry_metrics.configuration import (
-    IndexerStorage,
-    MetricsIngestConfiguration,
-    UseCaseKey,
-)
+from sentry.sentry_metrics.configuration import IndexerStorage, MetricsIngestConfiguration
 from sentry.sentry_metrics.consumers.indexer.batch import IndexerBatch
 from sentry.sentry_metrics.consumers.indexer.common import IndexerOutputMessageBatch, MessageBatch
 from sentry.sentry_metrics.consumers.indexer.schema_validator import MetricsSchemaValidator
-from sentry.sentry_metrics.consumers.indexer.tags_validator import (
-    GenericMetricsTagsValidator,
-    ReleaseHealthTagsValidator,
-)
+from sentry.sentry_metrics.consumers.indexer.tags_validator import ReleaseHealthTagsValidator
 from sentry.sentry_metrics.indexer.base import StringIndexer
 from sentry.sentry_metrics.indexer.mock import MockIndexer
 from sentry.sentry_metrics.indexer.postgres.postgres_v2 import PostgresIndexer
-from sentry.utils import metrics, sdk
+from sentry.utils import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +53,7 @@ class MessageProcessor:
         """
         Get the tags validator function for the current use case.
         """
-        if self._config.use_case_id == UseCaseKey.RELEASE_HEALTH:
-            return ReleaseHealthTagsValidator().is_allowed
-        else:
-            return GenericMetricsTagsValidator().is_allowed
+        return ReleaseHealthTagsValidator().is_allowed
 
     def __get_schema_validator(self) -> Callable[[str, IngestMetric], None]:
         """
@@ -77,10 +69,19 @@ class MessageProcessor:
             settings.SENTRY_METRICS_INDEXER_TRANSACTIONS_SAMPLE_RATE
             * settings.SENTRY_BACKEND_APM_SAMPLING
         )
-        with sentry_sdk.start_transaction(
-            name="sentry.sentry_metrics.consumers.indexer.processing.process_messages",
-            custom_sampling_context={"sample_rate": sample_rate},
-        ):
+        traces.new_trace()
+        propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+        prev_sampling_context = propagation_context.custom_sampling_context
+        Scope.set_custom_sampling_context({"sample_rate": sample_rate})
+        try:
+            span = traces.start_span(
+                name="sentry.sentry_metrics.consumers.indexer.processing.process_messages",
+                parent_span=None,
+            )
+        finally:
+            propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+            propagation_context.custom_sampling_context = prev_sampling_context
+        with span:
             return self._process_messages_impl(outer_message)
 
     def _process_messages_impl(
@@ -113,24 +114,24 @@ class MessageProcessor:
         4. Take a mapping of string -> int (indexed strings), and replace all of
            the messages strings into ints
         """
-        should_index_tag_values = self._config.should_index_tag_values
-        is_output_sliced = self._config.is_output_sliced or False
-
         batch = IndexerBatch(
             outer_message,
-            should_index_tag_values=should_index_tag_values,
-            is_output_sliced=is_output_sliced,
             tags_validator=self.__get_tags_validator(),
             schema_validator=self.__get_schema_validator(),
         )
-
-        sdk.set_measurement("indexer_batch.payloads.len", len(batch.parsed_payloads_by_meta))
+        span = traces.get_current_span()
+        if span:
+            span.set_attribute("indexer_batch.payloads.len", len(batch.parsed_payloads_by_meta))
 
         extracted_strings = batch.extract_strings()
 
-        sdk.set_measurement("org_strings.len", len(extracted_strings))
+        if span:
+            span.set_attribute("org_strings.len", len(extracted_strings))
 
-        with metrics.timer("metrics_consumer.bulk_record"), sentry_sdk.start_span(op="bulk_record"):
+        with (
+            metrics.timer("metrics_consumer.bulk_record"),
+            traces.start_span(name="bulk_record", attributes={"sentry.op": "bulk_record"}),
+        ):
             record_result = self._indexer.bulk_record(extracted_strings)
 
         mapping = record_result.get_mapped_results()
@@ -138,6 +139,7 @@ class MessageProcessor:
 
         results = batch.reconstruct_messages(mapping, bulk_record_meta)
 
-        sdk.set_measurement("new_messages.len", len(results.data))
+        if span:
+            span.set_attribute("new_messages.len", len(results.data))
 
         return results

@@ -1,14 +1,13 @@
-import type {CSSProperties} from 'react';
 import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import styled from '@emotion/styled';
 import {vec2} from 'gl-matrix';
-import * as qs from 'query-string';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import {SpansContextMenu} from 'sentry/components/profiling/flamegraph/flamegraphSpansContextMenu';
+import type {CSS} from '@sentry/scraps/cssTypes';
+import {toast} from '@sentry/scraps/toast';
+
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import {t} from 'sentry/locale';
-import type {RequestState} from 'sentry/types/core';
 import type {CanvasPoolManager} from 'sentry/utils/profiling/canvasScheduler';
 import {useCanvasScheduler} from 'sentry/utils/profiling/canvasScheduler';
 import type {CanvasView} from 'sentry/utils/profiling/canvasView';
@@ -25,11 +24,12 @@ import {SpanChartRenderer2D} from 'sentry/utils/profiling/renderers/spansRendere
 import {SpansTextRenderer} from 'sentry/utils/profiling/renderers/spansTextRenderer';
 import type {SpanChart, SpanChartNode} from 'sentry/utils/profiling/spanChart';
 import {Rect} from 'sentry/utils/profiling/speedscope';
+import * as qs from 'sentry/utils/url/qs';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {TraceViewSources} from 'sentry/views/performance/newTraceDetails/traceHeader/breadcrumbs';
-import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/utils';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SpanFields} from 'sentry/views/insights/types';
+import {TraceViewSources} from 'sentry/views/performance/traceDetails/traceHeader/traceViewSources';
+import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/traceUrl';
 
 import {useCanvasScroll} from './interactions/useCanvasScroll';
 import {useCanvasZoomOrScroll} from './interactions/useCanvasZoomOrScroll';
@@ -41,23 +41,22 @@ import {
   CollapsibleTimelineLoadingIndicator,
   CollapsibleTimelineMessage,
 } from './collapsibleTimeline';
+import {SpansContextMenu} from './flamegraphSpansContextMenu';
 import {FlamegraphSpanTooltip} from './flamegraphSpanTooltip';
 
 interface FlamegraphSpansProps {
-  canvasBounds: Rect;
   canvasPoolManager: CanvasPoolManager;
   setSpansCanvasRef: React.Dispatch<React.SetStateAction<HTMLCanvasElement | null>>;
   spanChart: SpanChart;
   spansCanvas: FlamegraphCanvas | null;
   spansCanvasRef: HTMLCanvasElement | null;
-  spansRequestState: RequestState<any>;
+  spansRequestState: {isError: boolean; isLoading: boolean};
   spansView: CanvasView<SpanChart> | null;
 }
 
 export function FlamegraphSpans({
   spanChart,
   canvasPoolManager,
-  canvasBounds,
   spansView,
   spansCanvas,
   spansCanvasRef,
@@ -103,7 +102,7 @@ export function FlamegraphSpans({
     return new SelectedFrameRenderer(spansCanvasRef);
   }, [spansCanvasRef]);
 
-  const hoveredNode: SpanChartNode | null = useMemo(() => {
+  const hoveredNode = useMemo(() => {
     if (!configSpaceCursor || !spansRenderer) {
       return null;
     }
@@ -135,11 +134,11 @@ export function FlamegraphSpans({
 
   useEffect(() => {
     if (!spansCanvas || !spansView || !spansRenderer || !spansTextRenderer) {
-      return undefined;
+      return;
     }
 
-    if (spansRequestState.type !== 'resolved') {
-      return undefined;
+    if (spansRequestState.isLoading || spansRequestState.isError) {
+      return;
     }
     const clearCanvas = () => {
       spansTextRenderer.context.clearRect(
@@ -183,7 +182,8 @@ export function FlamegraphSpans({
     spansView,
     spansTextRenderer,
     flamegraphSearch.results.spans,
-    spansRequestState.type,
+    spansRequestState.isLoading,
+    spansRequestState.isError,
   ]);
 
   // When spans render, check for span_id presence in qs.
@@ -191,7 +191,7 @@ export function FlamegraphSpans({
   // us to link to specific spans via id without knowing their exact
   // without knowing their exact position in the view.
   useEffect(() => {
-    if (!spansView || !spanChart || !spanChart.spans.length) {
+    if (!spansView || !spanChart?.spans.length) {
       return;
     }
 
@@ -201,10 +201,10 @@ export function FlamegraphSpans({
     }
 
     const span = spanChart.spans.find(s => {
-      if ('span_id' in s.node.span && s.node.span.span_id === span_id) {
+      if (s.node.span[SpanFields.SPAN_ID] === span_id) {
         return true;
       }
-      if ('event_id' in s.node.span && s.node.span.event_id === span_id) {
+      if (s.node.span[SpanFields.TRANSACTION_EVENT_ID] === span_id) {
         return true;
       }
       return false;
@@ -306,10 +306,7 @@ export function FlamegraphSpans({
     renderer: selectedSpanRenderer,
   });
 
-  useInteractionViewCheckPoint({
-    view: spansView,
-    lastInteraction,
-  });
+  useInteractionViewCheckPoint({view: spansView, lastInteraction});
 
   useEffect(() => {
     window.addEventListener('mouseup', onMinimapCanvasMouseUp);
@@ -393,79 +390,87 @@ export function FlamegraphSpans({
   });
 
   const onCopyDescription = useCallback(() => {
-    const value = hoveredNodeOnContextMenuOpen.current?.node.span.description ?? '';
+    const value =
+      hoveredNodeOnContextMenuOpen.current?.node.span[SpanFields.SPAN_DESCRIPTION] ?? '';
     if (!value) {
-      addErrorMessage(t('Event description value is empty.'));
+      toast.error(t('Event description value is empty.'));
       return;
     }
 
     navigator.clipboard
       .writeText(value)
       .then(() => {
-        addSuccessMessage(t('Description copied to clipboard'));
+        toast.success(t('Description copied to clipboard'));
       })
       .catch(() => {
-        addErrorMessage(t('Failed to copy description to clipboard'));
+        toast.error(t('Failed to copy description to clipboard'));
       });
   }, [hoveredNodeOnContextMenuOpen]);
 
   const onCopyOperation = useCallback(() => {
-    const value = hoveredNodeOnContextMenuOpen.current?.node.span.op ?? '';
+    const value =
+      hoveredNodeOnContextMenuOpen.current?.node.span[SpanFields.SPAN_OP] ?? '';
     if (!value) {
-      addErrorMessage(t('Event operation value is empty.'));
+      toast.error(t('Event operation value is empty.'));
       return;
     }
 
     navigator.clipboard
       .writeText(value)
       .then(() => {
-        addSuccessMessage(t('Operation copied to clipboard'));
+        toast.success(t('Operation copied to clipboard'));
       })
       .catch(() => {
-        addErrorMessage(t('Failed to copy operation to clipboard'));
+        toast.error(t('Failed to copy operation to clipboard'));
       });
   }, [hoveredNodeOnContextMenuOpen]);
 
   const onCopyEventId = useCallback(() => {
     const value =
-      hoveredNodeOnContextMenuOpen.current?.node.span.event_id ??
-      hoveredNodeOnContextMenuOpen.current?.node.span.span_id ??
+      hoveredNodeOnContextMenuOpen.current?.node.span[SpanFields.TRANSACTION_EVENT_ID] ??
+      hoveredNodeOnContextMenuOpen.current?.node.span[SpanFields.SPAN_ID] ??
       '';
     if (!value) {
-      addErrorMessage(t('Event ID value is empty.'));
+      toast.error(t('Event ID value is empty.'));
       return;
     }
 
     navigator.clipboard
       .writeText(value)
       .then(() => {
-        addSuccessMessage(t('Event ID copied to clipboard'));
+        toast.success(t('Event ID copied to clipboard'));
       })
       .catch(() => {
-        addErrorMessage(t('Failed to copy event ID to clipboard'));
+        toast.error(t('Failed to copy event ID to clipboard'));
       });
   }, [hoveredNodeOnContextMenuOpen]);
 
   const onOpenInTraceView = useCallback(() => {
     const node = hoveredNodeOnContextMenuOpen.current?.node;
     if (!node) {
-      addErrorMessage(t('No event ID or span ID found'));
+      toast.error(t('No event ID or span ID found'));
       return;
     }
 
     const nodePath: Record<string, string> = {};
 
-    if (node.span.op === 'transaction' && node.span.event_id) {
+    if (
+      node.span[SpanFields.SPAN_OP] === 'transaction' &&
+      node.span[SpanFields.TRANSACTION_EVENT_ID]
+    ) {
       // If the user clicks on a transaction, we can directly use the event_id
-      nodePath.eventId = node.span.event_id;
-    } else if (node.span.span_id) {
+      nodePath.eventId = node.span[SpanFields.TRANSACTION_EVENT_ID];
+    } else if (node.span[SpanFields.SPAN_ID]) {
       // If the user clicks on a span, we need to traverse up the tree to find the transaction so that
       // the trace view knows which transaction to load and what span to point to.
-      nodePath.spanId = node.span.span_id;
+      nodePath.spanId = node.span[SpanFields.SPAN_ID];
       let parent = node.parent;
       while (parent) {
-        if (parent.span.op === 'transaction' && parent.span.event_id) {
-          nodePath.eventId = parent.span.event_id;
+        if (
+          parent.span[SpanFields.SPAN_OP] === 'transaction' &&
+          parent.span[SpanFields.TRANSACTION_EVENT_ID]
+        ) {
+          nodePath.eventId = parent.span[SpanFields.TRANSACTION_EVENT_ID];
           break;
         }
         parent = parent.parent;
@@ -473,11 +478,11 @@ export function FlamegraphSpans({
     }
 
     const link = getTraceDetailsUrl({
-      traceSlug: node.span.trace_id,
+      traceSlug: node.span[SpanFields.TRACE],
       dateSelection: normalizeDateTimeParams(pageFilters.selection.datetime),
       location,
       organization,
-      timestamp: node.span.timestamp,
+      timestamp: node.span[SpanFields.PRECISE_FINISH_TS],
       source: TraceViewSources.PROFILING_FLAMEGRAPH,
       ...nodePath,
     });
@@ -506,13 +511,13 @@ export function FlamegraphSpans({
         cursor={lastInteraction === 'pan' ? 'grabbing' : 'default'}
       />
       {/* transaction loads after profile, so we want to show loading even if it's in initial state */}
-      {spansRequestState.type === 'loading' || spansRequestState.type === 'initial' ? (
+      {spansRequestState.isLoading ? (
         <CollapsibleTimelineLoadingIndicator />
-      ) : spansRequestState.type === 'errored' ? (
+      ) : spansRequestState.isError ? (
         <CollapsibleTimelineMessage>
           {t('No associated transaction found')}
         </CollapsibleTimelineMessage>
-      ) : spansRequestState.type === 'resolved' && spanChart.spans.length < 1 ? (
+      ) : spanChart.spans.length < 1 ? (
         <CollapsibleTimelineMessage>
           {t('Transaction has no spans')}
         </CollapsibleTimelineMessage>
@@ -520,6 +525,7 @@ export function FlamegraphSpans({
 
       <SpansContextMenu
         contextMenu={contextMenuState}
+        // oxlint-disable-next-line react/refs
         hoveredNode={hoveredNodeOnContextMenuOpen.current}
         onCopyDescription={onCopyDescription}
         onCopyOperation={onCopyOperation}
@@ -535,14 +541,13 @@ export function FlamegraphSpans({
           spansView={spansView}
           spansRenderer={spansRenderer}
           hoveredNode={hoveredNode}
-          canvasBounds={canvasBounds}
         />
       ) : null}
     </Fragment>
   );
 }
 
-const Canvas = styled('canvas')<{cursor?: CSSProperties['cursor']}>`
+const Canvas = styled('canvas')<{cursor?: CSS['cursor']}>`
   width: 100%;
   height: calc(100% - 20px);
   position: absolute;

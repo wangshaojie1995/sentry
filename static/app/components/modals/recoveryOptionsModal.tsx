@@ -1,20 +1,19 @@
 import {Fragment, useState} from 'react';
-import {css} from '@emotion/react';
+import {css, useTheme} from '@emotion/react';
+import {useQuery} from '@tanstack/react-query';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Alert} from 'sentry/components/alert';
-import {Button, LinkButton} from 'sentry/components/button';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {Alert} from '@sentry/scraps/alert';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Authenticator} from 'sentry/types/auth';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {TextBlock} from 'sentry/views/settings/components/text/textBlock';
 
-type Props = ModalRenderProps & {
-  authenticatorName: string;
-};
+type Props = ModalRenderProps & {authenticatorName: string};
 
 function RecoveryOptionsModal({
   authenticatorName,
@@ -23,17 +22,21 @@ function RecoveryOptionsModal({
   Header,
   Footer,
 }: Props) {
+  const theme = useTheme();
   const {
     isPending,
     isError,
     refetch: refetchAuthenticators,
     data: authenticators = [],
-  } = useApiQuery<Authenticator[]>(['/users/me/authenticators/'], {
-    staleTime: 5000, // expire after 5 seconds
-  });
-  const [skipSms, setSkipSms] = useState<boolean>(false);
+  } = useQuery(
+    apiOptions.as<Authenticator[]>()('/users/$userId/authenticators/', {
+      path: {userId: 'me'},
+      staleTime: 5000, // expire after 5 seconds
+    })
+  );
+  const [skipSms, setSkipSms] = useState(false);
 
-  const {recovery, sms} = authenticators.reduce<{[key: string]: Authenticator}>(
+  const {recovery, sms} = authenticators.reduce<Record<string, Authenticator>>(
     (obj, item) => {
       obj[item.id] = item;
       return obj;
@@ -76,17 +79,21 @@ function RecoveryOptionsModal({
 
         {displaySmsPrompt ? (
           // set up backup phone number
-          <Alert type="warning">
-            {t('We recommend adding a phone number as a backup 2FA method.')}
-          </Alert>
+          <Alert.Container>
+            <Alert variant="warning" showIcon={false}>
+              {t('We recommend adding a phone number as a backup 2FA method.')}
+            </Alert>
+          </Alert.Container>
         ) : (
           // get recovery codes
-          <Alert type="warning">
-            {t(
-              `Recovery codes are the only way to access your account if you lose
+          <Alert.Container>
+            <Alert variant="warning" showIcon={false}>
+              {t(
+                `Recovery codes are the only way to access your account if you lose
                   your device and cannot receive two-factor authentication codes.`
-            )}
-          </Alert>
+              )}
+            </Alert>
+          </Alert.Container>
         )}
       </Body>
 
@@ -97,12 +104,11 @@ function RecoveryOptionsModal({
             {t('Skip this step')}
           </Button>
           <LinkButton
-            priority="primary"
+            variant="primary"
             onClick={closeModal}
             to={`/settings/account/security/mfa/${sms.id}/enroll/`}
-            name="addPhone"
             css={css`
-              margin-left: ${space(1)};
+              margin-left: ${theme.space.md};
             `}
             autoFocus
           >
@@ -113,14 +119,13 @@ function RecoveryOptionsModal({
         // get recovery codes
         <Footer>
           <LinkButton
-            priority="primary"
+            variant="primary"
             onClick={closeModal}
             to={
               recoveryEnrolled
                 ? `/settings/account/security/mfa/${recovery.authId}/`
                 : '/settings/account/security/'
             }
-            name="getCodes"
             autoFocus
           >
             {t('Get Recovery Codes')}

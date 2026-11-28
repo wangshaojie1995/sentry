@@ -1,12 +1,11 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import EmptyStateWarning from 'sentry/components/emptyStateWarning';
-import JSXProperty from 'sentry/components/stories/jsxProperty';
-import storyBook from 'sentry/stories/storyBook';
-import {space} from 'sentry/styles/space';
+import * as Storybook from 'sentry/stories';
 
-export default storyBook('EmptyStateWarning', story => {
+import {EmptyStateWarning} from './emptyStateWarning';
+
+export default Storybook.story('EmptyStateWarning', story => {
   story('Default', () => (
     <Fragment>
       <p>
@@ -31,15 +30,15 @@ export default storyBook('EmptyStateWarning', story => {
         </ul>
       </p>
       <h3>
-        <JSXProperty name="small" value={`true`} />
+        <Storybook.JSXProperty name="small" value="true" />
       </h3>
       <EmptyStateWarning small />
       <h3>
-        <JSXProperty name="small" value={`true`} /> with children
+        <Storybook.JSXProperty name="small" value="true" /> with children
       </h3>
       <EmptyStateWarning small>No results found.</EmptyStateWarning>
       <h3>
-        <JSXProperty name="small" value={`false`} /> with children (with styling)
+        <Storybook.JSXProperty name="small" value="false" /> with children (with styling)
       </h3>
       <StyledEmptyStateWarning>No results found.</StyledEmptyStateWarning>
     </Fragment>
@@ -49,6 +48,6 @@ export default storyBook('EmptyStateWarning', story => {
 const StyledEmptyStateWarning = styled(EmptyStateWarning)`
   display: flex;
   flex-direction: column;
-  gap: ${space(2)};
+  gap: ${p => p.theme.space.xl};
   align-items: center;
 `;

@@ -1,4 +1,6 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 from sentry.models.grouphash import GroupHash
 from sentry.receivers import create_default_projects
@@ -9,17 +11,17 @@ from sentry.utils import snuba
 
 
 class SnubaUtilTest(TestCase, SnubaTestCase):
-    def test_filter_keys_set(self):
+    def test_filter_keys_set(self) -> None:
         create_default_projects()
         snuba.raw_query(
             start=datetime.now(),
             end=datetime.now(),
-            filter_keys={"project_id": {1}, "culprit": {"asdf"}},
+            filter_keys=cast("dict[str, Sequence[int]]", {"project_id": [1], "culprit": ["asdf"]}),
             aggregations=[["count()", "", "count"]],
             tenant_ids={"referrer": "bleh", "organization_id": 123},
         )
 
-    def test_shrink_timeframe(self):
+    def test_shrink_timeframe(self) -> None:
         now = datetime.now(UTC)
         naive_now = now.replace(tzinfo=None)
         year_ago = naive_now - timedelta(days=365)
@@ -59,16 +61,17 @@ class SnubaUtilTest(TestCase, SnubaTestCase):
         #        ],
         #    )
 
-    def test_override_options(self):
-        assert snuba.OVERRIDE_OPTIONS == {"consistent": False}
-        with snuba.options_override({"foo": 1}):
-            assert snuba.OVERRIDE_OPTIONS == {"foo": 1, "consistent": False}
-            with snuba.options_override({"foo": 2}):
-                assert snuba.OVERRIDE_OPTIONS == {"foo": 2, "consistent": False}
-            assert snuba.OVERRIDE_OPTIONS == {"foo": 1, "consistent": False}
-        assert snuba.OVERRIDE_OPTIONS == {"consistent": False}
+    def test_override_options(self) -> None:
+        override_options = snuba.OVERRIDE_OPTIONS
+        assert override_options == {"consistent": False}
+        with snuba.options_override(cast("dict[str, bool]", {"foo": 1})):
+            assert override_options == {"foo": 1, "consistent": False}
+            with snuba.options_override(cast("dict[str, bool]", {"foo": 2})):
+                assert override_options == {"foo": 2, "consistent": False}
+            assert override_options == {"foo": 1, "consistent": False}
+        assert override_options == {"consistent": False}
 
-    def test_build_query_strings(self):
+    def test_build_query_strings(self) -> None:
         snuba_query_no_query = SnubaQuery.objects.create(
             type=SnubaQuery.Type.ERROR.value,
             dataset="events",

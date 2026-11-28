@@ -2,14 +2,13 @@ from collections.abc import Sequence
 from typing import TypedDict
 
 from django.db import router, transaction
-from drf_spectacular.utils import extend_schema_serializer
 from rest_framework import serializers
 
 from sentry.api.serializers.rest_framework.base import CamelSnakeModelSerializer
 from sentry.api.serializers.rest_framework.project import ProjectField
 from sentry.constants import SentryAppInstallationStatus
 from sentry.integrations.services.integration import integration_service
-from sentry.integrations.slack.utils.channel import get_channel_id, validate_channel_id
+from sentry.integrations.slack.utils.channel import get_channel_id, validate_slack_entity_id
 from sentry.models.project import Project
 from sentry.notifications.models.notificationaction import (
     ActionService,
@@ -20,7 +19,7 @@ from sentry.sentry_apps.models.sentry_app_installation import SentryAppInstallat
 from sentry.utils.strings import oxfordize_list
 
 
-def format_choices_text(choices: Sequence[tuple[int, str]]):
+def format_choices_text(choices: Sequence[tuple[int, str]]) -> str:
     choices_as_display_text = [f"'{display_text}'" for (_, display_text) in choices]
     return oxfordize_list(choices_as_display_text)
 
@@ -28,6 +27,7 @@ def format_choices_text(choices: Sequence[tuple[int, str]]):
 INTEGRATION_SERVICES = {
     ActionService.PAGERDUTY.value,
     ActionService.SLACK.value,
+    ActionService.SLACK_STAGING.value,
     ActionService.MSTEAMS.value,
     ActionService.OPSGENIE.value,
 }
@@ -45,8 +45,7 @@ class NotificationActionInputData(TypedDict, total=False):
     target_type: int
 
 
-@extend_schema_serializer(exclude_fields=["sentry_app_id", "target_type"])
-class NotificationActionSerializer(CamelSnakeModelSerializer):
+class NotificationActionSerializer(CamelSnakeModelSerializer[NotificationAction]):
     """
     Django Rest Framework serializer for incoming NotificationAction API payloads
     """
@@ -86,19 +85,21 @@ Required if **service_type** is `slack` or `opsgenie`.
         required=False,
     )
     projects = serializers.ListField(
-        help_text="""List of projects slugs that the Notification Action is created for.""",
-        child=ProjectField(scope="project:read"),
+        help_text="""List of project IDs or slugs that the Notification Action is created for.""",
+        child=ProjectField(scope="project:write", id_allowed=True),
         required=False,
     )
     # Optional and not needed for spike protection so not documenting
     # TODO: Include in documentation when any notification action works with sentry_app_id
     sentry_app_id = serializers.IntegerField(
         required=False,
+        help_text="ID of the custom integration to notify, when the target is a Sentry app.",
     )
     # TODO: Include in documentation when any notification action works with anything other than "specific"
     target_type = serializers.CharField(
         required=False,
         default="specific",
+        help_text="How the notification target is addressed.",
     )
 
     def validate_integration_id(self, integration_id: int) -> int:
@@ -149,7 +150,7 @@ Required if **service_type** is `slack` or `opsgenie`.
             )
         return trigger_type_value
 
-    def validate_integration_and_service(self, data: NotificationActionInputData):
+    def validate_integration_and_service(self, data: NotificationActionInputData) -> None:
         if data["service_type"] not in INTEGRATION_SERVICES:
             return
 
@@ -174,7 +175,7 @@ Required if **service_type** is `slack` or `opsgenie`.
             )
         self.integration = integration
 
-    def validate_sentry_app_and_service(self, data: NotificationActionInputData):
+    def validate_sentry_app_and_service(self, data: NotificationActionInputData) -> None:
         if (
             data["service_type"] == ActionService.SENTRY_APP.value
             and data.get("sentry_app_id") is None
@@ -186,7 +187,7 @@ Required if **service_type** is `slack` or `opsgenie`.
                 }
             )
 
-    def validate_with_registry(self, data: NotificationActionInputData):
+    def validate_with_registry(self, data: NotificationActionInputData) -> None:
         registration = NotificationAction.get_registration(
             trigger_type=data["trigger_type"],
             service_type=data["service_type"],
@@ -208,7 +209,8 @@ Required if **service_type** is `slack` or `opsgenie`.
         NOTE: Reaches out to via slack integration to verify channel
         """
         if (
-            data["service_type"] != ActionService.SLACK.value
+            data["service_type"]
+            not in (ActionService.SLACK.value, ActionService.SLACK_STAGING.value)
             or data["target_type"] != ActionTarget.SPECIFIC.value
         ):
             return data
@@ -223,10 +225,10 @@ Required if **service_type** is `slack` or `opsgenie`.
         # If we've received a channel and id, verify them against one another
         if channel_name and channel_id:
             try:
-                validate_channel_id(
-                    name=channel_name,
+                validate_slack_entity_id(
                     integration_id=self.integration.id,
-                    input_channel_id=channel_id,
+                    input_name=channel_name,
+                    input_id=channel_id,
                 )
             except Exception as e:
                 # validate_channel_id raises user friendly validation errors!

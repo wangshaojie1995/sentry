@@ -1,24 +1,27 @@
-import {Fragment} from 'react';
+import {Fragment, useCallback} from 'react';
+import {IconEllipsis} from '@sentry/icons/ellipsis';
 
-import ArchiveActions from 'sentry/components/actions/archive';
+import {Button} from '@sentry/scraps/button';
+import {openConfirmModal} from '@sentry/scraps/confirm';
+import type {MenuItemProps} from '@sentry/scraps/dropdownMenu';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
+import {ArchiveActions} from 'sentry/components/actions/archive';
+import {useAnalyticsArea} from 'sentry/components/analyticsArea';
 import {makeGroupPriorityDropdownOptions} from 'sentry/components/badge/groupPriority';
-import {Button} from 'sentry/components/button';
-import {openConfirmModal} from 'sentry/components/confirm';
-import type {MenuItemProps} from 'sentry/components/dropdownMenu';
-import {DropdownMenu} from 'sentry/components/dropdownMenu';
-import {IconEllipsis} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import GroupStore from 'sentry/stores/groupStore';
+import {GroupStore} from 'sentry/stores/groupStore';
 import type {BaseGroup} from 'sentry/types/group';
 import {GroupStatus} from 'sentry/types/group';
+import {trackAnalytics} from 'sentry/utils/analytics';
 import {getConfigForIssueType} from 'sentry/utils/issueTypeConfig';
 import type {IssueTypeConfig} from 'sentry/utils/issueTypeConfig/types';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import type {IssueUpdateData} from 'sentry/views/issueList/types';
-import {FOR_REVIEW_QUERIES} from 'sentry/views/issueList/utils';
 
-import ResolveActions from './resolveActions';
-import ReviewAction from './reviewAction';
+import {CopyActions} from './copyActions';
+import {ResolveActionsContainer as ResolveActions} from './resolveActions';
 import {ConfirmAction, getConfirm, getLabel} from './utils';
 
 type Props = {
@@ -35,7 +38,7 @@ type Props = {
   selectedProjectSlug?: string;
 };
 
-function ActionSet({
+export function ActionSet({
   queryCount,
   query,
   allInQuerySelected,
@@ -49,32 +52,77 @@ function ActionSet({
   selectedProjectSlug,
 }: Props) {
   const organization = useOrganization();
+  const area = useAnalyticsArea();
+
+  const handleUpdate = useCallback(
+    (data: IssueUpdateData) => {
+      if ('status' in data && data.status === 'ignored') {
+        const statusDetails =
+          'ignoreCount' in data.statusDetails
+            ? 'ignoreCount'
+            : 'ignoreDuration' in data.statusDetails
+              ? 'ignoreDuration'
+              : 'ignoreUserCount' in data.statusDetails
+                ? 'ignoreUserCount'
+                : undefined;
+        trackAnalytics('issues_stream.archived', {
+          organization,
+          action_status_details: statusDetails,
+          action_substatus: data.substatus,
+          area,
+        });
+      }
+      if ('status' in data && data.status === 'resolved') {
+        const statusDetails =
+          'inRelease' in data.statusDetails
+            ? 'inRelease'
+            : 'inNextRelease' in data.statusDetails
+              ? 'inNextRelease'
+              : 'inCommit' in data.statusDetails
+                ? 'inCommit'
+                : 'inUpcomingRelease' in data.statusDetails
+                  ? 'inUpcomingRelease'
+                  : undefined;
+        trackAnalytics('issues_stream.resolved', {
+          organization,
+          action_status_details: statusDetails,
+          area,
+        });
+      }
+      if ('priority' in data) {
+        trackAnalytics('issues_stream.updated_priority', {
+          organization,
+          priority: data.priority,
+          area,
+        });
+      }
+      onUpdate(data);
+    },
+    [area, onUpdate, organization]
+  );
   const numIssues = issues.size;
-  const confirm = getConfirm({
-    numIssues,
-    allInQuerySelected,
-    query,
-    queryCount,
-  });
+  const confirm = getConfirm({numIssues, allInQuerySelected, query, queryCount});
 
   const label = getLabel(numIssues, allInQuerySelected);
 
-  const selectedIssues = [...issues]
-    .map(issueId => GroupStore.get(issueId))
-    .filter(issue => issue) as BaseGroup[];
+  const selectedIssues = Array.from(issues, issueId => GroupStore.get(issueId)).filter(
+    issue => issue !== undefined
+  );
 
   // Merges require multiple issues of a single project type
   const multipleIssueProjectsSelected = multiSelected && !selectedProjectSlug;
   const {enabled: mergeSupported, disabledReason: mergeDisabledReason} =
     isActionSupported(selectedIssues, 'merge');
-  const {enabled: deleteSupported, disabledReason: deleteDisabledReason} =
-    isActionSupported(selectedIssues, 'delete');
+
+  // Members may or may not have access to delete events based on organization settings
+  const hasDeleteAccess = organization.access.includes('event:admin');
+  const {enabled: deleteSupported, disabledReason: deleteDisabledReason} = hasDeleteAccess
+    ? isActionSupported(selectedIssues, 'delete')
+    : {enabled: false, disabledReason: t('You do not have permission to delete issues')};
+
   const mergeDisabled =
     !multiSelected || multipleIssueProjectsSelected || !mergeSupported;
   const ignoreDisabled = !anySelected;
-
-  const canMarkReviewed =
-    anySelected && (allInQuerySelected || selectedIssues.some(issue => !!issue?.inbox));
 
   // determine which ... dropdown options to show based on issue(s) selected
   const canAddBookmark =
@@ -99,30 +147,16 @@ function ActionSet({
     return '';
   };
 
-  const nestReview = !FOR_REVIEW_QUERIES.includes(query);
+  const handleMergeClick = () => {
+    openConfirmModal({
+      bypass: !onShouldConfirm(ConfirmAction.MERGE),
+      onConfirm: onMerge,
+      message: confirm({action: ConfirmAction.MERGE, canBeUndone: false}),
+      confirmText: label('merge'),
+    });
+  };
 
   const menuItems: MenuItemProps[] = [
-    {
-      key: 'merge',
-      label: t('Merge'),
-      disabled: mergeDisabled,
-      details: makeMergeTooltip(),
-      onAction: () => {
-        openConfirmModal({
-          bypass: !onShouldConfirm(ConfirmAction.MERGE),
-          onConfirm: onMerge,
-          message: confirm({action: ConfirmAction.MERGE, canBeUndone: false}),
-          confirmText: label('merge'),
-        });
-      },
-    },
-    {
-      key: 'mark-reviewed',
-      label: t('Mark Reviewed'),
-      hidden: !nestReview,
-      disabled: !canMarkReviewed,
-      onAction: () => onUpdate({inbox: false}),
-    },
     {
       key: 'bookmark',
       label: t('Add to Bookmarks'),
@@ -130,7 +164,7 @@ function ActionSet({
       onAction: () => {
         openConfirmModal({
           bypass: !onShouldConfirm(ConfirmAction.BOOKMARK),
-          onConfirm: () => onUpdate({isBookmarked: true}),
+          onConfirm: () => handleUpdate({isBookmarked: true}),
           message: confirm({action: ConfirmAction.BOOKMARK, canBeUndone: false}),
           confirmText: label('bookmark'),
         });
@@ -143,7 +177,7 @@ function ActionSet({
       onAction: () => {
         openConfirmModal({
           bypass: !onShouldConfirm(ConfirmAction.UNBOOKMARK),
-          onConfirm: () => onUpdate({isBookmarked: false}),
+          onConfirm: () => handleUpdate({isBookmarked: false}),
           message: confirm({
             action: ConfirmAction.UNBOOKMARK,
             canBeUndone: false,
@@ -160,7 +194,8 @@ function ActionSet({
       onAction: () => {
         openConfirmModal({
           bypass: !onShouldConfirm(ConfirmAction.UNRESOLVE),
-          onConfirm: () => onUpdate({status: GroupStatus.UNRESOLVED, statusDetails: {}}),
+          onConfirm: () =>
+            handleUpdate({status: GroupStatus.UNRESOLVED, statusDetails: {}}),
           message: confirm({action: ConfirmAction.UNRESOLVE, canBeUndone: true}),
           confirmText: label('unresolve'),
         });
@@ -193,7 +228,7 @@ function ActionSet({
             openConfirmModal({
               bypass: !onShouldConfirm(ConfirmAction.UNRESOLVE),
               onConfirm: () =>
-                onUpdate({status: GroupStatus.UNRESOLVED, statusDetails: {}}),
+                handleUpdate({status: GroupStatus.UNRESOLVED, statusDetails: {}}),
               message: confirm({action: ConfirmAction.UNRESOLVE, canBeUndone: true}),
               confirmText: label('unarchive'),
             });
@@ -205,19 +240,27 @@ function ActionSet({
       ) : null}
       <ResolveActions
         onShouldConfirm={onShouldConfirm}
-        onUpdate={onUpdate}
+        onUpdate={handleUpdate}
         anySelected={anySelected}
         confirm={confirm}
         label={label}
         selectedProjectSlug={selectedProjectSlug}
       />
       <ArchiveActions
-        onUpdate={onUpdate}
+        onUpdate={handleUpdate}
         shouldConfirm={onShouldConfirm(ConfirmAction.ARCHIVE)}
         confirmMessage={() => confirm({action: ConfirmAction.ARCHIVE, canBeUndone: true})}
         confirmLabel={label('archive')}
         disabled={ignoreDisabled}
       />
+      <Button
+        size="xs"
+        onClick={handleMergeClick}
+        disabled={mergeDisabled}
+        tooltipProps={{title: makeMergeTooltip()}}
+      >
+        {t('Merge')}
+      </Button>
       <DropdownMenu
         triggerLabel={t('Set Priority')}
         size="xs"
@@ -225,7 +268,7 @@ function ActionSet({
           onChange: priority => {
             openConfirmModal({
               bypass: !onShouldConfirm(ConfirmAction.SET_PRIORITY),
-              onConfirm: () => onUpdate({priority}),
+              onConfirm: () => handleUpdate({priority}),
               message: confirm({
                 action: ConfirmAction.SET_PRIORITY,
                 append: ` to ${priority}`,
@@ -234,21 +277,24 @@ function ActionSet({
               confirmText: label('reprioritize'),
             });
           },
-          hasIssueStreamTableLayout: organization.features.includes(
-            'issue-stream-table-layout'
-          ),
         })}
       />
-      {!nestReview && <ReviewAction disabled={!canMarkReviewed} onUpdate={onUpdate} />}
+      <CopyActions
+        allInQuerySelected={allInQuerySelected}
+        anySelected={anySelected}
+        selectedIssues={selectedIssues}
+      />
       <DropdownMenu
         size="sm"
         items={menuItems}
-        triggerProps={{
-          'aria-label': t('More issue actions'),
-          icon: <IconEllipsis />,
-          showChevron: false,
-          size: 'xs',
-        }}
+        trigger={triggerProps => (
+          <OverlayTrigger.IconButton
+            {...triggerProps}
+            aria-label={t('More issue actions')}
+            icon={<IconEllipsis />}
+            size="xs"
+          />
+        )}
         isDisabled={!anySelected}
       />
     </Fragment>
@@ -269,5 +315,3 @@ function isActionSupported(
 
   return {enabled: true};
 }
-
-export default ActionSet;

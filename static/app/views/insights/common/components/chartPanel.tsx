@@ -1,33 +1,26 @@
 import styled from '@emotion/styled';
+import {IconExpand} from '@sentry/icons/expand';
+
+import {Button} from '@sentry/scraps/button';
+import {Flex} from '@sentry/scraps/layout';
 
 import {openInsightChartModal} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
-import Panel from 'sentry/components/panels/panel';
-import {IconExpand} from 'sentry/icons';
+import {Panel} from 'sentry/components/panels/panel';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {Subtitle} from 'sentry/views/performance/landing/widgets/widgets/singleFieldAreaWidget';
 
-type Props = {
-  children: React.ReactNode;
-  button?: JSX.Element;
-  className?: string;
-  subtitle?: React.ReactNode;
-  title?: React.ReactNode;
-};
+type Props = {children: React.ReactNode; className?: string; title?: React.ReactNode};
 
-export default function ChartPanel({
-  title,
-  children,
-  button,
-  subtitle,
-  className,
-}: Props) {
+export function ChartPanel({title, children, className}: Props) {
   return (
     <PanelWithNoPadding className={className}>
       <PanelBody>
         {title && (
-          <Header data-test-id="chart-panel-header">
+          <Flex
+            justify="between"
+            align="center"
+            width="100%"
+            data-test-id="chart-panel-header"
+          >
             {title && (
               <ChartLabel>
                 {typeof title === 'string' ? (
@@ -37,24 +30,18 @@ export default function ChartPanel({
                 )}
               </ChartLabel>
             )}
-            <MenuContainer>
-              {button}
+            <Flex as="span">
               <Button
                 aria-label={t('Expand Insight Chart')}
-                borderless
+                variant="transparent"
                 size="xs"
                 icon={<IconExpand />}
                 onClick={() => {
                   openInsightChartModal({title, children});
                 }}
               />
-            </MenuContainer>
-          </Header>
-        )}
-        {subtitle && (
-          <SubtitleContainer>
-            <Subtitle>{subtitle}</Subtitle>
-          </SubtitleContainer>
+            </Flex>
+          </Flex>
         )}
         {children}
       </PanelBody>
@@ -70,25 +57,13 @@ const TextTitleContainer = styled('div')`
   padding: 1px 0;
 `;
 
-const SubtitleContainer = styled('div')`
-  padding-top: ${space(0.5)};
-`;
-
 const ChartLabel = styled('div')`
-  ${p => p.theme.text.cardTitle}
+  /* @TODO(jonasbadalic) This should be a title component and not a div */
+  font-size: 1rem;
+  font-weight: ${p => p.theme.font.weight.sans.medium};
+  line-height: 1.2;
 `;
 
 const PanelBody = styled('div')`
-  padding: ${space(2)};
-`;
-
-const Header = styled('div')`
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-`;
-
-const MenuContainer = styled('span')`
-  display: flex;
+  padding: ${p => p.theme.space.xl};
 `;

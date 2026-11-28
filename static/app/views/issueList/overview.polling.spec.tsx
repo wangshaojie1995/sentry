@@ -1,34 +1,37 @@
 import {GroupFixture} from 'sentry-fixture/group';
 import {GroupStatsFixture} from 'sentry-fixture/groupStats';
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {MemberFixture} from 'sentry-fixture/member';
-import {SearchFixture} from 'sentry-fixture/search';
+import {ProjectFixture} from 'sentry-fixture/project';
 import {TagsFixture} from 'sentry-fixture/tags';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
-import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+import {act, render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import StreamGroup from 'sentry/components/stream/group';
-import TagStore from 'sentry/stores/tagStore';
-import IssueList from 'sentry/views/issueList/overview';
+import {StreamGroup} from 'sentry/components/stream/group';
+import {TagStore} from 'sentry/stores/tagStore';
+import type {Group} from 'sentry/types/group';
 
-jest.mock('sentry/views/issueList/filters', () => jest.fn(() => null));
-jest.mock('sentry/components/stream/group', () =>
-  jest.fn(({id}) => <div data-test-id={id} />)
-);
+import IssueList from './overview';
 
-jest.mock('js-cookie', () => ({
-  get: jest.fn(),
-  set: jest.fn(),
+jest.mock('sentry/views/issueList/filters', () => ({
+  IssueListFilters: jest.fn(() => null),
+}));
+jest.mock('sentry/components/stream/group', () => ({
+  __esModule: true,
+  StreamGroup: jest.fn(({group}: {group: Group}) => <tr data-test-id={group.id} />),
+  LoadingStreamGroup: jest.fn(() => <tr data-test-id="loading-group" />),
 }));
 
+jest.mock('js-cookie', () => ({get: jest.fn(), set: jest.fn()}));
+
 const PREVIOUS_PAGE_CURSOR = '1443575731';
+// The poller sends the previous page link with its query string still encoded.
+const POLL_URL = `/api/0/organizations/org-slug/issues/?cursor=${PREVIOUS_PAGE_CURSOR}%3A0%3A1`;
 const DEFAULT_LINKS_HEADER =
   `<http://127.0.0.1:8000/api/0/organizations/org-slug/issues/?cursor=${PREVIOUS_PAGE_CURSOR}:0:1>; rel="previous"; results="false"; cursor="${PREVIOUS_PAGE_CURSOR}:0:1", ` +
   '<http://127.0.0.1:8000/api/0/organizations/org-slug/issues/?cursor=1443575000:0:0>; rel="next"; results="true"; cursor="1443575000:0:0"';
 
-describe('IssueList -> Polling', function () {
+describe('IssueList -> Polling', () => {
   let issuesRequest: jest.Mock;
   let pollRequest: jest.Mock;
 
@@ -37,33 +40,13 @@ describe('IssueList -> Polling', function () {
     MockApiClient.clearMockResponses();
   });
 
-  const {organization, project, routerProps} = initializeOrg({
-    organization: {
-      access: ['project:releases'],
-    },
-  });
-  const savedSearch = SearchFixture({
-    id: '789',
-    query: 'is:unresolved',
-    name: 'Unresolved Issues',
-  });
-
+  const project = ProjectFixture();
   const group = GroupFixture({project});
   const group2 = GroupFixture({project, id: '2'});
 
-  const defaultProps = {
-    location: LocationFixture({
-      query: {query: 'is:unresolved'},
-      search: 'query=is:unresolved',
-    }),
-    params: {},
-    organization,
-  };
-
   /* helpers */
   const renderComponent = async () => {
-    render(<IssueList {...routerProps} {...defaultProps} />, {
-      disableRouterMocks: true,
+    render(<IssueList />, {
       initialRouterConfig: {
         location: {
           pathname: '/organizations/org-slug/issues/',
@@ -72,24 +55,21 @@ describe('IssueList -> Polling', function () {
       },
     });
 
-    await Promise.resolve();
-    jest.runAllTimers();
+    await act(async () => {
+      await Promise.resolve();
+      await jest.runAllTimersAsync();
+    });
   };
 
-  beforeEach(function () {
+  beforeEach(() => {
     jest.useFakeTimers();
 
-    // The tests fail because we have a "component update was not wrapped in act" error.
-    // It should be safe to ignore this error, but we should remove the mock once we move to react testing library
-
-    jest.spyOn(console, 'error').mockImplementation(jest.fn());
-
     MockApiClient.clearMockResponses();
-
     MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/searches/',
-      body: [savedSearch],
+      url: '/organizations/org-slug/sent-first-event/',
+      body: {sentFirstEvent: true},
     });
+
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/recent-searches/',
       body: [],
@@ -98,18 +78,6 @@ describe('IssueList -> Polling', function () {
       url: '/organizations/org-slug/issues-count/',
       method: 'GET',
       body: [{}],
-    });
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/processingissues/',
-      method: 'GET',
-      body: [
-        {
-          project: 'test-project',
-          numIssues: 1,
-          hasIssues: true,
-          lastSeen: '2019-01-16T15:39:11.081Z',
-        },
-      ],
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/tags/',
@@ -127,36 +95,26 @@ describe('IssueList -> Polling', function () {
       method: 'GET',
       body: [],
     });
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/searches/',
-      body: [savedSearch],
-    });
     issuesRequest = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/issues/',
       body: [group],
-      headers: {
-        Link: DEFAULT_LINKS_HEADER,
-        'X-Hits': '1',
-      },
+      headers: {Link: DEFAULT_LINKS_HEADER, 'X-Hits': '1'},
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/issues-stats/',
       body: [GroupStatsFixture()],
     });
     pollRequest = MockApiClient.addMockResponse({
-      url: `/api/0/organizations/org-slug/issues/?cursor=${PREVIOUS_PAGE_CURSOR}:0:1`,
+      url: POLL_URL,
       body: [],
-      headers: {
-        Link: DEFAULT_LINKS_HEADER,
-        'X-Hits': '1',
-      },
+      headers: {Link: DEFAULT_LINKS_HEADER, 'X-Hits': '1'},
     });
 
     jest.mocked(StreamGroup).mockClear();
-    TagStore.init();
+    TagStore.reset();
   });
 
-  it('toggles polling for new issues', async function () {
+  it('toggles polling for new issues', async () => {
     await renderComponent();
 
     await waitFor(() => {
@@ -176,9 +134,9 @@ describe('IssueList -> Polling', function () {
     );
 
     // Each poll request gets delayed by additional 3s, up to max of 60s
-    jest.advanceTimersByTime(3001);
+    await act(() => jest.advanceTimersByTimeAsync(3001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
-    jest.advanceTimersByTime(6001);
+    await act(() => jest.advanceTimersByTimeAsync(6001));
     expect(pollRequest).toHaveBeenCalledTimes(2);
 
     // Pauses
@@ -186,18 +144,15 @@ describe('IssueList -> Polling', function () {
       delay: null,
     });
 
-    jest.advanceTimersByTime(12001);
+    await act(() => jest.advanceTimersByTimeAsync(12001));
     expect(pollRequest).toHaveBeenCalledTimes(2);
   });
 
-  it('displays new group and pagination caption correctly', async function () {
+  it('displays new group and pagination caption correctly', async () => {
     pollRequest = MockApiClient.addMockResponse({
-      url: `/api/0/organizations/org-slug/issues/?cursor=${PREVIOUS_PAGE_CURSOR}:0:1`,
+      url: POLL_URL,
       body: [group2],
-      headers: {
-        Link: DEFAULT_LINKS_HEADER,
-        'X-Hits': '2',
-      },
+      headers: {Link: DEFAULT_LINKS_HEADER, 'X-Hits': '2'},
     });
 
     await renderComponent();
@@ -211,7 +166,7 @@ describe('IssueList -> Polling', function () {
       {delay: null}
     );
 
-    jest.advanceTimersByTime(3001);
+    await act(() => jest.advanceTimersByTimeAsync(3001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
 
     // We mock out the stream group component and only render the ID as a testid
@@ -220,9 +175,9 @@ describe('IssueList -> Polling', function () {
     expect(screen.getByText(textWithMarkupMatcher('1-2 of 2'))).toBeInTheDocument();
   });
 
-  it('stops polling for new issues when endpoint returns a 401', async function () {
+  it('stops polling for new issues when endpoint returns a 401', async () => {
     pollRequest = MockApiClient.addMockResponse({
-      url: `/api/0/organizations/org-slug/issues/?cursor=${PREVIOUS_PAGE_CURSOR}:0:1`,
+      url: POLL_URL,
       body: [],
       statusCode: 401,
     });
@@ -236,15 +191,15 @@ describe('IssueList -> Polling', function () {
     );
 
     // Each poll request gets delayed by additional 3s, up to max of 60s
-    jest.advanceTimersByTime(3001);
+    await act(() => jest.advanceTimersByTimeAsync(3001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
-    jest.advanceTimersByTime(9001);
+    await act(() => jest.advanceTimersByTimeAsync(9001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
   });
 
-  it('stops polling for new issues when endpoint returns a 403', async function () {
+  it('stops polling for new issues when endpoint returns a 403', async () => {
     pollRequest = MockApiClient.addMockResponse({
-      url: `/api/0/organizations/org-slug/issues/?cursor=${PREVIOUS_PAGE_CURSOR}:0:1`,
+      url: POLL_URL,
       body: [],
       statusCode: 403,
     });
@@ -258,15 +213,15 @@ describe('IssueList -> Polling', function () {
     );
 
     // Each poll request gets delayed by additional 3s, up to max of 60s
-    jest.advanceTimersByTime(3001);
+    await act(() => jest.advanceTimersByTimeAsync(3001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
-    jest.advanceTimersByTime(9001);
+    await act(() => jest.advanceTimersByTimeAsync(9001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
   });
 
-  it('stops polling for new issues when endpoint returns a 404', async function () {
+  it('stops polling for new issues when endpoint returns a 404', async () => {
     pollRequest = MockApiClient.addMockResponse({
-      url: `/api/0/organizations/org-slug/issues/?cursor=${PREVIOUS_PAGE_CURSOR}:0:1`,
+      url: POLL_URL,
       body: [],
       statusCode: 404,
     });
@@ -280,9 +235,9 @@ describe('IssueList -> Polling', function () {
     );
 
     // Each poll request gets delayed by additional 3s, up to max of 60s
-    jest.advanceTimersByTime(3001);
+    await act(() => jest.advanceTimersByTimeAsync(3001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
-    jest.advanceTimersByTime(9001);
+    await act(() => jest.advanceTimersByTimeAsync(9001));
     expect(pollRequest).toHaveBeenCalledTimes(1);
   });
 });

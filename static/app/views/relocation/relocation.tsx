@@ -1,40 +1,32 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import styled from '@emotion/styled';
-import type {MotionProps} from 'framer-motion';
-import {AnimatePresence, motion, useAnimation} from 'framer-motion';
+import {IconArrow} from '@sentry/icons/arrow';
+import {AnimatePresence, motion} from 'framer-motion';
 
-import type {ButtonProps} from 'sentry/components/button';
-import {Button} from 'sentry/components/button';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import LogoSentry from 'sentry/components/logoSentry';
-import Redirect from 'sentry/components/redirect';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {IconArrow} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {Container, Stack} from '@sentry/scraps/layout';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {LogoSentry} from 'sentry/components/logoSentry';
+import {PageCorners} from 'sentry/components/onboarding/pageCorners';
+import {Stepper} from 'sentry/components/onboarding/stepper';
+import {Redirect} from 'sentry/components/redirect';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import {space} from 'sentry/styles/space';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import testableTransition from 'sentry/utils/testableTransition';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useApi from 'sentry/utils/useApi';
+import {getSignupLocalities} from 'sentry/utils/cells';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useApi} from 'sentry/utils/useApi';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useParams} from 'sentry/utils/useParams';
 import {useSessionStorage} from 'sentry/utils/useSessionStorage';
-import PageCorners from 'sentry/views/onboarding/components/pageCorners';
-import Stepper from 'sentry/views/onboarding/components/stepper';
 
-import EncryptBackup from './encryptBackup';
-import GetStarted from './getStarted';
-import InProgress from './inProgress';
-import PublicKey from './publicKey';
-import type {MaybeUpdateRelocationState, RelocationState, StepDescriptor} from './types';
-import UploadBackup from './uploadBackup';
-
-type RouteParams = {
-  step: string;
-};
-
-type Props = RouteComponentProps<RouteParams, {}>;
+import {EncryptBackup} from './encryptBackup';
+import {GetStarted} from './getStarted';
+import {InProgress} from './inProgress';
+import {PublicKey} from './publicKey';
+import type {MaybeUpdateRelocationState, StepDescriptor} from './types';
+import {UploadBackup} from './uploadBackup';
 
 function getRelocationOnboardingSteps(): StepDescriptor[] {
   return [
@@ -77,39 +69,31 @@ enum LoadingState {
   ERROR = 2,
 }
 
-function RelocationOnboarding(props: Props) {
-  const {
-    params: {step: stepId},
-  } = props;
+export function RelocationOnboarding() {
+  const navigate = useNavigate();
+  const {step: stepId} = useParams<{step: string}>();
   const onboardingSteps = getRelocationOnboardingSteps();
   const stepObj = onboardingSteps.find(({id}) => stepId === id);
   const stepIndex = onboardingSteps.findIndex(({id}) => stepId === id);
   const api = useApi();
-  const regions = ConfigStore.get('regions');
   const [existingRelocationState, setExistingRelocationState] = useState(
     LoadingState.FETCHING
   );
   const [existingRelocation, setExistingRelocation] = useState('');
   const [publicKeys, setPublicKeys] = useState(new Map<string, string>());
   const [publicKeysState, setPublicKeysState] = useState(LoadingState.FETCHING);
-  const [relocationState, setRelocationState] = useSessionStorage<RelocationState>(
+  const [relocationState, setRelocationState] = useSessionStorage(
     'relocationOnboarding',
-    {
-      orgSlugs: '',
-      regionUrl: '',
-      promoCode: '',
-    }
+    {orgSlugs: '', localityName: '', promoCode: ''}
   );
+  const localityOptions = getSignupLocalities();
 
   const fetchExistingRelocation = useCallback(() => {
     setExistingRelocationState(LoadingState.FETCHING);
     return Promise.all(
-      regions.map(region =>
-        api.requestPromise(`/relocations/`, {
-          method: 'GET',
-          host: region.url,
-        })
-      )
+      localityOptions.map(option => {
+        return api.requestPromise('/relocations/', {method: 'GET', host: option.url});
+      })
     )
       .then(responses => {
         const response = responses.flat(1);
@@ -128,20 +112,20 @@ function RelocationOnboarding(props: Props) {
         // progress of that relocation instead, since they can only have one relocation in flight at
         // a time.
         if (existingRelocationUUID !== '' && stepId !== 'in-progress') {
-          browserHistory.push('/relocation/in-progress/');
+          navigate('/relocation/in-progress/');
         }
 
         // The user does not have a relocation in-flight, but tried to view the in progress screen.
         // Since we have nothing to show them, take them back to the start of the flow.
         if (existingRelocationUUID === '' && stepId === 'in-progress') {
-          browserHistory.push('/relocation/get-started/');
+          navigate('/relocation/get-started/');
         }
 
         // The user tried to view a later step, but at least one bit of required data was missing in
         // their local storage. Take them back to the first screen.
-        const {orgSlugs, regionUrl} = relocationState;
-        if (stepId !== 'get-started' && (!orgSlugs || !regionUrl)) {
-          browserHistory.push('/relocation/get-started/');
+        const {orgSlugs, localityName} = relocationState;
+        if (stepId !== 'get-started' && (!orgSlugs || !localityName)) {
+          navigate('/relocation/get-started/');
         }
 
         setExistingRelocation(existingRelocationUUID);
@@ -151,7 +135,7 @@ function RelocationOnboarding(props: Props) {
         setExistingRelocation('');
         setExistingRelocationState(LoadingState.ERROR);
       });
-  }, [api, regions, relocationState, stepId]);
+  }, [api, navigate, localityOptions, relocationState, stepId]);
   useEffect(() => {
     fetchExistingRelocation();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -160,17 +144,17 @@ function RelocationOnboarding(props: Props) {
   const fetchPublicKeys = useCallback(() => {
     setPublicKeysState(LoadingState.FETCHING);
     return Promise.all(
-      regions.map(region =>
-        api.requestPromise(`/publickeys/relocations/`, {
-          method: 'GET',
-          host: region.url,
-        })
+      localityOptions.map(option =>
+        api.requestPromise('/publickeys/relocations/', {method: 'GET', host: option.url})
       )
     )
       .then(responses => {
         setPublicKeys(
           new Map<string, string>(
-            regions.map((region, index) => [region.url, responses[index].public_key])
+            localityOptions.map((option, index) => [
+              option.value,
+              responses[index].public_key,
+            ])
           )
         );
         setPublicKeysState(LoadingState.FETCHED);
@@ -179,31 +163,11 @@ function RelocationOnboarding(props: Props) {
         setPublicKeys(new Map<string, string>());
         setPublicKeysState(LoadingState.ERROR);
       });
-  }, [api, regions]);
+  }, [api, localityOptions]);
   useEffect(() => {
     fetchPublicKeys();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const cornerVariantTimeoutRed = useRef<number | undefined>(undefined);
-  useEffect(() => {
-    return () => {
-      window.clearTimeout(cornerVariantTimeoutRed.current);
-    };
-  }, []);
-
-  const cornerVariantControl = useAnimation();
-  const updateCornerVariant = () => {
-    // TODO(getsentry/team-ospo#214): Find a better way to delay the corner animation.
-    window.clearTimeout(cornerVariantTimeoutRed.current);
-
-    cornerVariantTimeoutRed.current = window.setTimeout(
-      () => cornerVariantControl.start(stepIndex === 0 ? 'top-right' : 'top-left'),
-      1000
-    );
-  };
-
-  useEffect(updateCornerVariant, [stepIndex, cornerVariantControl]);
 
   // Called onExitComplete
   const updateAnimationState = () => {
@@ -216,25 +180,15 @@ function RelocationOnboarding(props: Props) {
     if (!stepObj) {
       return;
     }
-    if (step.cornerVariant !== stepObj.cornerVariant) {
-      cornerVariantControl.start('none');
-    }
-    props.router.push(normalizeUrl(`/relocation/${step.id}/`));
+    navigate(normalizeUrl(`/relocation/${step.id}/`));
   };
 
-  const goNextStep = useCallback(
-    (step: StepDescriptor) => {
-      const currentStepIndex = onboardingSteps.findIndex(s => s.id === step.id);
-      const nextStep = onboardingSteps[currentStepIndex + 1]!;
+  const goNextStep = (step: StepDescriptor) => {
+    const currentStepIndex = onboardingSteps.findIndex(s => s.id === step.id);
+    const nextStep = onboardingSteps[currentStepIndex + 1]!;
 
-      if (step.cornerVariant !== nextStep.cornerVariant) {
-        cornerVariantControl.start('none');
-      }
-
-      props.router.push(normalizeUrl(`/relocation/${nextStep.id}/`));
-    },
-    [onboardingSteps, cornerVariantControl, props.router]
-  );
+    navigate(normalizeUrl(`/relocation/${nextStep.id}/`));
+  };
 
   if (!stepObj || stepIndex === -1) {
     return <Redirect to={normalizeUrl(`/relocation/${onboardingSteps[0]!.id}/`)} />;
@@ -245,24 +199,42 @@ function RelocationOnboarding(props: Props) {
       <Header>
         <LogoSvg />
         {stepIndex !== -1 && (
-          <StyledStepper
-            numSteps={onboardingSteps.length}
-            currentStepIndex={stepIndex}
-            onClick={i => {
-              // @ts-expect-error TS(2538): Type 'MouseEvent<HTMLDivElement, MouseEvent>' cann... Remove this comment to see the full error message
-              goToStep(onboardingSteps[i]);
-            }}
-          />
+          <Container display={{zero: 'none', md: 'block'}} justifySelf="center">
+            <Stepper
+              numSteps={onboardingSteps.length}
+              currentStepIndex={stepIndex}
+              onClick={i => {
+                // @ts-expect-error TS(2538): Type 'MouseEvent<HTMLDivElement, MouseEvent>' cann... Remove this comment to see the full error message
+                goToStep(onboardingSteps[i]);
+              }}
+            />
+          </Container>
         )}
       </Header>
     );
 
   const backButtonView =
-    stepId === 'in-progress' ? null : (
-      <Back
-        onClick={() => goToStep(onboardingSteps[stepIndex - 1]!)}
-        animate={stepIndex > 0 ? 'visible' : 'hidden'}
-      />
+    stepId === 'in-progress' || stepIndex === 0 ? null : (
+      <BackMotionDiv
+        initial="initial"
+        animate="visible"
+        variants={{
+          initial: {opacity: 0, visibility: 'hidden'},
+          visible: {
+            opacity: 1,
+            transition: {delay: 1},
+            transitionEnd: {visibility: 'visible'},
+          },
+        }}
+      >
+        <Button
+          onClick={() => goToStep(onboardingSteps[stepIndex - 1]!)}
+          icon={<IconArrow direction="left" />}
+          variant="link"
+        >
+          {t('Back')}
+        </Button>
+      </BackMotionDiv>
     );
 
   const isLoading =
@@ -275,19 +247,19 @@ function RelocationOnboarding(props: Props) {
       <OnboardingStep key={stepObj.id} data-test-id={`onboarding-step-${stepObj.id}`}>
         {stepObj.Component && (
           <stepObj.Component
-            active
             data-test-id={`onboarding-step-${stepObj.id}`}
             existingRelocationUUID={existingRelocation}
-            stepIndex={stepIndex}
             onUpdateRelocationState={({
               orgSlugs,
-              regionUrl,
+              localityName,
               promoCode,
             }: MaybeUpdateRelocationState) => {
               setRelocationState({
                 orgSlugs: orgSlugs === undefined ? relocationState.orgSlugs : orgSlugs,
-                regionUrl:
-                  regionUrl === undefined ? relocationState.regionUrl : regionUrl,
+                localityName:
+                  localityName === undefined
+                    ? relocationState.localityName
+                    : localityName,
                 promoCode:
                   promoCode === undefined ? relocationState.promoCode : promoCode,
               });
@@ -302,9 +274,6 @@ function RelocationOnboarding(props: Props) {
             }}
             publicKeys={publicKeys}
             relocationState={relocationState}
-            route={props.route}
-            router={props.router}
-            location={props.location}
           />
         )}
       </OnboardingStep>
@@ -330,26 +299,40 @@ function RelocationOnboarding(props: Props) {
   ) : null;
 
   return (
-    <OnboardingWrapper data-test-id="relocation-onboarding">
+    <Stack as="main" flexGrow={1} minWidth="0" width="100%">
       <SentryDocumentTitle title={stepObj.title} />
       {headerView}
-      <Container>
+      <PageContainer>
         {backButtonView}
         {contentView}
-        <AdaptivePageCorners animateVariant={cornerVariantControl} />
+        <Container
+          position="absolute"
+          inset={0}
+          pointerEvents="none"
+          containerType="inline-size"
+        >
+          <AdaptivePageCorners
+            animateVariant={stepIndex === 0 ? 'top-right' : 'top-left'}
+          />
+        </Container>
         {errView}
-      </Container>
-    </OnboardingWrapper>
+      </PageContainer>
+    </Stack>
   );
 }
 
-const Container = styled('div')`
+const PageContainer = styled('div')`
+  box-sizing: border-box;
   flex-grow: 1;
   display: flex;
   flex-direction: column;
   position: relative;
   background: #faf9fb;
-  padding: 120px ${space(3)};
+  padding: calc(
+      ${p => p.theme.space['3xl']} + ${p => p.theme.space['2xl']} +
+        ${p => p.theme.space.xs}
+    )
+    ${p => p.theme.space['2xl']};
   width: 100%;
   margin: 0 auto;
 
@@ -360,9 +343,10 @@ const Container = styled('div')`
 `;
 
 const Header = styled('header')`
-  background: ${p => p.theme.background};
-  padding-left: ${space(4)};
-  padding-right: ${space(4)};
+  container-type: inline-size;
+  background: ${p => p.theme.tokens.background.primary};
+  padding-left: ${p => p.theme.space['3xl']};
+  padding-right: ${p => p.theme.space['3xl']};
   position: sticky;
   height: 80px;
   align-items: center;
@@ -377,7 +361,7 @@ const Header = styled('header')`
 const LogoSvg = styled(LogoSentry)`
   width: 130px;
   height: 30px;
-  color: ${p => p.theme.textColor};
+  color: ${p => p.theme.tokens.content.primary};
 `;
 
 const OnboardingStep = styled((props: React.ComponentProps<typeof motion.div>) => (
@@ -386,9 +370,7 @@ const OnboardingStep = styled((props: React.ComponentProps<typeof motion.div>) =
     animate="animate"
     exit="exit"
     variants={{animate: {}}}
-    transition={testableTransition({
-      staggerChildren: 0.2,
-    })}
+    transition={{staggerChildren: 0.2}}
     {...props}
   />
 ))`
@@ -399,61 +381,17 @@ const OnboardingStep = styled((props: React.ComponentProps<typeof motion.div>) =
 
 const AdaptivePageCorners = styled(PageCorners)`
   --corner-scale: 1;
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
+  @container (max-width: ${p => p.theme.container.xl}) {
     --corner-scale: 0.5;
   }
 `;
 
-const StyledStepper = styled(Stepper)`
-  justify-self: center;
-  @media (max-width: ${p => p.theme.breakpoints.medium}) {
-    display: none;
-  }
-`;
-
-interface BackButtonProps extends Omit<ButtonProps, 'icon' | 'priority'> {
-  animate: MotionProps['animate'];
-  className?: string;
-}
-
-const Back = styled(({className, animate, ...props}: BackButtonProps) => (
-  <motion.div
-    className={className}
-    animate={animate}
-    transition={testableTransition()}
-    variants={{
-      initial: {opacity: 0, visibility: 'hidden'},
-      visible: {
-        opacity: 1,
-        visibility: 'visible',
-        transition: testableTransition({delay: 1}),
-      },
-      hidden: {
-        opacity: 0,
-        transitionEnd: {
-          visibility: 'hidden',
-        },
-      },
-    }}
-  >
-    <Button {...props} icon={<IconArrow direction="left" />} priority="link">
-      {t('Back')}
-    </Button>
-  </motion.div>
-))`
+const BackMotionDiv = styled(motion.div)`
   position: absolute;
-  top: 40px;
+  top: ${p => p.theme.space.xl};
   left: 20px;
 
   button {
-    font-size: ${p => p.theme.fontSizeSmall};
+    font-size: ${p => p.theme.font.size.sm};
   }
 `;
-
-const OnboardingWrapper = styled('main')`
-  flex-grow: 1;
-  display: flex;
-  flex-direction: column;
-`;
-
-export default RelocationOnboarding;

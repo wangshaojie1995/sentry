@@ -1,56 +1,35 @@
-import {useCallback, useEffect, useMemo} from 'react';
+import {useCallback, useMemo} from 'react';
+import {skipToken, useQuery, useQueryClient} from '@tanstack/react-query';
 
-import {loadStats} from 'sentry/actionCreators/projects';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import TeamStore from 'sentry/stores/teamStore';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
+import {TeamStore} from 'sentry/stores/teamStore';
 import type {AccessRequest} from 'sentry/types/organization';
-import {
-  type ApiQueryKey,
-  setApiQueryData,
-  useApiQuery,
-  useQueryClient,
-} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import OrganizationTeams from './organizationTeams';
+import {OrganizationTeams} from './organizationTeams';
 
-export function OrganizationTeamsContainer(props: RouteComponentProps<{}, {}>) {
-  const api = useApi();
+export default function OrganizationTeamsContainer() {
   const organization = useOrganization({allowNull: true});
   const queryClient = useQueryClient();
 
-  const queryKey: ApiQueryKey = useMemo(
-    () => [`/organizations/${organization?.slug}/access-requests/`],
-    [organization?.slug]
+  const orgSlug = organization?.slug;
+  const accessRequestsOptions = useMemo(
+    () =>
+      apiOptions.as<AccessRequest[]>()(
+        '/organizations/$organizationIdOrSlug/access-requests/',
+        {path: orgSlug ? {organizationIdOrSlug: orgSlug} : skipToken, staleTime: 0}
+      ),
+    [orgSlug]
   );
 
   const {
     isPending,
     isError,
     data: requestList = [],
-  } = useApiQuery<AccessRequest[]>(queryKey, {
-    staleTime: 0,
-    retry: false,
-    enabled: !!organization?.slug,
-  });
-
-  useEffect(() => {
-    if (!organization?.slug) {
-      return;
-    }
-    loadStats(api, {
-      orgId: organization?.slug,
-      query: {
-        since: (new Date().getTime() / 1000 - 3600 * 24).toString(),
-        stat: 'generated',
-        group: 'project',
-      },
-    });
-  }, [organization?.slug, api]);
+  } = useQuery({...accessRequestsOptions, retry: false});
 
   const handleRemoveAccessRequest = useCallback(
     (id: string, isApproved: boolean) => {
@@ -58,10 +37,14 @@ export function OrganizationTeamsContainer(props: RouteComponentProps<{}, {}>) {
       const newRequestList = requestList.filter(request => request.id !== id);
 
       // Update the cache with the new value
-      setApiQueryData(queryClient, queryKey, newRequestList);
+      queryClient.setQueryData(accessRequestsOptions.queryKey, oldData => ({
+        ...oldData,
+        json: newRequestList,
+        headers: oldData?.headers ?? {},
+      }));
 
       // To be safer, trigger a refetch to ensure data is correct
-      queryClient.invalidateQueries({queryKey});
+      queryClient.invalidateQueries({queryKey: accessRequestsOptions.queryKey});
 
       if (isApproved && requestToRemove) {
         const team = requestToRemove.team;
@@ -71,7 +54,7 @@ export function OrganizationTeamsContainer(props: RouteComponentProps<{}, {}>) {
         });
       }
     },
-    [requestList, queryKey, queryClient]
+    [requestList, accessRequestsOptions.queryKey, queryClient]
   );
 
   // Can't do anything if we don't have an organization
@@ -89,14 +72,11 @@ export function OrganizationTeamsContainer(props: RouteComponentProps<{}, {}>) {
 
   return (
     <OrganizationTeams
-      {...props}
+      organization={organization}
       access={new Set(organization?.access)}
       features={new Set(organization?.features)}
-      organization={organization}
       requestList={requestList}
       onRemoveAccessRequest={handleRemoveAccessRequest}
     />
   );
 }
-
-export default OrganizationTeamsContainer;

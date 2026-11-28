@@ -1,82 +1,57 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useRef} from 'react';
 import type {DragEndEvent} from '@dnd-kit/core';
 import {arrayMove} from '@dnd-kit/sortable';
 
-export type Column = {
-  column: string | undefined;
-  id: number;
-};
+import {uniqueId} from 'sentry/utils/guid';
 
-interface UseDragAndDropColumnsProps {
-  columns: string[];
-  setColumns: (columns: string[]) => void;
+export type Column<T> = {column: T; id: number; uniqueId: string};
+
+interface UseDragAndDropColumnsProps<T> {
+  columns: T[];
+  setColumns: (columns: T[], op: 'insert' | 'update' | 'delete' | 'reorder') => void;
+  canReorder?: (oldIndex: number, newIndex: number) => boolean;
 }
 
-const extractColumns = (editableColumns: Column[]) => {
-  return editableColumns.map(({column}) => column ?? '');
-};
+export function useDragNDropColumns<T>({
+  columns,
+  setColumns,
+  canReorder,
+}: UseDragAndDropColumnsProps<T>) {
+  const uniqueIdsRef = useRef<string[]>([]);
 
-export function useDragNDropColumns({columns, setColumns}: UseDragAndDropColumnsProps) {
-  const mappedColumns = useMemo(() => {
-    return columns.map((column, i) => ({id: i + 1, column}));
-  }, [columns]);
-
-  const [editableColumns, setEditableColumns] = useState<Column[]>(mappedColumns);
-
-  useEffect(() => {
-    setEditableColumns(prevEditableColumns => {
-      // Only update if there's a change between columns and editableColumns
-      if (
-        JSON.stringify(prevEditableColumns.map(c => c.column)) !== JSON.stringify(columns)
-      ) {
-        return mappedColumns;
-      }
-      return prevEditableColumns;
-    });
-  }, [columns, mappedColumns]);
-
-  const [nextId, setNextId] = useState(editableColumns.length + 1);
-
-  function insertColumn() {
-    setEditableColumns(oldEditableColumns => {
-      const newEditableColumns = oldEditableColumns.slice();
-      newEditableColumns.push({id: nextId, column: undefined});
-
-      setNextId(nextId + 1); // make sure to increment the id for the next time
-
-      setColumns(extractColumns(newEditableColumns));
-
-      return newEditableColumns;
-    });
+  // oxlint-disable-next-line react/refs
+  uniqueIdsRef.current.length = Math.min(uniqueIdsRef.current.length, columns.length);
+  // oxlint-disable-next-line react/refs
+  while (uniqueIdsRef.current.length < columns.length) {
+    // oxlint-disable-next-line react/refs
+    uniqueIdsRef.current.push(uniqueId());
   }
 
-  function updateColumnAtIndex(i: number, column: string) {
-    setEditableColumns(oldEditableColumns => {
-      const newEditableColumns = [...oldEditableColumns];
-      newEditableColumns[i]!.column = column;
+  // oxlint-disable-next-line react/refs
+  const editableColumns = columns.map((column, i) => ({
+    id: i + 1,
+    uniqueId: uniqueIdsRef.current[i]!,
+    column,
+  }));
 
-      setColumns(extractColumns(newEditableColumns));
+  function insertColumn(column: T) {
+    uniqueIdsRef.current = [...uniqueIdsRef.current, uniqueId()];
+    setColumns([...columns, column], 'insert');
+  }
 
-      return newEditableColumns;
-    });
+  function updateColumnAtIndex(i: number, column: T) {
+    setColumns(
+      columns.map((col: T, j: number) => (i === j ? column : col)),
+      'update'
+    );
   }
 
   function deleteColumnAtIndex(i: number) {
-    setEditableColumns(oldEditableColumns => {
-      if (oldEditableColumns.length === 1) {
-        setColumns(['']);
-        return [{id: 1, column: undefined}];
-      }
-
-      const newEditableColumns = [
-        ...oldEditableColumns.slice(0, i),
-        ...oldEditableColumns.slice(i + 1),
-      ];
-
-      setColumns(extractColumns(newEditableColumns));
-
-      return newEditableColumns;
-    });
+    uniqueIdsRef.current = uniqueIdsRef.current.filter((_, j) => i !== j);
+    setColumns(
+      columns.filter((_: T, j: number) => i !== j),
+      'delete'
+    );
   }
 
   function onDragEnd(event: DragEndEvent) {
@@ -85,14 +60,11 @@ export function useDragNDropColumns({columns, setColumns}: UseDragAndDropColumns
     if (active.id !== over?.id) {
       const oldIndex = editableColumns.findIndex(({id}) => id === active.id);
       const newIndex = editableColumns.findIndex(({id}) => id === over?.id);
-
-      setEditableColumns(oldEditableColumns => {
-        const newEditableColumns = arrayMove(oldEditableColumns, oldIndex, newIndex);
-
-        setColumns(extractColumns(newEditableColumns));
-
-        return newEditableColumns;
-      });
+      if (oldIndex < 0 || newIndex < 0 || canReorder?.(oldIndex, newIndex) === false) {
+        return;
+      }
+      uniqueIdsRef.current = arrayMove(uniqueIdsRef.current, oldIndex, newIndex);
+      setColumns(arrayMove(columns, oldIndex, newIndex), 'reorder');
     }
   }
 

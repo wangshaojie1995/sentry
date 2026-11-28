@@ -1,99 +1,72 @@
-import {Component} from 'react';
+import {useMemo, useState} from 'react';
 import styled from '@emotion/styled';
-import debounce from 'lodash/debounce';
+import {useDebouncedValue} from '@tanstack/react-pacer';
+import {useQuery} from '@tanstack/react-query';
 
-import type {Client} from 'sentry/api';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import IdBadge from 'sentry/components/idBadge';
-import {Tooltip} from 'sentry/components/tooltip';
+import {Select, type StylesConfig, type SelectValue} from '@sentry/scraps/select';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {UserBadge} from 'sentry/components/idBadge/userBadge';
 import {t} from 'sentry/locale';
-import MemberListStore from 'sentry/stores/memberListStore';
-import type {Member, Organization} from 'sentry/types/organization';
+import type {Organization} from 'sentry/types/organization';
 import type {User} from 'sentry/types/user';
-import withApi from 'sentry/utils/withApi';
+import {useProjectMembersQueryOptions} from 'sentry/utils/members/projectMembers';
+import {
+  memberUsersQueryOptions,
+  selectUsersFromMembers,
+} from 'sentry/utils/members/shared';
 
 const getSearchKeyForUser = (user: User) =>
   `${user.email?.toLowerCase()} ${user.name?.toLowerCase()}`;
 
-type MentionableUser = {
-  actor: {
-    id: string;
-    name: string;
-    type: 'user';
-  };
+type SelectMemberValue = null | number | string | undefined;
+
+interface MentionableUser extends SelectValue<string> {
+  actor: {email: string; id: string; name: string; type: 'user'};
   label: React.ReactElement;
   searchKey: string;
-  value: string;
-  disabled?: boolean;
-};
+  user: User;
+}
 
-type Props = {
-  api: Client;
-  onChange: (value: any) => any;
+interface Props {
+  onChange: (value: MentionableUser) => void;
   organization: Organization;
-  value: any;
-  disabled?: boolean;
-  onInputChange?: (value: any) => any;
-  placeholder?: string;
-  styles?: {control?: (provided: any) => any};
-};
+  value: SelectMemberValue;
+  'aria-label'?: string;
+  projectIds?: readonly string[];
+  styles?: StylesConfig;
+}
 
-type State = {
-  inputValue: string;
-  loading: boolean;
-  memberListLoading: boolean;
-  options: MentionableUser[] | null;
-};
+interface FilterOption {
+  searchKey: string;
+}
 
-type FilterOption<T> = {
-  data: T;
-  label: React.ReactNode;
-  value: string;
-};
+function filterMemberOption(option: FilterOption, filterText: string) {
+  return option.searchKey.includes(filterText.toLowerCase());
+}
 
-/**
- * A component that allows you to select either members and/or teams
- */
-class SelectMembers extends Component<Props, State> {
-  state: State = {
-    loading: false,
-    inputValue: '',
-    options: null,
-    memberListLoading: MemberListStore.state.loading,
-  };
-
-  componentWillUnmount() {
-    this.unlisteners.forEach(listener => {
-      if (typeof listener === 'function') {
-        listener();
-      }
-    });
-  }
-
-  unlisteners = [
-    MemberListStore.listen(
-      () => this.setState({memberListLoading: MemberListStore.state.loading}),
-      undefined
-    ),
-  ];
-
-  renderUserBadge = (user: User) => (
-    <IdBadge avatarSize={24} user={user} hideEmail disableLink />
-  );
-
-  createMentionableUser = (user: User): MentionableUser => ({
+function createMentionableUser(user: User): MentionableUser {
+  return {
     value: user.id,
-    label: this.renderUserBadge(user),
+    label: (
+      <UserBadge
+        avatarSize={20}
+        user={user}
+        minHeight="32px"
+        hideEmail
+        description={user.name && user.name !== user.email ? user.email : undefined}
+      />
+    ),
     searchKey: getSearchKeyForUser(user),
-    actor: {
-      type: 'user',
-      id: user.id,
-      name: user.name,
-    },
-  });
+    user,
+    actor: {type: 'user', email: user.email, id: user.id, name: user.name},
+  };
+}
 
-  createUnmentionableUser = ({user}: any) => ({
-    ...this.createMentionableUser(user),
+function createUnmentionableUser(user: User): MentionableUser {
+  const option = createMentionableUser(user);
+  return {
+    ...option,
     disabled: true,
     label: (
       <DisabledLabel>
@@ -101,116 +74,110 @@ class SelectMembers extends Component<Props, State> {
           position="left"
           title={t('%s is not a member of project', user.name || user.email)}
         >
-          {this.renderUserBadge(user)}
+          {option.label}
         </Tooltip>
       </DisabledLabel>
     ),
+  };
+}
+
+function MemberValue({option}: {option: MentionableUser}) {
+  return <UserBadge avatarSize={20} user={option.user} hideEmail />;
+}
+
+/**
+ * A component that allows you to select organization members.
+ */
+function SelectMembers({
+  'aria-label': ariaLabel,
+  onChange,
+  organization,
+  projectIds,
+  styles,
+  value,
+}: Props) {
+  const [search, setSearch] = useState('');
+  const [debouncedSearch] = useDebouncedValue(search, {wait: 250});
+  const {data: users = [], isPending: memberListLoading} = useQuery({
+    ...useProjectMembersQueryOptions(projectIds),
+    select: resp => selectUsersFromMembers(resp.json),
   });
+  const searchMembersQuery = useQuery({
+    ...memberUsersQueryOptions({orgSlug: organization.slug, search: debouncedSearch}),
+    enabled: debouncedSearch !== '',
+    placeholderData: previousData => (debouncedSearch ? previousData : undefined),
+  });
+  const searchLoading = debouncedSearch !== '' && searchMembersQuery.isFetching;
 
-  getMentionableUsers() {
-    return MemberListStore.getAll().map(this.createMentionableUser);
-  }
+  const currentOptions = useMemo(() => {
+    const searchedUsers = debouncedSearch ? (searchMembersQuery.data ?? []) : [];
+    const usersInProjectById = new Set(users.map(({id}) => id));
+    return [
+      ...users.map(createMentionableUser),
+      ...searchedUsers
+        .filter(user => !usersInProjectById.has(user.id))
+        .map(createUnmentionableUser),
+    ];
+  }, [users, debouncedSearch, searchMembersQuery.data]);
 
-  handleChange = (newValue: any) => {
-    this.props.onChange(newValue);
-  };
+  const selectedValue = value === null || value === undefined ? undefined : String(value);
+  const hasSelectedMember = currentOptions.some(option => option.value === selectedValue);
 
-  handleInputChange = (inputValue: any) => {
-    this.setState({inputValue});
+  const selectStyles: StylesConfig = useMemo(
+    () => ({
+      ...styles,
+      menu: (provided, state) => ({
+        ...provided,
+        ...styles?.menu?.(provided, state),
+        width: 320,
+      }),
+      menuList: (provided, state) => ({
+        ...provided,
+        ...styles?.menuList?.(provided, state),
+        '.option > div': {paddingBlock: 4},
+      }),
+      input: (provided, state) => ({
+        ...provided,
+        ...styles?.input?.(provided, state),
+        // Align the caret after the selected member's 20px avatar and 6px gap.
+        paddingLeft: hasSelectedMember && !search ? 26 : 0,
+      }),
+      option: (provided, state) => ({
+        ...provided,
+        svg: {color: state.isSelected ? '#fff' : undefined},
+      }),
+    }),
+    [styles, hasSelectedMember, search]
+  );
 
-    if (this.props.onInputChange) {
-      this.props.onInputChange(inputValue);
-    }
-  };
-
-  queryMembers = debounce((query, cb) => {
-    const {api, organization} = this.props;
-
-    // Because this function is debounced, the component can potentially be
-    // unmounted before this fires, in which case, `api` is null
-    if (!api) {
-      return null;
-    }
-
-    return api
-      .requestPromise(`/organizations/${organization.slug}/members/`, {
-        query: {query},
-      })
-      .then(
-        (data: Member[]) => cb(null, data),
-        err => cb(err)
-      );
-  }, 250);
-
-  handleLoadOptions = (): Promise<MentionableUser[]> => {
-    const usersInProject = this.getMentionableUsers();
-    const usersInProjectById = usersInProject.map(({actor}) => actor.id);
-
-    // Return a promise for `react-select`
-    return new Promise((resolve, reject) => {
-      this.queryMembers(this.state.inputValue, (err: any, result: any) => {
-        if (err) {
-          reject(err);
-        } else {
-          resolve(result);
-        }
-      });
-    })
-      .then(
-        members =>
-          // Be careful here as we actually want the `users` object, otherwise it means user
-          // has not registered for sentry yet, but has been invited
-          (members
-            ? (members as Member[])
-                .filter(({user}) => user && !usersInProjectById.includes(user.id))
-                .map(this.createUnmentionableUser)
-            : []) as MentionableUser[]
-      )
-      .then((members: MentionableUser[]) => {
-        const options = [...usersInProject, ...members];
-        this.setState({options});
-        return options;
-      });
-  };
-
-  render() {
-    const {placeholder, styles} = this.props;
-
-    // If memberList is still loading we need to disable a placeholder Select,
-    // otherwise `react-select` will call `loadOptions` and prematurely load
-    // options
-    if (this.state.memberListLoading) {
-      return <StyledSelectControl isDisabled placeholder={t('Loading')} />;
-    }
-
+  // Keep the select disabled until project-scoped members have loaded so the
+  // default option set is complete before users can search.
+  if (memberListLoading) {
     return (
-      <StyledSelectControl
-        filterOption={(option: FilterOption<MentionableUser>, filterText: string) =>
-          option?.data?.searchKey?.indexOf(filterText) > -1
-        }
-        loadOptions={this.handleLoadOptions}
-        defaultOptions
-        async
-        isDisabled={this.props.disabled}
-        cacheOptions={false}
-        placeholder={placeholder}
-        onInputChange={this.handleInputChange}
-        onChange={this.handleChange}
-        value={this.state.options?.find(({value}) => value === this.props.value)}
-        styles={{
-          ...(styles ?? {}),
-          // @ts-expect-error TS(7006): Parameter 'provided' implicitly has an 'any' type.
-          option: (provided, state: any) => ({
-            ...provided,
-
-            svg: {
-              color: state.isSelected && state.theme.white,
-            },
-          }),
-        }}
+      <Select
+        aria-label={ariaLabel}
+        disabled
+        options={[]}
+        value={null}
+        placeholder={t('Loading')}
+        styles={selectStyles}
       />
     );
   }
+
+  return (
+    <Select<string, MentionableUser>
+      aria-label={ariaLabel}
+      options={currentOptions}
+      components={{Value: MemberValue}}
+      filterOption={filterMemberOption}
+      isLoading={searchLoading}
+      onInputChange={setSearch}
+      onChange={option => onChange(option)}
+      value={selectedValue ?? null}
+      styles={selectStyles}
+    />
+  );
 }
 
 const DisabledLabel = styled('div')`
@@ -219,14 +186,5 @@ const DisabledLabel = styled('div')`
   overflow: hidden; /* Needed so that "Add to team" button can fit */
 `;
 
-const StyledSelectControl = styled(SelectControl)`
-  .Select-value {
-    display: flex;
-    align-items: center;
-  }
-  .Select-input {
-    margin-left: 32px;
-  }
-`;
-
-export default withApi(SelectMembers);
+// eslint-disable-next-line @sentry/no-default-exports
+export default SelectMembers;

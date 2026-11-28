@@ -5,11 +5,8 @@ from sentry.new_migrations.monkey.special import SafeRunSQL
 
 
 class Migration(CheckedMigration):
-
     initial = True
 
     dependencies = []
-
-    allow_run_sql = False
 
     operations = [SafeRunSQL("select 1;")]

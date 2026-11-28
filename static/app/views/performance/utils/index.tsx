@@ -1,49 +1,31 @@
+import {useQuery} from '@tanstack/react-query';
 import type {Location} from 'history';
 
-import {ALL_ACCESS_PROJECTS} from 'sentry/constants/pageFilters';
+import {ALL_ACCESS_PROJECTS} from 'sentry/components/pageFilters/constants';
 import {backend, frontend, mobile} from 'sentry/data/platformCategories';
 import {t} from 'sentry/locale';
 import type {PageFilters} from 'sentry/types/core';
-import type {
-  NewQuery,
-  Organization,
-  OrganizationSummary,
-} from 'sentry/types/organization';
+import type {NewQuery, Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import type {ReleaseProject} from 'sentry/types/release';
-import {trackAnalytics} from 'sentry/utils/analytics';
-import toArray from 'sentry/utils/array/toArray';
-import {browserHistory} from 'sentry/utils/browserHistory';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {toArray} from 'sentry/utils/array/toArray';
 import type {EventData} from 'sentry/utils/discover/eventView';
-import EventView from 'sentry/utils/discover/eventView';
+import {EventView} from 'sentry/utils/discover/eventView';
 import {TRACING_FIELDS} from 'sentry/utils/discover/fields';
 import {SavedQueryDatasets} from 'sentry/utils/discover/types';
 import {statsPeriodToDays} from 'sentry/utils/duration/statsPeriodToDays';
-import getCurrentSentryReactRootSpan from 'sentry/utils/getCurrentSentryReactRootSpan';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {getCurrentSentryReactRootSpan} from 'sentry/utils/getCurrentSentryReactRootSpan';
 import {decodeScalar} from 'sentry/utils/queryString';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 import {hasDatasetSelector} from 'sentry/views/dashboards/utils';
 import {DOMAIN_VIEW_BASE_URL} from 'sentry/views/insights/pages/settings';
 import type {DomainView} from 'sentry/views/insights/pages/useFilters';
 
-import {DEFAULT_MAX_DURATION} from '../trends/utils';
-
-export const QUERY_KEYS = [
-  'environment',
-  'project',
-  'query',
-  'start',
-  'end',
-  'statsPeriod',
-] as const;
-
 export const UNPARAMETERIZED_TRANSACTION = '<< unparameterized >>'; // Represents 'other' transactions with high cardinality names that were dropped on the metrics dataset.
-const UNPARAMETRIZED_TRANSACTION = '<< unparametrized >>'; // Old spelling. Can be deleted in the future when all data for this transaction name is gone.
-export const EXCLUDE_METRICS_UNPARAM_CONDITIONS = `(!transaction:"${UNPARAMETERIZED_TRANSACTION}" AND !transaction:"${UNPARAMETRIZED_TRANSACTION}")`;
 const SHOW_UNPARAM_BANNER = 'showUnparameterizedBanner';
 
 export enum DiscoverQueryPageSource {
@@ -78,7 +60,7 @@ export function createUnnamedTransactionsDiscoverTarget(props: {
     props.location
   ).withSorts([{field: 'epm', kind: 'desc'}]);
   const target = discoverEventView.getResultsViewUrlTarget(
-    props.organization.slug,
+    props.organization,
     false,
     hasDatasetSelector(props.organization) ? SavedQueryDatasets.TRANSACTIONS : undefined
   );
@@ -105,9 +87,7 @@ const FRONTEND_PLATFORMS: string[] = frontend.filter(
     // Next, Remix and Sveltekit have both, frontend and backend transactions.
     !['javascript-nextjs', 'javascript-remix', 'javascript-sveltekit'].includes(platform)
 );
-const BACKEND_PLATFORMS: string[] = backend.filter(
-  platform => platform !== 'native' && platform !== 'nintendo-switch'
-);
+const BACKEND_PLATFORMS: string[] = backend.filter(platform => platform !== 'native');
 const MOBILE_PLATFORMS: string[] = [...mobile];
 
 export function platformToPerformanceType(
@@ -168,7 +148,7 @@ export function platformToDomainView(
 /**
  * Used for transaction summary to determine appropriate columns on a page, since there is no display field set for the page.
  */
-export function platformAndConditionsToPerformanceType(
+function platformAndConditionsToPerformanceType(
   projects: Project[],
   eventView: EventView
 ) {
@@ -176,7 +156,7 @@ export function platformAndConditionsToPerformanceType(
   if (performanceType === ProjectPerformanceType.FRONTEND) {
     const conditions = new MutableSearch(eventView.query);
     const ops = conditions.getFilterValues('!transaction.op');
-    if (ops.some(op => op === 'pageload')) {
+    if (ops.includes('pageload')) {
       return ProjectPerformanceType.FRONTEND_OTHER;
     }
   }
@@ -203,119 +183,30 @@ export function isSummaryViewFrontend(eventView: EventView, projects: Project[])
   );
 }
 
-// TODO - remove in favour of `getPerformanceBaseUrl`
-export function getPerformanceLandingUrl(organization: OrganizationSummary): string {
-  return `${getPerformanceBaseUrl(organization.slug)}/`;
-}
-
-export function getPerformanceTrendsUrl(
-  organization: OrganizationSummary,
-  view?: DomainView
-): string {
-  return `${getPerformanceBaseUrl(organization.slug, view)}/trends/`;
-}
-
-export function getTransactionSearchQuery(location: Location, query: string = '') {
+export function getTransactionSearchQuery(location: Location, query = '') {
   return decodeScalar(location.query.query, query).trim();
 }
 
-export function handleTrendsClick({
-  location,
-  organization,
-  projectPlatforms,
-}: {
-  location: Location;
-  organization: Organization;
-  projectPlatforms: string;
-}) {
-  trackAnalytics('performance_views.change_view', {
-    organization,
-    view_name: 'TRENDS',
-    project_platforms: projectPlatforms,
-  });
-
-  const target = trendsTargetRoute({location, organization});
-
-  browserHistory.push(normalizeUrl(target));
-}
-
-export function trendsTargetRoute({
-  location,
-  organization,
-  initialConditions,
-  additionalQuery,
-  view,
-}: {
-  location: Location;
-  organization: Organization;
-  additionalQuery?: {[x: string]: string};
-  initialConditions?: MutableSearch;
-  view?: DomainView;
-}) {
-  const newQuery = {
-    ...location.query,
-    ...additionalQuery,
-  };
-
-  const query = decodeScalar(location.query.query, '');
-  const conditions = new MutableSearch(query);
-
-  const modifiedConditions = initialConditions ?? new MutableSearch([]);
-
-  // Trends on metrics don't need these conditions
-  if (!organization.features.includes('performance-new-trends')) {
-    // No need to carry over tpm filters to transaction summary
-    if (conditions.hasFilter('tpm()')) {
-      modifiedConditions.setFilterValues('tpm()', conditions.getFilterValues('tpm()'));
-    } else {
-      modifiedConditions.setFilterValues('tpm()', ['>0.01']);
-    }
-
-    if (conditions.hasFilter('transaction.duration')) {
-      modifiedConditions.setFilterValues(
-        'transaction.duration',
-        conditions.getFilterValues('transaction.duration')
-      );
-    } else {
-      modifiedConditions.setFilterValues('transaction.duration', [
-        '>0',
-        `<${DEFAULT_MAX_DURATION}`,
-      ]);
-    }
-  }
-  newQuery.query = modifiedConditions.formatString();
-
-  return {pathname: getPerformanceTrendsUrl(organization, view), query: {...newQuery}};
-}
-
-export function removeTracingKeysFromSearch(
-  currentFilter: MutableSearch,
-  options: {excludeTagKeys: Set<string>} = {
-    excludeTagKeys: new Set([
-      // event type can be "transaction" but we're searching for issues
-      'event.type',
-      // the project is already determined by the transaction,
-      // and issue search does not support the project filter
-      'project',
-    ]),
-  }
-) {
+export function removeTracingKeysFromSearch(currentFilter: MutableSearch) {
   currentFilter.getFilterKeys().forEach(tagKey => {
-    const searchKey = tagKey.startsWith('!') ? tagKey.substring(1) : tagKey;
-    // Remove aggregates and transaction event fields
-    if (
-      // aggregates
-      searchKey.match(/\w+\(.*\)/) ||
-      // transaction event fields
-      TRACING_FIELDS.includes(searchKey) ||
-      // tags that we don't want to pass to pass to issue search
-      options.excludeTagKeys.has(searchKey)
-    ) {
+    if (shouldExcludeTracingKeys(tagKey)) {
       currentFilter.removeFilter(tagKey);
     }
   });
 
   return currentFilter;
+}
+
+export function shouldExcludeTracingKeys(tagKey: string): boolean {
+  // Remove aggregates and transaction event fields
+  const searchKey = tagKey.startsWith('!') ? tagKey.substring(1) : tagKey;
+
+  return (
+    searchKey.match(/\w+\(.*\)/) !== null ||
+    TRACING_FIELDS.includes(searchKey) ||
+    searchKey === 'event.type' ||
+    searchKey === 'project'
+  );
 }
 
 export function addRoutePerformanceContext(selection: PageFilters) {
@@ -358,10 +249,7 @@ export function getIsMultiProject(projects: readonly number[] | number[]) {
   return false;
 }
 
-export function getSelectedProjectPlatformsArray(
-  location: Location,
-  projects: Project[]
-) {
+function getSelectedProjectPlatformsArray(location: Location, projects: Project[]) {
   const projectQuery = location.query.project;
   const selectedProjectIdSet = new Set(toArray(projectQuery));
 
@@ -403,24 +291,24 @@ export function usePerformanceGeneralProjectSettings(projectId?: number) {
   const stringProjectId = projectId?.toString();
   const project = projects.find(p => p.id === stringProjectId);
 
-  return useApiQuery<{enable_images: boolean}>(
-    [`/projects/${organization.slug}/${project?.slug}/performance/configure/`],
-    {
-      staleTime: 0,
-      enabled: Boolean(project),
-    }
-  );
+  return useQuery({
+    ...apiOptions.as<{enable_images: boolean}>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/performance/configure/',
+      {
+        path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: project?.slug!},
+        staleTime: 0,
+      }
+    ),
+    enabled: Boolean(project),
+  });
 }
 
 export function getPerformanceBaseUrl(
   orgSlug: string,
-  view?: DomainView,
-  bare: boolean = false
+  view: DomainView = 'backend',
+  bare = false
 ) {
-  let url = 'performance';
-  if (view) {
-    url = `${DOMAIN_VIEW_BASE_URL}/${view}`;
-  }
+  const url = `${DOMAIN_VIEW_BASE_URL}/${view}`;
 
   return bare ? url : normalizeUrl(`/organizations/${orgSlug}/${url}`);
 }

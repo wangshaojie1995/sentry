@@ -1,12 +1,27 @@
+from __future__ import annotations
+
 import logging
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
+from typing import TYPE_CHECKING, cast
+from typing import Any as TAny
 
 from django.conf import settings
 
+from sentry.silo.base import SiloMode
+from sentry.utils.flag import record_option
 from sentry.utils.hashlib import md5_text
-from sentry.utils.types import Any, type_from_value
+from sentry.utils.types import Any, Type, type_from_value
+
+if TYPE_CHECKING:
+    from sentry.options.store import GroupingInfo, Key, OptionsStore
+
+    # A read hook receives the key and its resolved registry entry and returns
+    # either a value to serve or READ_HOOK_FALLBACK to defer to the normal
+    # store/disk/default resolution.
+    ReadHook = Callable[[str, Key], object]
 
 # Prevent ourselves from clobbering the builtin
 _type = type
@@ -14,6 +29,15 @@ _type = type
 logger = logging.getLogger("sentry")
 
 NoneType = type(None)
+
+
+def _is_none_type(value: object) -> bool:
+    return value is NoneType
+
+
+# Returned by a read hook when it has no value to serve for the key. A unique
+# object so it can never collide with a value a hook might legitimately return.
+READ_HOOK_FALLBACK = object()
 
 
 class UpdateChannel(Enum):
@@ -86,9 +110,6 @@ DEFAULT_FLAGS = 1 << 0
 FLAG_IMMUTABLE = 1 << 1
 # Don't check/set in the datastore. Option only exists from file.
 FLAG_NOSTORE = 1 << 2
-# Values that should only exist in datastore, and shouldn't exist in
-# config files.
-FLAG_STOREONLY = 1 << 3
 # Values that must be defined for setup to be considered complete
 FLAG_REQUIRED = 1 << 4
 # If the value is defined on disk, use that and don't attempt to fetch from db.
@@ -148,7 +169,7 @@ WRITE_REQUIRED_FLAGS = {
 }
 
 
-def _make_cache_key(key):
+def _make_cache_key(key: str) -> str:
     return "o:%s" % md5_text(key).hexdigest()
 
 
@@ -170,11 +191,30 @@ class OptionsManager:
     constants in the global configuration.
     """
 
-    def __init__(self, store):
+    def __init__(self, store: OptionsStore):
         self.store = store
-        self.registry = {}
+        self.registry: dict[str, Key] = {}
+        # Optional hook consulted at the start of get(). Open-source Sentry leaves
+        # this unset; getsentry installs one to dual-read FLAG_AUTOMATOR_MODIFIABLE
+        # options from sentry-options.
+        self._read_hook: ReadHook | None = None
 
-    def set(self, key: str, value, coerce=True, channel: UpdateChannel = UpdateChannel.UNKNOWN):
+    def set_read_hook(self, hook: ReadHook | None) -> None:
+        """Install (or clear) a hook consulted at the start of every get().
+
+        Because the hook is consulted inside get() itself, every caller observes
+        it regardless of how they imported get — including references captured via
+        ``from sentry.options import get`` before the hook was installed.
+        """
+        self._read_hook = hook
+
+    def set(
+        self,
+        key: str,
+        value: object,
+        coerce: bool = True,
+        channel: UpdateChannel = UpdateChannel.UNKNOWN,
+    ) -> bool | None:
         """
         Set the value for an option. If the cache is unavailable the action will
         still succeed.
@@ -191,18 +231,16 @@ class OptionsManager:
         assert not_writable_reason not in [
             NotWritableReason.READONLY,
             NotWritableReason.CHANNEL_NOT_ALLOWED,
-        ], (
-            "%r cannot be changed at runtime" % key
-        )
+        ], "%r cannot be changed at runtime" % key
         # Enforce immutability if value is already set on disk
         assert not_writable_reason != NotWritableReason.OPTION_ON_DISK, (
             "%r cannot be changed at runtime because it is configured on disk" % key
         )
         # Enforce that the option has not been changed by a different UpdateChannel
         # that we cannot overwrite.
-        assert (
-            not_writable_reason != NotWritableReason.DRIFTED
-        ), f"Option {key} has drifted. Cannot overwrite"
+        assert not_writable_reason != NotWritableReason.DRIFTED, (
+            f"Option {key} has drifted. Cannot overwrite"
+        )
 
         opt = self.lookup_key(key)
         if coerce:
@@ -212,7 +250,7 @@ class OptionsManager:
 
         return self.store.set(opt, value, channel=channel)
 
-    def lookup_key(self, key: str):
+    def lookup_key(self, key: str) -> Key:
         try:
             return self.registry[key]
         except KeyError:
@@ -229,13 +267,13 @@ class OptionsManager:
     def make_key(
         self,
         name: str,
-        default,
-        type,
+        default: TAny,
+        type: Type[TAny],
         flags: int,
         ttl: int,
         grace: int,
-        grouping_info,
-    ):
+        grouping_info: GroupingInfo | None,
+    ) -> Key:
         from sentry.options.store import Key
 
         return Key(
@@ -251,11 +289,20 @@ class OptionsManager:
 
     def isset(self, key: str) -> bool:
         """
-        Check if a key is set on the local cache, network cache, or db in that order.
+        Check if a key is set to a not-None value in the local cache,
+        network cache, or db in that order.
+
+        This method *will not* write misses to the cache, and should not be used in
+        high-throughput situations.
+
         Keep in mind that if an option is deleted, any new calls to options.get()
         will repopulate the cache, resulting in this method to return true.
         """
         opt = self.lookup_key(key)
+
+        # Keep parity with get(): a value served by the read hook counts as set.
+        if self._read_hook is not None and self._read_hook(key, opt) is not READ_HOOK_FALLBACK:
+            return True
 
         if not opt.has_any_flag({FLAG_NOSTORE}):
             result = self.store.get(opt, silent=True)
@@ -270,7 +317,7 @@ class OptionsManager:
         """
         return key in settings.SENTRY_OPTIONS
 
-    def get(self, key: str, silent=False):
+    def get(self, key: str, silent: object = False) -> TAny:
         """
         Get the value of an option, falling back to the local configuration.
 
@@ -281,30 +328,47 @@ class OptionsManager:
         """
         # TODO(mattrobenolt): Perform validation on key returned for type Justin Case
         # values change. This case is unlikely, but good to cover our bases.
-        opt = self.lookup_key(key)
+        from sentry.utils import metrics
 
-        # First check if the option should exist on disk, and if it actually
-        # has a value set, let's use that one instead without even attempting
-        # to fetch from network storage.
-        if opt.has_any_flag({FLAG_PRIORITIZE_DISK}):
-            try:
-                result = settings.SENTRY_OPTIONS[key]
-            except KeyError:
-                pass
-            else:
-                if result is not None:
+        sentry_env = os.environ.get("CUSTOMER_ID", settings.SENTRY_LOCAL_CELL) or "unknown"
+        if SiloMode.get_current_mode() == SiloMode.CONTROL:
+            sentry_env = SiloMode.CONTROL.name
+
+        with metrics.timer(
+            "options.store.get",
+            tags={"key": key, "region": sentry_env},
+            sample_rate=0.01,
+        ) as tags:
+            opt = self.lookup_key(key)
+
+            if self._read_hook is not None:
+                result = self._read_hook(key, opt)
+                if result is not READ_HOOK_FALLBACK:
+                    tags["source"] = "hook"
+                    record_option(key, result)
                     return result
 
-        if not (opt.flags & FLAG_NOSTORE):
-            result = self.store.get(opt, silent=silent)
-            if result is not None:
-                return result
+            # First check if the option should exist on disk, and if it actually
+            # has a value set, let's use that one instead without even attempting
+            # to fetch from network storage.
+            if opt.has_any_flag({FLAG_PRIORITIZE_DISK}):
+                try:
+                    result = settings.SENTRY_OPTIONS[key]
+                except KeyError:
+                    pass
+                else:
+                    if result is not None:
+                        tags["source"] = "disk"
+                        record_option(key, result)
+                        return result
 
-        # Some values we don't want to allow them to be configured through
-        # config files and should only exist in the datastore
-        if opt.has_any_flag({FLAG_STOREONLY}):
-            optval = opt.default()
-        else:
+            if not (opt.flags & FLAG_NOSTORE):
+                result = self.store.get(opt, silent=cast(bool, silent))
+                if result is not None:
+                    tags["source"] = "store"
+                    record_option(key, result)
+                    return result
+
             try:
                 # default to the hardcoded local configuration for this key
                 optval = settings.SENTRY_OPTIONS[key]
@@ -313,12 +377,14 @@ class OptionsManager:
                     optval = settings.SENTRY_DEFAULT_OPTIONS[key]
                 except KeyError:
                     optval = opt.default()
-        # options already present in store are cached by store
-        # caching here to avoid database queries
-        self.store.set_cache(opt, optval)
-        return optval
+            # options already present in store are cached by store
+            # caching here to avoid database queries
+            self.store.set_cache(opt, optval)
+            tags["source"] = "default"
+            record_option(key, optval)
+            return optval
 
-    def delete(self, key: str):
+    def delete(self, key: str) -> bool:
         """
         Permanently remove the value of an option.
 
@@ -340,14 +406,14 @@ class OptionsManager:
     def register(
         self,
         key: str,
-        default=None,
-        type=None,
+        default: object | Callable[[], object] | None = None,
+        type: Type[TAny] | None = None,
         flags: int = DEFAULT_FLAGS,
         ttl: int = DEFAULT_KEY_TTL,
         grace: int = DEFAULT_KEY_GRACE,
         # Optional info about how to group options together in the _admin ui. Only applies to
         # options marked `FLAG_ADMIN_MODIFIABLE`
-        grouping_info=None,
+        grouping_info: GroupingInfo | None = None,
     ) -> None:
         assert key not in self.registry, "Option already registered: %r" % key
 
@@ -369,7 +435,7 @@ class OptionsManager:
         if not callable(default):
             default_value = default
 
-            def default():
+            def default() -> object:
                 return default_value
 
         else:
@@ -382,7 +448,7 @@ class OptionsManager:
             if default_value is None:
                 default_value = ""
 
-                def default():
+                def default() -> object:
                     return default_value
 
             type = type_from_value(default_value)
@@ -390,7 +456,7 @@ class OptionsManager:
         # We disallow None as a value for options since this is ambiguous and doesn't
         # really make sense as config options. There should be a sensible default
         # value instead that matches the type expected, rather than relying on None.
-        if type is NoneType:
+        if _is_none_type(type):
             raise TypeError("Options must not be None")
 
         # Make sure the type is correct at registration time
@@ -419,7 +485,7 @@ class OptionsManager:
             # Raise here or nah?
             raise UnknownOption(key)
 
-    def validate(self, options, warn=False):
+    def validate(self, options: Mapping[str, object], warn: bool = False) -> None:
         for k, v in options.items():
             try:
                 self.validate_option(k, v)
@@ -428,19 +494,18 @@ class OptionsManager:
                     raise
                 sys.stderr.write("* Unknown config option found: %s\n" % e)
 
-    def validate_option(self, key: str, value):
+    def validate_option(self, key: str, value: object) -> None:
         opt = self.lookup_key(key)
-        assert not (opt.flags & FLAG_STOREONLY), "%r is not allowed to be loaded from config" % key
         if not opt.type.test(value):
             raise TypeError(f"{key!r}: got {_type(value)!r}, expected {opt.type!r}")
 
-    def all(self):
+    def all(self) -> Iterable[Key]:
         """
         Return an iterator for all keys in the registry.
         """
         return self.registry.values()
 
-    def filter(self, flag: int | None = None):
+    def filter(self, flag: int | None = None) -> Iterable[Key]:
         """
         Return an iterator that's filtered by which flags are set on a key.
         """
@@ -460,11 +525,17 @@ class OptionsManager:
         opt = self.lookup_key(key)
         return self.store.get_last_update_channel(opt)
 
-    def can_update(self, key: str, value, channel: UpdateChannel) -> NotWritableReason | None:
+    def can_update(
+        self, key: str, value: object, channel: UpdateChannel, include_drift: bool = True
+    ) -> NotWritableReason | None:
         """
         Return the reason the provided channel cannot update the option
         to the provided value or None if there is no reason and the update
         is allowed.
+
+        Drift detection requires reading the current value from the option
+        store. Pass ``include_drift=False`` to skip it and rely only on
+        the option's registration and flags.
         """
 
         required_flag = WRITE_REQUIRED_FLAGS.get(channel)
@@ -480,13 +551,18 @@ class OptionsManager:
         if required_flag and not opt.has_any_flag({required_flag}):
             return NotWritableReason.CHANNEL_NOT_ALLOWED
 
+        if not include_drift:
+            return None
+
         if not self.isset(key):
             # If the option is not readonly and it is not stored in the
             # option store it means we are relying on default. So we can
             # update.
             return None
 
-        stored_value = self.get(key)
+        # Judge drift against the stored value, never a read-hook override:
+        # writability is governed by what is actually in the legacy store.
+        stored_value = self.store.get(opt, silent=True)
         if stored_value == value:
             # In theory options could have any type so this equality may
             # not be correct.

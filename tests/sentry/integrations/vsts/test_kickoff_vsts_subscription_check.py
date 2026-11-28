@@ -17,7 +17,10 @@ PROVIDER = "vsts"
 
 def _get_subscription_data(external_id: str) -> Mapping[str, Any]:
     integration = Integration.objects.get(provider=PROVIDER, external_id=external_id)
-    return integration.metadata["subscription"]
+    subscription = integration.metadata["subscription"]
+    if not isinstance(subscription, Mapping):
+        raise TypeError("VSTS integration has no subscription metadata")
+    return subscription
 
 
 def assert_no_subscription(external_id: str, subscription_id: str) -> None:
@@ -43,7 +46,7 @@ def assert_subscription(
 
 @control_silo_test
 class VstsSubscriptionCheckTest(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         responses.add(
             responses.GET,
             "https://vsts1.visualstudio.com/_apis/hooks/subscriptions/subscription1",
@@ -72,7 +75,7 @@ class VstsSubscriptionCheckTest(TestCase):
         )
 
     @responses.activate
-    def test_kickoff_subscription(self):
+    def test_kickoff_subscription(self) -> None:
         integration3_check_time = time()
         integration1 = self.create_provider_integration(
             provider=PROVIDER,
@@ -110,7 +113,7 @@ class VstsSubscriptionCheckTest(TestCase):
         assert_subscription("vsts3", "subscription3", check_time=integration3_check_time)
 
     @responses.activate
-    def test_kickoff_subscription_no_default_identity(self):
+    def test_kickoff_subscription_no_default_identity(self) -> None:
         integration = self.create_provider_integration(
             provider=PROVIDER,
             name="vsts1",

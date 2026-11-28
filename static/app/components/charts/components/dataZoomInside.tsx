@@ -11,15 +11,12 @@ const DEFAULT: InsideDataZoomComponentOption = {
   throttle: 50,
 };
 
-export default function DataZoomInside(
+export function dataZoomInside(
   props: InsideDataZoomComponentOption | InsideDataZoomComponentOption[]
 ): InsideDataZoomComponentOption[] {
   // `props` can be boolean, if so return default
   if (!props || !Array.isArray(props)) {
-    const dataZoom = {
-      ...DEFAULT,
-      ...props,
-    };
+    const dataZoom = {...DEFAULT, ...props};
     return [dataZoom];
   }
 

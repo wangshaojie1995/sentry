@@ -1,10 +1,9 @@
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import type {PlatformOption} from 'sentry/components/onboarding/gettingStartedDoc/types';
-import {PlatformOptionsControl} from 'sentry/components/onboarding/platformOptionsControl';
+import type {PlatformOption} from './gettingStartedDoc/types';
+import {PlatformOptionsControl} from './platformOptionsControl';
 
-describe('Onboarding Product Selection', function () {
+describe('Onboarding Product Selection', () => {
   const platformOptions: Record<string, PlatformOption> = {
     springBoot: {
       items: [
@@ -29,21 +28,15 @@ describe('Onboarding Product Selection', function () {
     },
   };
 
-  it('renders default state', function () {
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {
-            springBoot: 'v3',
-            packageManager: 'something-else',
-          },
-        },
-        params: {},
-      },
-    });
-
+  it('renders default state', () => {
     render(<PlatformOptionsControl platformOptions={platformOptions} />, {
-      router,
+      initialRouterConfig: {
+        location: {
+          pathname: '/mock-pathname/',
+          query: {springBoot: 'v3', packageManager: 'something-else'},
+        },
+        route: '/mock-pathname/',
+      },
     });
 
     // Find the Spring Boot option, preselected from the URL
@@ -74,22 +67,19 @@ describe('Onboarding Product Selection', function () {
     expect(languageKotlin).not.toBeChecked();
   });
 
-  it('updates the url on change', async function () {
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {
-            springBoot: 'v3',
-            packageManager: 'gradle',
+  it('updates the url on change', async () => {
+    const {router} = render(
+      <PlatformOptionsControl platformOptions={platformOptions} />,
+      {
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
+            query: {springBoot: 'v3', packageManager: 'gradle'},
           },
+          route: '/mock-pathname/',
         },
-        params: {},
-      },
-    });
-
-    render(<PlatformOptionsControl platformOptions={platformOptions} />, {
-      router,
-    });
+      }
+    );
 
     const springBootV3 = screen.getByRole('radio', {name: 'V3'});
     expect(springBootV3).toBeInTheDocument();
@@ -101,28 +91,30 @@ describe('Onboarding Product Selection', function () {
 
     await userEvent.click(springBootV2);
 
-    expect(router.replace).toHaveBeenCalledWith({
-      ...router.location,
-      query: {
-        springBoot: 'v2',
-        packageManager: 'gradle',
-      },
-    });
+    expect(router.location).toEqual(
+      expect.objectContaining({query: {springBoot: 'v2', packageManager: 'gradle'}})
+    );
   });
 
-  it('triggers onChange callback', async function () {
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {
-            springBoot: 'v3',
-            packageManager: 'gradle',
-          },
+  it('keeps history state on change', async () => {
+    const state = {fromProjectCreation: true};
+    const {router} = render(
+      <PlatformOptionsControl platformOptions={platformOptions} />,
+      {
+        initialRouterConfig: {
+          location: {pathname: '/mock-pathname/', query: {springBoot: 'v3'}, state},
+          route: '/mock-pathname/',
         },
-        params: {},
-      },
-    });
+      }
+    );
 
+    await userEvent.click(screen.getByRole('radio', {name: 'V2'}));
+
+    expect(router.location.query).toEqual({springBoot: 'v2'});
+    expect(router.location.state).toEqual(state);
+  });
+
+  it('triggers onChange callback', async () => {
     const handleChange = jest.fn();
 
     render(
@@ -131,7 +123,13 @@ describe('Onboarding Product Selection', function () {
         onChange={handleChange}
       />,
       {
-        router,
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname',
+            query: {springBoot: 'v3', packageManager: 'gradle'},
+          },
+          route: '/mock-pathname/',
+        },
       }
     );
 

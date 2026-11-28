@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import timedelta
 from unittest import mock
 from uuid import uuid4
@@ -6,13 +7,14 @@ import requests
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.exceptions import ParseError
+from rest_framework.response import Response
 
 from sentry.testutils.cases import APITestCase, SnubaTestCase
 from sentry.testutils.helpers.datetime import before_now
 
 
 class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.min_ago = before_now(minutes=1).replace(microsecond=0)
         self.day_ago = before_now(days=1).replace(microsecond=0)
@@ -24,9 +26,9 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
             kwargs={"organization_id_or_slug": self.project.organization.slug},
         )
         self.min_ago_iso = self.min_ago.isoformat()
-        self.features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        self.features = {"organizations:discover-basic": True}
 
-    def assert_facet(self, response, key, expected):
+    def assert_facet(self, response: Response, key: str, expected: Sequence[object]) -> None:
         actual = None
         for facet in response.data:
             if facet["key"] == key:
@@ -34,22 +36,34 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
                 break
         assert actual is not None, f"Could not find {key} facet in {response.data}"
         assert "topValues" in actual
-        key = lambda row: row["name"] if row["name"] is not None else ""
-        assert sorted(expected, key=key) == sorted(actual["topValues"], key=key)
+        sort_key = lambda row: row["name"] if row["name"] is not None else ""
+        assert sorted(expected, key=sort_key) == sorted(actual["topValues"], key=sort_key)
 
-    def test_performance_view_feature(self):
-        self.features.update(
-            {
-                "organizations:discover-basic": False,
-                "organizations:performance-view": True,
-            }
-        )
+    def test_without_discover_basic(self) -> None:
+        self.features.update({"organizations:discover-basic": False})
         with self.feature(self.features):
             response = self.client.get(self.url, data={"project": self.project.id}, format="json")
 
         assert response.status_code == 200, response.content
 
-    def test_simple(self):
+    def test_trace_timestamp_outside_retention(self) -> None:
+        with (
+            self.feature(self.features),
+            mock.patch("sentry.quotas.backend.get_event_retention", return_value=30),
+        ):
+            response = self.client.get(
+                self.url,
+                data={
+                    "project": self.project.id,
+                    "statsPeriod": "90d",
+                    "traceTimestamp": before_now(days=60).timestamp(),
+                },
+                format="json",
+            )
+
+        assert response.status_code == 400, response.content
+
+    def test_simple(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -85,7 +99,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "number", expected)
 
-    def test_order_by(self):
+    def test_order_by(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -119,9 +133,17 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
 
         assert response.status_code == 200, response.content
         keys = [facet["key"] for facet in response.data]
-        assert ["alpha", "beta", "charlie", "environment", "level", "project"] == keys
+        assert [
+            "alpha",
+            "beta",
+            "charlie",
+            "environment",
+            "interface_type",
+            "level",
+            "project",
+        ] == keys
 
-    def test_with_message_query(self):
+    def test_with_message_query(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -160,7 +182,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "color", expected)
 
-    def test_with_condition(self):
+    def test_with_condition(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -196,7 +218,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         expected = [{"count": 1, "name": "yellow", "value": "yellow"}]
         self.assert_facet(response, "color", expected)
 
-    def test_with_conditional_filter(self):
+    def test_with_conditional_filter(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -237,7 +259,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "color", expected)
 
-    def test_start_end(self):
+    def test_start_end(self) -> None:
         two_days_ago = self.day_ago - timedelta(days=1)
         hour_ago = self.min_ago - timedelta(hours=1)
         two_hours_ago = hour_ago - timedelta(hours=1)
@@ -286,7 +308,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         expected = [{"count": 2, "name": "red", "value": "red"}]
         self.assert_facet(response, "color", expected)
 
-    def test_excluded_tag(self):
+    def test_excluded_tag(self) -> None:
         self.user = self.create_user()
         self.user2 = self.create_user()
         self.store_event(
@@ -327,7 +349,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "user", expected)
 
-    def test_no_projects(self):
+    def test_no_projects(self) -> None:
         org = self.create_organization(owner=self.user)
         url = reverse(
             "sentry-api-0-organization-events-facets", kwargs={"organization_id_or_slug": org.slug}
@@ -337,16 +359,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         assert response.status_code == 200, response.content
         assert response.data == []
 
-    def test_multiple_projects_without_global_view(self):
-        self.store_event(data={"event_id": uuid4().hex}, project_id=self.project.id)
-        self.store_event(data={"event_id": uuid4().hex}, project_id=self.project2.id)
-
-        with self.feature("organizations:discover-basic"):
-            response = self.client.get(self.url, format="json")
-        assert response.status_code == 400, response.content
-        assert response.data == {"detail": "You cannot view events from multiple projects."}
-
-    def test_project_selected(self):
+    def test_project_selected(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -371,7 +384,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         expected = [{"name": "two", "value": "two", "count": 1}]
         self.assert_facet(response, "number", expected)
 
-    def test_project_filtered(self):
+    def test_project_filtered(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -398,7 +411,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         expected = [{"name": "two", "value": "two", "count": 1}]
         self.assert_facet(response, "number", expected)
 
-    def test_project_key(self):
+    def test_project_key(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -438,7 +451,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "project", expected)
 
-    def test_project_key_with_project_tag(self):
+    def test_project_key_with_project_tag(self) -> None:
         self.organization.flags.allow_joinleave = False
         self.organization.save()
 
@@ -492,7 +505,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
 
         self.assert_facet(response, "project", expected)
 
-    def test_malformed_query(self):
+    def test_malformed_query(self) -> None:
         self.store_event(data={"event_id": uuid4().hex}, project_id=self.project.id)
         self.store_event(data={"event_id": uuid4().hex}, project_id=self.project2.id)
 
@@ -504,14 +517,14 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         )
 
     @mock.patch("sentry.search.events.builder.base.raw_snql_query")
-    def test_handling_snuba_errors(self, mock_query):
+    def test_handling_snuba_errors(self, mock_query: mock.MagicMock) -> None:
         mock_query.side_effect = ParseError("test")
         with self.feature(self.features):
             response = self.client.get(self.url, format="json")
 
         assert response.status_code == 400, response.content
 
-    def test_environment(self):
+    def test_environment(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
@@ -585,7 +598,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
             ]
             self.assert_facet(response, "environment", expected)
 
-    def test_out_of_retention(self):
+    def test_out_of_retention(self) -> None:
         with self.options({"system.event-retention-days": 10}):
             with self.feature(self.features):
                 response = self.client.get(
@@ -599,7 +612,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         assert response.status_code == 400
 
     @mock.patch("sentry.utils.snuba.quantize_time")
-    def test_quantize_dates(self, mock_quantize):
+    def test_quantize_dates(self, mock_quantize: mock.MagicMock) -> None:
         mock_quantize.return_value = before_now(days=1)
         with self.feature("organizations:discover-basic"):
             # Don't quantize short time periods
@@ -631,12 +644,16 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
 
             assert len(mock_quantize.mock_calls) == 2
 
-    def test_device_class(self):
+    def test_device_class(self) -> None:
         self.store_event(
             data={
                 "event_id": uuid4().hex,
                 "timestamp": self.min_ago_iso,
-                "tags": {"device.class": "1"},
+                # Relay derives ``device.class`` from the device context rather
+                # than trusting a client-supplied tag.
+                "contexts": {
+                    "device": {"type": "device", "family": "iPhone", "model": "iPhone8,1"}
+                },
             },
             project_id=self.project2.id,
         )
@@ -644,7 +661,9 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
             data={
                 "event_id": uuid4().hex,
                 "timestamp": self.min_ago_iso,
-                "tags": {"device.class": "2"},
+                "contexts": {
+                    "device": {"type": "device", "family": "iPhone", "model": "iPhone10,1"}
+                },
             },
             project_id=self.project.id,
         )
@@ -652,7 +671,9 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
             data={
                 "event_id": uuid4().hex,
                 "timestamp": self.min_ago_iso,
-                "tags": {"device.class": "3"},
+                "contexts": {
+                    "device": {"type": "device", "family": "iPhone", "model": "iPhone14,3"}
+                },
             },
             project_id=self.project.id,
         )
@@ -668,7 +689,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "device.class", expected)
 
-    def test_with_cursor_parameter(self):
+    def test_with_cursor_parameter(self) -> None:
         test_project = self.create_project()
         test_tags = {
             "a": "one",
@@ -701,12 +722,16 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         assert links[1]["cursor"] == "0:10:0"
         assert len(response.data) == 10
 
-        # Loop over the first 10 tags to ensure they're in the results
-        for tag_key in list(test_tags.keys())[:10]:
+        # Loop over the first 9 tags to ensure they're in the results; the 10th
+        # slot is taken by "interface_type", which sorts between "i" and "j".
+        for tag_key in list(test_tags.keys())[:9]:
             expected = [
                 {"count": 1, "name": test_tags[tag_key], "value": test_tags[tag_key]},
             ]
             self.assert_facet(response, tag_key, expected)
+        self.assert_facet(
+            response, "interface_type", [{"count": 1, "name": "contexts", "value": "contexts"}]
+        )
 
         # Get the next page
         with self.feature(self.features):
@@ -719,7 +744,11 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
 
         assert response.status_code == 200, response.content
         assert links[1]["results"] == "false"  # There should be no more tags to fetch
-        assert len(response.data) == 2
+        assert len(response.data) == 3
+        expected = [
+            {"count": 1, "name": "ten", "value": "ten"},
+        ]
+        self.assert_facet(response, "j", expected)
         expected = [
             {"count": 1, "name": "eleven", "value": "eleven"},
         ]
@@ -729,7 +758,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "level", expected)
 
-    def test_projects_data_are_injected_on_first_page_with_multiple_projects_selected(self):
+    def test_projects_data_are_injected_on_first_page_with_multiple_projects_selected(self) -> None:
         test_project = self.create_project()
         test_project2 = self.create_project()
         test_tags = {
@@ -792,7 +821,10 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
 
         assert response.status_code == 200, response.content
         assert links[1]["results"] == "false"  # There should be no more tags to fetch
-        assert len(response.data) == 3
+        assert len(response.data) == 4
+        self.assert_facet(
+            response, "interface_type", [{"count": 1, "name": "contexts", "value": "contexts"}]
+        )
         expected = [
             {"count": 1, "name": "ten", "value": "ten"},
         ]
@@ -806,7 +838,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         ]
         self.assert_facet(response, "level", expected)
 
-    def test_multiple_pages_with_single_project(self):
+    def test_multiple_pages_with_single_project(self) -> None:
         test_project = self.create_project()
         test_tags = {str(i): str(i) for i in range(22)}
 
@@ -855,9 +887,9 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
 
         assert response.status_code == 200, response.content
         assert links[1]["results"] == "false"  # There should be no more tags to fetch
-        assert len(response.data) == 3
+        assert len(response.data) == 4
 
-    def test_multiple_pages_with_multiple_projects(self):
+    def test_multiple_pages_with_multiple_projects(self) -> None:
         test_project = self.create_project()
         test_project2 = self.create_project()
         test_tags = {str(i): str(i) for i in range(22)}  # At least 3 pages worth of information
@@ -915,9 +947,10 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
 
         assert response.status_code == 200, response.content
         assert links[1]["results"] == "false"  # There should be no more tags to fetch
-        assert len(response.data) == 4  # 4 because projects and levels were added to the base 22
+        # 5 because project, level and interface_type were added to the base 22
+        assert len(response.data) == 5
 
-    def test_get_all_tags(self):
+    def test_get_all_tags(self) -> None:
         test_project = self.create_project()
         test_tags = {str(i): str(i) for i in range(22)}
 
@@ -933,10 +966,10 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
             )
 
         assert response.status_code == 200, response.content
-        assert len(response.data) == 23
+        assert len(response.data) == 24
 
     @mock.patch("sentry.search.events.builder.base.raw_snql_query")
-    def test_dont_turbo_trace_queries(self, mock_run):
+    def test_dont_turbo_trace_queries(self, mock_run: mock.MagicMock) -> None:
         # Need to create more projects so we'll even want to turbo in the first place
         for _ in range(3):
             self.create_project()
@@ -947,7 +980,7 @@ class OrganizationEventsFacetsEndpointTest(SnubaTestCase, APITestCase):
         assert not mock_run.mock_calls[0].args[0].flags.turbo
 
     @mock.patch("sentry.search.events.builder.base.raw_snql_query")
-    def test_use_turbo_without_trace(self, mock_run):
+    def test_use_turbo_without_trace(self, mock_run: mock.MagicMock) -> None:
         # Need to create more projects so we'll even want to turbo in the first place
         for _ in range(3):
             self.create_project()

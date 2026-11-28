@@ -1,20 +1,31 @@
-import {t} from 'sentry/locale';
-import type {SelectValue} from 'sentry/types/core';
+import {Fragment} from 'react';
+import upperFirst from 'lodash/upperFirst';
 
-export type FineTuneField = {
+import {InfoTip} from '@sentry/scraps/info';
+import {ExternalLink} from '@sentry/scraps/link';
+import type {SelectValue} from '@sentry/scraps/select';
+
+import type {Field} from 'sentry/components/forms/types';
+import {DATA_CATEGORY_INFO} from 'sentry/constants';
+import {t, tct} from 'sentry/locale';
+import {DataCategoryExact} from 'sentry/types/core';
+
+import {getPricingDocsLinkForEventType} from './utils';
+
+interface FineTuneField {
   description: string;
   title: string;
   type: 'select';
   defaultValue?: string;
   options?: Array<SelectValue<string>>;
-};
+}
 
 // TODO: clean up unused fields
 export const ACCOUNT_NOTIFICATION_FIELDS: Record<string, FineTuneField> = {
   alerts: {
     title: t('Issue Alert Notifications'),
     description: t(
-      "Notifications from Alert Rules that your team has setup. You'll always receive notifications from Alerts configured to be sent directly to you."
+      'Notifications from Issue Alert rules, including rules set up to notify you directly. Metric alerts sent directly to you are always delivered.'
     ),
     type: 'select',
     options: [
@@ -49,7 +60,7 @@ export const ACCOUNT_NOTIFICATION_FIELDS: Record<string, FineTuneField> = {
   reports: {
     title: t('Weekly Reports'),
     description: t(
-      "Reports contain a summary of what's happened within the organization."
+      "Reports contain a summary of what's happened within the organization. Customize the report to include projects relevant to you."
     ),
     type: 'select',
     // API only saves organizations that have this disabled, so we should default to "On"
@@ -66,7 +77,6 @@ export const ACCOUNT_NOTIFICATION_FIELDS: Record<string, FineTuneField> = {
     // No choices here because it's going to have dynamic content
     // Component will create choices,
   },
-  // TODO(isabella): Once GA, replace the following with Spend Notifications
   quota: {
     title: t('Quota Notifications'),
     description: t(
@@ -89,9 +99,9 @@ export const ACCOUNT_NOTIFICATION_FIELDS: Record<string, FineTuneField> = {
     ],
   },
   brokenMonitors: {
-    title: t('Broken Monitors'),
+    title: t('Broken Cron Monitors'),
     description: t(
-      'Notifications for monitors that have been in a failing state for a prolonged period of time'
+      'Notifications for Cron Monitors that have been in a failing state for a prolonged period of time'
     ),
     type: 'select',
     options: [
@@ -108,4 +118,264 @@ export const ACCOUNT_NOTIFICATION_FIELDS: Record<string, FineTuneField> = {
     // No choices here because it's going to have dynamic content
     // Component will create choices
   },
+  inbox: {
+    title: t('Inbox'),
+    description: t(
+      'Choose which notifications are sent to you directly. All notifications will still appear in your inbox. These apply to all your orgs.'
+    ),
+    type: 'select',
+    // No choices here because the page renders one toggle per INBOX_FIELDS category
+  },
 };
+
+export const NOTIFICATION_SETTING_FIELDS = {
+  alerts: {
+    name: 'alerts',
+    type: 'select',
+    label: t('Issue Alerts'),
+    choices: [
+      ['always', t('On')],
+      ['never', t('Off')],
+    ],
+    help: t('Notifications sent from Alert rules that your team has set up.'),
+  },
+  workflow: {
+    name: 'workflow',
+    type: 'select',
+    label: t('Issue Workflow'),
+    choices: [
+      ['always', t('On')],
+      ['subscribe_only', t('Only Subscribed Issues')],
+      ['never', t('Off')],
+    ],
+    help: t('Changes in issue assignment, resolution status, and comments.'),
+  },
+  deploy: {
+    name: 'deploy',
+    type: 'select',
+    label: t('Deploys'),
+    choices: [
+      ['always', t('On')],
+      ['committed_only', t('Releases with My Commits')],
+      ['never', t('Off')],
+    ],
+    help: t('Release, environment, and commit overviews.'),
+  },
+  provider: {
+    name: 'provider',
+    type: 'select',
+    label: t('Delivery Method'),
+    choices: [
+      ['email', t('Email')],
+      ['slack', t('Slack')],
+      ['slack_staging', t('Slack (Staging)')],
+      ['msteams', t('Microsoft Teams')],
+    ],
+    help: t('Where personal notifications will be sent.'),
+    multiple: true,
+    onChange: val => {
+      // This is a little hack to prevent this field from being empty.
+      // TODO(nisanthan): need to prevent showing the clearable on. the multi-select when its only 1 value.
+      if (!val || val.length === 0) {
+        throw new Error('Invalid selection. Field cannot be empty.');
+      }
+    },
+  },
+  approval: {
+    name: 'approval',
+    type: 'select',
+    label: t('Nudges'),
+    choices: [
+      ['always', t('On')],
+      ['never', t('Off')],
+    ],
+    help: t('Notifications that require review or approval.'),
+  },
+  quota: {
+    name: 'quota',
+    type: 'select',
+    label: t('Quota'),
+    choices: [
+      ['always', t('On')],
+      ['never', t('Off')],
+    ],
+    help: t('Error, transaction, replay, attachment, and cron monitor quota limits.'),
+  },
+  reports: {
+    name: 'reports',
+    type: 'select',
+    label: t('Weekly Reports'),
+    help: t('A summary of the past week for an organization.'),
+    choices: [
+      ['always', t('On')],
+      ['never', t('Off')],
+    ],
+  },
+  email: {
+    name: 'email routing',
+    type: 'blank',
+    choices: undefined,
+    label: t('Email Routing'),
+    help: t('Change the email address that receives notifications.'),
+  },
+  spikeProtection: {
+    name: 'spikeProtection',
+    type: 'select',
+    label: t('Spike Protection Notifications'),
+    choices: [
+      ['always', t('On')],
+      ['never', t('Off')],
+    ],
+    help: t('Notifications about spikes on a per project basis.'),
+  },
+  brokenMonitors: {
+    name: 'brokenMonitors',
+    type: 'select',
+    label: t('Broken Cron Monitors'),
+    choices: [
+      ['always', t('On')],
+      ['never', t('Off')],
+    ],
+    help: t(
+      'Notifications for Cron Monitors that have been in a failing state for a prolonged period of time'
+    ),
+  },
+  inbox: {
+    name: 'inbox',
+    type: 'blank',
+    choices: undefined,
+    label: t('Inbox'),
+    help: t(
+      'Critical notifications that need your attention land in Inbox. Optionally receive them via email or Slack too.'
+    ),
+  },
+  // legacy options
+  personalActivityNotifications: {
+    name: 'personalActivityNotifications',
+    type: 'select',
+    label: t('My Own Activity'),
+    choices: [
+      [true as any, t('On')],
+      [false as any, t('Off')],
+    ],
+    help: t('Notifications about your own actions on Sentry.'),
+  },
+  selfAssignOnResolve: {
+    name: 'selfAssignOnResolve',
+    type: 'select',
+    label: t('Resolve and Auto-Assign'),
+    choices: [
+      [true as any, t('On')],
+      [false as any, t('Off')],
+    ],
+    help: t("When you resolve an unassigned issue, we'll auto-assign it to you."),
+  },
+} satisfies Record<string, Field>;
+
+const CATEGORY_QUOTA_FIELDS = Object.values(DATA_CATEGORY_INFO)
+  .filter(
+    categoryInfo =>
+      categoryInfo.isBilledCategory &&
+      // Exclude Seer categories as they will be handled by a combined quotaSeerBudget field
+      categoryInfo.name !== DataCategoryExact.SEER_AUTOFIX &&
+      categoryInfo.name !== DataCategoryExact.SEER_SCANNER
+  )
+  .map(categoryInfo => {
+    return {
+      name: 'quota' + upperFirst(categoryInfo.plural),
+      label: categoryInfo.titleName,
+      help: tct(
+        'Receive notifications about your [displayName] quotas. [learnMore:Learn more]',
+        {
+          displayName: categoryInfo.displayName,
+          learnMore: (
+            <ExternalLink href={getPricingDocsLinkForEventType(categoryInfo.name)} />
+          ),
+        }
+      ),
+      choices: [
+        ['always', t('On')],
+        ['never', t('Off')],
+      ] as const,
+    };
+  });
+
+// Define the combined Seer budget field
+const quotaSeerBudgetField = {
+  // This maps to NotificationSettingEnum.QUOTA_SEER_BUDGET
+  name: 'quotaSeerBudget',
+  label: t('Seer Budget'),
+  help: tct('Receive notifications for your Seer budget. [learnMore:Learn more]', {
+    learnMore: (
+      <ExternalLink
+        href={getPricingDocsLinkForEventType(DataCategoryExact.SEER_AUTOFIX)}
+      />
+    ),
+  }),
+  choices: [
+    ['always', t('On')],
+    ['never', t('Off')],
+  ] as const,
+};
+
+// partial field definition for quota sub-categories
+export const QUOTA_FIELDS = [
+  {
+    name: 'quotaWarnings',
+    label: t('Set Quota Limit'),
+    help: t('Receive notifications when your organization exceeds the following limits.'),
+    choices: [
+      ['always', t('100% and 80%')],
+      ['never', t('100%')],
+    ] as const,
+  },
+  ...CATEGORY_QUOTA_FIELDS,
+  quotaSeerBudgetField,
+  {
+    name: 'quotaSpendAllocations',
+    label: (
+      <Fragment>
+        {t('Spend Allocations')}{' '}
+        <InfoTip
+          position="top"
+          title="Notification settings only apply to data categories and features included in your plan. Check your subscription overview for details."
+          size="xs"
+        />
+      </Fragment>
+    ),
+    help: t('Receive notifications about your spend allocations.'),
+    choices: [
+      ['always', t('On')],
+      ['never', t('Off')],
+    ] as const,
+  },
+];
+
+// One on/off setting per Inbox category. Each controls email and Slack only; the item
+// still shows up in the Inbox.
+export const INBOX_FIELDS = [
+  {
+    name: 'inboxAssignments',
+    label: t('Assignments'),
+    help: t(
+      'You or one of your teams are assigned an issue, or added to an investigation.'
+    ),
+  },
+  {
+    name: 'inboxMentions',
+    label: t('Mentions'),
+    help: t('You or one of your teams is mentioned in an issue or investigation.'),
+  },
+  {
+    name: 'inboxPullRequestsReady',
+    label: t('Pull Requests Ready'),
+    help: t('Seer opened a pull request and is awaiting your review.'),
+  },
+  {
+    name: 'inboxCompletionStatus',
+    label: t('Completion Status'),
+    help: t(
+      'Your investigation is completed, blocked or failed and is awaiting your review.'
+    ),
+  },
+];

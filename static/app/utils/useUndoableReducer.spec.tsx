@@ -2,9 +2,9 @@ import {useReducer} from 'react';
 
 import {act, renderHook} from 'sentry-test/reactTestingLibrary';
 
-import {makeCombinedReducers} from 'sentry/utils/useCombinedReducer';
-import type {UndoableNode} from 'sentry/utils/useUndoableReducer';
-import {makeUndoableReducer, useUndoableReducer} from 'sentry/utils/useUndoableReducer';
+import {makeCombinedReducers} from './makeCombinedReducer';
+import type {UndoableNode} from './useUndoableReducer';
+import {makeUndoableReducer, useUndoableReducer} from './useUndoableReducer';
 
 describe('makeUndoableReducer', () => {
   it('does not overflow undo/redo', () => {
@@ -31,11 +31,7 @@ describe('makeUndoableReducer', () => {
       next: undefined,
     };
 
-    const current = {
-      previous: first,
-      current: 1,
-      next: undefined,
-    };
+    const current = {previous: first, current: 1, next: undefined};
 
     first.next = current;
 
@@ -62,9 +58,7 @@ describe('makeUndoableReducer', () => {
       const {result} = renderHook(
         (args: Parameters<typeof useUndoableReducer>) =>
           useUndoableReducer(args[0], args[1]),
-        {
-          initialProps: [reducer, 100],
-        }
+        {initialProps: [reducer, 100]}
       );
       expect(reducer).not.toHaveBeenCalled();
       expect(result.current[0]).toBe(100);
@@ -137,9 +131,7 @@ describe('makeUndoableReducer', () => {
     const {result} = renderHook(
       (args: Parameters<typeof useUndoableReducer>) =>
         useUndoableReducer(args[0], args[1]),
-      {
-        initialProps: [simpleReducer, 0],
-      }
+      {initialProps: [simpleReducer, 0]}
     );
 
     act(() => result.current[1]({type: 'add'}));
@@ -153,20 +145,12 @@ describe('makeUndoableReducer', () => {
     const simpleReducer = (state: number, action: {type: 'add'} | {type: 'subtract'}) =>
       action.type === 'add' ? state + 1 : state - 1;
 
-    const {result} = renderHook(
-      (args: Parameters<typeof useReducer>) => useReducer(args[0], args[1]),
-      {
-        initialProps: [
-          makeUndoableReducer(makeCombinedReducers({simple: simpleReducer})),
-          {
-            previous: undefined,
-            current: {
-              simple: 0,
-            },
-            next: undefined,
-          },
-        ],
-      }
+    const {result} = renderHook(() =>
+      useReducer(makeUndoableReducer(makeCombinedReducers({simple: simpleReducer})), {
+        previous: undefined,
+        current: {simple: 0},
+        next: undefined,
+      })
     );
 
     act(() => result.current[1]({type: 'add'}));
@@ -184,20 +168,12 @@ describe('makeUndoableReducer', () => {
       math: (state: number, action: {type: 'add'} | {type: 'subtract'}) =>
         action.type === 'add' ? state + 1 : state - 1,
     });
-    const {result} = renderHook(
-      (args: Parameters<typeof useReducer>) => useReducer(args[0], args[1]),
-      {
-        initialProps: [
-          makeUndoableReducer(combinedReducers),
-          {
-            previous: undefined,
-            current: {
-              math: 0,
-            },
-            next: undefined,
-          },
-        ],
-      }
+    const {result} = renderHook(() =>
+      useReducer(makeUndoableReducer(combinedReducers), {
+        previous: undefined,
+        current: {math: 0},
+        next: undefined,
+      })
     );
 
     act(() => result.current[1]({type: 'add'}));

@@ -1,10 +1,12 @@
-import styled from '@emotion/styled';
+import {IconDelete} from '@sentry/icons/delete';
+import {IconStats} from '@sentry/icons/stats';
+import {IconUpgrade} from '@sentry/icons/upgrade';
 
-import {Button, LinkButton} from 'sentry/components/button';
-import ConfirmDelete from 'sentry/components/confirmDelete';
-import {IconDelete, IconStats, IconUpgrade} from 'sentry/icons';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Grid} from '@sentry/scraps/layout';
+
+import {ConfirmDelete} from 'sentry/components/confirmDelete';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {SentryApp} from 'sentry/types/integrations';
 import type {Organization} from 'sentry/types/organization';
 
@@ -21,7 +23,7 @@ type Props = {
   onPublish?: () => void;
 };
 
-function ActionButtons({
+export function ActionButtons({
   org,
   app,
   showPublish,
@@ -32,37 +34,37 @@ function ActionButtons({
   disableDeleteReason,
 }: Props) {
   const appDashboardButton = (
-    <StyledLinkButton
-      size="xs"
+    <LinkButton
+      size="sm"
       icon={<IconStats />}
       to={`/settings/${org.slug}/developer-settings/${app.slug}/dashboard/`}
     >
       {t('Dashboard')}
-    </StyledLinkButton>
+    </LinkButton>
   );
 
   const publishRequestButton = showPublish ? (
-    <StyledButton
+    <Button
       disabled={!!disablePublishReason}
-      title={disablePublishReason}
+      tooltipProps={{title: disablePublishReason}}
       icon={<IconUpgrade />}
-      size="xs"
+      size="sm"
       onClick={onPublish}
     >
       {t('Publish')}
-    </StyledButton>
+    </Button>
   ) : null;
 
   const deleteConfirmMessage = t(
-    `Deleting %s will also delete any and all of its installations. This is a permanent action. Do you wish to continue?`,
+    'Deleting %s will also delete any and all of its installations. This is a permanent action. Do you wish to continue?',
     app.slug
   );
   const deleteButton = showDelete ? (
     disableDeleteReason ? (
-      <StyledButton
+      <Button
         disabled
-        title={disableDeleteReason}
-        size="xs"
+        tooltipProps={{title: disableDeleteReason}}
+        size="sm"
         icon={<IconDelete />}
         aria-label={t('Delete')}
       />
@@ -74,35 +76,17 @@ function ActionButtons({
           priority="danger"
           onConfirm={() => onDelete(app)}
         >
-          <StyledButton size="xs" icon={<IconDelete />} aria-label={t('Delete')} />
+          <Button size="sm" icon={<IconDelete />} aria-label={t('Delete')} />
         </ConfirmDelete>
       )
     )
   ) : null;
 
   return (
-    <ButtonHolder>
+    <Grid flow="column" align="center" gap="md">
       {appDashboardButton}
       {publishRequestButton}
       {deleteButton}
-    </ButtonHolder>
+    </Grid>
   );
 }
-
-const ButtonHolder = styled('div')`
-  flex-direction: row;
-  display: flex;
-  & > * {
-    margin-left: ${space(0.5)};
-  }
-`;
-
-const StyledButton = styled(Button)`
-  color: ${p => p.theme.subText};
-`;
-
-const StyledLinkButton = styled(LinkButton)`
-  color: ${p => p.theme.subText};
-`;
-
-export default ActionButtons;

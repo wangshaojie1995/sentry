@@ -8,8 +8,10 @@ from urllib.parse import urlparse
 
 from django.conf import settings
 from django.utils.encoding import force_str
+from sentry_sdk import traces
 from urllib3.exceptions import LocationParseError
 from urllib3.util.connection import _set_socket_options, allowed_gai_family
+from urllib3.util.timeout import _DEFAULT_TIMEOUT, _TYPE_DEFAULT
 
 from sentry.exceptions import RestrictedIPAddress
 
@@ -20,16 +22,24 @@ DISALLOWED_IPS = frozenset(
     ipaddress.ip_network(str(i), strict=False) for i in settings.SENTRY_DISALLOWED_IPS
 )
 
+ALLOWED_IPS = frozenset(
+    ipaddress.ip_network(str(i), strict=False) for i in settings.SENTRY_ALLOWED_IPS
+)
+
 
 @functools.lru_cache(maxsize=100)
 def is_ipaddress_allowed(ip: str) -> bool:
     """
     Test if a given IP address is allowed or not
-    based on the DISALLOWED_IPS rules.
+    based on the DISALLOWED_IPS AND ALLOWED_IPS rules.
     """
     if not DISALLOWED_IPS:
         return True
     ip_address = ipaddress.ip_address(force_str(ip, strings_only=True))
+    for ip_network in ALLOWED_IPS:
+        if ip_address in ip_network:
+            return True
+
     for ip_network in DISALLOWED_IPS:
         if ip_address in ip_network:
             return False
@@ -103,13 +113,14 @@ def is_safe_hostname(hostname: str | None) -> bool:
 
 
 # Modifed version of urllib3.util.connection.create_connection.
+@traces.trace
 def safe_create_connection(
-    address,
-    timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
-    source_address=None,
-    socket_options=None,
+    address: tuple[str, int],
+    timeout: _TYPE_DEFAULT | float | None = _DEFAULT_TIMEOUT,
+    source_address: str | None = None,
+    socket_options: list[tuple[int, int, int | bytes]] | None = None,
     is_ipaddress_permitted: IsIpAddressPermitted = None,
-):
+) -> socket.socket:
     if is_ipaddress_permitted is None:
         is_ipaddress_permitted = is_ipaddress_allowed
 
@@ -132,41 +143,55 @@ def safe_create_connection(
     except UnicodeError:
         raise LocationParseError("'{host}', label empty or too long") from None
 
-    for res in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM):
-        af, socktype, proto, canonname, sa = res
+    with traces.start_span(
+        name=f"DNS resolve: {host}", attributes={"sentry.op": "socket.getaddrinfo"}
+    ) as gai_span:
+        addresses = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+        gai_span.set_attribute("address_count", len(addresses))
+        gai_span.set_attribute("addresses", repr(addresses))
 
-        # Begin custom code.
-        ip = sa[0]
-        if not is_ipaddress_permitted(ip):
-            # I am explicitly choosing to be overly aggressive here. This means
-            # the first IP that matches that hits our restricted set of IP networks,
-            # we reject all records. In theory, there might be IP addresses that
-            # are safe, but if one record is straddling safe and unsafe IPs, it's
-            # suspicious.
-            if host == ip:
-                raise RestrictedIPAddress(f"({ip}) matches the URL blocklist")
-            raise RestrictedIPAddress(f"({host}/{ip}) matches the URL blocklist")
-        # End custom code.
+    for res in addresses:
+        with traces.start_span(
+            name="socket.getaddrinfo.loop", attributes={"sentry.op": "socket.getaddrinfo.loop"}
+        ):
+            af, socktype, proto, canonname, sa = res
 
-        sock = None
-        try:
-            sock = socket.socket(af, socktype, proto)
+            # Begin custom code.
+            ip = sa[0]
+            assert isinstance(ip, str), ip  # we aren't running ipv6-disabled python
+            if not is_ipaddress_permitted(ip):
+                # I am explicitly choosing to be overly aggressive here. This means
+                # the first IP that matches that hits our restricted set of IP networks,
+                # we reject all records. In theory, there might be IP addresses that
+                # are safe, but if one record is straddling safe and unsafe IPs, it's
+                # suspicious.
+                if host == ip:
+                    raise RestrictedIPAddress(f"({ip}) matches the URL blocklist")
+                raise RestrictedIPAddress(f"({host}/{ip}) matches the URL blocklist")
+            # End custom code.
 
-            # If provided, set socket level options before connecting.
-            _set_socket_options(sock, socket_options)
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
 
-            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                sock.settimeout(timeout)
-            if source_address:
-                sock.bind(source_address)
-            sock.connect(sa)
-            return sock
+                # If provided, set socket level options before connecting.
+                _set_socket_options(sock, socket_options)
 
-        except OSError as e:
-            err = e
-            if sock is not None:
-                sock.close()
-                sock = None
+                if timeout is not _DEFAULT_TIMEOUT:
+                    sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                with traces.start_span(
+                    name=f"sock.connect.{sa}", attributes={"sentry.op": "socket.connect"}
+                ):
+                    sock.connect(sa)
+                return sock
+
+            except OSError as e:
+                err = e
+                if sock is not None:
+                    sock.close()
+                    sock = None
 
     if err is not None:
         raise err

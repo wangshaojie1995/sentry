@@ -4,17 +4,26 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from django.db import router, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from sentry import analytics
+from sentry.analytics.events.cron_monitor_broken_status_recovery import (
+    CronMonitorBrokenStatusRecovery,
+)
 from sentry.monitors.logic.incident_occurrence import (
     dispatch_incident_occurrence,
     resolve_incident_group,
 )
 from sentry.monitors.models import CheckInStatus, MonitorCheckIn, MonitorIncident, MonitorStatus
 from sentry.monitors.tasks.detect_broken_monitor_envs import NUM_DAYS_BROKEN_PERIOD
+from sentry.utils import metrics
 
 logger = logging.getLogger(__name__)
+
+# Covers the longest check-in retention and stops the lookup scanning an env's whole history.
+LAST_SUCCESSFUL_LOOKBACK = timedelta(days=90)
 
 
 @dataclass
@@ -55,10 +64,13 @@ def try_incident_threshold(
     if not failure_issue_threshold:
         failure_issue_threshold = 1
 
+    resolved_checkins: list[MonitorCheckIn] | None = None
+
     # check to see if we need to update the status
     if monitor_env.status in [MonitorStatus.OK, MonitorStatus.ACTIVE]:
         if failure_issue_threshold == 1:
             previous_checkins: list[SimpleCheckIn] = [SimpleCheckIn.from_checkin(failed_checkin)]
+            resolved_checkins = [failed_checkin]
         else:
             previous_checkins = [
                 SimpleCheckIn(**row)
@@ -74,32 +86,67 @@ def try_incident_threshold(
             # reverse the list after slicing in order to start with oldest check-in
             previous_checkins = list(reversed(previous_checkins))
 
-            # If we have any successful check-ins within the threshold of
-            # commits we have NOT reached an incident state
-            if any([checkin.status == CheckInStatus.OK for checkin in previous_checkins]):
+            # If we have fewer check-ins than the threshold or any successful
+            # check-ins within it, we have NOT reached an incident state.
+            if len(previous_checkins) < failure_issue_threshold or any(
+                checkin.status == CheckInStatus.OK for checkin in previous_checkins
+            ):
                 return False
-
-        # change monitor status + update fingerprint timestamp
-        monitor_env.status = MonitorStatus.ERROR
-        monitor_env.save(update_fields=("status",))
 
         starting_checkin = previous_checkins[0]
 
+        def last_successful_timestamp() -> datetime | None:
+            return (
+                MonitorCheckIn.objects.filter(
+                    monitor_environment=monitor_env,
+                    status=CheckInStatus.OK,
+                    date_added__lte=starting_checkin.date_added,
+                    date_added__gte=starting_checkin.date_added - LAST_SUCCESSFUL_LOOKBACK,
+                )
+                .order_by("-date_added")
+                .values_list("date_added", flat=True)
+                .first()
+            )
+
         incident: MonitorIncident | None
-        incident, _ = MonitorIncident.objects.get_or_create(
-            monitor_environment=monitor_env,
-            resolving_checkin=None,
-            defaults={
-                "monitor": monitor_env.monitor,
-                "starting_checkin_id": starting_checkin.id,
-                "starting_timestamp": starting_checkin.date_added,
-            },
-        )
+        # Other processes must not see the failed status without its incident.
+        with transaction.atomic(router.db_for_write(MonitorIncident)):
+            monitor_env.status = MonitorStatus.ERROR
+            monitor_env.save(update_fields=("status",))
+
+            # get_or_create only calls the callable default when it creates the incident.
+            incident, created = MonitorIncident.objects.get_or_create(
+                monitor_environment=monitor_env,
+                resolving_checkin=None,
+                defaults={
+                    "monitor": monitor_env.monitor,
+                    "starting_checkin_id": starting_checkin.id,
+                    "starting_timestamp": starting_checkin.date_added,
+                    "last_successful_timestamp": last_successful_timestamp,
+                    "grouphash": monitor_env.build_occurrence_fingerprint(),
+                },
+            )
+
+            # An open incident already existed: the env went back to OK without
+            # resolving it, or another process created it first.
+            if not created:
+                metrics.incr("monitors.incidents.reused_open_incident")
+                last_successful = last_successful_timestamp()
+                if last_successful is not None:
+                    # A concurrent OK check-in can have stored a newer time.
+                    updated = MonitorIncident.objects.filter(
+                        Q(last_successful_timestamp__isnull=True)
+                        | Q(last_successful_timestamp__lt=last_successful),
+                        id=incident.id,
+                    ).update(last_successful_timestamp=last_successful)
+                    if updated:
+                        incident.last_successful_timestamp = last_successful
 
     elif monitor_env.status == MonitorStatus.ERROR:
         # If the monitor was already in an incident there are no previous
         # check-ins to pass long when creating the occurrence
         previous_checkins = [SimpleCheckIn.from_checkin(failed_checkin)]
+        resolved_checkins = [failed_checkin]
 
         # get the active incident from the monitor environment
         incident = monitor_env.active_incident
@@ -109,9 +156,13 @@ def try_incident_threshold(
 
     # Only create an occurrence if:
     # - We have an active incident and fingerprint
-    # - The monitor and env are not muted
-    if not monitor_env.monitor.is_muted and not monitor_env.is_muted and incident:
-        checkins = list(MonitorCheckIn.objects.filter(id__in=[c.id for c in previous_checkins]))
+    # - The environment is not muted
+    if not monitor_env.is_muted and incident:
+        checkins = (
+            resolved_checkins
+            if resolved_checkins is not None
+            else list(MonitorCheckIn.objects.filter(id__in=[c.id for c in previous_checkins]))
+        )
         for checkin in checkins:
             dispatch_incident_occurrence(checkin, checkins, incident, received, clock_tick)
 
@@ -154,15 +205,22 @@ def try_incident_resolution(ok_checkin: MonitorCheckIn) -> bool:
         incident_recovering = True
 
     if not incident_recovering:
+        # Out-of-order OK check-ins must not move the timestamp back.
+        MonitorIncident.objects.filter(
+            Q(last_successful_timestamp__isnull=True)
+            | Q(last_successful_timestamp__lt=ok_checkin.date_added),
+            monitor_environment=monitor_env,
+            resolving_checkin=None,
+        ).update(last_successful_timestamp=ok_checkin.date_added)
         return False
 
     incident = monitor_env.active_incident
     if incident:
-        resolve_incident_group(incident, ok_checkin.monitor.project_id)
         incident.update(
             resolving_checkin=ok_checkin,
             resolving_timestamp=ok_checkin.date_added,
         )
+        resolve_incident_group(incident, monitor_env.monitor.project_id)
         logger.info(
             "monitors.logic.mark_ok.resolving_incident",
             extra={
@@ -180,11 +238,12 @@ def try_incident_resolution(ok_checkin: MonitorCheckIn) -> bool:
         ):
             if incident.monitorenvbrokendetection_set.exists():
                 analytics.record(
-                    "cron_monitor_broken_status.recovery",
-                    organization_id=monitor_env.monitor.organization_id,
-                    project_id=monitor_env.monitor.project_id,
-                    monitor_id=monitor_env.monitor.id,
-                    monitor_env_id=monitor_env.id,
+                    CronMonitorBrokenStatusRecovery(
+                        organization_id=monitor_env.monitor.organization_id,
+                        project_id=monitor_env.monitor.project_id,
+                        monitor_id=monitor_env.monitor.id,
+                        monitor_env_id=monitor_env.id,
+                    )
                 )
 
     return True

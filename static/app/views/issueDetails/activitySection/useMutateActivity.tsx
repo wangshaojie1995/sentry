@@ -1,0 +1,118 @@
+import {useMutation, useQueryClient} from '@tanstack/react-query';
+
+import type {NoteType} from 'sentry/types/alerts';
+import type {Group, GroupActivity, GroupActivityNote} from 'sentry/types/group';
+import {GroupActivityType} from 'sentry/types/group';
+import type {Organization} from 'sentry/types/organization';
+import type {ApiResponse} from 'sentry/utils/api/apiFetch';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {groupQueryFilter} from 'sentry/views/issueDetails/useGroup';
+
+import {issueCommentsQueryOptions} from './issueCommentsQueryOptions';
+
+type ActivityMutation =
+  | {method: 'POST'; note: NoteType}
+  | {method: 'PUT'; note: NoteType; noteId: string}
+  | {method: 'DELETE'; noteId: string};
+
+interface Props {
+  group: Group;
+  organization: Organization;
+}
+
+export function useMutateActivity({organization, group}: Props) {
+  const queryClient = useQueryClient();
+  const groupFilter = groupQueryFilter({
+    organizationSlug: organization.slug,
+    groupId: group.id,
+  });
+  const activityFilter = apiOptions.queryFilter(
+    '/organizations/$organizationIdOrSlug/issues/$issueId/activities/',
+    {path: {organizationIdOrSlug: organization.slug, issueId: group.id}}
+  );
+
+  const {mutateAsync} = useMutation({
+    mutationFn: (mutation: ActivityMutation) => {
+      const url =
+        'noteId' in mutation
+          ? getApiUrl(
+              '/organizations/$organizationIdOrSlug/issues/$issueId/comments/$noteId/',
+              {
+                path: {
+                  organizationIdOrSlug: organization.slug,
+                  issueId: group.id,
+                  noteId: mutation.noteId,
+                },
+              }
+            )
+          : getApiUrl('/organizations/$organizationIdOrSlug/issues/$issueId/comments/', {
+              path: {organizationIdOrSlug: organization.slug, issueId: group.id},
+            });
+
+      return fetchMutation<GroupActivityNote>({
+        method: mutation.method,
+        url,
+        options: {},
+        data:
+          'note' in mutation
+            ? {text: mutation.note.text, mentions: mutation.note.mentions}
+            : undefined,
+      });
+    },
+    onSuccess: (result, mutation) => {
+      queryClient.setQueriesData<ApiResponse<Group>>(groupFilter, prev => {
+        if (!prev) {
+          return prev;
+        }
+
+        const updateGroup = (
+          activity: GroupActivity[],
+          numComments: number
+        ): ApiResponse<Group> => ({...prev, json: {...prev.json, activity, numComments}});
+
+        switch (mutation.method) {
+          case 'POST':
+            return updateGroup(
+              [result, ...prev.json.activity],
+              prev.json.numComments + 1
+            );
+          case 'PUT':
+            return updateGroup(
+              prev.json.activity.map(item =>
+                item.type === GroupActivityType.NOTE && item.commentId === mutation.noteId
+                  ? {...item, data: {...item.data, ...result.data}}
+                  : item
+              ),
+              prev.json.numComments
+            );
+          case 'DELETE':
+            return updateGroup(
+              prev.json.activity.filter(
+                item =>
+                  item.type !== GroupActivityType.NOTE ||
+                  item.commentId !== mutation.noteId
+              ),
+              prev.json.numComments - 1
+            );
+        }
+      });
+
+      void queryClient.invalidateQueries({
+        queryKey: issueCommentsQueryOptions({
+          organizationSlug: organization.slug,
+          groupId: group.id,
+        }).queryKey,
+      });
+      void queryClient.invalidateQueries(activityFilter);
+    },
+  });
+
+  return {
+    createComment: (note: NoteType) => mutateAsync({method: 'POST', note}),
+    deleteComment: (noteId: string) => mutateAsync({method: 'DELETE', noteId}),
+    updateComment: (noteId: string, note: NoteType) =>
+      mutateAsync({method: 'PUT', note, noteId}),
+  };
+}

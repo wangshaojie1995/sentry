@@ -1,17 +1,19 @@
 import type {Location, Query} from 'history';
 
-import {openModal} from 'sentry/actionCreators/modal';
-import ContextPickerModal from 'sentry/components/contextPickerModal';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
-import replaceRouterParams from 'sentry/utils/replaceRouterParams';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
+import {openModal} from '@sentry/scraps/modal';
 
-// TODO(ts): figure out better typing for react-router here
+import {ContextPickerModalContainer as ContextPickerModal} from 'sentry/components/contextPickerModal';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {replaceRouterParams} from 'sentry/utils/replaceRouterParams';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {pageFilterParsers} from 'sentry/utils/url/pageFilterParsers';
+import type {ReactRouter3Navigate} from 'sentry/utils/useNavigate';
+import {loadQueryParamsFromLocation} from 'sentry/views/explore/queryParams/parsers';
+
 export function navigateTo(
   to: string | {pathname: string; query?: Query},
-  router: InjectedRouter & {location?: Location},
-  configUrl?: string
+  navigate: ReactRouter3Navigate,
+  location: Location | undefined
 ) {
   let pathname: string;
   if (typeof to === 'string') {
@@ -22,12 +24,15 @@ export function navigateTo(
   // Check for placeholder params
   const needOrg = pathname.includes(':orgId');
   const needProject = pathname.includes(':projectId') || pathname.includes(':project');
-  const comingFromProjectId = router?.location?.query?.project;
-  const needProjectId = !comingFromProjectId || Array.isArray(comingFromProjectId);
+  const needTeam = pathname.includes(':teamId');
+  const projectIds = location
+    ? loadQueryParamsFromLocation(pageFilterParsers, location).project
+    : [];
+  const [projectId] = projectIds;
+  const projectById =
+    projectIds.length === 1 && projectId ? ProjectsStore.getById(projectId) : undefined;
 
-  const projectById = ProjectsStore.getById(comingFromProjectId);
-
-  if (needOrg || (needProject && (needProjectId || !projectById)) || configUrl) {
+  if (needOrg || needTeam || (needProject && !projectById)) {
     openModal(
       modalProps => (
         <ContextPickerModal
@@ -35,10 +40,10 @@ export function navigateTo(
           nextPath={to}
           needOrg={needOrg}
           needProject={needProject}
-          configUrl={configUrl}
+          needTeam={needTeam}
           onFinish={path => {
             modalProps.closeModal();
-            return window.setTimeout(() => router.push(normalizeUrl(path)), 0);
+            return window.setTimeout(() => navigate(normalizeUrl(path)), 0);
           }}
         />
       ),
@@ -52,6 +57,6 @@ export function navigateTo(
       });
     }
     // Preserve query string
-    router.push(normalizeUrl(typeof to === 'string' ? pathname : {...to, pathname}));
+    navigate(normalizeUrl(typeof to === 'string' ? pathname : {...to, pathname}));
   }
 }

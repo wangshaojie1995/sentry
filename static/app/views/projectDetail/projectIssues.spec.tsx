@@ -1,34 +1,21 @@
 import {GroupFixture} from 'sentry-fixture/group';
+import {LocationFixture} from 'sentry-fixture/locationFixture';
+import {OrganizationFixture} from 'sentry-fixture/organization';
+import {ProjectFixture} from 'sentry-fixture/project';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import ProjectIssues from 'sentry/views/projectDetail/projectIssues';
+import {ProjectIssues} from './projectIssues';
 
-describe('ProjectDetail > ProjectIssues', function () {
-  let endpointMock: ReturnType<typeof MockApiClient.addMockResponse>,
-    filteredEndpointMock: ReturnType<typeof MockApiClient.addMockResponse>,
-    newIssuesEndpointMock: ReturnType<typeof MockApiClient.addMockResponse>;
+describe('ProjectDetail > ProjectIssues', () => {
+  let mockFetchIssues: ReturnType<typeof MockApiClient.addMockResponse>;
 
-  const {organization, router, project} = initializeOrg({
-    organization: {
-      features: ['discover-basic'],
-    },
-  });
+  const organization = OrganizationFixture({features: ['discover-basic']});
+  const project = ProjectFixture();
 
-  beforeEach(function () {
-    endpointMock = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues/?limit=5&query=error.unhandled%3Atrue%20is%3Aunresolved&sort=freq&statsPeriod=14d`,
-      body: [GroupFixture(), GroupFixture({id: '2'})],
-    });
-
-    filteredEndpointMock = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues/?environment=staging&limit=5&query=error.unhandled%3Atrue%20is%3Aunresolved&sort=freq&statsPeriod=7d`,
-      body: [GroupFixture(), GroupFixture({id: '2'})],
-    });
-
-    newIssuesEndpointMock = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues/?limit=5&query=is%3Aunresolved%20is%3Afor_review&sort=freq&statsPeriod=14d`,
+  beforeEach(() => {
+    mockFetchIssues = MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/issues/`,
       body: [GroupFixture(), GroupFixture({id: '2'})],
     });
 
@@ -38,83 +25,108 @@ describe('ProjectDetail > ProjectIssues', function () {
     });
 
     MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues-count/?project=${project.id}&query=is%3Aunresolved%20is%3Afor_review&query=&query=is%3Aresolved&query=error.unhandled%3Atrue%20is%3Aunresolved&query=regressed_in_release%3Alatest&statsPeriod=14d`,
-      body: {},
-    });
-
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues-count/?environment=staging&project=${project.id}&query=is%3Aunresolved%20is%3Afor_review&query=&query=is%3Aresolved&query=error.unhandled%3Atrue%20is%3Aunresolved&query=regressed_in_release%3Alatest&statsPeriod=7d`,
+      url: `/organizations/${organization.slug}/issues-count/`,
       body: {},
     });
   });
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
     jest.clearAllMocks();
   });
 
-  it('renders a list', async function () {
+  it('updates tab counts when the release search changes or is cleared', async () => {
+    const props = {
+      organization,
+      location: LocationFixture(),
+      projectId: Number(project.id),
+    };
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/issues/?limit=5&query=error.unhandled%3Atrue%20is%3Aunresolved&sort=freq&statsPeriod=14d`,
+      url: `/organizations/${organization.slug}/issues-count/`,
+      body: {'error.unhandled:true is:unresolved': 6},
+    });
+    const counts = {
+      'is:new release:1.2.3': 1,
+      'error.unhandled:true is:unresolved release:1.2.3': 3,
+      'regressed_in_release:latest release:1.2.3': 4,
+      'is:resolved release:1.2.3': null,
+      'release:1.2.3': 5,
+    };
+    const response = Promise.withResolvers<void>();
+    const fetchFilteredCounts = MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/issues-count/`,
+      match: [MockApiClient.matchQuery({query: Object.keys(counts)})],
+      body: counts,
+      asyncDelay: response.promise,
+    });
+
+    const {rerender} = render(<ProjectIssues {...props} />, {organization});
+    expect(await screen.findByRole('radio', {name: 'Unhandled 6'})).toBeChecked();
+
+    rerender(<ProjectIssues {...props} query="release:1.2.3" />);
+
+    await waitFor(() => expect(fetchFilteredCounts).toHaveBeenCalled());
+    expect(screen.getByRole('radio', {name: 'Unhandled 6'})).toBeChecked();
+    response.resolve();
+
+    expect(await screen.findByRole('radio', {name: 'Unhandled 3'})).toBeChecked();
+    expect(screen.getByRole('radio', {name: 'All Issues 5'})).toBeInTheDocument();
+    expect(screen.getByRole('radio', {name: 'New Issues 1'})).toBeInTheDocument();
+    expect(screen.getByRole('radio', {name: 'Resolved 0'})).toBeInTheDocument();
+    expect(screen.getByRole('radio', {name: 'Regressed 4'})).toBeInTheDocument();
+
+    rerender(<ProjectIssues {...props} query="" />);
+    expect(await screen.findByRole('radio', {name: 'Unhandled 6'})).toBeChecked();
+  });
+
+  it('renders a list', async () => {
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/issues/',
       body: [GroupFixture(), GroupFixture({id: '2'})],
     });
     render(
       <ProjectIssues
-        api={new MockApiClient()}
         organization={organization}
-        location={router.location}
+        location={{query: {}} as any}
         projectId={parseInt(project.id, 10)}
       />,
-      {
-        router,
-        organization,
-      }
+      {organization}
     );
 
-    expect(await screen.findAllByTestId('group')).toHaveLength(2);
+    expect(await screen.findAllByText(GroupFixture().shortId)).toHaveLength(2);
   });
 
-  it('renders a link to Issues', async function () {
-    render(
+  it('renders a link to Issues', async () => {
+    const {router} = render(
       <ProjectIssues
-        api={new MockApiClient()}
         organization={organization}
         projectId={parseInt(project.id, 10)}
-        location={router.location}
+        location={{query: {}} as any}
       />,
-      {
-        router,
-        organization,
-      }
+      {organization}
     );
 
     const link = screen.getByLabelText('Open in Issues');
     expect(link).toBeInTheDocument();
     await userEvent.click(link);
 
-    expect(router.push).toHaveBeenCalledWith({
-      pathname: '/organizations/org-slug/issues/',
-      query: {
-        limit: '5',
-        query: 'error.unhandled:true is:unresolved',
-        sort: 'freq',
-        statsPeriod: '14d',
-      },
+    expect(router.location.pathname).toBe('/organizations/org-slug/issues/');
+    expect(router.location.query).toEqual({
+      limit: '5',
+      query: 'error.unhandled:true is:unresolved',
+      sort: 'freq',
+      statsPeriod: '14d',
     });
   });
 
-  it('renders a segmented control', async function () {
+  it('renders a segmented control', async () => {
     render(
       <ProjectIssues
-        api={new MockApiClient()}
         organization={organization}
-        location={router.location}
+        location={{query: {}} as any}
         projectId={parseInt(project.id, 10)}
       />,
-      {
-        router,
-        organization,
-      }
+      {organization}
     );
 
     // "Unhandled" segment is selected
@@ -130,70 +142,74 @@ describe('ProjectDetail > ProjectIssues', function () {
     await userEvent.click(newIssuesSegment);
     await waitFor(() => expect(newIssuesSegment).toBeChecked());
 
-    expect(newIssuesEndpointMock).toHaveBeenCalled();
+    expect(mockFetchIssues).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({query: expect.objectContaining({query: 'is:new'})})
+    );
   });
 
-  it('renders a link to Discover', async function () {
-    render(
+  it('renders a link to Explore', async () => {
+    const {router} = render(
       <ProjectIssues
-        api={new MockApiClient()}
         organization={organization}
-        location={router.location}
+        location={{query: {}} as any}
         projectId={parseInt(project.id, 10)}
       />,
-      {
-        router,
-        organization,
-      }
+      {organization}
     );
 
-    const link = screen.getByLabelText('Open in Discover');
+    const link = screen.getByLabelText('Open in Explore');
     expect(link).toBeInTheDocument();
     await userEvent.click(link);
 
-    expect(router.push).toHaveBeenCalledWith({
-      pathname: `/organizations/${organization.slug}/discover/results/`,
-      query: {
-        display: 'top5',
-        field: ['issue', 'title', 'count()', 'count_unique(user)', 'project'],
-        name: 'Frequent Unhandled Issues',
-        query: 'event.type:error error.unhandled:true',
-        sort: '-count',
-        statsPeriod: '14d',
-      },
+    expect(router.location.pathname).toBe(
+      `/organizations/${organization.slug}/explore/errors/results/`
+    );
+    expect(router.location.query).toEqual({
+      display: 'top5',
+      field: ['issue', 'title', 'count()', 'count_unique(user)', 'project'],
+      name: 'Frequent Unhandled Issues',
+      query: 'event.type:error error.unhandled:true',
+      queryDataset: 'error-events',
+      sort: '-count',
+      statsPeriod: '14d',
     });
   });
 
-  it('changes according to global header', async function () {
-    render(
+  it('changes according to global header', async () => {
+    const locationWithQuery = {
+      query: {statsPeriod: '7d', environment: 'staging', somethingBad: 'nope'},
+    } as any;
+
+    const {router} = render(
       <ProjectIssues
         organization={organization}
-        api={new MockApiClient()}
         projectId={parseInt(project.id, 10)}
-        location={{
-          ...router.location,
-          query: {statsPeriod: '7d', environment: 'staging', somethingBad: 'nope'},
-        }}
+        location={locationWithQuery}
       />,
-      {router, organization}
+      {organization}
     );
 
-    expect(endpointMock).toHaveBeenCalledTimes(0);
-    expect(filteredEndpointMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(mockFetchIssues).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          query: expect.objectContaining({query: 'error.unhandled:true is:unresolved'}),
+        })
+      );
+    });
 
     const link = screen.getByLabelText('Open in Issues');
     expect(link).toBeInTheDocument();
     await userEvent.click(link);
 
-    expect(router.push).toHaveBeenCalledWith({
-      pathname: `/organizations/${organization.slug}/issues/`,
-      query: {
-        limit: '5',
-        environment: 'staging',
-        statsPeriod: '7d',
-        query: 'error.unhandled:true is:unresolved',
-        sort: 'freq',
-      },
+    expect(router.location.pathname).toBe(`/organizations/${organization.slug}/issues/`);
+    expect(router.location.query).toEqual({
+      limit: '5',
+      environment: 'staging',
+      statsPeriod: '7d',
+      query: 'error.unhandled:true is:unresolved',
+      sort: 'freq',
     });
   });
 });

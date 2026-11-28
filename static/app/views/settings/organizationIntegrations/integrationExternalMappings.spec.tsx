@@ -9,10 +9,12 @@ import {
   waitForElementToBeRemoved,
 } from 'sentry-test/reactTestingLibrary';
 
-import IntegrationExternalMappings from './integrationExternalMappings';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
 
-describe('IntegrationExternalMappings', function () {
-  const {organization, router} = initializeOrg();
+import {IntegrationExternalMappings} from './integrationExternalMappings';
+
+describe('IntegrationExternalMappings', () => {
+  const {organization} = initializeOrg();
 
   const onCreateMock = jest.fn();
   const onDeleteMock = jest.fn();
@@ -24,33 +26,37 @@ describe('IntegrationExternalMappings', function () {
     '@getsentry/hype',
   ];
   const MOCK_USER_MAPPINGS = [
-    {
-      id: '1',
-      userId: '1',
-      externalName: '@gwen',
-      sentryName: 'gwen@mcu.org',
-    },
-    {
-      id: '2',
-      userId: '2',
-      externalName: '@eddie',
-      sentryName: 'eddie@mcu.org',
-    },
+    {id: '1', userId: '1', externalName: '@gwen', sentryName: 'gwen@mcu.org'},
+    {id: '2', userId: '2', externalName: '@eddie', sentryName: 'eddie@mcu.org'},
   ];
   const MOCK_TEAM_MAPPINGS = [
-    {
-      id: '1',
-      teamId: '1',
-      externalName: '@getsentry/animals',
-      sentryName: '#zoo',
-    },
-    {
-      id: '2',
-      teamId: '2',
-      externalName: '@getsentry/ghosts',
-      sentryName: '#boo',
-    },
+    {id: '1', teamId: '1', externalName: '@getsentry/animals', sentryName: '#zoo'},
+    {id: '2', teamId: '2', externalName: '@getsentry/ghosts', sentryName: '#boo'},
   ];
+
+  const MOCK_MEMBERS = [
+    {name: 'user1', email: 'user1@test.com', user: {id: '1'}},
+    {name: 'user2', email: 'user2@test.com', user: {id: '2'}},
+  ];
+  const MOCK_TEAMS = [
+    {id: '1', slug: 'zoo'},
+    {id: '2', slug: 'boo'},
+  ];
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    MockApiClient.clearMockResponses();
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/members/`,
+      method: 'GET',
+      body: MOCK_MEMBERS,
+    });
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/teams/`,
+      method: 'GET',
+      body: MOCK_TEAMS,
+    });
+  });
 
   const createMockSuggestions = () => {
     MockApiClient.addMockResponse({
@@ -67,7 +73,7 @@ describe('IntegrationExternalMappings', function () {
     });
   };
 
-  it('renders empty if not mappings are provided or found', async function () {
+  it('renders empty if not mappings are provided or found', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/codeowners-associations/`,
       method: 'GET',
@@ -81,20 +87,19 @@ describe('IntegrationExternalMappings', function () {
         onCreate={onCreateMock}
         onDelete={onDeleteMock}
         defaultOptions={[]}
-        dataEndpoint="/organizations/org-slug/codeowners-associations/"
-        getBaseFormEndpoint={() => '/organizations/org-slug/codeowners-associations/'}
-        sentryNamesMapper={data => data}
-      />,
-      {
-        router,
-      }
+        getBaseFormEndpoint={() =>
+          getApiUrl('/organizations/$organizationIdOrSlug/codeowners-associations/', {
+            path: {organizationIdOrSlug: organization.slug},
+          })
+        }
+      />
     );
 
     await waitForElementToBeRemoved(() => screen.queryByTestId('loading-indicator'));
     expect(container).toHaveTextContent('Set up External User Mappings.');
   });
 
-  it('still renders suggestions if no mappings are provided', async function () {
+  it('still renders suggestions if no mappings are provided', async () => {
     createMockSuggestions();
     render(
       <IntegrationExternalMappings
@@ -104,23 +109,22 @@ describe('IntegrationExternalMappings', function () {
         onCreate={onCreateMock}
         onDelete={onDeleteMock}
         defaultOptions={[]}
-        dataEndpoint="/organizations/org-slug/codeowners-associations/"
-        getBaseFormEndpoint={() => '/organizations/org-slug/codeowners-associations/'}
-        sentryNamesMapper={data => data}
-      />,
-      {
-        router,
-      }
+        getBaseFormEndpoint={() =>
+          getApiUrl('/organizations/$organizationIdOrSlug/codeowners-associations/', {
+            path: {organizationIdOrSlug: organization.slug},
+          })
+        }
+      />
     );
 
     expect(await screen.findByTestId('mapping-table')).toBeInTheDocument();
     for (const user of MOCK_USER_SUGGESTIONS) {
       expect(screen.getByText(user)).toBeInTheDocument();
     }
-    expect(screen.getAllByTestId('more-information')).toHaveLength(3);
+    expect(screen.getAllByRole('img', {name: 'More information'})).toHaveLength(3);
   });
 
-  it('renders suggestions along with the provided mappings', async function () {
+  it('renders suggestions along with the provided mappings', async () => {
     createMockSuggestions();
     render(
       <IntegrationExternalMappings
@@ -130,13 +134,12 @@ describe('IntegrationExternalMappings', function () {
         onCreate={onCreateMock}
         onDelete={onDeleteMock}
         defaultOptions={[]}
-        dataEndpoint="/organizations/org-slug/codeowners-associations/"
-        getBaseFormEndpoint={() => '/organizations/org-slug/codeowners-associations/'}
-        sentryNamesMapper={data => data}
-      />,
-      {
-        router,
-      }
+        getBaseFormEndpoint={() =>
+          getApiUrl('/organizations/$organizationIdOrSlug/codeowners-associations/', {
+            path: {organizationIdOrSlug: organization.slug},
+          })
+        }
+      />
     );
 
     expect(await screen.findByTestId('mapping-table')).toBeInTheDocument();
@@ -147,12 +150,15 @@ describe('IntegrationExternalMappings', function () {
 
     for (const team of MOCK_TEAM_MAPPINGS) {
       expect(screen.getByText(team.externalName)).toBeInTheDocument();
-      expect(screen.getByText(team.sentryName)).toBeInTheDocument();
     }
-    expect(screen.getAllByTestId('more-information')).toHaveLength(3);
+    // The inline form selects show the team slugs from the API response
+    for (const team of MOCK_TEAMS) {
+      expect(await screen.findByText(team.slug)).toBeInTheDocument();
+    }
+    expect(screen.getAllByRole('img', {name: 'More information'})).toHaveLength(3);
   });
 
-  it('uses the methods passed down from props appropriately', async function () {
+  it('uses the methods passed down from props appropriately', async () => {
     createMockSuggestions();
     render(
       <IntegrationExternalMappings
@@ -162,13 +168,12 @@ describe('IntegrationExternalMappings', function () {
         onCreate={onCreateMock}
         onDelete={onDeleteMock}
         defaultOptions={[]}
-        dataEndpoint="/organizations/org-slug/codeowners-associations/"
-        getBaseFormEndpoint={() => '/organizations/org-slug/codeowners-associations/'}
-        sentryNamesMapper={data => data}
-      />,
-      {
-        router,
-      }
+        getBaseFormEndpoint={() =>
+          getApiUrl('/organizations/$organizationIdOrSlug/codeowners-associations/', {
+            path: {organizationIdOrSlug: organization.slug},
+          })
+        }
+      />
     );
     renderGlobalModal();
 

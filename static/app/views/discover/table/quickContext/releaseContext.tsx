@@ -1,23 +1,23 @@
-import {useEffect, useMemo} from 'react';
+import {Fragment, useEffect, useMemo} from 'react';
 import styled from '@emotion/styled';
+import {IconNot} from '@sentry/icons/not';
+import {useQuery} from '@tanstack/react-query';
 
-import AvatarList from 'sentry/components/avatar/avatarList';
+import {AvatarList} from '@sentry/scraps/avatar';
+
 import {QuickContextCommitRow} from 'sentry/components/discover/quickContextCommitRow';
-import {DataSection} from 'sentry/components/events/styles';
-import Panel from 'sentry/components/panels/panel';
-import TimeSince from 'sentry/components/timeSince';
-import {IconNot} from 'sentry/icons';
+import {Panel} from 'sentry/components/panels/panel';
+import {TimeSince} from 'sentry/components/timeSince';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Actor} from 'sentry/types/core';
 import type {ReleaseWithHealth} from 'sentry/types/release';
 import type {User} from 'sentry/types/user';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 import {uniqueId} from 'sentry/utils/guid';
-import {useApiQuery} from 'sentry/utils/queryClient';
 import {useUser} from 'sentry/utils/useUser';
 
-import {NoContext} from './quickContextWrapper';
+import {NoContext} from './noContext';
 import {
   ContextBody,
   ContextContainer,
@@ -29,29 +29,24 @@ import {
 import type {BaseContextProps} from './utils';
 import {ContextType, tenSecondInMs} from './utils';
 
-function ReleaseContext(props: BaseContextProps) {
+export function ReleaseContext(props: BaseContextProps) {
   const user = useUser();
   const {dataRow, organization} = props;
-  const {isPending, isError, data} = useApiQuery<ReleaseWithHealth>(
-    [
-      `/organizations/${organization.slug}/releases/${encodeURIComponent(
-        dataRow.release
-      )}/`,
-    ],
-    {
-      staleTime: tenSecondInMs,
-    }
+  const {isPending, isError, data} = useQuery(
+    apiOptions.as<ReleaseWithHealth>()(
+      '/organizations/$organizationIdOrSlug/releases/$version/',
+      {
+        path: {organizationIdOrSlug: organization.slug, version: dataRow.release},
+        staleTime: tenSecondInMs,
+      }
+    )
   );
 
   const authors = useMemo(
     () =>
       data?.authors.map<Actor | User>(author =>
         // Add a unique id if missing
-        ({
-          ...author,
-          type: 'user',
-          id: 'id' in author ? author.id : uniqueId(),
-        })
+        ({...author, type: 'user', id: 'id' in author ? author.id : uniqueId()})
       ),
     [data?.authors]
   );
@@ -79,15 +74,11 @@ function ReleaseContext(props: BaseContextProps) {
             commitCount,
             authorsCount,
           })
-        : commitCount !== 1
-          ? tct('[commitCount] commits by you and 1 other', {
-              commitCount,
-            })
-          : authorsCount !== 1
-            ? tct('1 commit by you and [authorsCount] others', {
-                authorsCount,
-              })
-            : t('1 commit by you and 1 other');
+        : commitCount === 1
+          ? authorsCount === 1
+            ? t('1 commit by you and 1 other')
+            : tct('1 commit by you and [authorsCount] others', {authorsCount})
+          : tct('[commitCount] commits by you and 1 other', {commitCount});
     }
 
     return (
@@ -97,80 +88,13 @@ function ReleaseContext(props: BaseContextProps) {
             commitCount,
             authorsCount,
           })
-        : commitCount !== 1
-          ? tct('[commitCount] commits by 1 author', {
-              commitCount,
-            })
-          : authorsCount !== 1
-            ? tct('1 commit by [authorsCount] authors', {
-                authorsCount,
-              })
-            : t('1 commit by 1 author'))
+        : commitCount === 1
+          ? authorsCount === 1
+            ? t('1 commit by 1 author')
+            : tct('1 commit by [authorsCount] authors', {authorsCount})
+          : tct('[commitCount] commits by 1 author', {commitCount}))
     );
   };
-
-  const renderReleaseAuthors = () => {
-    return (
-      data && (
-        <ReleaseContextContainer data-test-id="quick-context-release-details-container">
-          <ContextHeader data-test-id="quick-context-release-author-header">
-            <ContextTitle>{getCommitAuthorTitle()}</ContextTitle>
-          </ContextHeader>
-          <ContextBody>
-            {data.commitCount === 0 ? (
-              <IconNot color="gray500" size="md" />
-            ) : (
-              <StyledAvatarList users={authors} maxVisibleAvatars={10} />
-            )}
-          </ContextBody>
-        </ReleaseContextContainer>
-      )
-    );
-  };
-
-  const renderLastCommit = () =>
-    data?.lastCommit && (
-      <ReleaseContextContainer data-test-id="quick-context-release-last-commit-container">
-        <ContextHeader>
-          <ContextTitle>{t('Last Commit')}</ContextTitle>
-        </ContextHeader>
-        <DataSection>
-          <Panel>
-            <QuickContextCommitRow commit={data.lastCommit} />
-          </Panel>
-        </DataSection>
-      </ReleaseContextContainer>
-    );
-
-  const renderReleaseDetails = () =>
-    data && (
-      <ReleaseContextContainer data-test-id="quick-context-release-issues-and-authors-container">
-        <ContextRow>
-          <div>
-            <ContextHeader>
-              <ContextTitle>{t('Created')}</ContextTitle>
-            </ContextHeader>
-            <ReleaseBody>
-              <TimeSince date={data.dateCreated} />
-            </ReleaseBody>
-          </div>
-          <div>
-            <ContextHeader>
-              <ContextTitle>{t('Last Event')}</ContextTitle>
-            </ContextHeader>
-            <ReleaseBody>
-              {data.lastEvent ? <TimeSince date={data.lastEvent} /> : '\u2014'}
-            </ReleaseBody>
-          </div>
-          <div>
-            <ContextHeader>
-              <ContextTitle>{t('New Issues')}</ContextTitle>
-            </ContextHeader>
-            <ContextBody>{data.newGroups}</ContextBody>
-          </div>
-        </ContextRow>
-      </ReleaseContextContainer>
-    );
 
   if (isPending || isError) {
     return <NoContext isLoading={isPending} />;
@@ -178,15 +102,92 @@ function ReleaseContext(props: BaseContextProps) {
 
   return (
     <Wrapper data-test-id="quick-context-hover-body">
-      {renderReleaseDetails()}
-      {renderReleaseAuthors()}
-      {renderLastCommit()}
+      {data && (
+        <Fragment>
+          <ReleaseDetails data={data} />
+          <ReleaseAuthors
+            commitCount={data.commitCount}
+            authors={authors}
+            title={getCommitAuthorTitle()}
+          />
+          {data.lastCommit && <LastCommit commit={data.lastCommit} />}
+        </Fragment>
+      )}
     </Wrapper>
   );
 }
 
+function ReleaseAuthors({
+  commitCount,
+  authors,
+  title,
+}: {
+  authors: Array<Actor | User> | undefined;
+  commitCount: number;
+  title: React.ReactNode;
+}) {
+  return (
+    <ReleaseContextContainer data-test-id="quick-context-release-details-container">
+      <ContextHeader data-test-id="quick-context-release-author-header">
+        <ContextTitle>{title}</ContextTitle>
+      </ContextHeader>
+      <ContextBody>
+        {commitCount === 0 ? (
+          <IconNot variant="primary" size="md" />
+        ) : (
+          <StyledAvatarList users={authors} maxVisibleAvatars={10} />
+        )}
+      </ContextBody>
+    </ReleaseContextContainer>
+  );
+}
+
+function LastCommit({commit}: {commit: NonNullable<ReleaseWithHealth['lastCommit']>}) {
+  return (
+    <ReleaseContextContainer data-test-id="quick-context-release-last-commit-container">
+      <ContextHeader>
+        <ContextTitle>{t('Last Commit')}</ContextTitle>
+      </ContextHeader>
+      <Panel>
+        <QuickContextCommitRow commit={commit} />
+      </Panel>
+    </ReleaseContextContainer>
+  );
+}
+
+function ReleaseDetails({data}: {data: ReleaseWithHealth}) {
+  return (
+    <ReleaseContextContainer data-test-id="quick-context-release-issues-and-authors-container">
+      <ContextRow>
+        <div>
+          <ContextHeader>
+            <ContextTitle>{t('Created')}</ContextTitle>
+          </ContextHeader>
+          <ReleaseBody>
+            <TimeSince date={data.dateCreated} />
+          </ReleaseBody>
+        </div>
+        <div>
+          <ContextHeader>
+            <ContextTitle>{t('Last Event')}</ContextTitle>
+          </ContextHeader>
+          <ReleaseBody>
+            {data.lastEvent ? <TimeSince date={data.lastEvent} /> : '\u2014'}
+          </ReleaseBody>
+        </div>
+        <div>
+          <ContextHeader>
+            <ContextTitle>{t('New Issues')}</ContextTitle>
+          </ContextHeader>
+          <ContextBody>{data.newGroups}</ContextBody>
+        </div>
+      </ContextRow>
+    </ReleaseContextContainer>
+  );
+}
+
 const StyledAvatarList = styled(AvatarList)`
-  margin: 0 ${space(0.75)};
+  margin: 0 ${p => p.theme.space.sm};
 `;
 
 const ReleaseContextContainer = styled(ContextContainer)`
@@ -195,17 +196,12 @@ const ReleaseContextContainer = styled(ContextContainer)`
     border: none;
     box-shadow: none;
   }
-  ${DataSection} {
-    padding: 0;
-  }
   & + & {
-    margin-top: ${space(2)};
+    margin-top: ${p => p.theme.space.xl};
   }
 `;
 
-const ReleaseBody = styled(ContextBody)<{}>`
+const ReleaseBody = styled(ContextBody)`
   font-size: 13px;
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
-
-export default ReleaseContext;

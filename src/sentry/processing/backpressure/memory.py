@@ -2,9 +2,8 @@ from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from typing import Any, Union
 
-import rb
-import requests
-from rediscluster import RedisCluster
+from redis import StrictRedis
+from sentry_redis_tools.clients import RedisCluster
 
 
 @dataclass
@@ -29,25 +28,10 @@ class NodeInfo:
     port: int | None
 
 
-def query_rabbitmq_memory_usage(host: str) -> ServiceMemory:
-    """Returns the currently used memory and the memory limit of a
-    RabbitMQ host.
-    """
-
-    if not host.endswith("/"):
-        host += "/"
-    url = f"{host}api/nodes"
-
-    response = requests.get(url, timeout=3)
-    response.raise_for_status()
-    json = response.json()
-    return ServiceMemory(host, json[0]["mem_used"], json[0]["mem_limit"])
-
-
 # Based on configuration, this could be:
 # - a `rediscluster` Cluster (actually `RetryingRedisCluster`)
-# - a `rb.Cluster` (client side routing cluster client)
-Cluster = Union[RedisCluster, rb.Cluster]
+# - a `StrictRedis` client for a single host
+Cluster = Union[RedisCluster, "StrictRedis[str]", "StrictRedis[bytes]"]
 
 
 def get_memory_usage(node_id: str, info: Mapping[str, Any]) -> ServiceMemory:
@@ -68,12 +52,13 @@ def get_host_port_info(node_id: str, cluster: Cluster) -> NodeInfo:
             # RedisCluster node mapping
             node = cluster.connection_pool.nodes.nodes.get(node_id)
             return NodeInfo(node["host"], node["port"])
-        else:
-            # rb.Cluster node mapping
-            node = cluster.hosts[node_id]
-            return NodeInfo(node.host, node.port)
+        elif isinstance(cluster, StrictRedis):
+            kwargs = cluster.connection_pool.connection_kwargs
+            return NodeInfo(kwargs.get("host"), kwargs.get("port"))
     except Exception:
-        return NodeInfo(None, None)
+        pass
+
+    return NodeInfo(None, None)
 
 
 def iter_cluster_memory_usage(cluster: Cluster) -> Generator[ServiceMemory]:
@@ -84,10 +69,7 @@ def iter_cluster_memory_usage(cluster: Cluster) -> Generator[ServiceMemory]:
         # `RedisCluster` returns these as a dictionary, with the node-id as key
         cluster_info = cluster.info()
     else:
-        # rb.Cluster returns a promise with a dictionary with a _local_ node-id as key
-        with cluster.all() as client:
-            promise = client.info()
-        cluster_info = promise.value
+        cluster_info = {"main": cluster.info()}
 
     for node_id, info in cluster_info.items():
         # we only care about the memory level of leader nodes, not followers

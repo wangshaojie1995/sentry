@@ -3,48 +3,68 @@ from __future__ import annotations
 import abc
 import contextlib
 import datetime
+import logging
 import threading
 from collections.abc import Generator, Iterable, Mapping
 from typing import Any, Self
 
-import sentry_sdk
+import psycopg2.errors
 from django import db
-from django.db import OperationalError, connections, models, router, transaction
+from django.db import (
+    DatabaseError,
+    InterfaceError,
+    OperationalError,
+    connections,
+    models,
+    router,
+    transaction,
+)
 from django.db.models import Count, Max, Min
+from django.db.models.functions import Now
 from django.db.transaction import Atomic
 from django.utils import timezone
-from sentry_sdk.tracing import Span
+from sentry_sdk import traces
+from sentry_sdk.traces import StreamedSpan
+from taskbroker_client.state import current_task
 
 from sentry import options
+from sentry.app import env
 from sentry.backup.scopes import RelocationScope
 from sentry.db.models import (
     BoundedBigIntegerField,
     BoundedPositiveIntegerField,
-    JSONField,
     Model,
+    cell_silo_model,
     control_silo_model,
-    region_silo_model,
     sane_repr,
 )
+from sentry.db.postgres.helpers import can_reconnect
 from sentry.db.postgres.transactions import (
     django_test_transaction_water_mark,
     enforce_constraints,
     in_test_assert_no_transaction,
 )
 from sentry.hybridcloud.outbox.category import OutboxCategory, OutboxScope
-from sentry.hybridcloud.outbox.signals import process_control_outbox, process_region_outbox
-from sentry.hybridcloud.rpc import REGION_NAME_LENGTH
+from sentry.hybridcloud.outbox.signals import process_cell_outbox, process_control_outbox
+from sentry.hybridcloud.rpc import CELL_NAME_LENGTH
 from sentry.silo.base import SiloMode
 from sentry.silo.safety import unguarded_write
 from sentry.utils import metrics
+from sentry.utils.env import in_test_environment
 
 THE_PAST = datetime.datetime(2016, 8, 1, 0, 0, 0, 0, tzinfo=datetime.UTC)
+
+logger = logging.getLogger(__name__)
 
 
 class OutboxFlushError(Exception):
     def __init__(self, message: str, outbox: OutboxBase) -> None:
         super().__init__(message)
         self.outbox = outbox
+
+
+class OutboxDatabaseError(DatabaseError):
+    pass
 
 
 class InvalidOutboxError(Exception):
@@ -55,6 +75,17 @@ def _ensure_not_null(k: str, v: Any) -> Any:
     if v is None:
         raise ValueError(f"Attribute {k} was None, but it needed to be set!")
     return v
+
+
+def _current_caller() -> str:
+    """The endpoint (method:url_name) or task running a synchronous drain."""
+    request = env.request
+    if request is not None and request.resolver_match is not None:
+        return f"{request.method}:{request.resolver_match.url_name or 'unknown'}"
+    task = current_task()
+    if task is not None:
+        return task.taskname
+    return "unknown"
 
 
 class OutboxBase(Model):
@@ -84,10 +115,9 @@ class OutboxBase(Model):
     @classmethod
     def next_object_identifier(cls) -> int:
         using = router.db_for_write(cls)
-        with transaction.atomic(using=using):
-            with connections[using].cursor() as cursor:
-                cursor.execute("SELECT nextval(%s)", [f"{cls._meta.db_table}_id_seq"])
-                return cursor.fetchone()[0]
+        with connections[using].cursor() as cursor:
+            cursor.execute("SELECT nextval(%s)", [f"{cls._meta.db_table}_id_seq"])
+            return cursor.fetchone()[0]
 
     @classmethod
     def find_scheduled_shards(cls, low: int = 0, hi: int | None = None) -> list[Mapping[str, Any]]:
@@ -135,10 +165,16 @@ class OutboxBase(Model):
         except OperationalError as e:
             # If concurrent locking is happening on the table, gracefully pass and allow
             # that work to process.
-            if "LockNotAvailable" in str(e):
+            if isinstance(e.__cause__, psycopg2.errors.LockNotAvailable):
                 return None
             else:
                 raise
+
+    def _silo_and_type_tags(self) -> dict[str, str]:
+        return {
+            "silo": SiloMode.get_current_mode().value.lower(),
+            "type": type(self).__name__,
+        }
 
     def key_from(self, attrs: Iterable[str]) -> Mapping[str, Any]:
         return {k: _ensure_not_null(k, getattr(self, k)) for k in attrs}
@@ -167,8 +203,8 @@ class OutboxBase(Model):
     category = BoundedPositiveIntegerField(choices=OutboxCategory.as_choices(), null=False)
     object_identifier = BoundedBigIntegerField(null=False)
 
-    # payload is used for webhook payloads.
-    payload: models.Field[dict[str, Any] | None, dict[str, Any] | None] = JSONField(null=True)
+    # payload is used for outboxes that need to snapshot state like provisioning and audit logs.
+    payload = models.JSONField(null=True)
 
     # The point at which this object was scheduled, used as a diff from scheduled_for to determine the intended delay.
     scheduled_from = models.DateTimeField(null=False, default=timezone.now)
@@ -177,7 +213,9 @@ class OutboxBase(Model):
     scheduled_for = models.DateTimeField(null=False, default=THE_PAST)
 
     # Initial creation date for the outbox which should not be modified. Used for lag time calculation.
-    date_added = models.DateTimeField(null=False, default=timezone.now, editable=False)
+    date_added = models.DateTimeField(
+        null=False, default=timezone.now, db_default=Now(), editable=False
+    )
 
     def last_delay(self) -> datetime.timedelta:
         return max(self.scheduled_for - self.scheduled_from, datetime.timedelta(seconds=1))
@@ -185,18 +223,33 @@ class OutboxBase(Model):
     def next_schedule(self, now: datetime.datetime) -> datetime.datetime:
         return now + min((self.last_delay() * 2), datetime.timedelta(hours=1))
 
-    def save(self, **kwds: Any) -> None:  # type: ignore[override]
+    def save(self, *args: Any, **kwargs: Any) -> None:
         if not OutboxScope.scope_has_category(self.shard_scope, self.category):
             raise InvalidOutboxError(
                 f"Outbox.category {self.category} ({OutboxCategory(self.category).name}) not configured for scope {self.shard_scope} ({OutboxScope(self.shard_scope).name})"
             )
 
         if _outbox_context.flushing_enabled:
-            transaction.on_commit(lambda: self.drain_shard(), using=router.db_for_write(type(self)))
+            transaction.on_commit(
+                self._drain_shard_with_metrics, using=router.db_for_write(type(self))
+            )
 
-        tags = {"category": OutboxCategory(self.category).name}
+        tags = {"category": OutboxCategory(self.category).name, **self._silo_and_type_tags()}
         metrics.incr("outbox.saved", 1, tags=tags)
-        super().save(**kwds)
+        super().save(*args, **kwargs)
+
+    def _drain_shard_with_metrics(self) -> None:
+        category = OutboxCategory(self.category).name
+        tags = {"category": category, "outbox_name": self._meta.label}
+        # Tagging must never block the drain.
+        try:
+            if category in options.get("hybridcloud.outbox.sync_drain_caller_tag.categories"):
+                tags["caller"] = _current_caller()
+        except Exception:
+            logger.exception("outbox.sync_drain_caller_tag.failed")
+            tags["caller"] = "unknown"
+        with metrics.timer("outbox.sync_shard_drain.duration", tags=tags):
+            self.drain_shard()
 
     @contextlib.contextmanager
     def process_shard(self, latest_shard_row: OutboxBase | None) -> Generator[OutboxBase | None]:
@@ -211,7 +264,7 @@ class OutboxBase(Model):
                     .first()
                 )
             except OperationalError as e:
-                if "LockNotAvailable" in str(e):
+                if isinstance(e.__cause__, psycopg2.errors.LockNotAvailable):
                     # If a non task flush process is running already, allow it to proceed without contention.
                     next_shard_row = None
                 else:
@@ -226,7 +279,11 @@ class OutboxBase(Model):
     ) -> Generator[OutboxBase | None]:
         coalesced: OutboxBase | None = self.select_coalesced_messages().last()
         first_coalesced: OutboxBase | None = self.select_coalesced_messages().first() or coalesced
-        tags: dict[str, int | str] = {"category": "None", "synchronous": int(is_synchronous_flush)}
+        tags: dict[str, int | str] = {
+            "category": "None",
+            "synchronous": int(is_synchronous_flush),
+            **self._silo_and_type_tags(),
+        }
 
         if coalesced is not None:
             tags["category"] = OutboxCategory(self.category).name
@@ -244,26 +301,38 @@ class OutboxBase(Model):
         if coalesced is not None:
             assert first_coalesced, "first_coalesced incorrectly set for non-empty coalesce group"
             deleted_count = 0
+            coalesced_older_count = 0
 
             # Use a fetch and delete loop as doing cleanup in a single query
             # causes timeouts with large datasets. Fetch in batches of 50 and
             # Apply the ID condition in python as filtering rows in postgres
             # leads to timeouts.
-            while True:
+            #
+            # When coalesced.id == first_coalesced.id the group has a single
+            # row, so there are no older rows to batch-delete and we can skip
+            # the probing SELECT entirely.
+            while coalesced.id != first_coalesced.id:
                 batch = self.select_coalesced_messages().values_list("id", flat=True)[:50]
                 delete_ids = [item_id for item_id in batch if item_id < coalesced.id]
                 if not len(delete_ids):
                     break
                 self.objects.filter(id__in=delete_ids).delete()
                 deleted_count += len(delete_ids)
+                coalesced_older_count += len(delete_ids)
 
             # Only process the highest id after the others have been batch processed.
             # It's not guaranteed that the ordering of the batch processing is in order,
             # meaning that failures during deletion could leave an old, staler outbox
             # alive.
+            coalesced_id = coalesced.id
             if not self.should_skip_shard():
                 deleted_count += 1
                 coalesced.delete()
+
+            if coalesced_older_count > 0:
+                self._maybe_log_unexpected_coalescing(
+                    coalesced_id=coalesced_id, coalesced_count=coalesced_older_count
+                )
 
             metrics.incr("outbox.processed", deleted_count, tags=tags)
             metrics.timing(
@@ -279,13 +348,46 @@ class OutboxBase(Model):
                 tags=tags,
             )
 
-    def _set_span_data_for_coalesced_message(self, span: Span, message: OutboxBase) -> None:
-        tag_for_outbox = OutboxScope.get_tag_name(message.shard_scope)
-        span.set_tag(tag_for_outbox, message.shard_identifier)
-        span.set_data("outbox_id", message.id)
-        span.set_data("outbox_shard_id", message.shard_identifier)
-        span.set_tag("outbox_category", OutboxCategory(message.category).name)
-        span.set_tag("outbox_scope", OutboxScope(message.shard_scope).name)
+    def _maybe_log_unexpected_coalescing(self, coalesced_id: int, coalesced_count: int) -> None:
+        """Log when older rows from a non-coalescing category were discarded.
+
+        ``coalesced_count`` is the number of discarded older rows.
+        """
+        try:
+            category = OutboxCategory(self.category)
+        except ValueError:
+            logger.warning(
+                "outbox.unknown_category",
+                extra={"category_value": self.category, "outbox_type": type(self).__name__},
+            )
+            return
+
+        if not category.is_non_coalescing():
+            return
+
+        extra: dict[str, Any] = {
+            "category": category.name,
+            "category_value": int(category),
+            "shard_scope": self.shard_scope,
+            "shard_identifier": self.shard_identifier,
+            "object_identifier": self.object_identifier,
+            "coalesced_count": coalesced_count,
+            "coalesced_id": coalesced_id,
+            "outbox_type": type(self).__name__,
+        }
+        cell_name = getattr(self, "cell_name", None)
+        if cell_name is not None:
+            extra["cell_name"] = cell_name
+
+        logger.error("outbox.unexpected_coalescing", extra=extra)
+
+    def _set_span_data_for_coalesced_message(self, span: StreamedSpan, message: OutboxBase) -> None:
+        tag_for_outbox = OutboxScope.get_tag_name(OutboxScope(message.shard_scope))
+        span.set_attribute(tag_for_outbox, message.shard_identifier)
+        span.set_attribute("outbox_id", message.id)
+        span.set_attribute("outbox_shard_id", message.shard_identifier)
+        span.set_attribute("outbox_category", OutboxCategory(message.category).name)
+        span.set_attribute("outbox_scope", OutboxScope(message.shard_scope).name)
 
     def process(self, is_synchronous_flush: bool) -> bool:
         with self.process_coalesced(is_synchronous_flush=is_synchronous_flush) as coalesced:
@@ -296,18 +398,34 @@ class OutboxBase(Model):
                         tags={
                             "category": OutboxCategory(coalesced.category).name,
                             "synchronous": int(is_synchronous_flush),
+                            **coalesced._silo_and_type_tags(),
                         },
                     ),
-                    sentry_sdk.start_span(op="outbox.process") as span,
+                    traces.start_span(
+                        name="outbox.process", attributes={"sentry.op": "outbox.process"}
+                    ) as span,
                 ):
                     self._set_span_data_for_coalesced_message(span=span, message=coalesced)
                     try:
                         coalesced.send_signal()
                     except Exception as e:
-                        raise OutboxFlushError(
-                            f"Could not flush shard category={coalesced.category} ({OutboxCategory(coalesced.category).name})",
-                            coalesced,
-                        ) from e
+                        category_number = coalesced.category
+                        category_name = OutboxCategory(category_number).name
+                        error_message = (
+                            f"Could not flush shard category={category_number} ({category_name})"
+                        )
+
+                        if in_test_environment():
+                            orig_error = f"{type(e).__name__}: {e}"
+                            error_message += (
+                                "\n\nNOTE: This error is the last in a chain. If you are seeing "
+                                + "this while running tests, your real problem is likely the error "
+                                + "causing this flush error:"
+                                + f"\n\n\t{orig_error}\n\n"
+                                + "Scroll up to that error for details."
+                            )
+
+                        raise OutboxFlushError(error_message, coalesced) from e
 
                 return True
         return False
@@ -322,32 +440,65 @@ class OutboxBase(Model):
         in_test_assert_no_transaction(
             "drain_shard should only be called outside of any active transaction!"
         )
-        # When we are flushing in a local context, we don't care about outboxes created concurrently --
-        # at best our logic depends on previously created outboxes.
-        latest_shard_row: OutboxBase | None = None
-        if not flush_all:
-            latest_shard_row = self.selected_messages_in_shard().last()
-            # If we're not flushing all possible shards, and we don't see any immediate values,
-            # drop.
-            if latest_shard_row is None:
-                return
 
-        shard_row: OutboxBase | None
-        while True:
-            with self.process_shard(latest_shard_row) as shard_row:
-                if shard_row is None:
-                    break
+        try:
+            # When we are flushing in a local context, we don't care about outboxes created concurrently --
+            # at best our logic depends on previously created outboxes.
+            latest_shard_row: OutboxBase | None = None
+            if not flush_all:
+                latest_shard_row = self.selected_messages_in_shard().last()
+                # If we're not flushing all possible shards, and we don't see any immediate values,
+                # drop.
+                if latest_shard_row is None:
+                    return
 
-                if _test_processing_barrier:
-                    _test_processing_barrier.wait()
+            shard_row: OutboxBase | None
+            # Only scopes whose handlers are idempotent belong here. Keyed on scope rather
+            # than category because drain_shard processes every row in the shard.
+            retry_on_disconnect = not flush_all and self.shard_scope in (
+                OutboxScope.API_TOKEN_SCOPE,
+                OutboxScope.PROVISION_SCOPE,
+            )
+            while True:
+                try:
+                    with self.process_shard(latest_shard_row) as shard_row:
+                        if shard_row is None:
+                            break
 
-                processed = shard_row.process(is_synchronous_flush=not flush_all)
+                        if _test_processing_barrier:
+                            _test_processing_barrier.wait()
 
-                if _test_processing_barrier:
-                    _test_processing_barrier.wait()
+                        at_last_shard_row = (
+                            shard_row.id == latest_shard_row.id if latest_shard_row else False
+                        )
 
-                if not processed:
-                    break
+                        processed = shard_row.process(is_synchronous_flush=not flush_all)
+
+                        if _test_processing_barrier:
+                            _test_processing_barrier.wait()
+
+                        # If we just processed the last designated row with no
+                        # coalescing remaining, we're done. No need to check for more.
+                        if not processed or at_last_shard_row:
+                            break
+                except (DatabaseError, InterfaceError) as e:
+                    if not retry_on_disconnect or not can_reconnect(e):
+                        raise
+
+                    connection = connections[router.db_for_write(type(self))]
+                    if connection.in_atomic_block:
+                        raise
+
+                    # The transaction containing the source operation and outbox creation
+                    # has already committed. If the db connection dies during the outbox
+                    # process(), retry the idempotent update once in a new transaction
+                    # so we reacquire the shard lock.
+                    retry_on_disconnect = False
+                    connection.close()
+        except (DatabaseError, InterfaceError) as e:
+            raise OutboxDatabaseError(
+                f"Failed to process Outbox, {OutboxCategory(self.category).name} due to database error",
+            ) from e
 
     @classmethod
     def get_shard_depths_descending(cls, limit: int | None = 10) -> list[dict[str, int | str]]:
@@ -370,25 +521,60 @@ class OutboxBase(Model):
         if limit is not None:
             base_depth_query = base_depth_query[0:limit]
 
-        aggregated_shard_information = list()
-        for shard_row in base_depth_query:
-            shard_information = {
-                shard_column: shard_row[shard_column] for shard_column in cls.sharding_columns
-            }
-            shard_information["depth"] = shard_row["depth"]
-            aggregated_shard_information.append(shard_information)
+        return list(base_depth_query)
 
-        return aggregated_shard_information
+    @classmethod
+    def get_shard_category_breakdown(
+        cls, shard_key: Mapping[str, int | str]
+    ) -> list[dict[str, int]]:
+        """
+        For a single shard (identified by its sharding column values), returns
+        depth broken down by category, ordered by depth descending. Intended
+        for enriching logging about a shard already known to be deep -- a
+        shard's sharding columns combined with category is too high
+        cardinality for a metric tag.
+
+        :param shard_key: A mapping of sharding column name to value, as
+        returned by get_shard_depths_descending.
+        :return: A list of dictionaries with "category" and "depth" keys,
+        ordered by depth descending.
+        """
+        missing_columns = set(cls.sharding_columns) - shard_key.keys()
+        assert not missing_columns, (
+            f"shard_key must include all sharding columns to avoid an unbounded query, "
+            f"missing: {missing_columns}"
+        )
+        rows = (
+            cls.objects.filter(**shard_key)
+            .values("category")
+            .annotate(depth=Count("*"))
+            .order_by("-depth")
+        )
+        return [{"category": row["category"], "depth": row["depth"]} for row in rows]
+
+    @classmethod
+    def get_category_depths(cls) -> dict[int, int]:
+        """
+        Queries all outbox shards for their total depth, summed across all
+        shards and grouped only by category. Unlike get_shard_depths_descending,
+        this collapses the shard dimension entirely, so it's suitable for
+        SLO/backlog metrics where a shard-identifier tag would blow up
+        cardinality.
+
+        :return: A mapping of category value to total depth across all shards.
+        """
+        rows = cls.objects.values("category").annotate(depth=Count("*"))
+        return {row["category"]: row["depth"] for row in rows}
 
     @classmethod
     def get_total_outbox_count(cls) -> int:
         return cls.objects.count()
 
 
-# Outboxes bound from region silo -> control silo
-class RegionOutboxBase(OutboxBase):
+# Outboxes bound from cell silo -> control silo
+class CellOutboxBase(OutboxBase):
     def send_signal(self) -> None:
-        process_region_outbox.send(
+        process_cell_outbox.send(
             sender=OutboxCategory(self.category),
             payload=self.payload,
             object_identifier=self.object_identifier,
@@ -405,8 +591,8 @@ class RegionOutboxBase(OutboxBase):
     __repr__ = sane_repr("payload", *coalesced_columns)
 
 
-@region_silo_model
-class RegionOutbox(RegionOutboxBase):
+@cell_silo_model
+class CellOutbox(CellOutboxBase):
     class Meta:
         app_label = "sentry"
         db_table = "sentry_regionoutbox"
@@ -430,24 +616,35 @@ class RegionOutbox(RegionOutboxBase):
         )
 
 
-# Outboxes bound from control silo -> region silo
+# Outboxes bound from control silo -> cell silo
 class ControlOutboxBase(OutboxBase):
-    sharding_columns = ("region_name", "shard_scope", "shard_identifier")
+    sharding_columns = ("cell_name", "shard_scope", "shard_identifier")
     coalesced_columns = (
-        "region_name",
+        "cell_name",
         "shard_scope",
         "shard_identifier",
         "category",
         "object_identifier",
     )
 
-    region_name = models.CharField(max_length=REGION_NAME_LENGTH)
+    cell_name = models.CharField(max_length=CELL_NAME_LENGTH, db_column="region_name")
+
+    @classmethod
+    def get_cell_category_depths(cls) -> dict[tuple[str, int], int]:
+        """
+        Like get_category_depths, but also grouped by destination cell, so a
+        backlog for one cell can be told apart from the rest.
+
+        :return: A mapping of (cell name, category value) to total depth.
+        """
+        rows = cls.objects.values("cell_name", "category").annotate(depth=Count("*"))
+        return {(row["cell_name"], row["category"]): row["depth"] for row in rows}
 
     def send_signal(self) -> None:
         process_control_outbox.send(
             sender=OutboxCategory(self.category),
             payload=self.payload,
-            region_name=self.region_name,
+            cell_name=self.cell_name,
             object_identifier=self.object_identifier,
             shard_identifier=self.shard_identifier,
             shard_scope=self.shard_scope,
@@ -469,7 +666,7 @@ class ControlOutbox(ControlOutboxBase):
         indexes = (
             models.Index(
                 fields=(
-                    "region_name",
+                    "cell_name",
                     "shard_scope",
                     "shard_identifier",
                     "category",
@@ -478,59 +675,81 @@ class ControlOutbox(ControlOutboxBase):
             ),
             models.Index(
                 fields=(
-                    "region_name",
+                    "cell_name",
                     "shard_scope",
                     "shard_identifier",
                     "scheduled_for",
                 )
             ),
-            models.Index(fields=("region_name", "shard_scope", "shard_identifier", "id")),
+            models.Index(fields=("cell_name", "shard_scope", "shard_identifier", "id")),
         )
 
 
 def outbox_silo_modes() -> list[SiloMode]:
     cur = SiloMode.get_current_mode()
     result: list[SiloMode] = []
-    if cur != SiloMode.REGION:
+    if cur != SiloMode.CELL:
         result.append(SiloMode.CONTROL)
     if cur != SiloMode.CONTROL:
-        result.append(SiloMode.REGION)
+        result.append(SiloMode.CELL)
     return result
 
 
 class OutboxContext(threading.local):
-    flushing_enabled: bool | None = None
+    in_outbox_context: bool = False
+    flush_override: bool | None = None
+    """The flush flag a caller passed to an enclosing outbox_context, or None if none did."""
+
+    @property
+    def flushing_enabled(self) -> bool | None:
+        """Whether outbox saves drain on commit; None outside any outbox_context."""
+        if not self.in_outbox_context:
+            return None
+
+        # 1. A flag was passed to this context, or 2. to an enclosing one: use it
+        if self.flush_override is not None:
+            return self.flush_override
+
+        # 3. No caller passed a flag: flush
+        return True
 
 
 _outbox_context = OutboxContext()
+
+
+def get_outbox_flush_override() -> bool | None:
+    """The flush flag a caller passed to an enclosing outbox_context, or None if none did."""
+    return _outbox_context.flush_override
 
 
 @contextlib.contextmanager
 def outbox_context(
     inner: Atomic | None = None, flush: bool | None = None
 ) -> Generator[Atomic | None]:
-    # If we don't specify our flush, use the outer specified override
+    original_in_outbox_context = _outbox_context.in_outbox_context
+    original_override = _outbox_context.flush_override
+
+    # Without a flag of our own, keep the one an enclosing caller passed
     if flush is None:
-        flush = _outbox_context.flushing_enabled
-        # But if there is no outer override, default to True
-        if flush is None:
-            flush = True
+        flush = original_override
 
-    assert not flush or inner, "Must either set a transaction or flush=False"
-
-    original = _outbox_context.flushing_enabled
+    assert flush is False or inner, "Must either set a transaction or flush=False"
 
     if inner:
         assert inner.using is not None
         with unguarded_write(using=inner.using), enforce_constraints(inner):
-            _outbox_context.flushing_enabled = flush
+            _outbox_context.in_outbox_context = True
+            _outbox_context.flush_override = flush
             try:
                 yield inner
             finally:
-                _outbox_context.flushing_enabled = original
+                _outbox_context.in_outbox_context = original_in_outbox_context
+                _outbox_context.flush_override = original_override
     else:
-        _outbox_context.flushing_enabled = flush
+        _outbox_context.in_outbox_context = True
+        _outbox_context.flush_override = flush
         try:
             yield None
         finally:
-            _outbox_context.flushing_enabled = original
+            _outbox_context.in_outbox_context = original_in_outbox_context
+            _outbox_context.flush_override = original_override

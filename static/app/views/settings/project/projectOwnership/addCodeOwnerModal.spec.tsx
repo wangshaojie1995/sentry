@@ -5,17 +5,17 @@ import {RepositoryFixture} from 'sentry-fixture/repository';
 import {RepositoryProjectPathConfigFixture} from 'sentry-fixture/repositoryProjectPathConfig';
 
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
-import selectEvent from 'sentry-test/selectEvent';
 
 import {
   makeClosableHeader,
   makeCloseButton,
   ModalBody,
   ModalFooter,
-} from 'sentry/components/globalModal/components';
-import AddCodeOwnerModal from 'sentry/views/settings/project/projectOwnership/addCodeOwnerModal';
+} from '@sentry/scraps/modal';
 
-describe('AddCodeOwnerModal', function () {
+import {AddCodeOwnerModal} from './addCodeOwnerModal';
+
+describe('AddCodeOwnerModal', () => {
   const org = OrganizationFixture({features: ['integrations-codeowners']});
   const project = ProjectFixture();
   const integration = GitHubIntegrationFixture();
@@ -33,7 +33,7 @@ describe('AddCodeOwnerModal', function () {
     sourceRoot: 'source/root',
   });
 
-  beforeEach(function () {
+  beforeEach(() => {
     MockApiClient.addMockResponse({
       url: `/organizations/${org.slug}/code-mappings/`,
       method: 'GET',
@@ -47,7 +47,7 @@ describe('AddCodeOwnerModal', function () {
     });
   });
 
-  it('renders', async function () {
+  it('renders', async () => {
     render(
       <AddCodeOwnerModal
         Body={ModalBody}
@@ -64,7 +64,7 @@ describe('AddCodeOwnerModal', function () {
     );
   });
 
-  it('renders codeowner file', async function () {
+  it('renders codeowner file', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${org.slug}/code-mappings/${codeMapping.id}/codeowners/`,
       method: 'GET',
@@ -83,13 +83,14 @@ describe('AddCodeOwnerModal', function () {
       />
     );
 
-    await waitFor(() =>
-      selectEvent.select(
-        screen.getByText('--'),
-        `Repo Name: ${codeMapping.repoName}, Stack Trace Root: ${codeMapping.stackRoot}, Source Code Root: ${codeMapping.sourceRoot}`
-      )
+    await userEvent.click(await screen.findByRole('textbox'));
+    await userEvent.click(
+      await screen.findByRole('menuitemradio', {
+        name: `Repo Name: ${codeMapping.repoName}, Stack Trace Root: ${codeMapping.stackRoot}, Source Code Root: ${codeMapping.sourceRoot}`,
+      })
     );
-    expect(screen.getByTestId('icon-check-mark')).toBeInTheDocument();
+
+    expect(await screen.findByTestId('icon-check-mark')).toBeInTheDocument();
 
     expect(screen.getByRole('button', {name: 'Preview File'})).toHaveAttribute(
       'href',
@@ -97,7 +98,7 @@ describe('AddCodeOwnerModal', function () {
     );
   });
 
-  it('renders no codeowner file found', async function () {
+  it('renders no codeowner file found', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${org.slug}/code-mappings/${codeMapping.id}/codeowners/`,
       method: 'GET',
@@ -116,17 +117,17 @@ describe('AddCodeOwnerModal', function () {
       />
     );
 
-    await waitFor(() =>
-      selectEvent.select(
-        screen.getByText('--'),
-        `Repo Name: ${codeMapping.repoName}, Stack Trace Root: ${codeMapping.stackRoot}, Source Code Root: ${codeMapping.sourceRoot}`
-      )
+    await userEvent.click(await screen.findByRole('textbox'));
+    await userEvent.click(
+      await screen.findByRole('menuitemradio', {
+        name: `Repo Name: ${codeMapping.repoName}, Stack Trace Root: ${codeMapping.stackRoot}, Source Code Root: ${codeMapping.sourceRoot}`,
+      })
     );
 
     expect(screen.getByText('No codeowner file found.')).toBeInTheDocument();
   });
 
-  it('adds codeowner file', async function () {
+  it('adds codeowner file', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${org.slug}/code-mappings/${codeMapping.id}/codeowners/`,
       method: 'GET',
@@ -152,24 +153,88 @@ describe('AddCodeOwnerModal', function () {
         project={project}
       />
     );
-    await waitFor(() =>
-      selectEvent.select(
-        screen.getByText('--'),
-        `Repo Name: ${codeMapping.repoName}, Stack Trace Root: ${codeMapping.stackRoot}, Source Code Root: ${codeMapping.sourceRoot}`
-      )
+
+    await userEvent.click(await screen.findByRole('textbox'));
+    await userEvent.click(
+      await screen.findByRole('menuitemradio', {
+        name: `Repo Name: ${codeMapping.repoName}, Stack Trace Root: ${codeMapping.stackRoot}, Source Code Root: ${codeMapping.sourceRoot}`,
+      })
     );
 
+    await waitFor(() => {
+      expect(screen.getByRole('button', {name: 'Add File'})).toBeEnabled();
+    });
     await userEvent.click(screen.getByRole('button', {name: 'Add File'}));
 
     await waitFor(() => {
       expect(addFileRequest).toHaveBeenCalledWith(
         `/projects/${org.slug}/${project.slug}/codeowners/`,
-        expect.objectContaining({
-          data: {codeMappingId: '2', raw: '* @MeredithAnya\n'},
-        })
+        expect.objectContaining({data: {codeMappingId: '2', raw: '* @MeredithAnya\n'}})
       );
     });
 
     expect(handleCloseModal).toHaveBeenCalled();
+  });
+
+  describe('without code mappings', () => {
+    beforeEach(() => {
+      MockApiClient.addMockResponse({
+        url: `/organizations/${org.slug}/code-mappings/`,
+        method: 'GET',
+        body: [],
+      });
+    });
+
+    it('shows Connected Repositories link when an integration exists', async () => {
+      render(
+        <AddCodeOwnerModal
+          Body={ModalBody}
+          closeModal={jest.fn()}
+          CloseButton={makeCloseButton(jest.fn())}
+          Header={makeClosableHeader(jest.fn())}
+          Footer={ModalFooter}
+          organization={org}
+          project={project}
+        />
+      );
+
+      const link = await screen.findByRole('button', {
+        name: 'Go to Connected Repositories',
+      });
+      expect(link).toHaveAttribute(
+        'href',
+        `/settings/${org.slug}/projects/${project.slug}/`
+      );
+    });
+
+    it('shows install integration fallback when no integrations exist', async () => {
+      MockApiClient.addMockResponse({
+        url: `/organizations/${org.slug}/integrations/`,
+        method: 'GET',
+        body: [],
+      });
+
+      render(
+        <AddCodeOwnerModal
+          Body={ModalBody}
+          closeModal={jest.fn()}
+          CloseButton={makeCloseButton(jest.fn())}
+          Header={makeClosableHeader(jest.fn())}
+          Footer={ModalFooter}
+          organization={org}
+          project={project}
+        />
+      );
+
+      expect(
+        await screen.findByText(
+          'Install a GitHub or GitLab integration to use this feature.'
+        )
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', {name: 'Setup Integration'})).toHaveAttribute(
+        'href',
+        `/settings/${org.slug}/integrations/`
+      );
+    });
   });
 });

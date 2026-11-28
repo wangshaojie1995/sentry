@@ -1,11 +1,13 @@
 import {useCallback} from 'react';
 import styled from '@emotion/styled';
 
-import {CopyToClipboardButton} from 'sentry/components/copyToClipboardButton';
-import {RecursiveStructuredData} from 'sentry/components/structuredEventData/recursiveStructuredData';
-import {ExpandedStateContextProvider} from 'sentry/components/structuredEventData/useExpandedState';
-import {getDefaultExpanded} from 'sentry/components/structuredEventData/utils';
-import {space} from 'sentry/styles/space';
+import {CopyToClipboardButton} from '@sentry/scraps/clipboard';
+
+import {t} from 'sentry/locale';
+
+import {RecursiveStructuredData} from './recursiveStructuredData';
+import {ExpandedStateContextProvider} from './useExpandedState';
+import {getDefaultExpanded} from './utils';
 
 export type StructedEventDataConfig = {
   isBoolean?: (value: unknown) => boolean;
@@ -75,7 +77,6 @@ interface StructuredDataProps extends BaseProps {
   maxDefaultDepth: NonNullable<BaseProps['maxDefaultDepth']>;
   withAnnotatedText: boolean;
   autoCollapseLimit?: BaseProps['autoCollapseLimit'];
-  objectKey?: string;
   // TODO(TS): What possible types can `value` be?
   value?: any;
   withOnlyFormattedText?: boolean;
@@ -88,7 +89,6 @@ export function StructuredData({
   maxDefaultDepth,
   autoCollapseLimit,
   meta,
-  objectKey,
   onToggleExpand,
   value = null,
   withAnnotatedText,
@@ -105,6 +105,7 @@ export function StructuredData({
 
     // No need to update if expand/collapse props changes, we're not going to
     // re-render based on those.
+    // oxlint-disable-next-line react/memo-dependencies
   }, [value]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
@@ -115,7 +116,6 @@ export function StructuredData({
       <RecursiveStructuredData
         config={config}
         meta={meta}
-        objectKey={objectKey}
         path="$"
         value={value}
         withAnnotatedText={withAnnotatedText}
@@ -131,12 +131,11 @@ export interface StructuredEventDataProps extends BaseProps {
   // TODO(TS): What possible types can `data` be?
   data?: any;
   'data-test-id'?: string;
-  onCopy?: (copiedCode: string) => void;
   showCopyButton?: boolean;
   withAnnotatedText?: boolean;
 }
 
-export default function StructuredEventData({
+export function StructuredEventData({
   children,
   config,
   data = null,
@@ -145,7 +144,6 @@ export default function StructuredEventData({
   maxDefaultDepth = 2,
   autoCollapseLimit,
   meta,
-  onCopy,
   onToggleExpand,
   showCopyButton,
   withAnnotatedText = false,
@@ -168,9 +166,8 @@ export default function StructuredEventData({
       {children}
       {showCopyButton && (
         <StyledCopyButton
-          borderless
-          iconSize="xs"
-          onCopy={onCopy}
+          aria-label={t('Copy to clipboard')}
+          variant="transparent"
           size="xs"
           text={JSON.stringify(data, null, '\t')}
         />
@@ -181,8 +178,8 @@ export default function StructuredEventData({
 
 const StyledCopyButton = styled(CopyToClipboardButton)`
   position: absolute;
-  right: ${space(1.5)};
-  top: ${space(0.75)};
+  right: ${p => p.theme.space.lg};
+  top: ${p => p.theme.space.sm};
 `;
 
 const StructuredDataWrapper = styled('pre')`

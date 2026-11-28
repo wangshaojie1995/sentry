@@ -1,12 +1,19 @@
 import logging
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from sentry.debug_files.artifact_bundles import maybe_renew_artifact_bundles_from_processing
+from sentry_sdk import traces
+
 from sentry.lang.javascript.utils import JAVASCRIPT_PLATFORMS
 from sentry.lang.native.error import SymbolicationFailed, write_error
-from sentry.lang.native.symbolicator import Symbolicator
-from sentry.models.eventerror import EventError
+from sentry.lang.native.flamegraphs import (
+    MAX_SYMBOLICATION_FRAMES,
+    FlamegraphSymbolicationInput,
+    Stacktrace,
+)
+from sentry.lang.native.symbolicator import FrameOrder, Symbolicator
+from sentry.models.eventerror import EventErrorType
 from sentry.stacktraces.processing import find_stacktraces_in_data
 from sentry.utils import metrics
 from sentry.utils.safe import get_path
@@ -19,7 +26,10 @@ logger = logging.getLogger(__name__)
 NON_BUILTIN_PATH_REGEX = re.compile(r"^((app|webpack|[a-zA-Z]|https?):|/)")
 
 
-def _merge_frame_context(new_frame, symbolicated):
+def _merge_frame_context(
+    new_frame: Mapping[str, Any],
+    symbolicated: Mapping[str, Any],
+) -> dict[str, Any]:
     new_frame = dict(new_frame)
     symbolicated = dict(symbolicated)
 
@@ -33,7 +43,7 @@ def _merge_frame_context(new_frame, symbolicated):
     return new_frame
 
 
-def _merge_frame(new_frame, symbolicated):
+def _merge_frame(new_frame: Mapping[str, Any], symbolicated: Mapping[str, Any]) -> dict[str, Any]:
     new_frame = dict(new_frame)
     symbolicated = dict(symbolicated)
 
@@ -45,7 +55,7 @@ def _merge_frame(new_frame, symbolicated):
         new_frame["filename"] = symbolicated["filename"]
     if symbolicated.get("lineno"):
         new_frame["lineno"] = symbolicated["lineno"]
-    if symbolicated.get("colno"):
+    if symbolicated.get("colno") is not None:
         new_frame["colno"] = symbolicated["colno"]
     if symbolicated.get("pre_context"):
         new_frame["pre_context"] = symbolicated["pre_context"]
@@ -63,35 +73,38 @@ def _merge_frame(new_frame, symbolicated):
             frame_meta["resolved_with"] = data_resolved_with
         if data.get("symbolicated") is not None:
             frame_meta["symbolicated"] = data["symbolicated"]
+        if data.get("minified_source_found_by_debug_id") is not None:
+            frame_meta["minified_source_found_by_debug_id"] = data[
+                "minified_source_found_by_debug_id"
+            ]
+        if data.get("sourcemap_found_by_debug_id") is not None:
+            frame_meta["sourcemap_found_by_debug_id"] = data["sourcemap_found_by_debug_id"]
     if symbolicated.get("module"):
         new_frame["module"] = symbolicated["module"]
-    if symbolicated.get("in_app") is not None:
-        new_frame["in_app"] = symbolicated["in_app"]
-    # if symbolicated.get("status"):
-    # NOTE: We don't need this currently, and it's not clear whether we'll use it at all.
-    # frame_meta["symbolicator_status"] = symbolicated["status"]
 
     return new_frame
 
 
 # TODO: Change this error handling to be JS-specific?
-def _handle_response_status(event_data, response_json):
+def _handle_response_status(event_data: Any, response_json: Any) -> bool | None:
     if not response_json:
-        error = SymbolicationFailed(type=EventError.NATIVE_INTERNAL_FAILURE)
+        error = SymbolicationFailed(type=EventErrorType.NATIVE_INTERNAL_FAILURE)
     elif response_json["status"] == "completed":
         return True
     elif response_json["status"] == "failed":
         error = SymbolicationFailed(
-            message=response_json.get("message") or None, type=EventError.NATIVE_SYMBOLICATOR_FAILED
+            message=response_json.get("message") or None,
+            type=EventErrorType.NATIVE_SYMBOLICATOR_FAILED,
         )
     else:
         logger.error("Unexpected symbolicator status: %s", response_json["status"])
-        error = SymbolicationFailed(type=EventError.NATIVE_INTERNAL_FAILURE)
+        error = SymbolicationFailed(type=EventErrorType.NATIVE_INTERNAL_FAILURE)
 
     write_error(error, event_data)
+    return None
 
 
-def is_sourcemap_image(image):
+def is_sourcemap_image(image: Any) -> bool:
     return (
         bool(image)
         and image.get("type") == "sourcemap"
@@ -100,17 +113,20 @@ def is_sourcemap_image(image):
     )
 
 
-def sourcemap_images_from_data(data):
-    return get_path(data, "debug_meta", "images", default=(), filter=is_sourcemap_image)
+def sourcemap_images_from_data(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    images = get_path(data, "debug_meta", "images", default=(), filter=is_sourcemap_image)
+    return images
 
 
 # Most people don't upload release artifacts for their third-party libraries,
 # so ignore missing node_modules files or chrome extensions
-def should_skip_missing_source_error(abs_path):
-    "node_modules" in abs_path or abs_path.startswith("chrome-extension:")
+def should_skip_missing_source_error(abs_path: str) -> bool:
+    return "node_modules" in abs_path or abs_path.startswith("chrome-extension:")
 
 
-def map_symbolicator_process_js_errors(errors):
+def map_symbolicator_process_js_errors(
+    errors: Sequence[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
     if errors is None:
         return []
 
@@ -124,27 +140,31 @@ def map_symbolicator_process_js_errors(errors):
             mapped_errors.append(
                 {
                     "symbolicator_type": ty,
-                    "type": EventError.JS_MISSING_SOURCE,
+                    "type": EventErrorType.JS_MISSING_SOURCE,
                     "url": abs_path,
                 }
             )
         elif ty == "missing_source" and not should_skip_missing_source_error(abs_path):
             mapped_errors.append(
-                {"symbolicator_type": ty, "type": EventError.JS_MISSING_SOURCE, "url": abs_path}
+                {"symbolicator_type": ty, "type": EventErrorType.JS_MISSING_SOURCE, "url": abs_path}
             )
         elif ty == "missing_sourcemap" and not should_skip_missing_source_error(abs_path):
             mapped_errors.append(
-                {"symbolicator_type": ty, "type": EventError.JS_MISSING_SOURCE, "url": abs_path}
+                {"symbolicator_type": ty, "type": EventErrorType.JS_MISSING_SOURCE, "url": abs_path}
             )
         elif ty == "scraping_disabled":
             mapped_errors.append(
-                {"symbolicator_type": ty, "type": EventError.JS_SCRAPING_DISABLED, "url": abs_path}
+                {
+                    "symbolicator_type": ty,
+                    "type": EventErrorType.JS_SCRAPING_DISABLED,
+                    "url": abs_path,
+                }
             )
         elif ty == "malformed_sourcemap":
             mapped_errors.append(
                 {
                     "symbolicator_type": ty,
-                    "type": EventError.JS_INVALID_SOURCEMAP,
+                    "type": EventErrorType.JS_INVALID_SOURCEMAP,
                     "url": error["url"],
                 }
             )
@@ -152,7 +172,7 @@ def map_symbolicator_process_js_errors(errors):
             mapped_errors.append(
                 {
                     "symbolicator_type": ty,
-                    "type": EventError.JS_MISSING_SOURCES_CONTENT,
+                    "type": EventErrorType.JS_MISSING_SOURCES_CONTENT,
                     "source": error["source"],
                     "sourcemap": error["sourcemap"],
                 }
@@ -161,7 +181,7 @@ def map_symbolicator_process_js_errors(errors):
             mapped_errors.append(
                 {
                     "symbolicator_type": ty,
-                    "type": EventError.JS_INVALID_SOURCEMAP_LOCATION,
+                    "type": EventErrorType.JS_INVALID_SOURCEMAP_LOCATION,
                     "column": error["col"],
                     "row": error["line"],
                     "source": abs_path,
@@ -171,7 +191,7 @@ def map_symbolicator_process_js_errors(errors):
     return mapped_errors
 
 
-def _handles_frame(frame, data):
+def _handles_frame(frame: Mapping[str, Any], data: Mapping[str, Any]) -> bool:
     abs_path = frame.get("abs_path")
     platform = frame.get("platform") or data.get("platform", "unknown")
 
@@ -194,16 +214,16 @@ def _handles_frame(frame, data):
     return True
 
 
-def _is_native_frame(abs_path):
+def _is_native_frame(abs_path: str) -> bool:
     return abs_path in ("native", "[native code]")
 
 
-def _is_built_in(abs_path, platform):
+def _is_built_in(abs_path: str, platform: str | None) -> bool:
     return platform == "node" and not NON_BUILTIN_PATH_REGEX.match(abs_path)
 
 
 # We want to make sure that some specific frames are always marked as non-inapp prior to going into grouping.
-def _normalize_nonhandled_frame(frame, data):
+def _normalize_nonhandled_frame(frame: dict[str, Any], data: Mapping[str, Any]) -> dict[str, Any]:
     abs_path = frame.get("abs_path")
 
     if abs_path and (_is_native_frame(abs_path) or _is_built_in(abs_path, data.get("platform"))):
@@ -215,13 +235,72 @@ def _normalize_nonhandled_frame(frame, data):
 FRAME_FIELDS = ("platform", "abs_path", "lineno", "colno", "function")
 
 
-def _normalize_frame(raw_frame: Any) -> dict:
+def _normalize_frame(raw_frame: Any) -> dict[str, Any]:
     frame = {}
     for key in FRAME_FIELDS:
         if (value := raw_frame.get(key)) is not None:
             frame[key] = value
 
     return frame
+
+
+def get_flamegraph_stacktraces(payload: dict[str, Any]) -> FlamegraphSymbolicationInput:
+    # Apply the same eligibility rules and request normalization as event stacks.
+    modules = [
+        image
+        for image in sourcemap_images_from_data(payload)
+        if isinstance(image["code_file"], str) and image["code_file"]
+    ]
+    frame_ids = []
+    stacktraces: list[Stacktrace] = []
+    if not modules:
+        return FlamegraphSymbolicationInput(modules=[], frame_ids=[], stacktraces=[])
+    for frame_id, frame in enumerate(payload["frames"][:MAX_SYMBOLICATION_FRAMES]):
+        # Unlike event frames, attachment frames have not been normalized by Relay.
+        if not isinstance(frame.get("abs_path"), str):
+            continue
+        if frame.get("function") is not None and not isinstance(frame["function"], str):
+            continue
+        if any(
+            type(frame[field]) is not int or not 0 <= frame[field] < 2**32
+            for field in ("lineno", "colno")
+            if frame.get(field) is not None
+        ):
+            continue
+        if _handles_frame(frame, payload):
+            frame_ids.append(frame_id)
+            stacktraces.append({"frames": [_normalize_frame(frame)]})
+    if span := traces.get_current_span():
+        span.set_attribute("flamegraph.symbolication.frames_submitted", len(frame_ids))
+    return FlamegraphSymbolicationInput(
+        modules=modules, frame_ids=frame_ids, stacktraces=stacktraces
+    )
+
+
+def merge_flamegraph_frames(
+    payload: dict[str, Any], frame_ids: list[int], stacktraces: list[dict[str, Any]]
+) -> dict[str, Any]:
+    output = {**payload, "frames": list(payload["frames"])}
+    symbolicated_frames = 0
+    for frame_id, stacktrace in zip(frame_ids, stacktraces):
+        resolved = stacktrace.get("frames", [])
+        if len(resolved) != 1:
+            continue
+        original = dict(payload["frames"][frame_id])
+        if "data" in original:
+            original["data"] = dict(original["data"])
+        merged = _merge_frame(original, resolved[0])
+        symbolicated = resolved[0].get("data", {}).get("symbolicated")
+        symbolicated_frames += symbolicated is True
+        if symbolicated is not False:
+            in_app = is_in_app(merged)
+            if in_app is not None:
+                merged["in_app"] = in_app
+        output["frames"][frame_id] = merged
+    if span := traces.get_current_span():
+        span.set_attribute("flamegraph.symbolication.frames_symbolicated", symbolicated_frames)
+    output["_symbolication"] = {"status": "completed"}
+    return output
 
 
 def process_js_stacktraces(symbolicator: Symbolicator, data: Any) -> Any:
@@ -252,14 +331,13 @@ def process_js_stacktraces(symbolicator: Symbolicator, data: Any) -> Any:
         modules=modules,
         release=data.get("release"),
         dist=data.get("dist"),
+        # We are sending frames in the same order in which
+        # they were stored in the event, so this has to be "caller_first".
+        frame_order=FrameOrder.caller_first,
     )
 
     if not _handle_response_status(data, response):
         return data
-
-    used_artifact_bundles = response.get("used_artifact_bundles", [])
-    if used_artifact_bundles:
-        maybe_renew_artifact_bundles_from_processing(symbolicator.project.id, used_artifact_bundles)
 
     processing_errors = response.get("errors", [])
     if len(processing_errors) > 0:
@@ -269,6 +347,9 @@ def process_js_stacktraces(symbolicator: Symbolicator, data: Any) -> Any:
         data["scraping_attempts"] = scraping_attempts
 
     assert len(stacktraces) == len(response["stacktraces"]), (stacktraces, response)
+
+    has_in_app_frames = False
+    all_in_app_frames_symbolicated = True
 
     for sinfo, raw_stacktrace, complete_stacktrace in zip(
         stacktrace_infos, response["raw_stacktraces"], response["stacktraces"]
@@ -290,6 +371,19 @@ def process_js_stacktraces(symbolicator: Symbolicator, data: Any) -> Any:
             new_raw_frames.append(merged_context_frame)
 
             merged_frame = _merge_frame(sinfo_frame, complete_frame)
+
+            # Apply is_in_app logic after merging frame data
+            in_app = is_in_app(merged_frame)
+            if in_app is not None:
+                merged_frame["in_app"] = in_app
+
+            # Track symbolication status for in-app frames
+            if merged_frame.get("in_app"):
+                has_in_app_frames = True
+                frame_data = merged_frame.get("data", {})
+                if frame_data and not frame_data.get("symbolicated", False):
+                    all_in_app_frames_symbolicated = False
+
             new_frames.append(merged_frame)
 
         sinfo.stacktrace["frames"] = new_frames
@@ -299,4 +393,31 @@ def process_js_stacktraces(symbolicator: Symbolicator, data: Any) -> Any:
                 "frames": new_raw_frames,
             }
 
+    # Set symbolicated_in_app field based on our findings
+    data["symbolicated_in_app"] = all_in_app_frames_symbolicated if has_in_app_frames else None
+
     return data
+
+
+NODE_MODULES_RE = re.compile(r"\bnode_modules/")
+
+
+# Port from symbolicator-js
+def is_in_app(frame: Mapping[str, Any]) -> bool | None:
+    """
+    Determine if a frame is part of the application code.
+    Returns None if we can't determine, otherwise returns a boolean.
+    """
+    abs_path = frame.get("abs_path", "")
+    filename = frame.get("filename", "")
+
+    if abs_path.startswith("webpack:"):
+        # This diverges from the original logic. Previously we would only consider
+        # a filename starting with `./` as in-app, but that seems to be overly strict.
+        return not filename.startswith("~/") and "/node_modules/" not in filename
+    elif abs_path.startswith("app:"):
+        return not NODE_MODULES_RE.search(filename)
+    elif "/node_modules/" in abs_path:
+        return False
+    else:
+        return None

@@ -1,42 +1,32 @@
-import type {ComponentProps} from 'react';
 import {WidgetQueryFixture} from 'sentry-fixture/widgetQuery';
 
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
+import {WildcardOperators} from 'sentry/components/searchSyntax/parser';
 import type {TagValue} from 'sentry/types/group';
-import {DiscoverDatasets} from 'sentry/utils/discover/types';
-import SpansSearchBar from 'sentry/views/dashboards/widgetBuilder/buildSteps/filterResultsStep/spansSearchBar';
-import {SpanTagsProvider} from 'sentry/views/explore/contexts/spanTagsContext';
+
+import {SpansSearchBar} from './spansSearchBar';
 
 // The endpoint seems to just return these fields, but the original TagValue type
 // has extra fields related to user information that we don't seem to need.
-interface MockedTagValue
-  extends Pick<TagValue, 'key' | 'value' | 'name' | 'count' | 'firstSeen' | 'lastSeen'> {}
-
-function renderWithProvider({
-  widgetQuery,
-  onSearch,
-}: ComponentProps<typeof SpansSearchBar>) {
-  return render(
-    <SpanTagsProvider dataset={DiscoverDatasets.SPANS_EAP} enabled>
-      <SpansSearchBar widgetQuery={widgetQuery} onSearch={onSearch} />
-    </SpanTagsProvider>
-  );
-}
+interface MockedTagValue extends Pick<
+  TagValue,
+  'key' | 'value' | 'name' | 'count' | 'firstSeen' | 'lastSeen'
+> {}
 
 function mockSpanTags({
   type,
   mockedTags,
 }: {
   mockedTags: Array<{key: string; name: string}>;
-  type: 'string' | 'number';
+  type: 'string' | 'number' | 'boolean';
 }) {
   MockApiClient.addMockResponse({
-    url: `/organizations/org-slug/spans/fields/`,
+    url: '/organizations/org-slug/trace-items/attributes/',
     body: mockedTags,
     match: [
       function (_url: string, options: Record<string, any>) {
-        return options.query.type === type;
+        return options.query.attributeType === type;
       },
     ],
   });
@@ -52,11 +42,11 @@ function mockSpanTagValues({
   type: 'string' | 'number';
 }) {
   MockApiClient.addMockResponse({
-    url: `/organizations/org-slug/spans/fields/${tagKey}/values/`,
+    url: `/organizations/org-slug/trace-items/attributes/${tagKey}/values/`,
     body: mockedValues,
     match: [
       function (_url: string, options: Record<string, any>) {
-        return options.query.type === type;
+        return options.query.attributeType === type;
       },
     ],
   });
@@ -67,17 +57,13 @@ describe('SpansSearchBar', () => {
     MockApiClient.clearMockResponses();
 
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/recent-searches/`,
+      url: '/organizations/org-slug/recent-searches/',
       body: [],
     });
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/recent-searches/`,
+      url: '/organizations/org-slug/recent-searches/',
       body: [],
       method: 'POST',
-    });
-    MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/spans/fields/`,
-      body: [],
     });
 
     mockSpanTags({type: 'string', mockedTags: []});
@@ -85,6 +71,12 @@ describe('SpansSearchBar', () => {
 
     mockSpanTags({type: 'number', mockedTags: []});
     mockSpanTagValues({type: 'number', tagKey: 'span.op', mockedValues: []});
+
+    mockSpanTags({type: 'boolean', mockedTags: []});
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/trace-items/attributes/',
+      body: [],
+    });
   });
 
   it('renders the initial query conditions', async () => {
@@ -104,30 +96,63 @@ describe('SpansSearchBar', () => {
       ],
     });
 
-    renderWithProvider({
-      widgetQuery: WidgetQueryFixture({conditions: 'span.op:function'}),
-      onSearch: jest.fn(),
-    });
+    render(
+      <SpansSearchBar
+        widgetQuery={WidgetQueryFixture({conditions: 'span.op:function'})}
+        onSearch={jest.fn()}
+        onClose={jest.fn()}
+      />
+    );
 
     await screen.findByLabelText('span.op:function');
   });
 
-  it('calls onSearch with the correct query', async () => {
+  it.isKnownFlake('calls onSearch with the correct query', async () => {
     const onSearch = jest.fn();
 
-    renderWithProvider({widgetQuery: WidgetQueryFixture({conditions: ''}), onSearch});
+    render(
+      <SpansSearchBar
+        widgetQuery={WidgetQueryFixture({conditions: ''})}
+        onSearch={onSearch}
+        onClose={jest.fn()}
+      />
+    );
 
-    const searchInput = await screen.findByRole('combobox', {
-      name: 'Add a search term',
-    });
-    await userEvent.type(searchInput, 'span.op:function');
-
-    // It takes two enters. One to enter the search term, and one to submit the search.
-    await userEvent.keyboard('{enter}');
-    await userEvent.keyboard('{enter}');
+    const searchInput = await screen.findByRole('combobox', {name: 'Add a search term'});
+    await userEvent.click(searchInput);
+    await userEvent.type(searchInput, 'span.op:', {delay: null});
+    await userEvent.keyboard('function', {delay: null});
+    await userEvent.keyboard('{enter}', {delay: null});
 
     await waitFor(() => {
-      expect(onSearch).toHaveBeenCalledWith('span.op:function', expect.anything());
+      expect(onSearch).toHaveBeenCalledWith(
+        `span.op:${WildcardOperators.CONTAINS}function`,
+        expect.anything()
+      );
+    });
+  });
+
+  it.isKnownFlake('triggers onClose when the query changes', async () => {
+    const onClose = jest.fn();
+
+    render(
+      <SpansSearchBar
+        widgetQuery={WidgetQueryFixture({conditions: ''})}
+        onSearch={jest.fn()}
+        onClose={onClose}
+      />
+    );
+
+    const searchInput = await screen.findByRole('combobox', {name: 'Add a search term'});
+    await userEvent.click(searchInput);
+    await userEvent.type(searchInput, 'span.op:', {delay: null});
+    await userEvent.keyboard('{enter}', {delay: null});
+    await screen.findByRole('row', {name: /span\.op/});
+    await userEvent.keyboard('function', {delay: null});
+    await userEvent.keyboard('{enter}', {delay: null});
+
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalled();
     });
   });
 });

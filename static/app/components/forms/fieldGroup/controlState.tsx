@@ -1,13 +1,15 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconCheckmark} from '@sentry/icons/checkmark';
+import {IconWarning} from '@sentry/icons/warning';
 
-import Spinner from 'sentry/components/forms/spinner';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconCheckmark, IconWarning} from 'sentry/icons';
+import {Grid} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {Spinner} from 'sentry/components/forms/spinner';
 import {fadeOut, pulse} from 'sentry/styles/animations';
-import {space} from 'sentry/styles/space';
 
-export interface ControlStateProps {
+interface ControlStateProps {
   /**
    * Display the  error indicator
    */
@@ -29,21 +31,26 @@ export interface ControlStateProps {
 /**
  * ControlState (i.e. loading/error icons) for form fields
  */
-function ControlState({isSaving, isSaved, error, hideErrorMessage}: ControlStateProps) {
+export function ControlState({
+  isSaving,
+  isSaved,
+  error,
+  hideErrorMessage,
+}: ControlStateProps) {
   return (
     <Fragment>
       {isSaving ? (
-        <ControlStateWrapper>
+        <Grid align="center" gap="xs" flow="column">
           <FormSpinner data-test-id="saving" />
-        </ControlStateWrapper>
+        </Grid>
       ) : isSaved ? (
-        <ControlStateWrapper>
-          <StyledIconCheckmark color="success" size="sm" />
-        </ControlStateWrapper>
+        <Grid align="center" gap="xs" flow="column">
+          <StyledIconCheckmark variant="success" size="sm" />
+        </Grid>
       ) : null}
 
       {error ? (
-        <ControlStateWrapper>
+        <Grid align="center" gap="xs" flow="column">
           <Tooltip
             position="bottom"
             offset={8}
@@ -51,20 +58,13 @@ function ControlState({isSaving, isSaved, error, hideErrorMessage}: ControlState
             forceVisible
             skipWrapper
           >
-            <StyledIconWarning color="error" size="sm" />
+            <StyledIconWarning variant="danger" size="sm" />
           </Tooltip>
-        </ControlStateWrapper>
+        </Grid>
       ) : null}
     </Fragment>
   );
 }
-
-const ControlStateWrapper = styled('div')`
-  display: grid;
-  grid-auto-flow: column;
-  align-items: center;
-  gap: ${space(0.5)};
-`;
 
 const StyledIconCheckmark = styled(IconCheckmark)`
   animation: ${fadeOut} 0.3s ease 2s 1 forwards;
@@ -77,5 +77,3 @@ const StyledIconWarning = styled(IconWarning)`
 const FormSpinner = styled(Spinner)`
   margin-left: 0;
 `;
-
-export default ControlState;

@@ -1,11 +1,9 @@
 import * as Sentry from '@sentry/react';
 
+import {INTERNAL_SOURCE} from 'sentry/components/events/interfaces/debugMeta/debugImageDetails/utils';
 import {t} from 'sentry/locale';
-import type {BuiltinSymbolSource} from 'sentry/types/debugFiles';
 import type {ImageCandidate} from 'sentry/types/debugImage';
 import {CandidateDownloadStatus, ImageFeature} from 'sentry/types/debugImage';
-
-import {INTERNAL_SOURCE} from '../utils';
 
 export function getImageFeatureDescription(type: ImageFeature) {
   switch (type) {
@@ -47,25 +45,6 @@ export function getImageFeatureDescription(type: ImageFeature) {
   }
 }
 
-export function getSourceTooltipDescription(
-  source: string,
-  builtinSymbolSources: BuiltinSymbolSource[] | null
-) {
-  if (source === INTERNAL_SOURCE) {
-    return t(
-      "This debug information file is from Sentry's internal symbol server for this project"
-    );
-  }
-
-  if (
-    builtinSymbolSources?.find(builtinSymbolSource => builtinSymbolSource.id === source)
-  ) {
-    return t('This debug information file is from a built-in symbol server');
-  }
-
-  return t('This debug information file is from a custom symbol server');
-}
-
 export function getStatusTooltipDescription(
   candidate: ImageCandidate,
   hasReprocessWarning: boolean
@@ -84,27 +63,17 @@ export function getStatusTooltipDescription(
     case CandidateDownloadStatus.ERROR:
     case CandidateDownloadStatus.MALFORMED: {
       const {details} = download;
-      return {
-        label: t('Download Details'),
-        description: details,
-        disabled: !details,
-      };
+      return {label: t('Download Details'), description: details, disabled: !details};
     }
     case CandidateDownloadStatus.NOT_FOUND: {
       return {};
     }
     case CandidateDownloadStatus.NO_PERMISSION: {
       const {details} = download;
-      return {
-        label: t('Permission Error'),
-        description: details,
-        disabled: !details,
-      };
+      return {label: t('Permission Error'), description: details, disabled: !details};
     }
     case CandidateDownloadStatus.DELETED: {
-      return {
-        label: t('This file was deleted after the issue was processed.'),
-      };
+      return {label: t('This file was deleted after the issue was processed.')};
     }
     case CandidateDownloadStatus.UNAPPLIED: {
       return {

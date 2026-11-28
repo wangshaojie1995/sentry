@@ -1,8 +1,8 @@
-import {getContextKeys} from 'sentry/components/events/contexts/utils';
+import {getContextKeys} from 'sentry/components/events/contexts/dataUtils';
 import {t} from 'sentry/locale';
 import type {KeyValueListData} from 'sentry/types/group';
 
-export enum BrowserContextKeys {
+enum BrowserContextKeys {
   NAME = 'name',
   VERSION = 'version',
 }
@@ -24,17 +24,9 @@ export function getBrowserContextData({
   return getContextKeys({data, hiddenKeys: ['browser']}).map(ctxKey => {
     switch (ctxKey) {
       case BrowserContextKeys.NAME:
-        return {
-          key: ctxKey,
-          subject: t('Name'),
-          value: data.name,
-        };
+        return {key: ctxKey, subject: t('Name'), value: data.name};
       case BrowserContextKeys.VERSION:
-        return {
-          key: ctxKey,
-          subject: t('Version'),
-          value: `${data.version}`,
-        };
+        return {key: ctxKey, subject: t('Version'), value: `${data.version}`};
       default:
         return {
           key: ctxKey,

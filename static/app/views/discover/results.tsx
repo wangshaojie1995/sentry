@@ -1,90 +1,163 @@
-import {Component, Fragment} from 'react';
+import {Component, useCallback, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconClose} from '@sentry/icons/close';
+import {IconEllipsis} from '@sentry/icons/ellipsis';
 import * as Sentry from '@sentry/react';
-import type {Location} from 'history';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+import type {Location, LocationDescriptor} from 'history';
 import isEqual from 'lodash/isEqual';
 import omit from 'lodash/omit';
+import {
+  createMultiParser,
+  parseAsString,
+  useQueryState,
+  useQueryStates,
+  type SetValues,
+  type Values,
+} from 'nuqs';
+
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import type {MenuItemProps} from '@sentry/scraps/dropdownMenu';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {ExternalLink, Link} from '@sentry/scraps/link';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import type {CursorHandler} from '@sentry/scraps/pagination';
 
 import {updateSavedQueryVisit} from 'sentry/actionCreators/discoverSavedQueries';
 import {fetchTotalCount} from 'sentry/actionCreators/events';
+import {openSaveQueryModal} from 'sentry/actionCreators/modal';
 import {fetchProjectsCount} from 'sentry/actionCreators/projects';
 import {loadOrganizationTags} from 'sentry/actionCreators/tags';
 import {Client} from 'sentry/api';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
+import {Banner} from 'sentry/components/banner';
 import * as Layout from 'sentry/components/layouts/thirds';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {DatePageFilter} from 'sentry/components/organizations/datePageFilter';
-import {EnvironmentPageFilter} from 'sentry/components/organizations/environmentPageFilter';
-import PageFilterBar from 'sentry/components/organizations/pageFilterBar';
-import PageFiltersContainer from 'sentry/components/organizations/pageFilters/container';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {PageFiltersContainer} from 'sentry/components/pageFilters/container';
+import {DatePageFilter} from 'sentry/components/pageFilters/date/datePageFilter';
+import {EnvironmentPageFilter} from 'sentry/components/pageFilters/environment/environmentPageFilter';
+import {PageFilterBar} from 'sentry/components/pageFilters/pageFilterBar';
 import {
   normalizeDateTimeParams,
   normalizeDateTimeString,
-} from 'sentry/components/organizations/pageFilters/parse';
-import {ProjectPageFilter} from 'sentry/components/organizations/projectPageFilter';
-import type {CursorHandler} from 'sentry/components/pagination';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {IconClose} from 'sentry/icons/iconClose';
+} from 'sentry/components/pageFilters/parse';
+import {ProjectPageFilter} from 'sentry/components/pageFilters/project/projectPageFilter';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {
+  AiQueryProvider,
+  useAiQueryContext,
+} from 'sentry/components/searchQueryBuilder/askSeerCombobox/aiQueryContext';
+import {trackAiQueryOutcome} from 'sentry/components/searchQueryBuilder/askSeerCombobox/utils';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {PageFilters} from 'sentry/types/core';
+import {DataCategory, type PageFilters} from 'sentry/types/core';
 import {SavedSearchType} from 'sentry/types/group';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
 import type {NewQuery, Organization, SavedQuery} from 'sentry/types/organization';
-import {defined, generateQueryWithTag} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import type {CustomMeasurementCollection} from 'sentry/utils/customMeasurements/customMeasurements';
-import {CustomMeasurementsContext} from 'sentry/utils/customMeasurements/customMeasurementsContext';
-import {CustomMeasurementsProvider} from 'sentry/utils/customMeasurements/customMeasurementsProvider';
-import EventView, {isAPIPayloadSimilar} from 'sentry/utils/discover/eventView';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
+import {EventView, isAPIPayloadSimilar} from 'sentry/utils/discover/eventView';
 import {formatTagKey, generateAggregateFields} from 'sentry/utils/discover/fields';
 import {
-  DatasetSource,
   DiscoverDatasets,
   DisplayModes,
   MULTI_Y_AXIS_SUPPORTED_DISPLAY_MODES,
   SavedQueryDatasets,
 } from 'sentry/utils/discover/types';
-import localStorage from 'sentry/utils/localStorage';
-import marked from 'sentry/utils/marked';
-import {MetricsCardinalityProvider} from 'sentry/utils/performance/contexts/metricsCardinality';
-import {decodeList, decodeScalar} from 'sentry/utils/queryString';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import withApi from 'sentry/utils/withApi';
-import withOrganization from 'sentry/utils/withOrganization';
-import withPageFilters from 'sentry/utils/withPageFilters';
+import {getDiscoverQueriesUrl} from 'sentry/utils/discover/urls';
+import {localStorageWrapper} from 'sentry/utils/localStorage';
+import {MarkedText} from 'sentry/utils/marked/markedText';
+import {generateQueryWithTag, decodeList} from 'sentry/utils/queryString';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useApi} from 'sentry/utils/useApi';
+import {useDatePageFilterProps} from 'sentry/utils/useDatePageFilterProps';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useMaxPickableDays} from 'sentry/utils/useMaxPickableDays';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
+import type {MetricAlertType} from 'sentry/views/alerts/wizard/options';
+import {useGlobalAlerts, type AddAlert} from 'sentry/views/app/globalAlerts';
+import {DashboardWidgetSource} from 'sentry/views/dashboards/types';
 import {hasDatasetSelector} from 'sentry/views/dashboards/utils';
-import {DATASET_LABEL_MAP} from 'sentry/views/discover/savedQuery/datasetSelectorTabs';
+import {SavedQueryType} from 'sentry/views/explore/hooks/useGetSavedQueries';
+import {useStarQuery} from 'sentry/views/explore/hooks/useStarQuery';
+import {parseAsScalar} from 'sentry/views/explore/queryParams/parsers';
+import {TraceItemDataset} from 'sentry/views/explore/types';
+import {getExploreUrl} from 'sentry/views/explore/utils';
+import {getSaveAsAlertMenuItem} from 'sentry/views/explore/utils/saveAsAlertMenuItem';
+import {addRoutePerformanceContext} from 'sentry/views/performance/utils';
+import {makeTracesPathname} from 'sentry/views/traces/pathnames';
+
+import {DEFAULT_EVENT_VIEW, DEFAULT_EVENT_VIEW_MAP} from './results/data';
+import {ResultsChartContainer} from './results/resultsChart';
+import {ResultsHeader} from './results/resultsHeader';
+import {ResultsSearchQueryBuilder} from './results/resultsSearchQueryBuilder';
+import {SampleDataAlert} from './results/sampleDataAlert';
+import {Tags} from './results/tags';
+import {getDatasetFromLocationOrSavedQueryDataset} from './savedQuery/datasets';
 import {
-  getDatasetFromLocationOrSavedQueryDataset,
   getSavedQueryDataset,
   getSavedQueryWithDataset,
-} from 'sentry/views/discover/savedQuery/utils';
+  getTransactionDeprecationMessage,
+  handleCreateQuery as handleCreateSavedQuery,
+  handleDeleteQuery as handleDeleteSavedQuery,
+  handleResetHomepageQuery,
+  handleUpdateHomepageQuery,
+  handleUpdateQuery as handleUpdateSavedQuery,
+} from './savedQuery/utils';
+import {Table} from './table';
+import {
+  canCreateAlerts,
+  generateTitle,
+  getCreateAlertFromViewUrl,
+  handleAddQueryToDashboard,
+  SAVED_QUERY_DATASET_TO_WIDGET_TYPE,
+} from './utils';
 
-import {addRoutePerformanceContext} from '../performance/utils';
+// Unlike parseAsStringArray, keeps a cleared y-axis (`?yAxis=`) distinct from an absent one.
+const parseAsYAxis = createMultiParser<string[]>({
+  parse: values => values.filter(Boolean),
+  serialize: values => (values.length > 0 ? values : ['']),
+});
 
-import {DEFAULT_EVENT_VIEW, DEFAULT_EVENT_VIEW_MAP} from './data';
-import ResultsChart from './resultsChart';
-import ResultsHeader from './resultsHeader';
-import ResultsSearchQueryBuilder from './resultsSearchQueryBuilder';
-import {SampleDataAlert} from './sampleDataAlert';
-import Table from './table';
-import Tags from './tags';
-import {generateTitle} from './utils';
+const resultsQueryParsers = {
+  cursor: parseAsString,
+  display: parseAsString,
+  end: parseAsString,
+  id: parseAsScalar,
+  incompatible: parseAsString,
+  interval: parseAsString,
+  pageEnd: parseAsString,
+  pageStart: parseAsString,
+  pageStatsPeriod: parseAsString,
+  pageUtc: parseAsString,
+  period: parseAsString,
+  query: parseAsString,
+  queryDataset: parseAsScalar,
+  showUnparameterizedBanner: parseAsString,
+  start: parseAsString,
+  statsPeriod: parseAsString,
+  topEvents: parseAsString,
+  utc: parseAsString,
+  yAxis: parseAsYAxis,
+};
 
 type Props = {
+  addAlert: AddAlert;
   api: Client;
   loading: boolean;
   location: Location;
+  navigate: ReturnType<typeof useNavigate>;
   organization: Organization;
-  router: InjectedRouter;
+  queryParams: Values<typeof resultsQueryParsers>;
   selection: PageFilters;
+  setQueryParams: SetValues<typeof resultsQueryParsers>;
   setSavedQuery: (savedQuery?: SavedQuery) => void;
+  getAiQueryRunId?: () => number | string | null;
   isHomepage?: boolean;
   savedQuery?: SavedQuery;
 };
@@ -102,32 +175,31 @@ type State = {
   savedQuery?: SavedQuery;
   savedQueryDataset?: SavedQueryDatasets;
   showForcedDatasetAlert?: boolean;
-  showMetricsAlert?: boolean;
   showQueryIncompatibleWithDataset?: boolean;
   showUnparameterizedBanner?: boolean;
   splitDecision?: SavedQueryDatasets;
 };
 const SHOW_TAGS_STORAGE_KEY = 'discover2:show-tags';
-const SHOW_UNPARAM_BANNER = 'showUnparameterizedBanner';
 
 function readShowTagsState() {
-  const value = localStorage.getItem(SHOW_TAGS_STORAGE_KEY);
+  const value = localStorageWrapper.getItem(SHOW_TAGS_STORAGE_KEY);
   return value === '1';
 }
 
-function getYAxis(location: Location, eventView: EventView, savedQuery?: SavedQuery) {
-  if (location.query.yAxis) {
-    return decodeList(location.query.yAxis);
-  }
-  if (location.query.yAxis === null) {
-    return [];
+function getYAxis(
+  yAxisParam: string[] | null,
+  eventView: EventView,
+  savedQuery?: SavedQuery
+) {
+  if (yAxisParam !== null) {
+    return yAxisParam;
   }
   return savedQuery?.yAxis && savedQuery?.yAxis.length > 0
     ? decodeList(savedQuery?.yAxis)
     : [eventView.getYAxis()];
 }
 
-export class Results extends Component<Props, State> {
+class ResultsContent extends Component<Props, State> {
   static getDerivedStateFromProps(nextProps: Readonly<Props>, prevState: State): State {
     const savedQueryDataset = getSavedQueryDataset(
       nextProps.organization,
@@ -172,53 +244,44 @@ export class Results extends Component<Props, State> {
   };
 
   componentDidMount() {
-    const {organization, selection, location, isHomepage} = this.props;
-    if (location.query.fromMetric) {
-      this.setState({showMetricsAlert: true});
-      browserHistory.replace({
-        ...location,
-        query: {...location.query, fromMetric: undefined},
-      });
-    }
-    if (location.query[SHOW_UNPARAM_BANNER]) {
+    const {organization, selection, isHomepage, queryParams, setQueryParams} = this.props;
+    if (queryParams.showUnparameterizedBanner) {
+      // oxlint-disable-next-line react/no-did-mount-set-state -- Legacy class lifecycle.
       this.setState({showUnparameterizedBanner: true});
-      browserHistory.replace({
-        ...location,
-        query: {...location.query, [SHOW_UNPARAM_BANNER]: undefined},
-      });
+      setQueryParams({showUnparameterizedBanner: null}, {history: 'replace'});
     }
-    loadOrganizationTags(this.tagsApi, organization.slug, selection);
+    loadOrganizationTags(this.tagsApi, organization.slug, selection, this.props.addAlert);
     addRoutePerformanceContext(selection);
     this.checkEventView();
     this.canLoadEvents();
-    if (!isHomepage && defined(location.query.id)) {
-      updateSavedQueryVisit(organization.slug, location.query.id);
+    if (!isHomepage && queryParams.id !== null) {
+      updateSavedQueryVisit(organization.slug, queryParams.id);
     }
   }
 
   componentDidUpdate(prevProps: Props, prevState: State) {
-    const {location, organization, selection} = this.props;
+    const {location, organization, queryParams, selection} = this.props;
     const {eventView, confirmedQuery, savedQuery} = this.state;
 
-    if (location.query.incompatible) {
+    if (queryParams.incompatible) {
+      // oxlint-disable-next-line react/no-did-update-set-state -- Legacy class lifecycle.
       this.setState({showQueryIncompatibleWithDataset: true});
-      browserHistory.replace({
-        ...location,
-        query: {...location.query, incompatible: undefined},
-      });
+      this.props.setQueryParams({incompatible: null}, {history: 'replace'});
     }
 
     this.checkEventView();
     const currentQuery = eventView.getEventsAPIPayload(location);
     const prevQuery = prevState.eventView.getEventsAPIPayload(prevProps.location);
-    const yAxisArray = getYAxis(location, eventView, savedQuery);
-    const prevYAxisArray = getYAxis(prevProps.location, eventView, prevState.savedQuery);
+    const yAxisArray = getYAxis(queryParams.yAxis, eventView, savedQuery);
+    const prevYAxisArray = getYAxis(
+      prevProps.queryParams.yAxis,
+      eventView,
+      prevState.savedQuery
+    );
 
-    const savedQueryDataset =
-      decodeScalar(location.query.queryDataset) ?? savedQuery?.queryDataset;
+    const savedQueryDataset = queryParams.queryDataset ?? savedQuery?.queryDataset;
     const prevSavedQueryDataset =
-      decodeScalar(prevProps.location.query.queryDataset) ??
-      prevState.savedQuery?.queryDataset;
+      prevProps.queryParams.queryDataset ?? prevState.savedQuery?.queryDataset;
 
     const datasetChanged = !isEqual(savedQueryDataset, prevSavedQueryDataset);
 
@@ -238,7 +301,12 @@ export class Results extends Component<Props, State> {
       !isEqual(prevProps.selection.datetime, selection.datetime) ||
       !isEqual(prevProps.selection.projects, selection.projects)
     ) {
-      loadOrganizationTags(this.tagsApi, organization.slug, selection);
+      loadOrganizationTags(
+        this.tagsApi,
+        organization.slug,
+        selection,
+        this.props.addAlert
+      );
       addRoutePerformanceContext(selection);
     }
 
@@ -323,17 +391,42 @@ export class Results extends Component<Props, State> {
     });
   };
 
+  // Confirming before the URL write lands would fetch with the previous location.
+  confirmAfterUpdate = (update: Promise<URLSearchParams>) => {
+    void update.then(() => {
+      if (!this.state.needConfirmation) {
+        this.handleConfirmed();
+      }
+    });
+  };
+
   handleCancelled = () => {
     this.setState({needConfirmation: false, confirmedQuery: false});
   };
 
+  // Transactions are no longer supported in Discover once the deprecation is
+  // fully enabled. A bookmarked saved transactions query can still land directly
+  // on this results page, so hard-block every transactions query (table, chart,
+  // total count, and tags) and point users to their migrated queries instead.
+  isTransactionsUnsupported() {
+    const {location} = this.props;
+    const {savedQueryDataset} = this.state;
+    return (
+      getDatasetFromLocationOrSavedQueryDataset(location, savedQueryDataset) ===
+      DiscoverDatasets.TRANSACTIONS
+    );
+  }
+
   async fetchTotalCount() {
-    const {api, organization, location} = this.props;
+    const {api, organization, location, getAiQueryRunId} = this.props;
     const {eventView, confirmedQuery} = this.state;
 
-    if (confirmedQuery === false || !eventView.isValid()) {
+    if (!confirmedQuery || !eventView.isValid() || this.isTransactionsUnsupported()) {
       return;
     }
+
+    const aiQueryRunId = getAiQueryRunId?.() ?? null;
+    const mode = eventView.hasAggregateField() ? 'aggregate' : 'samples';
 
     try {
       const totals = await fetchTotalCount(
@@ -342,8 +435,28 @@ export class Results extends Component<Props, State> {
         eventView.getEventsAPIPayload(location)
       );
       this.setState({totalValues: totals});
+
+      if (aiQueryRunId !== null) {
+        trackAiQueryOutcome({
+          dataset: 'errors',
+          mode,
+          resultCount: totals,
+          organization,
+          runId: aiQueryRunId,
+        });
+      }
     } catch (err) {
       Sentry.captureException(err);
+      if (aiQueryRunId !== null) {
+        trackAiQueryOutcome({
+          dataset: 'errors',
+          mode,
+          resultCount: 0,
+          organization,
+          runId: aiQueryRunId,
+          error: err instanceof Error ? err : true,
+        });
+      }
     }
   }
 
@@ -355,7 +468,8 @@ export class Results extends Component<Props, State> {
     }
 
     // If the view is not valid, redirect to a known valid state.
-    const {location, organization, selection, isHomepage, savedQuery} = this.props;
+    const {location, organization, queryParams, selection, isHomepage, savedQuery} =
+      this.props;
 
     const value = getSavedQueryDataset(organization, location, savedQuery, splitDecision);
     const defaultEventView = hasDatasetSelector(organization)
@@ -377,92 +491,81 @@ export class Results extends Component<Props, State> {
       nextEventView.start = normalizeDateTimeString(start);
       nextEventView.end = normalizeDateTimeString(end);
     }
-    if (location.query?.query) {
-      nextEventView.query = decodeScalar(location.query.query, '');
+    if (queryParams.query) {
+      nextEventView.query = queryParams.query;
     }
 
     if (isHomepage && !this.state.savedQuery) {
       this.setState({savedQuery, eventView: nextEventView});
     }
-    browserHistory.replace(
+    this.props.navigate(
       normalizeUrl(
         nextEventView.getResultsViewUrlTarget(
-          organization.slug,
+          organization,
           isHomepage,
           hasDatasetSelector(organization) ? savedQueryDataset : undefined
         )
-      )
+      ),
+      {replace: true}
     );
   }
 
-  handleCursor: CursorHandler = (cursor, path, query, _direction) => {
-    const {router} = this.props;
-    router.push({
-      pathname: path,
-      query: {...query, cursor},
-    });
+  handleCursor: CursorHandler = cursor => {
     // Treat pagination like the user already confirmed the query
-    if (!this.state.needConfirmation) {
-      this.handleConfirmed();
-    }
+    this.confirmAfterUpdate(this.props.setQueryParams({cursor: cursor ?? null}));
   };
 
   handleChangeShowTags = () => {
     const {organization} = this.props;
-    trackAnalytics('discover_v2.results.toggle_tag_facets', {
-      organization,
-    });
+    trackAnalytics('discover_v2.results.toggle_tag_facets', {organization});
     this.setState(state => {
       const newValue = !state.showTags;
-      localStorage.setItem(SHOW_TAGS_STORAGE_KEY, newValue ? '1' : '0');
+      localStorageWrapper.setItem(SHOW_TAGS_STORAGE_KEY, newValue ? '1' : '0');
       return {...state, showTags: newValue};
     });
   };
 
   handleSearch = (query: string) => {
-    const {router, location} = this.props;
+    const {queryParams, setQueryParams} = this.props;
 
-    const queryParams = normalizeDateTimeParams({
-      ...(location.query || {}),
+    const {statsPeriod, start, end, utc} = normalizeDateTimeParams(queryParams);
+
+    setQueryParams({
       query,
-    });
-
-    // do not propagate pagination when making a new search
-    const searchQueryParams = omit(queryParams, 'cursor');
-
-    router.push({
-      pathname: location.pathname,
-      query: searchQueryParams,
+      cursor: null,
+      end: end ?? null,
+      pageEnd: null,
+      pageStart: null,
+      pageStatsPeriod: null,
+      pageUtc: null,
+      period: null,
+      start: start ?? null,
+      statsPeriod: statsPeriod ?? null,
+      utc: utc ?? null,
+      // Searching has always reset a cleared y-axis to the default.
+      yAxis: queryParams.yAxis?.length === 0 ? null : undefined,
     });
   };
 
   handleYAxisChange = (value: string[]) => {
-    const {router, location} = this.props;
-    const isDisplayMultiYAxisSupported = MULTI_Y_AXIS_SUPPORTED_DISPLAY_MODES.includes(
-      location.query.display as DisplayModes
+    const {queryParams, setQueryParams} = this.props;
+    const isDisplayMultiYAxisSupported = MULTI_Y_AXIS_SUPPORTED_DISPLAY_MODES.some(
+      mode => mode === queryParams.display
     );
 
-    const newQuery = {
-      ...location.query,
-      yAxis: value.length > 0 ? value : [null],
+    const update = setQueryParams({
+      yAxis: value,
       // If using Multi Y-axis and not in a supported display, change to the default display mode
       display:
         value.length > 1 && !isDisplayMultiYAxisSupported
-          ? location.query.display === DisplayModes.DAILYTOP5
+          ? queryParams.display === DisplayModes.DAILYTOP5
             ? DisplayModes.DAILY
             : DisplayModes.DEFAULT
-          : location.query.display,
-    };
-
-    router.push({
-      pathname: location.pathname,
-      query: newQuery,
+          : undefined,
     });
 
     // Treat axis changing like the user already confirmed the query
-    if (!this.state.needConfirmation) {
-      this.handleConfirmed();
-    }
+    this.confirmAfterUpdate(update);
 
     trackAnalytics('discover_v2.y_axis_change', {
       organization: this.props.organization,
@@ -471,62 +574,22 @@ export class Results extends Component<Props, State> {
   };
 
   handleDisplayChange = (value: string) => {
-    const {router, location} = this.props;
-
-    const newQuery = {
-      ...location.query,
-      display: value,
-    };
-
-    router.push({
-      pathname: location.pathname,
-      query: newQuery,
-    });
-
     // Treat display changing like the user already confirmed the query
-    if (!this.state.needConfirmation) {
-      this.handleConfirmed();
-    }
+    this.confirmAfterUpdate(this.props.setQueryParams({display: value}));
   };
 
   handleIntervalChange = (value: string | undefined) => {
-    const {router, location} = this.props;
+    const {queryParams, setQueryParams} = this.props;
 
-    const newQuery = {
-      ...location.query,
-      interval: value,
-    };
-
-    if (location.query.interval !== value) {
-      router.push({
-        pathname: location.pathname,
-        query: newQuery,
-      });
-
+    if ((queryParams.interval ?? undefined) !== value) {
       // Treat display changing like the user already confirmed the query
-      if (!this.state.needConfirmation) {
-        this.handleConfirmed();
-      }
+      this.confirmAfterUpdate(setQueryParams({interval: value ?? null}));
     }
   };
 
   handleTopEventsChange = (value: string) => {
-    const {router, location} = this.props;
-
-    const newQuery = {
-      ...location.query,
-      topEvents: value,
-    };
-
-    router.push({
-      pathname: location.pathname,
-      query: newQuery,
-    });
-
     // Treat display changing like the user already confirmed the query
-    if (!this.state.needConfirmation) {
-      this.handleConfirmed();
-    }
+    this.confirmAfterUpdate(this.props.setQueryParams({topEvents: value}));
   };
 
   getDocumentTitle(): string {
@@ -538,160 +601,9 @@ export class Results extends Component<Props, State> {
     return generateTitle({eventView, isHomepage});
   }
 
-  renderTagsTable() {
-    const {organization, location} = this.props;
-    const {eventView, totalValues, confirmedQuery} = this.state;
-
-    return (
-      <Layout.Side>
-        <Tags
-          generateUrl={this.generateTagUrl}
-          totalValues={totalValues}
-          eventView={eventView}
-          organization={organization}
-          location={location}
-          confirmedQuery={confirmedQuery}
-        />
-      </Layout.Side>
-    );
-  }
-
-  generateTagUrl = (key: string, value: string) => {
-    const {organization, isHomepage} = this.props;
-    const {eventView, savedQueryDataset} = this.state;
-
-    const url = eventView.getResultsViewUrlTarget(
-      organization.slug,
-      isHomepage,
-      hasDatasetSelector(organization) ? savedQueryDataset : undefined
-    );
-    url.query = generateQueryWithTag(url.query, {
-      key: formatTagKey(key),
-      value,
-    });
-    return url;
-  };
-
-  renderError(error: string) {
-    if (!error) {
-      return null;
-    }
-    return (
-      <Alert type="error" showIcon>
-        {error}
-      </Alert>
-    );
-  }
-
   setError = (error: string, errorCode: number) => {
     this.setState({error, errorCode});
   };
-
-  renderMetricsFallbackBanner() {
-    const {organization} = this.props;
-    if (
-      !organization.features.includes('performance-mep-bannerless-ui') &&
-      this.state.showMetricsAlert
-    ) {
-      return (
-        <Alert type="info" showIcon>
-          {t(
-            "You've navigated to this page from a performance metric widget generated from processed events. The results here only show indexed events."
-          )}
-        </Alert>
-      );
-    }
-    if (this.state.showUnparameterizedBanner) {
-      return (
-        <Alert type="info" showIcon>
-          {tct(
-            'These are unparameterized transactions. To better organize your transactions, [link:set transaction names manually].',
-            {
-              link: (
-                <ExternalLink href="https://docs.sentry.io/platforms/javascript/tracing/instrumentation/automatic-instrumentation/#beforenavigate" />
-              ),
-            }
-          )}
-        </Alert>
-      );
-    }
-    return null;
-  }
-
-  renderQueryIncompatibleWithDatasetBanner() {
-    const {organization} = this.props;
-    if (hasDatasetSelector(organization) && this.state.showQueryIncompatibleWithDataset) {
-      return (
-        <Alert
-          type="warning"
-          showIcon
-          trailingItems={
-            <StyledCloseButton
-              icon={<IconClose size="sm" />}
-              aria-label={t('Close')}
-              onClick={() => {
-                this.setState({showQueryIncompatibleWithDataset: false});
-              }}
-              size="zero"
-              borderless
-            />
-          }
-        >
-          {t('Your query was updated to make it compatible with this dataset.')}
-        </Alert>
-      );
-    }
-    return null;
-  }
-
-  renderForcedDatasetBanner() {
-    const {organization, savedQuery} = this.props;
-    if (
-      hasDatasetSelector(organization) &&
-      this.state.showForcedDatasetAlert &&
-      (this.state.splitDecision || savedQuery?.datasetSource === DatasetSource.FORCED)
-    ) {
-      const splitDecision = this.state.splitDecision ?? savedQuery?.queryDataset;
-      if (!splitDecision) {
-        return null;
-      }
-      return (
-        <Alert
-          type="warning"
-          showIcon
-          trailingItems={
-            <StyledCloseButton
-              icon={<IconClose size="sm" />}
-              aria-label={t('Close')}
-              onClick={() => {
-                this.setState({showForcedDatasetAlert: false});
-              }}
-              size="zero"
-              borderless
-            />
-          }
-        >
-          {tct(
-            "We're splitting our datasets up to make it a bit easier to digest. We defaulted this query to [splitDecision]. Edit as you see fit.",
-            {splitDecision: DATASET_LABEL_MAP[splitDecision]}
-          )}
-        </Alert>
-      );
-    }
-    return null;
-  }
-
-  renderTips() {
-    const {tips} = this.state;
-    if (tips) {
-      return tips.map((tip, index) => (
-        <Alert type="info" showIcon key={`tip-${index}`}>
-          <TipContainer dangerouslySetInnerHTML={{__html: marked(tip)}} />
-        </Alert>
-      ));
-    }
-    return null;
-  }
 
   setTips = (tips: string[]) => {
     // If there are currently no tips set and the new tips are empty, do nothing
@@ -714,39 +626,8 @@ export class Results extends Component<Props, State> {
     });
   };
 
-  renderSearchBar(customMeasurements: CustomMeasurementCollection | undefined) {
-    const {organization} = this.props;
-    const {eventView} = this.state;
-    const fields = eventView.hasAggregateField()
-      ? generateAggregateFields(organization, eventView.fields)
-      : eventView.fields;
-
-    let savedSearchType: SavedSearchType | undefined = SavedSearchType.EVENT;
-    if (hasDatasetSelector(organization)) {
-      savedSearchType =
-        eventView.dataset === DiscoverDatasets.TRANSACTIONS
-          ? SavedSearchType.TRANSACTION
-          : SavedSearchType.ERROR;
-    }
-
-    return (
-      <Wrapper>
-        <ResultsSearchQueryBuilder
-          projectIds={eventView.project}
-          query={eventView.query}
-          fields={fields}
-          onSearch={this.handleSearch}
-          customMeasurements={customMeasurements}
-          dataset={eventView.dataset}
-          includeTransactions
-          recentSearches={savedSearchType}
-        />
-      </Wrapper>
-    );
-  }
-
   render() {
-    const {organization, location, router, selection, api, setSavedQuery, isHomepage} =
+    const {organization, location, queryParams, selection, setSavedQuery, isHomepage} =
       this.props;
     const {
       eventView,
@@ -756,14 +637,18 @@ export class Results extends Component<Props, State> {
       showTags,
       confirmedQuery,
       savedQuery,
-      splitDecision,
       savedQueryDataset,
+      showQueryIncompatibleWithDataset,
+      showUnparameterizedBanner,
+      tips,
     } = this.state;
     const hasDatasetSelectorFeature = hasDatasetSelector(organization);
 
+    const transactionsUnsupported = this.isTransactionsUnsupported();
+
     const query = eventView.query;
     const title = this.getDocumentTitle();
-    const yAxisArray = getYAxis(location, eventView, savedQuery);
+    const yAxisArray = getYAxis(queryParams.yAxis, eventView, savedQuery);
 
     if (!eventView.isValid()) {
       return <LoadingIndicator />;
@@ -771,7 +656,7 @@ export class Results extends Component<Props, State> {
 
     return (
       <SentryDocumentTitle title={title} orgSlug={organization.slug}>
-        <Fragment>
+        <Stack flex={1}>
           <ResultsHeader
             setSavedQuery={setSavedQuery}
             errorCode={errorCode}
@@ -779,53 +664,81 @@ export class Results extends Component<Props, State> {
             location={location}
             eventView={eventView}
             yAxis={yAxisArray}
-            router={router}
             isHomepage={isHomepage}
-            splitDecision={splitDecision}
           />
           <Layout.Body>
-            <CustomMeasurementsProvider organization={organization} selection={selection}>
-              <Top fullWidth>
-                {this.renderMetricsFallbackBanner()}
-                {this.renderError(error)}
-                {this.renderTips()}
-                {this.renderForcedDatasetBanner()}
-                {this.renderQueryIncompatibleWithDatasetBanner()}
-                {!hasDatasetSelectorFeature && <SampleDataAlert query={query} />}
+            <Top width="full">
+              {showUnparameterizedBanner ? <MetricsFallbackBanner /> : null}
+              {error ? (
+                <Alert.Container>
+                  <Alert variant="danger">{error}</Alert>
+                </Alert.Container>
+              ) : null}
+              <Tips tips={tips} />
+              {hasDatasetSelectorFeature && showQueryIncompatibleWithDataset ? (
+                <QueryIncompatibleWithDatasetBanner
+                  onClick={() => this.setState({showQueryIncompatibleWithDataset: false})}
+                />
+              ) : null}
+              <TransactionsDatasetDeprecationBanner
+                location={location}
+                organization={organization}
+                savedQuery={savedQuery}
+                savedQueryDataset={savedQueryDataset}
+                selection={selection}
+              />
 
-                <Wrapper>
-                  <PageFilterBar condensed>
-                    <ProjectPageFilter />
-                    <EnvironmentPageFilter />
-                    <DatePageFilter />
-                  </PageFilterBar>
-                </Wrapper>
-                <CustomMeasurementsContext.Consumer>
-                  {contextValue =>
-                    this.renderSearchBar(contextValue?.customMeasurements ?? undefined)
-                  }
-                </CustomMeasurementsContext.Consumer>
-                <MetricsCardinalityProvider
+              {!hasDatasetSelectorFeature && <SampleDataAlert query={query} />}
+
+              <DiscoverPageFilters
+                eventView={eventView}
+                organization={organization}
+                location={location}
+                savedQuery={savedQuery}
+                yAxis={yAxisArray}
+                isHomepage={isHomepage}
+                setSavedQuery={setSavedQuery}
+                errorCode={errorCode}
+              />
+              <SearchBar
+                organization={organization}
+                eventView={eventView}
+                handleSearch={this.handleSearch}
+              />
+              {!transactionsUnsupported && (
+                <ResultsChartContainer
                   organization={organization}
+                  eventView={eventView}
                   location={location}
-                >
-                  <ResultsChart
-                    api={api}
-                    router={router}
-                    organization={organization}
-                    eventView={eventView}
-                    location={location}
-                    onAxisChange={this.handleYAxisChange}
-                    onDisplayChange={this.handleDisplayChange}
-                    onTopEventsChange={this.handleTopEventsChange}
-                    onIntervalChange={this.handleIntervalChange}
-                    total={totalValues}
-                    confirmedQuery={confirmedQuery}
-                    yAxis={yAxisArray}
-                  />
-                </MetricsCardinalityProvider>
-              </Top>
-              <Layout.Main fullWidth={!showTags}>
+                  onAxisChange={this.handleYAxisChange}
+                  onDisplayChange={this.handleDisplayChange}
+                  onTopEventsChange={this.handleTopEventsChange}
+                  onIntervalChange={this.handleIntervalChange}
+                  total={totalValues}
+                  confirmedQuery={confirmedQuery}
+                  yAxis={yAxisArray}
+                />
+              )}
+            </Top>
+            <Layout.Main
+              width={showTags && !transactionsUnsupported ? 'twothirds' : 'full'}
+            >
+              {transactionsUnsupported ? (
+                <Alert.Container>
+                  <Alert variant="info">
+                    {tct(
+                      'Your saved transactions queries are no longer available in this UI. Try them out in the [exploreLink:Explore Queries] page instead.',
+                      {
+                        exploreLink: (
+                          <Link
+                            to={`/organizations/${organization.slug}/explore/saved-queries/`}
+                          />
+                        ),
+                      }
+                    )}
+                  </Alert>
+                </Alert.Container>
+              ) : (
                 <Table
                   organization={organization}
                   eventView={eventView}
@@ -850,106 +763,763 @@ export class Results extends Component<Props, State> {
                   }}
                   dataset={hasDatasetSelectorFeature ? eventView.dataset : undefined}
                 />
-              </Layout.Main>
-              {showTags ? this.renderTagsTable() : null}
-              <Confirm
-                priority="primary"
-                header={<strong>{t('May lead to thumb twiddling')}</strong>}
-                confirmText={t('Do it')}
-                cancelText={t('Nevermind')}
-                onConfirm={this.handleConfirmed}
-                onCancel={this.handleCancelled}
-                message={
-                  <p>
-                    {tct(
-                      `You've created a query that will search for events made
+              )}
+            </Layout.Main>
+            {showTags && !transactionsUnsupported ? (
+              <TagsTable
+                confirmedQuery={confirmedQuery}
+                eventView={eventView}
+                isHomepage={isHomepage}
+                location={location}
+                organization={organization}
+                savedQueryDataset={savedQueryDataset}
+                totalValues={totalValues}
+              />
+            ) : null}
+            <Confirm
+              priority="primary"
+              header={<strong>{t('May lead to thumb twiddling')}</strong>}
+              confirmText={t('Do it')}
+              cancelText={t('Nevermind')}
+              onConfirm={this.handleConfirmed}
+              onCancel={this.handleCancelled}
+              message={
+                <p>
+                  {tct(
+                    `You've created a query that will search for events made
                       [dayLimit:over more than 30 days] for [projectLimit:more than 10 projects].
                       A lot has happened during that time, so this might take awhile.
                       Are you sure you want to do this?`,
-                      {
-                        dayLimit: <strong />,
-                        projectLimit: <strong />,
-                      }
-                    )}
-                  </p>
-                }
-              >
-                {this.setOpenFunction}
-              </Confirm>
-            </CustomMeasurementsProvider>
+                    {dayLimit: <strong />, projectLimit: <strong />}
+                  )}
+                </p>
+              }
+            >
+              {this.setOpenFunction}
+            </Confirm>
           </Layout.Body>
-        </Fragment>
+        </Stack>
       </SentryDocumentTitle>
     );
   }
 }
 
-const Wrapper = styled('div')`
-  display: flex;
-  flex-direction: row;
-  gap: ${space(1)};
-  margin-bottom: ${space(2)};
+type ResultsProps = Omit<Props, 'queryParams' | 'setQueryParams'>;
 
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: grid;
-    grid-auto-flow: row;
+export function Results(props: ResultsProps) {
+  const [queryParams, setQueryParams] = useQueryStates(resultsQueryParsers, {
+    history: 'push',
+  });
+  return (
+    <ResultsContent
+      {...props}
+      queryParams={queryParams}
+      setQueryParams={setQueryParams}
+    />
+  );
+}
+
+function MetricsFallbackBanner() {
+  return (
+    <Alert.Container>
+      <Alert variant="info">
+        {tct(
+          'These are unparameterized transactions. To better organize your transactions, [link:set transaction names manually].',
+          {
+            link: (
+              <ExternalLink href="https://docs.sentry.io/platforms/javascript/tracing/instrumentation/automatic-instrumentation/#beforenavigate" />
+            ),
+          }
+        )}
+      </Alert>
+    </Alert.Container>
+  );
+}
+
+function Tips({tips}: {tips: string[]}) {
+  return tips.map((tip, index) => (
+    <Alert.Container key={`tip-${index}`}>
+      <Alert variant="info" key={`tip-${index}`}>
+        <TipContainer as="span" text={tip} />
+      </Alert>
+    </Alert.Container>
+  ));
+}
+
+function QueryIncompatibleWithDatasetBanner({onClick}: {onClick: () => void}) {
+  return (
+    <Alert.Container>
+      <Alert
+        variant="warning"
+        trailingItems={
+          <StyledCloseButton
+            icon={<IconClose size="sm" />}
+            aria-label={t('Close')}
+            onClick={onClick}
+            size="zero"
+            variant="transparent"
+          />
+        }
+      >
+        {t('Your query was updated to make it compatible with this dataset.')}
+      </Alert>
+    </Alert.Container>
+  );
+}
+
+function TransactionsDatasetDeprecationBanner({
+  location,
+  organization,
+  savedQuery,
+  savedQueryDataset,
+  selection,
+}: {
+  location: Location;
+  organization: Organization;
+  savedQuery: SavedQuery | undefined;
+  savedQueryDataset: SavedQueryDatasets | undefined;
+  selection: PageFilters;
+}) {
+  const [showAlert, setShowAlert] = useState(true);
+
+  const dataset = getDatasetFromLocationOrSavedQueryDataset(location, savedQueryDataset);
+
+  if (dataset === DiscoverDatasets.TRANSACTIONS && savedQuery?.exploreQuery) {
+    const exploreUrl = getExploreUrl({
+      organization,
+      ...savedQuery.exploreQuery?.query?.[0],
+      field: savedQuery.exploreQuery?.query?.[0].fields,
+      sort: savedQuery.exploreQuery?.query?.[0].orderby,
+      groupBy: savedQuery.exploreQuery?.query?.[0].groupby,
+      id: savedQuery.exploreQuery.id,
+      title: savedQuery.exploreQuery.name,
+      selection: {
+        projects: savedQuery.exploreQuery.projects ?? selection.projects,
+        environments: savedQuery.exploreQuery.environment ?? selection.environments,
+        datetime: {
+          start: savedQuery.exploreQuery.start ?? null,
+          end: savedQuery.exploreQuery.end ?? null,
+          period: savedQuery.exploreQuery.statsPeriod ?? null,
+          utc: selection.datetime.utc ?? null,
+        },
+      },
+      interval: savedQuery.exploreQuery?.interval,
+      referrer: 'discover_v2.transactions_query_migration_banner',
+    });
+    return (
+      <Alert.Container>
+        <Alert variant="warning">
+          {tct(
+            'This query has been migrated to Explore, the fancy new UI that will soon replace Discover. Try it out in [explore:Explore] instead.',
+            {explore: <Link to={exploreUrl} />}
+          )}
+        </Alert>
+      </Alert.Container>
+    );
   }
-`;
+
+  if (
+    showAlert &&
+    organization.features.includes('performance-transaction-deprecation-banner') &&
+    dataset === DiscoverDatasets.TRANSACTIONS
+  ) {
+    return (
+      <Alert.Container>
+        <Alert
+          variant="warning"
+          trailingItems={
+            <StyledCloseButton
+              icon={<IconClose size="sm" />}
+              aria-label={t('Close')}
+              onClick={() => setShowAlert(false)}
+              size="zero"
+              variant="transparent"
+            />
+          }
+        >
+          {tct(
+            'The transactions dataset is being deprecated. Please use [traceLink:Explore / Traces] with the [code:is_transaction:true] filter instead. Please read these [FAQLink:FAQs] for more information.',
+            {
+              code: <code />,
+              traceLink: (
+                <Link
+                  to={{
+                    pathname: makeTracesPathname({organization, path: '/'}),
+                    query: {query: 'is_transaction:true'},
+                  }}
+                />
+              ),
+              FAQLink: (
+                <ExternalLink href="https://www.sentry.help/en/articles/13964151-faq-transactions-spans-migration" />
+              ),
+            }
+          )}
+        </Alert>
+      </Alert.Container>
+    );
+  }
+  return null;
+}
+
+function SearchBar({
+  eventView,
+  handleSearch,
+  organization,
+}: {
+  eventView: EventView;
+  handleSearch: (query: string) => void;
+  organization: Organization;
+}) {
+  const fields = eventView.hasAggregateField()
+    ? generateAggregateFields(organization, eventView.fields)
+    : eventView.fields;
+
+  let savedSearchType: SavedSearchType | undefined = SavedSearchType.EVENT;
+  if (hasDatasetSelector(organization)) {
+    savedSearchType =
+      eventView.dataset === DiscoverDatasets.TRANSACTIONS
+        ? SavedSearchType.TRANSACTION
+        : SavedSearchType.ERROR;
+  }
+
+  return (
+    <Flex
+      direction={{zero: 'column', xl: 'row'}}
+      justify="between"
+      gap="md"
+      marginBottom="xl"
+    >
+      <ResultsSearchQueryBuilder
+        projectIds={eventView.project}
+        query={eventView.query}
+        fields={fields}
+        onSearch={handleSearch}
+        customMeasurements={undefined}
+        dataset={eventView.dataset}
+        enableAISearch
+        includeTransactions
+        recentSearches={savedSearchType}
+      />
+    </Flex>
+  );
+}
+
+function TagsTable({
+  confirmedQuery,
+  eventView,
+  isHomepage,
+  location,
+  organization,
+  savedQueryDataset,
+  totalValues,
+}: {
+  confirmedQuery: boolean;
+  eventView: EventView;
+  isHomepage: boolean | undefined;
+  location: Location;
+  organization: Organization;
+  savedQueryDataset: SavedQueryDatasets | undefined;
+  totalValues: number | null;
+}) {
+  const generateTagUrl = useCallback(
+    (key: string, value: string): LocationDescriptor => {
+      const url = eventView.getResultsViewUrlTarget(
+        organization,
+        isHomepage,
+        hasDatasetSelector(organization) ? savedQueryDataset : undefined
+      );
+      url.query = generateQueryWithTag(url.query, {key: formatTagKey(key), value});
+      return url;
+    },
+    [eventView, organization, isHomepage, savedQueryDataset]
+  );
+
+  return (
+    <Layout.Side>
+      <Tags
+        generateUrl={generateTagUrl}
+        totalValues={totalValues}
+        eventView={eventView}
+        organization={organization}
+        location={location}
+        confirmedQuery={confirmedQuery}
+      />
+    </Layout.Side>
+  );
+}
+
+export function makeDiscoverHomepageOptions(organization: Organization) {
+  return apiOptions.as<SavedQuery>()(
+    '/organizations/$organizationIdOrSlug/discover/homepage/',
+    {path: {organizationIdOrSlug: organization.slug}, staleTime: 0}
+  );
+}
+
+function DiscoverContextMenu({
+  organization,
+  eventView,
+  location,
+  savedQuery,
+  isHomepage,
+  setSavedQuery,
+}: {
+  eventView: EventView;
+  location: Location;
+  organization: Organization;
+  setSavedQuery: (savedQuery?: SavedQuery) => void;
+  isHomepage?: boolean;
+  savedQuery?: SavedQuery;
+}) {
+  const api = useApi();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+
+  const homepageOptions = makeDiscoverHomepageOptions(organization);
+  const homepageQueryKey = homepageOptions.queryKey;
+
+  const hasDiscoverQueryFeature = organization.features.includes('discover-query');
+
+  const {data: homepageQuery} = useQuery({
+    ...homepageOptions,
+    enabled: hasDiscoverQueryFeature,
+  });
+
+  const normalizedHomepageQuery = homepageQuery
+    ? getSavedQueryWithDataset(homepageQuery)!
+    : undefined;
+
+  const isDefault =
+    normalizedHomepageQuery &&
+    eventView.isEqualTo(EventView.fromSavedQuery(normalizedHomepageQuery), [
+      'id',
+      'name',
+    ]);
+
+  const analyticsEventSource = isHomepage
+    ? 'homepage'
+    : eventView.id
+      ? 'saved-query'
+      : 'prebuilt-query';
+
+  const items: MenuItemProps[] = [];
+
+  if (organization.features.includes('discover-query')) {
+    if (isDefault) {
+      items.push({
+        key: 'remove-default',
+        label: t('Remove Default'),
+        onAction: async () => {
+          await handleResetHomepageQuery(api, organization);
+          trackAnalytics('discover_v2.remove_default', {
+            organization,
+            source: analyticsEventSource,
+          });
+          await queryClient.resetQueries({queryKey: homepageQueryKey, exact: true});
+          if (isHomepage) {
+            const nextEventView = EventView.fromNewQueryWithLocation(
+              DEFAULT_EVENT_VIEW,
+              location
+            );
+            navigate({
+              pathname: location.pathname,
+              query: nextEventView.generateQueryStringObject(),
+            });
+          }
+        },
+      });
+    } else {
+      items.push({
+        key: 'set-as-default',
+        label: t('Set as Default'),
+        onAction: async () => {
+          const updatedHomepageQuery = await handleUpdateHomepageQuery(
+            api,
+            organization,
+            eventView.toNewQuery()
+          );
+          trackAnalytics('discover_v2.set_as_default', {
+            organization,
+            source: analyticsEventSource,
+          });
+          if (updatedHomepageQuery) {
+            queryClient.setQueryData(homepageQueryKey, previous => ({
+              ...previous,
+              headers: previous?.headers ?? {},
+              json: updatedHomepageQuery,
+            }));
+            if (isHomepage) {
+              setSavedQuery(updatedHomepageQuery);
+            }
+          }
+        },
+      });
+    }
+  }
+
+  if (!isHomepage && savedQuery) {
+    items.push({
+      key: 'delete-saved-query',
+      label: t('Delete Saved Query'),
+      onAction: () => {
+        handleDeleteSavedQuery(api, organization, eventView).then(() => {
+          navigate(
+            normalizeUrl({pathname: getDiscoverQueriesUrl(organization), query: {}})
+          );
+        });
+      },
+    });
+  }
+
+  if (items.length === 0) {
+    return null;
+  }
+
+  return (
+    <DropdownMenu
+      items={items}
+      trigger={triggerProps => (
+        <OverlayTrigger.IconButton
+          {...triggerProps}
+          aria-label={t('Discover Context Menu')}
+          size="sm"
+          icon={<IconEllipsis />}
+        />
+      )}
+      position="bottom-end"
+      offset={4}
+    />
+  );
+}
+
+function SaveQueryButton({
+  eventView,
+  organization,
+  location,
+  savedQuery,
+  yAxis,
+  setSavedQuery,
+  errorCode,
+  isHomepage,
+}: {
+  errorCode: number;
+  eventView: EventView;
+  location: Location;
+  organization: Organization;
+  setSavedQuery: (savedQuery?: SavedQuery) => void;
+  yAxis: string[];
+  isHomepage?: boolean;
+  savedQuery?: SavedQuery;
+}) {
+  const api = useApi();
+  const navigate = useNavigate();
+  const {projects} = useProjects();
+  const {starQuery} = useStarQuery();
+
+  // Whether the current view is an existing saved query
+  const isSavedQuery = useMemo(() => {
+    if (isHomepage || !savedQuery || !defined(eventView.id)) {
+      return false;
+    }
+    return EventView.fromSavedQuery(savedQuery).id === eventView.id;
+  }, [eventView, savedQuery, isHomepage]);
+
+  const currentDataset = getDatasetFromLocationOrSavedQueryDataset(
+    location,
+    savedQuery?.queryDataset
+  );
+  const deprecatingTransactionsDataset = currentDataset === DiscoverDatasets.TRANSACTIONS;
+  const tracesUrl = getExploreUrl({organization, query: 'is_transaction:true'});
+
+  const handleCreate = async ({name, starred}: {name: string; starred?: boolean}) => {
+    const nextEventView = eventView.clone();
+    nextEventView.name = name;
+    // The save query modal shows its own success and error messages
+    const createdSavedQuery = await handleCreateSavedQuery(
+      api,
+      organization,
+      nextEventView,
+      yAxis,
+      !eventView.id
+    );
+    if (starred) {
+      try {
+        await starQuery(
+          {queryId: Number(createdSavedQuery.id), queryType: SavedQueryType.DISCOVER},
+          true
+        );
+      } catch (err) {
+        Sentry.captureException(err);
+      }
+    }
+    const view = EventView.fromSavedQuery(createdSavedQuery);
+    Banner.dismiss('discover');
+    navigate(normalizeUrl(view.getResultsViewUrlTarget(organization)));
+    return {id: createdSavedQuery.id};
+  };
+
+  const handleUpdate = async () => {
+    const updatedSavedQuery = await handleUpdateSavedQuery(
+      api,
+      organization,
+      eventView,
+      yAxis
+    );
+    const view = EventView.fromSavedQuery(updatedSavedQuery);
+    setSavedQuery(updatedSavedQuery);
+    navigate(view.getResultsViewShortUrlTarget(organization));
+  };
+
+  const deprecationTooltip = deprecatingTransactionsDataset
+    ? getTransactionDeprecationMessage(tracesUrl)
+    : undefined;
+  const disableSave =
+    !organization.features.includes('discover-query') ||
+    (errorCode >= 400 && errorCode < 500) ||
+    deprecatingTransactionsDataset;
+
+  const items: MenuItemProps[] = [];
+
+  if (isSavedQuery) {
+    items.push({
+      key: 'update-query',
+      label: t('Existing Query'),
+      textValue: t('Existing Query'),
+      disabled: disableSave,
+      tooltip: deprecationTooltip,
+      onAction: () => {
+        // handleUpdateQuery already shows an error message on failure
+        handleUpdate().catch(() => {});
+      },
+    });
+  }
+
+  items.push({
+    key: 'save-query',
+    label: t('New Query'),
+    textValue: t('New Query'),
+    disabled: disableSave,
+    tooltip: deprecationTooltip,
+    onAction: () => {
+      openSaveQueryModal({
+        organization,
+        saveQuery: handleCreate,
+        traceItemDataset: TraceItemDataset.ERRORS,
+        source: 'errors',
+        showMessage: false,
+      });
+    },
+  });
+
+  if (!deprecatingTransactionsDataset) {
+    const alertType: MetricAlertType | undefined =
+      hasDatasetSelector(organization) && currentDataset === DiscoverDatasets.ERRORS
+        ? 'num_errors'
+        : undefined;
+
+    const canCreateAlert = canCreateAlerts(organization, projects);
+    items.push({
+      ...getSaveAsAlertMenuItem({
+        to: getCreateAlertFromViewUrl({
+          projects,
+          eventView,
+          organization,
+          referrer: 'discover',
+          alertType,
+        }),
+        disabled: !canCreateAlert,
+        onAction: () => {
+          trackAnalytics('discover_v2.create_alert_clicked', {
+            organization,
+            status: 'success',
+          });
+        },
+      }),
+      label: t('Monitor'),
+      textValue: t('Monitor'),
+      tooltip: canCreateAlert
+        ? undefined
+        : t('Ask your organization owner or manager to enable alerts access for you.'),
+    });
+  }
+
+  items.push({
+    key: 'add-to-dashboard',
+    label: t('Dashboard widget'),
+    textValue: t('Dashboard widget'),
+    disabled: deprecatingTransactionsDataset,
+    tooltip: deprecationTooltip,
+    onAction: () => {
+      handleAddQueryToDashboard({
+        organization,
+        location,
+        eventView,
+        query: savedQuery,
+        yAxis,
+        widgetType: hasDatasetSelector(organization)
+          ? // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre...
+            SAVED_QUERY_DATASET_TO_WIDGET_TYPE[
+              getSavedQueryDataset(organization, location, savedQuery)
+            ]
+          : undefined,
+        source: DashboardWidgetSource.DISCOVERV2,
+      });
+    },
+  });
+
+  return (
+    <DropdownMenu
+      items={items}
+      position="bottom-end"
+      offset={4}
+      trigger={triggerProps => (
+        <OverlayTrigger.Button
+          {...triggerProps}
+          showChevron={false}
+          size="sm"
+          variant="primary"
+          aria-label={t('Save as')}
+        >
+          {t('Save as')}
+        </OverlayTrigger.Button>
+      )}
+    />
+  );
+}
+
+function DiscoverPageFilters({
+  eventView,
+  organization,
+  location,
+  savedQuery,
+  yAxis,
+  isHomepage,
+  setSavedQuery,
+  errorCode,
+}: {
+  errorCode: number;
+  eventView: EventView;
+  location: Location;
+  organization: Organization;
+  savedQuery: SavedQuery | undefined;
+  setSavedQuery: (savedQuery?: SavedQuery) => void;
+  yAxis: string[];
+  isHomepage?: boolean;
+}) {
+  // use the same data category as spans so the time period options across discover and traces are the same
+  const maxPickableDays = useMaxPickableDays({dataCategories: [DataCategory.ERRORS]});
+  const datePageFilterProps = useDatePageFilterProps(maxPickableDays);
+
+  return (
+    <Flex
+      direction={{zero: 'column', xl: 'row'}}
+      justify="between"
+      gap="md"
+      marginBottom="xl"
+    >
+      <PageFilterBar condensed>
+        <ProjectPageFilter />
+        <EnvironmentPageFilter />
+        <DatePageFilter {...datePageFilterProps} />
+      </PageFilterBar>
+      <Flex gap="md" align="center">
+        <DiscoverContextMenu
+          organization={organization}
+          eventView={eventView}
+          location={location}
+          savedQuery={savedQuery}
+          isHomepage={isHomepage}
+          setSavedQuery={setSavedQuery}
+        />
+        <SaveQueryButton
+          eventView={eventView}
+          organization={organization}
+          location={location}
+          savedQuery={savedQuery}
+          yAxis={yAxis}
+          setSavedQuery={setSavedQuery}
+          errorCode={errorCode}
+          isHomepage={isHomepage}
+        />
+      </Flex>
+    </Flex>
+  );
+}
 
 const Top = styled(Layout.Main)`
   flex-grow: 0;
 `;
 
-const TipContainer = styled('span')`
+const TipContainer = styled(MarkedText)`
   > p {
     margin: 0;
   }
 `;
 
-type SavedQueryState = DeprecatedAsyncComponent['state'] & {
-  savedQuery?: SavedQuery | null;
-};
+function SavedQueryAPI(
+  props: Omit<ResultsProps, 'savedQuery' | 'loading' | 'setSavedQuery'>
+) {
+  const queryClient = useQueryClient();
+  const {organization} = props;
+  const {getRunIdForAnalytics} = useAiQueryContext();
+  const [id] = useQueryState('id', parseAsScalar);
 
-class SavedQueryAPI extends DeprecatedAsyncComponent<Props, SavedQueryState> {
-  shouldReload = true;
+  const savedQueryOptions = useMemo(
+    () =>
+      apiOptions.as<SavedQuery>()(
+        '/organizations/$organizationIdOrSlug/discover/saved/$queryId/',
+        {path: {organizationIdOrSlug: organization.slug, queryId: id!}, staleTime: 0}
+      ),
+    [organization, id]
+  );
+  const queryKey = savedQueryOptions.queryKey;
+  const {data, isError, isFetching, refetch} = useQuery({
+    ...savedQueryOptions,
+    enabled: Boolean(id),
+  });
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization, location} = this.props;
+  const setSavedQuery = useCallback(
+    (newQuery?: SavedQuery) => {
+      queryClient.setQueryData(queryKey, previous =>
+        newQuery === undefined
+          ? previous
+          : {...previous, headers: previous?.headers ?? {}, json: newQuery}
+      );
+      queryClient.refetchQueries({queryKey});
+    },
+    [queryClient, queryKey]
+  );
 
-    const endpoints: ReturnType<DeprecatedAsyncComponent['getEndpoints']> = [];
-    if (location.query.id) {
-      endpoints.push([
-        'savedQuery',
-        `/organizations/${organization.slug}/discover/saved/${location.query.id}/`,
-      ]);
-      return endpoints;
-    }
-    return endpoints;
+  if (isFetching) {
+    return <LoadingIndicator />;
   }
 
-  setSavedQuery = (newSavedQuery?: SavedQuery) => {
-    this.setState({savedQuery: newSavedQuery});
-  };
-
-  renderBody(): React.ReactNode {
-    const {organization} = this.props;
-    const {savedQuery, loading} = this.state;
-    let savedQueryWithDataset = savedQuery;
-    if (hasDatasetSelector(organization) && savedQuery) {
-      savedQueryWithDataset = getSavedQueryWithDataset(savedQuery) as SavedQuery;
-    }
-    return (
-      <Results
-        {...this.props}
-        savedQuery={savedQueryWithDataset ?? undefined}
-        loading={loading}
-        setSavedQuery={this.setSavedQuery}
-      />
-    );
+  if (isError) {
+    return <LoadingError message={t('Failed to load saved query')} onRetry={refetch} />;
   }
+
+  return (
+    <Results
+      {...props}
+      getAiQueryRunId={getRunIdForAnalytics}
+      savedQuery={
+        hasDatasetSelector(organization) ? getSavedQueryWithDataset(data) : data
+      }
+      loading={isFetching}
+      setSavedQuery={setSavedQuery}
+    />
+  );
 }
 
-function ResultsContainer(props: Props) {
+export default function ResultsContainer() {
+  const api = useApi();
+  const organization = useOrganization();
+  const {selection} = usePageFilters();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const {addAlert} = useGlobalAlerts();
+  const [id] = useQueryState('id', parseAsScalar);
+  const maxPickableDays = useMaxPickableDays({dataCategories: [DataCategory.ERRORS]});
+
   /**
    * Block `<Results>` from mounting until GSH is ready since there are API
    * requests being performed on mount.
@@ -963,23 +1533,26 @@ function ResultsContainer(props: Props) {
 
   return (
     <PageFiltersContainer
-      disablePersistence={
-        props.organization.features.includes('discover-query') &&
-        !!(props.savedQuery || props.location.query.id)
-      }
-      skipLoadLastUsed={
-        props.organization.features.includes('global-views') && !!props.savedQuery
-      }
+      disablePersistence={organization.features.includes('discover-query') && !!id}
+      maxPickableDays={maxPickableDays.maxPickableDays}
+      skipLoadLastUsed={false}
       // The Discover Results component will manage URL params, including page filters state
       // This avoids an unnecessary re-render when forcing a project filter for team plan users
       skipInitializeUrlParams
     >
-      <SavedQueryAPI {...props} />
+      <AiQueryProvider strategy="Errors">
+        <SavedQueryAPI
+          addAlert={addAlert}
+          api={api}
+          organization={organization}
+          selection={selection}
+          location={location}
+          navigate={navigate}
+        />
+      </AiQueryProvider>
     </PageFiltersContainer>
   );
 }
-
-export default withApi(withOrganization(withPageFilters(ResultsContainer)));
 
 const StyledCloseButton = styled(Button)`
   background-color: transparent;

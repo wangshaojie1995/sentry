@@ -1,24 +1,19 @@
-import {Fragment, useCallback, useEffect, useRef, useState} from 'react';
-import isNumber from 'lodash/isNumber';
-import moment from 'moment-timezone';
+import {useEffect, useState} from 'react';
 
-import type {TooltipProps} from 'sentry/components/tooltip';
-import {Tooltip} from 'sentry/components/tooltip';
-import {t} from 'sentry/locale';
-import getDuration from 'sentry/utils/duration/getDuration';
-import getDynamicText from 'sentry/utils/getDynamicText';
-import type {ColorOrAlias} from 'sentry/utils/theme';
-import {useUser} from 'sentry/utils/useUser';
+import {InfoText, type InfoTextProps} from '@sentry/scraps/info';
+import {
+  getDateObj,
+  useRelativeTimeFormatter,
+  type RelaxedDateType,
+  RELATIVE_TIME_MAX_WIDTH,
+  RelativeTime,
+  type RelativeTimeOptions,
+} from '@sentry/scraps/relativeTime';
 
-function getDateObj(date: RelaxedDateType): Date {
-  return typeof date === 'string' || isNumber(date) ? new Date(date) : date;
-}
-
-type RelaxedDateType = string | number | Date;
-
-type UnitStyle = 'human' | 'regular' | 'short' | 'extraShort';
-
-interface Props extends React.TimeHTMLAttributes<HTMLTimeElement> {
+interface Props extends Omit<
+  React.TimeHTMLAttributes<HTMLTimeElement>,
+  'color' | 'title'
+> {
   /**
    * The date value, can be string, number (e.g. timestamp), or instance of Date
    *
@@ -31,10 +26,6 @@ interface Props extends React.TimeHTMLAttributes<HTMLTimeElement> {
    */
   disabledAbsoluteTooltip?: boolean;
   /**
-   * Tooltip text to be hoverable when isTooltipHoverable is true
-   */
-  isTooltipHoverable?: boolean;
-  /**
    * How often should the component live update the timestamp.
    *
    * You may specify a custom interval in milliseconds if necissary.
@@ -43,11 +34,10 @@ interface Props extends React.TimeHTMLAttributes<HTMLTimeElement> {
    */
   liveUpdateInterval?: 'minute' | 'second' | number;
   /**
-   * Prefix before upcoming time (when the date is in the future)
-   *
-   * @default "in"
+   * Max width of the tooltip
    */
-  prefix?: string;
+  maxWidth?: InfoTextProps<'time'>['maxWidth'];
+  rounding?: RelativeTimeOptions['rounding'];
   /**
    * Suffix after elapsed time e.g. "ago" in "5 minutes ago"
    *
@@ -55,85 +45,54 @@ interface Props extends React.TimeHTMLAttributes<HTMLTimeElement> {
    */
   suffix?: string;
   /**
-   * Customize the tooltip content. This replaces the long form of the timestamp
-   * completely.
+   * Customize the tooltip content. This replaces the `RelativeTime` card
+   * completely, so `tooltipPrefix` has nothing left to label and is ignored.
    */
   tooltipBody?: React.ReactNode;
   /**
-   * Prefix content to add to the tooltip. Useful to indicate what the relative
-   * time is for
+   * What the timestamp refers to, e.g. "Last Seen". Becomes the card's header,
+   * alongside the same relative time the trigger shows. Without one the card is
+   * the timezone rows on their own.
+   *
+   * Has no effect alongside `tooltipBody`, which replaces the card it heads.
    */
   tooltipPrefix?: React.ReactNode;
-  /**
-   * Any other props for the <Tooltip>
-   */
-  tooltipProps?: Partial<TooltipProps>;
   /**
    * Include seconds in the tooltip
    */
   tooltipShowSeconds?: boolean;
   /**
-   * Suffix content to add to the tooltip. Useful to indicate what the relative
-   * time is for
+   * How much text should be used for the suffix.
+   *
+   * @default long
    */
-  tooltipSuffix?: React.ReactNode;
+  unitStyle?: RelativeTimeOptions['style'];
   /**
    * Change the color of the underline
    */
-  tooltipUnderlineColor?: ColorOrAlias;
-  /**
-   * How much text should be used for the suffix:
-   *
-   * human:
-   *   hour, minute, second. Uses 'human' fuzzy foormatting for values such as 'a
-   *   minute' or 'a few seconds'. (This is the default)
-   *
-   * regular:
-   *   Shows the full units (hours, minutes, seconds)
-   *
-   * short:
-   *   Like exact but uses shorter units (hr, min, sec)
-   *
-   * extraShort:
-   *   Like short but uses very short units (h, m, s)
-   *
-   * NOTE: shot and extraShort do NOT currently support times in the future.
-   *
-   * @default human
-   */
-  unitStyle?: UnitStyle;
+  variant?: InfoTextProps<'time'>['variant'];
 }
 
-function TimeSince({
+export function TimeSince({
   date,
   disabledAbsoluteTooltip,
   tooltipShowSeconds,
-  tooltipPrefix: tooltipTitle,
+  tooltipPrefix,
   tooltipBody,
-  tooltipSuffix,
-  tooltipUnderlineColor,
-  tooltipProps,
-  isTooltipHoverable = false,
+  variant = 'inherit',
+  maxWidth,
   unitStyle,
-  prefix = t('in'),
-  suffix = t('ago'),
+  rounding = unitStyle ? 'unit' : 'fuzzy',
+  suffix,
   liveUpdateInterval = 'minute',
   ...props
 }: Props) {
-  const user = useUser();
-  const tickerRef = useRef<number | undefined>();
-
-  const computeRelativeDate = useCallback(
-    () => getRelativeDate(date, suffix, prefix, unitStyle),
-    [date, suffix, prefix, unitStyle]
-  );
-
-  const [relative, setRelative] = useState<string>(computeRelativeDate());
+  // Counter to trigger periodic re-computation of relative time
+  const [, setTick] = useState(0);
+  const formatRelativeTime = useRelativeTimeFormatter();
+  const relative = formatRelativeTime(date, {suffix, style: unitStyle, rounding});
 
   useEffect(() => {
-    // Immediately update if props change
-    setRelative(computeRelativeDate());
-
     const interval =
       liveUpdateInterval === 'minute'
         ? 60 * 1000
@@ -142,82 +101,40 @@ function TimeSince({
           : liveUpdateInterval;
 
     // Start a ticker to update the relative time
-    tickerRef.current = window.setInterval(
-      () => setRelative(computeRelativeDate()),
-      interval
-    );
+    const ticker = window.setInterval(() => setTick(prev => prev + 1), interval);
 
-    return () => window.clearInterval(tickerRef.current);
-  }, [liveUpdateInterval, computeRelativeDate]);
+    return () => window.clearInterval(ticker);
+  }, [liveUpdateInterval]);
 
   const dateObj = getDateObj(date);
-  const options = user ? user.options : null;
 
-  // Use short months when showing seconds, because "September" causes the
-  // tooltip to overflow.
-  const tooltipFormat = tooltipShowSeconds
-    ? 'MMM D, YYYY h:mm:ss A z'
-    : 'MMMM D, YYYY h:mm A z';
-  const format = options?.clock24Hours ? 'MMMM D, YYYY HH:mm z' : tooltipFormat;
-
-  const tooltip = getDynamicText({
-    fixed: options?.clock24Hours
-      ? 'November 3, 2020 08:57 UTC'
-      : 'November 3, 2020 8:58 AM UTC',
-    value: moment.tz(dateObj, options?.timezone ?? '').format(format),
-  });
+  // A caller that supplies its own body owns the whole overlay, so the card's
+  // width does not apply to it.
+  const showsCard = !tooltipBody;
 
   return (
-    <Tooltip
-      disabled={disabledAbsoluteTooltip}
-      underlineColor={tooltipUnderlineColor}
-      showUnderline
-      isHoverable={isTooltipHoverable}
+    <InfoText
+      as="time"
+      dateTime={dateObj?.toISOString()}
+      variant={variant}
+      maxWidth={maxWidth ?? (showsCard ? RELATIVE_TIME_MAX_WIDTH : undefined)}
       title={
-        <Fragment>
-          {tooltipTitle && <div>{tooltipTitle}</div>}
-          {tooltipBody ?? tooltip}
-          {tooltipSuffix && <div>{tooltipSuffix}</div>}
-        </Fragment>
+        disabledAbsoluteTooltip
+          ? null
+          : (tooltipBody ?? (
+              <RelativeTime
+                date={date}
+                label={tooltipPrefix}
+                suffix={suffix}
+                style={unitStyle}
+                rounding={rounding}
+                showSeconds={tooltipShowSeconds}
+              />
+            ))
       }
-      {...tooltipProps}
+      {...props}
     >
-      <time dateTime={dateObj?.toISOString()} {...props}>
-        {relative}
-      </time>
-    </Tooltip>
+      {relative}
+    </InfoText>
   );
-}
-
-export default TimeSince;
-
-function getRelativeDate(
-  currentDateTime: RelaxedDateType,
-  suffix?: string,
-  prefix?: string,
-  unitStyle: UnitStyle = 'human'
-): string {
-  const momentDate = moment(getDateObj(currentDateTime));
-  const isFuture = momentDate.isAfter(moment());
-
-  let deltaText: string = '';
-
-  if (unitStyle === 'human') {
-    // Moment provides a nice human relative date that uses "a few" for various units
-    deltaText = momentDate.fromNow(true);
-  } else {
-    deltaText = getDuration(
-      moment().diff(momentDate, 'seconds'),
-      0,
-      unitStyle === 'short',
-      unitStyle === 'extraShort',
-      isFuture
-    );
-  }
-
-  if (!suffix && !prefix) {
-    return deltaText;
-  }
-
-  return isFuture ? `${prefix} ${deltaText}` : `${deltaText} ${suffix}`;
 }

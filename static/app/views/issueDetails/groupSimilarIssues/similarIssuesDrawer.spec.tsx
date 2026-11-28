@@ -1,32 +1,41 @@
 import {GroupFixture} from 'sentry-fixture/group';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
-import {render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
+import {
+  render,
+  screen,
+  waitFor,
+  type RouterConfig,
+} from 'sentry-test/reactTestingLibrary';
 
-import GroupStore from 'sentry/stores/groupStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {SimilarIssuesDrawer} from 'sentry/views/issueDetails/groupSimilarIssues/similarIssuesDrawer';
+import {GroupStore} from 'sentry/stores/groupStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 
-describe('SimilarIssuesDrawer', function () {
+import {SimilarIssuesDrawer} from './similarIssuesDrawer';
+
+describe('SimilarIssuesDrawer', () => {
   const organization = OrganizationFixture();
   const project = ProjectFixture({features: ['similarity-view']});
   const group = GroupFixture();
-  const router = RouterFixture({
-    params: {groupId: group.id},
-  });
+  const initialRouterConfig: RouterConfig = {
+    location: {
+      pathname: `/organizations/${organization.slug}/issues/${group.id}/similar/`,
+    },
+    route: '/organizations/:orgId/issues/:groupId/similar/',
+  };
   let mockSimilarIssues: jest.Mock;
 
-  beforeEach(function () {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     ProjectsStore.loadInitialData([project]);
     GroupStore.init();
 
     mockSimilarIssues = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues/${group.id}/similar/?limit=50`,
+      url: `/organizations/${organization.slug}/issues/${group.id}/similar/`,
       body: [[group, {'exception:stacktrace:pairs': 0.375}]],
       method: 'GET',
+      match: [MockApiClient.matchQuery({limit: 50})],
     });
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/issues/${group.id}/`,
@@ -36,19 +45,28 @@ describe('SimilarIssuesDrawer', function () {
       url: `/projects/${organization.slug}/${project.slug}/`,
       body: {features: []},
     });
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/issues/${group.id}/related/`,
+      match: [MockApiClient.matchQuery({type: ['same_trace']})],
+      body: {data: [], meta: {types: [{type: 'same_trace', status: 'ok'}]}},
+    });
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/issues/${group.id}/tags/`,
+      body: [],
+    });
   });
 
-  it('renders the content as expected', async function () {
-    render(<SimilarIssuesDrawer group={group} project={project} />, {
-      organization,
-      router,
-    });
+  it('renders the content as expected', async () => {
+    render(<SimilarIssuesDrawer group={group} />, {organization, initialRouterConfig});
+
+    expect(screen.getByText('Similar Issues')).toHaveAttribute(
+      'aria-current',
+      'location'
+    );
 
     expect(
-      await screen.findByRole('heading', {name: 'Similar Issues'})
+      await screen.findByText('Issues with a similar stack trace')
     ).toBeInTheDocument();
-
-    expect(screen.getByText('Issues with a similar stack trace')).toBeInTheDocument();
     await waitFor(() => {
       expect(mockSimilarIssues).toHaveBeenCalled();
     });

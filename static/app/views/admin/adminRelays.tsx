@@ -1,20 +1,20 @@
-import {Component} from 'react';
+import {useState} from 'react';
+import {IconDelete} from '@sentry/icons/delete';
+import {useMutation} from '@tanstack/react-query';
 import moment from 'moment-timezone';
 
-import type {Client} from 'sentry/api';
-import LinkWithConfirmation from 'sentry/components/links/linkWithConfirmation';
-import ResultGrid from 'sentry/components/resultGrid';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {toast} from '@sentry/scraps/toast';
+
+import {ResultGrid, type ResultGridColumn} from 'sentry/components/resultGrid';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import withApi from 'sentry/utils/withApi';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {BreadcrumbTitle} from 'sentry/views/settings/components/settingsBreadcrumb/breadcrumbTitle';
 
 const prettyDate = (x: string) => moment(x).format('ll LTS');
-
-type Props = RouteComponentProps<{}, {}> & {api: Client};
-
-type State = {
-  loading: boolean;
-};
 
 type RelayRow = {
   firstSeen: string;
@@ -24,85 +24,81 @@ type RelayRow = {
   relayId: string;
 };
 
-class AdminRelays extends Component<Props, State> {
-  state: State = {
-    loading: false,
+export default function AdminRelays() {
+  // TODO: Loading not hooked up to anything?
+  const [, setLoading] = useState(false);
+
+  const {mutateAsync: deleteRelay} = useMutation({
+    mutationFn: (relayId: string) =>
+      fetchMutation({
+        url: getApiUrl('/relays/$relayId/', {path: {relayId}}),
+        method: 'DELETE',
+      }),
+  });
+
+  const onDelete = async (key: string) => {
+    setLoading(true);
+    try {
+      await deleteRelay(key);
+    } catch {
+      toast.error(t('Unable to delete relay'));
+      // oxlint-disable-next-line react/todo
+    } finally {
+      setLoading(false);
+    }
   };
 
-  onDelete(key: string) {
-    this.setState({loading: true});
-    this.props.api.request(`/relays/${key}/`, {
-      method: 'DELETE',
-      success: () => this.setState({loading: false}),
-      error: () => this.setState({loading: false}),
-    });
-  }
-
-  getRow(row: RelayRow) {
+  const getRow = (row: RelayRow) => {
     return [
-      <td key="id">
+      <SimpleTable.RowCell key="id">
         <strong>{row.relayId}</strong>
-      </td>,
-      <td key="key">{row.publicKey}</td>,
-      <td key="firstSeen" style={{textAlign: 'right'}}>
+      </SimpleTable.RowCell>,
+      <SimpleTable.RowCell key="key">{row.publicKey}</SimpleTable.RowCell>,
+      <SimpleTable.RowCell key="firstSeen" justify="end">
         {prettyDate(row.firstSeen)}
-      </td>,
-      <td key="lastSeen" style={{textAlign: 'right'}}>
+      </SimpleTable.RowCell>,
+      <SimpleTable.RowCell key="lastSeen" justify="end">
         {prettyDate(row.lastSeen)}
-      </td>,
-      <td key="tools" style={{textAlign: 'right'}}>
+      </SimpleTable.RowCell>,
+      <SimpleTable.RowCell key="tools" justify="end">
         <span className="editor-tools">
-          <LinkWithConfirmation
-            className="danger"
-            title="Remove"
+          <Confirm
             message={t('Are you sure you wish to delete this relay?')}
-            onConfirm={() => this.onDelete(row.id)}
+            onConfirm={() => void onDelete(row.id)}
           >
-            {t('Remove')}
-          </LinkWithConfirmation>
+            <Button variant="danger" size="sm" icon={<IconDelete />}>
+              {t('Remove Relay')}
+            </Button>
+          </Confirm>
         </span>
-      </td>,
+      </SimpleTable.RowCell>,
     ];
-  }
+  };
 
-  render() {
-    const columns = [
-      <th key="id" style={{width: 350, textAlign: 'left'}}>
-        Relay
-      </th>,
-      <th key="key">Public Key</th>,
-      <th key="firstSeen" style={{width: 150, textAlign: 'right'}}>
-        First seen
-      </th>,
-      <th key="lastSeen" style={{width: 150, textAlign: 'right'}}>
-        Last seen
-      </th>,
-      <th key="tools" />,
-    ];
+  const columns: ResultGridColumn[] = [
+    {key: 'id', label: 'Relay', width: 350},
+    {key: 'key', label: 'Public Key'},
+    {key: 'firstSeen', label: 'First seen', width: 150, align: 'right'},
+    {key: 'lastSeen', label: 'Last seen', width: 150, align: 'right'},
+    {key: 'tools', label: t('Actions'), hideLabel: true},
+  ];
 
-    return (
-      <div>
-        <h3>{t('Relays')}</h3>
-        <ResultGrid
-          path="/manage/relays/"
-          endpoint="/relays/"
-          method="GET"
-          columns={columns}
-          columnsForRow={this.getRow}
-          hasSearch={false}
-          sortOptions={[
-            ['firstSeen', 'First seen'],
-            ['lastSeen', 'Last seen'],
-            ['relayId', 'Relay ID'],
-          ]}
-          defaultSort="firstSeen"
-          {...this.props}
-        />
-      </div>
-    );
-  }
+  return (
+    <div>
+      <BreadcrumbTitle title={t('Relays')} />
+      <ResultGrid
+        path="/manage/relays/"
+        endpoint="/relays/"
+        columns={columns}
+        columnsForRow={getRow}
+        hasSearch={false}
+        sortOptions={[
+          ['firstSeen', 'First seen'],
+          ['lastSeen', 'Last seen'],
+          ['relayId', 'Relay ID'],
+        ]}
+        defaultSort="firstSeen"
+      />
+    </div>
+  );
 }
-
-export {AdminRelays};
-
-export default withApi(AdminRelays);

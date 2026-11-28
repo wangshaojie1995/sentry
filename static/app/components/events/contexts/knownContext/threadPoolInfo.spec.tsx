@@ -2,8 +2,9 @@ import {EventFixture} from 'sentry-fixture/event';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ContextCard from 'sentry/components/events/contexts/contextCard';
-import {getThreadPoolInfoContext} from 'sentry/components/events/contexts/knownContext/threadPoolInfo';
+import {ContextCard} from 'sentry/components/events/contexts/contextCard';
+
+import {getThreadPoolInfoContext} from './threadPoolInfo';
 
 const MOCK_THREAD_POOL_INFO_CONTEXT = {
   type: 'threadpool_info' as const,
@@ -19,16 +20,11 @@ const MOCK_THREAD_POOL_INFO_CONTEXT = {
 };
 
 const MOCK_REDACTION = {
-  max_worker_threads: {
-    '': {
-      rem: [['organization:0', 's', 0, 0]],
-      len: 5,
-    },
-  },
+  max_worker_threads: {'': {rem: [['organization:0', 's', 0, 0]], len: 5}},
 };
 
-describe('ThreadPoolInfoContext', function () {
-  it('returns values and according to the parameters', function () {
+describe('ThreadPoolInfoContext', () => {
+  it('returns values and according to the parameters', () => {
     expect(getThreadPoolInfoContext({data: MOCK_THREAD_POOL_INFO_CONTEXT})).toEqual([
       {
         key: 'available_completion_port_threads',
@@ -45,46 +41,26 @@ describe('ThreadPoolInfoContext', function () {
         subject: 'Max Completion Port Threads',
         value: 3000,
       },
-      {
-        key: 'max_worker_threads',
-        subject: 'Max Worker Threads',
-        value: 32767,
-      },
+      {key: 'max_worker_threads', subject: 'Max Worker Threads', value: 32767},
       {
         key: 'min_completion_port_threads',
         subject: 'Min Completion Port Threads',
         value: 1,
       },
-      {
-        key: 'min_worker_threads',
-        subject: 'Min Worker Threads',
-        value: 10,
-      },
-      {
-        key: 'extra_data',
-        subject: 'extra_data',
-        value: 'something',
-        meta: undefined,
-      },
-      {
-        key: 'unknown_key',
-        subject: 'unknown_key',
-        value: 123,
-        meta: undefined,
-      },
+      {key: 'min_worker_threads', subject: 'Min Worker Threads', value: 10},
+      {key: 'extra_data', subject: 'extra_data', value: 'something', meta: undefined},
+      {key: 'unknown_key', subject: 'unknown_key', value: 123, meta: undefined},
     ]);
   });
 
-  it('renders with meta annotations correctly', function () {
-    const event = EventFixture({
-      _meta: {contexts: {threadpool_info: MOCK_REDACTION}},
-    });
+  it('renders with meta annotations correctly', () => {
+    const event = EventFixture({_meta: {contexts: {threadpool_info: MOCK_REDACTION}}});
 
     render(
       <ContextCard
         event={event}
-        type={'threadpool_info'}
-        alias={'threadpool_info'}
+        type="threadpool_info"
+        alias="threadpool_info"
         value={{...MOCK_THREAD_POOL_INFO_CONTEXT, max_worker_threads: ''}}
       />
     );

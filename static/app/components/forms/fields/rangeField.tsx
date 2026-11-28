@@ -1,4 +1,4 @@
-import FormField from 'sentry/components/forms/formField';
+import {FormField} from 'sentry/components/forms/formField';
 import type {SliderProps} from 'sentry/components/slider';
 import {Slider} from 'sentry/components/slider';
 
@@ -6,7 +6,8 @@ import {Slider} from 'sentry/components/slider';
 import type {InputFieldProps} from './inputField';
 
 export interface RangeFieldProps
-  extends Omit<SliderProps, 'value' | 'defaultValue' | 'disabled' | 'error'>,
+  extends
+    Omit<SliderProps, 'value' | 'defaultValue' | 'disabled' | 'error'>,
     Omit<
       InputFieldProps,
       | 'disabled'
@@ -22,14 +23,14 @@ export interface RangeFieldProps
     > {
   disabled?: boolean | ((props: Omit<RangeFieldProps, 'formatMessageValue'>) => boolean);
   disabledReason?: React.ReactNode;
-  formatMessageValue?: false | Function;
+  formatMessageValue?: false | typeof defaultFormatMessageValue;
 }
 
 function defaultFormatMessageValue(value: number | '', {formatLabel}: RangeFieldProps) {
   return formatLabel?.(value) ?? value;
 }
 
-function RangeField({
+export function RangeField({
   formatMessageValue = defaultFormatMessageValue,
   disabled,
   ...otherProps
@@ -65,5 +66,3 @@ function RangeField({
     </FormField>
   );
 }
-
-export default RangeField;

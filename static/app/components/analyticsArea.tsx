@@ -1,6 +1,6 @@
-import {createContext, type ReactNode, useContext} from 'react';
+import {createContext, useContext, type ReactNode} from 'react';
 
-const AnalyticsAreaContext = createContext<string>('');
+const AnalyticsAreaContext = createContext('');
 
 /**
  * Returns a string identifying the UI area from which an analytics event is emitted.
@@ -40,7 +40,7 @@ export function useAnalyticsArea(): string {
  * </AnalyticsArea>
  * ```
  */
-export default function AnalyticsArea({
+export function AnalyticsArea({
   children,
   name,
   overrideParent = false,
@@ -52,7 +52,5 @@ export default function AnalyticsArea({
   const parentArea = useAnalyticsArea();
   const area = overrideParent || !parentArea ? name : `${parentArea}.${name}`;
 
-  return (
-    <AnalyticsAreaContext.Provider value={area}>{children}</AnalyticsAreaContext.Provider>
-  );
+  return <AnalyticsAreaContext value={area}>{children}</AnalyticsAreaContext>;
 }

@@ -14,15 +14,13 @@ from sentry.utils.samples import load_data
 
 
 class TeamKeyTransactionTestBase(APITestCase, SnubaTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
 
         self.login_as(user=self.user, superuser=False)
         self.org = self.create_organization(owner=self.user, name="foo")
         self.project = self.create_project(name="baz", organization=self.org)
         self.event_data = load_data("transaction")
-
-        self.features = ["organizations:performance-view"]
 
 
 class ClientCallable(Protocol):
@@ -32,11 +30,11 @@ class ClientCallable(Protocol):
 
 
 class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.url = reverse("sentry-api-0-organization-key-transactions", args=[self.org.slug])
 
-    def test_key_transaction_without_feature(self):
+    def test_key_transaction_with_multiple_projects(self) -> None:
         project = self.create_project(name="qux", organization=self.org)
         data = {
             "project": [self.project.id, project.id],
@@ -48,48 +46,45 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             self.client.post(self.url, data=data, format="json"),
             self.client.delete(self.url, data=data, format="json"),
         ):
-            assert response.status_code == 404, response.content
+            assert response.status_code == 400, response.content
 
-    def test_get_key_transaction_multiple_projects(self):
+    def test_get_key_transaction_multiple_projects(self) -> None:
         project = self.create_project(name="qux", organization=self.org)
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [self.project.id, project.id],
-                    "transaction": self.event_data["transaction"],
-                },
-                format="json",
-            )
+        response = self.client.get(
+            self.url,
+            data={
+                "project": [self.project.id, project.id],
+                "transaction": self.event_data["transaction"],
+            },
+            format="json",
+        )
         assert response.status_code == 400, response.content
         assert response.data == {"detail": "Only 1 project per Key Transaction"}
 
-    def test_get_key_transaction_no_transaction_name(self):
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                },
-                format="json",
-            )
+    def test_get_key_transaction_no_transaction_name(self) -> None:
+        response = self.client.get(
+            self.url,
+            data={
+                "project": [self.project.id],
+            },
+            format="json",
+        )
         assert response.status_code == 400, response.content
         assert response.data == {"detail": "A transaction name is required"}
 
-    def test_get_no_key_transaction(self):
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                },
-                format="json",
-            )
+    def test_get_no_key_transaction(self) -> None:
+        response = self.client.get(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+            },
+            format="json",
+        )
         assert response.status_code == 200, response.content
         assert response.data == []
 
-    def test_get_key_transaction_my_teams(self):
+    def test_get_key_transaction_my_teams(self) -> None:
         team1 = self.create_team(organization=self.org, name="Team A")
         team2 = self.create_team(organization=self.org, name="Team B")
         team3 = self.create_team(organization=self.org, name="Team C")
@@ -124,16 +119,15 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             ]
         )
 
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": "myteams",
-                },
-                format="json",
-            )
+        response = self.client.get(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": "myteams",
+            },
+            format="json",
+        )
 
         assert response.status_code == 200, response.content
         assert response.data == [
@@ -145,64 +139,61 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             },
         ]
 
-    def test_post_key_transaction_more_than_1_project(self):
+    def test_post_key_transaction_more_than_1_project(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
         project = self.create_project(name="bar", organization=self.org)
         project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id, project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id, project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {"detail": "Only 1 project per Key Transaction"}
 
-    def test_post_key_transaction_no_team(self):
+    def test_post_key_transaction_no_team(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {"team": ["This field is required."]}
 
-    def test_post_key_transaction_no_transaction_name(self):
+    def test_post_key_transaction_no_transaction_name(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {"transaction": ["This field is required."]}
 
-    def test_post_key_transaction_no_access_team(self):
+    def test_post_key_transaction_no_access_team(self) -> None:
         org = self.create_organization(
             owner=self.user,  # use other user as owner
             name="foo",
@@ -220,23 +211,70 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         other_team = self.create_team(organization=org, name="Team Bar")
         project.add_team(other_team)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                reverse("sentry-api-0-organization-key-transactions", args=[org.slug]),
-                data={
-                    "project": [project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [other_team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            reverse("sentry-api-0-organization-key-transactions", args=[org.slug]),
+            data={
+                "project": [project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [other_team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {
             "team": [f"You do not have permission to access {other_team.name}"]
         }
 
-    def test_post_key_transaction_no_access_project(self):
+    def test_post_key_transaction_other_org_team(self) -> None:
+        team = self.create_team(organization=self.org, name="Team Foo")
+        self.create_team_membership(team, user=self.user)
+        self.project.add_team(team)
+
+        other_org = self.create_organization(owner=self.create_user())
+        other_org_team = self.create_team(organization=other_org, name="Other Org Team")
+
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [other_org_team.id],
+            },
+            format="json",
+        )
+
+        assert response.status_code == 400, response.content
+        assert response.data == {"team": ["One or more teams do not exist."]}
+        assert not TeamKeyTransaction.objects.filter(
+            transaction=self.event_data["transaction"]
+        ).exists()
+
+    def test_post_key_transaction_mixed_org_teams(self) -> None:
+        team = self.create_team(organization=self.org, name="Team Foo")
+        self.create_team_membership(team, user=self.user)
+        self.project.add_team(team)
+
+        other_org = self.create_organization(owner=self.create_user())
+        other_org_team = self.create_team(organization=other_org, name="Other Org Team")
+
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id, other_org_team.id],
+            },
+            format="json",
+        )
+
+        assert response.status_code == 400, response.content
+        assert response.data == {"team": ["One or more teams do not exist."]}
+        assert not TeamKeyTransaction.objects.filter(
+            transaction=self.event_data["transaction"]
+        ).exists()
+
+    def test_post_key_transaction_no_access_project(self) -> None:
         team1 = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team1, user=self.user)
         self.project.add_team(team1)
@@ -244,21 +282,20 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         team2 = self.create_team(organization=self.org, name="Team Bar")
         self.create_team_membership(team2, user=self.user)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team2.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team2.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {"detail": "Team does not have access to project"}
 
-    def test_post_key_transactions_exceed_limit(self):
+    def test_post_key_transactions_exceed_limit(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
@@ -276,16 +313,15 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             ]
         )
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {
@@ -294,7 +330,7 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             ]
         }
 
-    def test_post_key_transaction_limit_is_per_team(self):
+    def test_post_key_transaction_limit_is_per_team(self) -> None:
         team1 = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team1, user=self.user)
         self.project.add_team(team1)
@@ -317,42 +353,40 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             ]
         )
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team1.id, team2.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team1.id, team2.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 201, response.content
         key_transactions = TeamKeyTransaction.objects.filter(project_team__team__in=[team1, team2])
         assert len(key_transactions) == 2 * MAX_TEAM_KEY_TRANSACTIONS
 
-    def test_post_key_transactions(self):
+    def test_post_key_transactions(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 201, response.content
         key_transactions = TeamKeyTransaction.objects.filter(project_team__team=team)
         assert len(key_transactions) == 1
 
-    def test_post_key_transactions_duplicate(self):
+    def test_post_key_transactions_duplicate(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
@@ -365,16 +399,15 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             transaction=self.event_data["transaction"],
         )
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 204, response.content
         key_transactions = TeamKeyTransaction.objects.filter(
@@ -382,7 +415,7 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         )
         assert len(key_transactions) == 1
 
-    def test_post_key_transaction_multiple_team(self):
+    def test_post_key_transaction_multiple_team(self) -> None:
         team1 = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team1, user=self.user)
         self.project.add_team(team1)
@@ -391,16 +424,15 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         self.create_team_membership(team2, user=self.user)
         self.project.add_team(team2)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team1.id, team2.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team1.id, team2.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 201, response.content
         key_transactions = TeamKeyTransaction.objects.filter(
@@ -411,7 +443,7 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         )
         assert len(key_transactions) == 2
 
-    def test_post_key_transaction_partially_existing_teams(self):
+    def test_post_key_transaction_partially_existing_teams(self) -> None:
         team1 = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team1, user=self.user)
         self.project.add_team(team1)
@@ -426,16 +458,15 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             transaction=self.event_data["transaction"],
         )
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team1.id, team2.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team1.id, team2.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 201, response.content
         key_transactions = TeamKeyTransaction.objects.filter(
@@ -446,34 +477,32 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         )
         assert len(key_transactions) == 2
 
-    def test_post_key_transaction_multiple_users(self):
+    def test_post_key_transaction_multiple_users(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 201, response.content
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         # already created by this user, so it's 204 this time
         assert response.status_code == 204, response.content
@@ -482,16 +511,15 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         self.create_member(user=user, organization=self.org, role="member")
         self.create_team_membership(team, user=user)
         self.login_as(user=user, superuser=False)
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         # already created by another user, so it's 204 this time
         assert response.status_code == 204, response.content
@@ -500,84 +528,108 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
         key_transactions = TeamKeyTransaction.objects.filter(project_team__team=team)
         assert len(key_transactions) == 1
 
-    def test_post_key_transaction_overly_long_transaction(self):
+    def test_post_key_transaction_overly_long_transaction(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.post(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": "a" * 500,
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": "a" * 500,
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {
             "transaction": ["Ensure this field has no more than 200 characters."]
         }
 
-    def test_delete_key_transaction_no_transaction_name(self):
+    def test_delete_key_transaction_no_transaction_name(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.delete(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.delete(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {"transaction": ["This field is required."]}
 
-    def test_delete_key_transaction_no_team(self):
+    def test_delete_key_transaction_no_team(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.delete(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                },
-                format="json",
-            )
+        response = self.client.delete(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {"team": ["This field is required."]}
 
-    def test_delete_key_transactions_no_exist(self):
+    def test_delete_key_transactions_no_exist(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
 
-        with self.feature(self.features):
-            response = self.client.delete(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.delete(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 204, response.content
         key_transactions = TeamKeyTransaction.objects.filter(project_team__team=team)
         assert len(key_transactions) == 0
 
-    def test_delete_key_transaction_no_access_team(self):
+    def test_delete_key_transaction_other_org_team(self) -> None:
+        team = self.create_team(organization=self.org, name="Team Foo")
+        self.create_team_membership(team, user=self.user)
+        self.project.add_team(team)
+
+        other_org = self.create_organization(owner=self.create_user())
+        other_org_team = self.create_team(organization=other_org, name="Other Org Team")
+        other_org_project = self.create_project(organization=other_org, teams=[other_org_team])
+        other_org_key_transaction = TeamKeyTransaction.objects.create(
+            organization=other_org,
+            project_team=ProjectTeam.objects.get(project=other_org_project, team=other_org_team),
+            transaction=self.event_data["transaction"],
+        )
+
+        response = self.client.delete(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [other_org_team.id],
+            },
+            format="json",
+        )
+
+        assert response.status_code == 400, response.content
+        assert response.data == {"team": ["One or more teams do not exist."]}
+        assert TeamKeyTransaction.objects.filter(id=other_org_key_transaction.id).exists()
+
+    def test_delete_key_transaction_no_access_team(self) -> None:
         org = self.create_organization(
             owner=self.user,  # use other user as owner
             name="foo",
@@ -601,23 +653,22 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             transaction=self.event_data["transaction"],
         )
 
-        with self.feature(self.features):
-            response = self.client.delete(
-                reverse("sentry-api-0-organization-key-transactions", args=[org.slug]),
-                data={
-                    "project": [project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [other_team.id],
-                },
-                format="json",
-            )
+        response = self.client.delete(
+            reverse("sentry-api-0-organization-key-transactions", args=[org.slug]),
+            data={
+                "project": [project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [other_team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 400, response.content
         assert response.data == {
             "team": [f"You do not have permission to access {other_team.name}"]
         }
 
-    def test_delete_key_transactions(self):
+    def test_delete_key_transactions(self) -> None:
         team = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team, user=self.user)
         self.project.add_team(team)
@@ -628,22 +679,21 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             transaction=self.event_data["transaction"],
         )
 
-        with self.feature(self.features):
-            response = self.client.delete(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team.id],
-                },
-                format="json",
-            )
+        response = self.client.delete(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 204, response.content
         key_transactions = TeamKeyTransaction.objects.filter(project_team__team=team)
         assert len(key_transactions) == 0
 
-    def test_delete_key_transaction_partially_existing_teams(self):
+    def test_delete_key_transaction_partially_existing_teams(self) -> None:
         team1 = self.create_team(organization=self.org, name="Team Foo")
         self.create_team_membership(team1, user=self.user)
         self.project.add_team(team1)
@@ -658,22 +708,21 @@ class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
             transaction=self.event_data["transaction"],
         )
 
-        with self.feature(self.features):
-            response = self.client.delete(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "transaction": self.event_data["transaction"],
-                    "team": [team1.id, team2.id],
-                },
-                format="json",
-            )
+        response = self.client.delete(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "transaction": self.event_data["transaction"],
+                "team": [team1.id, team2.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 204, response.content
 
 
 class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.url = reverse("sentry-api-0-organization-key-transactions-list", args=[self.org.slug])
 
@@ -713,7 +762,7 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
             ]
         )
 
-    def test_get_key_transaction_list_no_permissions(self):
+    def test_get_key_transaction_list_no_permissions(self) -> None:
         org = self.create_organization(
             owner=self.user,  # use other user as owner
             name="foo",
@@ -731,31 +780,31 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
         other_team = self.create_team(organization=org, name="Team Bar")
         project.add_team(other_team)
 
-        with self.feature(self.features):
-            response = self.client.get(
-                reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
-                data={
-                    "project": [self.project.id],
-                    "team": ["myteams", other_team.id],
-                },
-                format="json",
-            )
+        query_params: dict[str, Any] = {
+            "project": [self.project.id],
+            "team": ["myteams", other_team.id],
+        }
+        response = self.client.get(
+            reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
+            data=query_params,
+            format="json",
+        )
 
         assert response.status_code == 403, response.content
         assert response.data == {
             "detail": f"Error: You do not have permission to access {other_team.name}"
         }
 
-    def test_get_key_transaction_list_my_teams(self):
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "team": ["myteams"],
-                },
-                format="json",
-            )
+    def test_get_key_transaction_list_my_teams(self) -> None:
+        query_params: dict[str, Any] = {
+            "project": [self.project.id],
+            "team": ["myteams"],
+        }
+        response = self.client.get(
+            self.url,
+            data=query_params,
+            format="json",
+        )
 
         assert response.status_code == 200, response.content
         assert response.data == [
@@ -787,16 +836,15 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
             },
         ]
 
-    def test_get_key_transaction_list_other_teams(self):
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "team": [self.team4.id, self.team5.id],
-                },
-                format="json",
-            )
+    def test_get_key_transaction_list_other_teams(self) -> None:
+        response = self.client.get(
+            self.url,
+            data={
+                "project": [self.project.id],
+                "team": [self.team4.id, self.team5.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 200, response.content
         assert response.data == [
@@ -814,16 +862,16 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
             },
         ]
 
-    def test_get_key_transaction_list_mixed_my_and_other_teams(self):
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [self.project.id],
-                    "team": ["myteams", self.team4.id, self.team5.id],
-                },
-                format="json",
-            )
+    def test_get_key_transaction_list_mixed_my_and_other_teams(self) -> None:
+        query_params: dict[str, Any] = {
+            "project": [self.project.id],
+            "team": ["myteams", self.team4.id, self.team5.id],
+        }
+        response = self.client.get(
+            self.url,
+            data=query_params,
+            format="json",
+        )
 
         assert response.status_code == 200, response.content
         assert response.data == [
@@ -868,7 +916,7 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
         ]
 
     @override_pagination_limit(5)
-    def test_get_key_transaction_list_pagination(self):
+    def test_get_key_transaction_list_pagination(self) -> None:
         user = self.create_user()
         self.login_as(user=user)
         org = self.create_organization(owner=user, name="foo")
@@ -882,15 +930,14 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
             teams.append(team)
 
         # get the first page
-        with self.feature(self.features):
-            response = self.client.get(
-                reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
-                data={
-                    "project": [str(project.id)],
-                    "team": ["myteams"],
-                },
-                format="json",
-            )
+        response = self.client.get(
+            reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
+            data={
+                "project": [str(project.id)],
+                "team": ["myteams"],
+            },
+            format="json",
+        )
 
         assert response.status_code == 200, response.content
         assert len(response.data) == 5
@@ -902,17 +949,16 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
         assert links["next"]["results"] == "true"
 
         # get the second page
-        with self.feature(self.features):
-            assert links["next"]["cursor"] is not None
-            response = self.client.get(
-                reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
-                data={
-                    "project": [str(project.id)],
-                    "team": ["myteams"],
-                    "cursor": links["next"]["cursor"],
-                },
-                format="json",
-            )
+        assert links["next"]["cursor"] is not None
+        response = self.client.get(
+            reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
+            data={
+                "project": [str(project.id)],
+                "team": ["myteams"],
+                "cursor": links["next"]["cursor"],
+            },
+            format="json",
+        )
 
         assert response.status_code == 200, response.content
         assert len(response.data) == 3
@@ -923,7 +969,7 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
         assert links["previous"]["results"] == "true"
         assert links["next"]["results"] == "false"
 
-    def test_get_key_transaction_list_partial_project(self):
+    def test_get_key_transaction_list_partial_project(self) -> None:
         another_project = self.create_project(organization=self.org)
         another_project.add_team(self.team2)
 
@@ -933,15 +979,14 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
             transaction="another-transaction",
         )
 
-        with self.feature(self.features):
-            response = self.client.get(
-                self.url,
-                data={
-                    "project": [another_project.id],
-                    "team": [self.team2.id],
-                },
-                format="json",
-            )
+        response = self.client.get(
+            self.url,
+            data={
+                "project": [another_project.id],
+                "team": [self.team2.id],
+            },
+            format="json",
+        )
 
         assert response.status_code == 200, response.content
         assert response.data == [

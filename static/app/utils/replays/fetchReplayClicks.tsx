@@ -10,36 +10,27 @@ type Props = {
   replayId: string;
 };
 
-type NodeMarker = {
-  node_id: number;
-  timestamp: string;
-};
+type NodeMarker = {node_id: number; timestamp: string};
 
-async function fetchReplayClicks({api, orgSlug, projectSlug, query, replayId}: Props) {
+export async function fetchReplayClicks({
+  api,
+  orgSlug,
+  projectSlug,
+  query,
+  replayId,
+}: Props) {
   const path = `/projects/${orgSlug}/${projectSlug}/replays/${replayId}/clicks/`;
   try {
     const [{data}, _textStatus, resp] = await api.requestPromise(path, {
       includeAllArgs: true,
-      query: {
-        query,
-      },
+      query: {query},
     });
 
     const pageLinks = resp?.getResponseHeader('Link') ?? '';
 
-    return {
-      fetchError: undefined,
-      pageLinks,
-      clicks: data as NodeMarker[],
-    };
+    return {fetchError: undefined, pageLinks, clicks: data as NodeMarker[]};
   } catch (error) {
     Sentry.captureException(error);
-    return {
-      fetchError: error,
-      pageLinks: null,
-      clicks: [],
-    };
+    return {fetchError: error, pageLinks: null, clicks: []};
   }
 }
-
-export default fetchReplayClicks;

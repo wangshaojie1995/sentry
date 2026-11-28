@@ -1,18 +1,18 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo} from 'react';
 import * as Sentry from '@sentry/react';
+import {useQuery} from '@tanstack/react-query';
 import type {Location} from 'history';
 
-import {ALL_ACCESS_PROJECTS} from 'sentry/constants/pageFilters';
-import {type Group, IssueCategory} from 'sentry/types/group';
+import {ALL_ACCESS_PROJECTS} from 'sentry/components/pageFilters/constants';
+import {DEFAULT_REPLAY_LIST_SORT} from 'sentry/components/replays/table/useReplayTableSort';
+import {IssueCategory, type Group} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
-import EventView from 'sentry/utils/discover/eventView';
-import {decodeScalar} from 'sentry/utils/queryString';
-import {DEFAULT_SORT} from 'sentry/utils/replays/fetchReplayList';
-import useApi from 'sentry/utils/useApi';
-import useCleanQueryParamsOnRouteLeave from 'sentry/utils/useCleanQueryParamsOnRouteLeave';
-import {REPLAY_LIST_FIELDS} from 'sentry/views/replays/types';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {useCleanQueryParamsOnRouteLeave} from 'sentry/utils/useCleanQueryParamsOnRouteLeave';
+import {REPLAY_LIST_FIELDS} from 'sentry/views/explore/replays/types';
 
-export default function useReplaysFromIssue({
+export function useReplaysFromIssue({
   group,
   location,
   organization,
@@ -21,40 +21,37 @@ export default function useReplaysFromIssue({
   location: Location;
   organization: Organization;
 }) {
-  const api = useApi();
-
-  const [replayIds, setReplayIds] = useState<string[]>();
-
-  const [fetchError, setFetchError] = useState();
-
-  // use Discover for errors and Issue Platform for everything else
   const dataSource =
-    group.issueCategory === IssueCategory.ERROR ? 'discover' : 'search_issues';
+    group.issueCategory === IssueCategory.ERROR ? 'errors' : 'search_issues';
 
-  const fetchReplayIds = useCallback(async () => {
-    try {
-      const response = await api.requestPromise(
-        `/organizations/${organization.slug}/replay-count/`,
-        {
-          query: {
-            returnIds: true,
-            query: `issue.id:[${group.id}]`,
-            data_source: dataSource,
-            statsPeriod: '90d',
-            environment: location.query.environment,
-            project: ALL_ACCESS_PROJECTS,
-          },
-        }
-      );
-      setReplayIds(response[group.id] || []);
-    } catch (error) {
+  const {data, error, isFetching, refetch} = useQuery({
+    ...apiOptions.as<Record<string, string[]>>()(
+      '/organizations/$organizationIdOrSlug/replay-count/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: {
+          returnIds: true,
+          query: `issue.id:[${group.id}]`,
+          data_source: dataSource,
+          statsPeriod: '90d',
+          environment: location.query.environment,
+          project: ALL_ACCESS_PROJECTS,
+        },
+        staleTime: 0,
+      }
+    ),
+    retry: false,
+  });
+  const replayIds = data?.[group.id];
+
+  useEffect(() => {
+    if (error) {
       Sentry.captureException(error);
-      setFetchError(error);
     }
-  }, [api, organization.slug, group.id, dataSource, location.query.environment]);
+  }, [error]);
 
   const eventView = useMemo(() => {
-    if (!replayIds || !replayIds.length) {
+    if (!replayIds?.length) {
       return null;
     }
     return EventView.fromSavedQuery({
@@ -62,25 +59,22 @@ export default function useReplaysFromIssue({
       name: '',
       version: 2,
       fields: REPLAY_LIST_FIELDS,
-      query: replayIds.length ? `id:[${String(replayIds)}]` : `id:1`,
+      query: `id:[${String(replayIds)}]`,
       range: '90d',
       projects: [],
-      orderby: decodeScalar(location.query.sort, DEFAULT_SORT),
+      orderby: DEFAULT_REPLAY_LIST_SORT,
     });
-  }, [location.query.sort, replayIds]);
+  }, [replayIds]);
 
   useCleanQueryParamsOnRouteLeave({
     fieldsToClean: ['cursor'],
     shouldClean: newLocation => newLocation.pathname.includes(`/issues/${group.id}/`),
   });
-  useEffect(() => {
-    fetchReplayIds();
-  }, [fetchReplayIds]);
-
   return {
     eventView,
-    fetchError,
-    isFetching: replayIds === undefined,
+    fetchError: error ?? undefined,
+    isFetching,
     pageLinks: null,
+    refetch,
   };
 }

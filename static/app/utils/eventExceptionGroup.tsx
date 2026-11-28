@@ -1,10 +1,8 @@
 import type {EntryException, ExceptionValue} from 'sentry/types/event';
-import {defined} from 'sentry/utils';
 
-type ExceptionGroupTreeItem = {
-  children: ExceptionGroupTreeItem[];
-  value: ExceptionValue;
-};
+import {defined} from './defined';
+
+type ExceptionGroupTreeItem = {children: ExceptionGroupTreeItem[]; value: ExceptionValue};
 
 function buildExceptionGroupTreeRecursive(
   values: ExceptionValue[],
@@ -40,7 +38,7 @@ export function buildExceptionGroupTree(entry: EntryException) {
   return buildExceptionGroupTreeRecursive(values, undefined);
 }
 
-function getTreeHeightRecursive(tree: ExceptionGroupTreeItem[], maxHeight: number = 0) {
+function getTreeHeightRecursive(tree: ExceptionGroupTreeItem[], maxHeight = 0) {
   if (!tree.length) {
     return maxHeight;
   }
@@ -57,7 +55,7 @@ function getTreeHeightRecursive(tree: ExceptionGroupTreeItem[], maxHeight: numbe
 
 function getTreeWidthRecursive(
   tree: ExceptionGroupTreeItem[],
-  depth: number = 0,
+  depth = 0,
   widthByDepth: number[] = []
 ) {
   if (!tree.length) {

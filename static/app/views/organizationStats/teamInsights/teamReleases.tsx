@@ -1,28 +1,30 @@
-import {Fragment} from 'react';
-import {css, useTheme} from '@emotion/react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconArrow} from '@sentry/icons/arrow';
+import {useQuery} from '@tanstack/react-query';
 import round from 'lodash/round';
 import moment from 'moment-timezone';
 
-import {LinkButton} from 'sentry/components/button';
+import {LinkButton} from '@sentry/scraps/button';
+import {EmptyState} from '@sentry/scraps/emptyState';
+import {Link} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
+
 import {BarChart} from 'sentry/components/charts/barChart';
-import MarkLine from 'sentry/components/charts/components/markLine';
+import {markLine} from 'sentry/components/charts/components/markLine';
 import type {DateTimeObject} from 'sentry/components/charts/utils';
-import Link from 'sentry/components/links/link';
-import LoadingError from 'sentry/components/loadingError';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import {PanelTable} from 'sentry/components/panels/panelTable';
-import Placeholder from 'sentry/components/placeholder';
-import {IconArrow} from 'sentry/icons';
+import {LoadingError} from 'sentry/components/loadingError';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {Placeholder} from 'sentry/components/placeholder';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import toArray from 'sentry/utils/array/toArray';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import type {ColorOrAlias} from 'sentry/utils/theme';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {toArray} from 'sentry/utils/array/toArray';
+import {makeReleasesPathname} from 'sentry/views/explore/releases/utils/pathnames';
 
-import {ProjectBadge, ProjectBadgeContainer} from './styles';
+import {ProjectBadge, ProjectBadgeContainer, TeamInsightsTable} from './styles';
 import {barAxisLabel, groupByTrend, sortSeriesByDay} from './utils';
 
 interface TeamReleasesProps extends DateTimeObject {
@@ -37,7 +39,7 @@ export type ProjectReleaseCount = {
   release_counts: Record<string, number>;
 };
 
-function TeamReleases({
+export function TeamReleases({
   organization,
   projects,
   teamSlug,
@@ -54,16 +56,15 @@ function TeamReleases({
     isPending: isPeriodReleasesLoading,
     isError: isPeriodReleasesError,
     refetch: refetchPeriodReleases,
-  } = useApiQuery<ProjectReleaseCount>(
-    [
-      `/teams/${organization.slug}/${teamSlug}/release-count/`,
+  } = useQuery(
+    apiOptions.as<ProjectReleaseCount>()(
+      '/teams/$organizationIdOrSlug/$teamIdOrSlug/release-count/',
       {
-        query: {
-          ...normalizeDateTimeParams(datetime),
-        },
-      },
-    ],
-    {staleTime: 5000}
+        path: {organizationIdOrSlug: organization.slug, teamIdOrSlug: teamSlug},
+        query: {...normalizeDateTimeParams(datetime)},
+        staleTime: 5000,
+      }
+    )
   );
 
   const {
@@ -71,16 +72,15 @@ function TeamReleases({
     isPending: isWeekReleasesLoading,
     isError: isWeekReleasesError,
     refetch: refetchWeekReleases,
-  } = useApiQuery<ProjectReleaseCount>(
-    [
-      `/teams/${organization.slug}/${teamSlug}/release-count/`,
+  } = useQuery(
+    apiOptions.as<ProjectReleaseCount>()(
+      '/teams/$organizationIdOrSlug/$teamIdOrSlug/release-count/',
       {
-        query: {
-          statsPeriod: '7d',
-        },
-      },
-    ],
-    {staleTime: 5000}
+        path: {organizationIdOrSlug: organization.slug, teamIdOrSlug: teamSlug},
+        query: {statsPeriod: '7d'},
+        staleTime: 5000,
+      }
+    )
   );
 
   const isLoading = isPeriodReleasesLoading || isWeekReleasesLoading;
@@ -152,10 +152,10 @@ function TeamReleases({
     }
 
     return (
-      <SubText color={trend >= 0 ? 'successText' : 'errorText'}>
+      <Text variant={trend >= 0 ? 'success' : 'danger'}>
         {`${round(Math.abs(trend), 3)}`}
         <PaddedIconArrow direction={trend >= 0 ? 'up' : 'down'} size="xs" />
-      </SubText>
+      </Text>
     );
   }
 
@@ -166,10 +166,7 @@ function TeamReleases({
   const groupedProjects = groupByTrend(sortedProjects);
 
   const data = Object.entries(periodReleases?.release_counts ?? {}).map(
-    ([bucket, count]) => ({
-      value: Math.ceil(count),
-      name: new Date(bucket).getTime(),
-    })
+    ([bucket, count]) => ({value: Math.ceil(count), name: new Date(bucket).getTime()})
   );
   const seriesData = sortSeriesByDay(data);
 
@@ -196,13 +193,11 @@ function TeamReleases({
               seriesName: t('This Period'),
               silent: true,
               data: seriesData,
-              markLine: MarkLine({
+              markLine: markLine({
                 silent: true,
-                lineStyle: {color: theme.gray200, type: 'dashed', width: 1},
+                lineStyle: {color: theme.colors.gray200, type: 'dashed', width: 1},
                 data: [{yAxis: totalPeriodAverage}],
-                label: {
-                  show: false,
-                },
+                label: {show: false},
               }),
               barCategoryGap: '5%',
             },
@@ -233,102 +228,89 @@ function TeamReleases({
           }}
         />
       </ChartWrapper>
-      <StyledPanelTable
-        isEmpty={projects.length === 0}
-        emptyMessage={t('No releases were setup for this team’s projects')}
-        emptyAction={
-          <LinkButton
-            size="sm"
-            external
-            href="https://docs.sentry.io/product/releases/setup/"
-          >
-            {t('Learn More')}
-          </LinkButton>
+      <StyledSimpleTable
+        header={
+          <SimpleTable.HeaderRow>
+            <SimpleTable.HeaderCell>{t('Releases Per Project')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>
+              <RightAligned>{tct('Last [period] Average', {period})}</RightAligned>
+            </SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>
+              <RightAligned>{t('Last 7 Days')}</RightAligned>
+            </SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>
+              <RightAligned>{t('Difference')}</RightAligned>
+            </SimpleTable.HeaderCell>
+          </SimpleTable.HeaderRow>
         }
-        headers={[
-          t('Releases Per Project'),
-          <RightAligned key="last">
-            {tct('Last [period] Average', {period})}
-          </RightAligned>,
-          <RightAligned key="curr">{t('Last 7 Days')}</RightAligned>,
-          <RightAligned key="diff">{t('Difference')}</RightAligned>,
-        ]}
       >
-        {groupedProjects.map(({project}) => (
-          <Fragment key={project.id}>
-            <ProjectBadgeContainer>
-              <ProjectBadge
-                avatarSize={18}
-                project={project}
-                to={{
-                  pathname: `/organizations/${organization.slug}/releases/`,
-                  query: {project: project.id},
-                }}
-              />
-            </ProjectBadgeContainer>
-
-            <ScoreWrapper>{renderReleaseCount(project.id, 'period')}</ScoreWrapper>
-            <ScoreWrapper>
-              <Link
-                to={{
-                  pathname: `/organizations/${organization.slug}/releases/`,
-                  query: {project: project.id, statsPeriod: '7d'},
-                }}
-              >
-                {renderReleaseCount(project.id, 'week')}
-              </Link>
-            </ScoreWrapper>
-            <ScoreWrapper>{renderTrend(project.id)}</ScoreWrapper>
-          </Fragment>
-        ))}
-      </StyledPanelTable>
+        {projects.length === 0 ? (
+          <SimpleTable.Empty>
+            <EmptyState
+              title={t('No releases were setup for this team’s projects')}
+              action={
+                <LinkButton
+                  size="sm"
+                  external
+                  href="https://docs.sentry.io/product/releases/setup/"
+                >
+                  {t('Learn More')}
+                </LinkButton>
+              }
+            />
+          </SimpleTable.Empty>
+        ) : (
+          groupedProjects.map(({project}) => (
+            <SimpleTable.Row key={project.id}>
+              <SimpleTable.RowCell>
+                <ProjectBadgeContainer>
+                  <ProjectBadge
+                    avatarSize={18}
+                    project={project}
+                    to={{
+                      pathname: makeReleasesPathname({organization, path: '/'}),
+                      query: {project: project.id},
+                    }}
+                  />
+                </ProjectBadgeContainer>
+              </SimpleTable.RowCell>
+              <SimpleTable.RowCell justify="end">
+                {renderReleaseCount(project.id, 'period')}
+              </SimpleTable.RowCell>
+              <SimpleTable.RowCell justify="end">
+                <Link
+                  to={{
+                    pathname: makeReleasesPathname({organization, path: '/'}),
+                    query: {project: project.id, statsPeriod: '7d'},
+                  }}
+                >
+                  {renderReleaseCount(project.id, 'week')}
+                </Link>
+              </SimpleTable.RowCell>
+              <SimpleTable.RowCell justify="end">
+                {renderTrend(project.id)}
+              </SimpleTable.RowCell>
+            </SimpleTable.Row>
+          ))
+        )}
+      </StyledSimpleTable>
     </div>
   );
 }
 
-export default TeamReleases;
-
 const ChartWrapper = styled('div')`
-  padding: ${space(2)} ${space(2)} 0 ${space(2)};
-  border-bottom: 1px solid ${p => p.theme.border};
+  padding: ${p => p.theme.space.xl} ${p => p.theme.space.xl} 0 ${p => p.theme.space.xl};
+  border-bottom: 1px solid ${p => p.theme.tokens.border.primary};
 `;
 
-const StyledPanelTable = styled(PanelTable)<{isEmpty: boolean}>`
+const StyledSimpleTable = styled(TeamInsightsTable)`
   grid-template-columns: 1fr 0.2fr 0.2fr 0.2fr;
-  white-space: nowrap;
-  margin-bottom: 0;
-  border: 0;
-  font-size: ${p => p.theme.fontSizeMedium};
-  box-shadow: unset;
-
-  & > div {
-    padding: ${space(1)} ${space(2)};
-  }
-
-  ${p =>
-    p.isEmpty &&
-    css`
-      & > div:last-child {
-        padding: 48px ${space(2)};
-      }
-    `}
 `;
 
 const RightAligned = styled('span')`
   text-align: right;
 `;
 
-const ScoreWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  text-align: right;
-`;
-
 const PaddedIconArrow = styled(IconArrow)`
-  margin: 0 ${space(0.5)};
-`;
-
-const SubText = styled('div')<{color: ColorOrAlias}>`
-  color: ${p => p.theme[p.color]};
+  margin: 0 ${p => p.theme.space.xs};
 `;

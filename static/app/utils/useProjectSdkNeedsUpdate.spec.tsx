@@ -1,28 +1,14 @@
-import type {ReactNode} from 'react';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {makeTestQueryClient} from 'sentry-test/queryClient';
-import {renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
+import {renderHookWithProviders, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import {QueryClientProvider} from 'sentry/utils/queryClient';
-import useProjectSdkNeedsUpdate from 'sentry/utils/useProjectSdkNeedsUpdate';
+import {useProjectSdkNeedsUpdate} from './useProjectSdkNeedsUpdate';
 
 const MOCK_ORG = OrganizationFixture();
 const MOCK_PROJECT = ProjectFixture();
 
-function wrapper({children}: {children?: ReactNode}) {
-  return (
-    <QueryClientProvider client={makeTestQueryClient()}>{children}</QueryClientProvider>
-  );
-}
-
-function mockCurrentVersion(
-  mockUpdates: Array<{
-    projectId: string;
-    sdkVersion: string;
-  }>
-) {
+function mockCurrentVersion(mockUpdates: Array<{projectId: string; sdkVersion: string}>) {
   MockApiClient.addMockResponse({
     url: `/organizations/${MOCK_ORG.slug}/sdk-updates/`,
     method: 'GET',
@@ -36,113 +22,67 @@ function mockCurrentVersion(
 }
 describe('useProjectSdkNeedsUpdate', () => {
   it('should not need an update if the sdk version is above the min version', async () => {
-    mockCurrentVersion([
-      {
-        projectId: MOCK_PROJECT.id,
-        sdkVersion: '3.0.0',
-      },
-    ]);
+    mockCurrentVersion([{projectId: MOCK_PROJECT.id, sdkVersion: '3.0.0'}]);
 
-    const {result} = renderHook(useProjectSdkNeedsUpdate, {
-      wrapper,
-      initialProps: {
-        minVersion: '1.0.0',
-        organization: MOCK_ORG,
-        projectId: [MOCK_PROJECT.id],
-      },
+    const {result} = renderHookWithProviders(useProjectSdkNeedsUpdate, {
+      organization: MOCK_ORG,
+      initialProps: {minVersion: '1.0.0', projectId: [MOCK_PROJECT.id]},
     });
 
-    await waitFor(() => {
-      expect(result.current.isError).toBeFalsy();
-    });
     await waitFor(() => {
       expect(result.current.isFetching).toBeFalsy();
     });
+    expect(result.current.isError).toBeFalsy();
     expect(result.current.needsUpdate).toBeFalsy();
   });
 
   it('should be updated it the sdk version is too low', async () => {
-    mockCurrentVersion([
-      {
-        projectId: MOCK_PROJECT.id,
-        sdkVersion: '3.0.0',
-      },
-    ]);
+    mockCurrentVersion([{projectId: MOCK_PROJECT.id, sdkVersion: '3.0.0'}]);
 
-    const {result} = renderHook(useProjectSdkNeedsUpdate, {
-      wrapper,
-      initialProps: {
-        minVersion: '8.0.0',
-        organization: MOCK_ORG,
-        projectId: [MOCK_PROJECT.id],
-      },
-    });
-    await waitFor(() => {
-      expect(result.current.isError).toBeFalsy();
+    const {result} = renderHookWithProviders(useProjectSdkNeedsUpdate, {
+      organization: MOCK_ORG,
+      initialProps: {minVersion: '8.0.0', projectId: [MOCK_PROJECT.id]},
     });
     await waitFor(() => {
       expect(result.current.isFetching).toBeFalsy();
     });
+    expect(result.current.isError).toBeFalsy();
     expect(result.current.needsUpdate).toBeTruthy();
   });
 
-  it('should return needsUpdate if multiple projects', async () => {
+  it('should return needsUpdate if all projects are below minSdk', async () => {
     mockCurrentVersion([
-      {
-        projectId: '1',
-        sdkVersion: '3.0.0',
-      },
-      {
-        projectId: '2',
-        sdkVersion: '3.0.0',
-      },
+      {projectId: '1', sdkVersion: '3.0.0'},
+      {projectId: '2', sdkVersion: '3.0.0'},
     ]);
 
-    const {result} = renderHook(useProjectSdkNeedsUpdate, {
-      wrapper,
-      initialProps: {
-        minVersion: '8.0.0',
-        organization: MOCK_ORG,
-        projectId: ['1', '2'],
-      },
+    const {result} = renderHookWithProviders(useProjectSdkNeedsUpdate, {
+      organization: MOCK_ORG,
+      initialProps: {minVersion: '8.0.0', projectId: ['1', '2']},
     });
 
-    await waitFor(() => {
-      expect(result.current.isError).toBeFalsy();
-    });
     await waitFor(() => {
       expect(result.current.isFetching).toBeFalsy();
     });
+    expect(result.current.isError).toBeFalsy();
     expect(result.current.needsUpdate).toBeTruthy();
   });
 
   it('should not return needsUpdate if some projects meet minSdk', async () => {
     mockCurrentVersion([
-      {
-        projectId: '1',
-        sdkVersion: '8.0.0',
-      },
-      {
-        projectId: '2',
-        sdkVersion: '3.0.0',
-      },
+      {projectId: '1', sdkVersion: '8.0.0'},
+      {projectId: '2', sdkVersion: '3.0.0'},
     ]);
 
-    const {result} = renderHook(useProjectSdkNeedsUpdate, {
-      wrapper,
-      initialProps: {
-        minVersion: '8.0.0',
-        organization: MOCK_ORG,
-        projectId: ['1', '2'],
-      },
+    const {result} = renderHookWithProviders(useProjectSdkNeedsUpdate, {
+      organization: MOCK_ORG,
+      initialProps: {minVersion: '8.0.0', projectId: ['1', '2']},
     });
 
-    await waitFor(() => {
-      expect(result.current.isError).toBeFalsy();
-    });
     await waitFor(() => {
       expect(result.current.isFetching).toBeFalsy();
     });
+    expect(result.current.isError).toBeFalsy();
     expect(result.current.needsUpdate).toBeFalsy();
   });
 });

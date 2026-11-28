@@ -1,20 +1,17 @@
-import debounce from 'lodash/debounce';
+import {TeamAvatar} from '@sentry/scraps/avatar';
 
-import IdBadge from 'sentry/components/idBadge';
-import {DEFAULT_DEBOUNCE_DURATION} from 'sentry/constants';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import recreateRoute from 'sentry/utils/recreateRoute';
+import {t} from 'sentry/locale';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {replaceRouterParams} from 'sentry/utils/replaceRouterParams';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
 import {useNavigate} from 'sentry/utils/useNavigate';
 import {useParams} from 'sentry/utils/useParams';
 import {useTeams} from 'sentry/utils/useTeams';
 
-import BreadcrumbDropdown from './breadcrumbDropdown';
-import MenuItem from './menuItem';
-import {CrumbLink} from '.';
+import {SettingsBreadcrumbSelector} from './settingsBreadcrumbSelector';
+import type {SettingsBreadcrumbSelectorProps} from './types';
 
-type Props = RouteComponentProps<{teamId: string}, {}>;
-
-function TeamCrumb({routes, route, ...props}: Props) {
+export function TeamCrumb({to, switchTo, children}: SettingsBreadcrumbSelectorProps) {
   const navigate = useNavigate();
   const {teams, onSearch, fetching} = useTeams();
   const params = useParams();
@@ -22,47 +19,36 @@ function TeamCrumb({routes, route, ...props}: Props) {
   const team = teams.find(({slug}) => slug === params.teamId);
   const hasMenu = teams.length > 1;
 
-  const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    onSearch(e.target.value);
-  };
-  const debouncedHandleSearch = debounce(handleSearchChange, DEFAULT_DEBOUNCE_DURATION);
-
-  if (!team) {
-    return null;
-  }
-  const teamUrl = `/settings/${params.orgId}/teams/${team.slug}/`;
+  const teamSlug = team?.slug ?? params.teamId;
 
   return (
-    <BreadcrumbDropdown
-      name={
-        <CrumbLink to={teamUrl}>
-          <IdBadge avatarSize={18} team={team} />
-        </CrumbLink>
-      }
-      onSelect={item => {
+    <SettingsBreadcrumbSelector
+      label={`#${teamSlug}`}
+      leadingGraphic={team && <TeamAvatar team={team} size={16} />}
+      to={replaceRouterParams(to, params)}
+      onCrumbSelect={selectedTeamSlug => {
         navigate(
-          recreateRoute('', {
-            routes,
-            params: {...params, teamId: item.value},
-          })
+          normalizeUrl(
+            replaceRouterParams(switchTo, {...params, teamId: selectedTeamSlug})
+          )
         );
       }}
+      onOpenChange={open => {
+        if (open) {
+          trackAnalytics('breadcrumbs.menu.opened', {organization: null});
+        }
+      }}
       hasMenu={hasMenu}
-      route={route}
-      items={teams.map((teamItem, index) => ({
-        index,
+      value={teamSlug}
+      search={{placeholder: t('Search Teams'), onChange: onSearch}}
+      options={teams.map(teamItem => ({
         value: teamItem.slug,
-        label: (
-          <MenuItem>
-            <IdBadge team={teamItem} />
-          </MenuItem>
-        ),
+        leadingItems: <TeamAvatar team={teamItem} size={16} />,
+        label: `#${teamItem.slug}`,
       }))}
-      onChange={debouncedHandleSearch}
-      busyItemsStillVisible={fetching}
-      {...props}
-    />
+      loading={fetching}
+    >
+      {children}
+    </SettingsBreadcrumbSelector>
   );
 }
-
-export default TeamCrumb;

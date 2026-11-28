@@ -1,19 +1,12 @@
-import type {Organization} from 'sentry/types/organization';
+import moment from 'moment-timezone';
 
-import type {TraceResult} from '../../hooks/useTraces';
-import type {SpanResult} from '../../hooks/useTraceSpans';
+import type {PageFilters} from 'sentry/types/core';
+import type {Organization} from 'sentry/types/organization';
+import {Mode} from 'sentry/views/explore/queryParams/mode';
+import {getExploreUrl, type GetExploreUrlArgs} from 'sentry/views/explore/utils';
 
 import type {Field} from './data';
-
-export function normalizeTraces(traces: TraceResult[] | undefined) {
-  if (!traces) {
-    return traces;
-  }
-  return traces.sort(
-    // Only sort name == null to the end, the rest leave in the original order.
-    (t1, t2) => (t1.name ? '0' : '1').localeCompare(t2.name ? '0' : '1')
-  );
-}
+import type {SpanResult} from './types';
 
 export function getStylingSliceName(
   sliceName: string | null,
@@ -27,27 +20,8 @@ export function getStylingSliceName(
   return sliceName;
 }
 
-export function areQueriesEmpty(queries: string[]): boolean {
-  if (queries.length > 1) {
-    return false;
-  }
-  if (queries.length === 0) {
-    return true;
-  }
-
-  if (queries.length === 1) {
-    return queries[0]!.length === 0;
-  }
-
-  return false;
-}
-
 export function getSecondaryNameFromSpan(span: SpanResult<Field>) {
   return span['sdk.name'];
-}
-
-export function generateTracesRoute({orgSlug}: {orgSlug: Organization['slug']}): string {
-  return `/organizations/${orgSlug}/traces/`;
 }
 
 export function getShortenedSdkName(sdkName: string | null) {
@@ -59,4 +33,42 @@ export function getShortenedSdkName(sdkName: string | null) {
     return sdkName;
   }
   return sdkNameParts[sdkNameParts.length - 1];
+}
+
+export function isPartialSpanOrTraceData(timestamp: string | number) {
+  const now = moment();
+  const timestampDate = moment(timestamp);
+  return now.diff(timestampDate, 'days') > 30;
+}
+
+interface GetSimilarEventsUrlArgs {
+  organization: Organization;
+  projectIds: number[];
+  queryString: string;
+  selection: PageFilters;
+  caseInsensitive?: GetExploreUrlArgs['caseInsensitive'];
+  table?: GetExploreUrlArgs['table'];
+}
+
+export function getSimilarEventsUrl({
+  queryString,
+  table,
+  organization,
+  projectIds,
+  selection,
+  caseInsensitive,
+}: GetSimilarEventsUrlArgs) {
+  return getExploreUrl({
+    organization,
+    mode: Mode.SAMPLES,
+    query: queryString,
+    caseInsensitive,
+    table,
+    selection: {
+      ...selection,
+      projects: projectIds,
+      datetime: {start: null, end: null, utc: null, period: '24h'},
+    },
+    referrer: 'partial-trace',
+  });
 }

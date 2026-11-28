@@ -1,7 +1,6 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {TeamFixture} from 'sentry-fixture/team';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {
   render,
   renderGlobalModal,
@@ -10,34 +9,32 @@ import {
   waitFor,
 } from 'sentry-test/reactTestingLibrary';
 
-import TeamStore from 'sentry/stores/teamStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 import TeamSettings from 'sentry/views/settings/organizationTeams/teamSettings';
 
-describe('TeamSettings', function () {
-  const {router, routerProps} = initializeOrg();
-
-  beforeEach(function () {
+describe('TeamSettings', () => {
+  beforeEach(() => {
     TeamStore.reset();
     MockApiClient.clearMockResponses();
-    jest.spyOn(window.location, 'assign');
   });
 
-  afterEach(function () {
-    jest.mocked(window.location.assign).mockRestore();
-  });
-
-  it('can change slug', async function () {
+  it('can change slug', async () => {
+    const organization = OrganizationFixture();
     const team = TeamFixture();
     const putMock = MockApiClient.addMockResponse({
       url: `/teams/org-slug/${team.slug}/`,
       method: 'PUT',
-      body: {
-        slug: 'new-slug',
-      },
+      body: {slug: 'new-slug'},
     });
 
-    render(<TeamSettings {...routerProps} team={team} params={{teamId: team.slug}} />, {
-      router,
+    const {router} = render(<TeamSettings />, {
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/teams/${team.slug}/settings/`,
+        },
+        route: '/settings/:orgId/teams/:teamId/settings/',
+      },
+      outletContext: {team},
     });
 
     const input = screen.getByRole('textbox', {name: 'Team Slug'});
@@ -49,72 +46,106 @@ describe('TeamSettings', function () {
 
     expect(putMock).toHaveBeenCalledWith(
       `/teams/org-slug/${team.slug}/`,
-      expect.objectContaining({
-        data: {
-          slug: 'new-slug',
-        },
-      })
+      expect.objectContaining({data: {slug: 'new-slug'}})
     );
 
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith({
-        pathname: '/settings/org-slug/teams/new-slug/settings/',
-      })
+      expect(router.location).toEqual(
+        expect.objectContaining({pathname: '/settings/org-slug/teams/new-slug/settings/'})
+      )
     );
   });
 
-  it('needs team:admin in order to see an enabled Remove Team button', function () {
+  it('needs team:admin in order to see an enabled Remove Team button', () => {
     const team = TeamFixture();
     const organization = OrganizationFixture({access: []});
 
-    render(<TeamSettings {...routerProps} team={team} params={{teamId: team.slug}} />, {
+    render(<TeamSettings />, {
       organization,
-      router,
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/teams/${team.slug}/settings/`,
+        },
+        route: '/settings/:orgId/teams/:teamId/settings/',
+      },
+      outletContext: {team},
     });
 
     expect(screen.getByTestId('button-remove-team')).toBeDisabled();
   });
 
-  it('can remove team', async function () {
+  it('can remove team', async () => {
     const team = TeamFixture({hasAccess: true});
+    const organization = OrganizationFixture();
     const deleteMock = MockApiClient.addMockResponse({
       url: `/teams/org-slug/${team.slug}/`,
       method: 'DELETE',
     });
     TeamStore.loadInitialData([team]);
 
-    render(<TeamSettings {...routerProps} params={{teamId: team.slug}} team={team} />, {
-      router,
+    const {router} = render(<TeamSettings />, {
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/teams/${team.slug}/settings/`,
+        },
+        route: '/settings/:orgId/teams/:teamId/settings/',
+      },
+      outletContext: {team},
     });
+    renderGlobalModal();
 
     // Click "Remove Team button
     await userEvent.click(screen.getByRole('button', {name: 'Remove Team'}));
 
     // Wait for modal
-    renderGlobalModal({router});
     await userEvent.click(screen.getByTestId('confirm-button'));
 
     expect(deleteMock).toHaveBeenCalledWith(
       `/teams/org-slug/${team.slug}/`,
-      expect.objectContaining({
-        method: 'DELETE',
-      })
+      expect.objectContaining({method: 'DELETE'})
     );
 
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith({pathname: '/settings/org-slug/teams/'})
+      expect(router.location.pathname).toBe('/settings/org-slug/teams/')
     );
 
     expect(TeamStore.getAll()).toEqual([]);
   });
 
-  it('cannot modify idp:provisioned teams regardless of role', function () {
+  it('renders avatar chooser with upload and letter_avatar options', () => {
+    const team = TeamFixture();
+    const organization = OrganizationFixture();
+
+    render(<TeamSettings />, {
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/teams/${team.slug}/settings/`,
+        },
+        route: '/settings/:orgId/teams/:teamId/settings/',
+      },
+      outletContext: {team},
+    });
+
+    expect(screen.getByText('Avatar')).toBeInTheDocument();
+    expect(screen.getByRole('radio', {name: 'Use initials'})).toBeInTheDocument();
+    expect(screen.getByRole('radio', {name: 'Upload an image'})).toBeInTheDocument();
+    expect(screen.queryByRole('radio', {name: 'Use Gravatar'})).not.toBeInTheDocument();
+    expect(screen.getByRole('button', {name: 'Save Avatar'})).toBeInTheDocument();
+  });
+
+  it('cannot modify idp:provisioned teams regardless of role', () => {
     const team = TeamFixture({hasAccess: true, flags: {'idp:provisioned': true}});
     const organization = OrganizationFixture({access: []});
 
-    render(<TeamSettings {...routerProps} team={team} params={{teamId: team.slug}} />, {
+    render(<TeamSettings />, {
       organization,
-      router,
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/teams/${team.slug}/settings/`,
+        },
+        route: '/settings/:orgId/teams/:teamId/settings/',
+      },
+      outletContext: {team},
     });
 
     expect(

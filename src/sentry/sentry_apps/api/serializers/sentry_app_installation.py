@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import MutableMapping, Sequence
-from typing import Any
+from collections.abc import Mapping, MutableMapping, Sequence
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from django.contrib.auth.models import AnonymousUser
 
 from sentry.api.serializers import Serializer, register
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.constants import SentryAppInstallationStatus
 from sentry.hybridcloud.services.organization_mapping import organization_mapping_service
 from sentry.sentry_apps.models.sentry_app import SentryApp
@@ -14,14 +15,47 @@ from sentry.users.models.user import User
 from sentry.users.services.user import RpcUser
 
 
+class SentryAppInstallationAppResult(TypedDict):
+    uuid: Annotated[str, ApiDescription("UUID of the custom integration")]
+    slug: Annotated[str, ApiDescription("Slug of the custom integration")]
+    sentryAppId: Annotated[int, ApiDescription("ID of the custom integration")]
+
+
+class SentryAppInstallationOrganizationResult(TypedDict):
+    slug: Annotated[str, ApiDescription("Slug of the organization the integration is installed in")]
+    id: Annotated[int, ApiDescription("ID of the organization the integration is installed in")]
+
+
+class SentryAppInstallationResult(TypedDict):
+    app: Annotated[
+        SentryAppInstallationAppResult, ApiDescription("Custom integration that's installed")
+    ]
+    organization: Annotated[
+        SentryAppInstallationOrganizationResult,
+        ApiDescription("Organization the integration is installed in"),
+    ]
+    uuid: Annotated[str, ApiDescription("UUID of the installation")]
+    status: Annotated[
+        str, ApiDescription("Status of the installation, such as pending or installed")
+    ]
+    code: NotRequired[
+        Annotated[
+            str,
+            ApiDescription(
+                "OAuth grant code for the installation. Only included for callers with the org:integrations scope"
+            ),
+        ]
+    ]
+
+
 @register(SentryAppInstallation)
-class SentryAppInstallationSerializer(Serializer):
+class SentryAppInstallationSerializer(Serializer[SentryAppInstallationResult]):
     def get_attrs(
         self,
         item_list: Sequence[SentryAppInstallation],
         user: User | RpcUser | AnonymousUser,
         **kwargs: Any,
-    ):
+    ) -> MutableMapping[Any, Any]:
         result: MutableMapping[Any, Any] = super().get_attrs(item_list, user, **kwargs)
 
         organizations = {
@@ -41,10 +75,20 @@ class SentryAppInstallationSerializer(Serializer):
             }
         return result
 
-    def serialize(self, obj, attrs, user: User | RpcUser | AnonymousUser, **kwargs):
+    def serialize(
+        self,
+        obj: SentryAppInstallation,
+        attrs: Mapping[Any, Any],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: Any,
+    ) -> SentryAppInstallationResult:
         access = kwargs.get("access")
-        data = {
-            "app": {"uuid": attrs["sentry_app"].uuid, "slug": attrs["sentry_app"].slug},
+        data: SentryAppInstallationResult = {
+            "app": {
+                "uuid": attrs["sentry_app"].uuid,
+                "slug": attrs["sentry_app"].slug,
+                "sentryAppId": attrs["sentry_app"].id,
+            },
             "organization": {"slug": attrs["organization"].slug, "id": attrs["organization"].id},
             "uuid": obj.uuid,
             "status": SentryAppInstallationStatus.as_str(obj.status),

@@ -30,7 +30,9 @@ def verify_models_in_output(expected_models: list[type[models.Model]], actual_js
 
     # Do a quick scan to ensure that at least one instance of each expected model is present.
     actual_model_names = {entry["model"] for entry in actual_json}
-    expected_model_types = {"sentry." + type.__name__.lower(): type for type in expected_models}
+    expected_model_types = {
+        type._meta.app_label + "." + type.__name__.lower(): type for type in expected_models
+    }
     expected_model_names = set(expected_model_types.keys())
     notfound = sorted(expected_model_names - actual_model_names)
     if len(notfound) > 0:
@@ -108,7 +110,9 @@ def verify_models_in_output(expected_models: list[type[models.Model]], actual_js
             raise AssertionError(f"Model {name} has {num} mistakes: {mistakes}")
 
 
-def expect_models(group: set[NormalizedModelName], *marking: type | Literal["__all__"]) -> Callable:
+def expect_models(
+    group: set[NormalizedModelName], *marking: type | Literal["__all__"]
+) -> Callable[[Callable[..., object]], Callable[..., object]]:
     """
     A function that runs at module load time and marks all models that appear in a given test
     function. The first argument stores the tracked models in a global group, which we then check in
@@ -129,9 +133,9 @@ def expect_models(group: set[NormalizedModelName], *marking: type | Literal["__a
         group.add(get_model_name(model))
         target_models.add(model)
 
-    def decorator(func: Callable):
+    def decorator(func: Callable[..., object]) -> Callable[..., object]:
         @wraps(func)
-        def wrapper(*args, **kwargs):
+        def wrapper(*args: object, **kwargs: object) -> object:
             return func(*args, target_models, **kwargs)
 
         return wrapper
@@ -140,7 +144,7 @@ def expect_models(group: set[NormalizedModelName], *marking: type | Literal["__a
 
 
 def get_matching_exportable_models(
-    matcher: Callable[[ModelRelations], bool] = lambda mr: True
+    matcher: Callable[[ModelRelations], bool] = lambda mr: True,
 ) -> set[type[models.Model]]:
     """
     Helper function that returns all of the model class definitions that return true for the provided matching function. Models will be iterated in the order specified by the `sorted_dependencies` function.

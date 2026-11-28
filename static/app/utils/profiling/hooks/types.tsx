@@ -1,26 +1,23 @@
-import type {DURATION_UNITS, SIZE_UNITS} from 'sentry/utils/discover/fieldRenderers';
+import type {DURATION_UNITS, SIZE_UNITS} from 'sentry/utils/discover/fieldUnits';
 import type {FieldValueType} from 'sentry/utils/fields';
 
-export type Unit = keyof typeof DURATION_UNITS | keyof typeof SIZE_UNITS | null;
+type Unit = keyof typeof DURATION_UNITS | keyof typeof SIZE_UNITS | null;
 
 type BaseReference =
   | Profiling.BaseTransactionProfileReference
   | Profiling.BaseContinuousProfileReference;
 
-type SpecialColumns = {
-  'all_examples()': BaseReference[];
-};
+type SpecialColumns = {'all_examples()': BaseReference[]};
 
 export type EventsResultsDataRow<F extends string> = Pick<
   SpecialColumns,
   Extract<keyof SpecialColumns, F>
-> & {
-  [K in Exclude<F, keyof SpecialColumns>]: string[] | string | number | null;
-};
+> &
+  Record<Exclude<F, keyof SpecialColumns>, string[] | string | number | null>;
 
-export type EventsResultsMeta<F extends string> = {
-  fields: Partial<{[K in F]: FieldValueType}>;
-  units: Partial<{[K in F]: Unit}>;
+type EventsResultsMeta<F extends string> = {
+  fields: Partial<Record<F, FieldValueType>>;
+  units: Partial<Record<F, Unit>>;
 };
 
 export type EventsResults<F extends string> = {
@@ -28,10 +25,7 @@ export type EventsResults<F extends string> = {
   meta: EventsResultsMeta<F>;
 };
 
-export type Sort<F> = {
-  key: F;
-  order: 'asc' | 'desc';
-};
+export type Sort<F> = {key: F; order: 'asc' | 'desc'};
 
 export type TrendType = 'regression' | 'improvement';
 
@@ -56,10 +50,6 @@ type EpochTime = number;
 type DataPoint = {count: number};
 type FunctionTrendStatsData = [EpochTime, DataPoint];
 
-type FunctionTrendStats = {
-  data: FunctionTrendStatsData[];
-  end: number;
-  start: number;
-};
+type FunctionTrendStats = {data: FunctionTrendStatsData[]; end: number; start: number};
 
 type FunctionExample = [EpochTime, Profiling.BaseProfileReference];

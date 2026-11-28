@@ -5,24 +5,28 @@ from django.dispatch import receiver
 from pydantic import ValidationError
 from sentry_sdk import capture_exception
 
+from sentry import analytics, audit_log
+from sentry.analytics.events.data_consent_org_creation import (
+    AggregatedDataConsentOrganizationCreatedEvent,
+)
+from sentry.analytics.events.organization_created import OrganizationCreatedEvent
 from sentry.hybridcloud.models.outbox import outbox_context
 from sentry.hybridcloud.outbox.category import OutboxCategory
-from sentry.hybridcloud.outbox.signals import process_control_outbox
-from sentry.hybridcloud.services.region_organization_provisioning import (
-    region_organization_provisioning_rpc_service,
+from sentry.hybridcloud.outbox.signals import process_cell_outbox, process_control_outbox
+from sentry.hybridcloud.services.cell_organization_provisioning import (
+    cell_organization_provisioning_rpc_service,
 )
+from sentry.models.organization import Organization
 from sentry.models.organizationslugreservation import (
     OrganizationSlugReservation,
     OrganizationSlugReservationType,
 )
 from sentry.organizations.services.organization import RpcOrganization, organization_service
-from sentry.services.organization.model import OrganizationProvisioningOptions
+from sentry.services.organization.model import OrganizationOptions, OrganizationProvisioningOptions
+from sentry.signals import organization_created, terms_accepted
 from sentry.silo.base import SiloMode
-from sentry.types.region import get_local_region
-
-
-class OrganizationSlugCollisionException(Exception):
-    pass
+from sentry.types.cell import get_local_cell, get_new_org_cell_for_locality
+from sentry.utils.audit import create_audit_entry_from_user
 
 
 class OrganizationProvisioningException(Exception):
@@ -30,28 +34,39 @@ class OrganizationProvisioningException(Exception):
 
 
 class OrganizationProvisioningService:
-    def _validate_or_default_region(self, region_name: str | None):
+    def _validate_or_default_cell(self, cell_name: str | None) -> str:
         silo_mode = SiloMode.get_current_mode()
-        if region_name is None and silo_mode == SiloMode.CONTROL:
+        if cell_name is None and silo_mode == SiloMode.CONTROL:
             raise OrganizationProvisioningException(
-                "A region name must be provided when provisioning an organization from the Control Silo"
+                "A cell name must be provided when provisioning an organization from the Control Silo"
             )
         elif silo_mode != SiloMode.CONTROL:
-            local_region = get_local_region()
+            local_cell = get_local_cell()
 
-            assert (
-                not region_name or region_name == local_region.name
-            ), "Cannot provision an organization in another region"
+            assert not cell_name or cell_name == local_cell.name, (
+                "Cannot provision an organization in another cell"
+            )
 
-            region_name = local_region.name
+            cell_name = local_cell.name
 
-        return region_name
+        assert cell_name is not None
+        return cell_name
 
-    def _control_based_provisioning(
+    def provision_organization_in_cell(
         self,
         provisioning_options: OrganizationProvisioningOptions,
-        region_name: str,
+        cell_name: str,
     ) -> RpcOrganization:
+        """
+        Creates a new Organization in the destination cell. If called from a
+        cell silo without a cell_name, the local cell name will be used.
+
+        :param provisioning_options: A provisioning payload containing all the necessary
+        data to fully provision an organization within the cell.
+
+        :param cell_name: The cell to provision the organization in
+        :return: RpcOrganization of the newly created org
+        """
         from sentry.hybridcloud.services.control_organization_provisioning import (
             RpcOrganizationSlugReservation,
             control_organization_provisioning_rpc_service,
@@ -59,59 +74,42 @@ class OrganizationProvisioningService:
 
         rpc_org_slug_reservation: RpcOrganizationSlugReservation = (
             control_organization_provisioning_rpc_service.provision_organization(
-                region_name=region_name, org_provision_args=provisioning_options
+                cell_name=cell_name, org_provision_args=provisioning_options
             )
         )
 
         rpc_org = organization_service.get(id=rpc_org_slug_reservation.organization_id)
-
         if rpc_org is None:
             raise OrganizationProvisioningException("Provisioned organization was not found")
 
         return rpc_org
 
-    def provision_organization_in_region(
+    def change_organization_slug(
         self,
-        provisioning_options: OrganizationProvisioningOptions,
-        region_name: str | None = None,
-    ) -> RpcOrganization:
+        organization_id: int,
+        slug: str,
+    ) -> None:
         """
-        Creates a new Organization in the destination region. If called from a
-        region silo without a region_name, the local region name will be used.
+        Updates an organization with the given slug if available.
 
-        :param provisioning_options: A provisioning payload containing all the necessary
-        data to fully provision an organization within the region.
-
-        :param region_name: The region to provision the organization in
-        :return: RpcOrganization of the newly created org
+         This is currently database backed, but will be switched to be
+         RPC based in the near future.
+        :param organization_id: the ID of the organization whose slug to change
+        :param slug: The desired slug for the organization
+        :return:
         """
-
-        destination_region_name = self._validate_or_default_region(region_name=region_name)
-        return self._control_based_provisioning(
-            provisioning_options=provisioning_options, region_name=destination_region_name
-        )
-
-    def idempotent_provision_organization_in_region(
-        self, provisioning_options: OrganizationProvisioningOptions, region_name: str | None
-    ) -> RpcOrganization:
-        raise NotImplementedError()
-
-    def _control_based_slug_change(
-        self, organization_id: int, slug: str, region_name: str | None = None
-    ):
-        destination_region_name = self._validate_or_default_region(region_name=region_name)
+        destination_cell_name = self._validate_or_default_cell(cell_name=None)
 
         from sentry.hybridcloud.services.control_organization_provisioning import (
-            RpcOrganizationSlugReservation,
             control_organization_provisioning_rpc_service,
         )
 
-        rpc_slug_reservation: RpcOrganizationSlugReservation = (
+        rpc_slug_reservation = (
             control_organization_provisioning_rpc_service.update_organization_slug(
                 organization_id=organization_id,
                 desired_slug=slug,
                 require_exact=True,
-                region_name=destination_region_name,
+                cell_name=destination_cell_name,
             )
         )
 
@@ -122,74 +120,54 @@ class OrganizationProvisioningService:
                 "Organization not found despite slug change succeeding"
             )
 
-    def change_organization_slug(
-        self, organization_id: int, slug: str, region_name: str | None = None
-    ) -> RpcOrganization:
-        """
-        Updates an organization with the given slug if available.
-
-         This is currently database backed, but will be switched to be
-         RPC based in the near future.
-        :param organization_id: the ID of the organization whose slug to change
-        :param slug: The desired slug for the organization
-        :param region_name: The region where the organization is located
-        :return:
-        """
-
-        return self._control_based_slug_change(
-            organization_id=organization_id, slug=slug, region_name=region_name
-        )
-
-    def bulk_create_organization_slugs(
-        self, slug_mapping: dict[int, str], region_name: str | None = None
-    ):
+    def bulk_create_organization_slugs(self, slug_mapping: dict[int, str]) -> None:
         """
         CAUTION: DO NOT USE THIS OUTSIDE OF THE IMPORT/RELOCATION CONTEXT
 
         Organizations are meant to be provisioned via the
-         `provision_organization_in_region` method, which handles both slug
+         `provision_organization_in_cell` method, which handles both slug
          reservation and organization creation.
 
         Bulk creates slug reservations for imported organizations that already
-        exist on the region. Each target organization is provided as a tuple of
+        exist on the cell. Each target organization is provided as a tuple of
         Organization ID (int) and base slug (str).
 
         :param org_ids_and_slugs: A set of tuples containing an organization ID
         and base slug.
-        :param region_name: The region where the imported organizations exist
         :return:
         """
-        destination_region_name = self._validate_or_default_region(region_name=region_name)
+        destination_cell_name = self._validate_or_default_cell(cell_name=None)
 
         from sentry.hybridcloud.services.control_organization_provisioning import (
             control_organization_provisioning_rpc_service,
         )
 
         control_organization_provisioning_rpc_service.bulk_create_organization_slug_reservations(
-            slug_mapping=slug_mapping, region_name=destination_region_name
+            slug_mapping=slug_mapping, cell_name=destination_cell_name
         )
 
 
 organization_provisioning_service = OrganizationProvisioningService()
 
 
-def handle_organization_provisioning_outbox_payload(
-    *,
-    organization_id: int,
-    region_name: str,
-    provisioning_payload: OrganizationProvisioningOptions,
-):
+@receiver(process_control_outbox, sender=OutboxCategory.PROVISION_ORGANIZATION)
+def process_provision_organization_outbox(
+    object_identifier: int, cell_name: str, payload: Any, **kwds: Any
+) -> None:
     """
-    CAUTION: THIS IS ONLY INTENDED TO BE USED BY THE `organization_provisioning` RPC SERVICE.
-    DO NOT USE THIS FOR LOCAL PROVISIONING.
+    Outbox handler for PROVISION_ORGANIZATION
 
-    Method for handling a provisioning payload
-    :param organization_id: The desired ID for the organization
-    :param region_name: The region to provision the organization in
-    :param provisioning_payload: The organization data used to provision the org
-    :return:
+    Commits the slug reservation to the control database, and then uses RPC
+    to create the organization in the target cell.
     """
+    try:
+        provisioning_payload = OrganizationProvisioningOptions.parse_obj(payload)
+    except ValidationError as e:
+        # The provisioning payload is likely malformed and cannot be processed.
+        capture_exception(e)
+        return
 
+    organization_id = object_identifier
     org_slug_reservation_qs = OrganizationSlugReservation.objects.filter(
         organization_id=organization_id, slug=provisioning_payload.provision_options.slug
     )
@@ -205,14 +183,14 @@ def handle_organization_provisioning_outbox_payload(
 
     org_slug_reservation = org_slug_reservation_qs.get()
 
-    able_to_provision = region_organization_provisioning_rpc_service.create_organization_in_region(
+    able_to_provision = cell_organization_provisioning_rpc_service.create_organization_in_cell(
         organization_id=organization_id,
         provision_payload=provisioning_payload,
-        region_name=region_name,
+        cell_name=cell_name,
     )
 
     if not able_to_provision:
-        # If the region returns false when validating provisioning information,
+        # If the cell returns false when validating provisioning information,
         # it's likely a conflict has occurred (e.g. an org create locally).
         # This means we need to delete the old org slug reservation as it
         # can no longer be assumed to be valid.
@@ -221,30 +199,89 @@ def handle_organization_provisioning_outbox_payload(
         return
 
 
-@receiver(process_control_outbox, sender=OutboxCategory.PROVISION_ORGANIZATION)
-def process_provision_organization_outbox(
-    object_identifier: int, region_name: str, payload: Any, **kwds: Any
-):
+@receiver(process_cell_outbox, sender=OutboxCategory.ORGANIZATION_PROVISION_ANALYTICS)
+def process_organization_provision_analytics_outbox(
+    object_identifier: int, payload: Any, **kwds: Any
+) -> None:
+    """
+    Create analytics events and audit logs for an organization
+    Separate from POST_ORGANIZATION_PROVISION (used by getsentry) so that a failure in one
+    handler doesn't cause the other handler to be skipped.
+    """
     try:
-        provision_payload = OrganizationProvisioningOptions.parse_obj(payload)
+        provision_options = OrganizationOptions.parse_obj(payload)
     except ValidationError as e:
         # The provisioning payload is likely malformed and cannot be processed.
         capture_exception(e)
         return
 
-    handle_organization_provisioning_outbox_payload(
-        organization_id=object_identifier,
-        region_name=region_name,
-        provisioning_payload=provision_payload,
+    try:
+        organization = Organization.objects.get_from_cache(id=object_identifier)
+    except Organization.DoesNotExist as e:
+        capture_exception(e)
+        return
+
+    # These operations involve RPC calls to control so do them outside of the transaction
+    audit_data = organization.get_audit_log_data()
+    actor_label = None
+    if provision_options.channel_name:
+        audit_data["channel"] = provision_options.channel_name
+        actor_label = f"provision_channel:{provision_options.channel_name}"
+    try:
+        create_audit_entry_from_user(
+            user=provision_options.owner,
+            ip_address=provision_options.ip_address,
+            organization=organization,
+            target_object=organization.id,
+            event=audit_log.get_event_id("ORG_ADD"),
+            data=audit_data,
+            actor_label=actor_label,
+        )
+    except Exception as e:
+        capture_exception(e)
+
+    try:
+        analytics.record(
+            OrganizationCreatedEvent(
+                id=organization.id,
+                name=organization.name,
+                slug=organization.slug,
+                actor_id=provision_options.owner.id,
+            )
+        )
+    except Exception as e:
+        capture_exception(e)
+
+    if provision_options.agree_terms:
+        terms_accepted.send_robust(
+            user=provision_options.owner,
+            organization_id=organization.id,
+            ip_address=provision_options.ip_address,
+            sender="provision_analytics",
+        )
+
+    if provision_options.aggregated_data_consent:
+        organization.update_option("sentry:aggregated_data_consent", True)
+        try:
+            analytics.record(
+                AggregatedDataConsentOrganizationCreatedEvent(organization_id=organization.id)
+            )
+        except Exception as e:
+            capture_exception(e)
+
+    organization_created.send_robust(
+        organization=organization,
+        user=provision_options.owner,
+        sender="provision_analytics",
     )
 
 
-def handle_possible_organization_slug_swap(*, region_name: str, org_slug_reservation_id: int):
+def handle_possible_organization_slug_swap(*, cell_name: str, org_slug_reservation_id: int) -> None:
     """
     CAUTION: THIS IS ONLY INTENDED TO BE USED BY THE `organization_provisioning` RPC SERVICE.
     DO NOT USE THIS FOR LOCAL SLUG SWAPS.
 
-    :param region_name: The region where the organization is located
+    :param cell_name: The cell where the organization is located
     :param org_slug_reservation_id: the id of the organization slug reservation ID being updated
     :return:
     """
@@ -266,8 +303,8 @@ def handle_possible_organization_slug_swap(*, region_name: str, org_slug_reserva
     )
 
     able_to_update_slug = (
-        region_organization_provisioning_rpc_service.update_organization_slug_from_reservation(
-            region_name=region_name,
+        cell_organization_provisioning_rpc_service.update_organization_slug_from_reservation(
+            cell_name=cell_name,
             org_slug_temporary_alias_res=serialize_slug_reservation(
                 slug_reservation=org_slug_reservation
             ),
@@ -275,7 +312,7 @@ def handle_possible_organization_slug_swap(*, region_name: str, org_slug_reserva
     )
 
     with outbox_context(transaction.atomic(using=router.db_for_write(OrganizationSlugReservation))):
-        # Even if we aren't able to update the slug on the region,
+        # Even if we aren't able to update the slug on the cell,
         # we roll back the temporary alias as it's either be completed, or no longer valid
         org_slug_reservation.delete()
 
@@ -296,13 +333,22 @@ def handle_possible_organization_slug_swap(*, region_name: str, org_slug_reserva
                     organization_id=org_slug_reservation.organization_id,
                     reservation_type=OrganizationSlugReservationType.PRIMARY,
                     user_id=org_slug_reservation.user_id,
-                    region_name=region_name,
+                    cell_name=cell_name,
                 ).save(unsafe_write=True)
 
 
 @receiver(process_control_outbox, sender=OutboxCategory.ORGANIZATION_SLUG_RESERVATION_UPDATE)
-def update_organization_slug_reservation(object_identifier: int, region_name: str, **kwds: Any):
+def update_organization_slug_reservation(
+    object_identifier: int, cell_name: str, **kwds: Any
+) -> None:
     handle_possible_organization_slug_swap(
-        region_name=region_name,
+        cell_name=cell_name,
         org_slug_reservation_id=object_identifier,
     )
+
+
+def resolve_provisioning_cell(locality_name: str) -> str:
+    """
+    Resolve the cell that a new organization should be created in.
+    """
+    return get_new_org_cell_for_locality(locality_name).name

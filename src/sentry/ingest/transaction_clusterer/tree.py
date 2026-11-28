@@ -1,4 +1,4 @@
-""" Build a directory tree from URL patterns and merge nodes with many siblings.
+"""Build a directory tree from URL patterns and merge nodes with many siblings.
 
 For example, a blog project might contain transaction names along the lines of:
 
@@ -50,7 +50,7 @@ from collections import UserDict, defaultdict
 from collections.abc import Iterable
 from typing import TypeAlias, Union
 
-import sentry_sdk
+from sentry_sdk import traces
 
 from .base import Clusterer, ReplacementRule
 from .rule_validator import RuleValidator
@@ -100,7 +100,7 @@ class TreeClusterer(Clusterer):
 
     def _extract_rules(self) -> None:
         """Merge high-cardinality nodes in the graph and extract rules"""
-        with sentry_sdk.start_span(op="cluster_merge"):
+        with traces.start_span(name="cluster_merge", attributes={"sentry.op": "cluster_merge"}):
             self._tree.merge(self._merge_threshold)
 
         # Generate exactly 1 rule for every merge
@@ -131,7 +131,7 @@ class TreeClusterer(Clusterer):
 Edge: TypeAlias = Union[str, Merged]
 
 
-class Node(UserDict):
+class Node(UserDict[Edge, "Node"]):
     """Keys in this dict are names of the children"""
 
     def paths(self, ancestors: list[Edge] | None = None) -> Iterable[list[Edge]]:

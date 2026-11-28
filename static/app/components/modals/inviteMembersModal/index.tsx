@@ -1,25 +1,24 @@
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {
-  ErrorAlert,
-  InviteMessage,
-} from 'sentry/components/modals/inviteMembersModal/inviteHeaderMessages';
-import {InviteMembersContext} from 'sentry/components/modals/inviteMembersModal/inviteMembersContext';
-import InviteMembersFooter from 'sentry/components/modals/inviteMembersModal/inviteMembersFooter';
-import InviteRowControl from 'sentry/components/modals/inviteMembersModal/inviteRowControl';
-import type {InviteRow} from 'sentry/components/modals/inviteMembersModal/types';
-import useInviteModal from 'sentry/components/modals/inviteMembersModal/useInviteModal';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {InviteModalHook} from 'sentry/components/modals/memberInviteModalCustomization';
 import {ORG_ROLES} from 'sentry/constants';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {getOverride} from 'sentry/overrideRegistry';
 import {isActiveSuperuser} from 'sentry/utils/isActiveSuperuser';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {ErrorAlert, InviteMessage} from './inviteHeaderMessages';
+import {InviteMembersContext} from './inviteMembersContext';
+import {InviteMembersFooter} from './inviteMembersFooter';
+import {InviteRowControl} from './inviteRowControl';
+import type {InviteRow} from './types';
+import {useInviteModal} from './useInviteModal';
 
 interface InviteMembersModalProps extends ModalRenderProps {
   initialData?: Array<Partial<InviteRow>>;
@@ -50,11 +49,7 @@ function InviteMembersModal({
     pendingInvites,
     sendingInvites,
     error,
-  } = useInviteModal({
-    initialData,
-    organization,
-    source,
-  });
+  } = useInviteModal({initialData, organization, source});
 
   if (memberResult.isPending) {
     return <LoadingIndicator />;
@@ -68,6 +63,9 @@ function InviteMembersModal({
       />
     );
   }
+
+  const defaultOrgRoles =
+    getOverride('member-invite-modal:organization-roles')?.(organization) ?? ORG_ROLES;
 
   return (
     <ErrorBoundary>
@@ -83,7 +81,7 @@ function InviteMembersModal({
           isOverMemberLimit: isOverMemberLimit,
         }) => {
           return (
-            <InviteMembersContext.Provider
+            <InviteMembersContext
               value={{
                 willInvite,
                 invites,
@@ -109,14 +107,14 @@ function InviteMembersModal({
                 <InviteMessage />
                 {headerInfo}
                 <StyledInviteRow
-                  roleOptions={memberResult.data?.orgRoleList ?? ORG_ROLES}
+                  roleOptions={memberResult.data?.orgRoleList ?? defaultOrgRoles}
                   roleDisabledUnallowed={willInvite}
                 />
               </Body>
               <Footer>
                 <InviteMembersFooter canSend={canSend} />
               </Footer>
-            </InviteMembersContext.Provider>
+            </InviteMembersContext>
           );
         }}
       </InviteModalHook>
@@ -131,14 +129,14 @@ export const modalCss = css`
 `;
 
 const Heading = styled('h1')`
-  font-weight: ${p => p.theme.fontWeightNormal};
-  font-size: ${p => p.theme.headerFontSize};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
+  font-size: ${p => p.theme.font.size.xl};
   margin-top: 0;
-  margin-bottom: ${space(0.75)};
+  margin-bottom: ${p => p.theme.space.sm};
 `;
 
 const StyledInviteRow = styled(InviteRowControl)`
-  margin-bottom: ${space(1.5)};
+  margin-bottom: ${p => p.theme.space.lg};
 `;
 
 export default InviteMembersModal;

@@ -1,15 +1,41 @@
-import IdBadge from 'sentry/components/idBadge';
+import {Flex} from '@sentry/scraps/layout';
+import type {SelectValue} from '@sentry/scraps/select';
+
+import {IdBadge} from 'sentry/components/idBadge';
 import {t} from 'sentry/locale';
 import type {Project} from 'sentry/types/project';
 
 // XXX(epurkhiser): This is wrong, it should not be inheriting these props
 import type {InputFieldProps} from './inputField';
-import SelectField from './selectField';
+import {SelectField} from './selectField';
 
 /**
  * Function used to group projects by returning the key of the group
  */
 type GroupProjects = (project: Project) => string;
+
+function ProjectMultiValueLabel({
+  option,
+  children,
+}: {
+  children: React.ReactNode;
+  option: SelectValue<string> & {project?: Project};
+}) {
+  return (
+    <Flex align="center" gap="xs">
+      {option.project && (
+        <IdBadge
+          project={option.project}
+          avatarSize={14}
+          avatarProps={{consistentWidth: true}}
+          disableLink
+          hideName
+        />
+      )}
+      {children}
+    </Flex>
+  );
+}
 
 // projects can be passed as a direct prop as well
 export interface RenderFieldProps extends InputFieldProps {
@@ -32,7 +58,7 @@ export interface RenderFieldProps extends InputFieldProps {
   valueIsSlug?: boolean;
 }
 
-function SentryProjectSelectorField({
+export function SentryProjectSelectorField({
   projects,
   groupProjects,
   groups,
@@ -45,11 +71,13 @@ function SentryProjectSelectorField({
     return {
       value: project[valueIsSlug ? 'slug' : 'id'],
       label: project.slug,
+      project,
       leadingItems: (
         <IdBadge
           project={project}
           avatarSize={avatarSize}
           avatarProps={{consistentWidth: true}}
+          disableLink
           hideName
         />
       ),
@@ -68,7 +96,12 @@ function SentryProjectSelectorField({
       : // Otherwise just map projects to the options
         projects?.map(projectToOption);
 
-  return <SelectField placeholder={placeholder} options={projectOptions} {...props} />;
+  return (
+    <SelectField
+      placeholder={placeholder}
+      options={projectOptions}
+      components={{MultiValueLabel: ProjectMultiValueLabel}}
+      {...props}
+    />
+  );
 }
-
-export default SentryProjectSelectorField;

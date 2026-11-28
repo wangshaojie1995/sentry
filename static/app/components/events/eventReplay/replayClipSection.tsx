@@ -1,26 +1,26 @@
 import {Fragment, lazy} from 'react';
-import ReactLazyLoad from 'react-lazyload';
 import styled from '@emotion/styled';
 
-import {LinkButton} from 'sentry/components/button';
-import NegativeSpaceContainer from 'sentry/components/container/negativeSpaceContainer';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import {REPLAY_LOADING_HEIGHT} from 'sentry/components/events/eventReplay/constants';
-import LazyLoad from 'sentry/components/lazyLoad';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {LinkButton} from '@sentry/scraps/button';
+
+import {NegativeSpaceContainer} from 'sentry/components/container/negativeSpaceContainer';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {LazyLoad} from 'sentry/components/lazyLoad';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {ReplayAccess} from 'sentry/components/replays/replayAccess';
 import {ReplayGroupContextProvider} from 'sentry/components/replays/replayGroupContext';
 import {t, tn} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Event} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
 import {getAnalyticsDataForEvent, getAnalyticsDataForGroup} from 'sentry/utils/events';
-import useReplayCountForIssues from 'sentry/utils/replayCount/useReplayCountForIssues';
-import useOrganization from 'sentry/utils/useOrganization';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {useReplayCountForIssues} from 'sentry/utils/replayCount/useReplayCountForIssues';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 import {Tab, TabPaths} from 'sentry/views/issueDetails/types';
 import {useGroupDetailsRoute} from 'sentry/views/issueDetails/useGroupDetailsRoute';
-import {useHasStreamlinedUI} from 'sentry/views/issueDetails/utils';
+
+import {REPLAY_LOADING_HEIGHT} from './constants';
 
 interface Props {
   event: Event;
@@ -28,16 +28,12 @@ interface Props {
   replayId: string;
 }
 
-const REPLAY_CLIP_OFFSETS = {
-  durationAfterMs: 5_000,
-  durationBeforeMs: 5_000,
-};
+const REPLAY_CLIP_OFFSETS = {durationAfterMs: 5_000, durationBeforeMs: 5_000};
 
 const ReplayClipPreview = lazy(() => import('./replayClipPreview'));
 
 export function ReplayClipSection({event, group, replayId}: Props) {
   const organization = useOrganization();
-  const hasStreamlinedUI = useHasStreamlinedUI();
   const {getReplayCountForIssue} = useReplayCountForIssues();
   const {baseUrl} = useGroupDetailsRoute();
 
@@ -49,10 +45,7 @@ export function ReplayClipSection({event, group, replayId}: Props) {
   const allReplaysButton = (
     <LinkButton
       size="xs"
-      to={{
-        pathname: `${baseUrl}${TabPaths[Tab.REPLAYS]}`,
-        replace: true,
-      }}
+      to={{pathname: `${baseUrl}${TabPaths[Tab.REPLAYS]}`}}
       analyticsEventKey="issue_details.replay_player.clicked_see_all_replays"
       analyticsEventName="Issue Details: Replay Player Clicked See All Replays"
     >
@@ -104,32 +97,23 @@ export function ReplayClipSection({event, group, replayId}: Props) {
   );
 
   return (
-    <ReplaySectionMinHeight
-      title={t('Session Replay')}
-      actions={allReplaysButton}
-      type={SectionKey.REPLAY}
-    >
-      <ErrorBoundary mini>
-        <ReplayGroupContextProvider groupId={group?.id} eventId={event.id}>
-          {hasStreamlinedUI ? (
-            lazyReplay
-          ) : (
-            <ReactLazyLoad debounce={50} height={448} offset={0} once>
-              {lazyReplay}
-            </ReactLazyLoad>
-          )}
-        </ReplayGroupContextProvider>
-      </ErrorBoundary>
-    </ReplaySectionMinHeight>
+    <ReplayAccess>
+      <FoldSection
+        title={t('Session Replay')}
+        actions={allReplaysButton}
+        sectionKey={SectionKey.REPLAY}
+      >
+        <ErrorBoundary mini>
+          <ReplayGroupContextProvider groupId={group?.id} eventId={event.id}>
+            {lazyReplay}
+          </ReplayGroupContextProvider>
+        </ErrorBoundary>
+      </FoldSection>
+    </ReplayAccess>
   );
 }
 
-// The min-height here is due to max-height that is set in replayPreview.tsx
-const ReplaySectionMinHeight = styled(InterimSection)`
-  min-height: 557px;
-`;
-
-export const StyledNegativeSpaceContainer = styled(NegativeSpaceContainer)`
+const StyledNegativeSpaceContainer = styled(NegativeSpaceContainer)`
   height: ${REPLAY_LOADING_HEIGHT}px;
-  margin-bottom: ${space(2)};
+  margin-bottom: ${p => p.theme.space.xl};
 `;

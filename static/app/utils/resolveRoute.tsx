@@ -1,11 +1,12 @@
 import {DEPLOY_PREVIEW_CONFIG} from 'sentry/constants';
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {OrganizationSummary} from 'sentry/types/organization';
-import {extractSlug} from 'sentry/utils/extractSlug';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
+
+import {normalizeUrl} from './url/normalizeUrl';
+import {extractSlug} from './extractSlug';
 
 /**
- * In yarn dev-ui mode we proxy API calls to sentry.io.
+ * In pnpm dev-ui mode we proxy API calls to sentry.io.
  * However, browser URLs are in the form of acme.dev.getsentry.net.
  * In order to not redirect to production we swap domains.
  */

@@ -1,13 +1,16 @@
 from functools import cached_property
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import orjson
+import pytest
 import responses
 from django.test import RequestFactory
 
 from sentry.integrations.github_enterprise.integration import GitHubEnterpriseIntegration
 from sentry.integrations.models.external_issue import ExternalIssue
+from sentry.models.repository import Repository
+from sentry.shared_integrations.exceptions import IntegrationFormError
 from sentry.silo.base import SiloMode
 from sentry.silo.util import PROXY_BASE_URL_HEADER, PROXY_OI_HEADER, PROXY_SIGNATURE_HEADER
 from sentry.testutils.cases import IntegratedApiTestCase, TestCase
@@ -16,12 +19,12 @@ from sentry.testutils.silo import assume_test_silo_mode
 
 class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
     @cached_property
-    def request(self):
+    def request(self) -> RequestFactory:
         return RequestFactory()
 
     _IP_ADDRESS = "35.232.149.196"
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.user = self.create_user()
         self.organization = self.create_organization(owner=self.user)
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -47,41 +50,25 @@ class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
         assert request.headers[PROXY_BASE_URL_HEADER] == f"https://{self._IP_ADDRESS}"
         assert PROXY_SIGNATURE_HEADER in request.headers
 
-    @responses.activate
-    @patch("sentry.integrations.github_enterprise.client.get_jwt", return_value="jwt_token_1")
-    def test_get_allowed_assignees(self, mock_get_jwt):
-        responses.add(
-            responses.POST,
-            f"https://{self._IP_ADDRESS}/api/v3/app/installations/installation_id/access_tokens",
-            json={"token": "token_1", "expires_at": "2018-10-11T22:14:10Z"},
+    def test_get_issue_url_uses_enterprise_host(self) -> None:
+        assert (
+            self.install.get_issue_url("getsentry/sentry#321")
+            == f"https://{self._IP_ADDRESS}/getsentry/sentry/issues/321"
         )
 
-        responses.add(
-            responses.GET,
-            f"https://{self._IP_ADDRESS}/api/v3/repos/getsentry/sentry/assignees",
-            json=[{"login": "MeredithAnya"}],
+    def test_issue_url_uses_enterprise_host(self) -> None:
+        self.create_repo(
+            name="getsentry/sentry", project=self.project, integration_id=self.model.id
         )
-
-        repo = "getsentry/sentry"
-        assert self.install.get_allowed_assignees(repo) == (
-            ("", "Unassigned"),
-            ("MeredithAnya", "MeredithAnya"),
-        )
-
-        if self.should_call_api_without_proxying():
-            assert len(responses.calls) == 2
-
-            request = responses.calls[0].request
-            assert request.headers["Authorization"] == "Bearer jwt_token_1"
-
-            request = responses.calls[1].request
-            assert request.headers["Authorization"] == "Bearer token_1"
-        else:
-            self._check_proxying()
+        assert self.install.get_issue_link_data(
+            f"https://{self._IP_ADDRESS}/getsentry/sentry/pull/321/files"
+        ) == {"repo": "getsentry/sentry", "externalIssue": "321"}
+        with pytest.raises(IntegrationFormError):
+            self.install.get_issue_link_data("https://github.com/getsentry/sentry/pull/321")
 
     @responses.activate
     @patch("sentry.integrations.github_enterprise.client.get_jwt", return_value="jwt_token_1")
-    def test_get_repo_labels(self, mock_get_jwt):
+    def test_get_repo_labels(self, mock_get_jwt: MagicMock) -> None:
         responses.add(
             responses.POST,
             f"https://{self._IP_ADDRESS}/api/v3/app/installations/installation_id/access_tokens",
@@ -94,9 +81,8 @@ class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
             json=[{"name": "bug"}, {"name": "enhancement"}, {"name": "duplicate"}],
         )
 
-        repo = "getsentry/sentry"
         # results should be sorted alphabetically
-        assert self.install.get_repo_labels(repo) == (
+        assert self.install.get_repo_labels("getsentry", "sentry") == (
             ("bug", "bug"),
             ("duplicate", "duplicate"),
             ("enhancement", "enhancement"),
@@ -115,7 +101,7 @@ class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
 
     @responses.activate
     @patch("sentry.integrations.github_enterprise.client.get_jwt", return_value="jwt_token_1")
-    def test_create_issue(self, mock_get_jwt):
+    def test_create_issue(self, mock_get_jwt: MagicMock) -> None:
         responses.add(
             responses.POST,
             f"https://{self._IP_ADDRESS}/api/v3/app/installations/installation_id/access_tokens",
@@ -132,6 +118,14 @@ class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
                 "html_url": f"https://{self._IP_ADDRESS}/getsentry/sentry/issues/231",
             },
         )
+
+        with assume_test_silo_mode(SiloMode.CELL):
+            Repository.objects.create(
+                name="getsentry/sentry",
+                provider="integrations:github_enterprise",
+                organization_id=self.organization.id,
+                integration_id=self.model.id,
+            )
 
         form_data = {
             "repo": "getsentry/sentry",
@@ -167,7 +161,7 @@ class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
 
     @responses.activate
     @patch("sentry.integrations.github_enterprise.client.get_jwt", return_value="jwt_token_1")
-    def test_link_issue(self, mock_get_jwt):
+    def test_link_issue(self, mock_get_jwt: MagicMock) -> None:
         issue_id = "321"
         responses.add(
             responses.POST,
@@ -185,6 +179,14 @@ class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
                 "html_url": f"https://{self._IP_ADDRESS}/getsentry/sentry/issues/231",
             },
         )
+
+        with assume_test_silo_mode(SiloMode.CELL):
+            Repository.objects.create(
+                name="getsentry/sentry",
+                provider="integrations:github_enterprise",
+                organization_id=self.organization.id,
+                integration_id=self.model.id,
+            )
 
         data = {"repo": "getsentry/sentry", "externalIssue": issue_id, "comment": "hello"}
 
@@ -209,7 +211,7 @@ class GitHubEnterpriseIssueBasicTest(TestCase, IntegratedApiTestCase):
 
     @responses.activate
     @patch("sentry.integrations.github_enterprise.client.get_jwt", return_value="jwt_token_1")
-    def after_link_issue(self, mock_get_jwt):
+    def after_link_issue(self, mock_get_jwt: MagicMock) -> None:
         responses.add(
             responses.POST,
             f"https://{self._IP_ADDRESS}/api/v3/installations/installation_id/access_tokens",

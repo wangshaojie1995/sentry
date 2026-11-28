@@ -1,318 +1,263 @@
-import {Fragment} from 'react';
-import styled from '@emotion/styled';
-import {Observer} from 'mobx-react';
+import {Fragment, useEffect} from 'react';
+import {
+  useQuery,
+  mutationOptions,
+  type UseMutationOptions,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
+import {z} from 'zod';
+import {useStore} from 'zustand';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import Form from 'sentry/components/forms/form';
-import JsonForm from 'sentry/components/forms/jsonForm';
-import FormModel from 'sentry/components/forms/model';
-import type {Field} from 'sentry/components/forms/types';
-import Panel from 'sentry/components/panels/panel';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {AutoSaveForm, FieldGroup} from '@sentry/scraps/form';
+import {Flex} from '@sentry/scraps/layout';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationsStore} from 'sentry/stores/organizationsStore';
 import type {OrganizationIntegration} from 'sentry/types/integrations';
-import type {Organization, OrganizationSummary} from 'sentry/types/organization';
+import type {OrganizationSummary} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import withOrganizations from 'sentry/utils/withOrganizations';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {TextBlock} from 'sentry/views/settings/components/text/textBlock';
 
 import type {
   DefaultSettings,
   NotificationOptionsObject,
   NotificationProvidersObject,
+  NotificationSettingsType,
   SupportedProviders,
 } from './constants';
 import {SUPPORTED_PROVIDERS} from './constants';
-import {ACCOUNT_NOTIFICATION_FIELDS} from './fields';
-import {NOTIFICATION_SETTING_FIELDS, QUOTA_FIELDS, SPEND_FIELDS} from './fields2';
-import NotificationSettingsByEntity from './notificationSettingsByEntity';
+import {
+  ACCOUNT_NOTIFICATION_FIELDS,
+  INBOX_FIELDS,
+  NOTIFICATION_SETTING_FIELDS,
+  QUOTA_FIELDS,
+} from './fields';
+import {NotificationSettingsByEntity} from './notificationSettingsByEntity';
 import type {Identity} from './types';
-import UnlinkedAlert from './unlinkedAlert';
+import {UnlinkedAlert} from './unlinkedAlert';
 import {isGroupedByProject} from './utils';
+import {WeeklyReportProjectExclusions} from './weeklyReportProjectExclusions';
 
 type Props = {
   notificationType: string; // TODO(steve)? type better
-  organizations: Organization[];
-} & DeprecatedAsyncComponent['props'];
-
-type State = {
-  defaultSettings: DefaultSettings | null;
-  identities: Identity[];
-  notificationOptions: NotificationOptionsObject[];
-  notificationProviders: NotificationProvidersObject[];
-  organizationIntegrations: OrganizationIntegration[];
-} & DeprecatedAsyncComponent['state'];
-
-const typeMappedChildren = {
-  quota: QUOTA_FIELDS.map(field => field.name),
 };
+
+const typeMappedChildren: Record<string, string[]> = {
+  quota: QUOTA_FIELDS.map(field => field.name),
+  inbox: INBOX_FIELDS.map(field => field.name),
+};
+
+// Ideally, we could just use SUPPORTED_PROVIDERS here, but 'msteams' is not widely tested.
+const ALLOWED_PROVIDERS = new Set(SUPPORTED_PROVIDERS.filter(p => p.includes('slack')));
 
 const getQueryParams = (notificationType: string) => {
   // if we need multiple settings on this page
   // then omit the type so we can load all settings
   if (notificationType in typeMappedChildren) {
-    return null;
+    return {};
   }
   return {type: notificationType};
 };
 
-class NotificationSettingsByTypeV2 extends DeprecatedAsyncComponent<Props, State> {
-  providerModel = new FormModel();
+/**
+ * Converts legacy tuple choices `[value, label]` to options `{value, label}` for Select.
+ */
+function choicesToOptions(
+  choices: ReadonlyArray<readonly [string, string]>
+): Array<{label: string; value: string}> {
+  return choices.map(([value, label]) => ({value, label}));
+}
 
-  getDefaultState(): State {
-    return {
-      ...super.getDefaultState(),
-      notificationOptions: [],
-      notificationProviders: [],
-      identities: [],
-      organizationIntegrations: [],
-      defaultSettings: null,
-    };
+function DefaultNotificationField({
+  initialValue,
+  notificationType,
+  fieldMutationOptions,
+}: {
+  fieldMutationOptions: UseMutationOptions<
+    NotificationOptionsObject,
+    Error,
+    Record<string, string>
+  >;
+  initialValue: string;
+  notificationType: string;
+}) {
+  const fieldDef =
+    NOTIFICATION_SETTING_FIELDS[notificationType as NotificationSettingsType];
+
+  const choices = fieldDef.choices;
+  const help =
+    notificationType === 'spikeProtection'
+      ? t('This is the default for all projects under all organizations.')
+      : isGroupedByProject(notificationType)
+        ? t('This is the default for all projects.')
+        : t('This is the default for all organizations.');
+  const label = fieldDef.label;
+  const name = notificationType;
+
+  if (!choices) {
+    return null;
   }
+  const schema = z.object({[name]: z.string()});
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {notificationType} = this.props;
-    return [
-      [
-        'notificationOptions',
-        `/users/me/notification-options/`,
-        {query: getQueryParams(notificationType)},
-      ],
-      [
-        'notificationProviders',
-        `/users/me/notification-providers/`,
-        {query: getQueryParams(notificationType)},
-      ],
-      ['identities', `/users/me/identities/`, {query: {provider: 'slack'}}],
-      [
-        'organizationIntegrations',
-        `/users/me/organization-integrations/`,
-        {query: {provider: 'slack'}},
-      ],
-      ['defaultSettings', '/notification-defaults/'],
-    ];
+  return (
+    <AutoSaveForm
+      name={name}
+      schema={schema}
+      initialValue={initialValue}
+      mutationOptions={fieldMutationOptions}
+    >
+      {field => (
+        <field.Layout.Row label={label} hintText={help}>
+          <field.Select
+            value={field.state.value}
+            onChange={field.handleChange}
+            options={choicesToOptions(choices)}
+          />
+        </field.Layout.Row>
+      )}
+    </AutoSaveForm>
+  );
+}
+
+/**
+ * Warns that Slack notifications fall back to email for organizations where the
+ * user hasn't linked their Slack account.
+ */
+function UnlinkedSlackAlerts({
+  providers,
+  unlinkedSlackOrgs,
+  unlinkedSlackStagingOrgs,
+}: {
+  providers: string[];
+  unlinkedSlackOrgs: OrganizationSummary[];
+  unlinkedSlackStagingOrgs: OrganizationSummary[];
+}) {
+  return (
+    <Fragment>
+      {providers.includes('slack') && unlinkedSlackOrgs.length > 0 ? (
+        <UnlinkedAlert organizations={unlinkedSlackOrgs} />
+      ) : null}
+      {providers.includes('slack_staging') && unlinkedSlackStagingOrgs.length > 0 ? (
+        <UnlinkedAlert organizations={unlinkedSlackStagingOrgs} />
+      ) : null}
+    </Fragment>
+  );
+}
+
+/**
+ * Label for the delivery method dropdown, e.g. "Email, Slack", or "None" when
+ * nothing is selected.
+ */
+function getProviderTriggerLabel(
+  providerChoices: Array<{label: string; value: string}>,
+  selectedProviders: string[]
+): string {
+  const labels = providerChoices
+    .filter(choice => selectedProviders.includes(choice.value))
+    .map(choice => choice.label);
+
+  if (labels.length === 0) {
+    return t('None');
   }
+  return labels.join(', ');
+}
 
-  componentDidMount() {
-    super.componentDidMount();
+export function NotificationSettingsByType({notificationType}: Props) {
+  const organizations = useStore(OrganizationsStore, state => state.organizations);
+  const queryClient = useQueryClient();
+  const notificationOptions = apiOptions.as<NotificationOptionsObject[]>()(
+    '/users/$userId/notification-options/',
+    {path: {userId: 'me'}, query: getQueryParams(notificationType), staleTime: 30_000}
+  );
+  const providerOptions = apiOptions.as<NotificationProvidersObject[]>()(
+    '/users/$userId/notification-providers/',
+    {path: {userId: 'me'}, query: getQueryParams(notificationType), staleTime: 30_000}
+  );
+  const {data: notificationOptionData = [], status: notificationOptionStatus} =
+    useQuery(notificationOptions);
+  const {data: notificationProviders = [], status: notificationProviderStatus} =
+    useQuery(providerOptions);
+  const {data: allIdentities = [], status: identitiesStatus} = useQuery(
+    apiOptions.as<Identity[]>()('/users/$userId/identities/', {
+      path: {userId: 'me'},
+      staleTime: 30_000,
+    })
+  );
+  const identities = allIdentities.filter(identity =>
+    ALLOWED_PROVIDERS.has(identity?.identityProvider?.type as SupportedProviders)
+  );
+
+  const {data: allOrgIntegrations = [], status: organizationIntegrationStatus} = useQuery(
+    apiOptions.as<Array<OrganizationIntegration | null>>()(
+      '/users/$userId/organization-integrations/',
+      {path: {userId: 'me'}, query: {provider: [...ALLOWED_PROVIDERS]}, staleTime: 30_000}
+    )
+  );
+  const organizationIntegrations = allOrgIntegrations.filter(
+    (orgIntegration): orgIntegration is OrganizationIntegration =>
+      ALLOWED_PROVIDERS.has(orgIntegration?.provider.key as SupportedProviders)
+  );
+  const {data: defaultSettings, status: defaultSettingsStatus} = useQuery(
+    apiOptions.as<DefaultSettings>()('/notification-defaults/', {staleTime: 30_000})
+  );
+
+  useEffect(() => {
     trackAnalytics('notification_settings.tuning_page_viewed', {
       organization: null,
-      notification_type: this.props.notificationType,
+      notification_type: notificationType,
     });
-  }
+  }, [notificationType]);
 
-  trackTuningUpdated(tuningFieldType: string) {
+  const trackTuningUpdated = (tuningFieldType: string) => {
     trackAnalytics('notification_settings.updated_tuning_setting', {
       organization: null,
-      notification_type: this.props.notificationType,
+      notification_type: notificationType,
       tuning_field_type: tuningFieldType,
     });
-  }
+  };
 
-  getInitialTopOptionData(): {[key: string]: string} {
-    const {notificationType} = this.props;
-    const {notificationOptions, defaultSettings} = this.state;
-    const matchedOption = notificationOptions.find(
+  const getInitialTopOptionData = (): Record<string, string> => {
+    const matchedOption = notificationOptionData.find(
       option => option.type === notificationType && option.scopeType === 'user'
     );
     // if no match, fall back to the
     let defaultValue: string;
-    if (!matchedOption) {
+    if (matchedOption) {
+      defaultValue = matchedOption.value;
+    } else {
       if (defaultSettings) {
         defaultValue = defaultSettings.typeDefaults[notificationType]!;
       } else {
         // should never happen
         defaultValue = 'never';
       }
-    } else {
-      defaultValue = matchedOption.value;
     }
     // if we have child types, map the default
-    // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-    const childTypes: string[] = typeMappedChildren[notificationType] || [];
+    const childTypes = typeMappedChildren[notificationType] || [];
     const childTypesDefaults = Object.fromEntries(
       childTypes.map(childType => {
-        const childMatchedOption = notificationOptions.find(
+        const childMatchedOption = notificationOptionData.find(
           option => option.type === childType && option.scopeType === 'user'
         );
         return [childType, childMatchedOption ? childMatchedOption.value : defaultValue];
       })
     );
 
-    return {
-      [notificationType]: defaultValue,
-      ...childTypesDefaults,
-    };
-  }
-
-  isProviderSupported = (provider: SupportedProviders) => {
-    // email is always possible
-    if (provider === 'email') {
-      return true;
-    }
-    return this.getLinkedOrgs(provider).length > 0;
+    return {[notificationType]: defaultValue, ...childTypesDefaults};
   };
 
-  getProviders(): SupportedProviders[] {
-    const {notificationType} = this.props;
-    const {notificationProviders, defaultSettings} = this.state;
-
-    const relevantProviderSettings = notificationProviders.filter(
-      option => option.scopeType === 'user' && option.type === notificationType
-    );
-
-    return SUPPORTED_PROVIDERS.filter(this.isProviderSupported).filter(provider => {
-      const providerSetting = relevantProviderSettings.find(
-        option => option.provider === provider
-      );
-      // if there is a matched setting use that, otherwise check provider defaults
-      return providerSetting
-        ? providerSetting.value === 'always'
-        : defaultSettings?.providerDefaults.includes(provider);
-    });
-  }
-
-  getFields(): Field[] {
-    const {notificationType, organizations} = this.props;
-
-    const help = isGroupedByProject(notificationType)
-      ? t('This is the default for all projects.')
-      : t('This is the default for all organizations.');
-
-    const fields: Field[] = [];
-
-    // at least one org exists with am3 tiered plan
-    const hasOrgWithAm3 = organizations.some(organization =>
-      organization.features?.includes('am3-tier')
-    );
-
-    // at least one org exists without am3 tier plan
-    const hasOrgWithoutAm3 = organizations.some(
-      organization => !organization.features?.includes('am3-tier')
-    );
-
-    // at least one org exists with am2 tier plan
-    const hasOrgWithAm2 = organizations.some(organization =>
-      organization.features?.includes('am2-tier')
-    );
-
-    const excludeTransactions = hasOrgWithAm3 && !hasOrgWithoutAm3;
-    const includeSpans = hasOrgWithAm3;
-    const includeProfileDuration = hasOrgWithAm2 || hasOrgWithAm3;
-
-    // if a quota notification is not disabled, add in our dependent fields
-    // but do not show the top level controller
-    if (notificationType === 'quota') {
-      if (
-        organizations.some(organization =>
-          organization.features?.includes('spend-visibility-notifications')
-        )
-      ) {
-        fields.push(
-          ...SPEND_FIELDS.filter(field => {
-            if (field.name === 'quotaSpans' && !includeSpans) {
-              return false;
-            }
-            if (field.name === 'quotaTransactions' && excludeTransactions) {
-              return false;
-            }
-            if (field.name === 'quotaProfileDuration' && !includeProfileDuration) {
-              return false;
-            }
-            return true;
-          }).map(field => ({
-            ...field,
-            type: 'select' as const,
-            getData: (data: any) => {
-              return {
-                type: field.name,
-                scopeType: 'user',
-                scopeIdentifier: ConfigStore.get('user').id,
-                value: data[field.name],
-              };
-            },
-          }))
-        );
-      } else {
-        // TODO(isabella): Once GA, remove this case
-        fields.push(
-          ...QUOTA_FIELDS.filter(field => {
-            if (field.name === 'quotaSpans' && !includeSpans) {
-              return false;
-            }
-            if (field.name === 'quotaTransactions' && excludeTransactions) {
-              return false;
-            }
-            if (field.name === 'quotaProfileDuration' && !includeProfileDuration) {
-              return false;
-            }
-            return true;
-          }).map(field => ({
-            ...field,
-            type: 'select' as const,
-            getData: (data: any) => {
-              return {
-                type: field.name,
-                scopeType: 'user',
-                scopeIdentifier: ConfigStore.get('user').id,
-                value: data[field.name],
-              };
-            },
-          }))
-        );
-      }
-    } else {
-      const defaultField: Field = Object.assign(
-        {},
-        NOTIFICATION_SETTING_FIELDS[notificationType],
-        {
-          help,
-          defaultValue: 'always',
-          getData: (data: any) => {
-            return {
-              type: notificationType,
-              scopeType: 'user',
-              scopeIdentifier: ConfigStore.get('user').id,
-              value: data[notificationType],
-            };
-          },
-        }
-      );
-      fields.push(defaultField);
-    }
-
-    return fields;
-  }
-
-  getProviderFields(): Field[] {
-    const {notificationType} = this.props;
-    // get the choices but only the ones that are available to the user
-    const choices = (
-      NOTIFICATION_SETTING_FIELDS.provider!.choices as Array<[SupportedProviders, string]>
-    ).filter(([providerSlug]) => this.isProviderSupported(providerSlug));
-
-    const defaultField = Object.assign({}, NOTIFICATION_SETTING_FIELDS.provider, {
-      choices,
-      getData: (data: any) => {
-        return {
-          type: notificationType,
-          scopeType: 'user',
-          scopeIdentifier: ConfigStore.get('user').id,
-          providers: data.provider,
-          value: data[notificationType],
-        };
-      },
-    });
-    const fields: Field[] = [defaultField];
-    return fields;
-  }
-
-  getLinkedOrgs = (provider: SupportedProviders): OrganizationSummary[] => {
-    const {organizations} = this.props;
-    const {identities, organizationIntegrations} = this.state;
+  const getLinkedOrgs = (provider: SupportedProviders): OrganizationSummary[] => {
     const integrationExternalIDsByOrganizationID = Object.fromEntries(
       organizationIntegrations
         .filter(
@@ -335,158 +280,356 @@ class NotificationSettingsByTypeV2 extends DeprecatedAsyncComponent<Props, State
     });
   };
 
-  getUnlinkedOrgs = (provider: SupportedProviders): OrganizationSummary[] => {
-    const linkedOrgs = this.getLinkedOrgs(provider);
-    const {organizations} = this.props;
+  const getUnlinkedOrgs = (provider: SupportedProviders): OrganizationSummary[] => {
+    const linkedOrgs = getLinkedOrgs(provider);
     return organizations.filter(organization => !linkedOrgs.includes(organization));
   };
 
-  handleRemoveNotificationOption = async (id: string) => {
-    await this.api.requestPromise(`/users/me/notification-options/${id}/`, {
-      method: 'DELETE',
-    });
-    this.setState(state => {
-      const newNotificationOptions = state.notificationOptions.filter(
-        option => !(option.id.toString() === id.toString())
-      );
-      return {
-        notificationOptions: newNotificationOptions,
-      };
-    });
+  const isProviderSupported = (provider: SupportedProviders) => {
+    // email is always possible
+    if (provider === 'email') {
+      return true;
+    }
+    return getLinkedOrgs(provider).length > 0;
   };
 
-  handleAddNotificationOption = async (data: Omit<NotificationOptionsObject, 'id'>) => {
-    // TODO: add error handling
-    const notificationOption = await this.api.requestPromise(
-      '/users/me/notification-options/',
-      {
-        method: 'PUT',
-        data,
-      }
+  const getProviders = (): SupportedProviders[] => {
+    const relevantProviderSettings = notificationProviders.filter(
+      option => option.scopeType === 'user' && option.type === notificationType
     );
 
-    this.setState(state => {
-      return {
-        notificationOptions: [...state.notificationOptions, notificationOption],
-      };
+    return SUPPORTED_PROVIDERS.filter(isProviderSupported).filter(provider => {
+      const providerSetting = relevantProviderSettings.find(
+        option => option.provider === provider
+      );
+      // if there is a matched setting use that, otherwise check provider defaults
+      return providerSetting
+        ? providerSetting.value === 'always'
+        : defaultSettings?.providerDefaults.includes(provider);
     });
   };
 
-  handleEditNotificationOption = async (data: NotificationOptionsObject) => {
-    try {
-      const notificationOption: NotificationOptionsObject = await this.api.requestPromise(
-        '/users/me/notification-options/',
-        {
-          method: 'PUT',
-          data,
-        }
+  const removeNotificationMutation = useMutation({
+    mutationFn: (id: string) =>
+      fetchMutation({
+        method: 'DELETE',
+        url: getApiUrl('/users/$userId/notification-options/$notificationOptionId/', {
+          path: {userId: 'me', notificationOptionId: id},
+        }),
+      }),
+    onSuccess: (_, id) => {
+      queryClient.setQueryData(notificationOptions.queryKey, response =>
+        response?.json
+          ? {
+              ...response,
+              json: response.json.filter(
+                option => option.id.toString() !== id.toString()
+              ),
+            }
+          : response
       );
-      this.setState(state => {
-        // Replace the item in state
-        const newNotificationOptions = state.notificationOptions.map(option => {
-          if (option.id === data.id) {
-            return notificationOption;
-          }
-          return option;
+    },
+  });
+
+  const addNotificationMutation = useMutation({
+    mutationFn: (data: Omit<NotificationOptionsObject, 'id'>) =>
+      fetchMutation<NotificationOptionsObject>({
+        method: 'PUT',
+        url: getApiUrl('/users/$userId/notification-options/', {path: {userId: 'me'}}),
+        options: {},
+        data,
+      }),
+    onSuccess: notificationOption => {
+      queryClient.setQueryData(notificationOptions.queryKey, response => ({
+        ...response,
+        headers: response?.headers ?? {},
+        json: [...(response?.json ?? []), notificationOption],
+      }));
+    },
+  });
+
+  const deleteNotificationMutation = useMutation({
+    mutationFn: (data: NotificationOptionsObject) =>
+      fetchMutation<NotificationOptionsObject>({
+        method: 'PUT',
+        url: getApiUrl('/users/$userId/notification-options/', {path: {userId: 'me'}}),
+        options: {},
+        data,
+      }),
+    onSuccess: notificationOption => {
+      // Replace the item in state
+      queryClient.setQueryData(notificationOptions.queryKey, response =>
+        response?.json
+          ? {
+              ...response,
+              json: response.json.map(option =>
+                option.id === notificationOption.id ? notificationOption : option
+              ),
+            }
+          : response
+      );
+      toast.success(t('Updated notification setting'));
+    },
+    onError: () => {
+      toast.error(t('Unable to update notification setting'));
+    },
+  });
+
+  const unlinkedSlackOrgs = getUnlinkedOrgs('slack');
+  const unlinkedSlackStagingOrgs = getUnlinkedOrgs('slack_staging');
+  const {title, description} = ACCOUNT_NOTIFICATION_FIELDS[notificationType]!;
+
+  const entityType = isGroupedByProject(notificationType) ? 'project' : 'organization';
+
+  if (notificationType === 'quota' && ConfigStore.get('isSelfHosted')) {
+    return null;
+  }
+
+  if (
+    notificationOptionStatus === 'pending' ||
+    notificationProviderStatus === 'pending' ||
+    identitiesStatus === 'pending' ||
+    organizationIntegrationStatus === 'pending' ||
+    defaultSettingsStatus === 'pending'
+  ) {
+    return <LoadingIndicator />;
+  }
+
+  const initialTopOptionData = getInitialTopOptionData();
+  const initialProviders = getProviders();
+
+  const optionMutationOptions = (fieldName: string) =>
+    mutationOptions({
+      mutationFn: (data: Record<string, string>) =>
+        fetchMutation<NotificationOptionsObject>({
+          method: 'PUT',
+          url: getApiUrl('/users/$userId/notification-options/', {path: {userId: 'me'}}),
+          data: {
+            type: fieldName,
+            scopeType: 'user',
+            scopeIdentifier: ConfigStore.get('user').id,
+            value: data[fieldName],
+          },
+        }),
+      onSuccess: notificationOption => {
+        trackTuningUpdated('general');
+        queryClient.setQueryData(notificationOptions.queryKey, response => {
+          const existing = response?.json ?? [];
+          const json = existing.some(opt => opt.id === notificationOption.id)
+            ? existing.map(opt =>
+                opt.id === notificationOption.id ? notificationOption : opt
+              )
+            : [...existing, notificationOption];
+          return {...response, headers: response?.headers ?? {}, json};
         });
+      },
+    });
 
-        return {notificationOptions: newNotificationOptions};
-      });
-      addSuccessMessage(t('Updated notification setting'));
-    } catch (err) {
-      addErrorMessage(t('Unable to update notification setting'));
-    }
-  };
+  const providerChoices = (
+    NOTIFICATION_SETTING_FIELDS.provider.choices as Array<[SupportedProviders, string]>
+  )
+    .filter(([providerSlug]) => isProviderSupported(providerSlug))
+    .map(([value, label]) => ({value, label}));
 
-  renderBody() {
-    const {notificationType, organizations} = this.props;
-    const {notificationOptions} = this.state;
-    const unlinkedSlackOrgs = this.getUnlinkedOrgs('slack');
-    let notificationDetails = ACCOUNT_NOTIFICATION_FIELDS[notificationType]!;
-    // TODO(isabella): Once GA, remove this
-    if (
-      notificationType === 'quota' &&
-      organizations.some(org => org.features?.includes('spend-visibility-notifications'))
-    ) {
-      notificationDetails = {
-        ...notificationDetails,
-        title: t('Spend Notifications'),
-        description: t('Control the notifications you receive for organization spend.'),
-      };
-    }
-    const {title, description} = notificationDetails;
+  const providerSchema = z.object({provider: z.array(z.string()).min(1)});
+  // Inbox items always show up in the Inbox, so email and Slack are both optional.
+  const inboxProviderSchema = z.object({provider: z.array(z.string())});
 
-    const entityType = isGroupedByProject(notificationType) ? 'project' : 'organization';
+  const providerMutationOptions = mutationOptions({
+    mutationFn: (data: {provider: string[]}) =>
+      fetchMutation({
+        method: 'PUT',
+        url: getApiUrl('/users/$userId/notification-providers/', {path: {userId: 'me'}}),
+        data: {
+          type: notificationType,
+          scopeType: 'user',
+          scopeIdentifier: ConfigStore.get('user').id,
+          providers: data.provider,
+        },
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({queryKey: providerOptions.queryKey});
+    },
+  });
+
+  if (notificationType === 'inbox') {
+    // Inbox settings only allow user scope, so unlike the other types there are no
+    // org or project overrides.
     return (
       <Fragment>
-        <SentryDocumentTitle title={title} />
+        <SentryDocumentTitle title={t('Inbox Notifications')} />
         <SettingsPageHeader title={title} />
         {description && <TextBlock>{description}</TextBlock>}
-        <Observer>
-          {() => {
-            return this.providerModel
-              .getValue('provider')
-              ?.toString()
-              .includes('slack') && unlinkedSlackOrgs.length > 0 ? (
-              <UnlinkedAlert organizations={unlinkedSlackOrgs} />
-            ) : null;
-          }}
-        </Observer>
-        <Form
-          saveOnBlur
-          apiMethod="PUT"
-          apiEndpoint="/users/me/notification-options/"
-          initialData={this.getInitialTopOptionData()}
-          onSubmitSuccess={() => this.trackTuningUpdated('general')}
-        >
-          <TopJsonForm
-            title={
-              isGroupedByProject(notificationType)
-                ? t('All Projects')
-                : t('All Organizations')
-            }
-            fields={this.getFields()}
-          />
-        </Form>
-        {notificationType !== 'reports' && notificationType !== 'brokenMonitors' ? (
-          <Form
-            saveOnBlur
-            apiMethod="PUT"
-            apiEndpoint="/users/me/notification-providers/"
-            initialData={{provider: this.getProviders()}}
-            model={this.providerModel}
+        <FieldGroup>
+          {INBOX_FIELDS.map(field => {
+            // Toggles save the same always/never values as the other settings.
+            const schema = z.object({
+              [field.name]: z.boolean().transform(on => (on ? 'always' : 'never')),
+            });
+            return (
+              <AutoSaveForm
+                key={field.name}
+                name={field.name}
+                schema={schema}
+                initialValue={initialTopOptionData[field.name] !== 'never'}
+                mutationOptions={optionMutationOptions(field.name)}
+              >
+                {fieldApi => (
+                  <fieldApi.Layout.Row
+                    label={<Text bold>{field.label}</Text>}
+                    hintText={field.help}
+                  >
+                    <Flex justify="end">
+                      <fieldApi.Switch
+                        checked={fieldApi.state.value}
+                        onChange={fieldApi.handleChange}
+                      />
+                    </Flex>
+                  </fieldApi.Layout.Row>
+                )}
+              </AutoSaveForm>
+            );
+          })}
+        </FieldGroup>
+        <FieldGroup>
+          <AutoSaveForm
+            name="provider"
+            schema={inboxProviderSchema}
+            initialValue={initialProviders}
+            mutationOptions={providerMutationOptions}
           >
-            <BottomJsonForm fields={this.getProviderFields()} />
-          </Form>
-        ) : null}
-        <NotificationSettingsByEntity
-          notificationType={notificationType}
-          notificationOptions={notificationOptions}
-          organizations={this.props.organizations}
-          handleRemoveNotificationOption={this.handleRemoveNotificationOption}
-          handleAddNotificationOption={this.handleAddNotificationOption}
-          handleEditNotificationOption={this.handleEditNotificationOption}
-          entityType={entityType}
-        />
+            {field => (
+              <Fragment>
+                <UnlinkedSlackAlerts
+                  providers={field.state.value}
+                  unlinkedSlackOrgs={unlinkedSlackOrgs}
+                  unlinkedSlackStagingOrgs={unlinkedSlackStagingOrgs}
+                />
+                <field.Layout.Row
+                  label={<Text bold>{t('Send notifications to')}</Text>}
+                  hintText={t('Where notifications are delivered')}
+                >
+                  <Flex justify="end">
+                    <field.CompactSelect
+                      multiple
+                      value={field.state.value}
+                      onChange={field.handleChange}
+                      options={providerChoices}
+                      trigger={triggerProps => (
+                        <OverlayTrigger.Button {...triggerProps} style={{width: 'auto'}}>
+                          {getProviderTriggerLabel(providerChoices, field.state.value)}
+                        </OverlayTrigger.Button>
+                      )}
+                    />
+                  </Flex>
+                </field.Layout.Row>
+              </Fragment>
+            )}
+          </AutoSaveForm>
+        </FieldGroup>
       </Fragment>
     );
   }
+
+  return (
+    <Fragment>
+      <SentryDocumentTitle title={title} />
+      <SettingsPageHeader title={title} />
+      {description && <TextBlock>{description}</TextBlock>}
+      {notificationType !== 'reports' && (
+        <FieldGroup
+          title={
+            isGroupedByProject(notificationType)
+              ? t('All Projects')
+              : t('All Organizations')
+          }
+        >
+          {notificationType === 'quota' ? (
+            QUOTA_FIELDS.map(field => {
+              const schema = z.object({[field.name]: z.string()});
+              return (
+                <AutoSaveForm
+                  key={field.name}
+                  name={field.name}
+                  schema={schema}
+                  initialValue={initialTopOptionData[field.name] ?? 'always'}
+                  mutationOptions={optionMutationOptions(field.name)}
+                >
+                  {fieldApi => (
+                    <fieldApi.Layout.Row label={field.label} hintText={field.help}>
+                      <fieldApi.Select
+                        value={fieldApi.state.value}
+                        onChange={fieldApi.handleChange}
+                        options={choicesToOptions(field.choices)}
+                      />
+                    </fieldApi.Layout.Row>
+                  )}
+                </AutoSaveForm>
+              );
+            })
+          ) : (
+            <DefaultNotificationField
+              notificationType={notificationType}
+              initialValue={initialTopOptionData[notificationType] ?? 'always'}
+              fieldMutationOptions={optionMutationOptions(notificationType)}
+            />
+          )}
+        </FieldGroup>
+      )}
+      {notificationType !== 'reports' && notificationType !== 'brokenMonitors' ? (
+        <FieldGroup title={t('Delivery Method')}>
+          <AutoSaveForm
+            name="provider"
+            schema={providerSchema}
+            initialValue={initialProviders}
+            mutationOptions={providerMutationOptions}
+          >
+            {field => (
+              <Fragment>
+                <UnlinkedSlackAlerts
+                  providers={field.state.value ?? initialProviders}
+                  unlinkedSlackOrgs={unlinkedSlackOrgs}
+                  unlinkedSlackStagingOrgs={unlinkedSlackStagingOrgs}
+                />
+                <field.Layout.Row
+                  label={t('Delivery Method')}
+                  hintText={t('Where personal notifications will be sent.')}
+                >
+                  <field.Select
+                    multiple
+                    value={field.state.value}
+                    onChange={field.handleChange}
+                    options={providerChoices}
+                  />
+                </field.Layout.Row>
+              </Fragment>
+            )}
+          </AutoSaveForm>
+        </FieldGroup>
+      ) : null}
+      {notificationType === 'reports' ? (
+        <WeeklyReportProjectExclusions
+          organizations={organizations}
+          notificationOptions={notificationOptionData}
+          handleRemoveNotificationOption={id => removeNotificationMutation.mutate(id)}
+          handleAddNotificationOption={option => addNotificationMutation.mutate(option)}
+          handleEditNotificationOption={option =>
+            deleteNotificationMutation.mutate(option)
+          }
+        />
+      ) : (
+        <NotificationSettingsByEntity
+          notificationType={notificationType}
+          notificationOptions={notificationOptionData}
+          organizations={organizations}
+          handleRemoveNotificationOption={id => removeNotificationMutation.mutate(id)}
+          handleAddNotificationOption={option => addNotificationMutation.mutate(option)}
+          handleEditNotificationOption={option =>
+            deleteNotificationMutation.mutate(option)
+          }
+          entityType={entityType}
+        />
+      )}
+    </Fragment>
+  );
 }
-
-export default withOrganizations(NotificationSettingsByTypeV2);
-
-const TopJsonForm = styled(JsonForm)`
-  ${Panel} {
-    border-bottom: 0;
-    margin-bottom: 0;
-    border-bottom-right-radius: 0;
-    border-bottom-left-radius: 0;
-  }
-`;
-
-const BottomJsonForm = styled(JsonForm)`
-  ${Panel} {
-    border-top-right-radius: 0;
-    border-top-left-radius: 0;
-  }
-`;

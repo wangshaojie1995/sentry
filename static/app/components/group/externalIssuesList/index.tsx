@@ -1,90 +1,70 @@
-import type {ReactNode} from 'react';
 import {Fragment} from 'react';
 
-import AlertLink from 'sentry/components/alertLink';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import ExternalIssueActions from 'sentry/components/group/externalIssuesList/externalIssueActions';
-import type {
-  ExternalIssueType,
-  IntegrationComponent,
-  PluginActionComponent,
-  PluginIssueComponent,
-  SentryAppIssueComponent,
-} from 'sentry/components/group/externalIssuesList/types';
-import useExternalIssueData from 'sentry/components/group/externalIssuesList/useExternalIssueData';
-import PluginActions from 'sentry/components/group/pluginActions';
-import SentryAppExternalIssueActions from 'sentry/components/group/sentryAppExternalIssueActions';
-import IssueSyncListElement from 'sentry/components/issueSyncListElement';
-import Placeholder from 'sentry/components/placeholder';
-import * as SidebarSection from 'sentry/components/sidebarSection';
+import {Link} from '@sentry/scraps/link';
+
+import {Placeholder} from 'sentry/components/placeholder';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
-import type {Project} from 'sentry/types/project';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-type Props = {
+import type {GroupIntegrationIssueResult} from './hooks/types';
+import {useGroupExternalIssues} from './hooks/useGroupExternalIssues';
+import {InlineIssueTrackerActions} from './issueTrackerActions';
+import {LinkedIssueRows} from './linkedIssueRows';
+
+interface ExternalIssueListProps {
   event: Event;
   group: Group;
-  project: Project;
-};
+}
 
-export default function ExternalIssueList({group, event, project}: Props) {
+interface ExternalIssueListContentProps extends GroupIntegrationIssueResult {
+  showInlineIssueTrackerActions?: boolean;
+}
+
+export function ExternalIssueList({group, event}: ExternalIssueListProps) {
+  const externalIssueData = useGroupExternalIssues({group, event});
+
+  return (
+    <ExternalIssueListContent
+      integrations={externalIssueData.integrations}
+      isLoading={externalIssueData.isLoading}
+      linkedIssues={externalIssueData.linkedIssues}
+      showInlineIssueTrackerActions
+    />
+  );
+}
+
+export function ExternalIssueListContent({
+  integrations,
+  isLoading,
+  linkedIssues,
+  showInlineIssueTrackerActions,
+}: ExternalIssueListContentProps) {
   const organization = useOrganization();
-  const {isLoading, actions} = useExternalIssueData({
-    group,
-    event,
-    project,
-  });
 
   if (isLoading) {
+    return <Placeholder height="34px" />;
+  }
+
+  const hasLinkedIssuesOrIntegrations = integrations.length || linkedIssues.length;
+  if (!hasLinkedIssuesOrIntegrations) {
     return (
-      <SidebarSection.Wrap data-test-id="linked-issues">
-        <SidebarSection.Title>{t('Issue Tracking')}</SidebarSection.Title>
-        <SidebarSection.Content>
-          <Placeholder height="120px" />
-        </SidebarSection.Content>
-      </SidebarSection.Wrap>
+      <Link to={`/settings/${organization.slug}/integrations/?category=issue%20tracking`}>
+        {t('Track this issue in Jira, GitHub, etc.')}
+      </Link>
     );
   }
 
-  const renderers: Record<ExternalIssueType, (props: any) => ReactNode> = {
-    'sentry-app-issue': ({sentryApp, ...props}: SentryAppIssueComponent['props']) => (
-      <ErrorBoundary key={sentryApp.slug} mini>
-        <SentryAppExternalIssueActions {...props} />
-      </ErrorBoundary>
-    ),
-    'integration-issue': (props: IntegrationComponent['props']) => (
-      <ExternalIssueActions {...props} />
-    ),
-    'plugin-action': ({plugin}: PluginActionComponent['props']) => (
-      <IssueSyncListElement externalIssueLink={(plugin as any)[1]}>
-        {(plugin as any)[0]}
-      </IssueSyncListElement>
-    ),
-    'plugin-issue': (props: PluginIssueComponent['props']) => (
-      <PluginActions {...props} />
-    ),
-  };
+  const showIssueTrackerActions =
+    Boolean(showInlineIssueTrackerActions) && integrations.length > 0;
 
   return (
-    <SidebarSection.Wrap data-test-id="linked-issues">
-      <SidebarSection.Title>{t('Issue Tracking')}</SidebarSection.Title>
-      <SidebarSection.Content>
-        {actions.length ? (
-          actions.map(({type, key, props}) => (
-            <Fragment key={key}>{renderers[type](props)}</Fragment>
-          ))
-        ) : (
-          <AlertLink
-            priority="muted"
-            size="small"
-            to={`/settings/${organization.slug}/integrations/?category=issue%20tracking`}
-          >
-            {t('Track this issue in Jira, GitHub, etc.')}
-          </AlertLink>
-        )}
-      </SidebarSection.Content>
-    </SidebarSection.Wrap>
+    <Fragment>
+      {linkedIssues.length > 0 && <LinkedIssueRows linkedIssues={linkedIssues} />}
+      {showIssueTrackerActions && (
+        <InlineIssueTrackerActions integrations={integrations} />
+      )}
+    </Fragment>
   );
 }

@@ -1,6 +1,6 @@
 import {renderHook} from 'sentry-test/reactTestingLibrary';
 
-import useTimeout from './useTimeout';
+import {useTimeout} from './useTimeout';
 
 jest.useFakeTimers();
 
@@ -13,9 +13,7 @@ describe('useTimeout', () => {
   });
 
   it('should timeout after a specified delay', () => {
-    const {result} = renderHook(useTimeout, {
-      initialProps: {timeMs, onTimeout},
-    });
+    const {result} = renderHook(useTimeout, {initialProps: {timeMs, onTimeout}});
 
     result.current.start();
     expect(onTimeout).not.toHaveBeenCalled();
@@ -26,9 +24,7 @@ describe('useTimeout', () => {
   });
 
   it('should call the callback if a timeout is ended early', () => {
-    const {result} = renderHook(useTimeout, {
-      initialProps: {timeMs, onTimeout},
-    });
+    const {result} = renderHook(useTimeout, {initialProps: {timeMs, onTimeout}});
 
     result.current.start();
     expect(onTimeout).not.toHaveBeenCalled();
@@ -38,9 +34,7 @@ describe('useTimeout', () => {
   });
 
   it('should not exec the callback if a timeout is cancelled', () => {
-    const {result} = renderHook(useTimeout, {
-      initialProps: {timeMs, onTimeout},
-    });
+    const {result} = renderHook(useTimeout, {initialProps: {timeMs, onTimeout}});
 
     result.current.start();
     expect(onTimeout).not.toHaveBeenCalled();
@@ -77,7 +71,7 @@ describe('useTimeout', () => {
     expect(result.current.start).not.toBe(firstRender.start);
   });
 
-  it('should return a new start() and end() method when onTimeout changes', () => {
+  it('should not return a new start() and end() method when onTimeout changes', () => {
     const {result, rerender} = renderHook(useTimeout, {
       initialProps: {timeMs, onTimeout},
     });
@@ -88,14 +82,12 @@ describe('useTimeout', () => {
 
     expect(result.current.cancel).toBe(firstRender.cancel);
 
-    expect(result.current.start).not.toBe(firstRender.start);
-    expect(result.current.end).not.toBe(firstRender.end);
+    expect(result.current.start).toBe(firstRender.start);
+    expect(result.current.end).toBe(firstRender.end);
   });
 
   it('should not exec the callback after unmount', () => {
-    const {result, unmount} = renderHook(useTimeout, {
-      initialProps: {timeMs, onTimeout},
-    });
+    const {result, unmount} = renderHook(useTimeout, {initialProps: {timeMs, onTimeout}});
 
     result.current.start();
 

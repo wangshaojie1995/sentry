@@ -1,101 +1,178 @@
+import {useMemo} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
+import type {MenuItemProps} from '@sentry/scraps/dropdownMenu';
+import {InfoText} from '@sentry/scraps/info';
+import {Container as ScrapsContainer} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Link from 'sentry/components/links/link';
-import TimeSince from 'sentry/components/timeSince';
-import {Tooltip} from 'sentry/components/tooltip';
-import {space} from 'sentry/styles/space';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {
+  type CaseInsensitive,
+  useCaseInsensitivity,
+} from 'sentry/components/searchQueryBuilder/hooks';
+import {TimeSince} from 'sentry/components/timeSince';
+import {t, tct} from 'sentry/locale';
+import type {Project} from 'sentry/types/project';
+import {defined} from 'sentry/utils/defined';
 import type {TableDataRow} from 'sentry/utils/discover/discoverQuery';
+import {nullableValue} from 'sentry/utils/discover/emptyFieldValues';
 import type {EventData, MetaType} from 'sentry/utils/discover/eventView';
-import EventView from 'sentry/utils/discover/eventView';
-import {getFieldRenderer, nullableValue} from 'sentry/utils/discover/fieldRenderers';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {getFieldRenderer, renderUrlCellValue} from 'sentry/utils/discover/fieldRenderers';
 import {Container} from 'sentry/utils/discover/styles';
 import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
 import {getShortEventId} from 'sentry/utils/events';
-import {generateProfileFlamechartRouteWithQuery} from 'sentry/utils/profiling/routes';
-import {isUrl} from 'sentry/utils/string/isUrl';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
-import CellAction, {updateQuery} from 'sentry/views/discover/table/cellAction';
-import type {TableColumn} from 'sentry/views/discover/table/types';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 import {
-  useExploreQuery,
-  useSetExploreQuery,
-} from 'sentry/views/explore/contexts/pageParamsContext';
-import {TraceViewSources} from 'sentry/views/performance/newTraceDetails/traceHeader/breadcrumbs';
-import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/utils';
+  type Actions,
+  CellAction,
+  updateQuery,
+} from 'sentry/views/discover/table/cellAction';
+import type {TableColumn} from 'sentry/views/discover/table/types';
+import {ALLOWED_CELL_ACTIONS} from 'sentry/views/explore/components/cellActions';
+import {
+  useReadQueriesFromLocation,
+  useUpdateQueryAtIndex,
+} from 'sentry/views/explore/multiQueryMode/locationUtils';
+import {
+  useQueryParamsQuery,
+  useSetQueryParamsQuery,
+} from 'sentry/views/explore/queryParams/context';
+import {SpanFields} from 'sentry/views/insights/types';
+import {TraceViewSources} from 'sentry/views/performance/traceDetails/traceHeader/traceViewSources';
+import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/traceUrl';
 
-import {ALLOWED_CELL_ACTIONS} from '../components/table';
+import {getSimilarEventsUrl, isPartialSpanOrTraceData} from './tracesTable/utils';
 
 interface FieldProps {
-  column: TableColumn<keyof TableDataRow>;
   data: EventData;
   meta: MetaType;
+  allowActions?: Actions[];
+  column?: TableColumn<keyof TableDataRow>;
+  disableTraceLinks?: boolean;
+  extraMenuItems?: MenuItemProps[];
+  tooltipTitle?: React.ReactNode;
   unit?: string;
+  usePortalOnDropdown?: boolean;
 }
 
-export function FieldRenderer({data, meta, unit, column}: FieldProps) {
-  const location = useLocation();
-  const organization = useOrganization();
-  const userQuery = useExploreQuery();
-  const setUserQuery = useSetExploreQuery();
-  const dateSelection = EventView.fromLocation(location).normalizeDateSelection(location);
-  const query = new MutableSearch(userQuery);
-  const field = column.name;
+export function FieldRenderer({
+  data,
+  meta,
+  unit,
+  column,
+  allowActions,
+  disableTraceLinks,
+  extraMenuItems,
+  tooltipTitle,
+  usePortalOnDropdown,
+}: FieldProps) {
+  const userQuery = useQueryParamsQuery();
+  const setUserQuery = useSetQueryParamsQuery();
 
-  const renderer = getExploreFieldRenderer(field, meta);
+  return (
+    <BaseExploreFieldRenderer
+      data={data}
+      meta={meta}
+      unit={unit}
+      column={column}
+      allowActions={allowActions}
+      disableTraceLinks={disableTraceLinks}
+      extraMenuItems={extraMenuItems}
+      tooltipTitle={tooltipTitle}
+      userQuery={userQuery}
+      setUserQuery={setUserQuery}
+      usePortalOnDropdown={usePortalOnDropdown}
+    />
+  );
+}
 
-  let rendered = renderer(data, {
-    location,
-    organization,
-    unit,
-  });
+interface MultiQueryFieldProps extends FieldProps {
+  index: number;
+}
 
-  if (field === 'timestamp') {
-    const date = new Date(data.timestamp);
-    rendered = <StyledTimeSince unitStyle="extraShort" date={date} tooltipShowSeconds />;
+export function MultiQueryFieldRenderer({
+  data,
+  meta,
+  unit,
+  column,
+  index,
+  extraMenuItems,
+  tooltipTitle,
+}: MultiQueryFieldProps) {
+  const queries = useReadQueriesFromLocation();
+  const userQuery = queries[index]?.query ?? '';
+  const updateQuerySearch = useUpdateQueryAtIndex(index);
+
+  return (
+    <BaseExploreFieldRenderer
+      data={data}
+      meta={meta}
+      unit={unit}
+      column={column}
+      extraMenuItems={extraMenuItems}
+      tooltipTitle={tooltipTitle}
+      userQuery={userQuery}
+      setUserQuery={(query: string) => updateQuerySearch({query})}
+      caseInsensitive={queries[index]?.caseInsensitive === '1' ? true : null}
+    />
+  );
+}
+
+interface BaseFieldProps extends FieldProps {
+  setUserQuery: (query: string) => void;
+  userQuery: string;
+  caseInsensitive?: CaseInsensitive;
+}
+
+function BaseExploreFieldRenderer({
+  data,
+  meta,
+  unit,
+  column,
+  allowActions,
+  disableTraceLinks,
+  extraMenuItems,
+  userQuery,
+  setUserQuery,
+  tooltipTitle,
+  usePortalOnDropdown,
+  caseInsensitive: queryCaseInsensitive,
+}: BaseFieldProps) {
+  if (!defined(column)) {
+    return nullableValue(null);
   }
 
-  if (field === 'trace') {
-    const target = getTraceDetailsUrl({
-      traceSlug: data.trace,
-      timestamp: data.timestamp,
-      organization,
-      dateSelection,
-      location,
-      source: TraceViewSources.TRACES,
-    });
+  let rendered: React.ReactNode = (
+    <ExploreFieldValue
+      data={data}
+      meta={meta}
+      unit={unit}
+      column={column}
+      disableTraceLinks={disableTraceLinks}
+      queryCaseInsensitive={queryCaseInsensitive}
+    />
+  );
 
-    rendered = <Link to={target}>{rendered}</Link>;
+  if (String(column.key) === 'id') {
+    return rendered;
   }
 
-  if (['id', 'span_id', 'transaction.id'].includes(field)) {
-    const spanId = field === 'transaction.id' ? undefined : data.span_id ?? data.id;
-    const target = generateLinkToEventInTraceView({
-      projectSlug: data.project,
-      traceSlug: data.trace,
-      timestamp: data.timestamp,
-      targetId: data['transaction.span_id'],
-      eventId: undefined,
-      organization,
-      location,
-      spanId,
-      source: TraceViewSources.TRACES,
-    });
-
-    rendered = <Link to={target}>{rendered}</Link>;
-  }
-
-  if (field === 'profile.id') {
-    const target = generateProfileFlamechartRouteWithQuery({
-      orgSlug: organization.slug,
-      projectSlug: data.project,
-      profileId: data['profile.id'],
-    });
-    rendered = <Link to={target}>{rendered}</Link>;
+  if (defined(tooltipTitle)) {
+    rendered = (
+      <Tooltip title={tooltipTitle} showOnlyOnOverflow containerDisplayMode="block">
+        {rendered}
+      </Tooltip>
+    );
   }
 
   return (
@@ -103,25 +180,202 @@ export function FieldRenderer({data, meta, unit, column}: FieldProps) {
       column={column}
       dataRow={data as TableDataRow}
       handleCellAction={(actions, value) => {
+        const query = new MutableSearch(userQuery);
         updateQuery(query, actions, column, value);
         setUserQuery(query.formatString());
       }}
-      allowActions={ALLOWED_CELL_ACTIONS}
+      allowActions={allowActions ?? ALLOWED_CELL_ACTIONS}
+      extraMenuItems={extraMenuItems}
+      usePortalOnDropdown={usePortalOnDropdown}
     >
       {rendered}
     </CellAction>
   );
 }
 
+function ExploreFieldValue({
+  data,
+  meta,
+  unit,
+  column,
+  disableTraceLinks,
+  queryCaseInsensitive,
+}: Pick<FieldProps, 'data' | 'meta' | 'unit' | 'disableTraceLinks'> & {
+  column: TableColumn<keyof TableDataRow>;
+  queryCaseInsensitive?: CaseInsensitive;
+}) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const organization = useOrganization();
+  const theme = useTheme();
+  const {selection} = usePageFilters();
+  const [pageCaseInsensitive] = useCaseInsensitivity();
+  const caseInsensitive = queryCaseInsensitive ?? pageCaseInsensitive;
+  const dateSelection = EventView.fromLocation(location).normalizeDateSelection(location);
+  const {projects} = useProjects();
+  const projectsMap = useMemo(() => {
+    return projects.reduce<Record<string, Project>>((acc, project) => {
+      acc[project.slug] = project;
+      return acc;
+    }, {});
+  }, [projects]);
+
+  const project = projectsMap[data.project];
+
+  const field = String(column.key);
+
+  const renderer = getExploreFieldRenderer(field, meta, projectsMap);
+
+  let rendered = renderer(data, {
+    location,
+    navigate,
+    organization,
+    theme,
+    unit,
+    projects,
+  });
+
+  if (field === 'timestamp') {
+    const date = new Date(data.timestamp);
+    rendered = <StyledTimeSince unitStyle="short" date={date} tooltipShowSeconds />;
+  }
+
+  if (field === 'trace' && !disableTraceLinks) {
+    if (isPartialSpanOrTraceData(data.timestamp)) {
+      const queryString = new MutableSearch('');
+
+      if (data?.['span.name']) {
+        queryString.addFilterValue('span.name', data['span.name']);
+      }
+
+      if (data?.['span.description']) {
+        queryString.addFilterValue('span.description', data['span.description']);
+      }
+      rendered = (
+        <ScrapsContainer maxWidth="fit-content">
+          <InfoText
+            title={
+              <Text>
+                {tct(
+                  'Trace is older than 30 days. [similarTraces] in the past 24 hours.',
+                  {
+                    similarTraces: (
+                      <Link
+                        to={getSimilarEventsUrl({
+                          caseInsensitive,
+                          queryString: queryString.formatString(),
+                          table: 'trace',
+                          organization,
+                          projectIds: defined(project?.id)
+                            ? [parseInt(project.id, 10)]
+                            : selection.projects,
+                          selection,
+                        })}
+                      >
+                        {t('View similar traces')}
+                      </Link>
+                    ),
+                  }
+                )}
+              </Text>
+            }
+            variant="muted"
+          >
+            {rendered}
+          </InfoText>
+        </ScrapsContainer>
+      );
+    } else {
+      const target = getTraceDetailsUrl({
+        traceSlug: data.trace,
+        timestamp: data.timestamp,
+        organization,
+        dateSelection,
+        location,
+        source: TraceViewSources.TRACES,
+      });
+
+      rendered = <Link to={target}>{rendered}</Link>;
+    }
+  }
+
+  if (!disableTraceLinks && ['id', 'span_id', 'transaction.id'].includes(field)) {
+    const spanId = field === 'transaction.id' ? undefined : (data.span_id ?? data.id);
+
+    if (isPartialSpanOrTraceData(data.timestamp)) {
+      const queryString = new MutableSearch('');
+
+      if (field === 'transaction.id') {
+        queryString.addFilterValue('is_transaction', 'true');
+      }
+
+      if (data?.['span.name']) {
+        queryString.addFilterValue('span.name', data['span.name']);
+      }
+
+      if (data?.['span.description']) {
+        queryString.addFilterValue('span.description', data['span.description']);
+      }
+
+      rendered = (
+        <ScrapsContainer maxWidth="fit-content">
+          <InfoText
+            title={
+              <Text>
+                {tct('Span is older than 30 days. [similarSpans] in the past 24 hours.', {
+                  similarSpans: (
+                    <Link
+                      to={getSimilarEventsUrl({
+                        caseInsensitive,
+                        queryString: queryString.formatString(),
+                        organization,
+                        projectIds: defined(project?.id)
+                          ? [parseInt(project.id, 10)]
+                          : selection.projects,
+                        selection,
+                      })}
+                    >
+                      {t('View similar spans')}
+                    </Link>
+                  ),
+                })}
+              </Text>
+            }
+            variant="muted"
+          >
+            {rendered}
+          </InfoText>
+        </ScrapsContainer>
+      );
+    } else {
+      const target = generateLinkToEventInTraceView({
+        traceSlug: data.trace,
+        timestamp: data.timestamp,
+        targetId: data['transaction.span_id'],
+        eventId: undefined,
+        organization,
+        location,
+        spanId,
+        source: TraceViewSources.TRACES,
+      });
+
+      rendered = <Link to={target}>{rendered}</Link>;
+    }
+  }
+
+  return rendered;
+}
+
 function getExploreFieldRenderer(
   field: string,
-  meta: MetaType
+  meta: MetaType,
+  projects: Record<string, Project>
 ): ReturnType<typeof getFieldRenderer> {
   if (field === 'id' || field === 'span_id') {
     return eventIdRenderFunc(field);
   }
-  if (field === 'span.description') {
-    return SpanDescriptionRenderer;
+  if (field === SpanFields.NAME) {
+    return spanDescriptionRenderFunc(SpanFields.NAME, projects);
   }
   return getFieldRenderer(field, meta, false);
 }
@@ -138,39 +392,37 @@ function eventIdRenderFunc(field: string) {
   return renderer;
 }
 
-function SpanDescriptionRenderer(data: EventData) {
-  const {projects} = useProjects();
-  const project = projects.find(p => p.slug === data.project);
+function spanDescriptionRenderFunc(field: string, projects: Record<string, Project>) {
+  function renderer(data: EventData) {
+    const project = projects[data.project];
 
-  const value = data['span.description'];
+    const value = data[field];
 
-  return (
-    <span>
-      <Tooltip
-        title={value}
-        containerDisplayMode="block"
-        showOnlyOnOverflow
-        maxWidth={400}
-      >
-        <Description>
-          {project && (
-            <ProjectBadge
-              project={project ? project : {slug: data.project}}
-              avatarSize={16}
-              hideName
-            />
-          )}
-          <WrappingText>
-            {isUrl(value) ? (
-              <ExternalLink href={value}>{value}</ExternalLink>
-            ) : (
-              nullableValue(value)
+    return (
+      <span>
+        <Tooltip
+          title={value}
+          containerDisplayMode="block"
+          showOnlyOnOverflow
+          maxWidth={400}
+        >
+          <Description>
+            {project && (
+              <ProjectBadge
+                project={project ? project : {slug: data.project}}
+                avatarSize={16}
+                avatarProps={{hasTooltip: true, tooltip: project.slug}}
+                hideName
+                disableLink
+              />
             )}
-          </WrappingText>
-        </Description>
-      </Tooltip>
-    </span>
-  );
+            <WrappingText>{renderUrlCellValue(value)}</WrappingText>
+          </Description>
+        </Tooltip>
+      </span>
+    );
+  }
+  return renderer;
 }
 
 const StyledTimeSince = styled(TimeSince)`
@@ -178,14 +430,20 @@ const StyledTimeSince = styled(TimeSince)`
 `;
 
 const Description = styled('div')`
-  ${p => p.theme.overflowEllipsis};
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
 `;
 
 const WrappingText = styled('div')`
-  ${p => p.theme.overflowEllipsis};
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   width: auto;
 `;

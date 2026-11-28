@@ -9,16 +9,16 @@ interface Props {
 export function AutoSizedText({children}: Props) {
   const childRef = useRef<HTMLDivElement>(null);
 
-  const fontSize = useRef<number>(0);
-  const fontSizeLowerBound = useRef<number>(0);
-  const fontSizeUpperBound = useRef<number>(0);
+  const fontSize = useRef(0);
+  const fontSizeLowerBound = useRef(0);
+  const fontSizeUpperBound = useRef(0);
 
   useLayoutEffect(() => {
     const childElement = childRef.current; // This is `SizedChild`
     const parentElement = childRef.current?.parentElement; // This is the parent of `AutoSizedText`
 
     if (!childElement || !parentElement) {
-      return undefined;
+      return;
     }
 
     if (!window.ResizeObserver) {
@@ -28,8 +28,9 @@ export function AutoSizedText({children}: Props) {
       const childDimensions = getElementDimensions(childElement);
       const parentDimensions = getElementDimensions(parentElement);
 
+      // oxlint-disable-next-line react/immutability
       adjustFontSize(childDimensions, parentDimensions);
-      return undefined;
+      return;
     }
 
     // On component first mount, register a `ResizeObserver` on the containing element. The handler fires
@@ -96,6 +97,7 @@ export function AutoSizedText({children}: Props) {
     return () => {
       observer.disconnect();
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
   }, []);
 
   const adjustFontSize = (childDimensions: Dimensions, parentDimensions: Dimensions) => {
@@ -145,16 +147,10 @@ const ITERATION_LIMIT = 20;
 // finish in under 5ms.
 const MAXIMUM_DIFFERENCE = 1; // px
 
-type Dimensions = {
-  height: number;
-  width: number;
-};
+type Dimensions = {height: number; width: number};
 
 function getElementDimensions(element: HTMLElement): Dimensions {
   const bbox = element.getBoundingClientRect();
 
-  return {
-    width: bbox.width,
-    height: bbox.height,
-  };
+  return {width: bbox.width, height: bbox.height};
 }

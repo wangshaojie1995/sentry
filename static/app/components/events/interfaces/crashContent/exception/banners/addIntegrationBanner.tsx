@@ -1,11 +1,14 @@
 import styled from '@emotion/styled';
+import {IconClose} from '@sentry/icons/close';
 
 import addIntegrationProvider from 'sentry-images/spot/add-integration-provider.svg';
 
-import {Button, LinkButton} from 'sentry/components/button';
-import {IconClose} from 'sentry/icons';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Image} from '@sentry/scraps/image';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 
 interface AddIntegrationBannerProps {
   onDismiss: () => void;
@@ -16,15 +19,23 @@ interface AddIntegrationBannerProps {
  * Displayed when there are no installed source integrations (github/gitlab/etc)
  */
 export function AddIntegrationBanner({orgSlug, onDismiss}: AddIntegrationBannerProps) {
+  const title = t('Connect with Git Providers');
+
   return (
-    <StacktraceIntegrationBannerWrapper>
-      <div>
-        <IntegationBannerTitle>{t('Connect with Git Providers')}</IntegationBannerTitle>
-        <IntegationBannerDescription>
-          {t(
-            'Install Git providers (GitHub, GitLab…) to enable features like code mapping and stack trace linking.'
-          )}
-        </IntegationBannerDescription>
+    <Banner>
+      <Stack gap="lg">
+        <Stack gap="md">
+          <Text as="div" bold size="xl">
+            {title}
+          </Text>
+          <Container maxWidth="340px">
+            <Text as="div">
+              {t(
+                'Install Git providers (GitHub, GitLab…) to enable features like code mapping and stack trace linking.'
+              )}
+            </Text>
+          </Container>
+        </Stack>
         <LinkButton
           to={{
             pathname: `/settings/${orgSlug}/integrations/`,
@@ -35,63 +46,57 @@ export function AddIntegrationBanner({orgSlug, onDismiss}: AddIntegrationBannerP
         >
           {t('Get Started')}
         </LinkButton>
-      </div>
-      <IntegrationBannerImage src={addIntegrationProvider} />
-      <CloseBannerButton
-        borderless
-        priority="link"
-        aria-label={t('Dismiss')}
-        icon={<IconClose color="subText" />}
-        size="xs"
-        onClick={onDismiss}
-      />
-    </StacktraceIntegrationBannerWrapper>
+      </Stack>
+      <Container
+        bottom="0"
+        display={{zero: 'none', xl: 'block'}}
+        pointerEvents="none"
+        position="absolute"
+        right="4rem"
+      >
+        <Image alt={title} src={addIntegrationProvider} width="auto" />
+      </Container>
+      <Flex
+        align="start"
+        inset="0"
+        justify="end"
+        padding="xl"
+        pointerEvents="none"
+        position="absolute"
+      >
+        <Container pointerEvents="auto">
+          <Button
+            variant="link"
+            aria-label={t('Dismiss')}
+            icon={<IconClose variant="muted" />}
+            size="xs"
+            onClick={onDismiss}
+          />
+        </Container>
+      </Flex>
+    </Banner>
   );
 }
 
-export const StacktraceIntegrationBannerWrapper = styled('div')`
-  position: relative;
-  border: 1px solid ${p => p.theme.border};
-  border-radius: ${p => p.theme.borderRadius};
-  padding: ${space(2)};
-  margin: ${space(1)} 0;
+function Banner({children}: {children: React.ReactNode}) {
+  return (
+    <Container
+      border="primary"
+      margin="md 0"
+      padding="xl"
+      position="relative"
+      radius="md"
+    >
+      {containerProps => <StyledBanner {...containerProps}>{children}</StyledBanner>}
+    </Container>
+  );
+}
+
+const StyledBanner = styled('div')`
   background: linear-gradient(
     90deg,
-    ${p => p.theme.backgroundSecondary}00 0%,
-    ${p => p.theme.backgroundSecondary}FF 70%,
-    ${p => p.theme.backgroundSecondary}FF 100%
+    color-mix(in srgb, ${p => p.theme.tokens.background.secondary} 0%, transparent) 0%,
+    ${p => p.theme.tokens.background.secondary} 70%,
+    ${p => p.theme.tokens.background.secondary} 100%
   );
-`;
-
-export const IntegationBannerTitle = styled('div')`
-  font-size: ${p => p.theme.fontSizeExtraLarge};
-  margin-bottom: ${space(1)};
-  font-weight: ${p => p.theme.fontWeightBold};
-`;
-
-export const IntegationBannerDescription = styled('div')`
-  margin-bottom: ${space(1.5)};
-  max-width: 340px;
-`;
-
-export const CloseBannerButton = styled(Button)`
-  position: absolute;
-  display: block;
-  top: ${space(2)};
-  right: ${space(2)};
-  color: ${p => p.theme.white};
-  cursor: pointer;
-  z-index: 1;
-`;
-
-const IntegrationBannerImage = styled('img')`
-  position: absolute;
-  display: block;
-  bottom: 0px;
-  right: 4rem;
-  pointer-events: none;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: none;
-  }
 `;

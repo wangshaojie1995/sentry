@@ -2,8 +2,10 @@ import datetime
 from datetime import timezone
 from functools import cached_property
 
+import orjson
 import pytest
 import responses
+from requests import PreparedRequest
 
 from fixtures.bitbucket_server import (
     COMMIT_CHANGELIST_EXAMPLE,
@@ -16,8 +18,13 @@ from fixtures.bitbucket_server import (
     EXAMPLE_PRIVATE_KEY,
     REPO,
 )
+from sentry.constants import ObjectStatus
 from sentry.integrations.bitbucket_server.repository import BitbucketServerRepositoryProvider
+from sentry.integrations.bitbucket_server.webhook_config import build_webhook_update_data
+from sentry.integrations.models.integration import Integration
+from sentry.integrations.services.repository.serial import serialize_repository
 from sentry.models.repository import Repository
+from sentry.organizations.services.organization.serial import serialize_rpc_organization
 from sentry.shared_integrations.exceptions import IntegrationError
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import APITestCase
@@ -27,7 +34,7 @@ from sentry.users.models.identity import Identity, IdentityStatus
 
 class BitbucketServerRepositoryProviderTest(APITestCase):
     @cached_property
-    def integration(self):
+    def integration(self) -> Integration:
         with assume_test_silo_mode(SiloMode.CONTROL):
             integration = self.create_provider_integration(
                 provider="bitbucket_server",
@@ -53,17 +60,17 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
         return integration
 
     @cached_property
-    def provider(self):
+    def provider(self) -> BitbucketServerRepositoryProvider:
         return BitbucketServerRepositoryProvider("bitbucket_server")
 
-    def test_get_client(self):
+    def test_get_client(self) -> None:
         installation = self.integration.get_installation(self.organization.id)
         client = installation.get_client()
         assert client.base_url == self.integration.metadata["base_url"]
         assert client.verify_ssl == self.integration.metadata["verify_ssl"]
 
     @responses.activate
-    def test_compare_commits(self):
+    def test_compare_commits(self) -> None:
         repo = Repository.objects.create(
             provider="bitbucket_server",
             name="sentryuser/newsdiffs",
@@ -109,7 +116,7 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
         ]
 
     @responses.activate
-    def test_compare_commits_with_two_pages(self):
+    def test_compare_commits_with_two_pages(self) -> None:
         repo = Repository.objects.create(
             provider="bitbucket_server",
             name="sentryuser/newsdiffs",
@@ -184,7 +191,151 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
         ]
 
     @responses.activate
-    def test_build_repository_config(self):
+    def test_on_create_repository_creates_signed_hook(self) -> None:
+        repo = Repository.objects.create(
+            provider="integrations:bitbucket_server",
+            name="sentryuser/newsdiffs",
+            organization_id=self.organization.id,
+            config={"name": "sentryuser/newsdiffs", "project": "sentryuser", "repo": "newsdiffs"},
+            integration_id=self.integration.id,
+        )
+        responses.add(
+            responses.POST,
+            "https://bitbucket.example.com/rest/api/1.0/projects/sentryuser/repos/newsdiffs/webhooks",
+            json={"id": 79},
+            status=201,
+        )
+        rpc_repo = serialize_repository(repo)
+
+        self.provider.on_create_repository(rpc_repo, serialize_rpc_organization(self.organization))
+
+        hook = orjson.loads(responses.calls[0].request.body)
+        secret = hook["configuration"]["secret"]
+        assert len(secret) == 64
+        assert hook == {
+            "name": "sentry-bitbucket-server-repo-hook",
+            "url": f"http://testserver/extensions/bitbucket-server/organizations/{self.organization.id}/webhook/{self.integration.id}/",
+            "active": True,
+            "events": ["repo:refs_changed", "pr:merged"],
+            "configuration": {"secret": secret},
+        }
+        repo.refresh_from_db()
+        assert repo.config["webhook_id"] == 79
+        assert repo.config["webhook_secret"] == secret
+        assert rpc_repo.config["webhook_secret"] == secret
+
+    def test_build_webhook_update_data_preserves_existing_fields(self) -> None:
+        assert build_webhook_update_data(
+            {
+                "id": 79,
+                "name": "custom-hook-name",
+                "url": "https://sentry.example.com/custom-webhook",
+                "active": False,
+                "events": ["repo:refs_changed"],
+                "sslVerificationRequired": False,
+                "configuration": {
+                    "secret": "old-secret",
+                    "custom-setting": "preserved",
+                },
+            },
+            secret="new-secret",
+        ) == {
+            "name": "custom-hook-name",
+            "url": "https://sentry.example.com/custom-webhook",
+            "active": False,
+            "events": ["repo:refs_changed"],
+            "sslVerificationRequired": False,
+            "configuration": {
+                "secret": "new-secret",
+                "custom-setting": "preserved",
+            },
+        }
+
+    @responses.activate
+    def test_on_create_repository_keeps_existing_hook(self) -> None:
+        repo = Repository.objects.create(
+            provider="integrations:bitbucket_server",
+            name="sentryuser/newsdiffs",
+            organization_id=self.organization.id,
+            config={
+                "name": "sentryuser/newsdiffs",
+                "project": "sentryuser",
+                "repo": "newsdiffs",
+                "webhook_id": 79,
+            },
+            integration_id=self.integration.id,
+        )
+
+        self.provider.on_create_repository(
+            serialize_repository(repo), serialize_rpc_organization(self.organization)
+        )
+
+        assert len(responses.calls) == 0
+        repo.refresh_from_db()
+        assert "webhook_secret" not in repo.config
+
+    @responses.activate
+    def test_on_delete_repository_without_webhook(self) -> None:
+        repo = Repository.objects.create(
+            provider="integrations:bitbucket_server",
+            name="sentryuser/newsdiffs",
+            organization_id=self.organization.id,
+            config={"name": "sentryuser/newsdiffs", "project": "sentryuser", "repo": "newsdiffs"},
+            integration_id=self.integration.id,
+        )
+
+        self.provider.on_delete_repository(repo)
+
+        assert len(responses.calls) == 0
+
+    def _on_create_repository_discards_hook_when_repository_disabled(
+        self, delete_status: int
+    ) -> None:
+        repo = Repository.objects.create(
+            provider="integrations:bitbucket_server",
+            name="sentryuser/newsdiffs",
+            organization_id=self.organization.id,
+            config={"name": "sentryuser/newsdiffs", "project": "sentryuser", "repo": "newsdiffs"},
+            integration_id=self.integration.id,
+        )
+
+        def create(request: PreparedRequest) -> tuple[int, dict[str, str], str]:
+            Repository.objects.filter(id=repo.id).update(status=ObjectStatus.DISABLED)
+            return 201, {}, '{"id": 79}'
+
+        responses.add_callback(
+            responses.POST,
+            "https://bitbucket.example.com/rest/api/1.0/projects/sentryuser/repos/newsdiffs/webhooks",
+            callback=create,
+        )
+        responses.add(
+            responses.DELETE,
+            "https://bitbucket.example.com/rest/api/1.0/projects/sentryuser/repos/newsdiffs/webhooks/79",
+            status=delete_status,
+        )
+
+        self.provider.on_create_repository(
+            serialize_repository(repo), serialize_rpc_organization(self.organization)
+        )
+
+        assert [call.request.method for call in responses.calls] == ["POST", "DELETE"]
+        repo.refresh_from_db()
+        assert repo.status == ObjectStatus.DISABLED
+        assert "webhook_id" not in repo.config
+        assert "webhook_secret" not in repo.config
+
+    @responses.activate
+    def test_on_create_repository_discards_hook_when_repository_disabled(self) -> None:
+        self._on_create_repository_discards_hook_when_repository_disabled(delete_status=204)
+
+    @responses.activate
+    def test_on_create_repository_discards_hook_when_repository_disabled_and_cleanup_fails(
+        self,
+    ) -> None:
+        self._on_create_repository_discards_hook_when_repository_disabled(delete_status=500)
+
+    @responses.activate
+    def test_build_repository_config(self) -> None:
         project = "laurynsentry"
         repo = "helloworld"
         full_repo_name = f"{project}/{repo}"
@@ -203,7 +354,7 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
             status=201,
         )
 
-        organization = self.organization
+        organization = serialize_rpc_organization(self.organization)
         integration = self.integration
 
         data = {
@@ -211,8 +362,8 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
             "identifier": project + "/" + repo,
             "installation": integration.id,
         }
-        data = self.provider.get_repository_data(organization, data)
-        assert data == {
+        repository_config = self.provider.get_repository_data(organization, data)
+        assert repository_config == {
             "provider": "integrations:bitbucket_server",
             "repo": repo,
             "project": project,
@@ -223,9 +374,9 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
         }
 
         data["identifier"] = full_repo_name
-        data = self.provider.build_repository_config(organization, data)
+        repo_config_data = self.provider.build_repository_config(organization, data)
 
-        assert data == {
+        assert repo_config_data == {
             "name": full_repo_name,
             "external_id": str(REPO["id"]),
             "url": "https://bitbucket.example.com/projects/laurynsentry/repos/helloworld/browse",
@@ -234,11 +385,10 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
                 "name": full_repo_name,
                 "project": project,
                 "repo": repo,
-                "webhook_id": webhook_id,
             },
         }
 
-    def test_repository_external_slug(self):
+    def test_repository_external_slug(self) -> None:
         repo = Repository.objects.create(
             provider="bitbucket_server",
             name="sentryuser/newsdiffs",
@@ -250,7 +400,7 @@ class BitbucketServerRepositoryProviderTest(APITestCase):
         result = self.provider.repository_external_slug(repo)
         assert result == repo.name
 
-    def test_get_repository_data_no_installation_id(self):
+    def test_get_repository_data_no_installation_id(self) -> None:
         with pytest.raises(IntegrationError) as e:
-            self.provider.get_repository_data(self.organization, {})
+            self.provider.get_repository_data(serialize_rpc_organization(self.organization), {})
         assert "requires an integration id" in str(e.value)

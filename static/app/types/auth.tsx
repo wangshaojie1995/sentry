@@ -1,5 +1,3 @@
-import type u2f from 'u2f-api';
-
 import type {Field} from 'sentry/components/forms/types';
 
 import type {ControlSiloOrganization} from './controlSiloOrganization';
@@ -27,7 +25,6 @@ interface BaseAuthenticator extends Partial<Omit<EnrolledAuthenticator, 'created
    */
   configureButton: string;
   createdAt: string | null;
-
   /**
    * Description of the authenticator
    */
@@ -91,17 +88,34 @@ export type Authenticator =
   | U2fAuthenticator
   | RecoveryAuthenticator;
 
+interface RegisterRequest {
+  appId: string;
+  challenge: string;
+  version: string;
+}
+
+interface SignRequest extends RegisterRequest {
+  keyHandle: string;
+}
+
+interface RegisteredKey {
+  appId: string;
+  keyHandle: string;
+  transports: Array<'bt' | 'ble' | 'nfc' | 'usb'>;
+  version: string;
+}
+
 export type ChallengeData = {
   // will have only authenticateRequest or registerRequest
-  authenticateRequests: u2f.SignRequest;
-  registerRequests: u2f.RegisterRequest;
-  registeredKeys: u2f.RegisteredKey[];
-  webAuthnAuthenticationData: string;
+  authenticateRequests: SignRequest;
+  registerRequests: RegisterRequest;
+  registeredKeys: RegisteredKey[];
+  webAuthnAuthenticationData: string | undefined;
   // for WebAuthn register
-  webAuthnRegisterData: string;
+  webAuthnRegisterData: string | undefined;
 };
 
-export type EnrolledAuthenticator = {
+type EnrolledAuthenticator = {
   authId: string;
   createdAt: string;
   lastUsedAt: string | null;
@@ -122,24 +136,30 @@ export type UserEnrolledAuthenticator = {
 /**
  * XXX(ts): This actually all comes from getsentry. We should definitely
  * refactor this into a more proper 'hook' mechanism in the future
+ * @public
  */
 export type AuthConfig = {
   canRegister: boolean;
-  githubLoginLink: string;
-  googleLoginLink: string;
   hasNewsletter: boolean;
+  pendingMfa: {
+    mfaMethods: Array<{id: 'recovery' | 'sms' | 'totp' | 'u2f'}>;
+    mfaRequired: true;
+  } | null;
   serverHostname: string;
-  vstsLoginLink: string;
+  githubLoginLink?: string;
+  googleLoginLink?: string;
+  loginBannerMarkdown?: string;
+  singleOrganizationSlug?: string;
+  vstsLoginLink?: string;
+  warning?: string;
 };
+
+export type AuthConfigResponse = AuthConfig | {nextUri: string};
 
 // Users can have SSO providers of their own (social login with github)
 // and organizations can have SSO configuration for SAML/google domain/okta.
 // https://github.com/getsentry/sentry/pull/52469#discussion_r1258387880
-export type AuthProvider = {
-  key: string;
-  name: string;
-  requiredFeature: string;
-};
+export type AuthProvider = {key: string; name: string; requiredFeature: string};
 
 export type OrganizationAuthProvider = {
   default_role: string;
@@ -155,6 +175,7 @@ export enum UserIdentityCategory {
   SOCIAL_IDENTITY = 'social-identity',
   GLOBAL_IDENTITY = 'global-identity',
   ORG_IDENTITY = 'org-identity',
+  GITHUB_COPILOT_IDENTITY = 'github-copilot-identity',
 }
 
 export enum UserIdentityStatus {
@@ -163,10 +184,7 @@ export enum UserIdentityStatus {
   NEEDED_FOR_ORG_AUTH = 'needed_for_org_auth',
 }
 
-export type UserIdentityProvider = {
-  key: string;
-  name: string;
-};
+type UserIdentityProvider = {key: string; name: string};
 
 /**
  * UserIdentityConfig is used in Account Identities

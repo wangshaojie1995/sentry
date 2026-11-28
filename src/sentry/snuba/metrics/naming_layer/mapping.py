@@ -7,22 +7,18 @@ __all__ = (
 )
 
 from enum import Enum
-from typing import cast
 
 from sentry.exceptions import InvalidParams
 from sentry.snuba.metrics.naming_layer.mri import (
     MRI_EXPRESSION_REGEX,
-    ErrorsMRI,
     SessionMRI,
     SpanMRI,
     TransactionMRI,
     parse_mri,
 )
 from sentry.snuba.metrics.naming_layer.public import (
-    ErrorsMetricKey,
     SessionMetricKey,
     SpanMetricKey,
-    TransactionMetricKey,
 )
 
 
@@ -41,9 +37,7 @@ def create_name_mapping_layers() -> None:
 
     for MetricKey, MRI in (
         (SessionMetricKey, SessionMRI),
-        (TransactionMetricKey, TransactionMRI),
         (SpanMetricKey, SpanMRI),
-        (ErrorsMetricKey, ErrorsMRI),
     ):
         # Adds new names at the end, so that when the reverse mapping is created
         for metric_key in MetricKey:
@@ -65,7 +59,7 @@ def get_mri(external_name: Enum | str) -> str:
 
     try:
         assert isinstance(external_name, str)
-        return cast(str, NAME_TO_MRI[external_name].value)
+        return NAME_TO_MRI[external_name].value
     except KeyError:
         raise InvalidParams(
             f"Failed to parse '{external_name}'. The metric name must belong to a public metric."

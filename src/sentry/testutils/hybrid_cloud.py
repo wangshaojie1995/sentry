@@ -5,9 +5,10 @@ import functools
 import ipaddress
 import os
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any, TypedDict
+from types import TracebackType
+from typing import Any, TypedDict, cast
 from unittest.mock import patch
 
 from django.db import connections, transaction
@@ -16,7 +17,7 @@ from django.db.backends.base.base import BaseDatabaseWrapper
 from sentry.db.postgres.transactions import in_test_transaction_enforcement
 from sentry.deletions.models.scheduleddeletion import (
     BaseScheduledDeletion,
-    get_regional_scheduled_deletion,
+    get_cell_scheduled_deletion,
 )
 from sentry.models.organizationmember import OrganizationMember
 from sentry.models.organizationmembermapping import OrganizationMemberMapping
@@ -27,10 +28,12 @@ from sentry.testutils.silo import assume_test_silo_mode
 class HybridCloudTestMixin:
     @property
     def ScheduledDeletion(self) -> type[BaseScheduledDeletion]:
-        return get_regional_scheduled_deletion(SiloMode.get_current_mode())
+        return get_cell_scheduled_deletion(SiloMode.get_current_mode())
 
     @assume_test_silo_mode(SiloMode.CONTROL)
-    def assert_org_member_mapping(self, org_member: OrganizationMember, expected=None):
+    def assert_org_member_mapping(
+        self, org_member: OrganizationMember, expected: Mapping[str, object] | None = None
+    ) -> None:
         org_member.refresh_from_db()
         org_member_mapping_query = OrganizationMemberMapping.objects.filter(
             organization_id=org_member.organization_id,
@@ -56,7 +59,7 @@ class HybridCloudTestMixin:
                 assert getattr(org_member_mapping, key) == expected_value
 
     @assume_test_silo_mode(SiloMode.CONTROL)
-    def assert_org_member_mapping_not_exists(self, org_member: OrganizationMember):
+    def assert_org_member_mapping_not_exists(self, org_member: OrganizationMember) -> None:
         email = org_member.email
         user_id = org_member.user_id
         # only either user_id or email should have a value, but not both.
@@ -69,7 +72,11 @@ class HybridCloudTestMixin:
 
 
 class SimulatedTransactionWatermarks(threading.local):
-    state: dict[str, int] = {}
+    def __init__(self) -> None:
+        # Set per thread. As a class attribute, every thread but the main one shared a
+        # single dict, so one thread's watermark made another flush its on_commit hooks
+        # inside an open transaction.
+        self.state: dict[str, int] = {}
 
     @staticmethod
     def get_transaction_depth(connection: BaseDatabaseWrapper) -> int:
@@ -118,7 +125,7 @@ class EnforceNoCrossTransactionWrapper:
         # Ideally, restructure transactions that span different databases into separate discrete blocks.
         # It is fine to nest transactions so long as they are operating on the same database.
         # Alternatively, it may be possible you are hitting this due to limitations in the test environment, such as
-        # when celery tasks fire synchronously, or other work is done in a test that would normally be separated by
+        # when tasks fire synchronously, or other work is done in a test that would normally be separated by
         # different connections / processes.  If you believe this is the case, context the #project-hybrid-cloud channel
         # for assistance.
         if len(open_transactions) >= 2:
@@ -134,7 +141,7 @@ class EnforceNoCrossTransactionWrapper:
 
 
 @contextlib.contextmanager
-def enforce_no_cross_transaction_interactions():
+def enforce_no_cross_transaction_interactions() -> Iterator[None]:
     with contextlib.ExitStack() as stack:
         for conn in connections.all():
             stack.enter_context(conn.execute_wrapper(EnforceNoCrossTransactionWrapper(conn.alias)))
@@ -185,7 +192,7 @@ def collect_transaction_queries() -> Iterator[list[TransactionDetails]]:
 
 
 @contextlib.contextmanager
-def simulate_on_commit(request: Any):
+def simulate_on_commit(request: Any) -> Iterator[None]:
     """
     Deal with the fact that django TestCase class is both used heavily, and also, complicates our ability to
     correctly test on_commit hooks.  Allows the use of django_test_transaction_water_mark to create a 'simulated'
@@ -205,7 +212,7 @@ def simulate_on_commit(request: Any):
     _old_atomic_exit = transaction.Atomic.__exit__
     _old_transaction_on_commit = transaction.on_commit
 
-    def maybe_flush_commit_hooks(connection: BaseDatabaseWrapper):
+    def maybe_flush_commit_hooks(connection: BaseDatabaseWrapper) -> None:
         if connection.closed_in_transaction or connection.needs_rollback:
             return
 
@@ -221,16 +228,21 @@ def simulate_on_commit(request: Any):
         finally:
             connection.validate_no_atomic_block = old_validate  # type: ignore[method-assign]
 
-    def new_atomic_exit(self, exc_type, *args, **kwds):
-        _old_atomic_exit(self, exc_type, *args, **kwds)
+    def new_atomic_exit(
+        self: transaction.Atomic,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        _old_atomic_exit(self, exc_type, exc_value, traceback)
         if exc_type is not None:
             return
-        connection = transaction.get_connection(self.using)
+        connection = transaction.get_connection(cast(str, self.using))
         maybe_flush_commit_hooks(connection)
 
-    def new_atomic_on_commit(func, using=None):
+    def new_atomic_on_commit(func: Callable[[], object], using: str | None = None) -> None:
         _old_transaction_on_commit(func, using)
-        maybe_flush_commit_hooks(transaction.get_connection(using))
+        maybe_flush_commit_hooks(transaction.get_connection(cast(str, using)))
 
     for conn in connections.all():
         # This value happens to match the number of outer transactions in
@@ -266,8 +278,8 @@ def use_split_dbs() -> bool:
 
 
 @contextmanager
-def override_allowed_region_silo_ip_addresses(*allowed_ip_addresses):
-    with patch("sentry.silo.client.get_region_ip_addresses") as mock_get_region_ip_addresses:
+def override_allowed_cell_silo_ip_addresses(*allowed_ip_addresses: str) -> Iterator[None]:
+    with patch("sentry.silo.client.get_cell_ip_addresses") as mock_get_cell_ip_addresses:
         override_value = frozenset(ipaddress.ip_address(str(ip)) for ip in allowed_ip_addresses)
-        mock_get_region_ip_addresses.return_value = override_value
+        mock_get_cell_ip_addresses.return_value = override_value
         yield

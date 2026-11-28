@@ -1,36 +1,36 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconWarning} from '@sentry/icons/warning';
 import type {Location} from 'history';
 
-import BreakdownBars from 'sentry/components/charts/breakdownBars';
-import ErrorPanel from 'sentry/components/charts/errorPanel';
+import {InfoTip} from '@sentry/scraps/info';
+
+import {BreakdownBars} from 'sentry/components/charts/breakdownBars';
+import {ErrorPanel} from 'sentry/components/charts/errorPanel';
 import {SectionHeading} from 'sentry/components/charts/styles';
-import EmptyStateWarning from 'sentry/components/emptyStateWarning';
-import Placeholder from 'sentry/components/placeholder';
-import QuestionTooltip from 'sentry/components/questionTooltip';
-import {IconWarning} from 'sentry/icons';
+import {EmptyStateWarning} from 'sentry/components/emptyStateWarning';
+import {Placeholder} from 'sentry/components/placeholder';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import DiscoverQuery from 'sentry/utils/discover/discoverQuery';
-import type EventView from 'sentry/utils/discover/eventView';
+import {DiscoverQuery} from 'sentry/utils/discover/discoverQuery';
+import type {EventView} from 'sentry/utils/discover/eventView';
+import {DiscoverDatasets} from 'sentry/utils/discover/types';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
 import {useNavigate} from 'sentry/utils/useNavigate';
 import {getTermHelp, PerformanceTerm} from 'sentry/views/performance/data';
 
-type Props = {
-  eventView: EventView;
-  location: Location;
-  organization: Organization;
-};
+type Props = {eventView: EventView; location: Location; organization: Organization};
 
-function StatusBreakdown({eventView, location, organization}: Props) {
+export function StatusBreakdown({eventView, location, organization}: Props) {
   const navigate = useNavigate();
+  const statusAttribute =
+    eventView.dataset === DiscoverDatasets.SPANS ? 'span.status' : 'transaction.status';
 
   const breakdownView = eventView
     .withColumns([
       {kind: 'function', function: ['count', '', '', undefined]},
-      {kind: 'field', field: 'transaction.status'},
+      {kind: 'field', field: statusAttribute},
     ])
     .withSorts([{kind: 'desc', field: 'count'}]);
 
@@ -38,7 +38,7 @@ function StatusBreakdown({eventView, location, organization}: Props) {
     <Fragment>
       <SectionHeading>
         {t('Status Breakdown')}
-        <QuestionTooltip
+        <InfoTip
           position="top"
           title={getTermHelp(organization, PerformanceTerm.STATUS_BREAKDOWN)}
           size="sm"
@@ -48,7 +48,7 @@ function StatusBreakdown({eventView, location, organization}: Props) {
         eventView={breakdownView}
         location={location}
         orgSlug={organization.slug}
-        referrer="api.performance.status-breakdown"
+        referrer="api.insights.status-breakdown"
       >
         {({isLoading, error, tableData}) => {
           if (isLoading) {
@@ -57,7 +57,7 @@ function StatusBreakdown({eventView, location, organization}: Props) {
           if (error) {
             return (
               <ErrorPanel height="124px">
-                <IconWarning color="gray300" size="lg" />
+                <IconWarning variant="muted" size="lg" />
               </ErrorPanel>
             );
           }
@@ -67,15 +67,19 @@ function StatusBreakdown({eventView, location, organization}: Props) {
             );
           }
           const points = tableData.data.map(row => ({
-            label: String(row['transaction.status']),
+            label: String(row[statusAttribute]),
             value: parseInt(String(row['count()']), 10),
             onClick: () => {
               const query = new MutableSearch(eventView.query);
+
+              // Strip default filters, as we don't want them to show in the
+              // search bar. See `generateEventView` in
+              // static/app/views/performance/transactionSummary/transactionOverview/index.tsx.
+              query.removeFilter('event.type').removeFilter('transaction');
+
               query
-                .removeFilter('!transaction.status')
-                .setFilterValues('transaction.status', [
-                  row['transaction.status'] as string,
-                ]);
+                .removeFilter(`!${statusAttribute}`)
+                .setFilterValues(statusAttribute, [row[statusAttribute] as string]);
               navigate({
                 pathname: location.pathname,
                 query: {
@@ -87,10 +91,7 @@ function StatusBreakdown({eventView, location, organization}: Props) {
 
               trackAnalytics(
                 'performance_views.transaction_summary.status_breakdown_click',
-                {
-                  organization,
-                  status: row['transaction.status'] as string,
-                }
+                {organization, status: row[statusAttribute] as string}
               );
             },
           }));
@@ -105,5 +106,3 @@ const EmptyStatusBreakdown = styled(EmptyStateWarning)`
   height: 124px;
   padding: 50px 15%;
 `;
-
-export default StatusBreakdown;

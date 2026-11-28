@@ -4,7 +4,7 @@ import os
 import time
 from datetime import timedelta
 from hashlib import sha1
-from typing import IO, TYPE_CHECKING, TypeVar
+from typing import IO, TYPE_CHECKING, Any, TypeVar
 
 from django.conf import settings
 from django.core.files.storage import Storage
@@ -15,14 +15,14 @@ from sentry.utils.imports import import_string
 if TYPE_CHECKING:
     from sentry.models.files.abstractfileblob import AbstractFileBlob
 
-FileModelT = TypeVar("FileModelT", bound="AbstractFileBlob")
+FileModelT = TypeVar("FileModelT", bound="AbstractFileBlob[Any]")
 
 ONE_DAY = 60 * 60 * 24
 ONE_DAY_AND_A_HALF = int(ONE_DAY * 1.5)
 HALF_DAY = timedelta(hours=12)
 
 DEFAULT_BLOB_SIZE = 1024 * 1024  # one mb
-MAX_FILE_SIZE = 2**31  # 2GB is the maximum offset supported by fileblob
+MAX_FILE_SIZE = 2**32  # 4GB is the maximum size/offset supported by `File/Blob/Index`
 
 
 class nooplogger:
@@ -74,15 +74,15 @@ class AssembleChecksumMismatch(Exception):
     pass
 
 
-def get_storage(config=None):
+def get_storage(
+    config: dict[str, Any] | None = None,
+) -> Storage:
     if config is not None:
         backend = config["backend"]
         options = config["options"]
     else:
-        from sentry import options as options_store
-
-        backend = options_store.get("filestore.backend")
-        options = options_store.get("filestore.options")
+        backend = settings.SENTRY_FILE_STORAGE_BACKEND
+        options = settings.SENTRY_FILE_STORAGE_CONFIG
 
     try:
         backend = settings.SENTRY_FILESTORE_ALIASES[backend]
@@ -93,11 +93,9 @@ def get_storage(config=None):
     return storage(**options)
 
 
-def get_relocation_storage(config=None) -> Storage:
-    from sentry import options as options_store
-
-    backend = options_store.get("filestore.relocation-backend")
-    relocation = options_store.get("filestore.relocation-options")
+def get_relocation_storage(config: dict[str, Any] | None = None) -> Storage:
+    backend = settings.SENTRY_RELOCATION_FILE_STORAGE_BACKEND
+    relocation = settings.SENTRY_RELOCATION_FILE_STORAGE_CONFIG
 
     try:
         backend = settings.SENTRY_FILESTORE_ALIASES[backend]
@@ -108,7 +106,20 @@ def get_relocation_storage(config=None) -> Storage:
     return storage(**relocation)
 
 
-def clear_cached_files(cache_path):
+def get_profiles_storage(config: dict[str, Any] | None = None) -> Storage:
+    backend = settings.SENTRY_PROFILES_FILE_STORAGE_BACKEND
+    profiles = settings.SENTRY_PROFILES_FILE_STORAGE_CONFIG
+
+    try:
+        backend = settings.SENTRY_FILESTORE_ALIASES[backend]
+    except KeyError:
+        pass
+
+    storage = import_string(backend)
+    return storage(**profiles)
+
+
+def clear_cached_files(cache_path: str) -> None:
     try:
         cache_folders = os.listdir(cache_path)
     except OSError:

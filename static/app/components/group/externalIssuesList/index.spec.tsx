@@ -3,28 +3,26 @@ import {GitHubIntegrationFixture} from 'sentry-fixture/githubIntegration';
 import {GroupFixture} from 'sentry-fixture/group';
 import {JiraIntegrationFixture} from 'sentry-fixture/jiraIntegration';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {ProjectFixture} from 'sentry-fixture/project';
 import {SentryAppComponentFixture} from 'sentry-fixture/sentryAppComponent';
-import {SentryAppInstallationFixture} from 'sentry-fixture/sentryAppInstallation';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import SentryAppInstallationStore from 'sentry/stores/sentryAppInstallationsStore';
-import useSentryAppComponentsStore from 'sentry/utils/useSentryAppComponentsStore';
+import {ExternalIssueList} from '.';
 
-import ExternalIssuesList from '.';
-
-jest.mock('sentry/utils/useSentryAppComponentsStore');
-const mockUseSentryAppComponentsStore = jest.mocked(useSentryAppComponentsStore);
-
-describe('ExternalIssuesList', () => {
+describe('ExternalIssueList', () => {
   const event = EventFixture();
   const group = GroupFixture();
-  const project = ProjectFixture();
   const organization = OrganizationFixture();
 
   beforeEach(() => {
-    SentryAppInstallationStore.init();
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/sentry-app-components/`,
+      body: [],
+    });
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/sentry-app-installations/`,
+      body: [],
+    });
   });
 
   afterEach(() => {
@@ -43,11 +41,8 @@ describe('ExternalIssuesList', () => {
       url: `/organizations/${organization.slug}/issues/1/external-issues/`,
       body: [],
     });
-    mockUseSentryAppComponentsStore.mockReturnValue([]);
-    render(<ExternalIssuesList group={group} project={project} event={event} />, {
-      organization,
-    });
-    expect(await screen.findByText(setupCTA)).toBeInTheDocument();
+    render(<ExternalIssueList group={group} event={event} />, {organization});
+    expect(await screen.findByRole('link', {name: setupCTA})).toBeInTheDocument();
   });
 
   it('renders sentry app issues', async () => {
@@ -60,17 +55,13 @@ describe('ExternalIssuesList', () => {
       body: [],
     });
     const component = SentryAppComponentFixture();
-    SentryAppInstallationStore.load([
-      SentryAppInstallationFixture({
-        app: component.sentryApp,
-      }),
-    ]);
-    mockUseSentryAppComponentsStore.mockReturnValue([component]);
-    render(<ExternalIssuesList group={group} project={project} event={event} />, {
-      organization,
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/sentry-app-components/`,
+      body: [component],
     });
-    expect(await screen.findByText('Foo Issue')).toBeInTheDocument();
-    expect(screen.queryByText(setupCTA)).not.toBeInTheDocument();
+    render(<ExternalIssueList group={group} event={event} />, {organization});
+    expect(await screen.findByRole('button', {name: 'Foo'})).toBeInTheDocument();
+    expect(screen.queryByRole('link', {name: setupCTA})).not.toBeInTheDocument();
   });
 
   it('renders integrations with issues first', async () => {
@@ -98,13 +89,14 @@ describe('ExternalIssuesList', () => {
       body: [],
     });
     const component = SentryAppComponentFixture();
-    mockUseSentryAppComponentsStore.mockReturnValue([component]);
-    render(<ExternalIssuesList group={group} project={project} event={event} />, {
-      organization,
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/sentry-app-components/`,
+      body: [component],
     });
-    expect(await screen.findByText('Test-Sentry/github-test#13')).toBeInTheDocument();
-    const externalIssues = screen.getAllByTestId('external-issue-item');
-    expect(externalIssues[0]).toHaveTextContent('Test-Sentry/github-test#13');
-    expect(externalIssues[1]).toHaveTextContent('Jira Issue');
+    render(<ExternalIssueList group={group} event={event} />, {organization});
+    expect(
+      await screen.findByRole('link', {name: 'Test-Sentry/github-test#13'})
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', {name: 'Jira'})).toBeInTheDocument();
   });
 });

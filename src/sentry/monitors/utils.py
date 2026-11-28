@@ -1,65 +1,118 @@
+import logging
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
+from typing import Any, cast
 
 from django.db import router, transaction
-from django.utils import timezone
+from django.http.request import HttpRequest
 from rest_framework.request import Request
 
 from sentry import audit_log
-from sentry.api.serializers.rest_framework.rule import RuleSerializer
+from sentry.api.helpers.creator import CreatorReference
+from sentry.constants import ObjectStatus
 from sentry.db.models import BoundedPositiveIntegerField
+from sentry.middleware import is_frontend_request
+from sentry.models.environment import Environment
 from sentry.models.group import Group
 from sentry.models.project import Project
-from sentry.models.rule import Rule, RuleActivity, RuleActivityType, RuleSource
 from sentry.monitors.constants import DEFAULT_CHECKIN_MARGIN, MAX_TIMEOUT, TIMEOUT
-from sentry.monitors.models import CheckInStatus, Monitor, MonitorCheckIn
-from sentry.projects.project_rules.creator import ProjectRuleCreator
-from sentry.projects.project_rules.updater import ProjectRuleUpdater
+from sentry.monitors.models import CheckInStatus, Monitor, MonitorCheckIn, MonitorEnvironment
+from sentry.monitors.types import DATA_SOURCE_CRON_MONITOR
+from sentry.search.eap.occurrences.common_queries import get_group_to_trace_ids_map
+from sentry.search.eap.occurrences.query_utils import build_snuba_params_from_ids
+from sentry.search.eap.occurrences.rollout_utils import EAPOccurrencesComparator
+from sentry.services.eventstore.snuba.backend import DEFAULT_LIMIT, DEFAULT_OFFSET
 from sentry.signals import (
     cron_monitor_created,
     first_cron_checkin_received,
     first_cron_monitor_created,
 )
-from sentry.users.models.user import User
+from sentry.snuba.occurrences_rpc import OccurrenceCategory
+from sentry.snuba.referrer import Referrer
 from sentry.utils.audit import create_audit_entry, create_system_audit_entry
-from sentry.utils.auth import AuthenticatedHttpRequest
+from sentry.utils.db import atomic_transaction
+from sentry.utils.projectflags import set_project_flag_and_signal
+from sentry.workflow_engine.models import DataSource, DataSourceDetector, Detector
+
+logger = logging.getLogger(__name__)
 
 
-def signal_first_checkin(project: Project, monitor: Monitor):
+def get_request_attribution(request: HttpRequest | Request) -> dict[str, str | bool]:
+    """
+    Identify which endpoint served a request and whether it came from the UI.
+    Used to attribute usage of deprecated Rule functionality on Cron Monitor
+    endpoints, so these values are bounded and safe to use as metric tags.
+    """
+    resolver_match = getattr(request, "resolver_match", None)
+    return {
+        "endpoint": getattr(resolver_match, "url_name", None) or "unknown",
+        "ui_request": is_frontend_request(request),
+    }
+
+
+def signal_first_checkin(project: Project, monitor: Monitor) -> None:
     if not project.flags.has_cron_checkins:
         # Backfill users that already have cron monitors
         check_and_signal_first_monitor_created(project, None, False)
         transaction.on_commit(
-            lambda: first_cron_checkin_received.send_robust(
-                project=project, monitor_id=str(monitor.guid), sender=Project
+            lambda: set_project_flag_and_signal(
+                project,
+                "has_cron_checkins",
+                first_cron_checkin_received,
+                monitor_id=str(monitor.guid),
             ),
             router.db_for_write(Project),
         )
 
 
-def check_and_signal_first_monitor_created(project: Project, user, from_upsert: bool):
-    if not project.flags.has_cron_monitors:
-        first_cron_monitor_created.send_robust(
-            project=project, user=user, from_upsert=from_upsert, sender=Project
-        )
+def check_and_signal_first_monitor_created(
+    project: Project, user: object | None, from_upsert: bool
+) -> None:
+    set_project_flag_and_signal(
+        project, "has_cron_monitors", first_cron_monitor_created, user=user, from_upsert=from_upsert
+    )
 
 
-def signal_monitor_created(project: Project, user, from_upsert: bool, monitor: Monitor, request):
+def signal_monitor_created(
+    project: Project,
+    user: object | None,
+    from_upsert: bool,
+    monitor: Monitor,
+    request: Request | None,
+) -> None:
     cron_monitor_created.send_robust(
         project=project, user=user, from_upsert=from_upsert, sender=Project
     )
     check_and_signal_first_monitor_created(project, user, from_upsert)
 
-    create_audit_log = create_system_audit_entry if from_upsert else create_audit_entry
-    kwargs = {
-        "organization": project.organization,
-        **({"request": request} if not from_upsert else {}),
-        "target_object": monitor.id,
-        "event": audit_log.get_event_id("MONITOR_ADD"),
-        "data": {"upsert": from_upsert, **monitor.get_audit_log_data()},
-    }
+    event = audit_log.get_event_id("MONITOR_ADD")
+    data = {"upsert": from_upsert, **monitor.get_audit_log_data()}
+    if from_upsert:
+        create_system_audit_entry(
+            organization=project.organization,
+            target_object=monitor.id,
+            event=event,
+            data=data,
+        )
+    else:
+        assert request is not None
+        create_audit_entry(
+            organization=project.organization,
+            request=request,
+            target_object=monitor.id,
+            event=event,
+            data=data,
+        )
 
-    create_audit_log(**kwargs)
+
+def get_monitor_environment_ids(monitor: Monitor, environments: Sequence[Environment]) -> list[int]:
+    monitor_environments = MonitorEnvironment.objects.filter(monitor_id=monitor.id)
+    if environments:
+        monitor_environments = monitor_environments.filter(
+            environment_id__in=[e.id for e in environments]
+        )
+    return list(monitor_environments.values_list("id", flat=True))
 
 
 def get_max_runtime(max_runtime: int | None) -> timedelta:
@@ -73,7 +126,7 @@ def get_max_runtime(max_runtime: int | None) -> timedelta:
 
 # Generates a timeout_at value for new check-ins
 def get_timeout_at(
-    monitor_config: dict | None, status: CheckInStatus, date_added: datetime | None
+    monitor_config: dict[str, Any] | None, status: int, date_added: datetime | None
 ) -> datetime | None:
     if status == CheckInStatus.IN_PROGRESS and date_added is not None:
         return date_added.replace(second=0, microsecond=0) + get_max_runtime(
@@ -83,11 +136,22 @@ def get_timeout_at(
     return None
 
 
+# The latest a check-in may stay open, regardless of in-progress updates
+def get_max_timeout_at(checkin: MonitorCheckIn) -> datetime:
+    return checkin.date_added.replace(second=0, microsecond=0) + timedelta(minutes=MAX_TIMEOUT)
+
+
 # Generates a timeout_at value for existing check-ins that are being updated
 def get_new_timeout_at(
-    checkin: MonitorCheckIn, new_status: CheckInStatus, date_updated: datetime
+    checkin: MonitorCheckIn, new_status: int, date_updated: datetime
 ) -> datetime | None:
-    return get_timeout_at(checkin.monitor.get_validated_config(), new_status, date_updated)
+    timeout_at = get_timeout_at(
+        checkin.monitor_environment.monitor.get_validated_config(), new_status, date_updated
+    )
+    if timeout_at is None:
+        return None
+
+    return min(timeout_at, get_max_timeout_at(checkin))
 
 
 # Used to check valid implicit durations for closing check-ins without a duration specified
@@ -110,17 +174,17 @@ def get_checkin_margin(checkin_margin: int | None) -> timedelta:
     return timedelta(minutes=int(checkin_margin or DEFAULT_CHECKIN_MARGIN))
 
 
-def fetch_associated_groups(
-    trace_ids: list[str], organization_id: int, project_id: int, start: datetime, end
-) -> dict[str, list[dict[str, int | str]]]:
+def _fetch_associated_groups_snuba(
+    trace_ids: list[str],
+    organization_id: int,
+    project_id: int,
+    start: datetime,
+    end: datetime,
+) -> dict[int, set[str]]:
     """
-    Returns serializer appropriate group_ids corresponding with check-in trace ids
-    :param trace_ids: list of trace_ids from the given check-ins
-    :param organization_id: organization id
-    :param project_id: project id
-    :param start: timestamp of the beginning of the specified date range
-    :param end: timestamp of the end of the specified date range
-    :return:
+    Snuba implementation of fetch_associated_groups.
+
+    Returns a mapping of group_id to set of trace_ids.
     """
     from snuba_sdk import (
         Column,
@@ -135,8 +199,7 @@ def fetch_associated_groups(
         Request,
     )
 
-    from sentry.eventstore.base import EventStorage
-    from sentry.eventstore.snuba.backend import DEFAULT_LIMIT, DEFAULT_OFFSET
+    from sentry.services.eventstore.base import EventStorage
     from sentry.snuba.dataset import Dataset
     from sentry.snuba.events import Columns
     from sentry.utils.snuba import DATASETS, raw_snql_query
@@ -192,7 +255,6 @@ def fetch_associated_groups(
     )
 
     group_id_data: dict[int, set[str]] = defaultdict(set)
-    trace_groups: dict[str, list[dict[str, int | str]]] = defaultdict(list)
 
     result = raw_snql_query(snql_request, "api.serializer.checkins.trace-ids", use_cache=False)
     # if query completes successfully, add an array of objects with group id and short id
@@ -205,184 +267,150 @@ def fetch_associated_groups(
             # create dict with group_id and trace_id
             group_id_data[event["group_id"]].add(event[trace_id_event_name])
 
+    return dict(group_id_data)
+
+
+def _fetch_associated_groups_eap(
+    trace_ids: list[str],
+    organization_id: int,
+    project_id: int,
+    start: datetime,
+    end: datetime,
+) -> dict[int, set[str]]:
+    """
+    EAP implementation of fetch_associated_groups.
+
+    Returns a mapping of group_id to set of trace_ids.
+    """
+    query_start = start - timedelta(minutes=30)
+    query_end = end + timedelta(minutes=30)
+
+    snuba_params = build_snuba_params_from_ids(
+        organization_id=organization_id,
+        project_ids=[project_id],
+        start=query_start,
+        end=query_end,
+    )
+    if snuba_params is None:
+        return {}
+
+    return get_group_to_trace_ids_map(
+        snuba_params=snuba_params,
+        trace_ids=trace_ids,
+        referrer=Referrer.API_SERIALIZER_CHECKINS_TRACE_IDS.value,
+        limit=DEFAULT_LIMIT,
+        occurrence_category=OccurrenceCategory.ERROR,
+        orderby=["-timestamp"],
+        offset=DEFAULT_OFFSET,
+    )
+
+
+def fetch_associated_groups(
+    trace_ids: list[str], organization_id: int, project_id: int, start: datetime, end: datetime
+) -> dict[str, list[dict[str, int | str]]]:
+    """
+    Returns groups associated with check-in trace ids, formatted for the serializer.
+    """
+    snuba_result = _fetch_associated_groups_snuba(
+        trace_ids, organization_id, project_id, start, end
+    )
+    group_id_data = snuba_result
+
+    callsite = "monitors.fetch_associated_groups"
+    if EAPOccurrencesComparator.should_check_experiment(callsite):
+        eap_result = _fetch_associated_groups_eap(
+            trace_ids, organization_id, project_id, start, end
+        )
+        group_id_data = EAPOccurrencesComparator.check_and_choose(
+            snuba_result,
+            eap_result,
+            callsite,
+            is_experimental_data_nullish=len(eap_result) == 0,
+            reasonable_match_comparator=lambda snuba, eap: (
+                eap.keys() <= snuba.keys() and all(eap[gid] <= snuba[gid] for gid in eap)
+            ),
+            debug_context={
+                "organization_id": organization_id,
+                "project_id": project_id,
+                "trace_ids_count": len(trace_ids),
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            },
+        )
+
+    trace_groups: dict[str, list[dict[str, int | str]]] = defaultdict(list)
+    if group_id_data:
         group_ids = group_id_data.keys()
-        for group in Group.objects.filter(project_id=project_id, id__in=group_ids):
+        groups_queryset = Group.objects.filter(
+            project_id=project_id, id__in=group_ids
+        ).select_related("project")
+        for group in groups_queryset:
             for trace_id in group_id_data[group.id]:
-                trace_groups[trace_id].append({"id": group.id, "shortId": group.qualified_short_id})
+                trace_groups[trace_id].append(
+                    {"id": group.id, "shortId": cast("str", group.qualified_short_id)}
+                )
 
     return trace_groups
 
 
-def create_issue_alert_rule(
-    request: AuthenticatedHttpRequest,
-    project: Project,
-    monitor: Monitor,
-    validated_issue_alert_rule: dict,
-) -> int | None:
-    """
-    Creates an Issue Alert `Rule` instance from a request with the given data
-    :param request: Request object
-    :param project: Project object
-    :param monitor: Monitor object being created
-    :param validated_issue_alert_rule: Dictionary of configurations for an associated Rule
-    :return: dict
-    """
-    issue_alert_rule_data = create_issue_alert_rule_data(
-        project, request.user, monitor, validated_issue_alert_rule
-    )
-    serializer = RuleSerializer(
-        context={"project": project, "organization": project.organization},
-        data=issue_alert_rule_data,
-    )
+def ensure_cron_detector(
+    monitor: Monitor, creator: CreatorReference | None = None
+) -> Detector | None:
+    from sentry.monitors.grouptype import MonitorIncidentType
 
-    if not serializer.is_valid():
-        return None
-
-    data = serializer.validated_data
-    # combine filters and conditions into one conditions criteria for the rule object
-    conditions = data.get("conditions", [])
-    if "filters" in data:
-        conditions.extend(data["filters"])
-
-    rule = ProjectRuleCreator(
-        name=data["name"],
-        project=project,
-        action_match=data["actionMatch"],
-        actions=data.get("actions", []),
-        conditions=conditions,
-        frequency=data.get("frequency"),
-        environment=data.get("environment"),
-        filter_match=data.get("filterMatch"),
-        request=request,
-    ).run()
-    rule.update(source=RuleSource.CRON_MONITOR)
-    RuleActivity.objects.create(
-        rule=rule, user_id=request.user.id, type=RuleActivityType.CREATED.value
-    )
-    return rule.id
-
-
-def create_issue_alert_rule_data(
-    project: Project, user: User, monitor: Monitor, issue_alert_rule: dict
-):
-    """
-    Gets a dict formatted alert rule to create alongside the monitor
-    :param project: Project object
-    :param user: User object that made the request
-    :param monitor: Monitor object being created
-    :param issue_alert_rule: Dictionary of configurations for an associated Rule
-    :return: dict
-    """
-    issue_alert_rule_data = {
-        "actionMatch": "any",
-        "actions": [],
-        "conditions": [
-            {
-                "id": "sentry.rules.conditions.first_seen_event.FirstSeenEventCondition",
-            },
-            {
-                "id": "sentry.rules.conditions.regression_event.RegressionEventCondition",
-            },
-        ],
-        "createdBy": {
-            "email": user.email,
-            "id": user.id,
-            "name": user.email,
-        },
-        "dateCreated": timezone.now().strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "environment": issue_alert_rule.get("environment", None),
-        "filterMatch": "all",
-        "filters": [
-            {
-                "id": "sentry.rules.filters.tagged_event.TaggedEventFilter",
-                "key": "monitor.slug",
-                "match": "eq",
-                "value": monitor.slug,
-            },
-        ],
-        "frequency": 5,
-        "name": f"Monitor Alert: {monitor.name}"[:64],
-        "owner": None,
-        "projects": [project.slug],
-        "snooze": False,
-    }
-
-    for target in issue_alert_rule.get("targets", []):
-        target_identifier = target["target_identifier"]
-        target_type = target["target_type"]
-
-        action = {
-            "id": "sentry.mail.actions.NotifyEmailAction",
-            "targetIdentifier": target_identifier,
-            "targetType": target_type,
-        }
-        issue_alert_rule_data["actions"].append(action)
-
-    return issue_alert_rule_data
-
-
-def update_issue_alert_rule(
-    request: Request,
-    project: Project,
-    monitor: Monitor,
-    issue_alert_rule: Rule,
-    issue_alert_rule_data: dict,
-):
-    actions = []
-    for target in issue_alert_rule_data.get("targets", []):
-        target_identifier = target["target_identifier"]
-        target_type = target["target_type"]
-
-        action = {
-            "id": "sentry.mail.actions.NotifyEmailAction",
-            "targetIdentifier": target_identifier,
-            "targetType": target_type,
-        }
-        actions.append(action)
-
-    serializer = RuleSerializer(
-        context={"project": project, "organization": project.organization},
-        data={
-            "actions": actions,
-            "environment": issue_alert_rule_data.get("environment", None),
-        },
-        partial=True,
-    )
-
-    if serializer.is_valid():
-        data = serializer.validated_data
-
-        # update only slug conditions
-        conditions = issue_alert_rule.data.get("conditions", [])
-        updated = False
-        for condition in conditions:
-            if condition.get("key") == "monitor.slug":
-                condition["value"] = monitor.slug
-                updated = True
-
-        # slug condition not present, add slug to conditions
-        if not updated:
-            conditions.append(
-                {
-                    "id": "sentry.rules.filters.tagged_event.TaggedEventFilter",
-                    "key": "monitor.slug",
-                    "match": "eq",
-                    "value": monitor.slug,
-                }
+    creator_fields: Mapping[str, object] = creator or {}
+    try:
+        with atomic_transaction(using=router.db_for_write(DataSource)):
+            data_source, created = DataSource.objects.get_or_create(
+                type=DATA_SOURCE_CRON_MONITOR,
+                organization_id=monitor.organization_id,
+                source_id=str(monitor.id),
             )
+            if created:
+                detector = Detector.objects.create(
+                    type=MonitorIncidentType.slug,
+                    project_id=monitor.project_id,
+                    name=monitor.name,
+                    owner_user_id=monitor.owner_user_id,
+                    owner_team_id=monitor.owner_team_id,
+                    enabled=monitor.status == ObjectStatus.ACTIVE,
+                    config={},
+                    **creator_fields,
+                )
+                DataSourceDetector.objects.create(data_source=data_source, detector=detector)
+                return detector
+            else:
+                return Detector.objects.get(
+                    type=MonitorIncidentType.slug,
+                    project_id=monitor.project_id,
+                    data_sources=data_source,
+                )
 
-        updated_rule = ProjectRuleUpdater(
-            rule=issue_alert_rule,
-            request=request,
-            project=project,
-            name=f"Monitor Alert: {monitor.name}"[:64],
-            environment=data.get("environment", None),
-            actions=data.get("actions", []),
-            conditions=conditions,
-        ).run()
+    except Exception:
+        logger.exception("Error creating cron detector")
 
-        RuleActivity.objects.create(
-            rule=updated_rule, user_id=request.user.id, type=RuleActivityType.UPDATED.value
-        )
+    return None
 
-    return issue_alert_rule.id
+
+def ensure_cron_detector_deletion(monitor: Monitor) -> None:
+    with atomic_transaction(using=router.db_for_write(DataSource)):
+        try:
+            data_source = DataSource.objects.get(
+                type=DATA_SOURCE_CRON_MONITOR,
+                organization_id=monitor.organization_id,
+                source_id=str(monitor.id),
+            )
+        except DataSource.DoesNotExist:
+            return
+
+        detector = None
+        try:
+            detector = Detector.objects.get(data_sources=data_source)
+        except Detector.DoesNotExist:
+            pass
+
+        # We don't want to end up in a loop when attempting to delete monitors, so just delete these directly.
+        # This is just temporary until we move completely over to the detector apis.
+        data_source.delete()
+        if detector:
+            detector.delete()

@@ -8,29 +8,9 @@ import {GroupActivityType, IssueCategory, IssueType} from 'sentry/types/group';
 
 export function ActivityFeedFixture(params: Partial<Activity> = {}): Activity {
   return {
+    commentId: params.id ?? '42',
     data: {text: 'Very interesting comment'},
     dateCreated: '2019-04-29T21:43:32.280Z',
-    project: ProjectFixture({
-      features: [
-        'releases',
-        'sample-events',
-        'minidump',
-        'rate-limits',
-        'similarity-indexing',
-        'similarity-view',
-        'data-forwarding',
-      ],
-      isInternal: true,
-      dateCreated: '2019-03-09T06:52:19.832Z',
-      id: '1',
-      slug: 'internal',
-      name: 'Internal',
-      hasAccess: true,
-      isBookmarked: false,
-      platform: undefined,
-      firstEvent: '2019-03-09T06:56:15Z',
-      isMember: true,
-    }),
     user: UserFixture({
       username: 'billy@sentry.io',
       lastLogin: '2019-04-23T00:10:19.787Z',
@@ -70,26 +50,19 @@ export function ActivityFeedFixture(params: Partial<Activity> = {}): Activity {
       culprit: '/organizations/:orgId/issues/:groupId/feedback/',
       title: 'Error: user efedback',
       id: '524',
-      assignedTo: {
-        id: '1',
-        name: 'actor',
-        type: 'user',
-      },
+      assignedTo: {id: '1', name: 'actor', type: 'user'},
       issueCategory: IssueCategory.ERROR,
       issueType: IssueType.ERROR,
       participants: [],
       latestEvent: EventFixture(),
       isUnhandled: true,
-      pluginActions: [],
-      pluginContexts: [],
       seenBy: [],
       filtered: null,
-      pluginIssues: [],
       // there is a nasty type issue here where "reprocessing" cannot be assigned to
       // resolution status | "reprocessing" and "reprocessing" cannot be assigned to resolution
       // status (fails even if I as const it).
-      // @ts-expect-error
-      status: 'reprocessing',
+      // @ts-expect-error - cannot be assigned to resolution
+      status: 'reprocessing' as const,
       activity: [],
       logger: 'critical',
       type: EventOrGroupType.ERROR,

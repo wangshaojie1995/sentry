@@ -1,15 +1,14 @@
-import type {SelectOption} from 'sentry/components/compactSelect';
-import {CompositeSelect} from 'sentry/components/compactSelect/composite';
-import {IconSliders} from 'sentry/icons';
+import {IconSliders} from '@sentry/icons/sliders';
+
+import type {SelectOption} from '@sentry/scraps/compactSelect';
+import {CompositeSelect} from '@sentry/scraps/compactSelect';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
 import {t} from 'sentry/locale';
 import type {OrgRole} from 'sentry/types/organization';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
 
-type Props = {
-  onChange: (query: string) => void;
-  query: string;
-  roles: OrgRole[];
-};
+type Props = {onChange: (query: string) => void; query: string; roles: OrgRole[]};
 
 type Filters = {
   has2fa: boolean | null;
@@ -32,7 +31,7 @@ const booleanOptions = [
   {value: 'false', label: t('False')},
 ];
 
-function MembersFilter({roles, query, onChange}: Props) {
+export function MembersFilter({roles, query, onChange}: Props) {
   const search = new MutableSearch(query);
 
   const filters = {
@@ -54,8 +53,11 @@ function MembersFilter({roles, query, onChange}: Props) {
 
   return (
     <CompositeSelect
-      triggerProps={{icon: <IconSliders />, size: 'md'}}
-      triggerLabel={t('Filter')}
+      trigger={props => (
+        <OverlayTrigger.Button {...props} size="md" icon={<IconSliders />}>
+          {t('Filter')}
+        </OverlayTrigger.Button>
+      )}
       maxMenuHeight="22rem"
       size="sm"
     >
@@ -97,5 +99,3 @@ function MembersFilter({roles, query, onChange}: Props) {
     </CompositeSelect>
   );
 }
-
-export default MembersFilter;

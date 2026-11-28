@@ -1,127 +1,261 @@
-import {Fragment} from 'react';
-import styled from '@emotion/styled';
+import {Fragment, useCallback, useMemo} from 'react';
+import {
+  mutationOptions,
+  useMutation,
+  useQueryClient,
+  useQuery,
+} from '@tanstack/react-query';
+import {parseAsString, parseAsStringLiteral, useQueryState} from 'nuqs';
+import {z} from 'zod';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import type {RequestOptions} from 'sentry/api';
-import {Alert} from 'sentry/components/alert';
-import type DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import Form from 'sentry/components/forms/form';
-import JsonForm from 'sentry/components/forms/jsonForm';
-import type {Data, JsonFormObject} from 'sentry/components/forms/types';
-import HookOrDefault from 'sentry/components/hookOrDefault';
-import Panel from 'sentry/components/panels/panel';
-import PanelItem from 'sentry/components/panels/panelItem';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {AutoSaveForm, FieldGroup} from '@sentry/scraps/form';
+import {Flex} from '@sentry/scraps/layout';
+import {toast} from '@sentry/scraps/toast';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {updateOrganization} from 'sentry/actionCreators/organizations';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelItem} from 'sentry/components/panels/panelItem';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {PluginIcon} from 'sentry/icons/pluginIcon';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {ObjectStatus} from 'sentry/types/core';
-import type {Integration, IntegrationProvider} from 'sentry/types/integrations';
-import {getAlertText, getIntegrationStatus} from 'sentry/utils/integrationUtil';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import withOrganization from 'sentry/utils/withOrganization';
-import BreadcrumbTitle from 'sentry/views/settings/components/settingsBreadcrumb/breadcrumbTitle';
-import IntegrationButton from 'sentry/views/settings/organizationIntegrations/integrationButton';
-import {IntegrationContext} from 'sentry/views/settings/organizationIntegrations/integrationContext';
+import type {
+  Integration,
+  IntegrationProvider,
+  OrganizationIntegration,
+} from 'sentry/types/integrations';
+import type {Organization} from 'sentry/types/organization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {getSlackUpgradeModalParams} from 'sentry/utils/integrations/slackUpgradeModalParams';
+import {
+  openGithubPermissionsUpdateModal,
+  useAutoOpenPermissionsModal,
+} from 'sentry/utils/integrations/useAutoOpenPermissionsModal';
+import {
+  canManageIntegrations,
+  getAlertText,
+  getIntegrationStatus,
+  integrationRequiresUpgrade,
+  isScmProvider,
+  trackIntegrationAnalytics,
+} from 'sentry/utils/integrationUtil';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {BreadcrumbTitle} from 'sentry/views/settings/components/settingsBreadcrumb/breadcrumbTitle';
 
-import type {Tab} from './abstractIntegrationDetailedView';
-import AbstractIntegrationDetailedView from './abstractIntegrationDetailedView';
-import InstalledIntegration from './installedIntegration';
+import type {AlertType, IntegrationTab} from './detailedView/integrationLayout';
+import {IntegrationLayout} from './detailedView/integrationLayout';
+import {AddIntegrationButton} from './addIntegrationButton';
+import {InstalledIntegration} from './installedIntegration';
+import {IntegrationButton} from './integrationButton';
+import {IntegrationContext} from './integrationContext';
 
 // Show the features tab if the org has features for the integration
-const integrationFeatures = ['github', 'slack'];
+const integrationFeatures = ['slack'];
 
-const FirstPartyIntegrationAlert = HookOrDefault({
-  hookName: 'component:first-party-integration-alert',
+const FirstPartyIntegrationAlert = OverrideOrDefault({
+  overrideName: 'component:first-party-integration-alert',
   defaultComponent: () => null,
 });
 
-const FirstPartyIntegrationAdditionalCTA = HookOrDefault({
-  hookName: 'component:first-party-integration-additional-cta',
+const FirstPartyIntegrationAdditionalCTA = OverrideOrDefault({
+  overrideName: 'component:first-party-integration-additional-cta',
   defaultComponent: () => null,
 });
 
-type State = {
-  configurations: Integration[];
-  information: {providers: IntegrationProvider[]};
+function IntegrationUpgradeButton({
+  onInstall,
+  onSelectConfigurations,
+  organization,
+  outdatedConfigurations,
+  provider,
+}: {
+  onInstall: (integration: Integration) => void;
+  onSelectConfigurations: () => void;
+  organization: Organization;
+  outdatedConfigurations: OrganizationIntegration[];
+  provider?: IntegrationProvider;
+}) {
+  if (!canManageIntegrations(organization)) {
+    return (
+      <Tooltip title={t('You must be an organization owner, manager or admin to update')}>
+        <Button size="xs" variant="primary" disabled>
+          {t('Update')}
+        </Button>
+      </Tooltip>
+    );
+  }
+
+  const [outdatedConfiguration] = outdatedConfigurations;
+
+  if (outdatedConfigurations.length !== 1 || !provider || !outdatedConfiguration) {
+    return (
+      <Button size="xs" variant="primary" onClick={onSelectConfigurations}>
+        {t('Update')}
+      </Button>
+    );
+  }
+
+  return provider.key === 'github' ? (
+    <Button
+      size="xs"
+      variant="primary"
+      onClick={() => openGithubPermissionsUpdateModal(outdatedConfiguration)}
+      data-test-id="integration-upgrade-button"
+    >
+      {t('Update now')}
+    </Button>
+  ) : (
+    <AddIntegrationButton
+      provider={provider}
+      organization={organization}
+      onAddIntegration={onInstall}
+      modalParams={
+        provider.key === 'slack'
+          ? getSlackUpgradeModalParams(outdatedConfiguration.missingFeatures)
+          : undefined
+      }
+      analyticsParams={{
+        view: 'integrations_directory_integration_detail',
+        already_installed: true,
+      }}
+      buttonText={t('Update now')}
+      variant="primary"
+      size="xs"
+      data-test-id="integration-upgrade-button"
+    />
+  );
+}
+
+const slackFeaturesSchema = z.object({
+  issueAlertsThreadFlag: z.boolean(),
+  metricAlertsThreadFlag: z.boolean(),
+});
+
+function getOrgMutationOptions(organization: Organization) {
+  const orgEndpoint = getApiUrl('/organizations/$organizationIdOrSlug/', {
+    path: {organizationIdOrSlug: organization.slug},
+  });
+  return mutationOptions({
+    mutationFn: (data: Partial<Organization>) =>
+      fetchMutation<Organization>({method: 'PUT', url: orgEndpoint, data}),
+    onSuccess: data => updateOrganization(data),
+  });
+}
+
+export type IntegrationInformation = {providers: IntegrationProvider[]};
+
+function makeIntegrationApiOptions({
+  orgSlug,
+  integrationSlug,
+}: {
+  integrationSlug: string;
+  orgSlug: string;
+}) {
+  return apiOptions.as<OrganizationIntegration[]>()(
+    '/organizations/$organizationIdOrSlug/integrations/',
+    {
+      path: {organizationIdOrSlug: orgSlug},
+      query: {provider_key: integrationSlug, includeConfig: 0},
+      staleTime: 0,
+    }
+  );
+}
+
+const tabs: IntegrationTab[] = ['overview', 'configurations', 'features'];
+const tabsWithoutFeatures = tabs.filter(tab => tab !== 'features');
+const tabTitles: Record<IntegrationTab, string> = {
+  overview: t('Overview'),
+  configurations: t('Configurations'),
+  features: t('Features'),
 };
 
-class IntegrationDetailedView extends AbstractIntegrationDetailedView<
-  AbstractIntegrationDetailedView['props'],
-  State & AbstractIntegrationDetailedView['state']
-> {
-  tabs: Tab[] = ['overview', 'configurations', 'features'];
+export default function IntegrationDetailedView() {
+  const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useQueryState(
+    'tab',
+    parseAsStringLiteral(tabs).withDefault('overview').withOptions({history: 'push'})
+  );
+  const [referrer] = useQueryState('referrer', parseAsString);
+  const navigate = useNavigate();
+  const organization = useOrganization();
+  const {integrationSlug} = useParams<{integrationSlug: string}>();
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization} = this.props;
-    const {integrationSlug} = this.props.params;
+  const {
+    data: information,
+    isPending: isInformationPending,
+    isError: isInformationError,
+  } = useQuery({
+    ...apiOptions.as<IntegrationInformation>()(
+      '/organizations/$organizationIdOrSlug/config/integrations/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: {provider_key: integrationSlug},
+        staleTime: Infinity,
+      }
+    ),
+
+    retry: false,
+  });
+
+  const {
+    data: configurations = [],
+    isPending: isConfigurationsPending,
+    isFetching: isConfigurationsFetching,
+    isError: isConfigurationsError,
+  } = useQuery({
+    ...makeIntegrationApiOptions({orgSlug: organization.slug, integrationSlug}),
+    retry: false,
+  });
+
+  const integrationType = 'first_party';
+  const provider = information?.providers[0];
+  const displayTabs =
+    !provider || integrationFeatures.includes(provider.key) ? tabs : tabsWithoutFeatures;
+  const displayedTab = displayTabs.includes(activeTab) ? activeTab : 'overview';
+
+  const description = provider?.metadata.description ?? '';
+  const author = provider?.metadata.author ?? '';
+  const resourceLinks = useMemo(() => {
     return [
-      [
-        'information',
-        `/organizations/${organization.slug}/config/integrations/?provider_key=${integrationSlug}`,
-      ],
-      [
-        'configurations',
-        `/organizations/${organization.slug}/integrations/?provider_key=${integrationSlug}&includeConfig=0`,
-      ],
+      {url: provider?.metadata.source_url ?? '', title: 'View Source'},
+      {url: provider?.metadata.issue_url ?? '', title: 'Report Issue'},
     ];
-  }
-
-  get integrationType() {
-    return 'first_party' as const;
-  }
-
-  get provider() {
-    return this.state.information.providers[0]!;
-  }
-
-  get description() {
-    return this.metadata.description;
-  }
-
-  get author() {
-    return this.metadata.author;
-  }
-
-  get alerts() {
-    const provider = this.provider;
-    const metadata = this.metadata;
+  }, [provider]);
+  const alerts = useMemo(() => {
     // The server response for integration installations includes old icon CSS classes
     // We map those to the currently in use values to their react equivalents
     // and fallback to IconFlag just in case.
-    const alerts = (metadata.aspects.alerts || []).map(item => ({
-      ...item,
-      showIcon: true,
-    }));
+    const alertList: AlertType[] = (provider?.metadata.aspects.alerts || []).map(
+      alert => ({variant: alert.variant ?? 'muted', text: alert.text, icon: alert.icon})
+    );
 
-    if (!provider.canAdd && metadata.aspects.externalInstall) {
-      alerts.push({
-        type: 'warning',
-        showIcon: true,
-        text: metadata.aspects.externalInstall.noticeText,
+    if (!provider?.canAdd && provider?.metadata.aspects.externalInstall) {
+      alertList.push({
+        variant: 'warning',
+        text: provider?.metadata.aspects.externalInstall.noticeText,
       });
     }
-    return alerts;
-  }
+    return alertList;
+  }, [provider]);
 
-  get resourceLinks() {
-    const metadata = this.metadata;
-    return [
-      {url: metadata.source_url, title: 'View Source'},
-      {url: metadata.issue_url, title: 'Report Issue'},
-    ];
-  }
+  const alertText = getAlertText(configurations);
 
-  get metadata() {
-    return this.provider.metadata;
-  }
+  const outdatedConfigurations = useMemo(
+    () => configurations.filter(integrationRequiresUpgrade),
+    [configurations]
+  );
 
-  get isEnabled() {
-    return this.state.configurations.length > 0;
-  }
-
-  get installationStatus() {
-    // TODO: add transations
-    const {configurations} = this.state;
-    const statusList = configurations.map(getIntegrationStatus);
+  const installationStatus = useMemo(() => {
+    const statusList = configurations?.map(getIntegrationStatus);
     // if we have conflicting statuses, we have a priority order
     if (statusList.includes('active')) {
       return 'Installed';
@@ -133,75 +267,122 @@ class IntegrationDetailedView extends AbstractIntegrationDetailedView<
       return 'Pending Deletion';
     }
     return 'Not Installed';
-  }
+  }, [configurations]);
+  const integrationName = provider?.name ?? '';
+  const navigationTabTitle = <BreadcrumbTitle title={tabTitles[displayedTab]} />;
+  const featureData = useMemo(() => {
+    return provider?.metadata.features ?? [];
+  }, [provider]);
 
-  get integrationName() {
-    return this.provider.name;
-  }
+  const onTabChange = useCallback(
+    (tab: IntegrationTab) => {
+      setActiveTab(tab);
+      trackIntegrationAnalytics('integrations.integration_tab_clicked', {
+        view: 'integrations_directory_integration_detail',
+        integration: integrationSlug,
+        integration_type: integrationType,
+        already_installed: installationStatus !== 'Not Installed', // pending counts as installed here
+        organization,
+        integration_tab: tab,
+      });
+    },
+    [setActiveTab, integrationSlug, integrationType, installationStatus, organization]
+  );
 
-  get featureData() {
-    return this.metadata.features;
-  }
-
-  renderTabs() {
-    // TODO: Convert to styled component
-    const tabs = integrationFeatures.includes(this.provider.key)
-      ? this.tabs
-      : this.tabs.filter(tab => tab !== 'features');
-
+  const renderTabs = useCallback(() => {
     return (
-      <ul className="nav nav-tabs border-bottom" style={{paddingTop: '30px'}}>
-        {tabs.map(tabName => (
-          <li
-            key={tabName}
-            className={this.state.tab === tabName ? 'active' : ''}
-            onClick={() => this.onTabChange(tabName)}
-          >
-            <CapitalizedLink>{this.getTabDisplay(tabName)}</CapitalizedLink>
-          </li>
-        ))}
-      </ul>
+      <IntegrationLayout.Tabs
+        tabs={displayTabs}
+        activeTab={displayedTab}
+        onTabChange={onTabChange}
+      />
     );
-  }
+  }, [displayTabs, displayedTab, onTabChange]);
 
-  onInstall = (integration: Integration) => {
-    // send the user to the configure integration view for that integration
-    const {organization} = this.props;
-    this.props.router.push(
-      normalizeUrl(
+  useAutoOpenPermissionsModal({
+    provider,
+    organization,
+    outdatedConfigurations,
+    isConfigurationsLoading: isConfigurationsPending || isConfigurationsFetching,
+  });
+
+  const onInstall = useCallback(
+    (integration: Integration) => {
+      if (provider?.features.includes('coding-agent')) {
+        queryClient.invalidateQueries({
+          queryKey: makeIntegrationApiOptions({
+            orgSlug: organization.slug,
+            integrationSlug,
+          }).queryKey,
+        });
+        queryClient.invalidateQueries(
+          apiOptions.queryFilter(
+            '/organizations/$organizationIdOrSlug/config/integrations/',
+            {path: {organizationIdOrSlug: organization.slug}}
+          )
+        );
+      }
+      navigate(
         `/settings/${organization.slug}/integrations/${integration.provider.key}/${integration.id}/`
-      )
-    );
-  };
+      );
+    },
+    [organization.slug, integrationSlug, navigate, queryClient, provider]
+  );
 
-  onRemove = (integration: Integration) => {
-    const {organization} = this.props;
+  const {mutate: onRemove} = useMutation({
+    mutationFn: (integration: OrganizationIntegration) =>
+      fetchMutation({
+        method: 'DELETE',
+        url: getApiUrl(
+          '/organizations/$organizationIdOrSlug/integrations/$integrationId/',
+          {path: {organizationIdOrSlug: organization.slug, integrationId: integration.id}}
+        ),
+      }),
+    onMutate: async integration => {
+      const queryKey = makeIntegrationApiOptions({
+        orgSlug: organization.slug,
+        integrationSlug,
+      }).queryKey;
+      // Cancel in-flight refetches so they can't clobber the optimistic update.
+      await queryClient.cancelQueries({queryKey});
 
-    const origIntegrations = [...this.state.configurations];
+      const previousConfigurations = queryClient.getQueryData(queryKey);
 
-    const integrations = this.state.configurations.map(i =>
-      i.id === integration.id
-        ? {...i, organizationIntegrationStatus: 'pending_deletion' as ObjectStatus}
-        : i
-    );
+      queryClient.setQueryData(queryKey, previous => {
+        const current = previous?.json;
+        return {
+          ...previous,
+          headers: previous?.headers ?? {},
+          json: (current ?? []).map((config): OrganizationIntegration =>
+            config.id === integration.id
+              ? {...config, organizationIntegrationStatus: 'pending_deletion'}
+              : config
+          ),
+        };
+      });
 
-    this.setState({configurations: integrations});
+      return {previousConfigurations};
+    },
+    onError: (_error, _integration, context) => {
+      if (context?.previousConfigurations) {
+        queryClient.setQueryData(
+          makeIntegrationApiOptions({orgSlug: organization.slug, integrationSlug})
+            .queryKey,
+          context.previousConfigurations
+        );
+      }
+      toast.error(t('Failed to remove Integration'));
+    },
+    onSettled: () => {
+      // Resync with the server once the delete settles.
+      queryClient.invalidateQueries({
+        queryKey: makeIntegrationApiOptions({orgSlug: organization.slug, integrationSlug})
+          .queryKey,
+      });
+    },
+  });
 
-    const options: RequestOptions = {
-      method: 'DELETE',
-      error: () => {
-        this.setState({configurations: origIntegrations});
-        addErrorMessage(t('Failed to remove Integration'));
-      },
-    };
-
-    this.api.request(
-      `/organizations/${organization.slug}/integrations/${integration.id}/`,
-      options
-    );
-  };
-
-  onDisable = (integration: Integration) => {
+  const onDisable = useCallback((integration: OrganizationIntegration) => {
     let url: string;
 
     if (!integration.domainName) {
@@ -216,83 +397,87 @@ class IntegrationDetailedView extends AbstractIntegrationDetailedView<
     }
 
     window.open(url, '_blank');
-  };
+  }, []);
 
-  handleExternalInstall = () => {
-    this.trackIntegrationAnalytics('integrations.installation_start');
-  };
+  const renderTopButton = useCallback(
+    (disabledFromFeatures: boolean, userHasAccess: boolean) => {
+      const buttonProps = {
+        size: 'sm',
+        priority: 'primary',
+        'data-test-id': 'install-button',
+        disabled: disabledFromFeatures,
+      } as const;
 
-  renderAlert() {
-    return (
-      <FirstPartyIntegrationAlert
-        integrations={this.state.configurations ?? []}
-        hideCTA
-      />
-    );
-  }
+      if (!provider) {
+        return null;
+      }
 
-  renderAdditionalCTA() {
-    return (
-      <FirstPartyIntegrationAdditionalCTA
-        integrations={this.state.configurations ?? []}
-      />
-    );
-  }
+      return (
+        <Flex gap="md">
+          <IntegrationContext
+            value={{
+              provider,
+              type: integrationType,
+              installStatus: installationStatus,
+              // Auto-open must wait for fresh workspaces, not consume stale cache data.
+              configurations: isConfigurationsFetching ? undefined : configurations,
+              analyticsParams: {
+                view: 'integrations_directory_integration_detail',
+                already_installed: installationStatus !== 'Not Installed',
+                ...(referrer && {referrer}),
+              },
+            }}
+          >
+            <IntegrationButton
+              userHasAccess={userHasAccess}
+              onAddIntegration={onInstall}
+              onExternalClick={() => {
+                trackIntegrationAnalytics('integrations.installation_start', {
+                  view: 'integrations_directory_integration_detail',
+                  integration: integrationSlug,
+                  integration_type: integrationType,
+                  is_scm: provider ? isScmProvider(provider) : false,
+                  already_installed: installationStatus !== 'Not Installed',
+                  organization,
+                });
+              }}
+              buttonProps={buttonProps}
+            />
+          </IntegrationContext>
+        </Flex>
+      );
+    },
+    [
+      provider,
+      integrationType,
+      installationStatus,
+      onInstall,
+      organization,
+      integrationSlug,
+      referrer,
+      configurations,
+      isConfigurationsFetching,
+    ]
+  );
 
-  renderTopButton(disabledFromFeatures: boolean, userHasAccess: boolean) {
-    const provider = this.provider;
-    const location = this.props.location;
-    const queryParams = new URLSearchParams(location.search);
-    const referrer = queryParams.get('referrer');
-
-    const buttonProps = {
-      size: 'sm',
-      priority: 'primary',
-      'data-test-id': 'install-button',
-      disabled: disabledFromFeatures,
-    };
-
-    return (
-      <IntegrationContext.Provider
-        value={{
-          provider,
-          type: this.integrationType,
-          installStatus: this.installationStatus,
-          analyticsParams: {
-            view: 'integrations_directory_integration_detail',
-            already_installed: this.installationStatus !== 'Not Installed',
-            ...(referrer && {referrer}),
-          },
-        }}
-      >
-        <StyledIntegrationButton
-          userHasAccess={userHasAccess}
-          onAddIntegration={this.onInstall}
-          onExternalClick={this.handleExternalInstall}
-          buttonProps={buttonProps}
+  const renderConfigurations = useCallback(() => {
+    if (!configurations.length || !provider) {
+      return (
+        <IntegrationLayout.EmptyConfigurations
+          action={
+            <IntegrationLayout.AddInstallButton
+              featureData={featureData}
+              hideButtonIfDisabled
+              requiresAccess
+              renderTopButton={renderTopButton}
+            />
+          }
         />
-      </IntegrationContext.Provider>
-    );
-  }
-
-  renderConfigurations() {
-    const {configurations} = this.state;
-    const {organization} = this.props;
-    const provider = this.provider;
-
-    if (!configurations.length) {
-      return this.renderEmptyConfigurations();
+      );
     }
-
-    const alertText = getAlertText(configurations);
 
     return (
       <Fragment>
-        {alertText && (
-          <Alert type="warning" showIcon>
-            {alertText}
-          </Alert>
-        )}
         <Panel>
           {configurations.map(integration => (
             <PanelItem key={integration.id}>
@@ -300,179 +485,184 @@ class IntegrationDetailedView extends AbstractIntegrationDetailedView<
                 organization={organization}
                 provider={provider}
                 integration={integration}
-                onRemove={this.onRemove}
-                onDisable={this.onDisable}
+                onRemove={onRemove}
+                onDisable={onDisable}
                 data-test-id={integration.id}
-                trackIntegrationAnalytics={this.trackIntegrationAnalytics}
-                requiresUpgrade={!!alertText}
+                trackIntegrationAnalytics={eventKey => {
+                  trackIntegrationAnalytics(eventKey, {
+                    view: 'integrations_directory_integration_detail',
+                    integration: integrationSlug,
+                    integration_type: integrationType,
+                    already_installed: installationStatus !== 'Not Installed',
+                    organization,
+                  });
+                }}
+                requiresUpgrade={integrationRequiresUpgrade(integration)}
               />
             </PanelItem>
           ))}
         </Panel>
       </Fragment>
     );
-  }
+  }, [
+    configurations,
+    provider,
+    onRemove,
+    onDisable,
+    featureData,
+    installationStatus,
+    integrationSlug,
+    integrationType,
+    organization,
+    renderTopButton,
+  ]);
 
-  getSlackFeatures(): [JsonFormObject[], Data] {
-    const {configurations} = this.state;
-    const {organization} = this.props;
-    const hasIntegration = configurations ? configurations.length > 0 : false;
+  const orgMutationOptions = getOrgMutationOptions(organization);
 
-    const forms: JsonFormObject[] = [
-      {
-        fields: [
-          {
-            name: 'issueAlertsThreadFlag',
-            type: 'boolean',
-            label: t('Enable Slack threads on Issue Alerts'),
-            help: t(
-              'Allow Slack integration to post replies in threads for an Issue Alert notification.'
-            ),
-            disabled: !hasIntegration,
-            disabledReason: t(
-              'You must have a Slack integration to enable this feature.'
-            ),
-          },
-          {
-            name: 'metricAlertsThreadFlag',
-            type: 'boolean',
-            label: t('Enable Slack threads on Metric Alerts'),
-            help: t(
-              'Allow Slack integration to post replies in threads for an Metric Alert notification.'
-            ),
-            disabled: !hasIntegration,
-            disabledReason: t(
-              'You must have a Slack integration to enable this feature.'
-            ),
-          },
-        ],
-      },
-    ];
-
-    const initialData = {
-      issueAlertsThreadFlag: organization.issueAlertsThreadFlag,
-      metricAlertsThreadFlag: organization.metricAlertsThreadFlag,
-    };
-
-    return [forms, initialData];
-  }
-
-  getGithubFeatures(): [JsonFormObject[], Data] {
-    const {configurations} = this.state;
-    const {organization} = this.props;
-    const hasIntegration = configurations ? configurations.length > 0 : false;
-
-    const forms: JsonFormObject[] = [
-      {
-        fields: [
-          {
-            name: 'githubPRBot',
-            type: 'boolean',
-            label: t('Enable Comments on Suspect Pull Requests'),
-            help: t(
-              'Allow Sentry to comment on recent pull requests suspected of causing issues.'
-            ),
-            disabled: !hasIntegration,
-            disabledReason: t(
-              'You must have a GitHub integration to enable this feature.'
-            ),
-          },
-          {
-            name: 'githubOpenPRBot',
-            type: 'boolean',
-            label: t('Enable Comments on Open Pull Requests'),
-            help: t(
-              'Allow Sentry to comment on open pull requests to show recent error issues for the code being changed.'
-            ),
-            disabled: !hasIntegration,
-            disabledReason: t(
-              'You must have a GitHub integration to enable this feature.'
-            ),
-          },
-          {
-            name: 'githubNudgeInvite',
-            type: 'boolean',
-            label: t('Enable Missing Member Detection'),
-            help: t(
-              'Allow Sentry to detect users committing to your GitHub repositories that are not part of your Sentry organization..'
-            ),
-            disabled: !hasIntegration,
-            disabledReason: t(
-              'You must have a GitHub integration to enable this feature.'
-            ),
-          },
-        ],
-      },
-    ];
-
-    const initialData = {
-      githubPRBot: organization.githubPRBot,
-      githubOpenPRBot: organization.githubOpenPRBot,
-      githubNudgeInvite: organization.githubNudgeInvite,
-    };
-
-    return [forms, initialData];
-  }
-
-  renderFeatures() {
-    const {organization} = this.props;
-    const endpoint = `/organizations/${organization.slug}/`;
+  const renderFeatures = useCallback(() => {
     const hasOrgWrite = organization.access.includes('org:write');
+    const hasIntegration = configurations ? configurations.length > 0 : false;
+    const isDisabled = !hasOrgWrite || !hasIntegration;
 
-    let forms: JsonFormObject[], initialData: Data;
-    switch (this.provider.key) {
-      case 'github': {
-        [forms, initialData] = this.getGithubFeatures();
-        break;
-      }
-      case 'slack': {
-        [forms, initialData] = this.getSlackFeatures();
-        break;
-      }
+    switch (provider?.key) {
+      case 'slack':
+        return (
+          <FieldGroup>
+            <AutoSaveForm
+              name="issueAlertsThreadFlag"
+              schema={slackFeaturesSchema}
+              initialValue={organization.issueAlertsThreadFlag}
+              mutationOptions={orgMutationOptions}
+            >
+              {field => (
+                <field.Layout.Row
+                  label={t('Enable Slack threads on Issue Alerts')}
+                  hintText={
+                    hasIntegration
+                      ? t(
+                          'Allow Slack integration to post replies in threads for an Issue Alert notification.'
+                        )
+                      : t('You must have a Slack integration to enable this feature.')
+                  }
+                >
+                  <field.Switch
+                    checked={field.state.value}
+                    onChange={field.handleChange}
+                    disabled={isDisabled}
+                    aria-label={t('Enable Slack threads on Issue Alerts')}
+                  />
+                </field.Layout.Row>
+              )}
+            </AutoSaveForm>
+            <AutoSaveForm
+              name="metricAlertsThreadFlag"
+              schema={slackFeaturesSchema}
+              initialValue={organization.metricAlertsThreadFlag}
+              mutationOptions={orgMutationOptions}
+            >
+              {field => (
+                <field.Layout.Row
+                  label={t('Enable Slack threads on Metric Alerts')}
+                  hintText={
+                    hasIntegration
+                      ? t(
+                          'Allow Slack integration to post replies in threads for an Metric Alert notification.'
+                        )
+                      : t('You must have a Slack integration to enable this feature.')
+                  }
+                >
+                  <field.Switch
+                    checked={field.state.value}
+                    onChange={field.handleChange}
+                    disabled={isDisabled}
+                    aria-label={t('Enable Slack threads on Metric Alerts')}
+                  />
+                </field.Layout.Row>
+              )}
+            </AutoSaveForm>
+          </FieldGroup>
+        );
       default:
         return null;
     }
+  }, [organization, provider, configurations, orgMutationOptions]);
 
-    return (
-      <Form
-        apiMethod="PUT"
-        apiEndpoint={endpoint}
-        saveOnBlur
-        allowUndo
-        initialData={initialData}
-        onSubmitError={() => addErrorMessage('Unable to save change')}
-      >
-        <JsonForm
-          disabled={!hasOrgWrite}
-          features={organization.features}
-          forms={forms}
-        />
-      </Form>
-    );
-  }
-
-  renderBody() {
+  if (isInformationPending || isConfigurationsPending) {
     return (
       <Fragment>
-        <BreadcrumbTitle routes={this.props.routes} title={this.integrationName} />
-        {this.renderAlert()}
-        {this.renderTopSection()}
-        {this.renderTabs()}
-        {this.state.tab === 'overview'
-          ? this.renderInformationCard()
-          : this.state.tab === 'configurations'
-            ? this.renderConfigurations()
-            : this.renderFeatures()}
+        {navigationTabTitle}
+        <LoadingIndicator />
       </Fragment>
     );
   }
+
+  if (isInformationError || isConfigurationsError) {
+    return <LoadingError message={t('There was an error loading this integration.')} />;
+  }
+
+  return (
+    <SentryDocumentTitle title={integrationName}>
+      <IntegrationLayout.Body
+        title={tabTitles[displayedTab]}
+        alert={<FirstPartyIntegrationAlert integrations={configurations} hideCTA />}
+        topSection={
+          <IntegrationLayout.TopSection
+            featureData={featureData}
+            integrationName={integrationName}
+            installationStatus={installationStatus}
+            integrationIcon={<PluginIcon pluginId={integrationSlug} size={50} />}
+            addInstallButton={
+              <IntegrationLayout.AddInstallButton
+                featureData={featureData}
+                hideButtonIfDisabled={false}
+                requiresAccess
+                renderTopButton={renderTopButton}
+              />
+            }
+            additionalCTA={
+              <FirstPartyIntegrationAdditionalCTA integrations={configurations} />
+            }
+          />
+        }
+        tabs={renderTabs()}
+        content={
+          displayedTab === 'overview' ? (
+            <IntegrationLayout.InformationCard
+              integrationSlug={integrationSlug}
+              description={description}
+              alerts={alerts}
+              upgradeAlert={
+                alertText && (
+                  <Alert.Container>
+                    <Alert
+                      variant="warning"
+                      trailingItems={
+                        <IntegrationUpgradeButton
+                          onInstall={onInstall}
+                          onSelectConfigurations={() => setActiveTab('configurations')}
+                          organization={organization}
+                          outdatedConfigurations={outdatedConfigurations}
+                          provider={provider}
+                        />
+                      }
+                    >
+                      {alertText}
+                    </Alert>
+                  </Alert.Container>
+                )
+              }
+              featureData={featureData}
+              author={author}
+              resourceLinks={resourceLinks}
+              permissions={null}
+            />
+          ) : displayedTab === 'configurations' ? (
+            renderConfigurations()
+          ) : (
+            renderFeatures()
+          )
+        }
+      />
+    </SentryDocumentTitle>
+  );
 }
-
-export default withOrganization(IntegrationDetailedView);
-const CapitalizedLink = styled('a')`
-  text-transform: capitalize;
-`;
-
-const StyledIntegrationButton = styled(IntegrationButton)`
-  margin-bottom: ${space(1)};
-`;

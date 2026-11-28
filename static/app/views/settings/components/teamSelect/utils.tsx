@@ -1,18 +1,15 @@
-import {css} from '@emotion/react';
-import styled from '@emotion/styled';
-import debounce from 'lodash/debounce';
+import {TeamAvatar} from '@sentry/scraps/avatar';
+import {
+  CompactSelect,
+  MenuComponents,
+  type SelectOption,
+} from '@sentry/scraps/compactSelect';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {Text} from '@sentry/scraps/text';
 
 import {openCreateTeamModal} from 'sentry/actionCreators/modal';
 import {hasEveryAccess} from 'sentry/components/acl/access';
-import DropdownAutoComplete from 'sentry/components/dropdownAutoComplete';
-import type {Item, ItemsBeforeFilter} from 'sentry/components/dropdownAutoComplete/types';
-import DropdownButton from 'sentry/components/dropdownButton';
-import {TeamBadge} from 'sentry/components/idBadge/teamBadge';
-import Link from 'sentry/components/links/link';
-import {Tooltip} from 'sentry/components/tooltip';
-import {DEFAULT_DEBOUNCE_DURATION} from 'sentry/constants';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization, Team} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import {getButtonHelpText} from 'sentry/views/settings/organizationTeams/utils';
@@ -45,7 +42,6 @@ export function DropdownAddTeam({
   disabled,
   isLoadingTeams,
   isAddingTeamToMember = false,
-  isAddingTeamToProject = false,
   onSearch,
   onSelect,
   onCreateTeam,
@@ -61,154 +57,63 @@ export function DropdownAddTeam({
   organization: Organization;
   selectedTeams: string[];
   teams: Team[];
-  canCreateTeam?: boolean;
   isAddingTeamToMember?: boolean;
-  isAddingTeamToProject?: boolean;
   onCreateTeam?: (team: Team) => void;
   project?: Project;
 }) {
-  const dropdownItems: ItemsBeforeFilter = teams
-    .filter(team => !selectedTeams.some(slug => slug === team.slug))
-    .map((team, index) =>
-      getDropdownOption({
-        isAddingTeamToMember,
-        isAddingTeamToProject,
-        team,
-        index,
-        disabled,
-      })
-    );
+  const dropdownItems = teams
+    .filter(team => !selectedTeams.includes(team.slug))
+    .map<SelectOption<string>>(team => {
+      const isIdpProvisioned = isAddingTeamToMember && team.flags['idp:provisioned'];
 
-  const onDropdownChange = debounce<(e: React.ChangeEvent<HTMLInputElement>) => void>(
-    e => onSearch(e.target.value),
-    DEFAULT_DEBOUNCE_DURATION
-  );
+      return {
+        value: team.slug,
+        textValue: team.slug,
+        leadingItems: <TeamAvatar team={team} size={16} />,
+        label: `#${team.slug}`,
+        disabled: disabled || isIdpProvisioned,
+        tooltip: getButtonHelpText(isIdpProvisioned),
+        hideCheck: true,
+      };
+    });
 
-  return (
-    <DropdownAutoComplete
-      items={dropdownItems}
-      busyItemsStillVisible={isLoadingTeams}
-      onChange={onDropdownChange}
-      onSelect={(option: Item) => onSelect(option.value)}
-      emptyMessage={t('No teams')}
-      menuHeader={renderDropdownHeader({
-        organization,
-        project,
-        onCreateTeam,
-      })}
-      disabled={disabled}
-      alignMenu="right"
-    >
-      {({isOpen}) => (
-        <DropdownButton isOpen={isOpen} size="xs" disabled={disabled}>
-          {t('Add Team')}
-        </DropdownButton>
-      )}
-    </DropdownAutoComplete>
-  );
-}
-
-function getDropdownOption({
-  disabled,
-  index,
-  isAddingTeamToMember,
-  team,
-}: {
-  disabled: boolean;
-  index: number;
-  isAddingTeamToMember: boolean;
-  isAddingTeamToProject: boolean;
-  team: Team;
-}): ItemsBeforeFilter[number] {
-  const isIdpProvisioned = isAddingTeamToMember && team.flags['idp:provisioned'];
-  const label = isIdpProvisioned ? (
-    <Tooltip title={getButtonHelpText(isIdpProvisioned)}>
-      <DropdownTeamBadgeDisabled avatarSize={18} team={team} />
-    </Tooltip>
-  ) : (
-    <DropdownTeamBadge avatarSize={18} team={team} />
-  );
-
-  return {
-    index,
-    value: team.slug,
-    searchKey: team.slug,
-    label,
-    disabled: disabled || isIdpProvisioned,
-  };
-}
-
-function renderDropdownHeader({
-  organization,
-  project,
-  onCreateTeam,
-}: {
-  organization: Organization;
-  onCreateTeam?: (team: any) => void;
-  project?: Project;
-}) {
   const canCreateTeam = hasEveryAccess(['org:write'], {organization, project});
 
   return (
-    <StyledTeamsLabel>
-      <span>{t('Teams')}</span>
-
-      <Tooltip
-        disabled={canCreateTeam}
-        title={t('You must be a Org Owner/Manager to create teams')}
-        position="top"
-      >
-        <StyledCreateTeamLink
-          to="#create-team"
-          disabled={!canCreateTeam}
-          onClick={(e: React.MouseEvent) => {
-            e.stopPropagation();
-            e.preventDefault();
-
-            openCreateTeamModal({
-              organization,
-              project,
-              onClose: onCreateTeam,
-            });
-          }}
-        >
-          {t('Create Team')}
-        </StyledCreateTeamLink>
-      </Tooltip>
-    </StyledTeamsLabel>
+    <CompactSelect
+      size="xs"
+      strategy="fixed"
+      value=""
+      menuWidth={300}
+      options={dropdownItems}
+      disabled={false}
+      onClose={() => onSearch('')}
+      onChange={selection => onSelect(selection.value)}
+      menuTitle={<Text size="sm">{t('Teams')}</Text>}
+      trigger={triggerProps => (
+        <OverlayTrigger.Button {...triggerProps}>{t('Add Team')}</OverlayTrigger.Button>
+      )}
+      search={{placeholder: t('Search Teams'), onChange: onSearch}}
+      emptyMessage={t('No Teams')}
+      loading={isLoadingTeams}
+      menuFooter={({closeOverlay}) => {
+        return (
+          <MenuComponents.CTAButton
+            tooltipProps={{
+              title: canCreateTeam
+                ? undefined
+                : t('You must be a Org Owner/Manager to create teams'),
+            }}
+            disabled={!canCreateTeam}
+            onClick={() => {
+              openCreateTeamModal({organization, onClose: onCreateTeam});
+              closeOverlay();
+            }}
+          >
+            {t('Create Team')}
+          </MenuComponents.CTAButton>
+        );
+      }}
+    />
   );
 }
-
-const DropdownTeamBadge = styled(TeamBadge)`
-  font-weight: ${p => p.theme.fontWeightNormal};
-  font-size: ${p => p.theme.fontSizeMedium};
-  text-transform: none;
-`;
-
-const DropdownTeamBadgeDisabled = styled(TeamBadge)`
-  font-weight: ${p => p.theme.fontWeightNormal};
-  font-size: ${p => p.theme.fontSizeMedium};
-  text-transform: none;
-  filter: grayscale(1);
-`;
-
-const StyledTeamsLabel = styled('div')`
-  display: flex;
-  flex-direction: row;
-  justify-content: space-between;
-  font-size: 0.875em;
-  padding: ${space(0.5)} 0px;
-  text-transform: uppercase;
-`;
-
-const StyledCreateTeamLink = styled(Link)`
-  float: right;
-  text-transform: none;
-  ${p =>
-    p.disabled &&
-    css`
-      cursor: not-allowed;
-      color: ${p.theme.gray300};
-      opacity: 0.6;
-    `};
-`;

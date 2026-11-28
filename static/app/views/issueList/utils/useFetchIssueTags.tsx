@@ -1,47 +1,45 @@
 import {useMemo} from 'react';
+import {keepPreviousData, useQuery} from '@tanstack/react-query';
 
-import {useFetchOrganizationTags} from 'sentry/actionCreators/tags';
+import {organizationTagsApiOptions} from 'sentry/actionCreators/tags';
+import {makeFeatureFlagSearchKey} from 'sentry/components/events/featureFlags/utils';
+import {ItemType, type SearchGroup} from 'sentry/components/searchBar/types';
 import {
-  ItemType,
-  type SearchGroup,
-} from 'sentry/components/deprecatedSmartSearchBar/types';
-import {escapeTagValue} from 'sentry/components/deprecatedSmartSearchBar/utils';
-import {IconStar, IconUser} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import MemberListStore from 'sentry/stores/memberListStore';
-import TeamStore from 'sentry/stores/teamStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import {
+  FixabilityScoreThresholds,
   getIssueTitleFromType,
+  ISSUE_CATEGORY_TO_DESCRIPTION,
   IssueCategory,
   PriorityLevel,
+  VALID_ISSUE_CATEGORIES,
+  AI_DETECTED_ISSUE_TYPES,
+  VISIBLE_ISSUE_TYPES,
   type Tag,
   type TagCollection,
-  VISIBLE_ISSUE_TYPES,
 } from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
-import type {User} from 'sentry/types/user';
 import {SEMVER_TAGS} from 'sentry/utils/discover/fields';
 import {
   FieldKey,
   FieldKind,
+  getIsFieldDescriptionFromValue,
   IsFieldValues,
-  ISSUE_EVENT_FIELDS_THAT_MAY_CONFLICT_WITH_TAGS,
   ISSUE_EVENT_PROPERTY_FIELDS,
   ISSUE_FIELDS,
   ISSUE_PROPERTY_FIELDS,
 } from 'sentry/utils/fields';
+import {useAssignedSearchValues} from 'sentry/utils/membersAndTeams/useAssignedSearchValues';
+import {useMemberUsernames} from 'sentry/utils/membersAndTeams/useMemberUsernames';
+import {escapeIssueTagKey} from 'sentry/utils/queryString';
 import {Dataset} from 'sentry/views/alerts/rules/metric/types';
+
+import {organizationFeatureFlagsApiOptions} from './organizationFeatureFlagsApiOptions';
 
 type UseFetchIssueTagsParams = {
   org: Organization;
   projectIds: string[];
-  enabled?: boolean;
   end?: string;
-  keepPreviousData?: boolean;
   start?: string;
   statsPeriod?: string | null;
-  useCache?: boolean;
 };
 
 const PREDEFINED_FIELDS = {
@@ -56,30 +54,44 @@ const PREDEFINED_FIELDS = {
 };
 
 // "environment" is excluded because it should be handled by the environment page filter
-const EXCLUDED_TAGS = ['environment'];
+const EXCLUDED_TAGS = [
+  'environment',
+  'ai_categorization.label.0',
+  'ai_categorization.label.1',
+  'ai_categorization.label.2',
+  'ai_categorization.label.3',
+  'ai_categorization.label.4',
+  'ai_categorization.label.5',
+  'ai_categorization.label.6',
+  'ai_categorization.label.7',
+  'ai_categorization.label.8',
+  'ai_categorization.label.9',
+  'ai_categorization.label.10',
+  'ai_categorization.label.11',
+  'ai_categorization.label.12',
+  'ai_categorization.label.13',
+  'ai_categorization.label.14',
+  'ai_categorization.label.15',
+  'ai_categorization.labels',
+];
+
+const SEARCHABLE_ISSUE_CATEGORIES = VALID_ISSUE_CATEGORIES.filter(
+  category => category !== IssueCategory.FEEDBACK
+);
 
 /**
  * Certain field keys may conflict with custom tags. In this case, the tag will be
  * renamed, e.g. `platform` -> `tags[platform]`
  */
-const renameConflictingTags = (tags: TagCollection): TagCollection => {
-  const renamedTags: TagCollection = {};
-
-  for (const [key, tag] of Object.entries(tags)) {
-    if (ISSUE_EVENT_FIELDS_THAT_MAY_CONFLICT_WITH_TAGS.has(key as FieldKey)) {
-      const newKey = `tags[${key}]`;
-      renamedTags[newKey] = {
-        ...tag,
-        key: newKey,
-        name: newKey,
-      };
-    } else {
-      renamedTags[key] = tag;
-    }
-  }
-
-  return renamedTags;
-};
+const renameConflictingTags = (tags: Map<string, Tag>): TagCollection =>
+  // fromEntries defines own properties, so a "__proto__" tag key stays a tag
+  // instead of replacing the object's prototype.
+  Object.fromEntries(
+    Array.from(tags, ([key, tag]) => {
+      const newKey = escapeIssueTagKey(key);
+      return key === newKey ? [key, tag] : [newKey, {...tag, key: newKey, name: newKey}];
+    })
+  );
 
 /**
  * Fetches the tags from both the Errors and IssuePlatform dataset
@@ -88,140 +100,148 @@ const renameConflictingTags = (tags: TagCollection): TagCollection => {
 export const useFetchIssueTags = ({
   org,
   projectIds,
-  keepPreviousData = false,
-  useCache = true,
-  enabled = true,
   ...statsPeriodParams
 }: UseFetchIssueTagsParams) => {
-  const {teams} = useLegacyStore(TeamStore);
-  const {members} = useLegacyStore(MemberListStore);
-
-  const eventsTagsQuery = useFetchOrganizationTags(
-    {
+  const eventsTagsQuery = useQuery({
+    ...organizationTagsApiOptions({
       orgSlug: org.slug,
       projectIds,
       dataset: Dataset.ERRORS,
-      useCache,
-      enabled,
-      keepPreviousData,
       ...statsPeriodParams,
-    },
-    {}
-  );
+    }),
+    placeholderData: keepPreviousData,
+  });
 
-  const issuePlatformTagsQuery = useFetchOrganizationTags(
-    {
+  const issuePlatformTagsQuery = useQuery({
+    ...organizationTagsApiOptions({
       orgSlug: org.slug,
       projectIds,
       dataset: Dataset.ISSUE_PLATFORM,
-      useCache,
-      enabled,
-      keepPreviousData,
       ...statsPeriodParams,
-    },
-    {}
-  );
+    }),
+    placeholderData: keepPreviousData,
+  });
+
+  // For now, feature flag keys (see `flags` column of the ERRORS dataset) are exposed from the tags endpoint,
+  // with query param useFlagsBackend=1. This is used for issue stream search suggestions.
+  const featureFlagTagsQuery = useQuery({
+    ...organizationFeatureFlagsApiOptions({
+      orgSlug: org.slug,
+      projectIds,
+      useCache: true,
+      ...statsPeriodParams,
+    }),
+    placeholderData: keepPreviousData,
+  });
+
+  const assignedValues = useAssignedSearchValues();
+  const usernames = useMemberUsernames();
 
   const allTags = useMemo(() => {
-    const userTeams = teams.filter(team => team.isMember).map(team => `#${team.slug}`);
-    const usernames: string[] = members.map(getUsername);
-    const nonMemberTeams = teams
-      .filter(team => !team.isMember)
-      .map(team => `#${team.slug}`);
+    const eventsTags = eventsTagsQuery.data || [];
+    const issuePlatformTags = issuePlatformTagsQuery.data || [];
+    const featureFlagTags = featureFlagTagsQuery.data || [];
 
-    const suggestedAssignees: string[] = ['me', 'my_teams', 'none', ...userTeams];
-
-    const assignedValues: SearchGroup[] | string[] = [
-      {
-        title: t('Suggested Values'),
-        type: 'header',
-        icon: <IconStar size="xs" />,
-        children: suggestedAssignees.map(convertToSearchItem),
-      },
-      {
-        title: t('All Values'),
-        type: 'header',
-        icon: <IconUser size="xs" />,
-        children: [
-          ...usernames.map(convertToSearchItem),
-          ...nonMemberTeams.map(convertToSearchItem),
-        ],
-      },
+    const tagsToMerge: Tag[] = [
+      ...eventsTags.map(tag => ({...tag, kind: FieldKind.TAG})),
+      ...issuePlatformTags.map(tag => ({...tag, kind: FieldKind.TAG})),
+      ...featureFlagTags.map(tag => ({
+        ...tag,
+        kind: FieldKind.FEATURE_FLAG,
+        key: makeFeatureFlagSearchKey(tag.key), // Update with wrapped key.
+      })),
     ];
 
-    const eventsTags: Tag[] = eventsTagsQuery.data || [];
-    const issuePlatformTags: Tag[] = issuePlatformTagsQuery.data || [];
-
-    const allTagsCollection: TagCollection = eventsTags.reduce<TagCollection>(
-      (acc, tag) => {
-        acc[tag.key] = {...tag, kind: FieldKind.TAG};
-        return acc;
-      },
-      {}
-    );
-
-    issuePlatformTags.forEach(tag => {
-      if (allTagsCollection[tag.key]) {
-        allTagsCollection[tag.key]!.totalValues =
-          (allTagsCollection[tag.key]!.totalValues ?? 0) + (tag.totalValues ?? 0);
+    // A Map, because tag keys like "constructor" or "__proto__" collide with
+    // properties every plain object already has.
+    const tagsByKey = new Map<string, Tag>();
+    for (const tag of tagsToMerge) {
+      const existing = tagsByKey.get(tag.key);
+      if (existing) {
+        existing.totalValues = (existing.totalValues ?? 0) + (tag.totalValues ?? 0);
       } else {
-        allTagsCollection[tag.key] = {...tag, kind: FieldKind.TAG};
+        tagsByKey.set(tag.key, tag);
       }
-    });
-
-    for (const excludedTag of EXCLUDED_TAGS) {
-      delete allTagsCollection[excludedTag];
     }
 
-    const renamedTags = renameConflictingTags(allTagsCollection);
+    for (const excludedTag of EXCLUDED_TAGS) {
+      tagsByKey.delete(excludedTag);
+    }
 
-    const additionalTags = builtInIssuesFields(renamedTags, assignedValues, [
-      'me',
-      ...usernames,
-    ]);
+    const renamedTags = renameConflictingTags(tagsByKey);
 
-    return {
-      ...renamedTags,
-      ...additionalTags,
-    };
-  }, [eventsTagsQuery.data, issuePlatformTagsQuery.data, members, teams]);
+    const additionalTags = builtInIssuesFields({
+      currentTags: renamedTags,
+      assigneeFieldValues: assignedValues,
+      bookmarksValues: usernames,
+      organization: org,
+    });
+
+    return {...renamedTags, ...additionalTags};
+  }, [
+    eventsTagsQuery.data,
+    issuePlatformTagsQuery.data,
+    featureFlagTagsQuery.data,
+    usernames,
+    assignedValues,
+    org,
+  ]);
 
   return {
     tags: allTags,
-    isLoading: eventsTagsQuery.isPending || issuePlatformTagsQuery.isPending,
-    isError: eventsTagsQuery.isError || issuePlatformTagsQuery.isError,
+    isLoading:
+      eventsTagsQuery.isPending ||
+      issuePlatformTagsQuery.isPending ||
+      featureFlagTagsQuery.isPending,
+    isError:
+      eventsTagsQuery.isError ||
+      issuePlatformTagsQuery.isError ||
+      featureFlagTagsQuery.isError,
   };
 };
 
-function builtInIssuesFields(
-  currentTags: TagCollection,
-  assigneeFieldValues: SearchGroup[] | string[] = [],
-  bookmarksValues: string[] = []
-): TagCollection {
+function builtInIssuesFields({
+  currentTags,
+  assigneeFieldValues,
+  bookmarksValues,
+  organization,
+}: {
+  assigneeFieldValues: SearchGroup[] | string[];
+  bookmarksValues: string[];
+  currentTags: TagCollection;
+  organization: Organization;
+}): TagCollection {
   const semverFields: TagCollection = Object.values(SEMVER_TAGS).reduce<TagCollection>(
     (acc, tag) => {
       return {
         ...acc,
-        [tag.key]: {
-          predefined: false,
-          ...tag,
-          kind: FieldKind.EVENT_FIELD,
-        },
+        [tag.key]: {predefined: false, ...tag, kind: FieldKind.EVENT_FIELD},
       };
     },
     {}
   );
-  const hasFieldValues = [
-    ...Object.values(currentTags).map(tag => tag.key),
-    ...Object.values(SEMVER_TAGS).map(tag => tag.key),
-  ].sort();
+  const hasFieldValues = Array.from(
+    new Set([
+      ...Object.values(currentTags).map(tag => tag.key),
+      ...Object.values(SEMVER_TAGS).map(tag => tag.key),
+      ...ISSUE_EVENT_PROPERTY_FIELDS,
+    ])
+  ).sort();
 
   const tagCollection: TagCollection = {
     [FieldKey.IS]: {
       ...PREDEFINED_FIELDS[FieldKey.IS],
       key: FieldKey.IS,
       name: 'Status',
-      values: Object.values(IsFieldValues),
+      values: Object.values(IsFieldValues).map(value => ({
+        icon: null,
+        title: value,
+        name: value,
+        documentation: getIsFieldDescriptionFromValue(value),
+        value,
+        type: ItemType.TAG_VALUE,
+        children: [],
+      })),
       maxSuggestedValues: Object.values(IsFieldValues).length,
       predefined: true,
     },
@@ -255,19 +275,27 @@ function builtInIssuesFields(
     [FieldKey.ISSUE_CATEGORY]: {
       ...PREDEFINED_FIELDS[FieldKey.ISSUE_CATEGORY]!,
       name: 'Issue Category',
-      values: [
-        IssueCategory.ERROR,
-        IssueCategory.PERFORMANCE,
-        IssueCategory.REPLAY,
-        IssueCategory.CRON,
-        IssueCategory.UPTIME,
-      ],
+      values: SEARCHABLE_ISSUE_CATEGORIES.map(value => ({
+        icon: null,
+        title: value,
+        name: value,
+        documentation: ISSUE_CATEGORY_TO_DESCRIPTION[value],
+        value,
+        type: ItemType.TAG_VALUE,
+        children: [],
+      })),
       predefined: true,
     },
     [FieldKey.ISSUE_TYPE]: {
       ...PREDEFINED_FIELDS[FieldKey.ISSUE_TYPE]!,
       name: 'Issue Type',
-      values: VISIBLE_ISSUE_TYPES.map(value => ({
+      values: [
+        ...VISIBLE_ISSUE_TYPES,
+        ...(organization.features.includes('ai-issue-detection') &&
+        !organization.hideAiFeatures
+          ? [...AI_DETECTED_ISSUE_TYPES]
+          : []),
+      ].map(value => ({
         icon: null,
         title: value,
         name: value,
@@ -275,7 +303,7 @@ function builtInIssuesFields(
         value,
         type: ItemType.TAG_VALUE,
         children: [],
-      })) as SearchGroup[],
+      })),
       predefined: true,
     },
     [FieldKey.LAST_SEEN]: {
@@ -293,8 +321,8 @@ function builtInIssuesFields(
     [FieldKey.FIRST_RELEASE]: {
       ...PREDEFINED_FIELDS[FieldKey.FIRST_RELEASE]!,
       name: 'First Release',
-      values: ['latest'],
-      predefined: true,
+      values: [],
+      predefined: false,
     },
     [FieldKey.EVENT_TIMESTAMP]: {
       ...PREDEFINED_FIELDS[FieldKey.EVENT_TIMESTAMP]!,
@@ -311,11 +339,42 @@ function builtInIssuesFields(
       values: [],
       predefined: true,
     },
+    [FieldKey.USER_COUNT]: {
+      ...PREDEFINED_FIELDS[FieldKey.USER_COUNT]!,
+      name: 'User Count',
+      isInput: true,
+      values: [],
+      predefined: true,
+    },
     [FieldKey.ISSUE_PRIORITY]: {
       ...PREDEFINED_FIELDS[FieldKey.ISSUE_PRIORITY]!,
       name: 'Issue Priority',
       values: [PriorityLevel.HIGH, PriorityLevel.MEDIUM, PriorityLevel.LOW],
       predefined: true,
+    },
+    [FieldKey.ISSUE_PROGRESS]: {
+      ...PREDEFINED_FIELDS[FieldKey.ISSUE_PROGRESS]!,
+      name: 'Issue Progress',
+      values: ['identified', 'assigned', 'diagnosed', 'fix_proposed', 'fix_applied'],
+      predefined: true,
+    },
+    [FieldKey.ISSUE_SEER_ACTIONABILITY]: {
+      ...PREDEFINED_FIELDS[FieldKey.ISSUE_SEER_ACTIONABILITY]!,
+      name: 'Issue Fixability',
+      values: [
+        FixabilityScoreThresholds.SUPER_HIGH,
+        FixabilityScoreThresholds.HIGH,
+        FixabilityScoreThresholds.MEDIUM,
+        FixabilityScoreThresholds.LOW,
+        FixabilityScoreThresholds.SUPER_LOW,
+      ],
+      predefined: true,
+    },
+    [FieldKey.ISSUE_SEER_LAST_RUN]: {
+      ...PREDEFINED_FIELDS[FieldKey.ISSUE_SEER_LAST_RUN]!,
+      name: 'Issue Fix Last Triggered',
+      values: [],
+      predefined: false,
     },
   };
 
@@ -326,28 +385,15 @@ function builtInIssuesFields(
     ISSUE_FIELDS.includes(key as FieldKey)
   );
 
-  return {
+  const allFields: TagCollection = {
     ...PREDEFINED_FIELDS,
     ...Object.fromEntries(filteredCollection),
     ...semverFields,
   };
-}
 
-const getUsername = ({isManaged, username, email}: User) => {
-  const uuidPattern = /[0-9a-f]{32}$/;
-  // Users created via SAML receive unique UUID usernames. Use
-  // their email in these cases, instead.
-  if (username && uuidPattern.test(username)) {
-    return email;
+  if (!organization.features.includes('issue-inbox')) {
+    delete allFields[FieldKey.ISSUE_PROGRESS];
   }
-  return !isManaged && username ? username : email;
-};
 
-const convertToSearchItem = (value: string) => {
-  const escapedValue = escapeTagValue(value);
-  return {
-    value: escapedValue,
-    desc: value,
-    type: ItemType.TAG_VALUE,
-  };
-};
+  return allFields;
+}

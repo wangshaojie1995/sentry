@@ -1,34 +1,26 @@
 import {EventAttachmentFixture} from 'sentry-fixture/eventAttachment';
-import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import ScreenshotModal from 'sentry/components/events/eventTagsAndScreenshot/screenshot/modal';
-import GroupStore from 'sentry/stores/groupStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+
+import {GroupStore} from 'sentry/stores/groupStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+
+import {ScreenshotModal} from './modal';
 
 const stubEl = (props: {children?: React.ReactNode}) => <div>{props.children}</div>;
 
-describe('ScreenshotModal', function () {
-  let initialData: ReturnType<typeof initializeOrg>;
+describe('ScreenshotModal', () => {
   const project = ProjectFixture();
 
   beforeEach(() => {
-    initialData = initializeOrg({
-      organization: OrganizationFixture(),
-      router: {
-        params: {groupId: 'group-id'},
-        location: {query: {types: 'event.screenshot'}},
-      },
-    });
     ProjectsStore.loadInitialData([project]);
     GroupStore.init();
   });
 
-  it('paginates single screenshots correctly', async function () {
+  it('paginates single screenshots correctly', async () => {
     const eventAttachment = EventAttachmentFixture();
     const attachments = [
       eventAttachment,
@@ -44,19 +36,15 @@ describe('ScreenshotModal', function () {
         Footer={stubEl as ModalRenderProps['Footer']}
         Body={stubEl as ModalRenderProps['Body']}
         CloseButton={stubEl}
-        closeModal={() => undefined}
+        closeModal={() => {}}
         onDelete={jest.fn()}
         onDownload={jest.fn()}
         projectSlug={project.slug}
         eventAttachment={eventAttachment}
-        downloadUrl=""
+        downloadUrl="/testing/download-href"
         groupId="group-id"
         attachments={attachments}
-      />,
-      {
-        router: initialData.router,
-        organization: initialData.organization,
-      }
+      />
     );
     expect(screen.getByRole('button', {name: 'Previous'})).toBeDisabled();
     await userEvent.click(screen.getByRole('button', {name: 'Next'}));
@@ -65,9 +53,18 @@ describe('ScreenshotModal', function () {
     expect(screen.getByRole('button', {name: 'Previous'})).toBeEnabled();
   });
 
-  it('renders with previous and next buttons when passed attachments', async function () {
+  it('renders with previous and next buttons when passed attachments', async () => {
     const eventAttachment = EventAttachmentFixture();
-    const attachments = [eventAttachment, EventAttachmentFixture({id: '2'})];
+    const attachments = [
+      eventAttachment,
+      EventAttachmentFixture({id: '2'}),
+      EventAttachmentFixture({name: 'other-image.png'}),
+      EventAttachmentFixture({
+        name: 'textfile.txt',
+        mimetype: 'text/plain',
+        headers: {'Content-Type': 'text/plain'},
+      }),
+    ];
 
     render(
       <ScreenshotModal
@@ -75,30 +72,26 @@ describe('ScreenshotModal', function () {
         Footer={stubEl as ModalRenderProps['Footer']}
         Body={stubEl as ModalRenderProps['Body']}
         CloseButton={stubEl}
-        closeModal={() => undefined}
+        closeModal={() => {}}
         onDelete={jest.fn()}
         onDownload={jest.fn()}
         projectSlug={project.slug}
         eventAttachment={eventAttachment}
         attachments={attachments}
-        downloadUrl=""
+        downloadUrl="/testing/download-href"
         groupId="group-id"
-      />,
-      {
-        router: initialData.router,
-        organization: initialData.organization,
-      }
+      />
     );
 
     expect(screen.getByRole('button', {name: 'Previous'})).toBeDisabled();
-    expect(screen.getByTestId('pagination-header-text')).toHaveTextContent('1 of 2');
+    expect(screen.getByText('1 of 2')).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', {name: 'Next'}));
     expect(screen.getByRole('button', {name: 'Next'})).toBeDisabled();
-    expect(screen.getByTestId('pagination-header-text')).toHaveTextContent('2 of 2');
+    expect(screen.getByText('2 of 2')).toBeInTheDocument();
   });
 
-  it('does not render pagination buttons when only one screenshot', function () {
+  it('does not render pagination buttons when only one screenshot', () => {
     const eventAttachment = EventAttachmentFixture();
     render(
       <ScreenshotModal
@@ -106,24 +99,19 @@ describe('ScreenshotModal', function () {
         Footer={stubEl as ModalRenderProps['Footer']}
         Body={stubEl as ModalRenderProps['Body']}
         CloseButton={stubEl}
-        closeModal={() => undefined}
+        closeModal={() => {}}
         onDelete={jest.fn()}
         onDownload={jest.fn()}
         projectSlug={project.slug}
         eventAttachment={eventAttachment}
-        downloadUrl=""
+        downloadUrl="/testing/download-href"
         groupId="group-id"
-      />,
-      {
-        router: initialData.router,
-        organization: initialData.organization,
-      }
+      />
     );
 
     expect(screen.getByText(eventAttachment.name)).toBeInTheDocument();
 
     expect(screen.queryByRole('button', {name: 'Previous'})).not.toBeInTheDocument();
-    expect(screen.queryByTestId('pagination-header-text')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', {name: 'Next'})).not.toBeInTheDocument();
   });
 });

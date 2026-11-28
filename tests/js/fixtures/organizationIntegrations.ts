@@ -9,6 +9,7 @@ export function OrganizationIntegrationsFixture(
     icon: 'https://a.slack-edge.com/80588/img/avatars-teams/ava_0012-132.png',
     domainName: 'hb-testing.slack.com',
     accountType: null,
+    scopes: null,
     status: 'active',
     provider: {
       key: 'slack',
@@ -17,22 +18,13 @@ export function OrganizationIntegrationsFixture(
       canAdd: true,
       canDisable: false,
       features: ['alert-rule', 'chat-unfurl'],
-      aspects: {
-        alerts: [
-          {
-            type: 'info',
-            text: 'The Slack integration adds a new Alert Rule action to all projects. To enable automatic notifications sent to Slack you must create a rule using the slack workspace action in your project settings.',
-          },
-        ],
-      },
+      aspects: {},
     },
     configOrganization: [],
-    configData: {
-      installationType: 'born_as_bot',
-    },
+    configData: {installationType: 'born_as_bot'},
     externalId: 'TA99AB9CD',
     gracePeriodEnd: '',
-    organizationId: '',
+    organizationId: 1,
     organizationIntegrationStatus: 'active',
     ...params,
   };

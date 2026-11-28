@@ -3,21 +3,29 @@ from __future__ import annotations
 import base64
 import logging
 import os
+from collections.abc import Callable, Iterator
 from copy import deepcopy
-from datetime import datetime
+from functools import cache
 from typing import Any
 
+import google.auth
 import jsonschema
 import orjson
 import sentry_sdk
+from cachetools.func import ttl_cache
 from django.conf import settings
 from django.urls import reverse
-from rediscluster import RedisCluster
+from google.auth import impersonated_credentials
+from google.auth.transport.requests import Request
+from jsonschema.protocols import Validator
+from sentry_redis_tools.clients import RedisCluster
 
 from sentry import features, options
 from sentry.auth.system import get_system_token
+from sentry.models.organization import Organization
 from sentry.models.project import Project
-from sentry.utils import redis, safe
+from sentry.utils import redis
+from sentry.utils.dates import deprecated_utcnow
 from sentry.utils.http import get_origins
 
 logger = logging.getLogger(__name__)
@@ -32,41 +40,140 @@ VALID_LAYOUTS = (
     "unified",
     "debuginfod",
     "slashsymbols",
+    "nnsymstore",
 )
 
-VALID_FILE_TYPES = ("pe", "pdb", "mach_debug", "mach_code", "elf_debug", "elf_code", "breakpad")
+VALID_FILE_TYPES = (
+    "pe",
+    "pdb",
+    "portablepdb",
+    "mach_debug",
+    "mach_code",
+    "elf_debug",
+    "elf_code",
+    "wasm_debug",
+    "wasm_code",
+    "breakpad",
+    "sourcebundle",
+    "uuidmap",
+    "bcsymbolmap",
+    "il2cpp",
+    "proguard",
+    "dartsymbolmap",
+)
 
 VALID_CASINGS = ("lowercase", "uppercase", "default")
 
 LAYOUT_SCHEMA = {
     "type": "object",
+    "description": "The directory layout the source uses to store debug files.",
     "properties": {
-        "type": {"type": "string", "enum": list(VALID_LAYOUTS)},
-        "casing": {"type": "string", "enum": list(VALID_CASINGS)},
+        "type": {
+            "type": "string",
+            "enum": list(VALID_LAYOUTS),
+            "description": "The directory layout, for example `native` or `symstore`.",
+        },
+        "casing": {
+            "type": "string",
+            "enum": list(VALID_CASINGS),
+            "description": "The casing applied to file paths on the source.",
+        },
     },
     "required": ["type"],
     "additionalProperties": False,
 }
 
+FILTERS_SCHEMA = {
+    "type": "object",
+    "description": "Restrictions on which debug files are requested from the source.",
+    "properties": {
+        "filetypes": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(VALID_FILE_TYPES)},
+            "description": "The file types requested from the source. Empty means all file types.",
+        },
+        "path_patterns": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Glob patterns matched against debug and code file paths. Only matching files are requested. Empty means no path filtering.",
+        },
+        "requires_checksum": {
+            "type": "boolean",
+            "description": "Whether requests to the source must include a debug checksum.",
+        },
+    },
+    "additionalProperties": False,
+}
+
+_SOURCE_ID = {"type": "string", "minLength": 1, "description": "The ID of the source."}
+_SOURCE_NAME = {"type": "string", "description": "The human-readable name of the source."}
+_SOURCE_PREFIX = {
+    "type": "string",
+    "description": "The path prefix under which debug files are stored in the bucket or container.",
+}
+
 COMMON_SOURCE_PROPERTIES = {
-    "id": {"type": "string", "minLength": 1},
-    "name": {"type": "string"},
+    "id": _SOURCE_ID,
+    "name": _SOURCE_NAME,
     "layout": LAYOUT_SCHEMA,
-    "filetypes": {"type": "array", "items": {"type": "string", "enum": list(VALID_FILE_TYPES)}},
+    "filters": FILTERS_SCHEMA,
+    "is_public": {
+        "type": "boolean",
+        "description": "Whether the source is a public symbol server.",
+    },
+    "has_index": {
+        "type": "boolean",
+        "description": "Whether the source provides an index of its debug files to Symbolicator.",
+    },
+    "platforms": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "The platforms an organization needs access to before the source is used.",
+    },
 }
 
 APP_STORE_CONNECT_SCHEMA = {
     "type": "object",
     "properties": {
-        "type": {"type": "string", "enum": ["appStoreConnect"]},
-        "id": {"type": "string", "minLength": 1},
-        "name": {"type": "string"},
-        "appconnectIssuer": {"type": "string", "minLength": 36, "maxLength": 36},
-        "appconnectKey": {"type": "string", "minLength": 2, "maxLength": 20},
-        "appconnectPrivateKey": {"type": "string"},
-        "appName": {"type": "string", "minLength": 1, "maxLength": 512},
-        "appId": {"type": "string", "minLength": 1},
-        "bundleId": {"type": "string", "minLength": 1},
+        "type": {
+            "type": "string",
+            "enum": ["appStoreConnect"],
+            "description": "The source type, always `appStoreConnect`.",
+        },
+        "id": _SOURCE_ID,
+        "name": _SOURCE_NAME,
+        "appconnectIssuer": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "The issuer ID of the App Store Connect API key.",
+        },
+        "appconnectKey": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 20,
+            "description": "The key ID of the App Store Connect API key.",
+        },
+        "appconnectPrivateKey": {
+            "type": "string",
+            "description": "The private key of the App Store Connect API key.",
+        },
+        "appName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "The name of the app in App Store Connect.",
+        },
+        "appId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The ID of the app in App Store Connect.",
+        },
+        "bundleId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The bundle ID of the app.",
+        },
     },
     "required": [
         "type",
@@ -82,14 +189,37 @@ APP_STORE_CONNECT_SCHEMA = {
     "additionalProperties": False,
 }
 
+# Abstract out commonalities between HTTP_SOURCE_SCHEMA
+# and BUILTIN_HTTP_SOURCE_SCHEMA
+HTTP_SOURCE_SCHEMA_INNER = {
+    "type": {"type": "string", "enum": ["http"], "description": "The source type, always `http`."},
+    "url": {"type": "string", "description": "The base URL of the symbol server."},
+    "username": {
+        "type": "string",
+        "description": "The user name for HTTP basic authentication with the symbol server.",
+    },
+    "password": {
+        "type": "string",
+        "description": "The password for HTTP basic authentication with the symbol server.",
+    },
+    **COMMON_SOURCE_PROPERTIES,
+}
+
 HTTP_SOURCE_SCHEMA = {
     "type": "object",
+    "properties": HTTP_SOURCE_SCHEMA_INNER,
+    "required": ["type", "id", "url", "layout"],
+    "additionalProperties": False,
+}
+
+# Like HTTP_SOURCE_SCHEMA, but also allows a map of headers.
+# We don't want to expose that functionality via the API.
+BUILTIN_HTTP_SOURCE_SCHEMA = {
+    "type": "object",
     "properties": dict(
-        type={"type": "string", "enum": ["http"]},
-        url={"type": "string"},
-        username={"type": "string"},
-        password={"type": "string"},
-        **COMMON_SOURCE_PROPERTIES,
+        headers={"type": "object", "patternProperties": {".*": {"type": "string"}}},
+        accept_invalid_certs={"type": "boolean"},
+        **HTTP_SOURCE_SCHEMA_INNER,
     ),
     "required": ["type", "id", "url", "layout"],
     "additionalProperties": False,
@@ -98,12 +228,12 @@ HTTP_SOURCE_SCHEMA = {
 S3_SOURCE_SCHEMA = {
     "type": "object",
     "properties": dict(
-        type={"type": "string", "enum": ["s3"]},
-        bucket={"type": "string"},
-        region={"type": "string"},
-        access_key={"type": "string"},
-        secret_key={"type": "string"},
-        prefix={"type": "string"},
+        type={"type": "string", "enum": ["s3"], "description": "The source type, always `s3`."},
+        bucket={"type": "string", "description": "The name of the S3 bucket."},
+        region={"type": "string", "description": "The AWS region of the S3 bucket."},
+        access_key={"type": "string", "description": "The AWS access key ID."},
+        secret_key={"type": "string", "description": "The AWS secret access key."},
+        prefix=_SOURCE_PREFIX,
         **COMMON_SOURCE_PROPERTIES,
     ),
     "required": ["type", "id", "bucket", "region", "access_key", "secret_key", "layout"],
@@ -113,20 +243,72 @@ S3_SOURCE_SCHEMA = {
 GCS_SOURCE_SCHEMA = {
     "type": "object",
     "properties": dict(
-        type={"type": "string", "enum": ["gcs"]},
-        bucket={"type": "string"},
-        client_email={"type": "string"},
-        private_key={"type": "string"},
-        prefix={"type": "string"},
+        type={"type": "string", "enum": ["gcs"], "description": "The source type, always `gcs`."},
+        bucket={"type": "string", "description": "The name of the Google Cloud Storage bucket."},
+        client_email={
+            "type": "string",
+            "description": "The email address of the service account used for authentication.",
+        },
+        private_key={
+            "type": "string",
+            "description": "The private key of the service account used for authentication.",
+        },
+        prefix=_SOURCE_PREFIX,
         **COMMON_SOURCE_PROPERTIES,
     ),
     "required": ["type", "id", "bucket", "client_email", "private_key", "layout"],
     "additionalProperties": False,
 }
 
+AZURE_SOURCE_SCHEMA = {
+    "type": "object",
+    "properties": dict(
+        type={
+            "type": "string",
+            "enum": ["azure"],
+            "description": "The source type, always `azure`.",
+        },
+        account={
+            "type": "string",
+            "pattern": "^[a-z0-9]{3,24}$",
+            "description": "The name of the Azure storage account.",
+        },
+        container={"type": "string", "description": "The name of the Azure blob container."},
+        tenant_id={"type": "string", "description": "The Microsoft Entra tenant ID."},
+        client_id={
+            "type": "string",
+            "description": "The Microsoft Entra application (client) ID.",
+        },
+        client_secret={"type": "string", "description": "The Microsoft Entra client secret."},
+        prefix=_SOURCE_PREFIX,
+        **COMMON_SOURCE_PROPERTIES,
+    ),
+    "required": [
+        "type",
+        "id",
+        "account",
+        "container",
+        "tenant_id",
+        "client_id",
+        "client_secret",
+        "layout",
+    ],
+    "additionalProperties": False,
+}
+
 SOURCE_SCHEMA = {
     "oneOf": [
         HTTP_SOURCE_SCHEMA,
+        S3_SOURCE_SCHEMA,
+        GCS_SOURCE_SCHEMA,
+        AZURE_SOURCE_SCHEMA,
+        APP_STORE_CONNECT_SCHEMA,
+    ]
+}
+
+BUILTIN_SOURCE_SCHEMA = {
+    "oneOf": [
+        BUILTIN_HTTP_SOURCE_SCHEMA,
         S3_SOURCE_SCHEMA,
         GCS_SOURCE_SCHEMA,
         APP_STORE_CONNECT_SCHEMA,
@@ -145,6 +327,7 @@ SOURCES_WITHOUT_APPSTORE_CONNECT = {
             HTTP_SOURCE_SCHEMA,
             S3_SOURCE_SCHEMA,
             GCS_SOURCE_SCHEMA,
+            AZURE_SOURCE_SCHEMA,
         ]
     },
 }
@@ -153,17 +336,31 @@ SOURCES_WITHOUT_APPSTORE_CONNECT = {
 # Schemas for sources with redacted secrets
 HIDDEN_SECRET_SCHEMA = {
     "type": "object",
-    "properties": {"hidden-secret": {"type": "boolean", "enum": [True]}},
+    "description": "A secret that is set. Its value is never returned.",
+    "properties": {
+        "hidden-secret": {
+            "type": "boolean",
+            "enum": [True],
+            "description": "Always `true`. Marks a stored secret whose value is hidden.",
+        }
+    },
 }
 
 
-def _redact_schema(schema: dict, keys_to_redact: list[str]) -> dict:
+# The header in which to send the project ID to custom symbol sources.
+PROJECT_ID_HEADER = "x-sentry-project-id"
+
+# The header in which to send the event ID to custom symbol sources.
+EVENT_ID_HEADER = "x-sentry-event-id"
+
+
+def _redact_schema(schema: dict[str, Any], keys_to_redact: list[str]) -> dict[str, Any]:
     """
     Returns a deepcopy of the input schema, overriding any keys in keys_to_redact
     with HIDDEN_SECRET_SCHEMA. Works on nested dictionaries.
     """
 
-    def override_key(schema: dict, keys_to_redact: list[str]) -> None:
+    def override_key(schema: dict[str, Any], keys_to_redact: list[str]) -> None:
         for key, value in schema.items():
             if key in keys_to_redact:
                 schema[key] = HIDDEN_SECRET_SCHEMA
@@ -181,12 +378,14 @@ REDACTED_APP_STORE_CONNECT_SCHEMA = _redact_schema(
 REDACTED_HTTP_SOURCE_SCHEMA = _redact_schema(HTTP_SOURCE_SCHEMA, ["password"])
 REDACTED_S3_SOURCE_SCHEMA = _redact_schema(S3_SOURCE_SCHEMA, ["secret_key"])
 REDACTED_GCS_SOURCE_SCHEMA = _redact_schema(GCS_SOURCE_SCHEMA, ["private_key"])
+REDACTED_AZURE_SOURCE_SCHEMA = _redact_schema(AZURE_SOURCE_SCHEMA, ["client_secret"])
 
 REDACTED_SOURCE_SCHEMA = {
     "oneOf": [
         REDACTED_HTTP_SOURCE_SCHEMA,
         REDACTED_S3_SOURCE_SCHEMA,
         REDACTED_GCS_SOURCE_SCHEMA,
+        REDACTED_AZURE_SOURCE_SCHEMA,
         REDACTED_APP_STORE_CONNECT_SCHEMA,
     ]
 }
@@ -198,22 +397,24 @@ REDACTED_SOURCES_SCHEMA = {
 
 LAST_UPLOAD_TTL = 24 * 3600
 
+TOKEN_TTL_SECONDS = 3600
+
 
 def _get_cluster() -> RedisCluster:
     cluster_key = settings.SENTRY_DEBUG_FILES_REDIS_CLUSTER
-    return redis.redis_clusters.get(cluster_key)  # type: ignore[return-value]
+    return redis.redis_clusters.get(cluster_key)
 
 
 def _last_upload_key(project_id: int) -> str:
     return f"symbols:last_upload:{project_id}"
 
 
-def record_last_upload(project: Project):
-    timestamp = int(datetime.utcnow().timestamp() * 1000)
+def record_last_upload(project: Project) -> None:
+    timestamp = int(deprecated_utcnow().timestamp() * 1000)
     _get_cluster().setex(_last_upload_key(project.id), LAST_UPLOAD_TTL, timestamp)
 
 
-def get_last_upload(project_id: int):
+def get_last_upload(project_id: int) -> str | None:
     return _get_cluster().get(_last_upload_key(project_id))
 
 
@@ -226,7 +427,7 @@ def get_internal_url_prefix() -> str:
     Returns the `internal-url-prefix` normalized in such a way that it works in local
     development environments.
     """
-    internal_url_prefix = options.get("system.internal-url-prefix")
+    internal_url_prefix = settings.SENTRY_SYSTEM_INTERNAL_URL_PREFIX
     if not internal_url_prefix:
         internal_url_prefix = options.get("system.url-prefix")
 
@@ -241,7 +442,7 @@ def get_internal_url_prefix() -> str:
     return internal_url_prefix.rstrip("/")
 
 
-def get_internal_source(project: Project):
+def get_internal_source(project: Project) -> dict[str, str]:
     """
     Returns the source configuration for a Sentry project.
     """
@@ -271,7 +472,7 @@ def get_internal_source(project: Project):
     }
 
 
-def get_internal_artifact_lookup_source_url(project: Project):
+def get_internal_artifact_lookup_source_url(project: Project) -> str:
     """
     Returns the url used as a part of source configuration for the Sentry artifact-lookup API.
     """
@@ -298,10 +499,11 @@ def get_scraping_config(project: Project) -> dict[str, Any]:
     if allow_scraping:
         allowed_origins = list(get_origins(project))
 
-        token = project.get_option("sentry:token")
-        if token:
-            token_header = project.get_option("sentry:token_header") or "X-Sentry-Token"
-            scraping_headers[token_header] = token
+        if "*" not in allowed_origins:
+            token = project.get_option("sentry:token")
+            if token:
+                token_header = project.get_option("sentry:token_header") or "X-Sentry-Token"
+                scraping_headers[token_header] = token
 
     return {
         "enabled": allow_scraping,
@@ -311,7 +513,7 @@ def get_scraping_config(project: Project) -> dict[str, Any]:
     }
 
 
-def get_internal_artifact_lookup_source(project: Project):
+def get_internal_artifact_lookup_source(project: Project) -> dict[str, str]:
     """
     Returns the source configuration for the Sentry artifact-lookup API.
     """
@@ -323,7 +525,7 @@ def get_internal_artifact_lookup_source(project: Project):
     }
 
 
-def is_internal_source_id(source_id: str):
+def is_internal_source_id(source_id: str) -> bool:
     """Determines if a DIF object source identifier is reserved for internal sentry use.
 
     This is trivial, but multiple functions in this file need to use the same definition.
@@ -331,27 +533,42 @@ def is_internal_source_id(source_id: str):
     return source_id.startswith("sentry")
 
 
-def normalize_user_source(source):
+def normalize_user_source(
+    source: dict[str, Any], project_id: int | None = None, event_id: str | None = None
+) -> dict[str, Any]:
     """Sources supplied from the user frontend might not match the format that
     symbolicator expects.  For instance we currently do not permit headers to be
     configured in the UI, but we allow basic auth to be configured for HTTP.
     This means that we need to convert from username/password into the HTTP
     basic auth header.
+
+    Moreover, this inserts the project and event ID into the `x-sentry-project-id`
+    and `x-sentry-event-id` headers, respectively.
     """
     if source.get("type") == "http":
+        headers = {}
+
+        # Auth
         username = source.pop("username", None)
         password = source.pop("password", None)
         if username or password:
             auth = base64.b64encode(
                 ("{}:{}".format(username or "", password or "")).encode("utf-8")
             )
-            source["headers"] = {
-                "authorization": "Basic %s" % auth.decode("ascii"),
-            }
+            headers["authorization"] = "Basic %s" % auth.decode("ascii")
+
+        # Event & project ID
+        if project_id:
+            headers[PROJECT_ID_HEADER] = str(project_id)
+        if event_id:
+            headers[EVENT_ID_HEADER] = event_id
+
+        if headers:
+            source["headers"] = headers
     return source
 
 
-def secret_fields(source_type):
+def secret_fields(source_type: str) -> Iterator[str]:
     """
     Returns a string list of all of the fields that contain a secret in a given source.
     """
@@ -363,16 +580,41 @@ def secret_fields(source_type):
         yield "secret_key"
     elif source_type == "gcs":
         yield "private_key"
+    elif source_type == "azure":
+        yield "client_secret"
     yield from []
 
 
-def validate_sources(sources, schema=SOURCES_WITHOUT_APPSTORE_CONNECT):
+@cache
+def _sources_validator() -> Validator:
+    # `parse_sources` runs for every symbolication request of a project with custom sources, and
+    # `jsonschema.validate` checks the schema against its metaschema on every call, which is slow.
+    # So build the validator once: the class `jsonschema.validate` would pick, with no format
+    # checker. An invalid schema raises `SchemaError` on every call, since `cache` doesn't store
+    # exceptions.
+    schema = SOURCES_WITHOUT_APPSTORE_CONNECT
+    validator_cls: type[Validator] = jsonschema.validators.validator_for(schema)
+    validator_cls.check_schema(schema)
+    return validator_cls(schema)
+
+
+def validate_sources(
+    sources: list[dict[str, Any]], schema: dict[str, Any] = SOURCES_WITHOUT_APPSTORE_CONNECT
+) -> None:
     """
     Validates sources against the JSON schema and checks that
     their IDs are ok.
     """
     try:
-        jsonschema.validate(sources, schema)
+        if schema is SOURCES_WITHOUT_APPSTORE_CONNECT:
+            # The stubs type instances as dicts, but any JSON value works.
+            instance: Any = sources
+            # Raise the error `jsonschema.validate` would: the most relevant, not the first.
+            error = jsonschema.exceptions.best_match(_sources_validator().iter_errors(instance))
+            if error is not None:
+                raise error
+        else:
+            jsonschema.validate(sources, schema)
     except jsonschema.ValidationError:
         raise InvalidSourcesError(f"Failed to validate source {redact_source_secrets(sources)}")
 
@@ -385,7 +627,7 @@ def validate_sources(sources, schema=SOURCES_WITHOUT_APPSTORE_CONNECT):
         ids.add(source["id"])
 
 
-def parse_sources(config, filter_appconnect):
+def parse_sources(config: Any, filter_appconnect: bool) -> list[dict[str, Any]]:
     """
     Parses the given sources in the config string (from JSON).
     """
@@ -407,7 +649,9 @@ def parse_sources(config, filter_appconnect):
     return sources
 
 
-def parse_backfill_sources(sources_json, original_sources):
+def parse_backfill_sources(
+    sources_json: str | None, original_sources: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
     """
     Parses a json string of sources passed in from a client and backfills any redacted secrets by
     finding their previous values stored in original_sources.
@@ -424,31 +668,67 @@ def parse_backfill_sources(sources_json, original_sources):
     orig_by_id = {src["id"]: src for src in original_sources}
 
     for source in sources:
-        backfill_source(source, orig_by_id)
+        backfill_source(source, orig_by_id.get(source.get("id")))
 
     validate_sources(sources, schema=SOURCES_SCHEMA)
 
     return sources
 
 
-def backfill_source(source, original_sources_by_id):
+def secret_binding_fields(source_type: str) -> Iterator[str]:
     """
-    Backfills redacted secrets in a source by
-    finding their previous values stored in original_sources_by_id.
+    Returns the fields of a source that determine where its secrets are sent.
+
+    A redacted secret may only be backfilled if none of these fields differ from the stored
+    source. Otherwise a client that can write, but not read, the secret could redirect it to a
+    destination of its choosing.
     """
-    for secret in secret_fields(source["type"]):
-        if secret in source and source[secret] == {"hidden-secret": True}:
-            secret_value = safe.get_path(original_sources_by_id, source["id"], secret)
-            if secret_value is None:
-                with sentry_sdk.isolation_scope():
-                    sentry_sdk.set_tag("missing_secret", secret)
-                    sentry_sdk.set_tag("source_id", source["id"])
-                    sentry_sdk.capture_message(
-                        "Obfuscated symbol source secret does not have a corresponding saved value in project options"
-                    )
-                raise InvalidSourcesError("Hidden symbol source secret is missing a value")
-            else:
-                source[secret] = secret_value
+    yield "type"
+    if source_type == "http":
+        yield from ["url", "username"]
+    elif source_type == "s3":
+        yield from ["bucket", "region", "access_key"]
+    elif source_type == "gcs":
+        yield from ["bucket", "client_email"]
+    elif source_type == "azure":
+        yield from ["account", "container", "tenant_id", "client_id"]
+    elif source_type == "appStoreConnect":
+        yield from ["appconnectIssuer", "appconnectKey"]
+
+
+def backfill_source(source: dict[str, Any], original_source: dict[str, Any] | None) -> None:
+    """
+    Backfills redacted secrets in a source by finding their previous values
+    stored in original_sources_by_id.
+
+    Raises InvalidSourcesError if a secret is redacted but has no stored value, or if a
+    destination-related field is changed.
+    """
+    redacted = [
+        secret
+        for secret in secret_fields(source["type"])
+        if source.get(secret) == {"hidden-secret": True}
+    ]
+    if not redacted:
+        return
+
+    for field in secret_binding_fields(source["type"]):
+        if original_source is not None and source.get(field) != original_source.get(field):
+            raise InvalidSourcesError(
+                f"Hidden symbol source secret must be provided again when changing `{field}`"
+            )
+
+    for secret in redacted:
+        secret_value = original_source.get(secret) if original_source is not None else None
+        if secret_value is None:
+            with sentry_sdk.isolation_scope():
+                sentry_sdk.set_tag("missing_secret", secret)
+                sentry_sdk.set_tag("source_id", source.get("id"))
+                sentry_sdk.capture_message(
+                    "Obfuscated symbol source secret does not have a corresponding saved value in project options"
+                )
+            raise InvalidSourcesError("Hidden symbol source secret is missing a value")
+        source[secret] = secret_value
 
 
 def redact_source_secrets(config_sources: Any) -> Any:
@@ -468,7 +748,7 @@ def redact_source_secrets(config_sources: Any) -> Any:
     return redacted_sources
 
 
-def get_sources_for_project(project):
+def get_sources_for_project(project: Project, event_id: str | None = None) -> list[dict[str, Any]]:
     """
     Returns a list of symbol sources for this project.
     """
@@ -480,12 +760,7 @@ def get_sources_for_project(project):
     project_source = get_internal_source(project)
     sources.append(project_source)
 
-    # Check that the organization still has access to symbol sources. This
-    # controls both builtin and external sources.
     organization = project.organization
-
-    if not features.has("organizations:symbol-sources", organization):
-        return sources
 
     # Custom sources have their own feature flag. Check them independently.
     if features.has("organizations:custom-symbol-sources", organization):
@@ -496,10 +771,12 @@ def get_sources_for_project(project):
     if sources_config:
         try:
             custom_sources = parse_sources(sources_config, filter_appconnect=True)
+            azure_enabled = features.has("organizations:azure-symbol-sources", organization)
             sources.extend(
-                normalize_user_source(source)
+                normalize_user_source(source, project.id, event_id)
                 for source in custom_sources
                 if source["type"] != "appStoreConnect"
+                and (source["type"] != "azure" or azure_enabled)
             )
         except InvalidSourcesError:
             # Source configs should be validated when they are saved. If this
@@ -507,14 +784,40 @@ def get_sources_for_project(project):
             # processing at this point.
             logger.exception("Invalid symbolicator source config")
 
-    def resolve_alias(source):
+    def resolve_alias(
+        source: dict[str, Any], organization: Organization
+    ) -> Iterator[dict[str, Any]]:
         for key in source.get("sources") or ():
             other_source = settings.SENTRY_BUILTIN_SOURCES.get(key)
             if other_source:
                 if other_source.get("type") == "alias":
-                    yield from resolve_alias(other_source)
+                    yield from resolve_alias(other_source, organization)
                 else:
-                    yield other_source
+                    yield fetch_token_for_gcp_source_if_necessary(other_source, organization)
+
+    def fetch_token_for_gcp_source_if_necessary(
+        source: dict[str, Any], organization: Organization
+    ) -> dict[str, Any]:
+        if source.get("type") == "gcs":
+            if "client_email" in source and "private_key" in source:
+                return source
+            else:
+                client_email = source.get("client_email")
+                token = get_gcp_token(client_email)
+                # if target_credentials.token is None it means that the
+                # token could not be fetched successfully
+                if token is not None:
+                    # Create a new dict to avoid reference issues
+                    source = deepcopy(source)
+                    source["bearer_token"] = token
+
+                    # Remove other credentials if we have a token
+                    if "client_email" in source:
+                        del source["client_email"]
+                    if "private_key" in source:
+                        del source["private_key"]
+
+        return source
 
     # Add builtin sources last to ensure that custom sources have precedence
     # over our defaults.
@@ -527,14 +830,38 @@ def get_sources_for_project(project):
         # is used to make `apple` expand to `ios`/`macos` and other
         # sources if configured as such.
         if source.get("type") == "alias":
-            sources.extend(resolve_alias(source))
+            sources.extend(resolve_alias(source, organization))
         else:
-            sources.append(source)
+            sources.append(fetch_token_for_gcp_source_if_necessary(source, organization))
 
     return sources
 
 
-def reverse_aliases_map(builtin_sources):
+# Expire the cached token 10 minutes earlier so that we can confidently pass it
+# to symbolicator with its configured timeout of 5 minutes
+@ttl_cache(ttl=TOKEN_TTL_SECONDS - 600)
+def get_gcp_token(client_email: str | None) -> str | None:
+    # Fetch the regular credentials for GCP
+    source_credentials, _ = google.auth.default()
+
+    if source_credentials is None:
+        return None
+
+    # Impersonate the service account to give the token for symbolicator a proper scope
+    target_credentials = impersonated_credentials.Credentials(
+        source_credentials=source_credentials,
+        target_principal=client_email,
+        target_scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        lifetime=TOKEN_TTL_SECONDS,
+    )
+
+    target_credentials.refresh(Request())
+
+    token = target_credentials.token
+    return token
+
+
+def reverse_aliases_map(builtin_sources: dict[str, dict[str, Any]]) -> dict[str, str]:
     """Returns a map of source IDs to their original un-aliased source ID.
 
     :param builtin_sources: The value of `settings.SENTRY_BUILTIN_SOURCES`.
@@ -557,7 +884,9 @@ def reverse_aliases_map(builtin_sources):
     return reverse_aliases
 
 
-def filter_ignored_sources(sources, reversed_alias_map=None):
+def filter_ignored_sources(
+    sources: list[dict[str, Any]], reversed_alias_map: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
     """
     Filters out sources that are meant to be blocked based on a global killswitch. If any sources
     were de-aliased, a reverse mapping of { unaliased id: alias } should be provided for this to
@@ -585,7 +914,7 @@ def filter_ignored_sources(sources, reversed_alias_map=None):
     return filtered
 
 
-def redact_internal_sources(response):
+def redact_internal_sources(response: dict[str, Any]) -> None:
     """Redacts information about internal sources from a response.
 
     Symbolicator responses can contain a section about DIF object file candidates where were
@@ -600,7 +929,7 @@ def redact_internal_sources(response):
         redact_internal_sources_from_module(module)
 
 
-def redact_internal_sources_from_module(module):
+def redact_internal_sources_from_module(module: dict[str, Any]) -> None:
     """Redacts information about internal sources from a single module.
 
     This in-place redacts candidates from only a single module of the symbolicator response.
@@ -637,7 +966,7 @@ def redact_internal_sources_from_module(module):
                     sources_other.add(source_id)
         new_candidates.append(candidate)
 
-    def should_keep(candidate):
+    def should_keep(candidate: dict[str, Any]) -> bool:
         """Returns `False` if the candidate should be kept in the list of candidates.
 
         This removes the candidates with a status of ``notfound`` *if* they also have
@@ -651,13 +980,15 @@ def redact_internal_sources_from_module(module):
         module["candidates"] = [c for c in new_candidates if should_keep(c)]
 
 
-def sources_for_symbolication(project):
+def sources_for_symbolication(
+    project: Project, event_id: str | None = None
+) -> tuple[list[dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]]]:
     """
     Returns a list of symbol sources to attach to a native symbolication request,
     as well as a closure to post-process the resulting JSON response.
     """
 
-    sources = get_sources_for_project(project) or []
+    sources = get_sources_for_project(project, event_id) or []
 
     # Build some maps for use in _process_response()
     reverse_source_aliases = reverse_aliases_map(settings.SENTRY_BUILTIN_SOURCES)
@@ -676,7 +1007,7 @@ def sources_for_symbolication(project):
     # never be used.
     sources = filter_ignored_sources(sources, reverse_source_aliases)
 
-    def _process_response(json):
+    def _process_response(json: dict[str, Any]) -> dict[str, Any]:
         """Post-processes the JSON response.
 
         This modifies the candidates list from Symbolicator responses to undo aliased
@@ -705,7 +1036,7 @@ def sources_for_symbolication(project):
     return (sources, _process_response)
 
 
-def collect_apple_symbol_stats(json):
+def collect_apple_symbol_stats(json: dict[str, Any]) -> None:
     eligible_symbols = 0
     neither_has_symbol = 0
     both_have_symbol = 0

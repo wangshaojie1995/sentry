@@ -1,31 +1,32 @@
-import {EventsStatsFixture} from 'sentry-fixture/events';
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {TimeSeriesFixture} from 'sentry-fixture/timeSeries';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
 
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
 import type {PageFilters} from 'sentry/types/core';
-import {MetricsResultsMetaProvider} from 'sentry/utils/performance/contexts/metricsEnhancedPerformanceDataContext';
-import {MEPSettingProvider} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
+import {WidgetInViewportProvider} from 'sentry/views/dashboards/contexts/widgetViewportContext';
 import {DashboardFilterKeys, DisplayType} from 'sentry/views/dashboards/types';
-import {
-  DashboardsMEPContext,
-  DashboardsMEPProvider,
-} from 'sentry/views/dashboards/widgetCard/dashboardsMEPContext';
-import type {GenericWidgetQueriesChildrenProps} from 'sentry/views/dashboards/widgetCard/genericWidgetQueries';
-import WidgetQueries from 'sentry/views/dashboards/widgetCard/widgetQueries';
+import {WidgetQueryQueueProvider} from 'sentry/views/dashboards/utils/widgetQueryQueue';
 
-describe('Dashboards > WidgetQueries', function () {
+import type {GenericWidgetQueriesResult} from './genericWidgetQueries';
+import {WidgetQueries} from './widgetQueries';
+
+describe('Dashboards > WidgetQueries', () => {
   const initialData = initializeOrg();
 
-  const renderWithProviders = (component: React.ReactNode) =>
-    render(
-      <MetricsResultsMetaProvider>
-        <DashboardsMEPProvider>
-          <MEPSettingProvider forceTransactions={false}>{component}</MEPSettingProvider>
-        </DashboardsMEPProvider>
-      </MetricsResultsMetaProvider>
-    );
+  beforeEach(() => {
+    PageFiltersStore.init();
+    PageFiltersStore.onInitializeUrlState({
+      projects: [],
+      environments: [],
+      datetime: {start: null, end: null, period: '14d', utc: null},
+    });
+  });
+
+  const renderWithProviders = (component: React.ReactNode, options?: any) =>
+    render(<WidgetQueryQueueProvider>{component}</WidgetQueryQueueProvider>, options);
 
   const multipleQueryWidget = {
     title: 'Errors',
@@ -83,38 +84,29 @@ describe('Dashboards > WidgetQueries', function () {
   const selection: PageFilters = {
     projects: [1],
     environments: ['prod'],
-    datetime: {
-      period: '14d',
-      start: null,
-      end: null,
-      utc: false,
-    },
+    datetime: {period: '14d', start: null, end: null, utc: false},
   };
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('can send multiple API requests', async function () {
+  it('can send multiple API requests', async () => {
     const errorMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
       match: [MockApiClient.matchQuery({query: 'event.type:error'})],
     });
     const defaultMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
       match: [MockApiClient.matchQuery({query: 'event.type:default'})],
     });
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={multipleQueryWidget}
-        organization={initialData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={multipleQueryWidget}>
         {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and 2 requests should be sent.
@@ -123,26 +115,51 @@ describe('Dashboards > WidgetQueries', function () {
     expect(defaultMock).toHaveBeenCalledTimes(1);
   });
 
-  it('appends dashboard filters to events series request', async function () {
+  it('waits until the widget is in the viewport before fetching', async () => {
     const mock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
+    });
+    const renderTree = (isInViewport: boolean) => (
+      <WidgetQueryQueueProvider>
+        <WidgetInViewportProvider value={isInViewport}>
+          <WidgetQueries widget={singleQueryWidget}>
+            {() => <div data-test-id="child" />}
+          </WidgetQueries>
+        </WidgetInViewportProvider>
+      </WidgetQueryQueueProvider>
+    );
+
+    const {rerender} = render(renderTree(false), {
+      organization: initialData.organization,
+    });
+
+    await screen.findByTestId('child');
+    expect(mock).not.toHaveBeenCalled();
+
+    rerender(renderTree(true));
+
+    await waitFor(() => expect(mock).toHaveBeenCalledTimes(1));
+  });
+
+  it('appends dashboard filters to events series request', async () => {
+    const mock = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
     });
     renderWithProviders(
       <WidgetQueries
-        api={new MockApiClient()}
         widget={singleQueryWidget}
-        organization={initialData.organization}
-        selection={selection}
         dashboardFilters={{[DashboardFilterKeys.RELEASE]: ['abc@1.2.0', 'abc@1.3.0']}}
       >
         {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     await screen.findByTestId('child');
     expect(mock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events-stats/',
+      '/organizations/org-slug/events-timeseries/',
       expect.objectContaining({
         query: expect.objectContaining({
           query: '(event.type:error) release:["abc@1.2.0","abc@1.3.0"] ',
@@ -151,21 +168,19 @@ describe('Dashboards > WidgetQueries', function () {
     );
   });
 
-  it('appends dashboard filters to events table request', async function () {
+  it('appends dashboard filters to events table request', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
       body: [],
     });
     renderWithProviders(
       <WidgetQueries
-        api={new MockApiClient()}
         widget={tableWidget}
-        organization={initialData.organization}
-        selection={selection}
         dashboardFilters={{[DashboardFilterKeys.RELEASE]: ['abc@1.3.0']}}
       >
         {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     await screen.findByTestId('child');
@@ -179,77 +194,58 @@ describe('Dashboards > WidgetQueries', function () {
     );
   });
 
-  it('sets errorMessage when the first request fails', async function () {
-    const okMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      match: [MockApiClient.matchQuery({query: 'event.type:error'})],
-      body: [],
-    });
+  it('sets errorMessage when a request fails', async () => {
     const failMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
+      url: '/organizations/org-slug/events-timeseries/',
       statusCode: 400,
       body: {detail: 'Bad request data'},
-      match: [MockApiClient.matchQuery({query: 'event.type:default'})],
     });
 
     let error: string | undefined;
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={multipleQueryWidget}
-        organization={initialData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={singleQueryWidget}>
         {({errorMessage}: {errorMessage?: string}) => {
           error = errorMessage;
           return <div data-test-id="child" />;
         }}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
-    // Child should be rendered and 2 requests should be sent.
+    // Child should be rendered and a request should be sent.
     expect(await screen.findByTestId('child')).toBeInTheDocument();
     await waitFor(() => {
-      expect(error).toBe('Bad request data');
+      expect(error).toBe('GET /organizations/{orgSlug}/events-timeseries/');
     });
-    expect(okMock).toHaveBeenCalledTimes(1);
     expect(failMock).toHaveBeenCalledTimes(1);
   });
 
-  it('adjusts interval based on date window', async function () {
+  it('adjusts interval based on date window', async () => {
     const errorMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
     });
     const widget = {...singleQueryWidget, interval: '1m'};
 
     const longSelection: PageFilters = {
       projects: [1],
       environments: ['prod', 'dev'],
-      datetime: {
-        period: '90d',
-        start: null,
-        end: null,
-        utc: false,
-      },
+      datetime: {period: '90d', start: null, end: null, utc: false},
     };
 
+    // Initialize PageFiltersStore with the specific selection for this test
+    PageFiltersStore.onInitializeUrlState(longSelection);
+
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={widget}
-        organization={initialData.organization}
-        selection={longSelection}
-      >
-        {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      <WidgetQueries widget={widget}>{() => <div data-test-id="child" />}</WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and interval bumped up.
     await screen.findByTestId('child');
     expect(errorMock).toHaveBeenCalledTimes(1);
     expect(errorMock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events-stats/',
+      '/organizations/org-slug/events-timeseries/',
       expect.objectContaining({
         query: expect.objectContaining({
           interval: '4h',
@@ -261,57 +257,45 @@ describe('Dashboards > WidgetQueries', function () {
     );
   });
 
-  it('adjusts interval based on date window 14d', async function () {
+  it('adjusts interval based on date window 14d', async () => {
     const errorMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
     });
     const widget = {...singleQueryWidget, interval: '1m'};
 
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={widget}
-        organization={initialData.organization}
-        selection={selection}
-      >
-        {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      <WidgetQueries widget={widget}>{() => <div data-test-id="child" />}</WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and interval bumped up.
     await screen.findByTestId('child');
     expect(errorMock).toHaveBeenCalledTimes(1);
     expect(errorMock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events-stats/',
-      expect.objectContaining({
-        query: expect.objectContaining({interval: '30m'}),
-      })
+      '/organizations/org-slug/events-timeseries/',
+      expect.objectContaining({query: expect.objectContaining({interval: '30m'})})
     );
   });
 
-  it('can send table result queries', async function () {
+  it('can send table result queries', async () => {
     const tableMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {'sdk.name': 'string'},
-        data: [{'sdk.name': 'python'}],
-      },
+      body: {meta: {'sdk.name': 'string'}, data: [{'sdk.name': 'python'}]},
     });
 
-    let childProps: GenericWidgetQueriesChildrenProps | undefined;
+    // Initialize PageFiltersStore with selection
+    PageFiltersStore.onInitializeUrlState(selection);
+
+    let childProps: GenericWidgetQueriesResult | undefined;
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={tableWidget}
-        organization={initialData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={tableWidget}>
         {props => {
           childProps = props;
           return <div data-test-id="child" />;
         }}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and 1 requests should be sent.
@@ -334,21 +318,15 @@ describe('Dashboards > WidgetQueries', function () {
     expect(childProps?.tableResults?.[0]!.meta).toBeDefined();
   });
 
-  it('can send multiple table queries', async function () {
+  it('can send multiple table queries', async () => {
     const firstQuery = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {'sdk.name': 'string'},
-        data: [{'sdk.name': 'python'}],
-      },
+      body: {meta: {'sdk.name': 'string'}, data: [{'sdk.name': 'python'}]},
       match: [MockApiClient.matchQuery({query: 'event.type:error'})],
     });
     const secondQuery = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {title: 'string'},
-        data: [{title: 'ValueError'}],
-      },
+      body: {meta: {title: 'string'}, data: [{title: 'ValueError'}]},
       match: [MockApiClient.matchQuery({query: 'title:ValueError'})],
     });
 
@@ -376,19 +354,15 @@ describe('Dashboards > WidgetQueries', function () {
       ],
     };
 
-    let childProps: GenericWidgetQueriesChildrenProps | undefined;
+    let childProps: GenericWidgetQueriesResult | undefined;
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={widget}
-        organization={initialData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={widget}>
         {props => {
           childProps = props;
           return <div data-test-id="child" />;
         }}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and 2 requests should be sent.
@@ -401,19 +375,18 @@ describe('Dashboards > WidgetQueries', function () {
     expect(childProps?.tableResults?.[1]!.data[0]!.title).toBeDefined();
   });
 
-  it('can send big number result queries', async function () {
+  it('can send big number result queries', async () => {
     const tableMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {'sdk.name': 'string'},
-        data: [{'sdk.name': 'python'}],
-      },
+      body: {meta: {'sdk.name': 'string'}, data: [{'sdk.name': 'python'}]},
     });
 
-    let childProps: GenericWidgetQueriesChildrenProps | undefined;
+    // Initialize PageFiltersStore with selection
+    PageFiltersStore.onInitializeUrlState(selection);
+
+    let childProps: GenericWidgetQueriesResult | undefined;
     renderWithProviders(
       <WidgetQueries
-        api={new MockApiClient()}
         widget={{
           title: 'SDK',
           interval: '5m',
@@ -429,14 +402,13 @@ describe('Dashboards > WidgetQueries', function () {
             },
           ],
         }}
-        organization={initialData.organization}
-        selection={selection}
       >
         {props => {
           childProps = props;
           return <div data-test-id="child" />;
         }}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and 1 requests should be sent.
@@ -460,7 +432,7 @@ describe('Dashboards > WidgetQueries', function () {
     expect(childProps?.tableResults?.[0]?.meta).toBeDefined();
   });
 
-  it('stops loading state once all queries finish even if some fail', async function () {
+  it('stops loading state once all queries finish even if some fail', async () => {
     const firstQuery = MockApiClient.addMockResponse({
       statusCode: 500,
       url: '/organizations/org-slug/events/',
@@ -469,10 +441,7 @@ describe('Dashboards > WidgetQueries', function () {
     });
     const secondQuery = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {title: 'string'},
-        data: [{title: 'ValueError'}],
-      },
+      body: {meta: {title: 'string'}, data: [{title: 'ValueError'}]},
       match: [MockApiClient.matchQuery({query: 'title:ValueError'})],
     });
 
@@ -500,19 +469,15 @@ describe('Dashboards > WidgetQueries', function () {
       ],
     };
 
-    let childProps: GenericWidgetQueriesChildrenProps | undefined;
+    let childProps: GenericWidgetQueriesResult | undefined;
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={widget}
-        organization={initialData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={widget}>
         {props => {
           childProps = props;
           return <div data-test-id="child" />;
         }}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and 2 requests should be sent.
@@ -523,10 +488,10 @@ describe('Dashboards > WidgetQueries', function () {
     await waitFor(() => expect(childProps?.loading).toBe(false));
   });
 
-  it('sets bar charts to 1d interval', async function () {
+  it('sets bar charts to 1d interval', async () => {
     const errorMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
       match: [MockApiClient.matchQuery({interval: '1d'})],
     });
     const barWidget = {
@@ -536,14 +501,10 @@ describe('Dashboards > WidgetQueries', function () {
       interval: '5m',
     };
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={barWidget}
-        organization={initialData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={barWidget}>
         {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and 1 requests should be sent.
@@ -551,43 +512,31 @@ describe('Dashboards > WidgetQueries', function () {
     expect(errorMock).toHaveBeenCalledTimes(1);
   });
 
-  it('returns timeseriesResults in the same order as widgetQuery', async function () {
+  it('returns timeseriesResults in the same order as widgetQuery', async () => {
     MockApiClient.clearMockResponses();
     const defaultMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
+      url: '/organizations/org-slug/events-timeseries/',
       method: 'GET',
       body: {
-        data: [
-          [
-            1000,
-            [
-              {
-                count: 100,
-              },
-            ],
-          ],
+        timeSeries: [
+          TimeSeriesFixture({
+            yAxis: 'count()',
+            values: [{timestamp: 1000000, value: 100}],
+          }),
         ],
-        start: 1000,
-        end: 2000,
       },
       match: [MockApiClient.matchQuery({query: 'event.type:default'})],
     });
     const errorMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
+      url: '/organizations/org-slug/events-timeseries/',
       method: 'GET',
       body: {
-        data: [
-          [
-            1000,
-            [
-              {
-                count: 200,
-              },
-            ],
-          ],
+        timeSeries: [
+          TimeSeriesFixture({
+            yAxis: 'count()',
+            values: [{timestamp: 1000000, value: 200}],
+          }),
         ],
-        start: 1000,
-        end: 2000,
       },
       match: [MockApiClient.matchQuery({query: 'event.type:error'})],
     });
@@ -598,16 +547,9 @@ describe('Dashboards > WidgetQueries', function () {
       interval: '5m',
     };
     const child = jest.fn(() => <div data-test-id="child" />);
-    renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={barWidget}
-        organization={initialData.organization}
-        selection={selection}
-      >
-        {child}
-      </WidgetQueries>
-    );
+    renderWithProviders(<WidgetQueries widget={barWidget}>{child}</WidgetQueries>, {
+      organization: initialData.organization,
+    });
 
     await screen.findByTestId('child');
     expect(defaultMock).toHaveBeenCalledTimes(1);
@@ -616,75 +558,78 @@ describe('Dashboards > WidgetQueries', function () {
       expect(child).toHaveBeenLastCalledWith(
         expect.objectContaining({
           timeseriesResults: [
-            {data: [{name: 1000000, value: 200}], seriesName: 'errors : count()'},
-            {data: [{name: 1000000, value: 100}], seriesName: 'default : count()'},
+            expect.objectContaining({
+              seriesName: '0 : count()',
+              timeSeries: expect.objectContaining({
+                values: [expect.objectContaining({timestamp: 1000000, value: 200})],
+              }),
+            }),
+            expect.objectContaining({
+              seriesName: '1 : count()',
+              timeSeries: expect.objectContaining({
+                values: [expect.objectContaining({timestamp: 1000000, value: 100})],
+              }),
+            }),
           ],
         })
       )
     );
   });
 
-  it('calls events-stats with 4h interval when interval buckets would exceed 66', async function () {
+  it('calls events-timeseries with 4h interval when interval buckets would exceed 66', async () => {
     const eventsStatsMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
     });
     const areaWidget = {
       ...singleQueryWidget,
       displayType: DisplayType.AREA,
       interval: '5m',
     };
+
+    const longSelection = {
+      ...selection,
+      datetime: {period: '90d', start: null, end: null, utc: false},
+    };
+
+    // Initialize PageFiltersStore with longSelection
+    PageFiltersStore.onInitializeUrlState(longSelection);
+
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={areaWidget}
-        organization={initialData.organization}
-        selection={{
-          ...selection,
-          datetime: {
-            period: '90d',
-            start: null,
-            end: null,
-            utc: false,
-          },
-        }}
-      >
+      <WidgetQueries widget={areaWidget}>
         {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     // Child should be rendered and 1 requests should be sent.
     await screen.findByTestId('child');
     expect(eventsStatsMock).toHaveBeenCalledTimes(1);
     expect(eventsStatsMock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events-stats/',
+      '/organizations/org-slug/events-timeseries/',
       expect.objectContaining({query: expect.objectContaining({interval: '4h'})})
     );
   });
 
-  it('does not re-query events and sets name in widgets', async function () {
+  it('does not re-query events and updates the widget query in results', async () => {
     const eventsStatsMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: EventsStatsFixture(),
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: [TimeSeriesFixture({yAxis: 'count()'})]},
     });
     const lineWidget = {
       ...singleQueryWidget,
       displayType: DisplayType.LINE,
       interval: '5m',
     };
-    let childProps!: GenericWidgetQueriesChildrenProps;
+    let childProps!: GenericWidgetQueriesResult;
     const {rerender} = renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={lineWidget}
-        organization={initialData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={lineWidget}>
         {props => {
           childProps = props;
           return <div data-test-id="child" />;
         }}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: initialData.organization}
     );
 
     expect(eventsStatsMock).toHaveBeenCalledTimes(1);
@@ -692,156 +637,42 @@ describe('Dashboards > WidgetQueries', function () {
 
     // Simulate a re-render with a new query alias
     rerender(
-      <MetricsResultsMetaProvider>
-        <DashboardsMEPProvider>
-          <MEPSettingProvider forceTransactions={false}>
-            <WidgetQueries
-              api={new MockApiClient()}
-              widget={{
-                ...lineWidget,
-                queries: [
-                  {
-                    conditions: 'event.type:error',
-                    fields: ['count()'],
-                    aggregates: ['count()'],
-                    columns: [],
-                    name: 'this query alias changed',
-                    orderby: '',
-                  },
-                ],
-              }}
-              organization={initialData.organization}
-              selection={selection}
-            >
-              {props => {
-                childProps = props;
-                return <div data-test-id="child" />;
-              }}
-            </WidgetQueries>
-          </MEPSettingProvider>
-        </DashboardsMEPProvider>
-      </MetricsResultsMetaProvider>
+      <WidgetQueryQueueProvider>
+        <WidgetQueries
+          widget={{
+            ...lineWidget,
+            queries: [
+              {
+                conditions: 'event.type:error',
+                fields: ['count()'],
+                aggregates: ['count()'],
+                columns: [],
+                name: 'this query alias changed',
+                orderby: '',
+              },
+            ],
+          }}
+        >
+          {props => {
+            childProps = props;
+            return <div data-test-id="child" />;
+          }}
+        </WidgetQueries>
+      </WidgetQueryQueueProvider>
     );
 
     // Did not re-query
     expect(eventsStatsMock).toHaveBeenCalledTimes(1);
-    expect(childProps.timeseriesResults![0]!.seriesName).toBe(
-      'this query alias changed : count()'
+    expect(childProps.timeseriesResults![0]!.widgetQuery.name).toBe(
+      'this query alias changed'
     );
   });
 
-  it('charts send metricsEnhanced requests', async function () {
-    const {organization} = initialData;
-    const mock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: {
-        data: [
-          [
-            1000,
-            [
-              {
-                count: 100,
-              },
-            ],
-          ],
-        ],
-        isMetricsData: false,
-        start: 1000,
-        end: 2000,
-      },
-    });
-    const setIsMetricsMock = jest.fn();
-
-    const children = jest.fn(() => <div />);
-
-    renderWithProviders(
-      <DashboardsMEPContext.Provider
-        value={{
-          isMetricsData: undefined,
-          setIsMetricsData: setIsMetricsMock,
-        }}
-      >
-        <WidgetQueries
-          api={new MockApiClient()}
-          widget={singleQueryWidget}
-          organization={{
-            ...organization,
-            features: [...organization.features, 'dashboards-mep'],
-          }}
-          selection={selection}
-        >
-          {children}
-        </WidgetQueries>
-      </DashboardsMEPContext.Provider>
-    );
-
-    expect(mock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events-stats/',
-      expect.objectContaining({
-        query: expect.objectContaining({dataset: 'metricsEnhanced'}),
-      })
-    );
-
-    await waitFor(() => {
-      expect(setIsMetricsMock).toHaveBeenCalledWith(false);
-    });
-  });
-
-  it('tables send metricsEnhanced requests', async function () {
-    const {organization} = initialData;
-    const mock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events/',
-      body: {
-        meta: {title: 'string', isMetricsData: true},
-        data: [{title: 'ValueError'}],
-      },
-    });
-    const setIsMetricsMock = jest.fn();
-
-    const children = jest.fn(() => <div />);
-
-    renderWithProviders(
-      <DashboardsMEPContext.Provider
-        value={{
-          isMetricsData: undefined,
-          setIsMetricsData: setIsMetricsMock,
-        }}
-      >
-        <WidgetQueries
-          api={new MockApiClient()}
-          widget={{...singleQueryWidget, displayType: DisplayType.TABLE}}
-          organization={{
-            ...organization,
-            features: [...organization.features, 'dashboards-mep'],
-          }}
-          selection={selection}
-        >
-          {children}
-        </WidgetQueries>
-      </DashboardsMEPContext.Provider>
-    );
-
-    expect(mock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events/',
-      expect.objectContaining({
-        query: expect.objectContaining({dataset: 'metricsEnhanced'}),
-      })
-    );
-
-    await waitFor(() => {
-      expect(setIsMetricsMock).toHaveBeenCalledWith(true);
-    });
-  });
-
-  it('does not inject equation aliases for top N requests', async function () {
-    const testData = initializeOrg({
-      organization: {
-        ...OrganizationFixture(),
-      },
-    });
+  it('does not inject equation aliases for top N requests', async () => {
+    const testData = initializeOrg({organization: {...OrganizationFixture()}});
     const eventsStatsMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: [],
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
     });
     const areaWidget = {
       title: 'Errors',
@@ -859,25 +690,21 @@ describe('Dashboards > WidgetQueries', function () {
       ],
     };
     renderWithProviders(
-      <WidgetQueries
-        api={new MockApiClient()}
-        widget={areaWidget}
-        organization={testData.organization}
-        selection={selection}
-      >
+      <WidgetQueries widget={areaWidget}>
         {() => <div data-test-id="child" />}
-      </WidgetQueries>
+      </WidgetQueries>,
+      {organization: testData.organization}
     );
 
     // Child should be rendered and 1 requests should be sent.
     await screen.findByTestId('child');
     expect(eventsStatsMock).toHaveBeenCalledTimes(1);
     expect(eventsStatsMock).toHaveBeenCalledWith(
-      '/organizations/org-slug/events-stats/',
+      '/organizations/org-slug/events-timeseries/',
       expect.objectContaining({
         query: expect.objectContaining({
           field: ['project', 'count()', 'equation|count() * 2'],
-          orderby: 'equation[0]',
+          sort: 'equation[0]',
         }),
       })
     );

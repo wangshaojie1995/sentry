@@ -14,12 +14,14 @@ from sentry.integrations.msteams.card_builder.block import OpenUrlAction
 from sentry.integrations.types import ExternalProviders
 from sentry.notifications.notifications.activity.base import GroupActivityNotification
 from sentry.notifications.notifications.base import BaseNotification
+from sentry.notifications.notifications.rules import AlertRuleNotification
 from sentry.notifications.utils.actions import MessageAction
 from sentry.types.actor import Actor
 
 from .block import (
     Action,
     ActionType,
+    AdaptiveCard,
     ColumnSetBlock,
     TextBlock,
     TextSize,
@@ -105,7 +107,7 @@ class MSTeamsNotificationsMessageBuilder(MSTeamsMessageBuilder):
 
         return action_blocks
 
-    def build_notification_card(self):
+    def build_notification_card(self) -> AdaptiveCard:
         fields = [self.create_attachment_title_block(), self.create_description_block()]
 
         # TODO: Add support for notification actions.
@@ -122,7 +124,7 @@ class MSTeamsNotificationsMessageBuilder(MSTeamsMessageBuilder):
 class MSTeamsIssueNotificationsMessageBuilder(MSTeamsNotificationsMessageBuilder):
     def __init__(
         self,
-        notification: GroupActivityNotification,
+        notification: GroupActivityNotification | AlertRuleNotification,
         context: Mapping[str, Any],
         recipient: Actor,
     ):

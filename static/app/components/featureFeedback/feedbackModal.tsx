@@ -1,6 +1,5 @@
-import {Fragment, useCallback, useMemo, useState} from 'react';
-import {css, useTheme} from '@emotion/react';
-import styled from '@emotion/styled';
+import {createContext, Fragment, useCallback, useContext, useMemo, useState} from 'react';
+import {css} from '@emotion/react';
 import type {Event} from '@sentry/core';
 import {
   BrowserClient,
@@ -10,29 +9,29 @@ import {
   makeFetchTransport,
 } from '@sentry/react';
 import cloneDeep from 'lodash/cloneDeep';
+import {useQueryState} from 'nuqs';
+import {useStore} from 'zustand';
 
-import {addSuccessMessage} from 'sentry/actionCreators/indicator';
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import Textarea from 'sentry/components/forms/controls/textarea';
-import FieldGroup from 'sentry/components/forms/fieldGroup';
-import SelectField from 'sentry/components/forms/fields/selectField';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {Grid, Container} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {TextArea} from '@sentry/scraps/textarea';
+import {toast} from '@sentry/scraps/toast';
+
+import {FieldGroup} from 'sentry/components/forms/fieldGroup';
+import {SelectField} from 'sentry/components/forms/fields/selectField';
 import type {Data} from 'sentry/components/forms/types';
-import ExternalLink from 'sentry/components/links/externalLink';
 import {t, tct} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import OrganizationStore from 'sentry/stores/organizationStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
-import {space} from 'sentry/styles/space';
-import {defined} from 'sentry/utils';
-import {useLocation} from 'sentry/utils/useLocation';
-import useMedia from 'sentry/utils/useMedia';
-import useProjects from 'sentry/utils/useProjects';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+import {defined} from 'sentry/utils/defined';
+import {pageFilterParsers} from 'sentry/utils/url/pageFilterParsers';
+import {useProjects} from 'sentry/utils/useProjects';
 import {useUser} from 'sentry/utils/useUser';
 
-export const feedbackClient = new BrowserClient({
+const feedbackClient = new BrowserClient({
   // feedback project under Sentry organization
   dsn: 'https://3c5ef4e344a04a0694d187a1272e96de@o1.ingest.sentry.io/6356259',
   transport: makeFetchTransport,
@@ -46,7 +45,7 @@ const defaultFeedbackTypes = [
   t('Other reason'),
 ];
 
-export type ChildrenProps<T> = {
+type ChildrenProps<T> = {
   Body: (props: {
     children: React.ReactNode;
     showSelfHostedMessage?: boolean;
@@ -84,6 +83,117 @@ export type FeedbackModalProps<T extends Data> = (
   useNewUserFeedback?: boolean;
 };
 
+type FeedbackModalContextValue = {
+  Body: ModalRenderProps['Body'];
+  Footer: ModalRenderProps['Footer'];
+  Header: ModalRenderProps['Header'];
+  closeModal: () => void;
+  handleSubmit: (submitEventData?: Event) => void;
+  isCustomChildren: boolean;
+  isSelfHosted: boolean;
+  state: Data;
+};
+
+const FeedbackModalContext = createContext<FeedbackModalContextValue | null>(null);
+
+function useFeedbackModalContext(): FeedbackModalContextValue {
+  const ctx = useContext(FeedbackModalContext);
+  if (!ctx) {
+    throw new Error('useFeedbackModalContext must be used within FeedbackModal');
+  }
+  return ctx;
+}
+
+function FeedbackModalHeader({children: headerChildren}: {children: React.ReactNode}) {
+  const {Header} = useFeedbackModalContext();
+  return (
+    <Header closeButton>
+      <h3>{headerChildren}</h3>
+    </Header>
+  );
+}
+
+type FooterProps = {
+  onBack?: () => void;
+  onNext?: () => void;
+  primaryDisabledReason?: string;
+  secondaryAction?: React.ReactNode;
+  submitEventData?: Event;
+};
+
+function FeedbackModalFooter({
+  onBack,
+  onNext,
+  submitEventData,
+  primaryDisabledReason,
+  secondaryAction,
+}: FooterProps) {
+  const {Footer, closeModal, handleSubmit, isCustomChildren, state} =
+    useFeedbackModalContext();
+  return (
+    <Footer>
+      {secondaryAction && (
+        <Container flex="1" alignSelf="center">
+          {secondaryAction}
+        </Container>
+      )}
+      {onBack && (
+        <Container marginRight="md" width="100%">
+          <Button onClick={onBack}>{t('Back')}</Button>
+        </Container>
+      )}
+      <Grid flow="column" align="center" gap="md">
+        <Button onClick={closeModal}>{t('Cancel')}</Button>
+        <Button
+          variant="primary"
+          tooltipProps={{
+            title: isCustomChildren
+              ? primaryDisabledReason
+              : defined(state.subject)
+                ? undefined
+                : t('Required fields must be filled out'),
+          }}
+          onClick={onNext ?? (() => handleSubmit(submitEventData))}
+          disabled={
+            isCustomChildren ? defined(primaryDisabledReason) : !defined(state.subject)
+          }
+        >
+          {onNext ? t('Next') : t('Submit')}
+        </Button>
+      </Grid>
+    </Footer>
+  );
+}
+
+type BodyProps = {children: React.ReactNode; showSelfHostedMessage?: boolean};
+
+function FeedbackModalBody({
+  children: bodyChildren,
+  showSelfHostedMessage = true,
+}: BodyProps) {
+  const {Body, isSelfHosted} = useFeedbackModalContext();
+  return (
+    <Body>
+      {bodyChildren}
+      {isSelfHosted && showSelfHostedMessage && (
+        <Alert.Container>
+          <Alert variant="info" showIcon={false}>
+            {tct(
+              "You agree that any feedback you submit is subject to Sentry's [privacyPolicy:Privacy Policy] and Sentry may use such feedback without restriction or obligation.",
+              {privacyPolicy: <ExternalLink href="https://sentry.io/privacy/" />}
+            )}
+          </Alert>
+        </Alert.Container>
+      )}
+    </Body>
+  );
+}
+
+/**
+ * A modal that allows users to submit feedback to Sentry (feedbacks project).
+ *
+ * @deprecated Use `<FeedbackButton/>` instead.
+ */
 export function FeedbackModal<T extends Data>({
   Header,
   Body,
@@ -91,26 +201,24 @@ export function FeedbackModal<T extends Data>({
   closeModal,
   ...props
 }: FeedbackModalProps<T> & ModalRenderProps) {
-  const {organization} = useLegacyStore(OrganizationStore);
+  const organization = useStore(OrganizationStore, state => state.organization);
   const {projects, initiallyLoaded: projectsLoaded} = useProjects();
-  const location = useLocation();
+  const [projectIds] = useQueryState('project', pageFilterParsers.project);
 
-  const theme = useTheme();
   const user = useUser();
   const isSelfHosted = ConfigStore.get('isSelfHosted');
-  const [state, setState] = useState<T>(
+  const [state, setState] = useState(
     props.children === undefined
       ? ({subject: undefined, additionalInfo: undefined} as unknown as T)
       : props.initialData
   );
-  const isScreenSmall = useMedia(`(max-width: ${theme.breakpoints.small})`);
 
   const project = useMemo(() => {
-    if (projectsLoaded && location.query.project) {
-      return projects.find(p => p.id === location.query.project);
+    if (projectsLoaded && projectIds.length === 1) {
+      return projects.find(p => p.id === projectIds[0]);
     }
-    return undefined;
-  }, [projectsLoaded, projects, location.query.project]);
+    return;
+  }, [projectsLoaded, projects, projectIds]);
 
   const handleSubmit = useCallback(
     (submitEventData?: Event) => {
@@ -126,9 +234,7 @@ export function FeedbackModal<T extends Data>({
           orgAccess: organization?.access ?? [],
           projectFeatures: project?.features ?? [],
         },
-        tags: {
-          featureName: props.featureName,
-        },
+        tags: {featureName: props.featureName},
         user,
         level: 'info',
       };
@@ -142,9 +248,7 @@ export function FeedbackModal<T extends Data>({
           captureFeedback({
             message: fullMessage,
             source: props.featureName,
-            tags: {
-              feature: props.featureName,
-            },
+            tags: {feature: props.featureName},
           });
         } else {
           feedbackClient.captureEvent({
@@ -164,19 +268,14 @@ export function FeedbackModal<T extends Data>({
           captureFeedback({
             message,
             source: props.featureName,
-            tags: {
-              feature: props.featureName,
-            },
+            tags: {feature: props.featureName},
           });
         } else {
-          feedbackClient.captureEvent({
-            ...commonEventProps,
-            ...(submitEventData ?? {}),
-          });
+          feedbackClient.captureEvent({...commonEventProps, ...submitEventData});
         }
       }
 
-      addSuccessMessage(t('Thanks for taking the time to provide us feedback!'));
+      toast.success(t('Thanks for taking the time to provide us feedback!'));
       closeModal();
     },
     [
@@ -190,165 +289,90 @@ export function FeedbackModal<T extends Data>({
     ]
   );
 
-  const ModalHeader = useCallback(
-    ({children: headerChildren}: {children: React.ReactNode}) => {
-      return (
-        <Header closeButton>
-          <h3>{headerChildren}</h3>
-        </Header>
-      );
-    },
-    [Header]
-  );
-
-  const ModalFooter = useCallback(
-    ({
-      onBack,
-      onNext,
-      submitEventData,
-      primaryDisabledReason,
-      secondaryAction,
-    }: Parameters<ChildrenProps<T>['Footer']>[0]) => {
-      return (
-        <Footer>
-          {secondaryAction && (
-            <SecondaryActionWrapper>{secondaryAction}</SecondaryActionWrapper>
-          )}
-          {onBack && (
-            <BackButtonWrapper>
-              <Button onClick={onBack}>{t('Back')}</Button>
-            </BackButtonWrapper>
-          )}
-          <ButtonBar gap={1}>
-            <Button onClick={closeModal}>{t('Cancel')}</Button>
-            <Button
-              priority="primary"
-              title={
-                props.children === undefined
-                  ? !defined(state.subject)
-                    ? t('Required fields must be filled out')
-                    : undefined
-                  : primaryDisabledReason
-              }
-              onClick={onNext ?? (() => handleSubmit(submitEventData))}
-              disabled={
-                props.children === undefined
-                  ? !defined(state.subject)
-                  : defined(primaryDisabledReason)
-              }
-            >
-              {onNext ? t('Next') : isScreenSmall ? t('Submit') : t('Submit Feedback')}
-            </Button>
-          </ButtonBar>
-        </Footer>
-      );
-    },
-    [Footer, isScreenSmall, closeModal, handleSubmit, state, props.children]
-  );
-
-  const ModalBody = useCallback(
-    ({
-      children: bodyChildren,
-      showSelfHostedMessage = true,
-    }: Parameters<ChildrenProps<T>['Body']>[0]) => {
-      return (
-        <Body>
-          {bodyChildren}
-          {isSelfHosted && showSelfHostedMessage && (
-            <Alert type="info">
-              {tct(
-                "You agree that any feedback you submit is subject to Sentry's [privacyPolicy:Privacy Policy] and Sentry may use such feedback without restriction or obligation.",
-                {
-                  privacyPolicy: <ExternalLink href="https://sentry.io/privacy/" />,
-                }
-              )}
-            </Alert>
-          )}
-        </Body>
-      );
-    },
-    [Body, isSelfHosted]
-  );
-
   function handleFieldChange<Field extends keyof T>(field: Field, value: T[Field]) {
     const newState = cloneDeep(state);
     newState[field] = value;
     setState(newState);
   }
 
+  const contextValue: FeedbackModalContextValue = useMemo(
+    () => ({
+      Header,
+      Body,
+      Footer,
+      closeModal,
+      handleSubmit,
+      isSelfHosted,
+      isCustomChildren: props.children !== undefined,
+      state,
+    }),
+    [Header, Body, Footer, closeModal, handleSubmit, isSelfHosted, props.children, state]
+  );
+
   if (props.children === undefined) {
     const feedbackTypes = props.feedbackTypes ?? defaultFeedbackTypes;
 
     return (
-      <Fragment>
-        <ModalHeader>{t('Submit Feedback')}</ModalHeader>
-        <ModalBody>
-          <SelectField
-            label={t('Type of feedback')}
-            name="subject"
-            inline={false}
-            options={feedbackTypes.map((feedbackType, index) => ({
-              value: index,
-              label: feedbackType,
-            }))}
-            placeholder={t('Select type of feedback')}
-            value={state.subject}
-            onChange={(value: any) => setState({...state, subject: value})}
-            flexibleControlStateSize
-            stacked
-            required
-          />
-          <FieldGroup
-            label={t('Additional feedback')}
-            inline={false}
-            required={false}
-            flexibleControlStateSize
-            stacked
-          >
-            <Textarea
-              name="additional-feedback"
-              value={state.additionalInfo}
-              rows={5}
-              autosize
-              placeholder={t('What did you expect?')}
-              onChange={event =>
-                setState({
-                  ...state,
-                  additionalInfo: event.target.value,
-                })
-              }
+      <FeedbackModalContext.Provider value={contextValue}>
+        <Fragment>
+          <FeedbackModalHeader>{t('Submit Feedback')}</FeedbackModalHeader>
+          <FeedbackModalBody>
+            <SelectField
+              label={t('Type of feedback')}
+              name="subject"
+              inline={false}
+              options={feedbackTypes.map((feedbackType, index) => ({
+                value: index,
+                label: feedbackType,
+              }))}
+              placeholder={t('Select type of feedback')}
+              value={state.subject}
+              onChange={(value: any) => setState({...state, subject: value})}
+              flexibleControlStateSize
+              stacked
+              required
             />
-          </FieldGroup>
-        </ModalBody>
-        <ModalFooter secondaryAction={props?.secondaryAction} />
-      </Fragment>
+            <FieldGroup
+              label={t('Additional feedback')}
+              inline={false}
+              required={false}
+              flexibleControlStateSize
+              stacked
+            >
+              <TextArea
+                name="additional-feedback"
+                value={state.additionalInfo}
+                rows={5}
+                autosize
+                placeholder={t('What did you expect?')}
+                onChange={event =>
+                  setState({...state, additionalInfo: event.target.value})
+                }
+              />
+            </FieldGroup>
+          </FeedbackModalBody>
+          <FeedbackModalFooter secondaryAction={props?.secondaryAction} />
+        </Fragment>
+      </FeedbackModalContext.Provider>
     );
   }
 
   return (
-    <Fragment>
-      {props.children({
-        Header: ModalHeader,
-        Body: ModalBody,
-        Footer: ModalFooter,
-        onFieldChange: handleFieldChange,
-        state,
-      })}
-    </Fragment>
+    <FeedbackModalContext.Provider value={contextValue}>
+      <Fragment>
+        {props.children({
+          Header: FeedbackModalHeader,
+          Body: FeedbackModalBody,
+          Footer: FeedbackModalFooter,
+          onFieldChange: handleFieldChange,
+          state,
+        })}
+      </Fragment>
+    </FeedbackModalContext.Provider>
   );
 }
 
 export const modalCss = css`
   width: 100%;
   max-width: 680px;
-`;
-
-const BackButtonWrapper = styled('div')`
-  margin-right: ${space(1)};
-  width: 100%;
-`;
-
-const SecondaryActionWrapper = styled('div')`
-  flex: 1;
-  align-self: center;
 `;

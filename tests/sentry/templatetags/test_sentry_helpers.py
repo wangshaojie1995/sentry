@@ -4,10 +4,11 @@ import pytest
 from django.template import engines
 
 from sentry.models.organization import Organization
+from sentry.templatetags.sentry_helpers import format_duration_ms
 from sentry.testutils.helpers.features import Feature
 
 
-def test_system_origin():
+def test_system_origin() -> None:
     result = (
         engines["django"]
         .from_string(
@@ -56,7 +57,7 @@ def test_system_origin():
         ),
     ),
 )
-def test_absolute_uri(input, output):
+def test_absolute_uri(input: str, output: str) -> None:
     prefix = "{% load sentry_helpers %}"
     result = (
         engines["django"]
@@ -82,7 +83,7 @@ def test_absolute_uri(input, output):
         ("{% org_url organization path %}", "http://testserver/organizations/sentry/issues/"),
     ),
 )
-def test_org_url(input, output):
+def test_org_url(input: str, output: str) -> None:
     prefix = "{% load sentry_helpers %}"
     org = Organization(id=1, slug="sentry", name="Sentry")
     result = (
@@ -107,7 +108,7 @@ def test_org_url(input, output):
         ),
     ),
 )
-def test_org_url_customer_domains(input, output):
+def test_org_url_customer_domains(input: str, output: str) -> None:
     prefix = "{% load sentry_helpers %}"
     org = Organization(id=1, slug="sentry", name="Sentry")
 
@@ -121,7 +122,7 @@ def test_org_url_customer_domains(input, output):
         assert result == output
 
 
-def test_querystring():
+def test_querystring() -> None:
     input = """
     {% load sentry_helpers %}
     {% querystring transaction="testing" referrer="weekly_report" space="some thing"%}
@@ -130,7 +131,7 @@ def test_querystring():
     assert result == "transaction=testing&amp;referrer=weekly_report&amp;space=some+thing"
 
 
-def test_date_handle_date_and_datetime():
+def test_date_handle_date_and_datetime() -> None:
     result = (
         engines["django"]
         .from_string(
@@ -160,13 +161,51 @@ def test_date_handle_date_and_datetime():
         ({"hello": 1}, "hello", "1"),
     ),
 )
-def test_get_item(a_dict, key, expected):
+def test_get_item(a_dict: dict[str, int], key: str, expected: str) -> None:
     prefix = '{% load sentry_helpers %} {{ something|get_item:"' + key + '" }}'
     result = engines["django"].from_string(prefix).render(context={"something": a_dict}).strip()
     assert result == expected
 
 
-def test_sanitize_periods():
+def test_sanitize_periods() -> None:
     input = '{% load sentry_helpers %} {{ "example.com"|sanitize_periods}}'
     result = engines["django"].from_string(input).render().strip()
     assert result == "example\u2060.com"
+
+
+def test_sanitize_periods_breaks_url_scheme() -> None:
+    input = '{% load sentry_helpers %} {{ "https://evil.com"|sanitize_periods}}'
+    result = engines["django"].from_string(input).render().strip()
+    assert "://" not in result
+    assert "\u2060." in result
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    (
+        (50, "50ms"),
+        (999, "999ms"),
+        (1000, "1.0s"),
+        (5500, "5.5s"),
+        (59999, "60.0s"),
+        (60000, "1.0min"),
+        (150000, "2.5min"),
+        (3600000, "1.0hr"),
+        (7200000, "2.0hr"),
+        (86400000, "1.0d"),
+        (172800000, "2.0d"),
+        (604800000, "7.0d"),
+        (1209600000, "14.0d"),
+        (2629800000, "30.4d"),
+        (2635200000, "1.0mo"),
+        (7889400000, "3.0mo"),
+        (31557600000, "1.0yr"),
+        (63115200000, "2.0yr"),
+        (0.5, "0ms"),
+        (0, "0ms"),
+        (None, "0ms"),
+        ("not a number", "0ms"),
+    ),
+)
+def test_format_duration_ms(value: int | float | str | None, expected: str) -> None:
+    assert format_duration_ms(value) == expected

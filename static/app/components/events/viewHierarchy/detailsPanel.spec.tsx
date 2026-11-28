@@ -16,30 +16,23 @@ const MOCK_DATA = {
       ...DEFAULT_VALUES,
       identifier: 'intermediate',
       type: 'Nested Container',
-      children: [
-        {
-          ...DEFAULT_VALUES,
-          identifier: 'leaf',
-          type: 'Text',
-          children: [],
-        },
-      ],
+      children: [{...DEFAULT_VALUES, identifier: 'leaf', type: 'Text', children: []}],
     },
   ],
 };
 
-describe('View Hierarchy Details Panel', function () {
-  it('omits children from rendered data', function () {
+describe('View Hierarchy Details Panel', () => {
+  it('omits children from rendered data', () => {
     render(<DetailsPanel data={MOCK_DATA} />);
 
-    expect(screen.getByRole('cell', {name: '200'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: '201'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: '202'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: '203'})).toBeInTheDocument();
-    expect(screen.queryByRole('cell', {name: 'children'})).not.toBeInTheDocument();
+    expect(screen.getByText('200')).toBeInTheDocument();
+    expect(screen.getByText('201')).toBeInTheDocument();
+    expect(screen.getByText('202')).toBeInTheDocument();
+    expect(screen.getByText('203')).toBeInTheDocument();
+    expect(screen.queryByText('children')).not.toBeInTheDocument();
   });
 
-  it('accepts a custom title renderer', function () {
+  it('accepts a custom title renderer', () => {
     const testGetTitle = jest.fn().mockImplementation(data => {
       return `${data.type} - ${data.identifier}`;
     });

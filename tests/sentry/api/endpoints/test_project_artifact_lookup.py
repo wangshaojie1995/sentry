@@ -3,35 +3,55 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from hashlib import sha1
 from io import BytesIO
+from typing import Any, cast
+from unittest import mock
 from uuid import uuid4
 
 import orjson
+import requests
 from django.core.files.base import ContentFile
 from django.urls import reverse
 
+from sentry.api.endpoints.artifact_lookup import (
+    get_legacy_release_bundles,
+    get_legacy_releasefile_by_file_url,
+)
 from sentry.models.artifactbundle import (
     ArtifactBundle,
     DebugIdArtifactBundle,
     ProjectArtifactBundle,
     ReleaseArtifactBundle,
-    SourceFileType,
 )
+from sentry.models.distribution import Distribution
 from sentry.models.files.file import File
 from sentry.models.files.fileblob import FileBlob
-from sentry.models.releasefile import ReleaseFile, read_artifact_index, update_artifact_index
+from sentry.models.project import Project
+from sentry.models.releasefile import (
+    ReleaseFile,
+    read_artifact_index,
+    update_artifact_index,
+)
 from sentry.tasks.assemble import assemble_artifacts
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers.datetime import freeze_time
+from sentry.testutils.helpers.options import override_options
+from sentry.testutils.helpers.response import close_streaming_response
+from sentry.testutils.skips import requires_objectstore
 
 
-def make_file(artifact_name, content, type="artifact.bundle", headers=None):
+def make_file(
+    artifact_name: str,
+    content: bytes,
+    type: str = "artifact.bundle",
+    headers: dict[str, str] | None = None,
+) -> File:
     file = File.objects.create(name=artifact_name, type=type, headers=(headers or {}))
     file.putfile(BytesIO(content))
     return file
 
 
-def make_compressed_zip_file(files):
-    def remove_and_return(dictionary, key):
+def make_compressed_zip_file(files: dict[str, dict[str, Any]]) -> bytes:
+    def remove_and_return(dictionary: dict[str, Any], key: str) -> dict[str, Any]:
         dictionary.pop(key)
         return dictionary
 
@@ -57,19 +77,68 @@ def make_compressed_zip_file(files):
     return compressed.getvalue()
 
 
-def upload_bundle(bundle_file, project, release=None, dist=None, upload_as_artifact_bundle=True):
-    blob1 = FileBlob.from_file(ContentFile(bundle_file))
+def upload_bundle(
+    bundle_file: bytes, project: Project, release: str | None = None, dist: str | None = None
+) -> None:
+    blob1 = FileBlob.from_file_with_organization(ContentFile(bundle_file), project.organization)
     total_checksum = sha1(bundle_file).hexdigest()
 
     return assemble_artifacts(
         org_id=project.organization.id,
         project_ids=[project.id],
-        version=release,
+        version=cast(str, release),
         dist=dist,
         checksum=total_checksum,
         chunks=[blob1.checksum],
-        upload_as_artifact_bundle=upload_as_artifact_bundle,
     )
+
+
+@requires_objectstore
+class ObjectstoreArtifactLookupTest(APITestCase):
+    endpoint = "sentry-api-0-project-artifact-lookup"
+
+    def create_bundle(self) -> ArtifactBundle:
+        bundle = self.create_artifact_bundle(org=self.organization, use_objectstore=True)
+        ProjectArtifactBundle.objects.create(
+            organization_id=self.organization.id,
+            project_id=self.project.id,
+            artifact_bundle=bundle,
+        )
+        self.login_as(self.user)
+        return bundle
+
+    def test_foreign_bundle_linked_to_project_returns_404(self) -> None:
+        foreign_bundle = self.create_artifact_bundle(
+            org=self.create_organization(), use_objectstore=True
+        )
+        ProjectArtifactBundle.objects.create(
+            organization_id=self.organization.id,
+            project_id=self.project.id,
+            artifact_bundle=foreign_bundle,
+        )
+        self.login_as(self.user)
+
+        response = self.get_response(
+            self.organization.slug,
+            self.project.slug,
+            download=f"artifact_bundle/{foreign_bundle.id}",
+        )
+        assert response.status_code == 404
+
+    def test_internal_redirect(self) -> None:
+        bundle = self.create_bundle()
+        with (
+            mock.patch("sentry.auth.system.is_internal_ip", return_value=True),
+            mock.patch("sentry.objectstore._IS_SYMBOLICATOR_CONTAINER", False),
+        ):
+            response = self.get_response(
+                self.organization.slug, self.project.slug, download=f"artifact_bundle/{bundle.id}"
+            )
+        assert response.status_code == 302
+        assert "/v1/objects/artifact_bundles/" in response["Location"]
+        downloaded = requests.get(response["Location"], timeout=10)
+        assert downloaded.status_code == 200
+        assert sha1(downloaded.content).hexdigest() == bundle.get_checksum()
 
 
 class ArtifactLookupTest(APITestCase):
@@ -79,7 +148,12 @@ class ArtifactLookupTest(APITestCase):
         for chunk in response:
             assert file.read(len(chunk)) == chunk
 
-    def create_archive(self, fields, files, dist=None):
+    def create_archive(
+        self,
+        fields: dict[str, Any],
+        files: dict[str, Any],
+        dist: Distribution | None = None,
+    ) -> tuple[ReleaseFile, bytes]:
         manifest = dict(
             fields, files={filename: {"url": f"fake://{filename}"} for filename in files}
         )
@@ -95,9 +169,36 @@ class ArtifactLookupTest(APITestCase):
         file_.putfile(buffer)
         file_.update(timestamp=datetime(2021, 6, 11, 9, 13, 1, 317902, tzinfo=timezone.utc))
 
-        return (update_artifact_index(self.release, dist, file_), buffer.getvalue())
+        return (
+            cast(ReleaseFile, update_artifact_index(self.release, dist, file_)),
+            buffer.getvalue(),
+        )
 
-    def test_query_by_debug_ids(self):
+    def lookup_with_legacy_calls(self, query: str) -> tuple[list[dict[str, Any]], int]:
+        """
+        Runs a lookup and counts the calls of the two legacy `ReleaseFile` queries.
+        """
+        url = reverse(
+            "sentry-api-0-project-artifact-lookup",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+        with (
+            mock.patch(
+                "sentry.api.endpoints.artifact_lookup.get_legacy_release_bundles",
+                wraps=get_legacy_release_bundles,
+            ) as release_bundles,
+            mock.patch(
+                "sentry.api.endpoints.artifact_lookup.get_legacy_releasefile_by_file_url",
+                wraps=get_legacy_releasefile_by_file_url,
+            ) as release_files,
+        ):
+            response = self.client.get(f"{url}?{query}").json()
+        return response, release_bundles.call_count + release_files.call_count
+
+    def test_query_by_debug_ids(self) -> None:
         debug_id_a = "aaaaaaaa-0000-0000-0000-000000000000"
         debug_id_b = "bbbbbbbb-0000-0000-0000-000000000000"
         file_ab = make_compressed_zip_file(
@@ -168,7 +269,7 @@ class ArtifactLookupTest(APITestCase):
         assert response[0]["type"] == "bundle"
         self.assert_download_matches_file(response[0]["url"], file_c)
 
-    def test_query_by_url(self):
+    def test_query_by_url(self) -> None:
         debug_id_a = "aaaaaaaa-0000-0000-0000-000000000000"
         dist = self.release.add_dist("whatever")
 
@@ -232,7 +333,7 @@ class ArtifactLookupTest(APITestCase):
         assert response[0]["type"] == "bundle"
         self.assert_download_matches_file(response[0]["url"], file_a)
 
-    def test_query_by_url_from_releasefiles(self):
+    def test_query_by_url_from_releasefiles(self) -> None:
         file_headers = {"Sourcemap": "application.js.map"}
         file = make_file("application.js", b"wat", "release.file", file_headers)
         ReleaseFile.objects.create(
@@ -262,7 +363,7 @@ class ArtifactLookupTest(APITestCase):
         assert response[0]["headers"] == file_headers
         self.assert_download_matches_file(response[0]["url"], b"wat")
 
-    def test_query_by_url_from_legacy_bundle(self):
+    def test_query_by_url_from_legacy_bundle(self) -> None:
         self.login_as(user=self.user)
 
         url = reverse(
@@ -352,7 +453,7 @@ class ArtifactLookupTest(APITestCase):
         assert response[1]["type"] == "bundle"
         self.assert_download_matches_file(response[1]["url"], archive2_file)
 
-    def test_query_by_url_and_dist_from_legacy_bundle(self):
+    def test_query_by_url_and_dist_from_legacy_bundle(self) -> None:
         self.login_as(user=self.user)
 
         url = reverse(
@@ -455,7 +556,7 @@ class ArtifactLookupTest(APITestCase):
         self.assert_download_matches_file(response[1]["url"], archive2_file)
 
     @freeze_time("2023-05-23 10:00:00")
-    def test_renewal_with_debug_id(self):
+    def test_renewal_with_debug_id(self) -> None:
         for days_before, expected_date_added, debug_id in (
             (
                 2,
@@ -497,7 +598,6 @@ class ArtifactLookupTest(APITestCase):
                 organization_id=self.organization.id,
                 debug_id=debug_id,
                 artifact_bundle=artifact_bundle,
-                source_file_type=SourceFileType.SOURCE_MAP.value,
                 date_added=date_added,
             )
 
@@ -527,7 +627,7 @@ class ArtifactLookupTest(APITestCase):
             )
 
     @freeze_time("2023-05-23 10:00:00")
-    def test_renewal_with_url(self):
+    def test_renewal_with_url(self) -> None:
         file_zip = make_compressed_zip_file(
             {
                 "path/in/zip/c": {
@@ -597,7 +697,112 @@ class ArtifactLookupTest(APITestCase):
                 == expected_date_added
             )
 
-    def test_access_control(self):
+    def test_renewal_of_releasefiles(self) -> None:
+        old_timestamp = datetime.now(tz=timezone.utc) - timedelta(days=45)
+
+        file_headers = {"Sourcemap": "application.js.map"}
+        file = make_file("application.js", b"wat", "release.file", file_headers)
+        releasefile = ReleaseFile.objects.create(
+            organization_id=self.project.organization_id,
+            release_id=self.release.id,
+            file=file,
+            name="http://example.com/application.js",
+            date_accessed=old_timestamp,
+        )
+
+        archive1, archive1_file = self.create_archive(
+            fields={},
+            files={
+                "foo": "foo1",
+                "bar": "bar1",
+            },
+        )
+        archive1.date_accessed = old_timestamp
+        archive1.save()
+
+        self.login_as(user=self.user)
+
+        url = reverse(
+            "sentry-api-0-project-artifact-lookup",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+
+        response = self.client.get(
+            f"{url}?release={self.release.version}&url=application.js"
+        ).json()
+
+        # the lookup finds both, as the bundle is resolved only by the release
+        assert len(response) == 2
+        assert response[0]["type"] == "file"
+        assert response[1]["type"] == "bundle"
+        assert ReleaseFile.objects.get(id=releasefile.id).date_accessed > old_timestamp
+        assert ReleaseFile.objects.get(id=archive1.id).date_accessed > old_timestamp
+
+    def test_legacy_lookup_runs_by_default_for_release_without_release_files(self) -> None:
+        self.login_as(user=self.user)
+
+        response, legacy_calls = self.lookup_with_legacy_calls(
+            f"release={self.release.version}&url=application.js"
+        )
+
+        assert response == []
+        assert legacy_calls == 2
+
+    @override_options({"sourcemaps.artifact-lookup.skip-legacy-without-release-files": True})
+    def test_legacy_lookup_skipped_for_release_without_release_files(self) -> None:
+        self.login_as(user=self.user)
+
+        response, legacy_calls = self.lookup_with_legacy_calls(
+            f"release={self.release.version}&url=application.js"
+        )
+
+        assert response == []
+        assert legacy_calls == 0
+
+    @override_options({"sourcemaps.artifact-lookup.skip-legacy-without-release-files": True})
+    def test_legacy_lookup_not_skipped_for_release_with_release_files(self) -> None:
+        file = make_file("application.js", b"wat", "release.file", {})
+        releasefile = self.create_release_file(file=file, name="http://example.com/application.js")
+        archive, _ = self.create_archive(fields={}, files={"foo": "foo1"})
+        self.login_as(user=self.user)
+
+        response, legacy_calls = self.lookup_with_legacy_calls(
+            f"release={self.release.version}&url=application.js"
+        )
+
+        assert legacy_calls == 2
+        assert [(artifact["id"], artifact["type"]) for artifact in response] == [
+            (f"release_file/{releasefile.id}", "file"),
+            (f"release_file/{archive.id}", "bundle"),
+        ]
+
+    @override_options({"sourcemaps.artifact-lookup.skip-legacy-without-release-files": True})
+    def test_legacy_lookup_skip_checks_requested_dist(self) -> None:
+        dist = self.release.add_dist("foo")
+        file = make_file("application.js", b"wat", "release.file", {})
+        releasefile = self.create_release_file(
+            file=file, name="http://example.com/application.js", dist_id=dist.id
+        )
+        self.login_as(user=self.user)
+
+        response, legacy_calls = self.lookup_with_legacy_calls(
+            f"release={self.release.version}&url=application.js"
+        )
+
+        assert response == []
+        assert legacy_calls == 0
+
+        response, legacy_calls = self.lookup_with_legacy_calls(
+            f"release={self.release.version}&dist={dist.name}&url=application.js"
+        )
+
+        assert legacy_calls == 2
+        assert [artifact["id"] for artifact in response] == [f"release_file/{releasefile.id}"]
+
+    def test_access_control(self) -> None:
         # release file
         file_a = make_file("application.js", b"wat", "release.file", {})
         release_file = ReleaseFile.objects.create(
@@ -671,7 +876,101 @@ class ArtifactLookupTest(APITestCase):
         response = self.client.get(f"{url}?download=artifact_bundle/{artifact_bundle.id}")
         assert response.status_code == 404
 
-    def test_download_invalid_id(self):
+    def test_cross_project_release_file_download_blocked(self) -> None:
+        """Downloading a ReleaseFile from Project B via Project A's endpoint must return 404."""
+        project_b = self.create_project(organization=self.organization, name="project-b")
+        release_b = self.create_release(project=project_b, version="cross-proj-v1")
+
+        secret_content = b"secret-data-from-project-b"
+        file_b = make_file("secret.js", secret_content, "release.file", {})
+        rf_b = ReleaseFile.objects.create(
+            organization_id=self.organization.id,
+            release_id=release_b.id,
+            file=file_b,
+            name="http://example.com/secret.js",
+        )
+
+        self.login_as(user=self.user)
+
+        url_a = reverse(
+            "sentry-api-0-project-artifact-lookup",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+
+        response = self.client.get(f"{url_a}?download=release_file/{rf_b.id}")
+        assert response.status_code == 404
+
+    def test_same_project_release_file_download_allowed(self) -> None:
+        """Downloading a ReleaseFile through the project that owns the release must succeed."""
+        file_content = b"legitimate-project-a-data"
+        file_a = make_file("app.js", file_content, "release.file", {})
+        rf_a = ReleaseFile.objects.create(
+            organization_id=self.organization.id,
+            release_id=self.release.id,
+            file=file_a,
+            name="http://example.com/app.js",
+        )
+
+        self.login_as(user=self.user)
+
+        url = reverse(
+            "sentry-api-0-project-artifact-lookup",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+
+        self.assert_download_matches_file(f"{url}?download=release_file/{rf_a.id}", file_content)
+
+    def test_release_file_download_as_sentry_app(self) -> None:
+        file = make_file("app.js", b"File contents here", "release.file", {})
+        releasefile = self.create_release_file(
+            self.release.id, file=file, name="http://example.com/app.js"
+        )
+        url = reverse(
+            "sentry-api-0-project-artifact-lookup",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+        url = f"{url}?download=release_file/{releasefile.id}"
+
+        read_app = self.create_internal_integration(
+            name="Read", organization=self.organization, scopes=("project:read",)
+        )
+        write_app = self.create_internal_integration(
+            name="Write",
+            organization=self.organization,
+            scopes=("project:read", "project:write"),
+        )
+        read_token = self.create_internal_integration_token(
+            user=self.user, internal_integration=read_app
+        )
+        write_token = self.create_internal_integration_token(
+            user=self.user, internal_integration=write_app
+        )
+        read_auth = f"Bearer {read_token.token}"
+        write_auth = f"Bearer {write_token.token}"
+
+        # The default debug files role requires write access
+        response = self.client.get(url, HTTP_AUTHORIZATION=read_auth)
+        assert response.status_code == 403, response.content
+        response = self.client.get(url, HTTP_AUTHORIZATION=write_auth)
+        assert response.status_code == 200, response.content
+        assert b"File contents here" == close_streaming_response(response)
+
+        # The member role only requires read access
+        self.organization.update_option("sentry:debug_files_role", "member")
+        response = self.client.get(url, HTTP_AUTHORIZATION=read_auth)
+        assert response.status_code == 200, response.content
+        assert b"File contents here" == close_streaming_response(response)
+
+    def test_download_invalid_id(self) -> None:
         self.login_as(user=self.user)
 
         url = reverse(

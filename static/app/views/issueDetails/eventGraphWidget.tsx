@@ -1,0 +1,102 @@
+import styled from '@emotion/styled';
+import {parseAsString, useQueryState} from 'nuqs';
+
+import {useFetchGroupAndEvent} from 'sentry/components/featureFlags/hooks/useFetchGroupAndEvent';
+import {Placeholder} from 'sentry/components/placeholder';
+import {t} from 'sentry/locale';
+import type {PageFilters} from 'sentry/types/core';
+import type {ReactEchartsRef} from 'sentry/types/echarts';
+import type {Event} from 'sentry/types/event';
+import type {Group} from 'sentry/types/group';
+import {useParams} from 'sentry/utils/useParams';
+import {Widget} from 'sentry/views/dashboards/widgets/widget/widget';
+import {ReleasesDrawerFields} from 'sentry/views/explore/releases/drawer/utils';
+import type {LoadableChartWidgetProps} from 'sentry/views/insights/common/components/widgets/types';
+
+import {useIssueDetailsEventView} from './hooks/issueDetailsEventsQuery';
+import {EventGraph} from './eventGraph';
+import {GroupDataContextProvider} from './groupDataContext';
+
+export default function EventGraphWidget({
+  pageFilters,
+  chartRef,
+}: LoadableChartWidgetProps) {
+  const {groupId} = useParams();
+  const [eventId] = useQueryState(
+    ReleasesDrawerFields.EVENT_ID,
+    parseAsString.withDefault('')
+  );
+
+  const {
+    event,
+    group: groupData,
+    isPending,
+    isError,
+  } = useFetchGroupAndEvent({eventId, groupId, enabled: Boolean(eventId && groupId)});
+
+  if (isPending) {
+    return (
+      <Container>
+        <Placeholder height="100%" />
+      </Container>
+    );
+  }
+
+  if (isError || !event || !groupData) {
+    return (
+      <Container>
+        <Placeholder height="100%" error={t('Error loading chart')} />
+      </Container>
+    );
+  }
+
+  return (
+    <GroupDataContextProvider group={groupData} project={groupData.project}>
+      <EventGraphLoadedWidget
+        chartRef={chartRef}
+        event={event}
+        group={groupData}
+        pageFilters={pageFilters}
+      />
+    </GroupDataContextProvider>
+  );
+}
+
+function EventGraphLoadedWidget({
+  group,
+  event,
+  pageFilters,
+  chartRef,
+}: {
+  event: Event;
+  group: Group;
+  pageFilters: PageFilters | undefined;
+  chartRef?: React.Ref<ReactEchartsRef>;
+}) {
+  const eventView = useIssueDetailsEventView({
+    group,
+    isSmallContainer: true,
+    pageFilters,
+  });
+
+  return (
+    <Widget
+      Title={<Widget.WidgetTitle title={t('Events')} />}
+      Visualization={
+        <EventGraph
+          ref={chartRef}
+          event={event}
+          eventView={eventView}
+          group={group}
+          showSummary={false}
+          showReleasesAs="line" // this is intentionally set to line, for more granularity
+          disableZoomNavigation
+        />
+      }
+    />
+  );
+}
+
+const Container = styled('div')`
+  height: 100%;
+`;

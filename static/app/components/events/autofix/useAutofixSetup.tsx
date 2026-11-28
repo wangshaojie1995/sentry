@@ -1,57 +1,57 @@
-import type {AutofixRepoDefinition} from 'sentry/components/events/autofix/types';
-import {
-  type ApiQueryKey,
-  useApiQuery,
-  type UseApiQueryOptions,
-} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
+import {useQuery, type UseQueryOptions} from '@tanstack/react-query';
 
-export interface AutofixSetupRepoDefinition extends AutofixRepoDefinition {
-  ok: boolean;
+import type {ApiResponse} from 'sentry/utils/api/apiFetch';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import type {ApiQueryKey} from 'sentry/utils/api/apiQueryKey';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+export interface AutofixSetupResponse {
+  billing: {hasAutofixQuota: boolean} | null;
+  integration: {ok: boolean; reason: string | null};
+  seerReposLinked: boolean;
 }
 
-export type AutofixSetupResponse = {
-  genAIConsent: {
-    ok: boolean;
-  };
-  integration: {
-    ok: boolean;
-    reason: string | null;
-  };
-  githubWriteIntegration?: {
-    ok: boolean;
-    repos: AutofixSetupRepoDefinition[];
-  } | null;
-};
-
-export function makeAutofixSetupQueryKey(
-  groupId: string,
-  checkWriteAccess?: boolean
-): ApiQueryKey {
-  return [
-    `/issues/${groupId}/autofix/setup/${checkWriteAccess ? '?check_write_access=true' : ''}`,
-  ];
+export function autofixSetupApiOptions({
+  groupId,
+  organizationSlug,
+}: {
+  groupId: string;
+  organizationSlug: string;
+}) {
+  return apiOptions.as<AutofixSetupResponse>()(
+    '/organizations/$organizationIdOrSlug/issues/$issueId/autofix/setup/',
+    {path: {organizationIdOrSlug: organizationSlug, issueId: groupId}, staleTime: 30_000}
+  );
 }
 
 export function useAutofixSetup(
-  {groupId, checkWriteAccess}: {groupId: string; checkWriteAccess?: boolean},
-  options: Omit<UseApiQueryOptions<AutofixSetupResponse, RequestError>, 'staleTime'> = {}
+  {groupId}: {groupId: string},
+  options: Omit<
+    UseQueryOptions<
+      ApiResponse<AutofixSetupResponse>,
+      Error,
+      AutofixSetupResponse,
+      ApiQueryKey
+    >,
+    'staleTime' | 'queryKey' | 'queryFn' | 'select'
+  > = {}
 ) {
-  const queryData = useApiQuery<AutofixSetupResponse>(
-    makeAutofixSetupQueryKey(groupId, checkWriteAccess),
-    {
-      enabled: Boolean(groupId),
-      staleTime: 0,
-      retry: false,
-      ...options,
-    }
-  );
+  const orgSlug = useOrganization().slug;
+
+  const queryData = useQuery({
+    ...autofixSetupApiOptions({organizationSlug: orgSlug, groupId}),
+    enabled: Boolean(groupId),
+    staleTime: 30_000,
+    retry: false,
+    ...options,
+  });
 
   return {
-    ...queryData,
-    canStartAutofix: Boolean(
-      queryData.data?.integration.ok && queryData.data?.genAIConsent.ok
-    ),
-    canCreatePullRequests: Boolean(queryData.data?.githubWriteIntegration?.ok),
+    data: queryData.data,
+    isPending: queryData.isPending,
+    refetch: queryData.refetch,
+    canStartAutofix: Boolean(queryData.data?.integration.ok),
+    hasAutofixQuota: Boolean(queryData.data?.billing?.hasAutofixQuota),
+    seerReposLinked: Boolean(queryData.data?.seerReposLinked),
   };
 }

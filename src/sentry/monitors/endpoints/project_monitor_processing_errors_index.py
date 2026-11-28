@@ -4,7 +4,7 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.paginator import SequencePaginator
 from sentry.api.serializers import serialize
 from sentry.apidocs.constants import (
@@ -27,7 +27,7 @@ from sentry.utils.auth import AuthenticatedHttpRequest
 from .base import ProjectMonitorEndpoint
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Crons"])
 class ProjectMonitorProcessingErrorsIndexEndpoint(ProjectMonitorEndpoint):
     publish_status = {
@@ -52,7 +52,9 @@ class ProjectMonitorProcessingErrorsIndexEndpoint(ProjectMonitorEndpoint):
             404: RESPONSE_NOT_FOUND,
         },
     )
-    def get(self, request: AuthenticatedHttpRequest, project, monitor) -> Response:
+    def get(
+        self, request: AuthenticatedHttpRequest, project: Project, monitor: Monitor
+    ) -> Response[list[CheckinProcessingErrorData]]:
         """
         Retrieves checkin processing errors for a monitor
         """

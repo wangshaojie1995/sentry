@@ -1,40 +1,37 @@
-import inspect
-from collections.abc import Callable, Iterator, Sequence
-from typing import Any, Generic, Protocol, Self, TypeVar, overload
+from __future__ import annotations
 
-from sentry import projectoptions
-from sentry.eventstore.models import Event
+from collections.abc import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, overload
+
 from sentry.grouping.component import (
     BaseGroupingComponent,
     ExceptionGroupingComponent,
     FrameGroupingComponent,
     StacktraceGroupingComponent,
 )
-from sentry.grouping.enhancer import Enhancements
+from sentry.grouping.enhancer import (
+    DEFAULT_ENHANCEMENTS_BASE,
+    ENHANCEMENT_BASES,
+    EnhancementsConfig,
+)
+from sentry.grouping.enhancer.exceptions import InvalidEnhancerConfig
+from sentry.grouping.fingerprinting import DEFAULT_GROUPING_FINGERPRINTING_BASES
 from sentry.interfaces.base import Interface
 from sentry.interfaces.exception import SingleException
 from sentry.interfaces.stacktrace import Frame, Stacktrace
 
-STRATEGIES: dict[str, "Strategy[Any]"] = {}
+if TYPE_CHECKING:
+    from sentry.grouping.context import GroupingContext
+    from sentry.services.eventstore.models import BaseEvent
 
-RISK_LEVEL_LOW = 0
-RISK_LEVEL_MEDIUM = 1
-RISK_LEVEL_HIGH = 2
 
-Risk = int  # TODO: make enum or union of literals
+STRATEGIES: dict[str, Strategy[Any]] = {}
 
-# XXX: Want to make ContextDict typeddict but also want to type/overload dict
-# API on GroupingContext
-ContextValue = Any
-ContextDict = dict[str, ContextValue]
 
-DEFAULT_GROUPING_ENHANCEMENTS_BASE = "common:2019-03-23"
-DEFAULT_GROUPING_FINGERPRINTING_BASES: list[str] = []
-
-# TODO: Hack to make `ReturnedVariants` (no pun intended) covariant. At some point we should
-# probably turn `ReturnedVariants` into a Mapping (immutable), since in practice it's read-only.
+# TODO: Hack to make `ComponentsByVariant` covariant. At some point we should probably turn
+# `ComponentsByVariant` into a Mapping (immutable), since in practice it's read-only.
 GroupingComponent = TypeVar("GroupingComponent", bound=BaseGroupingComponent[Any])
-ReturnedVariants = dict[str, GroupingComponent]
+ComponentsByVariant = dict[str, GroupingComponent]
 ConcreteInterface = TypeVar("ConcreteInterface", bound=Interface, contravariant=True)
 
 
@@ -42,23 +39,23 @@ class StrategyFunc(Protocol[ConcreteInterface]):
     def __call__(
         self,
         interface: ConcreteInterface,
-        event: Event,
-        context: "GroupingContext",
-        **meta: Any,
-    ) -> ReturnedVariants: ...
+        event: BaseEvent,
+        context: GroupingContext,
+        **kwargs: Any,
+    ) -> ComponentsByVariant[Any]: ...
 
 
 class VariantProcessor(Protocol):
     def __call__(
-        self, variants: ReturnedVariants, context: "GroupingContext", **meta: Any
-    ) -> ReturnedVariants: ...
+        self, variants: ComponentsByVariant[Any], context: GroupingContext, **kwargs: Any
+    ) -> ComponentsByVariant[Any]: ...
 
 
 def strategy(
     ids: Sequence[str],
     interface: type[Interface],
     score: int | None = None,
-) -> Callable[[StrategyFunc[ConcreteInterface]], "Strategy[ConcreteInterface]"]:
+) -> Callable[[StrategyFunc[ConcreteInterface]], Strategy[ConcreteInterface]]:
     """
     Registers a strategy
 
@@ -69,107 +66,26 @@ def strategy(
         in the event, only exception will be used for hash
     """
 
-    name = interface.path
+    name = interface.external_type
 
     if not ids:
         raise TypeError("no ids given")
 
     def decorator(f: StrategyFunc[ConcreteInterface]) -> Strategy[ConcreteInterface]:
-        rv: Strategy[ConcreteInterface] | None = None
+        strategy_class: Strategy[ConcreteInterface] | None = None
 
         for id in ids:
-            STRATEGIES[id] = rv = Strategy(
+            STRATEGIES[id] = strategy_class = Strategy(
                 id=id, name=name, interface=interface.path, score=score, func=f
             )
 
-        assert rv is not None
-        return rv
+        assert strategy_class is not None
+        return strategy_class
 
     return decorator
 
 
-class GroupingContext:
-    def __init__(self, strategy_config: "StrategyConfiguration"):
-        # The initial context is essentially the grouping config options
-        self._stack = [strategy_config.initial_context]
-        self.config = strategy_config
-        self.push()
-        self["variant"] = None
-
-    def __setitem__(self, key: str, value: ContextValue) -> None:
-        self._stack[-1][key] = value
-
-    def __getitem__(self, key: str) -> ContextValue:
-        # Walk down the stack from the top and return the first instance of `key` found
-        for d in reversed(self._stack):
-            if key in d:
-                return d[key]
-        raise KeyError(key)
-
-    def __enter__(self) -> Self:
-        self.push()
-        return self
-
-    def __exit__(self, exc_type: type[Exception], exc_value: Exception, tb: Any) -> None:
-        self.pop()
-
-    def push(self) -> None:
-        self._stack.append({})
-
-    def pop(self) -> None:
-        self._stack.pop()
-
-    def get_grouping_components_by_variant(
-        self, interface: Interface, *, event: Event, **kwargs: Any
-    ) -> ReturnedVariants:
-        """Invokes a delegate grouping strategy.  If no such delegate is
-        configured a fallback grouping component is returned.
-        """
-        return self._get_strategy_dict(interface, event=event, **kwargs)
-
-    @overload
-    def get_single_grouping_component(
-        self, interface: Frame, *, event: Event, **kwargs: Any
-    ) -> FrameGroupingComponent: ...
-
-    @overload
-    def get_single_grouping_component(
-        self, interface: SingleException, *, event: Event, **kwargs: Any
-    ) -> ExceptionGroupingComponent: ...
-
-    @overload
-    def get_single_grouping_component(
-        self, interface: Stacktrace, *, event: Event, **kwargs: Any
-    ) -> StacktraceGroupingComponent: ...
-
-    def get_single_grouping_component(
-        self, interface: Interface, *, event: Event, **kwargs: Any
-    ) -> FrameGroupingComponent | ExceptionGroupingComponent | StacktraceGroupingComponent:
-        """Invokes a delegate grouping strategy.  If no such delegate is
-        configured a fallback grouping component is returned.
-        """
-        rv = self._get_strategy_dict(interface, event=event, **kwargs)
-
-        assert len(rv) == 1
-        return rv[self["variant"]]
-
-    def _get_strategy_dict(
-        self, interface: Interface, *, event: Event, **kwargs: Any
-    ) -> ReturnedVariants:
-        path = interface.path
-        strategy = self.config.delegates.get(path)
-        if strategy is None:
-            raise RuntimeError(f"failed to dispatch interface {path} to strategy")
-
-        kwargs["context"] = self
-        kwargs["event"] = event
-        rv = strategy(interface, **kwargs)
-        assert isinstance(rv, dict)
-
-        return rv
-
-
-def lookup_strategy(strategy_id: str) -> "Strategy[Any]":
+def lookup_strategy(strategy_id: str) -> Strategy[Any]:
     """Looks up a strategy by id."""
     try:
         return STRATEGIES[strategy_id]
@@ -178,7 +94,7 @@ def lookup_strategy(strategy_id: str) -> "Strategy[Any]":
 
 
 class Strategy(Generic[ConcreteInterface]):
-    """Baseclass for all strategies."""
+    """Base class for all strategies."""
 
     def __init__(
         self,
@@ -200,15 +116,15 @@ class Strategy(Generic[ConcreteInterface]):
         return f"<{self.__class__.__name__} id={self.id!r}>"
 
     def _invoke(
-        self, func: Callable[..., ReturnedVariants], *args: Any, **kwargs: Any
-    ) -> ReturnedVariants:
+        self, func: Callable[..., ComponentsByVariant[Any]], *args: Any, **kwargs: Any
+    ) -> ComponentsByVariant[Any]:
         # We forcefully override strategy here. This lets a strategy
         # function always access its metadata and directly forward it to
         # subcomponents.
         kwargs["strategy"] = self
         return func(*args, **kwargs)
 
-    def __call__(self, *args: Any, **kwargs: Any) -> ReturnedVariants:
+    def __call__(self, *args: Any, **kwargs: Any) -> ComponentsByVariant[Any]:
         return self._invoke(self.func, *args, **kwargs)
 
     def variant_processor(self, func: VariantProcessor) -> VariantProcessor:
@@ -218,32 +134,19 @@ class Strategy(Generic[ConcreteInterface]):
         self.variant_processor_func = func
         return func
 
-    def get_grouping_component(
-        self, event: Event, context: GroupingContext, variant: str | None = None
-    ) -> None | BaseGroupingComponent[Any] | ReturnedVariants:
-        """Given a specific variant this calculates the grouping component."""
-        args = []
-        iface = event.interfaces.get(self.interface_name)
-        if iface is None:
-            return None
-        args.append(iface)
-        with context:
-            # If a variant is passed put it into the context
-            if variant is not None:
-                context["variant"] = variant
-            return self(event=event, context=context, *args)
-
-    def get_grouping_components(self, event: Event, context: GroupingContext) -> ReturnedVariants:
-        """This returns a dictionary of all components by variant that this
-        strategy can produce.
+    def get_grouping_components(
+        self, event: BaseEvent, context: GroupingContext
+    ) -> ComponentsByVariant[Any]:
         """
+        Return a dictionary, keyed by variant name, of components produced by this strategy.
+        """
+        interface = event.interfaces.get(self.interface_name)
 
-        # strategy can decide on its own which variants to produce and which contribute
-        components_by_variant = self.get_grouping_component(event, variant=None, context=context)
-        if components_by_variant is None:
+        if interface is None:
             return {}
 
-        assert isinstance(components_by_variant, dict)
+        with context:
+            components_by_variant = self(interface, event=event, context=context)
 
         final_components_by_variant = {}
         priority_contributing_variants_by_hash = {}
@@ -264,14 +167,14 @@ class Strategy(Generic[ConcreteInterface]):
             final_components_by_variant[variant_name] = component
 
         # Mark any non-priority duplicates of priority hashes as non-contributing
-        for variant_name in non_priority_contributing_variants:
-            component = final_components_by_variant[variant_name]
-            hash_value = component.get_hash()
-            duplicate_of = priority_contributing_variants_by_hash.get(hash_value)
-            if duplicate_of is not None:
-                component.update(
+        for non_priority_variant_name in non_priority_contributing_variants:
+            non_priority_component = final_components_by_variant[non_priority_variant_name]
+            hash_value = non_priority_component.get_hash()
+            matching_hash_variant_name = priority_contributing_variants_by_hash.get(hash_value)
+            if matching_hash_variant_name is not None:
+                non_priority_component.update(
                     contributes=False,
-                    hint="ignored because hash matches %s variant" % duplicate_of,
+                    hint="ignored because hash matches %s variant" % matching_hash_variant_name,
                 )
 
         if self.variant_processor_func is not None:
@@ -286,30 +189,37 @@ class Strategy(Generic[ConcreteInterface]):
 
 class StrategyConfiguration:
     id: str | None
-    base: type["StrategyConfiguration"] | None = None
-    config_class = None
+    base: type[StrategyConfiguration] | None = None
     strategies: dict[str, Strategy[Any]] = {}
     delegates: dict[str, Strategy[Any]] = {}
-    changelog: str | None = None
-    hidden = False
-    risk = RISK_LEVEL_LOW
-    initial_context: ContextDict = {}
-    enhancements_base: str | None = DEFAULT_GROUPING_ENHANCEMENTS_BASE
+    initial_context: dict[str, Any] = {}
+    enhancements_base: str | None = DEFAULT_ENHANCEMENTS_BASE
     fingerprinting_bases: Sequence[str] | None = DEFAULT_GROUPING_FINGERPRINTING_BASES
 
-    def __init__(self, enhancements: str | None = None, **extra: Any):
-        if enhancements is None:
-            enhancements_instance = Enhancements.from_config_string("")
+    def __init__(self, base64_enhancements: str | None = None):
+        if base64_enhancements is None:
+            enhancements_config = EnhancementsConfig.from_rules_text("", referrer="strategy_config")
         else:
-            enhancements_instance = Enhancements.loads(enhancements)
-        self.enhancements = enhancements_instance
+            # If the enhancements string has been loaded from an existing event, it may be from an
+            # obsolete enhancements version, in which case we just use the default enhancements for
+            # this grouping config
+            try:
+                enhancements_config = EnhancementsConfig.from_base64_string(
+                    base64_enhancements, referrer="strategy_config"
+                )
+            except InvalidEnhancerConfig:
+                enhancements_config = ENHANCEMENT_BASES[
+                    self.enhancements_base or DEFAULT_ENHANCEMENTS_BASE
+                ]
+
+        self.enhancements = enhancements_config
 
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__} {self.id!r}>"
 
     def iter_strategies(self) -> Iterator[Strategy[Any]]:
         """Iterates over all strategies by highest score to lowest."""
-        return iter(sorted(self.strategies.values(), key=lambda x: x.score and -x.score or 0))
+        return iter(sorted(self.strategies.values(), key=lambda x: -x.score if x.score else 0))
 
     @classmethod
     def as_dict(cls) -> dict[str, Any]:
@@ -317,30 +227,20 @@ class StrategyConfiguration:
             "id": cls.id,
             "base": cls.base.id if cls.base else None,
             "strategies": sorted(cls.strategies),
-            "changelog": cls.changelog,
             "delegates": sorted(x.id for x in cls.delegates.values()),
-            "hidden": cls.hidden,
-            "risk": cls.risk,
-            "latest": projectoptions.lookup_well_known_key("sentry:grouping_config").get_default(
-                epoch=projectoptions.LATEST_EPOCH
-            )
-            == cls.id,
         }
 
 
-def create_strategy_configuration(
-    id: str | None,
+def create_strategy_configuration_class(
+    id: str,
     strategies: Sequence[str] | None = None,
     delegates: Sequence[str] | None = None,
-    changelog: str | None = None,
-    hidden: bool = False,
     base: type[StrategyConfiguration] | None = None,
-    risk: Risk | None = None,
-    initial_context: ContextDict | None = None,
+    initial_context: dict[str, Any] | None = None,
     enhancements_base: str | None = None,
     fingerprinting_bases: Sequence[str] | None = None,
 ) -> type[StrategyConfiguration]:
-    """Declares a new strategy configuration.
+    """Declares a new strategy configuration class.
 
     Values can be inherited from a base configuration.  For strategies if there is
     a strategy of the same class it's replaced.  For delegates if there is a
@@ -363,11 +263,6 @@ def create_strategy_configuration(
         NewStrategyConfiguration.fingerprinting_bases = list(base.fingerprinting_bases)
     else:
         NewStrategyConfiguration.fingerprinting_bases = None
-
-    if risk is None:
-        risk = RISK_LEVEL_LOW
-    NewStrategyConfiguration.risk = risk
-    NewStrategyConfiguration.hidden = hidden
 
     by_class: dict[str, list[str]] = {}
     for strategy in NewStrategyConfiguration.strategies.values():
@@ -401,7 +296,6 @@ def create_strategy_configuration(
     if fingerprinting_bases:
         NewStrategyConfiguration.fingerprinting_bases = fingerprinting_bases
 
-    NewStrategyConfiguration.changelog = inspect.cleandoc(changelog or "")
     NewStrategyConfiguration.__name__ = "StrategyConfiguration(%s)" % id
     return NewStrategyConfiguration
 
@@ -429,18 +323,20 @@ def produces_variants(
         # discard app variant if system variant produces the same hash, or if
         # the function returned None when invoked with `context['variant'] ==
         # 'system'`. The actual logic for discarding is within
-        # `Component.get_grouping_component_variants`, so hashes are compared
+        # `Strategy.get_grouping_components`, so hashes are compared
         # at the outermost level of the tree.
         #
         # Return value is a dictionary of `{"!system": ..., "app": ...}`,
         # however function is still called with `"system"` as
-        # `context["variant"]`.
+        # `context["variant_name"]`.
         @produces_variants(["!system", "app"])
     """
 
-    def decorator(f: StrategyFunc[ConcreteInterface]) -> StrategyFunc[ConcreteInterface]:
-        def inner(*args: Any, **kwargs: Any) -> ReturnedVariants:
-            return call_with_variants(f, variants, *args, **kwargs)
+    def decorator(
+        strategy_func: StrategyFunc[ConcreteInterface],
+    ) -> StrategyFunc[ConcreteInterface]:
+        def inner(*args: Any, **kwargs: Any) -> ComponentsByVariant[Any]:
+            return call_with_variants(strategy_func, variants, *args, **kwargs)
 
         return inner
 
@@ -448,33 +344,108 @@ def produces_variants(
 
 
 def call_with_variants(
-    f: Callable[..., ReturnedVariants],
+    strategy_func: Callable[..., ComponentsByVariant[Any]],
     variants_to_produce: Sequence[str],
     *args: Any,
     **kwargs: Any,
-) -> ReturnedVariants:
+) -> ComponentsByVariant[Any]:
     context = kwargs["context"]
-    if context["variant"] is not None:
-        # For the case where the variant is already determined, we act as a
-        # delegate strategy.
-        #
-        # To ensure the function can deal with the particular value we assert
-        # the variant name is one of our own though.
-        assert (
-            context["variant"] in variants_to_produce
-            or "!" + context["variant"] in variants_to_produce
-        )
-        return f(*args, **kwargs)
+    incoming_variant_name = context.get("variant_name")
 
-    rv = {}
+    if incoming_variant_name is not None:
+        # For the case where the variant is already determined, we act as a delegate strategy. To
+        # ensure the function can deal with the given value, we assert the variant name is one
+        # of our own.
+        #
+        # Note that this branch is not currently used by any strategies.
+        assert (
+            incoming_variant_name in variants_to_produce
+            or "!" + incoming_variant_name in variants_to_produce
+        )
+        return strategy_func(*args, **kwargs)
+
+    components_by_variant = {}
 
     for variant_name in variants_to_produce:
         with context:
-            context["variant"] = variant_name.lstrip("!")
-            rv_variants = f(*args, **kwargs)
-            assert len(rv_variants) == 1
-            component = rv_variants[variant_name.lstrip("!")]
+            stripped_variant_name = variant_name.lstrip("!")
+            context["variant_name"] = stripped_variant_name
 
-        rv[variant_name] = component
+            components_by_stripped_variant = strategy_func(*args, **kwargs)
+            assert len(components_by_stripped_variant) == 1
 
-    return rv
+            component = components_by_stripped_variant[stripped_variant_name]
+
+        components_by_variant[variant_name] = component
+
+    return components_by_variant
+
+
+def _get_grouping_components_for_interface(
+    interface: Interface, event: BaseEvent, context: GroupingContext, **kwargs: Any
+) -> ComponentsByVariant[Any]:
+    """
+    Apply a delegate strategy to the given interface to get a dictionary of grouping components
+    keyed by variant name.
+    """
+    interface_id = interface.path
+    strategy = context.config.delegates.get(interface_id)
+
+    if strategy is None:
+        raise RuntimeError(f"No delegate strategy found for interface {interface_id}")
+
+    kwargs["context"] = context
+    kwargs["event"] = event
+
+    components_by_variant = strategy(interface, **kwargs)
+    assert isinstance(components_by_variant, dict)
+
+    return components_by_variant
+
+
+@overload
+def get_single_grouping_component(
+    interface: Frame, event: BaseEvent, context: GroupingContext, **kwargs: Any
+) -> FrameGroupingComponent: ...
+
+
+@overload
+def get_single_grouping_component(
+    interface: SingleException, event: BaseEvent, context: GroupingContext, **kwargs: Any
+) -> ExceptionGroupingComponent: ...
+
+
+@overload
+def get_single_grouping_component(
+    interface: Stacktrace, event: BaseEvent, context: GroupingContext, **kwargs: Any
+) -> StacktraceGroupingComponent: ...
+
+
+def get_single_grouping_component(
+    interface: Interface, event: BaseEvent, context: GroupingContext, **kwargs: Any
+) -> FrameGroupingComponent | ExceptionGroupingComponent | StacktraceGroupingComponent:
+    """
+    Invoke the delegate grouping strategy corresponding to the given interface, returning the
+    grouping component for the variant set on the context.
+    """
+    variant_name = context["variant_name"]
+    assert variant_name is not None
+
+    components_by_variant = _get_grouping_components_for_interface(
+        interface, event, context, **kwargs
+    )
+
+    assert len(components_by_variant) == 1
+    return components_by_variant[variant_name]
+
+
+def get_grouping_components_by_variant(
+    interface: Interface, event: BaseEvent, context: GroupingContext, **kwargs: Any
+) -> ComponentsByVariant[Any]:
+    """
+    Called by a strategy to invoke delegates on its child interfaces.
+
+    For example, the chained exception strategy calls this on the exceptions in the chain, and
+    the exception strategy calls this on each exception's stacktrace.
+    """
+    return _get_grouping_components_for_interface(interface, event, context, **kwargs)

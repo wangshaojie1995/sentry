@@ -1,12 +1,11 @@
+from __future__ import annotations
+
 import functools
 import logging
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from queue import Queue
-from random import random
-from threading import Thread
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import sentry_sdk
 from django.conf import settings
@@ -15,8 +14,8 @@ from rest_framework.request import Request
 from sentry.metrics.base import MetricsBackend, MutableTags, Tags
 from sentry.metrics.middleware import MiddlewareWrapper, add_global_tags, global_tags
 
-metrics_skip_all_internal = settings.SENTRY_METRICS_SKIP_ALL_INTERNAL
-metrics_skip_internal_prefixes = tuple(settings.SENTRY_METRICS_SKIP_INTERNAL_PREFIXES)
+if TYPE_CHECKING:
+    from sentry.models.organization import Organization
 
 __all__ = [
     "add_global_tags",
@@ -25,6 +24,8 @@ __all__ = [
     "timer",
     "timing",
     "gauge",
+    "distribution",
+    "set",
     "backend",
     "MutableTags",
     "ensure_crash_rate_in_bounds",
@@ -46,95 +47,18 @@ def get_default_backend() -> MetricsBackend:
 backend = get_default_backend()
 
 
-def _get_key(key: str) -> str:
-    prefix = settings.SENTRY_METRICS_PREFIX
-    if prefix:
-        return f"{prefix}{key}"
-    return key
-
-
-def _should_sample(sample_rate: float) -> bool:
-    return sample_rate >= 1 or random() >= 1 - sample_rate
-
-
-def _sampled_value(value: int, sample_rate: float) -> int:
-    if sample_rate < 1:
-        value = int(value * (1.0 / sample_rate))
-    return value
-
-
-class InternalMetrics:
-    def __init__(self) -> None:
-        self._started = False
-
-    def _start(self) -> None:
-        q: Queue[tuple[str, str | None, Tags | None, int, float]]
-        self.q = q = Queue()
-
-        def worker() -> None:
-            from sentry import tsdb
-            from sentry.tsdb.base import TSDBModel
-
-            while True:
-                key, instance, tags, amount, sample_rate = q.get()
-                amount = _sampled_value(amount, sample_rate)
-                if instance:
-                    full_key = f"{key}.{instance}"
-                else:
-                    full_key = key
-                try:
-                    tsdb.backend.incr(TSDBModel.internal, full_key, count=amount)
-                except Exception:
-                    logger = logging.getLogger("sentry.errors")
-                    logger.exception("Unable to incr internal metric")
-                finally:
-                    q.task_done()
-
-        t = Thread(target=worker, daemon=True)
-        t.start()
-
-        self._started = True
-
-    def incr(
-        self,
-        key: str,
-        instance: str | None = None,
-        tags: Tags | None = None,
-        amount: int = 1,
-        sample_rate: float = settings.SENTRY_METRICS_SAMPLE_RATE,
-    ) -> None:
-        if not self._started:
-            self._start()
-        self.q.put((key, instance, tags, amount, sample_rate))
-
-
-internal = InternalMetrics()
-
-
 def incr(
     key: str,
     amount: int = 1,
     instance: str | None = None,
     tags: Tags | None = None,
-    skip_internal: bool = True,
+    skip_internal: bool = True,  # Ignored; kept for existing callers in sentry and getsentry.
     sample_rate: float = settings.SENTRY_METRICS_SAMPLE_RATE,
     unit: str | None = None,
     stacklevel: int = 0,
 ) -> None:
-    should_send_internal = (
-        not metrics_skip_all_internal
-        and not skip_internal
-        and _should_sample(sample_rate)
-        and not key.startswith(metrics_skip_internal_prefixes)
-    )
-
-    if should_send_internal:
-        internal.incr(key, instance, tags, amount, sample_rate)
-
     try:
         backend.incr(key, instance, tags, amount, sample_rate, unit, stacklevel + 1)
-        if should_send_internal:
-            backend.incr("internal_metrics.incr", key, None, 1, sample_rate)
     except Exception:
         logger = logging.getLogger("sentry.errors")
         logger.exception("Unable to record backend metric")
@@ -182,6 +106,21 @@ def distribution(
 ) -> None:
     try:
         backend.distribution(key, value, instance, tags, sample_rate, unit, stacklevel + 1)
+    except Exception:
+        logger = logging.getLogger("sentry.errors")
+        logger.exception("Unable to record backend metric")
+
+
+def set(
+    key: str,
+    value: str | int,
+    instance: str | None = None,
+    tags: Tags | None = None,
+    sample_rate: float = settings.SENTRY_METRICS_SAMPLE_RATE,
+    stacklevel: int = 0,
+) -> None:
+    try:
+        backend.set(key, value, instance, tags, sample_rate, stacklevel + 1)
     except Exception:
         logger = logging.getLogger("sentry.errors")
         logger.exception("Unable to record backend metric")
@@ -264,11 +203,11 @@ def event(
 def ensure_crash_rate_in_bounds(
     data: Any,
     request: Request,
-    organization,
+    organization: Organization,
     CRASH_RATE_METRIC_KEY: str,
     lower_bound: float = 0.0,
     upper_bound: float = 1.0,
-):
+) -> None:
     """
     Ensures that crash rate metric will always have value in expected bounds, and
     that invalid value is never returned to the customer by replacing all the invalid values with

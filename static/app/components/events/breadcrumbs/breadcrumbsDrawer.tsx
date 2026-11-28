@@ -1,29 +1,24 @@
-import {useMemo, useState} from 'react';
-import {useTheme} from '@emotion/react';
+import {Fragment, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconClock} from '@sentry/icons/clock';
+import {IconFilter} from '@sentry/icons/filter';
+import {IconSearch} from '@sentry/icons/search';
+import {IconSort} from '@sentry/icons/sort';
+import {IconTimer} from '@sentry/icons/timer';
 
-import ProjectAvatar from 'sentry/components/avatar/projectAvatar';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import BreadcrumbsTimeline from 'sentry/components/events/breadcrumbs/breadcrumbsTimeline';
+import {Button} from '@sentry/scraps/button';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {DrawerHeader} from '@sentry/scraps/drawer';
+import {InputGroup} from '@sentry/scraps/input';
+import {Container} from '@sentry/scraps/layout';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
 import {
-  BREADCRUMB_TIME_DISPLAY_LOCALSTORAGE_KEY,
-  BREADCRUMB_TIME_DISPLAY_OPTIONS,
-  BreadcrumbTimeDisplay,
-  type EnhancedCrumb,
-  useBreadcrumbFilters,
-} from 'sentry/components/events/breadcrumbs/utils';
-import {
-  CrumbContainer,
+  DrawerBreadcrumbs,
   EventDrawerBody,
   EventDrawerContainer,
-  EventDrawerHeader,
   EventNavigator,
-  Header,
-  NavigationCrumbs,
   SearchInput,
-  ShortId,
 } from 'sentry/components/events/eventDrawer';
 import {
   applyBreadcrumbSearch,
@@ -31,18 +26,23 @@ import {
   BREADCRUMB_SORT_OPTIONS,
   BreadcrumbSort,
 } from 'sentry/components/events/interfaces/breadcrumbs';
-import useFocusControl from 'sentry/components/events/useFocusControl';
-import {InputGroup} from 'sentry/components/inputGroup';
-import {IconClock, IconFilter, IconSearch, IconSort, IconTimer} from 'sentry/icons';
+import {useFocusControl} from 'sentry/components/events/useFocusControl';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Event} from 'sentry/types/event';
-import type {Group} from 'sentry/types/group';
-import type {Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {getShortEventId} from 'sentry/utils/events';
 import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {BreadcrumbsTimeline} from './breadcrumbsTimeline';
+import {CopyBreadcrumbsDropdown} from './copyBreadcrumbs';
+import {
+  BREADCRUMB_TIME_DISPLAY_LOCALSTORAGE_KEY,
+  BREADCRUMB_TIME_DISPLAY_OPTIONS,
+  BreadcrumbTimeDisplay,
+  useBreadcrumbFilters,
+  type EnhancedCrumb,
+} from './utils';
 
 export const enum BreadcrumbControlOptions {
   SEARCH = 'search',
@@ -53,31 +53,26 @@ export const enum BreadcrumbControlOptions {
 interface BreadcrumbsDrawerProps {
   breadcrumbs: EnhancedCrumb[];
   event: Event;
-  group: Group;
-  project: Project;
   focusControl?: BreadcrumbControlOptions;
 }
 
 export function BreadcrumbsDrawer({
   breadcrumbs,
   event,
-  project,
-  group,
   focusControl: initialFocusControl,
 }: BreadcrumbsDrawerProps) {
   const organization = useOrganization();
-  const theme = useTheme();
   const [container, setContainer] = useState<HTMLElement | null>(null);
 
   const [search, setSearch] = useState('');
   const [filters, setFilters] = useState<string[]>([]);
-  const [sort, setSort] = useLocalStorageState<BreadcrumbSort>(
+  const [sort, setSort] = useLocalStorageState(
     BREADCRUMB_SORT_LOCALSTORAGE_KEY,
     BreadcrumbSort.NEWEST
   );
   const {getFocusProps} = useFocusControl(initialFocusControl);
 
-  const [timeDisplay, setTimeDisplay] = useLocalStorageState<BreadcrumbTimeDisplay>(
+  const [timeDisplay, setTimeDisplay] = useLocalStorageState(
     BREADCRUMB_TIME_DISPLAY_LOCALSTORAGE_KEY,
     BreadcrumbTimeDisplay.ABSOLUTE
   );
@@ -85,7 +80,7 @@ export function BreadcrumbsDrawer({
 
   const displayCrumbs = useMemo(() => {
     const sortedCrumbs =
-      sort === BreadcrumbSort.OLDEST ? breadcrumbs : [...breadcrumbs].reverse();
+      sort === BreadcrumbSort.OLDEST ? breadcrumbs : breadcrumbs.toReversed();
     const filteredCrumbs = applyFilters(sortedCrumbs, filters);
     const searchedCrumbs = applyBreadcrumbSearch(filteredCrumbs, search);
     return searchedCrumbs;
@@ -99,28 +94,36 @@ export function BreadcrumbsDrawer({
     [displayCrumbs, timeDisplay]
   );
 
+  const searchInput = (
+    <InputGroup>
+      <SearchInput
+        size="sm"
+        value={search}
+        onChange={e => {
+          setSearch(e.target.value);
+          trackAnalytics('breadcrumbs.drawer.action', {
+            control: BreadcrumbControlOptions.SEARCH,
+            organization,
+          });
+        }}
+        aria-label={t('Search All Breadcrumbs')}
+        placeholder={t('Filter breadcrumbs')}
+        {...getFocusProps(BreadcrumbControlOptions.SEARCH)}
+      />
+      <InputGroup.TrailingItems disablePointerEvents>
+        <IconSearch size="xs" />
+      </InputGroup.TrailingItems>
+    </InputGroup>
+  );
+
   const actions = (
-    <ButtonBar gap={1}>
-      <InputGroup>
-        <SearchInput
-          size="xs"
-          value={search}
-          onChange={e => {
-            setSearch(e.target.value);
-            trackAnalytics('breadcrumbs.drawer.action', {
-              control: BreadcrumbControlOptions.SEARCH,
-              organization,
-            });
-          }}
-          aria-label={t('Search All Breadcrumbs')}
-          {...getFocusProps(BreadcrumbControlOptions.SEARCH)}
-        />
-        <InputGroup.TrailingItems disablePointerEvents>
-          <IconSearch size="xs" />
-        </InputGroup.TrailingItems>
-      </InputGroup>
+    <Fragment>
       <CompactSelect
-        size="xs"
+        size="sm"
+        multiple
+        clearable
+        menuTitle={t('Filter by')}
+        value={filters}
         onChange={options => {
           const newFilters = options.map(({value}) => value);
           setFilters(newFilters);
@@ -129,31 +132,30 @@ export function BreadcrumbsDrawer({
             organization,
           });
         }}
-        multiple
         options={filterOptions}
         maxMenuHeight={400}
         trigger={props => (
-          <VisibleFocusButton
-            size="xs"
-            borderless
-            style={{background: filters.length > 0 ? theme.purple100 : 'transparent'}}
+          <OverlayTrigger.Button
+            variant="transparent"
+            showChevron={false}
             icon={<IconFilter />}
             aria-label={t('Filter All Breadcrumbs')}
+            title={t('Filter')}
             {...props}
             {...getFocusProps(BreadcrumbControlOptions.FILTER)}
           >
-            {filters.length > 0 ? filters.length : null}
-          </VisibleFocusButton>
+            {filters.length > 0 ? filters.length : ''}
+          </OverlayTrigger.Button>
         )}
       />
       <CompactSelect
-        size="xs"
+        size="sm"
         trigger={props => (
-          <VisibleFocusButton
-            size="xs"
-            borderless
+          <OverlayTrigger.IconButton
+            variant="transparent"
             icon={<IconSort />}
             aria-label={t('Sort All Breadcrumbs')}
+            title={t('Sort')}
             {...props}
             {...getFocusProps(BreadcrumbControlOptions.SORT)}
           />
@@ -170,19 +172,19 @@ export function BreadcrumbsDrawer({
         options={BREADCRUMB_SORT_OPTIONS}
       />
       <CompactSelect
-        size="xs"
+        size="sm"
         trigger={props => (
-          <Button
-            size="xs"
-            borderless
+          <OverlayTrigger.IconButton
+            variant="transparent"
             icon={
               timeDisplay === BreadcrumbTimeDisplay.ABSOLUTE ? (
-                <IconClock size="xs" />
+                <IconClock size="sm" />
               ) : (
-                <IconTimer size="xs" />
+                <IconTimer size="sm" />
               )
             }
             aria-label={t('Change Time Format for All Breadcrumbs')}
+            title={t('Time Format')}
             {...props}
           />
         )}
@@ -197,38 +199,28 @@ export function BreadcrumbsDrawer({
         value={timeDisplay}
         options={Object.values(BREADCRUMB_TIME_DISPLAY_OPTIONS)}
       />
-    </ButtonBar>
+      <CopyBreadcrumbsDropdown breadcrumbs={displayCrumbs} size="sm" />
+    </Fragment>
   );
 
   return (
     <EventDrawerContainer>
-      <EventDrawerHeader>
-        <NavigationCrumbs
-          crumbs={[
-            {
-              label: (
-                <CrumbContainer>
-                  <ProjectAvatar project={project} />
-                  <ShortId>{group.shortId}</ShortId>
-                </CrumbContainer>
-              ),
-            },
-            {label: getShortEventId(event.id)},
-            {label: t('Breadcrumbs')},
-          ]}
+      <DrawerHeader>
+        <DrawerBreadcrumbs
+          current={{
+            label: t('Breadcrumbs'),
+            labelTooltip: t('Event ID: %s', getShortEventId(event.id)),
+          }}
         />
-      </EventDrawerHeader>
-      <EventNavigator>
-        <Header>{t('Breadcrumbs')}</Header>
-        {actions}
-      </EventNavigator>
+      </DrawerHeader>
+      <EventNavigator leadingItems={searchInput} trailingItems={actions} />
       <EventDrawerBody ref={setContainer}>
-        <TimelineContainer>
+        <Container column="span 2">
           {displayCrumbs.length === 0 ? (
             <EmptyMessage>
               {t('No breadcrumbs found.')}
               <Button
-                priority="link"
+                variant="link"
                 onClick={() => {
                   setFilters([]);
                   setSearch('');
@@ -248,26 +240,17 @@ export function BreadcrumbsDrawer({
               containerElement={container}
             />
           )}
-        </TimelineContainer>
+        </Container>
       </EventDrawerBody>
     </EventDrawerContainer>
   );
 }
-
-const VisibleFocusButton = styled(Button)`
-  box-shadow: ${p => (p.autoFocus ? p.theme.button.default.focusBorder : 'transparent')} 0
-    0 0 1px;
-`;
-
-const TimelineContainer = styled('div')`
-  grid-column: span 2;
-`;
 
 const EmptyMessage = styled('div')`
   display: flex;
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  color: ${p => p.theme.subText};
-  padding: ${space(3)} ${space(1)};
+  color: ${p => p.theme.tokens.content.secondary};
+  padding: ${p => p.theme.space['2xl']} ${p => p.theme.space.md};
 `;

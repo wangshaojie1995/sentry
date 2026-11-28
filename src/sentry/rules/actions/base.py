@@ -2,18 +2,19 @@ from __future__ import annotations
 
 import abc
 import logging
-from collections.abc import Generator
+from collections.abc import Generator, MutableMapping
 from typing import Any
 
-from sentry.eventstore.models import GroupEvent
-from sentry.models.rule import Rule
-from sentry.models.rulefirehistory import RuleFireHistory
+from sentry.notifications.types import NotificationActionContext
 from sentry.rules.base import CallbackFuture, RuleBase
+from sentry.services.eventstore.models import GroupEvent
 
 logger = logging.getLogger("sentry.rules")
 
 
-def instantiate_action(rule: Rule, action, rule_fire_history: RuleFireHistory | None = None):
+def instantiate_action(
+    context: NotificationActionContext, action: MutableMapping[str, Any]
+) -> EventAction | None:
     from sentry.rules import rules
 
     action_id = action["id"]
@@ -22,9 +23,7 @@ def instantiate_action(rule: Rule, action, rule_fire_history: RuleFireHistory | 
         logger.warning("Unregistered action %r", action["id"])
         return None
 
-    action_inst = action_cls(
-        rule.project, data=action, rule=rule, rule_fire_history=rule_fire_history
-    )
+    action_inst = action_cls(context.project, data=action, context=context)
     if not isinstance(action_inst, EventAction):
         logger.warning("Unregistered action %r", action["id"])
         return None
@@ -56,9 +55,3 @@ class EventAction(RuleBase, abc.ABC):
         >>>     for future in futures:
         >>>         print(future)
         """
-
-    def send_confirmation_notification(self, rule: Rule, new: bool, changed: dict[str, Any]):
-        """
-        Send a notification confirming that a rule was created or edited
-        """
-        pass

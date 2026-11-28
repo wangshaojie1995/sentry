@@ -1,19 +1,34 @@
-from collections.abc import Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any, Optional
+from __future__ import annotations
+
+import re
+from abc import ABC
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, NoReturn
+from urllib.parse import ParseResult
 
 from django.urls import reverse
 from django.utils.translation import gettext as _
 from mistune import markdown
-from rest_framework.response import Response
 
+from sentry import options
+from sentry.auth.principal import RequestPrincipal
 from sentry.constants import ObjectStatus
 from sentry.integrations.mixins import ResolveSyncAction
-from sentry.integrations.mixins.issues import IssueSyncIntegration
+from sentry.integrations.mixins.issues import IntegrationSyncTargetNotFound, IssueSyncIntegration
 from sentry.integrations.services.integration import integration_service
 from sentry.integrations.source_code_management.issues import SourceCodeIssueIntegration
+from sentry.integrations.types import IntegrationIssueConfigField, IntegrationProviderSlug
+from sentry.integrations.utils.issue_url import get_url_origin, parse_issue_url
 from sentry.models.activity import Activity
-from sentry.shared_integrations.exceptions import ApiError, ApiUnauthorized, IntegrationError
+from sentry.shared_integrations.exceptions import (
+    ApiError,
+    ApiUnauthorized,
+    IntegrationConfigurationError,
+    IntegrationError,
+    IntegrationFormError,
+)
 from sentry.silo.base import all_silo_function
+from sentry.users.models.identity import Identity
 from sentry.users.services.user import RpcUser
 from sentry.users.services.user.service import user_service
 
@@ -21,14 +36,30 @@ if TYPE_CHECKING:
     from sentry.integrations.models.external_issue import ExternalIssue
     from sentry.models.group import Group
 
+# Specific substring to identify Azure Entra ID "identity deleted" errors
+# Example: According to Microsoft Entra, your Identity xxx is currently Deleted within the following Microsoft Entra tenant: xxx Please contact your Microsoft Entra administrator to resolve this.
+VSTS_IDENTITY_DELETED_ERROR_SUBSTRING = [
+    "is currently Deleted within the following Microsoft Entra tenant"
+]
 
-class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
+VSTS_ISSUE_TITLE_MAX_LENGTH = 128
+
+# Represents error codes caused by misconfiguration when creating a ticket
+# Example: Error Communicating with Azure DevOps (HTTP 400): TF401320: Rule Error for field xxx. Error code: Required, HasValues, LimitedToValues, AllowsOldValue, InvalidEmpty.
+VSTS_INTEGRATION_FORM_ERROR_CODES_SUBSTRINGS = ["TF401320"]
+
+
+class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration, ABC):
     description = "Integrate Azure DevOps work items by linking a project."
-    slug = "vsts"
+    slug = IntegrationProviderSlug.AZURE_DEVOPS.value
     conf_key = slug
 
     issue_fields = frozenset(["id", "title", "url"])
     done_categories = frozenset(["Resolved", "Completed", "Closed"])
+
+    @property
+    def instance(self) -> str:
+        raise NotImplementedError
 
     def get_persisted_default_config_fields(self) -> Sequence[str]:
         return ["project", "work_item_type"]
@@ -38,8 +69,26 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
         project = self.get_client().get_project(default_repo)
         return (project["id"], project["name"])
 
+    def raise_error(self, exc: Exception, identity: Identity | None = None) -> NoReturn:
+        # Reraise Azure Specific Errors correctly
+        if isinstance(exc, ApiError) and any(
+            substring in str(exc) for substring in VSTS_IDENTITY_DELETED_ERROR_SUBSTRING
+        ):
+            raise ApiUnauthorized(text=str(exc))
+        elif isinstance(exc, ApiError) and any(
+            substring in str(exc) for substring in VSTS_INTEGRATION_FORM_ERROR_CODES_SUBSTRINGS
+        ):
+            # Parse the field name from the error message
+            # Example: TF401320: Rule Error for field Empowered Team. Error code: Required, HasValues, LimitedToValues, AllowsOldValue, InvalidEmpty.
+            try:
+                field_name = str(exc).split("Error for field ")[1].split(".")[0]
+                raise IntegrationFormError(field_errors={field_name: f"{field_name} is required."})
+            except IndexError:
+                raise IntegrationFormError()
+        raise super().raise_error(exc, identity)
+
     def get_project_choices(
-        self, group: Optional["Group"] = None, **kwargs: Any
+        self, group: Group | None = None, **kwargs: Any
     ) -> tuple[str | None, Sequence[tuple[str, str]]]:
         client = self.get_client()
         try:
@@ -79,7 +128,7 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
         return default_project, project_choices
 
     def get_work_item_choices(
-        self, project: str, group: Optional["Group"] = None
+        self, project: str, group: Group | None = None
     ) -> tuple[str | None, Sequence[tuple[str, str]]]:
         client = self.get_client()
         try:
@@ -111,8 +160,8 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
 
     @all_silo_function
     def get_create_issue_config(
-        self, group: Optional["Group"], user: RpcUser | None, **kwargs: Any
-    ) -> Sequence[Mapping[str, Any]]:
+        self, group: Group | None, user: RequestPrincipal, **kwargs: object
+    ) -> list[IntegrationIssueConfigField]:
         kwargs["link_referrer"] = "vsts_integration"
         fields = []
         if group:
@@ -151,8 +200,10 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
             *fields,
         ]
 
-    def get_link_issue_config(self, group: "Group", **kwargs: Any) -> Sequence[Mapping[str, str]]:
-        fields: Sequence[MutableMapping[str, str]] = super().get_link_issue_config(group, **kwargs)
+    def get_link_issue_config(
+        self, group: Group, **kwargs: Any
+    ) -> list[IntegrationIssueConfigField]:
+        fields = super().get_link_issue_config(group, **kwargs)
         org = group.organization
         autocomplete_url = reverse("sentry-extensions-vsts-search", args=[org.slug, self.model.id])
         for field in fields:
@@ -170,13 +221,16 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
         """
         project_id = data.get("project")
         if project_id is None:
-            raise ValueError("Azure DevOps expects project")
+            raise IntegrationFormError({"project": "Project is required."})
 
         client = self.get_client()
 
         title = data["title"]
         description = data["description"]
         item_type = data["work_item_type"]
+
+        if len(title) > VSTS_ISSUE_TITLE_MAX_LENGTH:
+            title = title[: VSTS_ISSUE_TITLE_MAX_LENGTH - 3] + "..."
 
         try:
             created_item = client.create_work_item(
@@ -198,7 +252,38 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
             "metadata": {"display_name": "{}#{}".format(project_name, created_item["id"])},
         }
 
-    def get_issue(self, issue_id: int, **kwargs: Any) -> Mapping[str, Any]:
+    def get_issue_link_data(self, url: str) -> dict[str, str]:
+        parsed = parse_issue_url(url)
+        base = parse_issue_url(self.instance)
+
+        def account_and_path(parsed_url: ParseResult) -> tuple[str | None, str]:
+            if parsed_url.hostname == "dev.azure.com":
+                account, _, path = parsed_url.path.lstrip("/").partition("/")
+                return account.casefold(), f"/{path}"
+            if parsed_url.hostname and parsed_url.hostname.endswith(".visualstudio.com"):
+                return parsed_url.hostname.removesuffix(".visualstudio.com"), parsed_url.path
+            return None, parsed_url.path
+
+        account, path = account_and_path(parsed)
+        installed_account, _ = account_and_path(base)
+        match = re.fullmatch(r"/(?:[^/]+/)?_workitems/edit/(\d+)", path)
+        origin = get_url_origin(parsed)
+        base_origin = get_url_origin(base)
+        if (
+            not account
+            or account != installed_account
+            or origin is None
+            or base_origin is None
+            or origin[0] != base_origin[0]
+            or origin[2] != base_origin[2]
+            or not match
+        ):
+            raise IntegrationFormError(
+                {"externalIssue": "Issue URL does not belong to this installation"}
+            )
+        return {"externalIssue": match[1]}
+
+    def get_issue(self, issue_id: str | int, **kwargs: Any) -> Mapping[str, Any]:
         client = self.get_client()
         work_item = client.get_work_item(issue_id)
         return {
@@ -214,7 +299,7 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
 
     def sync_assignee_outbound(
         self,
-        external_issue: "ExternalIssue",
+        external_issue: ExternalIssue,
         user: RpcUser | None,
         assign: bool = True,
         **kwargs: Any,
@@ -247,11 +332,11 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
                         "issue_key": external_issue.key,
                     },
                 )
-                return
+                raise IntegrationSyncTargetNotFound("No matching VSTS user found.")
 
         try:
             client.update_work_item(external_issue.key, assigned_to=assignee)
-        except (ApiUnauthorized, ApiError):
+        except (ApiUnauthorized, ApiError) as e:
             self.logger.info(
                 "vsts.failed-to-assign",
                 extra={
@@ -260,12 +345,23 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
                     "issue_key": external_issue.key,
                 },
             )
+            if isinstance(e, ApiUnauthorized):
+                raise IntegrationConfigurationError(
+                    "Insufficient permissions to assign user to the VSTS issue."
+                ) from e
+            raise IntegrationError("There was an error assigning the issue.") from e
+        except Exception as e:
+            self.raise_error(e)
 
     def sync_status_outbound(
-        self, external_issue: "ExternalIssue", is_resolved: bool, project_id: int, **kwargs: Any
+        self, external_issue: ExternalIssue, is_resolved: bool, project_id: int
     ) -> None:
         client = self.get_client()
-        work_item = client.get_work_item(external_issue.key)
+        try:
+            work_item = client.get_work_item(external_issue.key)
+        except Exception as e:
+            self.raise_error(e)
+
         # For some reason, vsts doesn't include the project id
         # in the work item response.
         # TODO(jess): figure out if there's a better way to do this
@@ -303,7 +399,7 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
 
         try:
             client.update_work_item(external_issue.key, state=status)
-        except (ApiUnauthorized, ApiError) as error:
+        except ApiUnauthorized as error:
             self.logger.info(
                 "vsts.failed-to-change-status",
                 extra={
@@ -313,14 +409,17 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
                     "exception": error,
                 },
             )
+            raise
+        except Exception as e:
+            self.raise_error(e)
 
     def get_resolve_sync_action(self, data: Mapping[str, Any]) -> ResolveSyncAction:
         done_states = self._get_done_statuses(data["project"])
         return ResolveSyncAction.from_resolve_unresolve(
             should_resolve=(
-                not data["old_state"] in done_states and data["new_state"] in done_states
+                data["old_state"] not in done_states and data["new_state"] in done_states
             ),
-            should_unresolve=(not data["new_state"] in done_states or data["old_state"] is None),
+            should_unresolve=(data["new_state"] not in done_states or data["old_state"] is None),
         )
 
     def _get_done_statuses(self, project: str) -> set[str]:
@@ -328,17 +427,22 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
         try:
             all_states = client.get_work_item_states(project)["value"]
         except ApiError as err:
+            # An empty set is indistinguishable from a project where nothing is done, so
+            # `get_resolve_sync_action` would unresolve on every transition and the inbound
+            # sync would then advance the issue's watermark past the resolve it just lost.
+            # Raising leaves both the status and the watermark alone, as jira already does.
             self.logger.info(
                 "vsts.get-done-states.failed",
                 extra={"integration_id": self.model.id, "exception": err},
             )
-            return set()
+            raise
         return {state["name"] for state in all_states if state["category"] in self.done_categories}
 
-    def get_issue_display_name(self, external_issue: "ExternalIssue") -> str:
-        return (external_issue.metadata or {}).get("display_name", "")
+    def get_issue_display_name(self, external_issue: ExternalIssue) -> str:
+        display_name = (external_issue.metadata or {}).get("display_name", "")
+        return display_name
 
-    def create_comment(self, issue_id: int, user_id: int, group_note: Activity) -> Response:
+    def create_comment(self, issue_id: str, user_id: int, group_note: Activity) -> dict[str, Any]:
         comment = group_note.data["text"]
         quoted_comment = self.create_comment_attribution(user_id, comment)
         return self.get_client().update_work_item(issue_id, comment=quoted_comment)
@@ -347,19 +451,23 @@ class VstsIssuesSpec(IssueSyncIntegration, SourceCodeIssueIntegration):
         # VSTS uses markdown or xml
         # https://docs.microsoft.com/en-us/microsoftteams/platform/concepts/bots/bots-text-formats
         user = user_service.get_user(user_id=user_id)
+        if user is None:
+            return comment_text
         attribution = f"{user.name} wrote:\n\n"
         quoted_comment = f"{attribution}<blockquote>{comment_text}</blockquote>"
         return quoted_comment
 
-    def update_comment(self, issue_id: int, user_id: int, group_note: str) -> None:
+    def update_comment(self, issue_id: str, user_id: int, group_note: Activity) -> None:
         # Azure does not support updating comments.
         pass
 
-    def search_issues(self, query: str | None, **kwargs) -> dict[str, Any]:
+    def search_issues(self, query: str | None, **kwargs: object) -> dict[str, Any]:
         client = self.get_client()
 
         integration = integration_service.get_integration(
-            integration_id=self.org_integration.integration_id, status=ObjectStatus.ACTIVE
+            integration_id=self.org_integration.integration_id,
+            status=ObjectStatus.ACTIVE,
+            using_replica=options.get("integration_service.get_integration.using_replica"),
         )
         if not integration:
             raise IntegrationError("Azure DevOps integration not found")

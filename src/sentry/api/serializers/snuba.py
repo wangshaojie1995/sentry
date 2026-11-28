@@ -1,17 +1,70 @@
+from __future__ import annotations
+
 import itertools
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict, cast
+
+if TYPE_CHECKING:
+    from sentry.auth.principal import RequestPrincipal
+    from sentry.models.organization import Organization
+    from sentry.utils.snuba import SnubaTSResult
 
 
-def value_from_row(row, tagkey):
+class StatsTimeSeriesResult(TypedDict):
+    """Permissive, byte-faithful shape of a single serialized timeseries as
+    emitted by ``SnubaTSResultSerializer.serialize()`` and
+    ``OrganizationEventsEndpointBase.get_event_stats_data()``.
+
+    Only ``data`` is always present; every other key appears conditionally
+    (axis/top-N/comparison/on-demand/metrics paths), so all are ``NotRequired``.
+    Inner structures (``data`` buckets, ``meta``) are heterogeneous and left
+    loose on purpose — documenting every variant is out of scope. This describes
+    the existing payload; it does not constrain or change it.
+    """
+
+    data: list[Any]
+    meta: NotRequired[dict[str, Any]]
+    order: NotRequired[float]
+    isMetricsData: NotRequired[bool]
+    isMetricsExtractedData: NotRequired[bool]
+    confidence: NotRequired[list[Any]]
+    totals: NotRequired[dict[str, Any]]
+    comparisonCount: NotRequired[float]
+    start: NotRequired[int]
+    end: NotRequired[int]
+
+
+class TimeSeriesLookup(Protocol):
+    columns: Sequence[str]
+    name: str
+
+    def serializer(
+        self,
+        organization: Organization | None,
+        item_list: list[tuple[object, ...]],
+        user: RequestPrincipal | None,
+    ) -> Mapping[tuple[object, ...], object]: ...
+
+
+def value_from_row(row: Mapping[str, object], tagkey: Sequence[str]) -> tuple[object, ...]:
     return tuple(row[k] for k in tagkey)
 
 
-def zerofill(data, start, end, rollup, allow_partial_buckets=False, fill_default=None):
+def zerofill(
+    data: Sequence[tuple[float, object]],
+    start: datetime,
+    end: datetime,
+    rollup: int,
+    allow_partial_buckets: bool = False,
+    fill_default: object = None,
+) -> list[tuple[float, object]]:
     if fill_default is None:
         fill_default = []
     rv = []
-    end = int(end.timestamp())
+    end_seconds = int(end.timestamp())
     rollup_start = (int(start.timestamp()) // rollup) * rollup
-    rollup_end = (end // rollup) * rollup
+    rollup_end = (end_seconds // rollup) * rollup
 
     # Fudge the end value when we're only getting a single window.
     # This ensure that we get both values for a single large window that
@@ -36,13 +89,13 @@ def zerofill(data, start, end, rollup, allow_partial_buckets=False, fill_default
     # Add any remaining rows that are not aligned to the rollup and are lower than the
     # end date.
     if i < len(data):
-        end_timestamp = end if allow_partial_buckets else rollup_end
+        end_timestamp = end_seconds if allow_partial_buckets else rollup_end
         rv.extend(row for row in data[i:] if row[0] < end_timestamp)
 
     return rv
 
 
-def calculate_time_frame(start, end, rollup):
+def calculate_time_frame(start: datetime, end: datetime, rollup: int) -> dict[str, int]:
     rollup_start = (int(start.timestamp()) // rollup) * rollup
     rollup_end = (int(end.timestamp()) // rollup) * rollup
     if rollup_end - rollup_start == rollup:
@@ -50,41 +103,50 @@ def calculate_time_frame(start, end, rollup):
     return {"start": rollup_start, "end": rollup_end}
 
 
-class BaseSnubaSerializer:
-    def __init__(self, organization, lookup, user):
+class SnubaTSResultSerializer:
+    """
+    Serializer for time-series Snuba data.
+    """
+
+    def __init__(
+        self,
+        organization: Organization | None,
+        lookup: TimeSeriesLookup | None,
+        user: RequestPrincipal | None,
+    ) -> None:
         self.organization = organization
         self.lookup = lookup
         self.user = user
 
-    def get_attrs(self, item_list):
+    def get_attrs(
+        self, item_list: list[tuple[object, ...]]
+    ) -> Mapping[tuple[object, ...], object] | list[tuple[object, ...]]:
         if self.lookup is None:
             return item_list
 
         return self.lookup.serializer(self.organization, item_list, self.user)
 
-
-class SnubaTSResultSerializer(BaseSnubaSerializer):
-    """
-    Serializer for time-series Snuba data.
-    """
-
     def serialize(
         self,
-        result,
-        column="count",
-        order=None,
-        allow_partial_buckets=False,
-        zerofill_results=True,
-        extra_columns=None,
-    ):
+        result: SnubaTSResult,
+        column: str = "count",
+        order: int | None = None,
+        allow_partial_buckets: bool = False,
+        zerofill_results: bool = True,
+        extra_columns: Sequence[str] | None = None,
+        confidence_column: str = "count",
+    ) -> dict[str, Any]:
         data = [
             (key, list(group))
             for key, group in itertools.groupby(result.data["data"], key=lambda r: r["time"])
         ]
-        attrs = {}
+        attrs: Mapping[tuple[object, ...], object] = {}
         if self.lookup:
-            attrs = self.get_attrs(
-                [value_from_row(r, self.lookup.columns) for _, v in data for r in v]
+            attrs = cast(
+                Mapping[tuple[object, ...], object],
+                self.get_attrs(
+                    [value_from_row(r, self.lookup.columns) for _, v in data for r in v]
+                ),
             )
         rv = []
         for k, v in data:
@@ -100,7 +162,7 @@ class SnubaTSResultSerializer(BaseSnubaSerializer):
                 row.append(item)
             rv.append((k, row))
 
-        res = {
+        res: StatsTimeSeriesResult = {
             "data": (
                 zerofill(
                     rv,
@@ -115,11 +177,14 @@ class SnubaTSResultSerializer(BaseSnubaSerializer):
         }
 
         confidence_values = []
-        if "confidence" in result.data:
-            for key, group in itertools.groupby(result.data["confidence"], key=lambda r: r["time"]):
+        # TODO: remove this once frontend starts using `accuracy` in `meta`
+        if "processed_timeseries" in result.data:
+            for key, group in itertools.groupby(
+                result.data["processed_timeseries"].confidence, key=lambda r: r["time"]
+            ):
                 result_row = []
                 for confidence_row in group:
-                    item = {"count": confidence_row.get(column, None)}
+                    item = {confidence_column: confidence_row.get(column, None)}
                     if extra_columns is not None:
                         for extra_column in extra_columns:
                             item[extra_column] = confidence_row.get(extra_column, 0)
@@ -145,4 +210,4 @@ class SnubaTSResultSerializer(BaseSnubaSerializer):
             res["start"] = timeframe["start"]
             res["end"] = timeframe["end"]
 
-        return res
+        return dict(res)

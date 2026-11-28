@@ -1,12 +1,11 @@
-import useExternalIssueDataFeedback from 'sentry/components/feedback/list/useHasLinkedIssues';
+import {IconLink} from '@sentry/icons/link';
+
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import type {
   IntegrationComponent,
-  PluginActionComponent,
-  PluginIssueComponent,
   SentryAppIssueComponent,
 } from 'sentry/components/group/externalIssuesList/types';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconLink} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
@@ -15,15 +14,10 @@ import {
   getIntegrationIcon,
 } from 'sentry/utils/integrationUtil';
 
+import {useHasLinkedIssues} from './useHasLinkedIssues';
+
 interface Props {
   group: Group;
-}
-
-function getPluginNames(pluginIssue: PluginIssueComponent | PluginActionComponent) {
-  return {
-    name: pluginIssue.props.plugin.name ?? '',
-    icon: pluginIssue.props.plugin.slug ?? '',
-  };
 }
 
 function getIntegrationNames(integrationIssue: IntegrationComponent) {
@@ -34,25 +28,15 @@ function getIntegrationNames(integrationIssue: IntegrationComponent) {
     ? getIntegrationDisplayName(integrationIssue.props.externalIssue.integrationKey)
     : '';
 
-  return {
-    name,
-    icon,
-  };
+  return {name, icon};
 }
 
 function getAppIntegrationNames(integrationIssue: SentryAppIssueComponent) {
-  return {
-    name: integrationIssue.props.sentryApp.name,
-    icon: integrationIssue.key ?? '',
-  };
+  return {name: integrationIssue.props.sentryApp.name, icon: integrationIssue.key ?? ''};
 }
 
-export default function IssueTrackingSignals({group}: Props) {
-  const {linkedIssues} = useExternalIssueDataFeedback({
-    group,
-    event: {} as Event,
-    project: group.project,
-  });
+export function IssueTrackingSignals({group}: Props) {
+  const {linkedIssues} = useHasLinkedIssues({group, event: {} as Event});
 
   if (!linkedIssues.length) {
     return null;
@@ -70,13 +54,10 @@ export default function IssueTrackingSignals({group}: Props) {
   }
 
   const issue = linkedIssues[0]!;
-  const {name, icon} = {
-    'plugin-issue': getPluginNames,
-    'plugin-actions': getPluginNames,
-    'integration-issue': getIntegrationNames,
-    'sentry-app-issue': getAppIntegrationNames,
-    // @ts-expect-error TS(2551): Property 'plugin-action' does not exist on type '{... Remove this comment to see the full error message
-  }[issue.type](issue) ?? {name: '', icon: undefined};
+  const {name, icon} =
+    issue.type === 'integration-issue'
+      ? getIntegrationNames(issue)
+      : getAppIntegrationNames(issue);
 
   return (
     <Tooltip title={t('Linked %s Issue', name)} containerDisplayMode="flex">

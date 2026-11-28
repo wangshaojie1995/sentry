@@ -1,43 +1,42 @@
-import {DatePageFilter} from 'sentry/components/organizations/datePageFilter';
-import {EnvironmentPageFilter} from 'sentry/components/organizations/environmentPageFilter';
-import PageFilterBar from 'sentry/components/organizations/pageFilterBar';
-import PageFiltersContainer from 'sentry/components/organizations/pageFilters/container';
-import {ProjectPageFilter} from 'sentry/components/organizations/projectPageFilter';
-import {DEFAULT_STATS_PERIOD} from 'sentry/constants';
-import {ReleasesProvider} from 'sentry/utils/releases/releasesProvider';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import ReleasesSelectControl from 'sentry/views/dashboards/releasesSelectControl';
+import styled from '@emotion/styled';
 
-function WidgetBuilderFilterBar() {
-  const organization = useOrganization();
-  const {selection} = usePageFilters();
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {DatePageFilter} from 'sentry/components/pageFilters/date/datePageFilter';
+import {EnvironmentPageFilter} from 'sentry/components/pageFilters/environment/environmentPageFilter';
+import {PageFilterBar} from 'sentry/components/pageFilters/pageFilterBar';
+import {ProjectPageFilter} from 'sentry/components/pageFilters/project/projectPageFilter';
+import {ReleasesSortOption} from 'sentry/constants/releases';
+import {t} from 'sentry/locale';
+import {ReleasesSelectControl} from 'sentry/views/dashboards/releasesSelectControl';
+
+export function WidgetBuilderFilterBar({releases}: {releases: string[]}) {
   return (
-    <PageFiltersContainer
-      disablePersistence
-      defaultSelection={{
-        datetime: {
-          start: null,
-          end: null,
-          utc: false,
-          period: DEFAULT_STATS_PERIOD,
-        },
-      }}
+    <Tooltip
+      title={t('Changes to these filters can only be made at the dashboard level')}
+      skipWrapper
     >
-      <PageFilterBar>
-        <ProjectPageFilter disabled onChange={() => {}} />
-        <EnvironmentPageFilter disabled onChange={() => {}} />
-        <DatePageFilter disabled onChange={() => {}} />
-        <ReleasesProvider organization={organization} selection={selection}>
-          <ReleasesSelectControl
-            isDisabled
-            handleChangeFilter={() => {}}
-            selectedReleases={[]}
-          />
-        </ReleasesProvider>
-      </PageFilterBar>
-    </PageFiltersContainer>
+      <StyledPageFilterBar>
+        <ProjectPageFilter disabled />
+        <EnvironmentPageFilter disabled />
+        <DatePageFilter disabled />
+        <ReleasesSelectControl
+          isDisabled
+          id="releases-select-control"
+          selectedReleases={releases}
+          sortBy={ReleasesSortOption.DATE}
+        />
+      </StyledPageFilterBar>
+    </Tooltip>
   );
 }
 
-export default WidgetBuilderFilterBar;
+// Override the styles of the trigger button of the releases selection
+// control. This is because filter buttons are
+// translated back to slightly overlap the border, which causes
+// the last button not to extend the full width
+const StyledPageFilterBar = styled(PageFilterBar)`
+  #releases-select-control button {
+    min-width: calc(100% + 3px);
+  }
+`;

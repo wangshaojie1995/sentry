@@ -1,14 +1,17 @@
 import {useMemo} from 'react';
 
 import {usePrompt} from 'sentry/actionCreators/prompts';
-import useStacktraceLink from 'sentry/components/events/interfaces/frame/useStacktraceLink';
-import {hasFileExtension} from 'sentry/components/events/interfaces/frame/utils';
+import {useStacktraceLink} from 'sentry/components/events/interfaces/frame/useStacktraceLink';
+import {
+  hasFileExtension,
+  isUnlinkableFilename,
+} from 'sentry/components/events/interfaces/frame/utils';
 import type {Event, Frame} from 'sentry/types/event';
 import type {StacktraceType} from 'sentry/types/stacktrace';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {getAnalyticsDataForEvent} from 'sentry/utils/events';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 
 import {AddIntegrationBanner} from './addIntegrationBanner';
 
@@ -22,11 +25,12 @@ interface StacktraceBannersProps {
 export function StacktraceBanners({stacktrace, event}: StacktraceBannersProps) {
   const organization = useOrganization({allowNull: true});
   const {projects} = useProjects();
-  const expectedDefaultFrame: Frame | undefined = (stacktrace.frames ?? [])
-    .filter(
-      frame => frame?.inApp && hasFileExtension(frame.absPath || frame.filename || '')
-    )
-    .at(-1);
+  const expectedDefaultFrame: Frame | undefined = (stacktrace.frames ?? []).findLast(
+    frame =>
+      frame?.inApp &&
+      hasFileExtension(frame.absPath || frame.filename || '') &&
+      !isUnlinkableFilename(frame.filename ?? '')
+  );
   const project = useMemo(
     () => projects.find(p => p.id === event.projectID),
     [projects, event]
@@ -41,13 +45,11 @@ export function StacktraceBanners({stacktrace, event}: StacktraceBannersProps) {
       orgSlug: organization?.slug!,
       projectSlug: project?.slug!,
     },
-    {
-      enabled,
-    }
+    {enabled}
   );
 
   const {isLoading, isError, isPromptDismissed, dismissPrompt} = usePrompt({
-    organization: organization!,
+    organization,
     feature: integrationPromptKey,
     projectId: project?.id,
     options: {enabled},

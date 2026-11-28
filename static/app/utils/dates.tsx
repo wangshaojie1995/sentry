@@ -1,17 +1,14 @@
 import moment from 'moment-timezone';
 
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 
 import type {TableDataRow} from './discover/discoverQuery';
 
-// TODO(billy): Move to TimeRangeSelector specific utils
 export const DEFAULT_DAY_START_TIME = '00:00:00';
-export const DEFAULT_DAY_END_TIME = '23:59:59';
 const DATE_FORMAT_NO_TIMEZONE = 'YYYY/MM/DD HH:mm:ss';
-
-function getParser(local: boolean = false): typeof moment | typeof moment.utc {
-  return local ? moment : moment.utc;
-}
+const MILLISECOND_TIMESTAMP = 100_000_000_000;
+const MICROSECOND_TIMESTAMP = 100_000_000_000_000;
+const NANOSECOND_TIMESTAMP = 100_000_000_000_000_000;
 
 /**
  * Checks if string is valid time. Only accepts 24 hour format.
@@ -59,12 +56,25 @@ export function getTimeStampFromTableDateField(
   return timestamp / 1000;
 }
 
-export function getFormattedDate(
-  dateObj: moment.MomentInput,
-  format: string,
-  {local}: {local?: boolean} = {}
-): string {
-  return getParser(local)(dateObj).format(format);
+export function normalizeTimestampToSeconds(timestamp: number | string): number {
+  const numericTimestamp = typeof timestamp === 'number' ? timestamp : Number(timestamp);
+
+  if (Number.isNaN(numericTimestamp)) {
+    throw new Error('Invalid timestamp: NaN');
+  }
+
+  const magnitude = Math.abs(numericTimestamp);
+  let timestampInSeconds = numericTimestamp;
+
+  if (magnitude >= NANOSECOND_TIMESTAMP) {
+    timestampInSeconds = numericTimestamp / 1_000_000_000;
+  } else if (magnitude >= MICROSECOND_TIMESTAMP) {
+    timestampInSeconds = numericTimestamp / 1_000_000;
+  } else if (magnitude >= MILLISECOND_TIMESTAMP) {
+    timestampInSeconds = numericTimestamp / 1_000;
+  }
+
+  return Math.trunc(timestampInSeconds);
 }
 
 /**
@@ -105,7 +115,7 @@ export function setDateToTime(
     date.setUTCHours(hours, minutes);
   }
 
-  if (typeof seconds !== 'undefined') {
+  if (seconds !== undefined) {
     date.setSeconds(seconds);
   }
 
@@ -144,7 +154,7 @@ export function getLocalToSystem(dateObj: moment.MomentInput): Date {
 /**
  * Get the beginning of day (e.g. midnight)
  */
-export function getStartOfDay(date: moment.MomentInput): Date {
+function getStartOfDay(date: moment.MomentInput): Date {
   return moment(date)
     .startOf('day')
     .startOf('hour')
@@ -194,98 +204,6 @@ export function shouldUse24Hours() {
   return ConfigStore.get('user')?.options?.clock24Hours;
 }
 
-/**
- * Get a common date format
- */
-export function getDateFormat({year}: {year?: boolean}) {
-  // "Jan 1, 2022" or "Jan 1"
-  return year ? 'MMM D, YYYY' : 'MMM D';
-}
-
-/**
- * Get a common time format
- */
-export function getTimeFormat({
-  clock24Hours,
-  seconds,
-  timeZone,
-}: {
-  clock24Hours?: boolean;
-  seconds?: boolean;
-  timeZone?: boolean;
-} = {}) {
-  let format = '';
-
-  if (clock24Hours ?? shouldUse24Hours()) {
-    format = seconds ? 'HH:mm:ss' : 'HH:mm';
-  } else {
-    format = seconds ? 'LTS' : 'LT';
-  }
-
-  if (timeZone) {
-    format += ' z';
-  }
-
-  return format;
-}
-
-interface FormatProps {
-  /**
-   * Should show a 24hour clock? If not set the users preference will be used
-   */
-  clock24Hours?: boolean;
-  /**
-   * If true, will only return the date part, e.g. "Jan 1".
-   */
-  dateOnly?: boolean;
-  /**
-   * Whether to show the seconds.
-   */
-  seconds?: boolean;
-  /**
-   * If true, will only return the time part, e.g. "2:50 PM"
-   */
-  timeOnly?: boolean;
-  /**
-   * Whether to show the time zone.
-   */
-  timeZone?: boolean;
-  /**
-   * Whether to show the year. If not specified, the returned date string will
-   * not contain the year _if_ the date is not in the current calendar year.
-   * For example: "Feb 1" (2022), "Jan 1" (2022), "Dec 31, 2021".
-   */
-  year?: boolean;
-}
-
-export function getFormat({
-  dateOnly,
-  timeOnly,
-  year,
-  seconds,
-  timeZone,
-  clock24Hours,
-}: FormatProps = {}) {
-  if (dateOnly) {
-    return getDateFormat({year});
-  }
-
-  if (timeOnly) {
-    return getTimeFormat({clock24Hours, seconds, timeZone});
-  }
-
-  const dateFormat = getDateFormat({year});
-  const timeFormat = getTimeFormat({
-    clock24Hours,
-    seconds,
-    timeZone,
-  });
-
-  // If the year is shown, then there's already a comma in dateFormat ("Jan 1, 2020"),
-  // so we don't need to add another comma between the date and time
-  return year ? `${dateFormat} ${timeFormat}` : `${dateFormat}, ${timeFormat}`;
-}
-
 export function getInternalDate(date: string | Date, utc?: boolean | null) {
   if (utc) {
     return getUtcToSystem(date);
@@ -324,4 +242,17 @@ export function getDateFromTimestamp(value: unknown): Date | null {
   }
 
   return dateObj;
+}
+
+/**
+ * Converts a string or timestamp in milliseconds to a Date, returning null if invalid.
+ * If the value is a timezone-naive ISO string, it is assumed to be UTC.
+ */
+export function getDateFromTimestampAssumeUtc(value: unknown): Date | null {
+  const withTz =
+    typeof value === 'string' && !/Z|[+-]\d{2}:\d{2}$|[+-]\d{4}$/.test(value)
+      ? value + 'Z'
+      : value;
+
+  return getDateFromTimestamp(withTz);
 }

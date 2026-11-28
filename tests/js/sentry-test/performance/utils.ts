@@ -1,7 +1,11 @@
 import type {RawSpanType} from 'sentry/components/events/interfaces/spans/types';
 import type {EventTransaction} from 'sentry/types/event';
 import {EntryType, EventOrGroupType} from 'sentry/types/event';
-import {IssueType} from 'sentry/types/group';
+import {
+  getIssueTitleFromType,
+  ISSUE_TYPE_TO_OCCURRENCE_TYPE,
+  IssueType,
+} from 'sentry/types/group';
 
 export enum ProblemSpan {
   PARENT = 'parent',
@@ -9,7 +13,7 @@ export enum ProblemSpan {
   CAUSE = 'cause',
 }
 
-export const EXAMPLE_TRANSACTION_TITLE = '/api/0/transaction-test-endpoint/';
+const EXAMPLE_TRANSACTION_TITLE = '/api/0/transaction-test-endpoint/';
 
 type AddSpanOpts = {
   endTimestamp: number;
@@ -26,6 +30,7 @@ interface TransactionSettings {
   duration?: number;
   fcp?: number;
 }
+
 export class TransactionEventBuilder {
   TRACE_ID = '8cbbc19c0f54447ab702f00263262726';
   ROOT_SPAN_ID = '0000000000000000';
@@ -36,14 +41,9 @@ export class TransactionEventBuilder {
     id?: string,
     title?: string,
     problemType?: IssueType,
-    transactionSettings?: TransactionSettings,
-    occurenceBasedEvent?: boolean
+    transactionSettings?: TransactionSettings
   ) {
-    const perfEvidenceData = {
-      causeSpanIds: [],
-      offenderSpanIds: [],
-      parentSpanIds: [],
-    };
+    const perfEvidenceData = {causeSpanIds: [], offenderSpanIds: [], parentSpanIds: []};
     this.#event = {
       id: id ?? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       eventID: id ?? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
@@ -60,12 +60,7 @@ export class TransactionEventBuilder {
           type: 'trace',
         },
       },
-      entries: [
-        {
-          data: this.#spans,
-          type: EntryType.SPANS,
-        },
-      ],
+      entries: [{data: this.#spans, type: EntryType.SPANS}],
 
       // For the purpose of mock data, we don't care as much about the properties below.
       // They're here to satisfy the type constraints, but in the future if we need actual values here
@@ -78,13 +73,7 @@ export class TransactionEventBuilder {
       fingerprints: [],
       location: null,
       message: '',
-      measurements: {
-        fcp: {
-          value: transactionSettings?.fcp ?? 0,
-          unit: 'millisecond',
-        },
-      },
-      perfProblem: undefined,
+      measurements: {fcp: {value: transactionSettings?.fcp ?? 0, unit: 'millisecond'}},
       metadata: {
         current_level: undefined,
         filename: undefined,
@@ -103,24 +92,29 @@ export class TransactionEventBuilder {
       tags: [],
       user: null,
     };
-    if (occurenceBasedEvent) {
-      this.#event.occurrence = {
-        evidenceData: perfEvidenceData,
-        eventId: id ?? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        detectionTime: '100',
-        evidenceDisplay: [],
-        fingerprint: ['fingerprint123'],
-        id: 'id123',
-        issueTitle: 'N + 1 Query',
-        resourceId: '',
-        subtitle: 'SELECT * FROM TABLE',
-        type: 1006,
-      };
-    } else {
-      this.#event.perfProblem = perfEvidenceData;
-      this.#event.perfProblem.issueType =
-        problemType ?? IssueType.PERFORMANCE_N_PLUS_ONE_DB_QUERIES;
+    const issueType = problemType ?? IssueType.PERFORMANCE_N_PLUS_ONE_DB_QUERIES;
+
+    const occurrenceType = ISSUE_TYPE_TO_OCCURRENCE_TYPE[issueType] ?? null;
+    if (occurrenceType === null) {
+      // Not every `IssueType` has a corresponding occurrence type id (errors and replays don't, for
+      // example) which means they can't work with this builder
+      throw new Error(
+        `TransactionEventBuilder can't build an occurrence for '${issueType}', because it has no corresponding entry in \`OCCURRENCE_TYPE_TO_ISSUE_TYPE\`.`
+      );
     }
+
+    this.#event.occurrence = {
+      evidenceData: perfEvidenceData,
+      eventId: id ?? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      detectionTime: '100',
+      evidenceDisplay: [],
+      fingerprint: ['fingerprint123'],
+      id: 'id123',
+      issueTitle: getIssueTitleFromType(issueType) ?? '<untitled issue>',
+      resourceId: '',
+      subtitle: 'SELECT * FROM TABLE',
+      type: occurrenceType,
+    };
   }
 
   generateSpanId() {
@@ -148,8 +142,7 @@ export class TransactionEventBuilder {
         ? mockSpan.problemSpan
         : [mockSpan.problemSpan];
 
-      const perfEvidenceData =
-        this.#event.perfProblem ?? this.#event.occurrence?.evidenceData;
+      const perfEvidenceData = this.#event.occurrence?.evidenceData;
 
       problemSpans.forEach(problemSpan => {
         switch (problemSpan) {
@@ -227,8 +220,16 @@ export class MockSpan {
    * @param opts.numSpans If provided, will create the same span numSpan times
    */
   addChild(opts: AddSpanOpts, numSpans = 1) {
-    const {startTimestamp, endTimestamp, op, description, hash, status, problemSpan} =
-      opts;
+    const {
+      startTimestamp,
+      endTimestamp,
+      op,
+      description,
+      hash,
+      status,
+      problemSpan,
+      data,
+    } = opts;
 
     for (let i = 0; i < numSpans; i++) {
       const span = new MockSpan({
@@ -239,6 +240,7 @@ export class MockSpan {
         hash,
         status,
         problemSpan,
+        data,
       });
       this.children.push(span);
     }

@@ -1,14 +1,10 @@
 import {
   insertImplicitAND,
-  type ProcessedTokenResult,
   toFlattened,
   toPostFix,
-} from 'sentry/components/searchSyntax/evaluator';
-import {
-  parseSearch,
-  Token,
-  type TokenResult,
-} from 'sentry/components/searchSyntax/parser';
+  type ProcessedTokenResult,
+} from './evaluator';
+import {parseSearch, Token, type TokenResult} from './parser';
 
 const tokensToString = (tokens: ProcessedTokenResult[]): string => {
   let str = '';

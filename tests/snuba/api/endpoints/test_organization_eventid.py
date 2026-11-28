@@ -7,7 +7,7 @@ from sentry.testutils.helpers.datetime import before_now, freeze_time
 
 
 class EventIdLookupEndpointTest(APITestCase, SnubaTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         min_ago = before_now(minutes=1).isoformat()
         self.org = self.create_organization(owner=self.user)
@@ -23,10 +23,11 @@ class EventIdLookupEndpointTest(APITestCase, SnubaTestCase):
             project_id=self.project.id,
         )
 
+        assert self.event.group is not None
         self.group = self.event.group
         self.login_as(user=self.user)
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         url = reverse(
             "sentry-api-0-event-id-lookup",
             kwargs={"organization_id_or_slug": self.org.slug, "event_id": self.event.event_id},
@@ -40,7 +41,7 @@ class EventIdLookupEndpointTest(APITestCase, SnubaTestCase):
         assert response.data["eventId"] == str(self.event.event_id)
         assert response.data["event"]["id"] == str(self.event.event_id)
 
-    def test_missing_eventid(self):
+    def test_missing_eventid(self) -> None:
         url = reverse(
             "sentry-api-0-event-id-lookup",
             kwargs={"organization_id_or_slug": self.org.slug, "event_id": "c" * 32},
@@ -50,7 +51,7 @@ class EventIdLookupEndpointTest(APITestCase, SnubaTestCase):
         assert response.status_code == 404, response.content
 
     @override_settings(SENTRY_SELF_HOSTED=False)
-    def test_ratelimit(self):
+    def test_ratelimit(self) -> None:
         url = reverse(
             "sentry-api-0-event-id-lookup",
             kwargs={"organization_id_or_slug": self.org.slug, "event_id": self.event.event_id},
@@ -61,7 +62,46 @@ class EventIdLookupEndpointTest(APITestCase, SnubaTestCase):
             resp = self.client.get(url, format="json")
             assert resp.status_code == 429
 
-    def test_invalid_event_id(self):
+    def test_access_non_member_project(self) -> None:
+        # Org member who is not on the project's owning team must not be able
+        # to resolve event IDs from that project when Open Membership is off.
+        self.org.flags.allow_joinleave = False
+        self.org.save()
+
+        user_no_team = self.create_user(is_superuser=False)
+        self.create_member(user=user_no_team, organization=self.org, role="member", teams=[])
+        self.login_as(user_no_team)
+
+        url = reverse(
+            "sentry-api-0-event-id-lookup",
+            kwargs={"organization_id_or_slug": self.org.slug, "event_id": self.event.event_id},
+        )
+        response = self.client.get(url, format="json")
+
+        assert response.status_code == 404, response.content
+
+    def test_open_membership_allows_non_team_member(self) -> None:
+        # With Open Membership on (the default), any org member has global
+        # project access, so a member not on the project's team can still
+        # resolve event IDs from it.
+        self.org.flags.allow_joinleave = True
+        self.org.save()
+
+        user_no_team = self.create_user(is_superuser=False)
+        self.create_member(user=user_no_team, organization=self.org, role="member", teams=[])
+        self.login_as(user_no_team)
+
+        url = reverse(
+            "sentry-api-0-event-id-lookup",
+            kwargs={"organization_id_or_slug": self.org.slug, "event_id": self.event.event_id},
+        )
+        response = self.client.get(url, format="json")
+
+        assert response.status_code == 200, response.content
+        assert response.data["projectSlug"] == self.project.slug
+        assert response.data["eventId"] == str(self.event.event_id)
+
+    def test_invalid_event_id(self) -> None:
         with pytest.raises(NoReverseMatch):
             reverse(
                 "sentry-api-0-event-id-lookup",

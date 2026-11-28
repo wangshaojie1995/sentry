@@ -1,21 +1,22 @@
 import {GroupFixture} from 'sentry-fixture/group';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
-import {render, screen} from 'sentry-test/reactTestingLibrary';
+import {render, screen, type RouterConfig} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 
+import {GroupIdProvider} from './groupIdContext';
 import GroupUserFeedback from './groupUserFeedback';
 
 describe('GroupUserFeedback', () => {
   const group = GroupFixture();
   const organization = OrganizationFixture();
   const project = ProjectFixture();
-  const router = RouterFixture({
-    params: {groupId: group.id},
-  });
+  const initialRouterConfig: RouterConfig = {
+    location: {pathname: `/organizations/${organization.slug}/issues/${group.id}/`},
+    route: '/organizations/:orgId/issues/:groupId/',
+  };
 
   beforeEach(() => {
     ProjectsStore.init();
@@ -33,11 +34,14 @@ describe('GroupUserFeedback', () => {
       body: [],
     });
 
-    render(<GroupUserFeedback />, {organization, router});
+    render(
+      <GroupIdProvider groupId={group.id}>
+        <GroupUserFeedback />
+      </GroupIdProvider>,
+      {organization, initialRouterConfig}
+    );
     expect(
-      await screen.findByRole('heading', {
-        name: 'What do users think?',
-      })
+      await screen.findByRole('heading', {name: 'What do users think?'})
     ).toBeInTheDocument();
   });
 
@@ -60,16 +64,22 @@ describe('GroupUserFeedback', () => {
             ipAddress: '127.0.0.1',
             avatarUrl: null,
           },
-          event: {
-            id: '123',
-            eventID: 'abc',
-          },
+          event: {id: '123', eventID: 'abc'},
         },
       ],
     });
 
-    render(<GroupUserFeedback />, {organization, router});
+    render(
+      <GroupIdProvider groupId={group.id}>
+        <GroupUserFeedback />
+      </GroupIdProvider>,
+      {organization, initialRouterConfig}
+    );
     expect(await screen.findByText('Test User')).toBeInTheDocument();
     expect(await screen.findByText('custom comment')).toBeInTheDocument();
+    expect(screen.getByRole('link', {name: 'View event'})).toHaveAttribute(
+      'href',
+      `/organizations/${organization.slug}/issues/${group.id}/events/abc/?referrer=user-feedback`
+    );
   });
 });

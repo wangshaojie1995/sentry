@@ -1,14 +1,13 @@
 import type {Location} from 'history';
 import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
 import type {EventData} from 'sentry/utils/discover/eventView';
-import EventView from 'sentry/utils/discover/eventView';
+import {EventView} from 'sentry/utils/discover/eventView';
 
-import ActionDropDown, {ContextValueType} from './actionDropdown';
+import {ActionDropDown, ContextValueType} from './actionDropdown';
 
 const dataRow: EventData = {
   id: '6b43e285de834ec5b5fe30d62d549b20',
@@ -27,23 +26,17 @@ const mockEventView = EventView.fromSavedQuery({
   projects: [1],
 });
 
-const mockedLocation = LocationFixture({
-  query: {
-    field: 'title',
-  },
-});
-
-const mockedRouter = RouterFixture();
+const mockedLocation = LocationFixture({query: {field: 'title'}});
 
 const renderActionDropdown = (
   location: Location,
   eventView: EventView,
   queryKey: string,
-  value: React.ReactText | string[],
+  value: string | number | string[],
   contextValueType: ContextValueType
 ) => {
   const organization = OrganizationFixture();
-  render(
+  return render(
     <ActionDropDown
       dataRow={dataRow}
       organization={organization}
@@ -53,11 +46,16 @@ const renderActionDropdown = (
       value={value}
       contextValueType={contextValueType}
     />,
-    {organization, router: mockedRouter}
+    {
+      organization,
+      initialRouterConfig: {
+        location: {pathname: '/mock-pathname/', query: {field: 'title'}},
+      },
+    }
   );
 };
 
-describe('Quick Context Actions', function () {
+describe('Quick Context Actions', () => {
   afterEach(() => {
     MockApiClient.clearMockResponses();
   });
@@ -107,7 +105,7 @@ describe('Quick Context Actions', function () {
   });
 
   it('Adds context as column', async () => {
-    renderActionDropdown(
+    const {router} = renderActionDropdown(
       mockedLocation,
       mockEventView,
       'transaction.duration',
@@ -124,7 +122,7 @@ describe('Quick Context Actions', function () {
 
     await userEvent.click(addAsColumn);
 
-    expect(mockedRouter.push).toHaveBeenCalledWith(
+    expect(router.location).toEqual(
       expect.objectContaining({
         pathname: '/mock-pathname/',
         query: expect.objectContaining({
@@ -135,7 +133,7 @@ describe('Quick Context Actions', function () {
   });
 
   it('Adds context to filter', async () => {
-    renderActionDropdown(
+    const {router} = renderActionDropdown(
       mockedLocation,
       mockEventView,
       'title',
@@ -152,7 +150,7 @@ describe('Quick Context Actions', function () {
 
     await userEvent.click(addToFilter);
 
-    expect(mockedRouter.push).toHaveBeenCalledWith(
+    expect(router.location).toEqual(
       expect.objectContaining({
         pathname: '/mock-pathname/',
         query: expect.objectContaining({
@@ -163,7 +161,7 @@ describe('Quick Context Actions', function () {
   });
 
   it('Excludes context from filter', async () => {
-    renderActionDropdown(
+    const {router} = renderActionDropdown(
       mockedLocation,
       mockEventView,
       'title',
@@ -182,7 +180,7 @@ describe('Quick Context Actions', function () {
 
     await userEvent.click(addToFilter);
 
-    expect(mockedRouter.push).toHaveBeenCalledWith(
+    expect(router.location).toEqual(
       expect.objectContaining({
         pathname: '/mock-pathname/',
         query: expect.objectContaining({
@@ -193,7 +191,7 @@ describe('Quick Context Actions', function () {
   });
 
   it('Filters by values greater than', async () => {
-    renderActionDropdown(
+    const {router} = renderActionDropdown(
       mockedLocation,
       mockEventView,
       'transaction.duration',
@@ -212,7 +210,7 @@ describe('Quick Context Actions', function () {
 
     await userEvent.click(showGreaterThanBtn);
 
-    expect(mockedRouter.push).toHaveBeenCalledWith(
+    expect(router.location).toEqual(
       expect.objectContaining({
         pathname: '/mock-pathname/',
         query: expect.objectContaining({
@@ -223,7 +221,7 @@ describe('Quick Context Actions', function () {
   });
 
   it('Filters by values less than', async () => {
-    renderActionDropdown(
+    const {router} = renderActionDropdown(
       mockedLocation,
       mockEventView,
       'transaction.duration',
@@ -242,7 +240,7 @@ describe('Quick Context Actions', function () {
 
     await userEvent.click(showLessThanBtn);
 
-    expect(mockedRouter.push).toHaveBeenCalledWith(
+    expect(router.location).toEqual(
       expect.objectContaining({
         pathname: '/mock-pathname/',
         query: expect.objectContaining({

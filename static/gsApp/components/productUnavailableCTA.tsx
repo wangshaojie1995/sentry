@@ -1,0 +1,224 @@
+import {useEffect, useMemo, useState} from 'react';
+import styled from '@emotion/styled';
+
+import {Alert} from '@sentry/scraps/alert';
+import {Button, LinkButton} from '@sentry/scraps/button';
+
+import {t} from 'sentry/locale';
+import type {Organization} from 'sentry/types/organization';
+import {useApi} from 'sentry/utils/useApi';
+
+import {sendUpgradeRequest} from 'getsentry/actionCreators/upsell';
+import {withSubscription} from 'getsentry/components/withSubscription';
+import {useAM2UpsellModal} from 'getsentry/hooks/useAM2UpsellModal';
+import type {Subscription} from 'getsentry/types';
+import {hasPerformance} from 'getsentry/utils/billing';
+import type {ProductUnavailableUpsellAlert} from 'getsentry/utils/trackGetsentryAnalytics';
+import {trackGetsentryAnalytics} from 'getsentry/utils/trackGetsentryAnalytics';
+
+function getUpdatePlanLabel() {
+  return t(
+    'Update your organization to the latest version of its plan to use Session Replay.'
+  );
+}
+
+function getRequestUpdateLabel() {
+  return t(
+    'To use Session Replay, request an owner in your organization to update its plan to the latest version.'
+  );
+}
+
+function RequestUpdateAlert({
+  children,
+  organization,
+  hasSessionReplay,
+}: {
+  children: React.ReactNode;
+  hasSessionReplay: boolean;
+  organization: Organization;
+}) {
+  const api = useApi();
+  const [loading, setLoading] = useState(false);
+  const [requestSent, setRequestSent] = useState(false);
+
+  const analyticsCommonProps: ProductUnavailableUpsellAlert & {
+    organization: Organization;
+  } = useMemo(
+    () => ({
+      organization,
+      has_performance: true,
+      has_session_replay: hasSessionReplay,
+      action: 'request_update',
+    }),
+    [organization, hasSessionReplay]
+  );
+
+  useEffect(() => {
+    trackGetsentryAnalytics(
+      'product_unavailable_upsell_alert.viewed',
+      analyticsCommonProps
+    );
+  }, [analyticsCommonProps]);
+
+  const handleClick = async () => {
+    setLoading(true);
+
+    trackGetsentryAnalytics(
+      'product_unavailable_upsell_alert_button.clicked',
+      analyticsCommonProps
+    );
+
+    await sendUpgradeRequest({
+      api,
+      organization,
+      handleSuccess: () => setRequestSent(true),
+    });
+
+    setLoading(false);
+  };
+
+  return (
+    <AlertWithCustomMargin
+      system
+      variant="info"
+      trailingItems={
+        <Button
+          size="xs"
+          onClick={handleClick}
+          busy={loading}
+          disabled={requestSent}
+          tooltipProps={{title: requestSent ? t('Request sent!') : undefined}}
+        >
+          {t('Request Update')}
+        </Button>
+      }
+    >
+      {children}
+    </AlertWithCustomMargin>
+  );
+}
+
+function UpdatePlanAlert({
+  children,
+  organization,
+  subscription,
+  isAncientPlan,
+  canSelfServe,
+  hasSessionReplay,
+}: {
+  canSelfServe: boolean;
+  children: React.ReactNode;
+  hasSessionReplay: boolean;
+  isAncientPlan: boolean;
+  organization: Organization;
+  subscription: Subscription;
+}) {
+  const am2UpsellModal = useAM2UpsellModal({
+    subscription,
+    surface: 'replay_project_creation',
+    onComplete: () => {
+      window.location.reload();
+    },
+  });
+
+  const analyticsCommonProps: ProductUnavailableUpsellAlert & {
+    organization: Organization;
+  } = useMemo(
+    () => ({
+      organization,
+      has_performance: true,
+      has_session_replay: hasSessionReplay,
+      action: isAncientPlan || !canSelfServe ? 'manage_subscription' : 'update_plan',
+    }),
+    [organization, hasSessionReplay, isAncientPlan, canSelfServe]
+  );
+
+  useEffect(() => {
+    trackGetsentryAnalytics(
+      'product_unavailable_upsell_alert.viewed',
+      analyticsCommonProps
+    );
+  }, [analyticsCommonProps]);
+
+  const handleClick = () => {
+    trackGetsentryAnalytics(
+      'product_unavailable_upsell_alert_button.clicked',
+      analyticsCommonProps
+    );
+
+    if (isAncientPlan || !canSelfServe) {
+      return;
+    }
+
+    am2UpsellModal.showModal();
+  };
+
+  return (
+    <AlertWithCustomMargin
+      variant="info"
+      system
+      trailingItems={
+        isAncientPlan || !canSelfServe ? (
+          <LinkButton
+            size="xs"
+            to={`/settings/${organization.slug}/billing/overview/?referrer=replay_onboard_mmx-cta`}
+            onClick={handleClick}
+          >
+            {t('Manage Subscription')}
+          </LinkButton>
+        ) : (
+          <Button size="xs" onClick={handleClick}>
+            {t('Update Plan')}
+          </Button>
+        )
+      }
+    >
+      {children}
+    </AlertWithCustomMargin>
+  );
+}
+
+function ProductUnavailableCTAContainer({
+  organization,
+  subscription,
+}: {
+  organization: Organization;
+  subscription: Subscription;
+}) {
+  const hasSessionReplay = organization.features.includes('session-replay');
+  if (hasSessionReplay) {
+    return null;
+  }
+
+  // Legacy MM1 & MM2 plans predate performance/tracing and have no direct update
+  // path into AM2, prices could be wildly different. Owners can manage subscription
+  const isAncientPlan = !hasPerformance(subscription.planDetails);
+
+  const hasBillingAccess = organization.access?.includes('org:billing');
+  const canSelfServe = subscription.canSelfServe;
+
+  return hasBillingAccess ? (
+    <UpdatePlanAlert
+      subscription={subscription}
+      organization={organization}
+      isAncientPlan={isAncientPlan}
+      canSelfServe={canSelfServe}
+      hasSessionReplay={hasSessionReplay}
+    >
+      {getUpdatePlanLabel()}
+    </UpdatePlanAlert>
+  ) : (
+    <RequestUpdateAlert hasSessionReplay={hasSessionReplay} organization={organization}>
+      {getRequestUpdateLabel()}
+    </RequestUpdateAlert>
+  );
+}
+
+export const ProductUnavailableCTA = withSubscription(ProductUnavailableCTAContainer, {
+  noLoader: true,
+});
+
+const AlertWithCustomMargin = styled(Alert)`
+  margin: -${p => p.theme.space['2xl']} -${p => p.theme.space['3xl']}
+    ${p => p.theme.space.xl} -${p => p.theme.space['3xl']};
+`;

@@ -1,12 +1,11 @@
-import type {CSSProperties} from 'react';
 import {useCallback, useEffect, useLayoutEffect, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
-import {type mat3, vec2} from 'gl-matrix';
+import {vec2, type mat3} from 'gl-matrix';
 
-import {FlamegraphTooltip} from 'sentry/components/profiling/flamegraph/flamegraphTooltip';
-import {useCanvasScroll} from 'sentry/components/profiling/flamegraph/interactions/useCanvasScroll';
-import {useCanvasZoomOrScroll} from 'sentry/components/profiling/flamegraph/interactions/useCanvasZoomOrScroll';
-import {defined} from 'sentry/utils';
+import type {CSS} from '@sentry/scraps/cssTypes';
+import {Stack} from '@sentry/scraps/layout';
+
+import {defined} from 'sentry/utils/defined';
 import {
   CanvasPoolManager,
   useCanvasScheduler,
@@ -22,19 +21,27 @@ import {FlamegraphTextRenderer} from 'sentry/utils/profiling/renderers/flamegrap
 import {Rect} from 'sentry/utils/profiling/speedscope';
 import {formatTo} from 'sentry/utils/profiling/units/units';
 
+import {useCanvasScroll} from './interactions/useCanvasScroll';
+import {useCanvasZoomOrScroll} from './interactions/useCanvasZoomOrScroll';
+import {FlamegraphTooltip} from './flamegraphTooltip';
+
 interface FlamegraphPreviewProps {
   flamegraph: FlamegraphModel;
   relativeStartTimestamp: number;
   relativeStopTimestamp: number;
-  renderText?: boolean;
+  /**
+   * Start the preview at the root instead of the innermost frames in the
+   * window. Use it when previewing a whole profile rather than a span.
+   */
+  anchorAtRoot?: boolean;
   updateFlamegraphView?: (canvasView: CanvasView<FlamegraphModel> | null) => void;
 }
 
 export function FlamegraphPreview({
+  anchorAtRoot,
   flamegraph,
   relativeStartTimestamp,
   relativeStopTimestamp,
-  renderText = true,
   updateFlamegraphView,
 }: FlamegraphPreviewProps) {
   const [configSpaceCursor, setConfigSpaceCursor] = useState<vec2 | null>(null);
@@ -69,7 +76,8 @@ export function FlamegraphPreview({
       flamegraph,
       canvasView.configView,
       formatTo(relativeStartTimestamp, 'second', flamegraph.unit),
-      formatTo(relativeStopTimestamp, 'second', flamegraph.unit)
+      formatTo(relativeStopTimestamp, 'second', flamegraph.unit),
+      {anchorAtRoot}
     );
 
     canvasView.setConfigView(configView);
@@ -77,6 +85,7 @@ export function FlamegraphPreview({
 
     return canvasView;
   }, [
+    anchorAtRoot,
     flamegraph,
     flamegraphCanvas,
     flamegraphTheme,
@@ -113,7 +122,7 @@ export function FlamegraphPreview({
   // when we register/unregister these top level listeners.
   useLayoutEffect(() => {
     if (!flamegraphCanvas || !flamegraphView) {
-      return undefined;
+      return;
     }
 
     const onTransformConfigView = (
@@ -139,7 +148,7 @@ export function FlamegraphPreview({
 
   useEffect(() => {
     if (!flamegraphCanvas || !flamegraphView || !flamegraphRenderer || !textRenderer) {
-      return undefined;
+      return;
     }
 
     const clearOverlayCanvas = () => {
@@ -157,40 +166,27 @@ export function FlamegraphPreview({
       );
     };
 
-    const drawText = renderText
-      ? () => {
-          textRenderer.draw(
-            flamegraphView.toOriginConfigView(flamegraphView.configView),
-            flamegraphView.fromTransformedConfigView(flamegraphCanvas.physicalSpace)
-          );
-        }
-      : null;
+    const drawText = () => {
+      textRenderer.draw(
+        flamegraphView.toOriginConfigView(flamegraphView.configView),
+        flamegraphView.fromTransformedConfigView(flamegraphCanvas.physicalSpace)
+      );
+    };
 
     scheduler.registerBeforeFrameCallback(clearOverlayCanvas);
     scheduler.registerBeforeFrameCallback(drawRectangles);
-    if (drawText) {
-      scheduler.registerBeforeFrameCallback(drawText);
-    }
+    scheduler.registerBeforeFrameCallback(drawText);
 
     scheduler.draw();
 
     return () => {
       scheduler.unregisterBeforeFrameCallback(clearOverlayCanvas);
       scheduler.unregisterBeforeFrameCallback(drawRectangles);
-      if (drawText) {
-        scheduler.unregisterBeforeFrameCallback(drawText);
-      }
+      scheduler.unregisterBeforeFrameCallback(drawText);
     };
-  }, [
-    flamegraphRenderer,
-    flamegraphView,
-    flamegraphCanvas,
-    renderText,
-    scheduler,
-    textRenderer,
-  ]);
+  }, [flamegraphRenderer, flamegraphView, flamegraphCanvas, scheduler, textRenderer]);
 
-  const hoveredNode: FlamegraphFrame | null = useMemo(() => {
+  const hoveredNode = useMemo(() => {
     if (!configSpaceCursor || !flamegraphRenderer) {
       return null;
     }
@@ -217,7 +213,7 @@ export function FlamegraphPreview({
     setConfigSpaceCursor(null);
   }, []);
 
-  const canvasBounds = useResizeCanvasObserver(
+  useResizeCanvasObserver(
     flamegraphCanvases,
     canvasPoolManager,
     flamegraphCanvas,
@@ -238,14 +234,13 @@ export function FlamegraphPreview({
   });
 
   return (
-    <CanvasContainer>
+    <Stack height="100%" position="relative">
       <Canvas
         ref={setFlamegraphCanvasRef}
         onMouseMove={onCanvasMouseMove}
         onMouseLeave={onCanvasMouseLeave}
       />
-      {renderText &&
-      flamegraphCanvas &&
+      {flamegraphCanvas &&
       flamegraphRenderer &&
       flamegraphView &&
       configSpaceCursor &&
@@ -257,11 +252,10 @@ export function FlamegraphPreview({
           flamegraphCanvas={flamegraphCanvas}
           flamegraphRenderer={flamegraphRenderer}
           flamegraphView={flamegraphView}
-          canvasBounds={canvasBounds}
           platform={undefined}
         />
       ) : null}
-    </CanvasContainer>
+    </Stack>
   );
 }
 
@@ -279,17 +273,20 @@ export function FlamegraphPreview({
  *   on using the maximum depth of the whole flamechart and adjusting the config
  *   view because the window selected may be shallower and would result in the
  *   preview to show a lot of whitespace.
+ *
+ * Both of those bias towards the innermost frames, which is what a preview
+ * scoped to a span wants. A preview of a whole profile wants the opposite: pass
+ * `anchorAtRoot` to start at the root, so the wide top frames make the preview
+ * legible as a flamechart instead of opening on a slab of leaf frames.
  */
 export function computePreviewConfigView(
   flamegraph: FlamegraphModel,
   configView: Rect,
   relativeStartNs: number,
-  relativeStopNs: number
-): {
-  configView: Rect;
-  mode: CanvasView<FlamegraphModel>['mode'];
-} {
-  if (flamegraph.depth < configView.height) {
+  relativeStopNs: number,
+  {anchorAtRoot = false}: {anchorAtRoot?: boolean} = {}
+): {configView: Rect; mode: CanvasView<FlamegraphModel>['mode']} {
+  if (anchorAtRoot || flamegraph.depth < configView.height) {
     // if the flamegraph height is less than the config view height,
     // the whole flamechart will fit on the view so we can just use y = 0
     return {
@@ -305,7 +302,7 @@ export function computePreviewConfigView(
     };
   }
 
-  const frames: FlamegraphFrame[] = flamegraph.root.children.slice();
+  const frames = flamegraph.root.children.slice();
 
   // If we're using the max depth in the window, then we want to anchor it
   // from the bottom because if the config view grows, we want to show more
@@ -331,8 +328,8 @@ export function computePreviewConfigView(
       }
     }
 
-    for (let i = 0; i < frame.children.length; i++) {
-      frames.push(frame.children[i]!);
+    for (const child of frame.children) {
+      frames.push(child);
     }
   }
 
@@ -362,16 +359,9 @@ export function computePreviewConfigView(
   };
 }
 
-const CanvasContainer = styled('div')`
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  position: relative;
-`;
-
 const Canvas = styled('canvas')<{
-  cursor?: CSSProperties['cursor'];
-  pointerEvents?: CSSProperties['pointerEvents'];
+  cursor?: CSS['cursor'];
+  pointerEvents?: CSS['pointerEvents'];
 }>`
   left: 0;
   top: 0;

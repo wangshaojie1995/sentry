@@ -1,15 +1,12 @@
-import {defined} from 'sentry/utils';
-import type {createContinuousProfileFrameIndex} from 'sentry/utils/profiling/profile/utils';
-
-import {CallTreeNode} from '../callTreeNode';
-import type {Frame} from '../frame';
+import {defined} from 'sentry/utils/defined';
+import {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
+import type {Frame} from 'sentry/utils/profiling/frame';
 
 import {Profile} from './profile';
+import type {createContinuousProfileFrameIndex} from './utils';
 import {sortProfileSamples} from './utils';
 
-type WeightedSample = Profiling.ContinuousProfile['samples'][number] & {
-  weight: number;
-};
+type WeightedSample = Profiling.ContinuousProfile['samples'][number] & {weight: number};
 
 export class ContinuousProfile extends Profile {
   static FromProfile(
@@ -47,13 +44,15 @@ export class ContinuousProfile extends Profile {
     }
 
     const weightedSamples: WeightedSample[] = chunk.samples.map((sample, i) => {
-      // falling back to the current sample timestamp has the effect
-      // of giving the last sample a weight of 0
       const nextSample = chunk.samples[i + 1] ?? sample;
+      const weight = (nextSample.timestamp - sample.timestamp) * 1e3;
       return {
         ...sample,
-        // Chunk timestamps are in seconds, convert them to ms
-        weight: (nextSample.timestamp - sample.timestamp) * 1e3,
+        // Chunk timestamps are in seconds, convert them to ms.
+        // For a single-sample chunk every sample diffs against itself (weight=0),
+        // which would cause the sample to be discarded. Use a 10ms default (100Hz)
+        // so the stack is still visible.
+        weight: weight === 0 && chunk.samples.length === 1 ? 10 : weight,
       };
     });
 
@@ -68,11 +67,9 @@ export class ContinuousProfile extends Profile {
         : weightedSamples;
 
     let frame: Frame | null = null;
-    const resolvedStack: Frame[] = new Array(256); // stack size limit
+    const resolvedStack = Array.from<Frame>({length: 256}); // stack size limit
 
-    for (let i = 0; i < samples.length; i++) {
-      const sample = samples[i]!;
-
+    for (const sample of samples) {
       const stack = chunk.stacks[sample.stack_id];
       let size = 0;
 
@@ -141,10 +138,7 @@ export class ContinuousProfile extends Profile {
       child.lock();
     }
 
-    node.frame.selfWeight += duration;
-
     for (const stackNode of framesInStack) {
-      stackNode.frame.totalWeight += duration;
       stackNode.count++;
     }
 
@@ -166,7 +160,7 @@ export class ContinuousProfile extends Profile {
     throw new Error('Not implemented');
   }
 
-  build(): ContinuousProfile {
+  build(): this {
     this.duration = Math.max(
       this.duration,
       this.weights.reduce((a, b) => a + b, 0)
@@ -205,8 +199,7 @@ export function minTimestampInChunk(
 ): number {
   let timestamp: number | null = null;
 
-  for (let i = 0; i < chunk.samples.length; i++) {
-    const sample = chunk.samples[i]!;
+  for (const sample of chunk.samples) {
     if (!defined(timestamp) || timestamp > sample.timestamp) {
       timestamp = sample.timestamp;
     }

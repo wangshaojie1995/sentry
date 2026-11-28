@@ -1,54 +1,62 @@
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
 import type {Organization} from 'sentry/types/organization';
-import useCustomMeasurements from 'sentry/utils/useCustomMeasurements';
+import {useCustomMeasurements} from 'sentry/utils/useCustomMeasurements';
 import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
-import WidgetBuilderQueryFilterBuilder from 'sentry/views/dashboards/widgetBuilder/components/queryFilterBuilder';
 import {WidgetBuilderProvider} from 'sentry/views/dashboards/widgetBuilder/contexts/widgetBuilderContext';
-import {useSpanTags} from 'sentry/views/explore/contexts/spanTagsContext';
+import {
+  useSpanItemAttributes,
+  useTraceItemDatasetAttributes,
+} from 'sentry/views/explore/hooks/useTraceItemAttributes';
+
+import {WidgetBuilderQueryFilterBuilder} from './queryFilterBuilder';
 
 jest.mock('sentry/utils/useCustomMeasurements');
-jest.mock('sentry/views/explore/contexts/spanTagsContext');
+jest.mock('sentry/views/explore/hooks/useTraceItemAttributes');
 
 describe('QueryFilterBuilder', () => {
   let organization: Organization;
+
   beforeEach(() => {
-    organization = OrganizationFixture({
-      features: ['dashboards-widget-builder-redesign'],
-    });
-    jest.mocked(useCustomMeasurements).mockReturnValue({
-      customMeasurements: {},
-    });
-    jest.mocked(useSpanTags).mockReturnValue({});
+    organization = OrganizationFixture({features: []});
+    jest.mocked(useCustomMeasurements).mockReturnValue({customMeasurements: {}});
+    jest
+      .mocked(useTraceItemDatasetAttributes)
+      .mockReturnValue({attributes: {}, secondaryAliases: {}, isLoading: false});
+    jest
+      .mocked(useSpanItemAttributes)
+      .mockReturnValue({attributes: {}, secondaryAliases: {}, isLoading: false});
 
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/recent-searches/',
+      body: [],
     });
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/trace-items/attributes/',
+      body: [],
+    });
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/tags/', body: []});
   });
 
   it('renders a dataset-specific query filter bar', async () => {
     render(
       <WidgetBuilderProvider>
-        <WidgetBuilderQueryFilterBuilder
-          onQueryConditionChange={() => {}}
-          validatedWidgetResponse={{} as any}
-        />
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
       </WidgetBuilderProvider>,
       {
         organization,
-        router: RouterFixture({
-          location: LocationFixture({
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
             query: {
               query: [],
               dataset: WidgetType.TRANSACTIONS,
               displayType: DisplayType.TABLE,
             },
-          }),
-        }),
+          },
+        },
       }
     );
     expect(
@@ -57,22 +65,16 @@ describe('QueryFilterBuilder', () => {
 
     render(
       <WidgetBuilderProvider>
-        <WidgetBuilderQueryFilterBuilder
-          onQueryConditionChange={() => {}}
-          validatedWidgetResponse={{} as any}
-        />
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
       </WidgetBuilderProvider>,
       {
         organization,
-        router: RouterFixture({
-          location: LocationFixture({
-            query: {
-              query: [],
-              dataset: WidgetType.SPANS,
-              displayType: DisplayType.TABLE,
-            },
-          }),
-        }),
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
+            query: {query: [], dataset: WidgetType.SPANS, displayType: DisplayType.TABLE},
+          },
+        },
       }
     );
     expect(
@@ -83,47 +85,91 @@ describe('QueryFilterBuilder', () => {
   it('renders a legend alias input for charts', async () => {
     render(
       <WidgetBuilderProvider>
-        <WidgetBuilderQueryFilterBuilder
-          onQueryConditionChange={() => {}}
-          validatedWidgetResponse={{} as any}
-        />
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
       </WidgetBuilderProvider>,
       {
         organization,
-        router: RouterFixture({
-          location: LocationFixture({
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
             query: {
               query: [],
               dataset: WidgetType.TRANSACTIONS,
               displayType: DisplayType.LINE,
             },
-          }),
-        }),
+          },
+        },
       }
     );
 
     expect(await screen.findByPlaceholderText('Legend Alias')).toBeInTheDocument();
   });
 
-  it('limits number of filter queries to 3', async () => {
+  it('does not render a legend alias input for the details widget', async () => {
     render(
       <WidgetBuilderProvider>
-        <WidgetBuilderQueryFilterBuilder
-          onQueryConditionChange={() => {}}
-          validatedWidgetResponse={{} as any}
-        />
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
       </WidgetBuilderProvider>,
       {
         organization,
-        router: RouterFixture({
-          location: LocationFixture({
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
             query: {
               query: [],
-              dataset: WidgetType.TRANSACTIONS,
-              displayType: DisplayType.LINE,
+              dataset: WidgetType.SPANS,
+              displayType: DisplayType.DETAILS,
             },
-          }),
-        }),
+          },
+        },
+      }
+    );
+
+    expect(
+      await screen.findByPlaceholderText('Search for spans, users, tags, and more')
+    ).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('Legend Alias')).not.toBeInTheDocument();
+  });
+
+  it('does not allow adding multiple filters for the details widget', async () => {
+    render(
+      <WidgetBuilderProvider>
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
+      </WidgetBuilderProvider>,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
+            query: {
+              query: [],
+              dataset: WidgetType.SPANS,
+              displayType: DisplayType.DETAILS,
+            },
+          },
+        },
+      }
+    );
+
+    expect(
+      await screen.findByPlaceholderText('Search for spans, users, tags, and more')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('+ Add Filter')).not.toBeInTheDocument();
+  });
+
+  it('limits number of filter queries to 3', async () => {
+    render(
+      <WidgetBuilderProvider>
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
+      </WidgetBuilderProvider>,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
+            query: {query: [], dataset: WidgetType.ERRORS, displayType: DisplayType.LINE},
+          },
+        },
       }
     );
 
@@ -136,5 +182,72 @@ describe('QueryFilterBuilder', () => {
     await userEvent.click(await screen.findByText('+ Add Filter'));
 
     expect(screen.queryByText('+ Add Filter')).not.toBeInTheDocument();
+  });
+
+  it('allow adding filters for the spans dataset', async () => {
+    render(
+      <WidgetBuilderProvider>
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
+      </WidgetBuilderProvider>,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
+            query: {query: [], dataset: WidgetType.SPANS, displayType: DisplayType.LINE},
+          },
+        },
+      }
+    );
+
+    expect(await screen.findByText('+ Add Filter')).toBeInTheDocument();
+  });
+
+  it('disables search bar for transaction widgets', async () => {
+    render(
+      <WidgetBuilderProvider>
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
+      </WidgetBuilderProvider>,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
+            query: {
+              query: [],
+              dataset: WidgetType.TRANSACTIONS,
+              displayType: DisplayType.LINE,
+            },
+          },
+        },
+      }
+    );
+
+    const searchBar = await screen.findByPlaceholderText(
+      'Search for events, users, tags, and more'
+    );
+    expect(searchBar).toBeDisabled();
+  });
+
+  it('enables search bar for non-transaction widgets', async () => {
+    render(
+      <WidgetBuilderProvider>
+        <WidgetBuilderQueryFilterBuilder onQueryConditionChange={() => {}} />
+      </WidgetBuilderProvider>,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: '/mock-pathname/',
+            query: {query: [], dataset: WidgetType.ERRORS, displayType: DisplayType.LINE},
+          },
+        },
+      }
+    );
+
+    const searchBar = await screen.findByPlaceholderText(
+      'Search for events, users, tags, and more'
+    );
+    expect(searchBar).toBeEnabled();
   });
 });

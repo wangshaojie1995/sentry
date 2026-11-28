@@ -2,27 +2,19 @@ import {useCallback, useEffect, useRef} from 'react';
 import type {ListState} from '@react-stately/list';
 import type {Key} from '@react-types/shared';
 
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import {type ParseResultToken, Token} from 'sentry/components/searchSyntax/parser';
+import {useSearchQueryBuilderLayout} from 'sentry/components/searchQueryBuilder/context';
+import {Token, type ParseResultToken} from 'sentry/components/searchSyntax/parser';
 
-type DraggingState = {
-  startPos: {
-    x: number;
-    y: number;
-  };
-};
+type DraggingState = {startPos: {x: number; y: number}};
 
-type TokenCoordinate = {
-  key: string;
-  rect: DOMRect;
-};
+type TokenCoordinate = {key: string; rect: DOMRect};
 
 type TokenCoordinateCache = Record<Key, TokenCoordinate>;
 
 // While dragging, we disable pointer events on all non-text tokens to avoid
 // hover effects and other unwanted interactions.
 function setTokenPointerEvents(
-  wrapperRef: React.RefObject<HTMLDivElement>,
+  wrapperRef: React.RefObject<HTMLDivElement | null>,
   enabled: boolean
 ) {
   wrapperRef.current?.querySelectorAll<HTMLElement>('[role="row"]').forEach(row => {
@@ -42,7 +34,7 @@ function setTokenPointerEvents(
  * makes the mesurements only once.
  */
 function measureTokens(
-  wrapperRef: React.RefObject<HTMLDivElement>,
+  wrapperRef: React.RefObject<HTMLDivElement | null>,
   cachedTokenCoordinates: React.MutableRefObject<TokenCoordinateCache | null>
 ) {
   if (cachedTokenCoordinates.current) {
@@ -62,10 +54,7 @@ function measureTokens(
     if (key) {
       const rect = tokenElement.getBoundingClientRect();
 
-      cache[key] = {
-        key,
-        rect,
-      };
+      cache[key] = {key, rect};
     }
   });
 
@@ -86,9 +75,11 @@ function getItemIndexAtPosition(
   x: number,
   y: number
 ) {
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i]!;
-    const coords = coordinates[key]!;
+  for (const [i, key] of keys.entries()) {
+    const coords = coordinates[key];
+    if (!coords) {
+      continue;
+    }
 
     // If we are above this item, we must be in between this and the
     // previous item on the row above it.
@@ -116,7 +107,7 @@ function getItemIndexAtPosition(
  * and should behave similarly to selection within a textarea.
  */
 export function useSelectOnDrag(state: ListState<ParseResultToken>) {
-  const {wrapperRef} = useSearchQueryBuilder();
+  const {wrapperRef} = useSearchQueryBuilderLayout();
   const dragState = useRef<DraggingState | null>(null);
   const cachedTokenCoordinates = useRef<TokenCoordinateCache | null>(null);
   // Mouse move events fire more than once per frame, so we use this ref to
@@ -203,12 +194,7 @@ export function useSelectOnDrag(state: ListState<ParseResultToken>) {
         return;
       }
 
-      dragState.current = {
-        startPos: {
-          x: e.clientX,
-          y: e.clientY,
-        },
-      };
+      dragState.current = {startPos: {x: e.clientX, y: e.clientY}};
     },
     [state]
   );

@@ -1,15 +1,10 @@
-import {useContext} from 'react';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
 
-import HookOrDefault from 'sentry/components/hookOrDefault';
-import {NewTabContext} from 'sentry/views/issueList/utils/newTabContext';
-
-const DataConsentBanner = HookOrDefault({
-  hookName: 'component:data-consent-banner',
+const DataConsentBanner = OverrideOrDefault({
+  overrideName: 'component:data-consent-banner',
   defaultComponent: null,
 });
 
 export function IssuesDataConsentBanner({source}: {source: string}) {
-  const {newViewActive} = useContext(NewTabContext);
-
-  return newViewActive ? null : <DataConsentBanner source={source} />;
+  return <DataConsentBanner source={source} />;
 }

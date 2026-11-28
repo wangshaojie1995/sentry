@@ -1,61 +1,75 @@
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
+import {useMatches, type UIMatch} from 'react-router';
+
 import type {Organization} from 'sentry/types/organization';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useOrganization from 'sentry/utils/useOrganization';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
-import useRouter from 'sentry/utils/useRouter';
-import {Tab, TabPaths} from 'sentry/views/issueDetails/types';
 
-type RouteProps = RouteComponentProps<{groupId: string; eventId?: string}, {}>;
+import {useGroupId} from './groupIdContext';
+import {Tab, TabPaths} from './types';
 
-function getCurrentTab({router}: {router: RouteProps['router']}) {
-  const currentRoute = router.routes[router.routes.length - 1];
+function getCurrentTab({
+  matches,
+  params,
+}: {
+  matches: UIMatch[];
+  params: Record<string, string | undefined>;
+}) {
+  const currentMatch = matches[matches.length - 1];
+  const currentPath = (currentMatch?.handle as {path?: string} | undefined)?.path;
 
-  // If we're in the tag details page ("/tags/:tagKey/")
-  if (router.params.tagKey) {
-    return Tab.TAGS;
+  // If we're in the tag details page ("/distributions/:tagKey/")
+  if (params.tagKey) {
+    return Tab.DISTRIBUTIONS;
   }
-  return (
-    Object.values(Tab).find(tab => currentRoute?.path === TabPaths[tab]) ?? Tab.DETAILS
-  );
+  return Object.values(Tab).find(tab => currentPath === TabPaths[tab]) ?? Tab.DETAILS;
 }
 
 function getCurrentRouteInfo({
-  groupId,
   eventId,
+  groupId,
+  matches,
   organization,
-  router,
+  params,
 }: {
   eventId: string | undefined;
   groupId: string;
+  matches: UIMatch[];
   organization: Organization;
-  router: RouteProps['router'];
-}): {
-  baseUrl: string;
-  currentTab: Tab;
-} {
-  const currentTab = getCurrentTab({router});
+  params: Record<string, string | undefined>;
+}): {baseUrl: string; currentTab: Tab} {
+  const currentTab = getCurrentTab({matches, params});
 
   const baseUrl = normalizeUrl(
     `/organizations/${organization.slug}/issues/${groupId}/${
-      router.params.eventId && eventId ? `events/${eventId}/` : ''
+      params.eventId && eventId ? `events/${eventId}/` : ''
     }`
   );
 
   return {baseUrl, currentTab};
 }
 
-export function useGroupDetailsRoute(): {
-  baseUrl: string;
-  currentTab: Tab;
-} {
+/**
+ * The tab on its own, for components that only need to know where they are.
+ * Unlike `useGroupDetailsRoute()` this needs no `GroupIdProvider`, so it also
+ * works in the sidebar and other places mounted beside the group route.
+ */
+export function useCurrentTab(): Tab {
+  const params = useParams<{tagKey?: string}>();
+  const matches = useMatches();
+  return getCurrentTab({matches, params});
+}
+
+export function useGroupDetailsRoute(): {baseUrl: string; currentTab: Tab} {
   const organization = useOrganization();
-  const params = useParams<{groupId: string; eventId?: string}>();
-  const router = useRouter();
+  const params = useParams<{eventId?: string; tagKey?: string}>();
+  const matches = useMatches();
+  const groupId = useGroupId();
   return getCurrentRouteInfo({
-    groupId: params.groupId,
     eventId: params.eventId,
+    groupId,
+    matches,
     organization,
-    router,
+    params,
   });
 }

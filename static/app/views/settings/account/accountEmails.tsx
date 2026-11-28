@@ -1,85 +1,123 @@
 import {Fragment, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconDelete} from '@sentry/icons/delete';
+import {IconStack} from '@sentry/icons/stack';
+import {useQuery, useMutation, useQueryClient} from '@tanstack/react-query';
+import {z} from 'zod';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {AlertLink} from '@sentry/scraps/alert';
+import {Tag} from '@sentry/scraps/badge';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {defaultFormOptions, FormSearch, useScrapsForm} from '@sentry/scraps/form';
+import {Container, Flex, Grid} from '@sentry/scraps/layout';
+import {toast} from '@sentry/scraps/toast';
+
 import type {RequestOptions} from 'sentry/api';
-import AlertLink from 'sentry/components/alertLink';
-import Tag from 'sentry/components/badge/tag';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import type {FormProps} from 'sentry/components/forms/form';
-import Form from 'sentry/components/forms/form';
-import JsonForm from 'sentry/components/forms/jsonForm';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import PanelItem from 'sentry/components/panels/panelItem';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import accountEmailsFields from 'sentry/data/forms/accountEmails';
-import {IconDelete, IconStack} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {UserEmail} from 'sentry/types/user';
-import type {ApiQueryKey} from 'sentry/utils/queryClient';
-import {useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
+import {PanelItem} from 'sentry/components/panels/panelItem';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {t, tct} from 'sentry/locale';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {RequestError} from 'sentry/utils/requestError/requestError';
+import {useApi} from 'sentry/utils/useApi';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
 
-const ENDPOINT = '/users/me/emails/';
+import {emailsOptions} from './emailsOptions';
+
+const ENDPOINT = getApiUrl('/users/$userId/emails/', {path: {userId: 'me'}});
+
+const schema = z.object({email: z.email(t('Enter a valid email address'))});
 
 function AccountEmails() {
   const queryClient = useQueryClient();
 
-  const handleSubmitSuccess: FormProps['onSubmitSuccess'] = (response, model, id) => {
-    queryClient.invalidateQueries({queryKey: makeEmailsEndpointKey()});
+  const mutation = useMutation({
+    mutationFn: (data: z.infer<typeof schema>) =>
+      fetchMutation<{detail?: string}>({url: ENDPOINT, method: 'POST', data}),
+    onSuccess: response => {
+      queryClient.invalidateQueries({queryKey: emailsOptions.queryKey});
+      if (response?.detail) {
+        toast.success(response.detail);
+      }
+    },
+    onError: error => {
+      if (error instanceof RequestError) {
+        const errorMessage = error.responseJSON?.detail;
+        if (typeof errorMessage === 'string') {
+          toast.error(errorMessage);
+        } else {
+          toast.error(errorMessage?.message ?? t('An unknown error occurred.'));
+        }
+      }
+    },
+  });
 
-    if (id !== undefined) {
-      model.setValue(id, '');
-    }
-
-    if (response?.detail) {
-      addSuccessMessage(response.detail);
-    }
-  };
-
-  const handleSubmitError: FormProps['onSubmitError'] = (error, _model, _id) => {
-    const errorMessage = error?.responseJSON?.detail;
-
-    if (errorMessage) {
-      addErrorMessage(errorMessage);
-    }
-  };
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues: {email: ''},
+    validators: {onDynamic: schema},
+    onSubmit: ({value, formApi}) => {
+      return mutation
+        .mutateAsync(value)
+        .then(() => {
+          formApi.reset();
+        })
+        .catch(() => {});
+    },
+  });
 
   return (
     <Fragment>
       <SentryDocumentTitle title={t('Emails')} />
       <SettingsPageHeader title={t('Email Addresses')} />
       <EmailAddresses />
-      <Form
-        apiMethod="POST"
-        apiEndpoint={ENDPOINT}
-        saveOnBlur
-        allowUndo={false}
-        onSubmitSuccess={handleSubmitSuccess}
-        onSubmitError={handleSubmitError}
-      >
-        <JsonForm forms={accountEmailsFields} />
-      </Form>
+      <FormSearch route="/settings/account/emails/">
+        <form.AppForm form={form}>
+          <form.FieldGroup title={t('Add Secondary Emails')}>
+            <form.AppField name="email">
+              {field => (
+                <field.Layout.Row
+                  label={t('Additional Email')}
+                  hintText={t('Designate an alternative email for this account')}
+                >
+                  <field.Input
+                    type="email"
+                    value={field.state.value}
+                    onChange={field.handleChange}
+                    placeholder={t('e.g. secondary@example.com')}
+                  />
+                </field.Layout.Row>
+              )}
+            </form.AppField>
+          </form.FieldGroup>
+          <Flex justify="end">
+            <form.SubmitButton>{t('Add email')}</form.SubmitButton>
+          </Flex>
+        </form.AppForm>
+      </FormSearch>
 
-      <AlertLink to="/settings/account/notifications" icon={<IconStack />}>
-        {t('Want to change how many emails you get? Use the notifications panel.')}
-      </AlertLink>
+      <Container paddingTop="xl">
+        <AlertLink.Container>
+          <AlertLink
+            to="/settings/account/notifications/"
+            trailingItems={<IconStack />}
+            variant="info"
+          >
+            {t('Want to change how many emails you get? Use the notifications panel.')}
+          </AlertLink>
+        </AlertLink.Container>
+      </Container>
     </Fragment>
   );
 }
 
 export default AccountEmails;
-
-function makeEmailsEndpointKey(): ApiQueryKey {
-  return [ENDPOINT];
-}
 
 export function EmailAddresses() {
   const api = useApi();
@@ -89,7 +127,7 @@ export function EmailAddresses() {
     isPending,
     isError,
     refetch,
-  } = useApiQuery<UserEmail[]>(makeEmailsEndpointKey(), {staleTime: 0, gcTime: 0});
+  } = useQuery({...emailsOptions, gcTime: 0});
 
   if (isPending || isUpdating) {
     return (
@@ -111,8 +149,8 @@ export function EmailAddresses() {
     api
       .requestPromise(endpoint, requestParams)
       .catch(err => {
-        if (err?.responseJSON?.email) {
-          addErrorMessage(err.responseJSON.email);
+        if (err instanceof RequestError && typeof err?.responseJSON?.email === 'string') {
+          toast.error(err.responseJSON.email);
         }
       })
       .finally(() => {
@@ -122,24 +160,15 @@ export function EmailAddresses() {
   }
 
   const handleSetPrimary = (email: string) => {
-    doApiCall(ENDPOINT, {
-      method: 'PUT',
-      data: {email},
-    });
+    doApiCall(ENDPOINT, {method: 'PUT', data: {email}});
   };
 
   const handleRemove = (email: string) => {
-    doApiCall(ENDPOINT, {
-      method: 'DELETE',
-      data: {email},
-    });
+    doApiCall(ENDPOINT, {method: 'DELETE', data: {email}});
   };
 
   const handleVerify = (email: string) => {
-    doApiCall(`${ENDPOINT}confirm/`, {
-      method: 'POST',
-      data: {email},
-    });
+    doApiCall(`${ENDPOINT}confirm/`, {method: 'POST', data: {email}});
   };
 
   const primary = emails.find(({isPrimary}) => isPrimary);
@@ -171,7 +200,6 @@ type EmailRowProps = {
   email: string;
   onRemove: (email: string) => void;
   onVerify: (email: string) => void;
-  hideRemove?: boolean;
   isPrimary?: boolean;
   isVerified?: boolean;
   onSetPrimary?: (email: string) => void;
@@ -184,16 +212,15 @@ function EmailRow({
   onSetPrimary,
   isVerified,
   isPrimary,
-  hideRemove,
 }: EmailRowProps) {
   return (
     <EmailItem>
-      <EmailTags>
+      <Grid align="center" gap="md" flow="column">
         {email}
-        {!isVerified && <Tag type="warning">{t('Unverified')}</Tag>}
-        {isPrimary && <Tag type="success">{t('Primary')}</Tag>}
-      </EmailTags>
-      <ButtonBar gap={1}>
+        {!isVerified && <Tag variant="warning">{t('Unverified')}</Tag>}
+        {isPrimary && <Tag variant="success">{t('Primary')}</Tag>}
+      </Grid>
+      <Grid flow="column" align="center" gap="md">
         {!isPrimary && isVerified && (
           <Button size="sm" onClick={() => onSetPrimary?.(email)}>
             {t('Set as primary')}
@@ -204,27 +231,27 @@ function EmailRow({
             {t('Resend verification')}
           </Button>
         )}
-        {!hideRemove && !isPrimary && (
-          <Button
-            aria-label={t('Remove email')}
-            data-test-id="remove"
+        {!isPrimary && (
+          <Confirm
+            onConfirm={() => onRemove(email)}
             priority="danger"
-            size="sm"
-            icon={<IconDelete />}
-            onClick={() => onRemove(email)}
-          />
+            message={tct('Are you sure you want to remove [email]?', {
+              email: <strong>{email}</strong>,
+            })}
+          >
+            <Button
+              aria-label={t('Remove email')}
+              data-test-id="remove"
+              variant="danger"
+              size="sm"
+              icon={<IconDelete />}
+            />
+          </Confirm>
         )}
-      </ButtonBar>
+      </Grid>
     </EmailItem>
   );
 }
-
-const EmailTags = styled('div')`
-  display: grid;
-  grid-auto-flow: column;
-  gap: ${space(1)};
-  align-items: center;
-`;
 
 const EmailItem = styled(PanelItem)`
   justify-content: space-between;

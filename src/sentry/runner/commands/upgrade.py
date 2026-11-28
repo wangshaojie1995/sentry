@@ -3,9 +3,19 @@ from django.conf import settings
 from django.db import connections
 from django.db.utils import ProgrammingError
 
+from sentry.new_migrations.monkey.executor import SentryMigrationExecutor
 from sentry.runner.decorators import configuration
 from sentry.signals import post_upgrade
 from sentry.silo.base import SiloMode
+
+
+def _check_big_ints() -> None:
+    if not getattr(settings, "SENTRY_USE_BIG_INTS", True):
+        raise click.ClickException(
+            "It looks like you have `SENTRY_USE_BIG_INTS = False` configured.  "
+            "sentry now only supports `bigint`.  "
+            "you will want to alter your integer types in your tables and then remove the setting from your configuration"
+        )
 
 
 def _check_history() -> None:
@@ -26,9 +36,8 @@ def _check_history() -> None:
 
     # Either of these migrations need to have been run for us to proceed.
     migration_heads = (
-        # not a squash, but migration history was "rebased" before this to eliminate
-        # `index_together` for django 5.1 upgrade
-        "0642_index_together_release",
+        "0904_onboarding_task_project_id_idx",  # pre-squash
+        "0001_squashed_0904_onboarding_task_project_id_idx",  # post-squash
     )
 
     # If we haven't run all the migration up to the latest squash abort.
@@ -53,12 +62,23 @@ def _upgrade(
 ) -> None:
     from django.core.management import call_command as dj_call_command
 
+    _check_big_ints()
     _check_history()
 
     for db_conn in settings.DATABASES.keys():
         # Run migrations on all non-read replica connections.
         # This is used for sentry.io as our production database runs on multiple hosts.
         if not settings.DATABASES[db_conn].get("REPLICA_OF", False):
+            # We want the noop case to be quickly skipped.
+            click.echo(f"Checking for migrations to run for {db_conn}")
+            conn = connections[db_conn]
+            executor = SentryMigrationExecutor(conn)
+            targets = executor.loader.graph.leaf_nodes()
+            plan = executor.migration_plan(targets)
+            if not plan:
+                click.echo(f"No migrations to run for {db_conn}")
+                continue
+
             click.echo(f"Running migrations for {db_conn}")
             dj_call_command(
                 "migrate",
@@ -74,11 +94,12 @@ def _upgrade(
         nodestore.backend.bootstrap()
 
     if create_kafka_topics:
-        from sentry.conf.types.kafka_definition import Topic
+        from sentry_kafka_schemas import list_topics
+
         from sentry.utils.batching_kafka_consumer import create_topics
         from sentry.utils.kafka_config import get_topic_definition
 
-        for topic in Topic:
+        for topic in list_topics():
             topic_defn = get_topic_definition(topic)
             create_topics(topic_defn["cluster"], [topic_defn["real_topic_name"]])
 

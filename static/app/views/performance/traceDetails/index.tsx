@@ -1,202 +1,305 @@
-import {Component} from 'react';
+import {Fragment, useMemo} from 'react';
+import {SEARCH_PAGE__SERVER_RENDERING__TYPE} from '@sentry/conventions/attributes/search';
+import * as Sentry from '@sentry/react';
 
-import type {Client} from 'sentry/api';
-import * as Layout from 'sentry/components/layouts/thirds';
-import NoProjectMessage from 'sentry/components/noProjectMessage';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {ALL_ACCESS_PROJECTS} from 'sentry/constants/pageFilters';
+import {Stack, type FlexProps} from '@sentry/scraps/layout';
+
+import {NoProjectMessage} from 'sentry/components/noProjectMessage';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
 import type {Organization} from 'sentry/types/organization';
-import EventView from 'sentry/utils/discover/eventView';
-import {QueryError} from 'sentry/utils/discover/genericDiscoverQuery';
-import {TraceFullDetailedQuery} from 'sentry/utils/performance/quickTrace/traceFullQuery';
-import TraceMetaQuery from 'sentry/utils/performance/quickTrace/traceMetaQuery';
-import type {
-  TraceMeta,
-  TraceSplitResults,
-} from 'sentry/utils/performance/quickTrace/types';
-import {decodeScalar} from 'sentry/utils/queryString';
-import withApi from 'sentry/utils/withApi';
-import withOrganization from 'sentry/utils/withOrganization';
-import type {TraceTree} from 'sentry/views/performance/newTraceDetails/traceModels/traceTree';
+import {useHasProjectAccess} from 'sentry/utils/useHasProjectAccess';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {ViewportConstrainedPage} from 'sentry/views/explore/components/viewportConstrainedPage';
+import {isLogsEnabled} from 'sentry/views/explore/logs/isLogsEnabled';
+import {canUseMetricsUI} from 'sentry/views/explore/metrics/metricsFlags';
+import {useLLMContext} from 'sentry/views/seerExplorer/contexts/llmContext';
+import {registerLLMContext} from 'sentry/views/seerExplorer/contexts/registerLLMContext';
 
-import {TraceView as TraceViewV1} from './../newTraceDetails';
-import TraceDetailsContent from './content';
-import {DEFAULT_TRACE_ROWS_LIMIT} from './limitExceededMessage';
-import NewTraceDetailsContent from './newTraceDetailsContent';
-import {getTraceSplitResults} from './utils';
+import {useTrace} from './traceApi/useTrace';
+import {useTraceMeta} from './traceApi/useTraceMeta';
+import {useTraceRootEvent} from './traceApi/useTraceRootEvent';
+import {useTraceTree} from './traceApi/useTraceTree';
+import {TraceAiTab} from './traceDrawer/tabs/traceAiTab';
+import {TraceProfiles} from './traceDrawer/tabs/traceProfiles';
+import type {TraceTree} from './traceModels/traceTree';
+import {
+  DEFAULT_TRACE_VIEW_PREFERENCES,
+  getInitialTracePreferences,
+} from './traceState/tracePreferences';
+import {TraceStateProvider} from './traceState/traceStateProvider';
+import {ErrorsOnlyWarnings} from './traceTypeWarnings/errorsOnlyWarnings';
+import {PartialTraceDataWarning} from './traceTypeWarnings/partialTraceDataWarning';
+import {TraceMetaDataHeader} from './traceHeader';
+import {TraceViewMetricsProviderWrapper, TraceViewMetricsSection} from './traceMetrics';
+import {
+  TraceViewLogsPageDataProvider,
+  TraceViewLogsQueryParamsProvider,
+  TraceViewLogsSection,
+} from './traceOurlogs';
+import {TraceTabsAndVitals} from './traceTabsAndVitals';
+import {TraceWaterfall} from './traceWaterfall';
+import {useTraceEventView} from './useTraceEventView';
+import {TraceLayoutTabKeys, useTraceLayoutTabs} from './useTraceLayoutTabs';
+import {useTraceOverviewData} from './useTraceOverviewData';
+import {useTraceQueryParams} from './useTraceQueryParams';
+import {useTraceStateAnalytics} from './useTraceStateAnalytics';
 
-type Props = RouteComponentProps<{traceSlug: string}, {}> & {
-  api: Client;
-  organization: Organization;
-};
-
-type State = {
-  limit: number;
-};
-
-class TraceSummary extends Component<Props> {
-  state: State = {
-    limit: DEFAULT_TRACE_ROWS_LIMIT,
-  };
-
-  componentDidMount(): void {
-    const {query} = this.props.location;
-
-    if (query.limit) {
-      this.setState({limit: query.limit});
-    }
-  }
-
-  handleLimitChange = (newLimit: number) => {
-    this.setState({limit: newLimit});
-  };
-
-  getDocumentTitle(): string {
-    return [t('Trace Details'), t('Performance')].join(' — ');
-  }
-
-  getTraceSlug(): string {
-    const {traceSlug} = this.props.params;
-    return typeof traceSlug === 'string' ? traceSlug.trim() : '';
-  }
-
-  getDateSelection() {
-    const {location} = this.props;
-    const queryParams = normalizeDateTimeParams(location.query, {
-      allowAbsolutePageDatetime: true,
+function decodeTraceSlug(maybeSlug: string | undefined): string {
+  if (!maybeSlug || maybeSlug === 'null' || maybeSlug === 'undefined') {
+    Sentry.withScope(scope => {
+      scope.setFingerprint(['trace-null-slug']);
+      Sentry.captureMessage('Trace slug is empty');
     });
-    const start = decodeScalar(queryParams.start);
-    const end = decodeScalar(queryParams.end);
-    const statsPeriod = decodeScalar(queryParams.statsPeriod);
-    return {start, end, statsPeriod};
+
+    return '';
   }
 
-  getTraceEventView() {
-    const traceSlug = this.getTraceSlug();
-    const {start, end, statsPeriod} = this.getDateSelection();
-
-    return EventView.fromSavedQuery({
-      id: undefined,
-      name: `Events with Trace ID ${traceSlug}`,
-      fields: ['title', 'event.type', 'project', 'timestamp'],
-      orderby: '-timestamp',
-      query: `trace:${traceSlug}`,
-      projects: [ALL_ACCESS_PROJECTS],
-      version: 2,
-      start,
-      end,
-      range: statsPeriod,
-    });
-  }
-
-  renderContent() {
-    const {location, organization, params} = this.props;
-    const traceSlug = this.getTraceSlug();
-    const {start, end, statsPeriod} = this.getDateSelection();
-    const dateSelected = Boolean(statsPeriod || (start && end));
-    const backend = decodeScalar(location.query.backend);
-
-    const content = ({
-      isLoading,
-      error,
-      traces,
-      meta,
-    }: {
-      error: QueryError | null;
-      isLoading: boolean;
-      meta: TraceMeta | null;
-      traces: (TraceTree.Transaction[] | TraceSplitResults<TraceTree.Transaction>) | null;
-    }) => {
-      const {transactions, orphanErrors} = getTraceSplitResults<TraceTree.Transaction>(
-        traces ?? [],
-        organization
-      );
-
-      const commonProps = {
-        location,
-        organization,
-        params,
-        traceSlug,
-        traceEventView: this.getTraceEventView(),
-        dateSelected,
-        isLoading,
-        error,
-        orphanErrors,
-        traces: transactions ?? (traces as TraceTree.Transaction[]),
-        meta,
-        handleLimitChange: this.handleLimitChange,
-      };
-
-      return organization.features.includes('performance-trace-details') ? (
-        <NewTraceDetailsContent {...commonProps} />
-      ) : (
-        <TraceDetailsContent {...commonProps} />
-      );
-    };
-
-    if (!dateSelected) {
-      return content({
-        isLoading: false,
-        error: new QueryError('date selection not specified'),
-        traces: null,
-        meta: null,
-      });
-    }
-
-    return (
-      <TraceFullDetailedQuery
-        type={backend === 'indexedSpans' ? 'spans' : 'detailed'}
-        location={location}
-        orgSlug={organization.slug}
-        traceId={traceSlug}
-        start={start}
-        end={end}
-        statsPeriod={statsPeriod}
-        limit={this.state.limit}
-      >
-        {traceResults => (
-          <TraceMetaQuery
-            location={location}
-            orgSlug={organization.slug}
-            traceId={traceSlug}
-            start={start}
-            end={end}
-            statsPeriod={statsPeriod}
-          >
-            {metaResults =>
-              content({
-                isLoading: traceResults.isLoading || metaResults.isLoading,
-                error: traceResults.error || metaResults.error,
-                traces: traceResults.traces as unknown as TraceTree.Transaction[],
-                meta: metaResults.meta,
-              })
-            }
-          </TraceMetaQuery>
-        )}
-      </TraceFullDetailedQuery>
-    );
-  }
-
-  render() {
-    const {organization} = this.props;
-
-    if (organization.features.includes('trace-view-v1')) {
-      return <TraceViewV1 />;
-    }
-
-    return (
-      <SentryDocumentTitle title={this.getDocumentTitle()} orgSlug={organization.slug}>
-        <Layout.Page>
-          <NoProjectMessage organization={organization}>
-            {this.renderContent()}
-          </NoProjectMessage>
-        </Layout.Page>
-      </SentryDocumentTitle>
-    );
-  }
+  return maybeSlug.trim();
 }
 
-export default withOrganization(withApi(TraceSummary));
+const TRACE_VIEW_PREFERENCES_KEY = 'trace-waterfall-preferences';
+
+export default function TraceView() {
+  const params = useParams<{traceSlug?: string}>();
+  const traceSlug = useMemo(() => decodeTraceSlug(params.traceSlug), [params.traceSlug]);
+
+  const preferences = useMemo(
+    () =>
+      getInitialTracePreferences(
+        TRACE_VIEW_PREFERENCES_KEY,
+        DEFAULT_TRACE_VIEW_PREFERENCES,
+        'trace_view'
+      ),
+    []
+  );
+
+  return (
+    <TraceViewLogsQueryParamsProvider traceSlug={traceSlug}>
+      <TraceStateProvider
+        initialPreferences={preferences}
+        preferencesStorageKey={TRACE_VIEW_PREFERENCES_KEY}
+      >
+        <TraceViewImpl traceSlug={traceSlug} />
+      </TraceStateProvider>
+    </TraceViewLogsQueryParamsProvider>
+  );
+}
+
+function TraceViewImplInner({traceSlug}: {traceSlug: string}) {
+  const organization = useOrganization();
+  const logsEnabled = isLogsEnabled(organization);
+  const metricsEnabled = canUseMetricsUI(organization);
+  const queryParams = useTraceQueryParams();
+  const traceEventView = useTraceEventView(traceSlug, queryParams);
+  const meta = useTraceMeta({traceSlug, timestamp: queryParams.timestamp});
+
+  const trace = useTrace({
+    traceSlug,
+    timestamp: queryParams.timestamp,
+    additionalAttributes: [
+      'thread.id',
+      'transaction.span_id',
+      'tags[browser.performance.time_origin,number]',
+      'tags[performance.timeOrigin,number]',
+      'gen_ai.operation.type',
+      'http.response.status_code',
+      'span.status',
+      // Marks pageloads of reused pages, see TraceTree.AddServerRenderPlaceholders
+      SEARCH_PAGE__SERVER_RENDERING__TYPE,
+    ],
+  });
+  const tree = useTraceTree({trace, replay: null});
+  const overview = useTraceOverviewData({
+    logsEnabled,
+    meta: meta.data,
+    metricsEnabled,
+    queryParams,
+    traceSlug,
+    tree,
+  });
+  useTraceStateAnalytics({
+    trace,
+    meta,
+    organization,
+    traceTreeSource: 'trace_view',
+    tree,
+  });
+
+  const rootEventResults = useTraceRootEvent({
+    tree,
+    logs: overview.logs.representative,
+    logsRoutingHint: overview.logs.routingHint,
+    timestamp: queryParams.timestamp,
+    traceId: traceSlug,
+  });
+
+  const tabsConfig = useTraceLayoutTabs({
+    isLoading:
+      meta.status === 'pending' || tree.type === 'loading' || overview.isTabLoading,
+    tree,
+    meta: meta.data,
+    logsEnabled,
+    metricsEnabled,
+    overview,
+  });
+  const {currentTab} = tabsConfig;
+  const isResolvingEmptyTraceTab = tree.type === 'empty' && tabsConfig.isLoading;
+
+  const traceNode = tree.root.children[0];
+  const traceErrors = useMemo(() => {
+    if (!traceNode) {
+      return [];
+    }
+
+    const errorsByEventId = new Map<string, TraceTree.TraceErrorIssue>();
+    for (const error of traceNode.errors) {
+      errorsByEventId.set(error.event_id, error);
+    }
+
+    return Array.from(errorsByEventId.values());
+  }, [traceNode]);
+
+  const traceStartMs = traceNode?.space[0] ?? 0;
+  const traceStartSeconds = traceStartMs > 0 ? traceStartMs / 1000 : 0;
+
+  // Push trace metadata into the LLM context tree for Seer Explorer.
+  useLLMContext({
+    contextHint:
+      'Sentry trace detail page. services lists the projects (services) involved in this trace. ' +
+      'You can get the trace waterfall or focus on a specific span, get event details or issue aggregate stats, ' +
+      'get log attributes or metric attributes by trace ID, view a profile flamegraph, ' +
+      'and search live telemetry for related spans/errors/logs/metrics.',
+    traceId: traceSlug,
+    activeTab: currentTab,
+    durationMs: tree.root.children[0]?.space?.[1],
+    nodeCount: tree.list.length,
+    services: Array.from(tree.projects.values()).map(p => p.slug),
+    errors: meta.data?.errorsCount,
+    performanceIssues: meta.data?.performanceIssuesCount,
+    spanCount: meta.data?.spansCount,
+    webVitals: tree.indicators.map(i => ({
+      type: i.type,
+      label: i.label,
+      value: i.measurement.value,
+      unit: i.measurement.unit,
+      poor: i.poor,
+    })),
+  });
+
+  const content = (
+    <ViewportConstrainedPage>
+      <TraceMetaDataHeader
+        rootEventResults={rootEventResults}
+        tree={tree}
+        metaResults={meta}
+        organization={organization}
+        overview={overview}
+        traceSlug={traceSlug}
+      />
+      <TraceInnerLayout>
+        <TraceTabsAndVitals
+          tabsConfig={tabsConfig}
+          rootEventResults={rootEventResults}
+          tree={tree}
+        />
+        {isResolvingEmptyTraceTab ? null : currentTab === TraceLayoutTabKeys.WATERFALL ? (
+          <Fragment>
+            <ErrorsOnlyWarnings
+              tree={tree}
+              traceSlug={traceSlug}
+              organization={organization}
+            />
+            <PartialTraceDataWarning
+              timestamp={queryParams.timestamp}
+              logs={overview.logs.representative}
+              tree={tree}
+            />
+            <TraceWaterfall
+              tree={tree}
+              trace={trace}
+              meta={meta}
+              replay={null}
+              source="performance"
+              rootEventResults={rootEventResults}
+              traceSlug={traceSlug}
+              traceEventView={traceEventView}
+              organization={organization}
+              hideIfNoData={false}
+            />
+          </Fragment>
+        ) : currentTab === TraceLayoutTabKeys.PROFILES ? (
+          <TraceProfiles tree={tree} />
+        ) : currentTab === TraceLayoutTabKeys.LOGS ? (
+          <TraceViewLogsPageDataProvider>
+            <TraceViewLogsSection
+              errors={traceErrors}
+              fallbackTimestampSeconds={traceStartSeconds}
+            />
+          </TraceViewLogsPageDataProvider>
+        ) : currentTab === TraceLayoutTabKeys.METRICS ? (
+          <TraceViewMetricsProviderWrapper traceSlug={traceSlug}>
+            <TraceViewMetricsSection />
+          </TraceViewMetricsProviderWrapper>
+        ) : currentTab === TraceLayoutTabKeys.AI_SPANS ? (
+          <TraceAiTab traceSlug={traceSlug} />
+        ) : null}
+      </TraceInnerLayout>
+    </ViewportConstrainedPage>
+  );
+
+  const isInitialTraceLoading =
+    Boolean(traceSlug) &&
+    (meta.status === 'pending' || trace.status === 'pending' || tree.type === 'loading');
+
+  return (
+    <SentryDocumentTitle
+      title={`${t('Trace Details')} - ${traceSlug}`}
+      orgSlug={organization.slug}
+    >
+      <TraceProjectGuard
+        organization={organization}
+        suppressMessage={isInitialTraceLoading}
+      >
+        {content}
+      </TraceProjectGuard>
+    </SentryDocumentTitle>
+  );
+}
+
+const TraceViewImpl = registerLLMContext('trace', TraceViewImplInner);
+
+function TraceProjectGuard({
+  children,
+  organization,
+  suppressMessage,
+}: {
+  children: React.ReactNode;
+  organization: Organization;
+  suppressMessage: boolean;
+}) {
+  const {hasProjectAccess, projectsLoaded} = useHasProjectAccess();
+
+  if (suppressMessage || hasProjectAccess || !projectsLoaded) {
+    return <Fragment>{children}</Fragment>;
+  }
+
+  return <NoProjectMessage organization={organization}>{children}</NoProjectMessage>;
+}
+
+function TraceInnerLayout(props: FlexProps) {
+  return (
+    <Stack
+      {...props}
+      background="primary"
+      gap="md"
+      paddingLeft="xl"
+      paddingRight="xl"
+      paddingTop="lg"
+      paddingBottom="lg"
+      flex="1"
+      overflowY="auto"
+    />
+  );
+}

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from sentry.incidents.grouptype import MetricIssue
 from sentry.issues.occurrence_consumer import _process_message
 from sentry.issues.status_change_consumer import bulk_get_groups_from_fingerprints
 from sentry.models.activity import Activity
 from sentry.models.group import Group, GroupStatus
 from sentry.models.grouphistory import GroupHistory, GroupHistoryStatus
 from sentry.models.groupinbox import GroupInbox, GroupInboxReason
+from sentry.models.groupopenperiod import get_latest_open_period
+from sentry.models.groupopenperiodactivity import GroupOpenPeriodActivity, OpenPeriodActivityType
 from sentry.testutils.pytest.fixtures import django_db_all
 from sentry.types.activity import ActivityType
 from sentry.types.group import GroupSubStatus, PriorityLevel
@@ -20,6 +24,8 @@ def get_test_message_status_change(
     fingerprint: list[str] | None = None,
     new_status: int = GroupStatus.RESOLVED,
     new_substatus: int | None = None,
+    detector_id: int | None = None,
+    update_date: datetime | None = None,
 ) -> dict[str, Any]:
     payload = {
         "project_id": project_id,
@@ -27,7 +33,11 @@ def get_test_message_status_change(
         "new_status": new_status,
         "new_substatus": new_substatus,
         "payload_type": "status_change",
+        "detector_id": detector_id,
+        "activity_data": {"test": "test"},
     }
+    if update_date is not None:
+        payload["update_date"] = update_date
 
     return payload
 
@@ -37,8 +47,7 @@ class StatusChangeProcessMessageTest(IssueOccurrenceTestBase):
     def setUp(self) -> None:
         super().setUp()
         message = get_test_message(self.project.id)
-        with self.feature("organizations:profile-file-io-main-thread-ingest"):
-            result = _process_message(message)
+        result = _process_message(message)
         assert result is not None
 
         self.occurrence = result[0]
@@ -97,6 +106,43 @@ class StatusChangeProcessMessageTest(IssueOccurrenceTestBase):
         mock_kick_off_status_syncs.apply_async.assert_called_once_with(
             kwargs={"project_id": self.project.id, "group_id": self.group.id}
         )
+
+    @patch("sentry.issues.status_change_consumer.kick_off_status_syncs")
+    def test_valid_payload_resolved_open_period_activity(
+        self, mock_kick_off_status_syncs: MagicMock
+    ) -> None:
+        self.group.type = MetricIssue.type_id
+        self.group.save()
+
+        message = get_test_message_status_change(
+            self.project.id, fingerprint=["touch-id"], detector_id=1
+        )
+        result = _process_message(message)
+        assert result is not None
+        group_info = result[1]
+        assert group_info is not None
+        group = group_info.group
+        group.refresh_from_db()
+
+        self._assert_statuses_set(
+            GroupStatus.RESOLVED,
+            None,
+            GroupHistoryStatus.RESOLVED,
+            ActivityType.SET_RESOLVED,
+            group_inbox_reason=None,
+        )
+
+        mock_kick_off_status_syncs.apply_async.assert_called_once_with(
+            kwargs={"project_id": self.project.id, "group_id": self.group.id}
+        )
+
+        open_period = get_latest_open_period(self.group)
+        assert open_period is not None
+        assert open_period.date_ended is not None
+        open_period_closed_activity = GroupOpenPeriodActivity.objects.get(
+            group_open_period=open_period, type=OpenPeriodActivityType.CLOSED
+        )
+        assert open_period_closed_activity
 
     @patch("sentry.issues.status_change_consumer.kick_off_status_syncs")
     def test_valid_payload_archived_forever(self, mock_kick_off_status_syncs: MagicMock) -> None:
@@ -197,8 +243,7 @@ class StatusChangeBulkGetGroupsFromFingerprintsTest(IssueOccurrenceTestBase):
     def setUp(self) -> None:
         super().setUp()
         message = get_test_message(self.project.id)
-        with self.feature("organizations:profile-file-io-main-thread-ingest"):
-            result = _process_message(message)
+        result = _process_message(message)
         assert result is not None
 
         occurrence = result[0]
@@ -212,15 +257,14 @@ class StatusChangeBulkGetGroupsFromFingerprintsTest(IssueOccurrenceTestBase):
             [(self.project.id, self.occurrence.fingerprint)]
         )
         assert len(groups_by_fingerprint) == 1
-        group = groups_by_fingerprint[(self.project.id, self.occurrence.fingerprint[0])]
+        group = groups_by_fingerprint[(self.project.id, tuple(self.occurrence.fingerprint))]
         assert group.id == self.group.id
 
     def test_bulk_get_multiple_projects(self) -> None:
         # set up second project and occurrence
         project2 = self.create_project(organization=self.organization)
         message = get_test_message(project2.id, fingerprint="new-fingerprint")
-        with self.feature("organizations:profile-file-io-main-thread-ingest"):
-            result = _process_message(message)
+        result = _process_message(message)
         assert result is not None
         occurrence2 = result[0]
         assert occurrence2 is not None
@@ -234,9 +278,9 @@ class StatusChangeBulkGetGroupsFromFingerprintsTest(IssueOccurrenceTestBase):
             ]
         )
         assert len(groups_by_fingerprint) == 2
-        group1 = groups_by_fingerprint[(self.project.id, self.occurrence.fingerprint[0])]
+        group1 = groups_by_fingerprint[(self.project.id, tuple(self.occurrence.fingerprint))]
         assert group1.id == self.group.id
-        group2 = groups_by_fingerprint[(project2.id, occurrence2.fingerprint[0])]
+        group2 = groups_by_fingerprint[(project2.id, tuple(occurrence2.fingerprint))]
         assert group2.id == group2.id
 
     @patch("sentry.issues.status_change_consumer.metrics.incr")
@@ -244,8 +288,7 @@ class StatusChangeBulkGetGroupsFromFingerprintsTest(IssueOccurrenceTestBase):
         # set up second project and occurrence
         project2 = self.create_project(organization=self.organization)
         message = get_test_message(project2.id, fingerprint="new-fingerprint")
-        with self.feature("organizations:profile-file-io-main-thread-ingest"):
-            result = _process_message(message)
+        result = _process_message(message)
         assert result is not None
         occurrence2 = result[0]
         assert occurrence2 is not None
@@ -260,17 +303,16 @@ class StatusChangeBulkGetGroupsFromFingerprintsTest(IssueOccurrenceTestBase):
         )
 
         assert len(groups_by_fingerprint) == 1
-        group = groups_by_fingerprint[(self.project.id, self.occurrence.fingerprint[0])]
+        group = groups_by_fingerprint[(self.project.id, tuple(self.occurrence.fingerprint))]
         assert group.id == self.group.id
-        mock_metrics_incr.assert_called_with("occurrence_ingest.grouphash.not_found")
+        mock_metrics_incr.assert_called_with("occurrence_ingest.grouphash.not_found", amount=1)
 
     def test_bulk_get_same_fingerprint(self) -> None:
         # Set up second project and occurrence with the same
         # fingerprint as the occurrence from the first project.
         project2 = self.create_project(organization=self.organization)
         message = get_test_message(project2.id)
-        with self.feature("organizations:profile-file-io-main-thread-ingest"):
-            result = _process_message(message)
+        result = _process_message(message)
         assert result is not None
         occurrence2 = result[0]
         assert occurrence2 is not None
@@ -286,8 +328,61 @@ class StatusChangeBulkGetGroupsFromFingerprintsTest(IssueOccurrenceTestBase):
             ]
         )
         assert len(groups_by_fingerprint) == 2
-        group1 = groups_by_fingerprint[(self.project.id, self.occurrence.fingerprint[0])]
+        group1 = groups_by_fingerprint[(self.project.id, tuple(self.occurrence.fingerprint))]
         assert group1.id == self.group.id
-        group2 = groups_by_fingerprint[(project2.id, self.occurrence.fingerprint[0])]
+        group2 = groups_by_fingerprint[(project2.id, tuple(self.occurrence.fingerprint))]
         assert group2.id == group2.id
         assert group1.id != group2.id
+
+    def test_bulk_get_single_project_multiple_hash(self) -> None:
+        message = get_test_message(self.project.id, fingerprint=["new-fingerprint"])
+        result = _process_message(message)
+        assert result is not None
+
+        other_occurrence = result[0]
+        assert other_occurrence is not None
+        other_group = Group.objects.get(grouphash__hash=other_occurrence.fingerprint[0])
+
+        groups_by_fingerprint = bulk_get_groups_from_fingerprints(
+            [(self.project.id, self.occurrence.fingerprint)]
+        )
+        assert groups_by_fingerprint == {
+            (self.project.id, tuple(self.occurrence.fingerprint)): self.group
+        }
+
+        groups_by_fingerprint = bulk_get_groups_from_fingerprints(
+            [(self.project.id, other_occurrence.fingerprint)]
+        )
+        assert groups_by_fingerprint == {
+            (self.project.id, tuple(other_occurrence.fingerprint)): other_group
+        }
+
+        groups_by_fingerprint = bulk_get_groups_from_fingerprints(
+            [
+                (
+                    self.project.id,
+                    tuple([*self.occurrence.fingerprint, *other_occurrence.fingerprint]),
+                )
+            ]
+        )
+        assert groups_by_fingerprint == {
+            (
+                self.project.id,
+                tuple([*self.occurrence.fingerprint, *other_occurrence.fingerprint]),
+            ): self.group
+        }
+
+        groups_by_fingerprint = bulk_get_groups_from_fingerprints(
+            [
+                (
+                    self.project.id,
+                    tuple([*other_occurrence.fingerprint, *self.occurrence.fingerprint]),
+                )
+            ]
+        )
+        assert groups_by_fingerprint == {
+            (
+                self.project.id,
+                tuple([*other_occurrence.fingerprint, *self.occurrence.fingerprint]),
+            ): other_group
+        }

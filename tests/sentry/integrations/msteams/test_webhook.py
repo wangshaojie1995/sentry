@@ -1,6 +1,7 @@
+from collections.abc import Generator
 from copy import deepcopy
 from unittest import mock
-from unittest.mock import call
+from unittest.mock import MagicMock, call
 from urllib.parse import urlencode
 
 import pytest
@@ -14,6 +15,7 @@ from sentry.integrations.types import EventLifecycleOutcome
 from sentry.silo.base import SiloMode
 from sentry.testutils.asserts import assert_slo_metric
 from sentry.testutils.cases import APITestCase
+from sentry.testutils.helpers.options import override_options
 from sentry.testutils.silo import assume_test_silo_mode
 from sentry.users.models.identity import Identity
 from sentry.utils import jwt
@@ -38,11 +40,11 @@ kid = "Su-pdZys9LJGhDVgah3UjfPouuc"
 
 class MsTeamsWebhookTest(APITestCase):
     @pytest.fixture(autouse=True)
-    def _setup_metric_patch(self):
-        with mock.patch("sentry.shared_integrations.track_response.metrics") as self.metrics:
+    def _setup_metric_patch(self) -> Generator[None]:
+        with mock.patch("sentry.shared_integrations.client.base.metrics") as self.metrics:
             yield
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
 
         responses.add(
@@ -59,7 +61,7 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_generic_event(self, mock_time, mock_decode):
+    def test_generic_event(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         mock_time.return_value = 1594839999 + 60
         mock_decode.return_value = DECODED_TOKEN
         resp = self.client.post(
@@ -83,7 +85,32 @@ class MsTeamsWebhookTest(APITestCase):
         )
 
     @responses.activate
-    def test_post_empty_token(self):
+    @mock.patch("sentry.utils.jwt.decode")
+    @mock.patch("time.time")
+    def test_personal_installation_update_is_ignored(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
+        installation_update = deepcopy(EXAMPLE_PERSONAL_MEMBER_ADDED)
+        installation_update.update({"action": "add", "type": "installationUpdate"})
+        installation_update.pop("membersAdded")
+        installation_update["channelData"]["settings"] = {
+            "selectedChannel": {"id": "19:selected-channel@unq.gbl.spaces"}
+        }
+
+        mock_time.return_value = 1594839999 + 60
+        mock_decode.return_value = DECODED_TOKEN
+        resp = self.client.post(
+            path=webhook_url,
+            data=installation_update,
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
+        )
+
+        assert resp.status_code == 204
+        assert len(responses.calls) == 2
+
+    @responses.activate
+    def test_post_empty_token(self) -> None:
         resp = self.client.post(
             path=webhook_url,
             data=EXAMPLE_TEAM_MEMBER_ADDED,
@@ -95,7 +122,7 @@ class MsTeamsWebhookTest(APITestCase):
 
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
-    def test_decode_token_fails(self, mock_decode):
+    def test_decode_token_fails(self, mock_decode: MagicMock) -> None:
         mock_decode.side_effect = jwt.DecodeError("fail")
         resp = self.client.post(
             path=webhook_url,
@@ -109,7 +136,7 @@ class MsTeamsWebhookTest(APITestCase):
 
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
-    def test_iss_does_not_match(self, mock_decode):
+    def test_iss_does_not_match(self, mock_decode: MagicMock) -> None:
         bad_token = DECODED_TOKEN.copy()
         bad_token["iss"] = "bad"
         mock_decode.return_value = bad_token
@@ -124,7 +151,7 @@ class MsTeamsWebhookTest(APITestCase):
 
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
-    def test_service_url_does_not_match(self, mock_decode):
+    def test_service_url_does_not_match(self, mock_decode: MagicMock) -> None:
         bad_token = DECODED_TOKEN.copy()
         bad_token["serviceurl"] = "bad"
         mock_decode.return_value = bad_token
@@ -140,7 +167,7 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_expired_token(self, mock_time, mock_decode):
+    def test_expired_token(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         mock_time.return_value = 1594839999 + 6 * 60
         mock_decode.return_value = DECODED_TOKEN
         resp = self.client.post(
@@ -156,7 +183,29 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_member_added(self, mock_time, mock_decode):
+    def test_team_member_added_is_ignored(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
+        mock_time.return_value = 1594839999 + 60
+        mock_decode.return_value = DECODED_TOKEN
+
+        resp = self.client.post(
+            path=webhook_url,
+            data=EXAMPLE_TEAM_MEMBER_ADDED,
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
+        )
+
+        assert resp.status_code == 204
+        assert not any(call.request.method == "POST" for call in responses.calls)
+
+    @responses.activate
+    @mock.patch("sentry.utils.jwt.decode")
+    @mock.patch("time.time")
+    def test_team_installation_update_sends_setup_message(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
+        conversation_id = "19:selected-channel@thread.tacv2"
         access_json = {"expires_in": 86399, "access_token": "my_token"}
         responses.add(
             responses.POST,
@@ -165,15 +214,24 @@ class MsTeamsWebhookTest(APITestCase):
         )
         responses.add(
             responses.POST,
-            "https://smba.trafficmanager.net/amer/v3/conversations/%s/activities" % team_id,
+            "https://smba.trafficmanager.net/amer/v3/conversations/%s/activities" % conversation_id,
             json={},
         )
+
+        installation_update = deepcopy(EXAMPLE_TEAM_MEMBER_ADDED)
+        installation_update.update({"action": "add", "type": "installationUpdate"})
+        installation_update.pop("membersAdded")
+        installation_update["conversation"]["id"] = conversation_id
+        installation_update["channelData"].pop("eventType")
+        installation_update["channelData"]["settings"] = {
+            "selectedChannel": {"id": conversation_id}
+        }
 
         mock_time.return_value = 1594839999 + 60
         mock_decode.return_value = DECODED_TOKEN
         resp = self.client.post(
             path=webhook_url,
-            data=EXAMPLE_TEAM_MEMBER_ADDED,
+            data=installation_update,
             format="json",
             HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
         )
@@ -190,14 +248,15 @@ class MsTeamsWebhookTest(APITestCase):
 
         assert (
             responses.calls[3].request.url
-            == "https://smba.trafficmanager.net/amer/v3/conversations/%s/activities" % team_id
+            == "https://smba.trafficmanager.net/amer/v3/conversations/%s/activities"
+            % conversation_id
         )
         assert "Bearer my_token" in responses.calls[3].request.headers["Authorization"]
 
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_different_member_added(self, mock_time, mock_decode):
+    def test_different_member_added(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         access_json = {"expires_in": 86399, "access_token": "my_token"}
         responses.add(
             responses.POST,
@@ -228,7 +287,7 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_member_removed(self, mock_time, mock_decode):
+    def test_member_removed(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             integration = self.create_provider_integration(external_id=team_id, provider="msteams")
         mock_time.return_value = 1594839999 + 60
@@ -247,7 +306,9 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_invalid_silo_member_removed(self, mock_time, mock_decode):
+    def test_invalid_silo_member_removed(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             integration = self.create_provider_integration(external_id=team_id, provider="msteams")
         mock_time.return_value = 1594839999 + 60
@@ -268,7 +329,7 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_different_member_removed(self, mock_time, mock_decode):
+    def test_different_member_removed(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         different_member_removed = deepcopy(EXAMPLE_TEAM_MEMBER_REMOVED)
         different_member_removed["membersRemoved"][0]["id"] = "28:another-id"
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -289,7 +350,27 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_personal_member_added(self, mock_time, mock_decode):
+    def test_personal_member_added_message_disabled(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
+        mock_time.return_value = 1594839999 + 60
+        mock_decode.return_value = DECODED_TOKEN
+
+        resp = self.client.post(
+            path=webhook_url,
+            data=EXAMPLE_PERSONAL_MEMBER_ADDED,
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
+        )
+
+        assert resp.status_code == 204
+        assert not any(call.request.method == "POST" for call in responses.calls)
+
+    @responses.activate
+    @override_options({"msteams.personal-installation-link.enabled": True})
+    @mock.patch("sentry.utils.jwt.decode")
+    @mock.patch("time.time")
+    def test_personal_member_added(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         access_json = {"expires_in": 86399, "access_token": "my_token"}
         responses.add(
             responses.POST,
@@ -312,13 +393,16 @@ class MsTeamsWebhookTest(APITestCase):
         )
 
         assert resp.status_code == 201
-        assert "Personal Installation of Sentry" in responses.calls[3].request.body.decode("utf-8")
+        response_body = responses.calls[3].request.body.decode("utf-8")
+        assert "Personal Installation of Sentry" in response_body
+        assert "Complete Setup" in response_body
+        assert "/extensions/msteams/configure/?signed_params=" in response_body
         assert "Bearer my_token" in responses.calls[3].request.headers["Authorization"]
 
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_mentioned(self, mock_time, mock_decode):
+    def test_mentioned(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         access_json = {"expires_in": 86399, "access_token": "my_token"}
         responses.add(
             responses.POST,
@@ -328,7 +412,7 @@ class MsTeamsWebhookTest(APITestCase):
         responses.add(
             responses.POST,
             "https://smba.trafficmanager.net/amer/v3/conversations/%s/activities"
-            % EXAMPLE_PERSONAL_MEMBER_ADDED["conversation"]["id"],
+            % EXAMPLE_MENTIONED["conversation"]["id"],
             json={},
         )
         mock_time.return_value = 1594839999 + 60
@@ -341,15 +425,63 @@ class MsTeamsWebhookTest(APITestCase):
         )
 
         assert resp.status_code == 204
-        assert "Sentry for Microsoft Teams does not support any commands" in responses.calls[
-            3
-        ].request.body.decode("utf-8")
+        response_body = responses.calls[3].request.body.decode("utf-8")
+        assert "Sentry installation is incomplete for this team." in response_body
+        assert "View Guide" in response_body
+        assert (
+            "https://docs.sentry.io/integrations/notification-incidents/msteams/" in response_body
+        )
         assert "Bearer my_token" in responses.calls[3].request.headers["Authorization"]
 
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_different_user_mentioned(self, mock_time, mock_decode):
+    def test_mentioned_when_team_is_installed(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
+        integration = self.create_provider_integration(
+            external_id=team_id, name="Example Team", provider="msteams"
+        )
+        self.create_organization_integration(
+            organization_id=self.organization.id, integration=integration
+        )
+        access_json = {"expires_in": 86399, "access_token": "my_token"}
+        responses.add(
+            responses.POST,
+            "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token",
+            json=access_json,
+        )
+        responses.add(
+            responses.POST,
+            "https://smba.trafficmanager.net/amer/v3/conversations/%s/activities"
+            % EXAMPLE_MENTIONED["conversation"]["id"],
+            json={},
+        )
+        mock_time.return_value = 1594839999 + 60
+        mock_decode.return_value = DECODED_TOKEN
+
+        resp = self.client.post(
+            path=webhook_url,
+            data=EXAMPLE_MENTIONED,
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
+        )
+
+        assert resp.status_code == 204
+        response_body = responses.calls[3].request.body.decode("utf-8")
+        assert "Sentry is already installed for this team" in response_body
+        assert "Example Team" in response_body
+        assert "To unlink your Microsoft Teams identity" in response_body
+        assert "Installation" in response_body
+        assert "Alerts" in response_body
+        assert "/settings/integrations/msteams/" in response_body
+        assert "/alerts/" in response_body
+        assert "Bearer my_token" in responses.calls[3].request.headers["Authorization"]
+
+    @responses.activate
+    @mock.patch("sentry.utils.jwt.decode")
+    @mock.patch("time.time")
+    def test_different_user_mentioned(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         mock_time.return_value = 1594839999 + 60
         mock_decode.return_value = DECODED_TOKEN
 
@@ -370,7 +502,9 @@ class MsTeamsWebhookTest(APITestCase):
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_unlink_user(self, mock_time, mock_decode, mock_record):
+    def test_unlink_user(
+        self, mock_time: MagicMock, mock_decode: MagicMock, mock_record: MagicMock
+    ) -> None:
         access_json = {"expires_in": 86399, "access_token": "my_token"}
         responses.add(
             responses.POST,
@@ -404,7 +538,9 @@ class MsTeamsWebhookTest(APITestCase):
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_help_command(self, mock_time, mock_decode, mock_record):
+    def test_help_command(
+        self, mock_time: MagicMock, mock_decode: MagicMock, mock_record: MagicMock
+    ) -> None:
         other_command = deepcopy(EXAMPLE_UNLINK_COMMAND)
         other_command["text"] = "Help"
         access_json = {"expires_in": 86399, "access_token": "my_token"}
@@ -440,7 +576,9 @@ class MsTeamsWebhookTest(APITestCase):
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_link_command(self, mock_time, mock_decode, mock_record):
+    def test_link_command(
+        self, mock_time: MagicMock, mock_decode: MagicMock, mock_record: MagicMock
+    ) -> None:
         other_command = deepcopy(EXAMPLE_UNLINK_COMMAND)
         other_command["text"] = "link"
         access_json = {"expires_in": 86399, "access_token": "my_token"}
@@ -473,28 +611,33 @@ class MsTeamsWebhookTest(APITestCase):
 
         # Check if metrics is generated properly
         calls = [
+            call("integrations.http_request", sample_rate=1.0, tags={"integration": "msteams"}),
             call(
                 "integrations.http_response",
                 sample_rate=1.0,
                 tags={"integration": "msteams", "status": 200},
             ),
+        ] * 4
+        assert [
+            c for c in self.metrics.incr.mock_calls if c.args[0] == "integrations.http_request"
+        ] == [c for c in calls if c.args[0] == "integrations.http_request"]
+        assert [
+            c for c in self.metrics.incr.mock_calls if c.args[0] == "integrations.http_response"
+        ] == [c for c in calls if c.args[0] == "integrations.http_response"]
+        assert [
+            c for c in self.metrics.incr.mock_calls if c.args[0] == "integrations.get_cached"
+        ] == [
             call(
-                "integrations.http_response",
+                "integrations.get_cached",
                 sample_rate=1.0,
-                tags={"integration": "msteams", "status": 200},
+                tags={"integration": "msteams", "api_request_type": "unknown", "result": "miss"},
             ),
             call(
-                "integrations.http_response",
+                "integrations.get_cached",
                 sample_rate=1.0,
-                tags={"integration": "msteams", "status": 200},
-            ),
-            call(
-                "integrations.http_response",
-                sample_rate=1.0,
-                tags={"integration": "msteams", "status": 200},
+                tags={"integration": "msteams", "api_request_type": "unknown", "result": "miss"},
             ),
         ]
-        assert self.metrics.incr.mock_calls == calls
 
         assert_slo_metric(mock_record, EventLifecycleOutcome.SUCCESS)
 
@@ -502,7 +645,9 @@ class MsTeamsWebhookTest(APITestCase):
     @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_link_command_already_linked(self, mock_time, mock_decode, mock_record):
+    def test_link_command_already_linked(
+        self, mock_time: MagicMock, mock_decode: MagicMock, mock_record: MagicMock
+    ) -> None:
         other_command = deepcopy(EXAMPLE_UNLINK_COMMAND)
         other_command["text"] = "link"
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -541,9 +686,54 @@ class MsTeamsWebhookTest(APITestCase):
         assert_slo_metric(mock_record, EventLifecycleOutcome.SUCCESS)
 
     @responses.activate
+    @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_other_command(self, mock_time, mock_decode):
+    def test_link_command_identity_under_other_provider(
+        self, mock_time: MagicMock, mock_decode: MagicMock, mock_record: MagicMock
+    ) -> None:
+        """Identity external ids are only unique per provider: a Slack identity with the
+        same id is not an existing MS Teams link."""
+        other_command = deepcopy(EXAMPLE_UNLINK_COMMAND)
+        other_command["text"] = "link"
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            idp = self.create_identity_provider(type="slack", external_id="TXXXXXXXX")
+            self.create_identity(
+                user=self.user, identity_provider=idp, external_id=other_command["from"]["id"]
+            )
+        access_json = {"expires_in": 86399, "access_token": "my_token"}
+        responses.add(
+            responses.POST,
+            "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token",
+            json=access_json,
+        )
+        responses.add(
+            responses.POST,
+            "https://smba.trafficmanager.net/amer/v3/conversations/%s/activities"
+            % other_command["conversation"]["id"],
+            json={},
+        )
+        mock_time.return_value = 1594839999 + 60
+        mock_decode.return_value = DECODED_TOKEN
+        resp = self.client.post(
+            path=webhook_url,
+            data=other_command,
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
+        )
+
+        assert resp.status_code == 204
+        assert (
+            "Your Microsoft Teams identity will be linked to your Sentry account"
+            in responses.calls[3].request.body.decode("utf-8")
+        )
+
+        assert_slo_metric(mock_record, EventLifecycleOutcome.SUCCESS)
+
+    @responses.activate
+    @mock.patch("sentry.utils.jwt.decode")
+    @mock.patch("time.time")
+    def test_other_command(self, mock_time: MagicMock, mock_decode: MagicMock) -> None:
         other_command = deepcopy(EXAMPLE_UNLINK_COMMAND)
         other_command["text"] = "other"
         access_json = {"expires_in": 86399, "access_token": "my_token"}
@@ -576,7 +766,9 @@ class MsTeamsWebhookTest(APITestCase):
     @responses.activate
     @mock.patch("sentry.utils.jwt.decode")
     @mock.patch("time.time")
-    def test_invalid_silo_card_action_payload(self, mock_time, mock_decode):
+    def test_invalid_silo_card_action_payload(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
         mock_time.return_value = 1594839999 + 60
         mock_decode.return_value = DECODED_TOKEN
         with override_settings(SILO_MODE=SiloMode.CONTROL):
@@ -609,3 +801,53 @@ class MsTeamsWebhookTest(APITestCase):
                 HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
             )
             assert response.status_code == 400
+
+    @responses.activate
+    @mock.patch("sentry.utils.jwt.decode")
+    @mock.patch("time.time")
+    def test_member_removed_sets_viewer_context(
+        self, mock_time: MagicMock, mock_decode: MagicMock
+    ) -> None:
+        """ViewerContext is set with org_id and actor_type=INTEGRATION during member removal."""
+        from sentry.viewer_context import (
+            ActorType,
+            ViewerContext,
+            get_viewer_context,
+        )
+
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            integration = self.create_provider_integration(external_id=team_id, provider="msteams")
+            self.create_organization_integration(
+                organization_id=self.organization.id, integration=integration
+            )
+
+        captured_contexts: list[ViewerContext | None] = []
+
+        original_create_audit_entry = __import__(
+            "sentry.utils.audit", fromlist=["create_audit_entry"]
+        ).create_audit_entry
+
+        def capturing_create_audit_entry(*args: object, **kwargs: object) -> object:
+            captured_contexts.append(get_viewer_context())
+            return original_create_audit_entry(*args, **kwargs)
+
+        mock_time.return_value = 1594839999 + 60
+        mock_decode.return_value = DECODED_TOKEN
+
+        with mock.patch(
+            "sentry.integrations.msteams.webhook.create_audit_entry",
+            side_effect=capturing_create_audit_entry,
+        ):
+            resp = self.client.post(
+                path=webhook_url,
+                data=EXAMPLE_TEAM_MEMBER_REMOVED,
+                format="json",
+                HTTP_AUTHORIZATION=f"Bearer {TOKEN}",
+            )
+
+        assert resp.status_code == 204
+        assert len(captured_contexts) == 1
+        ctx = captured_contexts[0]
+        assert isinstance(ctx, ViewerContext)
+        assert ctx.organization_id == self.organization.id
+        assert ctx.actor.type == ActorType.INTEGRATION

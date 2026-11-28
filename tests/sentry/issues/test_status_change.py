@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import patch
 
+from sentry.incidents.grouptype import MetricIssue
 from sentry.issues.ignored import IGNORED_CONDITION_FIELDS
 from sentry.issues.status_change import handle_status_update, infer_substatus
 from sentry.models.activity import Activity
@@ -92,7 +93,7 @@ class InferSubstatusTest(TestCase):
 
 class HandleStatusChangeTest(TestCase):
     def create_issue(self, status: int, substatus: int | None = None) -> None:
-        self.group = self.create_group(status=status)
+        self.group = self.create_group(status=status, type=MetricIssue.type_id)
         self.group_list = [self.group]
         self.group_ids = [self.group]
         self.projects = [self.group.project]
@@ -123,7 +124,13 @@ class HandleStatusChangeTest(TestCase):
 
     @patch("sentry.signals.issue_unresolved.send_robust")
     def test_unresolve_resolved_issue(self, issue_unresolved: Any) -> None:
+        from sentry.models.groupopenperiod import GroupOpenPeriod
+
         self.create_issue(GroupStatus.RESOLVED)
+        open_period = GroupOpenPeriod.objects.filter(group=self.group).first()
+        assert open_period is not None
+        assert open_period.date_ended is not None
+
         handle_status_update(
             self.group_list,
             self.projects,
@@ -143,6 +150,10 @@ class HandleStatusChangeTest(TestCase):
         assert GroupHistory.objects.filter(
             group=self.group, status=GroupHistoryStatus.UNRESOLVED
         ).exists()
+
+        open_period.refresh_from_db()
+        assert open_period is not None
+        assert open_period.date_ended is None
 
     @patch("sentry.signals.issue_ignored.send_robust")
     def test_ignore_new_issue(self, issue_ignored: Any) -> None:

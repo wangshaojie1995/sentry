@@ -1,13 +1,12 @@
 import styled from '@emotion/styled';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import Textarea from 'sentry/components/forms/controls/textarea';
-import FieldGroup from 'sentry/components/forms/fieldGroup';
-import FieldHelp from 'sentry/components/forms/fieldGroup/fieldHelp';
-import Input from 'sentry/components/input';
-import TextCopyInput from 'sentry/components/textCopyInput';
+import {Input} from '@sentry/scraps/input';
+import {TextArea} from '@sentry/scraps/textarea';
+
+import {FieldGroup} from 'sentry/components/forms/fieldGroup';
+import {FieldHelp} from 'sentry/components/forms/fieldGroup/fieldHelp';
+import {TextCopyInput} from 'sentry/components/textCopyInput';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Relay} from 'sentry/types/relay';
 
 type FormField = keyof Pick<Relay, 'name' | 'publicKey' | 'description'>;
@@ -24,7 +23,7 @@ type Props = {
   values: Values;
 };
 
-function Form({
+export function Form({
   values,
   onChange,
   errors,
@@ -46,17 +45,6 @@ function Form({
     if (isFormValid) {
       onSave();
     }
-  };
-
-  const onCopy = (value: string) => () => {
-    navigator.clipboard
-      .writeText(value)
-      .then(() => {
-        addSuccessMessage(t('Copied to clipboard'));
-      })
-      .catch(() => {
-        addErrorMessage(t('Error copying to clipboard'));
-      });
   };
 
   return (
@@ -87,9 +75,7 @@ function Form({
           inline={false}
           stacked
         >
-          <TextCopyInput onCopy={onCopy(values.publicKey)}>
-            {values.publicKey}
-          </TextCopyInput>
+          <TextCopyInput>{values.publicKey}</TextCopyInput>
         </FieldGroup>
       ) : (
         <FieldWrapper>
@@ -123,7 +109,7 @@ function Form({
         inline={false}
         stacked
       >
-        <Textarea
+        <TextArea
           name="description"
           placeholder={t('Description')}
           onChange={handleChange('description')}
@@ -136,10 +122,8 @@ function Form({
   );
 }
 
-export default Form;
-
 const FieldWrapper = styled('div')`
-  padding-bottom: ${space(2)};
+  padding-bottom: ${p => p.theme.space.xl};
 `;
 
 const StyledField = styled(FieldGroup)`

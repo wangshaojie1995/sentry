@@ -1,40 +1,35 @@
 import styled from '@emotion/styled';
 
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {Flex} from '@sentry/scraps/layout';
 
-type Props = {
-  culture?: string;
-  filePath?: string | null;
-  name?: string;
-  publicKeyToken?: string;
-  version?: string;
-};
+import {t} from 'sentry/locale';
+
+type Props = {culture?: string; name?: string; publicKeyToken?: string; version?: string};
 
 function Assembly({name, version, culture, publicKeyToken}: Props) {
   return (
     <AssemblyWrapper>
-      <AssemblyInfo>
+      <Flex align="center" marginRight="xl">
         <Caption>Assembly:</Caption>
         {name || '-'}
-      </AssemblyInfo>
-      <AssemblyInfo>
+      </Flex>
+      <Flex align="center" marginRight="xl">
         <Caption>{t('Version')}:</Caption>
         {version || '-'}
-      </AssemblyInfo>
+      </Flex>
 
       {culture && (
-        <AssemblyInfo>
+        <Flex align="center" marginRight="xl">
           <Caption>{t('Culture')}:</Caption>
           {culture}
-        </AssemblyInfo>
+        </Flex>
       )}
 
       {publicKeyToken && (
-        <AssemblyInfo>
+        <Flex align="center" marginRight="xl">
           <Caption>PublicKeyToken:</Caption>
           {publicKeyToken}
-        </AssemblyInfo>
+        </Flex>
       )}
     </AssemblyWrapper>
   );
@@ -44,21 +39,15 @@ const AssemblyWrapper = styled('div')`
   font-size: 80%;
   display: flex;
   flex-wrap: wrap;
-  color: ${p => p.theme.textColor};
+  color: ${p => p.theme.tokens.content.primary};
   text-align: center;
   position: relative;
-  padding: ${space(0.25)} ${space(3)};
-`;
-
-const AssemblyInfo = styled('div')`
-  display: flex;
-  align-items: center;
-  margin-right: ${space(2)};
+  padding: ${p => p.theme.space['2xs']} ${p => p.theme.space['2xl']};
 `;
 
 const Caption = styled('span')`
   margin-right: 5px;
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
 `;
 
 export {Assembly};

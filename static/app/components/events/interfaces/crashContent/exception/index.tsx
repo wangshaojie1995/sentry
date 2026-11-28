@@ -1,35 +1,31 @@
-import ErrorBoundary from 'sentry/components/errorBoundary';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {useStacktraceContext} from 'sentry/components/events/interfaces/stackTraceContext';
 import type {Event, ExceptionType} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
-import type {StackType} from 'sentry/types/stacktrace';
 import {StackView} from 'sentry/types/stacktrace';
 
 import {Content} from './content';
-import RawContent from './rawContent';
+import {RawContent} from './rawContent';
 
 type Props = {
   event: Event;
-  newestFirst: boolean;
   projectSlug: Project['slug'];
-  stackType: StackType;
+  values: ExceptionType['values'];
   groupingCurrentLevel?: Group['metadata']['current_level'];
   meta?: Record<any, any>;
-  stackView?: StackView;
   threadId?: number;
-} & Pick<ExceptionType, 'values'>;
+};
 
 export function ExceptionContent({
-  stackView,
-  stackType,
   projectSlug,
   values,
   event,
-  newestFirst,
   groupingCurrentLevel,
   meta,
   threadId,
 }: Props) {
+  const {stackView, stackType, isNewestFramesFirst} = useStacktraceContext();
   return (
     <ErrorBoundary mini>
       {stackView === StackView.RAW ? (
@@ -39,6 +35,7 @@ export function ExceptionContent({
           type={stackType}
           values={values}
           platform={event.platform}
+          threadId={threadId}
         />
       ) : (
         <Content
@@ -46,7 +43,7 @@ export function ExceptionContent({
           stackView={stackView}
           values={values}
           projectSlug={projectSlug}
-          newestFirst={newestFirst}
+          newestFirst={isNewestFramesFirst}
           event={event}
           groupingCurrentLevel={groupingCurrentLevel}
           meta={meta}

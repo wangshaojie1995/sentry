@@ -3,23 +3,25 @@ import {MemberFixture} from 'sentry-fixture/member';
 import {MissingMembersFixture} from 'sentry-fixture/missingMembers';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+import {act, render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
+import * as modal from 'sentry/actionCreators/modal';
 import {DEFAULT_SNOOZE_PROMPT_DAYS} from 'sentry/utils/promptIsDismissed';
-import {InviteBanner} from 'sentry/views/settings/organizationMembers/inviteBanner';
+
+import {InviteBanner} from './inviteBanner';
 
 const missingMembers = {
   integration: 'github',
+  enabled: true,
   users: MissingMembersFixture(),
 };
 
-const noMissingMembers = {
-  integration: 'github',
-  users: [],
-};
+const noMissingMembers = {integration: 'github', enabled: true, users: []};
 
-describe('inviteBanner', function () {
-  beforeEach(function () {
+const nudgeDisabled = {integration: 'github', enabled: false, users: []};
+
+describe('inviteBanner', () => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/missing-members/',
@@ -29,25 +31,20 @@ describe('inviteBanner', function () {
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/prompts-activity/',
       method: 'GET',
-      body: {
-        dismissed_ts: undefined,
-        snoozed_ts: undefined,
-      },
+      body: {dismissed_ts: undefined, snoozed_ts: undefined},
     });
   });
 
-  it('render banners', async function () {
-    const org = OrganizationFixture({
-      githubNudgeInvite: true,
-    });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('render banners', async () => {
+    const org = OrganizationFixture();
 
     render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
     expect(
@@ -59,25 +56,26 @@ describe('inviteBanner', function () {
     expect(screen.getByText('See all 5 missing members')).toBeInTheDocument();
   });
 
-  it('does not render banner if no option', function () {
+  it('does not render banner if nudge_invite is disabled', async () => {
     const org = OrganizationFixture();
 
+    const mock = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/missing-members/',
+      method: 'GET',
+      body: [nudgeDisabled],
+    });
+
     const {container} = render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
+    await waitFor(() => expect(mock).toHaveBeenCalledTimes(1));
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('does not render banner if no missing members', async function () {
-    const org = OrganizationFixture({
-      githubNudgeInvite: true,
-    });
+  it('does not render banner if no missing members', async () => {
+    const org = OrganizationFixture();
 
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/missing-members/',
@@ -86,22 +84,16 @@ describe('inviteBanner', function () {
     });
 
     const {container} = render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
     await waitFor(() => expect(mock).toHaveBeenCalledTimes(1));
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('does not render banner if no integration', async function () {
-    const org = OrganizationFixture({
-      githubNudgeInvite: true,
-    });
+  it('does not render banner if no integration', async () => {
+    const org = OrganizationFixture();
 
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/missing-members/',
@@ -110,40 +102,27 @@ describe('inviteBanner', function () {
     });
 
     const {container} = render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
     await waitFor(() => expect(mock).toHaveBeenCalledTimes(1));
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('does not render banner if lacking org:write', function () {
-    const org = OrganizationFixture({
-      access: [],
-      githubNudgeInvite: true,
-    });
+  it('does not render banner if lacking org:write', () => {
+    const org = OrganizationFixture({access: []});
 
     const {container} = render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('renders banner if snoozed_ts days is longer than threshold', async function () {
-    const org = OrganizationFixture({
-      githubNudgeInvite: true,
-    });
+  it('renders banner if snoozed_ts days is longer than threshold', async () => {
+    const org = OrganizationFixture();
     const promptResponse = {
       dismissed_ts: undefined,
       snoozed_ts: moment
@@ -158,12 +137,8 @@ describe('inviteBanner', function () {
     });
 
     render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
     expect(
@@ -173,10 +148,8 @@ describe('inviteBanner', function () {
     ).toBeInTheDocument();
   });
 
-  it('does not render banner if snoozed_ts days is shorter than threshold', async function () {
-    const org = OrganizationFixture({
-      githubNudgeInvite: true,
-    });
+  it('does not render banner if snoozed_ts days is shorter than threshold', async () => {
+    const org = OrganizationFixture();
     const promptResponse = {
       dismissed_ts: undefined,
       snoozed_ts: moment
@@ -191,19 +164,15 @@ describe('inviteBanner', function () {
     });
 
     const {container} = render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
     await waitFor(() => expect(mockPrompt).toHaveBeenCalled());
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('invites member from banner', async function () {
+  it('invites member from banner', async () => {
     const newMember = MemberFixture({
       id: '6',
       email: 'hello@sentry.io',
@@ -225,6 +194,7 @@ describe('inviteBanner', function () {
       body: [
         {
           integration: 'github',
+          enabled: true,
           users: MissingMembersFixture().slice(0, 5),
         },
       ],
@@ -236,17 +206,11 @@ describe('inviteBanner', function () {
       body: newMember,
     });
 
-    const org = OrganizationFixture({
-      githubNudgeInvite: true,
-    });
+    const org = OrganizationFixture();
 
     render(
-      <InviteBanner
-        onSendInvite={() => {}}
-        organization={org}
-        allowedRoles={[]}
-        onModalClose={() => {}}
-      />
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {organization: org}
     );
 
     expect(
@@ -261,5 +225,69 @@ describe('inviteBanner', function () {
     await userEvent.click(inviteButton);
     expect(screen.queryAllByTestId('invite-missing-member')).toHaveLength(4);
     expect(screen.getByText('See all 4 missing members')).toBeInTheDocument();
+  });
+
+  it('opens the invite modal when inviteMissingMembers is in the URL', async () => {
+    const openModal = jest
+      .spyOn(modal, 'openInviteMissingMembersModal')
+      .mockResolvedValue(undefined);
+
+    render(
+      <InviteBanner onSendInvite={() => {}} allowedRoles={[]} onModalClose={() => {}} />,
+      {
+        organization: OrganizationFixture(),
+        initialRouterConfig: {
+          location: {
+            pathname: '/settings/org-slug/members/',
+            query: {inviteMissingMembers: 'true'},
+          },
+        },
+      }
+    );
+
+    await waitFor(() =>
+      expect(openModal).toHaveBeenLastCalledWith(
+        expect.objectContaining({missingMembers: missingMembers.users})
+      )
+    );
+  });
+
+  it('does not reopen the invite modal when an unrelated query param changes', async () => {
+    const openModal = jest
+      .spyOn(modal, 'openInviteMissingMembersModal')
+      .mockResolvedValue(undefined);
+    const onModalClose = jest.fn();
+    const onSendInvite = jest.fn();
+    const allowedRoles: never[] = [];
+
+    const {router} = render(
+      <InviteBanner
+        onSendInvite={onSendInvite}
+        allowedRoles={allowedRoles}
+        onModalClose={onModalClose}
+      />,
+      {
+        organization: OrganizationFixture(),
+        initialRouterConfig: {
+          location: {
+            pathname: '/settings/org-slug/members/',
+            query: {inviteMissingMembers: 'true'},
+          },
+        },
+      }
+    );
+    await waitFor(() =>
+      expect(openModal).toHaveBeenLastCalledWith(
+        expect.objectContaining({missingMembers: missingMembers.users})
+      )
+    );
+    const callCount = openModal.mock.calls.length;
+
+    act(() =>
+      router.navigate('/settings/org-slug/members/?inviteMissingMembers=true&query=foo')
+    );
+
+    await waitFor(() => expect(router.location.query.query).toBe('foo'));
+    expect(openModal).toHaveBeenCalledTimes(callCount);
   });
 });

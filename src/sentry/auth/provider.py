@@ -4,8 +4,10 @@ import abc
 import logging
 from collections import namedtuple
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from django.contrib.auth.base_user import AbstractBaseUser
+from django.contrib.auth.models import AnonymousUser
 from django.http.request import HttpRequest
 from django.utils.encoding import force_str
 
@@ -13,9 +15,11 @@ from sentry.auth.services.auth.model import RpcAuthProvider
 from sentry.auth.view import AuthView
 from sentry.models.authidentity import AuthIdentity
 from sentry.organizations.services.organization.model import RpcOrganization
-from sentry.pipeline import PipelineProvider
-from sentry.plugins.base.response import DeferredResponse
-from sentry.users.models.user import User
+from sentry.pipeline.provider import PipelineProvider
+
+if TYPE_CHECKING:
+    from sentry.auth.helper import AuthHelper  # noqa: F401
+    from sentry.plugins.base.response import DeferredResponse
 
 
 class MigratingIdentityId(namedtuple("MigratingIdentityId", ["id", "legacy_id"])):
@@ -38,7 +42,7 @@ class MigratingIdentityId(namedtuple("MigratingIdentityId", ["id", "legacy_id"])
         return force_str(self.id)
 
 
-class Provider(PipelineProvider, abc.ABC):
+class Provider(PipelineProvider["AuthHelper"], abc.ABC):
     """
     A provider indicates how authenticate should happen for a given service,
     including its configuration and basic identity management.
@@ -51,15 +55,10 @@ class Provider(PipelineProvider, abc.ABC):
     # All auth providers by default require the sso-basic feature
     required_feature = "organizations:sso-basic"
 
-    def __init__(self, key: str, **config: Any) -> None:
+    def __init__(self, **config: Any) -> None:
         super().__init__()
-        self._key = key
         self.config = config
         self.logger = logging.getLogger(f"sentry.auth.{self.key}")
-
-    @property
-    def key(self) -> str:
-        return self._key
 
     def get_configure_view(
         self,
@@ -88,7 +87,7 @@ class Provider(PipelineProvider, abc.ABC):
 
     # TODO: state should be Mapping[str, Any]?
     # Must be reconciled with sentry.pipeline.base.Pipeline.fetch_state
-    def build_config(self, state: Any) -> Mapping[str, Any]:
+    def build_config(self, state: Any) -> dict[str, Any]:
         """
         Return a mapping containing provider configuration.
 
@@ -124,7 +123,7 @@ class Provider(PipelineProvider, abc.ABC):
         raise NotImplementedError
 
     def update_identity(
-        self, new_data: Mapping[str, Any], current_data: Mapping[str, Any]
+        self, new_data: dict[str, Any], current_data: Mapping[str, Any]
     ) -> Mapping[str, Any]:
         """
         When re-authenticating with a provider, the identity data may need to
@@ -147,7 +146,7 @@ class Provider(PipelineProvider, abc.ABC):
         """
         raise NotImplementedError
 
-    def can_use_scim(self, organization_id: int, user: User) -> bool:
+    def can_use_scim(self, organization_id: int, user: AbstractBaseUser | AnonymousUser) -> bool:
         """
         Controls whether or not a provider can have SCIM enabled to manage users.
         By default we have this on for all providers.

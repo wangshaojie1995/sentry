@@ -1,4 +1,6 @@
-import type {PlatformKey} from 'sentry/types/project';
+import type {PlatformKey} from 'sentry/types/platform';
+
+import {platforms} from './platforms';
 
 export enum PlatformCategory {
   FRONTEND = 0,
@@ -7,6 +9,7 @@ export enum PlatformCategory {
   SERVERLESS = 3,
   DESKTOP = 4,
   OTHER = 5,
+  GAMING = 6,
 }
 
 // Mirrors `FRONTEND` in src/sentry/utils/platform_categories.py
@@ -23,11 +26,13 @@ export const frontend: PlatformKey[] = [
   'javascript-nextjs',
   'javascript-nuxt',
   'javascript-react',
+  'javascript-react-router',
   'javascript-remix',
   'javascript-solid',
   'javascript-solidstart',
   'javascript-svelte',
   'javascript-sveltekit',
+  'javascript-tanstackstart-react',
   'javascript-vue',
   'unity',
 ];
@@ -47,10 +52,20 @@ export const mobile: PlatformKey[] = [
   'javascript-capacitor',
   'javascript-cordova',
   'react-native',
+  'expo',
   'unity',
   'unreal',
   // Old platforms
   'java-android',
+  'cocoa-objc',
+  'cocoa-swift',
+];
+
+export const android: PlatformKey[] = ['android', 'java-android'];
+
+export const apple: PlatformKey[] = [
+  'apple-ios',
+  'apple-macos',
   'cocoa-objc',
   'cocoa-swift',
 ];
@@ -105,6 +120,7 @@ export const backend: PlatformKey[] = [
   'python-falcon',
   'python-fastapi',
   'python-flask',
+  'python-litestar',
   'python-pylons',
   'python-pymongo',
   'python-pyramid',
@@ -147,6 +163,7 @@ export const desktop: PlatformKey[] = [
   'dotnet',
   'electron',
   'flutter',
+  'godot',
   'java',
   'javascript-electron',
   'kotlin',
@@ -160,38 +177,17 @@ export const desktop: PlatformKey[] = [
   'unreal',
 ];
 
+// Mirrors `GAMING` in src/sentry/utils/platform_categories.py
+// When changing this file, make sure to keep src/sentry/utils/platform_categories.py in sync.
+export const consoles: PlatformKey[] = ['nintendo-switch', 'playstation', 'xbox'];
+export const gaming: PlatformKey[] = ['godot', 'native', 'unity', 'unreal', ...consoles];
+
 export const sourceMaps: PlatformKey[] = [
   ...frontend,
   'react-native',
+  'expo',
   'cordova',
   'electron',
-];
-
-export const performance: PlatformKey[] = [
-  'bun',
-  'deno',
-  'javascript',
-  'javascript-ember',
-  'javascript-react',
-  'javascript-vue',
-  'php',
-  'php-laravel',
-  'python',
-  'python-django',
-  'python-flask',
-  'python-fastapi',
-  'python-starlette',
-  'python-sanic',
-  'python-celery',
-  'python-bottle',
-  'python-pylons',
-  'python-pyramid',
-  'python-tornado',
-  'python-rq',
-  'node',
-  'node-express',
-  'node-koa',
-  'node-connect',
 ];
 
 // List of platforms that have tracing custom instrumentation guide docs for its nested frameworks
@@ -235,10 +231,12 @@ export const platformsWithNestedInstrumentationGuides: PlatformKey[] = [
   'javascript-nextjs',
   'javascript-nuxt',
   'javascript-react',
+  'javascript-react-router',
   'javascript-remix',
   'javascript-solid',
   'javascript-svelte',
   'javascript-sveltekit',
+  'javascript-tanstackstart-react',
   'javascript-vue',
   'dotnet',
   'dotnet-aspnet',
@@ -264,7 +262,7 @@ export const platformsWithNestedInstrumentationGuides: PlatformKey[] = [
 ];
 
 // List of platforms that have performance onboarding checklist content
-export const withPerformanceOnboarding: Set<PlatformKey> = new Set([
+export const withPerformanceOnboarding = new Set<PlatformKey>([
   'javascript',
   'javascript-react',
   'javascript-nextjs',
@@ -273,72 +271,310 @@ export const withPerformanceOnboarding: Set<PlatformKey> = new Set([
   'python-flask',
   'php',
   'node',
+  'node-eve',
+  'node-flue',
+  'node-mastra',
+  'node-pi-durable',
 ]);
 
 // List of platforms that do not have performance support. We make use of this list in the product to not provide any Performance
 // views such as Performance onboarding checklist.
-export const withoutPerformanceSupport: Set<PlatformKey> = new Set([
+export const withoutPerformanceSupport = new Set<PlatformKey>([
   'elixir',
   'minidump',
   'nintendo-switch',
+  'playstation',
+  'xbox',
 ]);
 
-export const profiling: PlatformKey[] = [
-  // mobile
+// List of platforms that have logging onboarding checklist content
+export const withLoggingOnboarding = new Set<PlatformKey>([
   'android',
+  'apple',
   'apple-ios',
-  // go
+  'apple-macos',
+  'bun',
+  'cocoa-objc',
+  'cocoa-swift',
+  'dart',
+  'deno',
+  'dotnet',
+  'dotnet-aspnet',
+  'dotnet-aspnetcore',
+  'dotnet-awslambda',
+  'dotnet-gcpfunctions',
+  'dotnet-maui',
+  'dotnet-winforms',
+  'dotnet-wpf',
+  'flutter',
   'go',
-  // nodejs
-  'node',
-  'node-express',
-  'node-koa',
-  'node-connect',
+  'go-echo',
+  'go-fasthttp',
+  'go-fiber',
+  'go-gin',
+  'go-http',
+  'go-iris',
+  'go-martini',
+  'go-negroni',
+  'godot',
+  'java',
+  'java-log4j2',
+  'java-logback',
+  'java-spring',
+  'java-spring-boot',
+  'javascript',
+  'javascript-angular',
+  'javascript-astro',
+  'javascript-ember',
+  'javascript-gatsby',
   'javascript-nextjs',
   'javascript-nuxt',
-  'javascript-remix',
-  'javascript-solidstart',
-  'javascript-sveltekit',
-  'javascript',
   'javascript-react',
-  // react-native
-  'react-native',
-  // python
-  'python',
-  'python-django',
-  'python-flask',
-  'python-fastapi',
-  'python-starlette',
-  'python-sanic',
-  'python-celery',
-  'python-bottle',
-  'python-pylons',
-  'python-pyramid',
-  'python-tornado',
-  'python-rq',
-  'python-aiohttp',
-  'python-chalice',
-  'python-falcon',
-  'python-quart',
-  'python-tryton',
-  'python-wsgi',
-  'python-serverless',
-  // rust
-  'rust',
-  // php
+  'javascript-react-router',
+  'javascript-remix',
+  'javascript-solid',
+  'javascript-solidstart',
+  'javascript-svelte',
+  'javascript-sveltekit',
+  'javascript-tanstackstart-react',
+  'javascript-vue',
+  'native',
+  'node',
+  'node-azurefunctions',
+  'node-connect',
+  'node-cloudflare-pages',
+  'node-cloudflare-workers',
+  'node-express',
+  'node-eve',
+  'node-fastify',
+  'node-flue',
+  'node-gcpfunctions',
+  'node-hapi',
+  'node-hono',
+  'node-koa',
+  'node-mastra',
+  'node-nestjs',
+  'node-pi-durable',
   'php',
   'php-laravel',
   'php-symfony',
-  // ruby
+  'python',
+  'python-aiohttp',
+  'python-asgi',
+  'python-awslambda',
+  'python-bottle',
+  'python-celery',
+  'python-chalice',
+  'python-django',
+  'python-falcon',
+  'python-fastapi',
+  'python-flask',
+  'python-gcpfunctions',
+  'python-litestar',
+  'python-pylons',
+  'python-pyramid',
+  'python-quart',
+  'python-rq',
+  'python-sanic',
+  'python-serverless',
+  'python-starlette',
+  'python-tornado',
+  'python-tryton',
+  'python-wsgi',
+  'elixir',
+  'react-native',
+  'expo',
   'ruby',
-  'ruby-rails',
   'ruby-rack',
+  'ruby-rails',
+  'rust',
+  'unity',
+  'unreal',
+]);
+
+// List of platforms that do not have logging support. We make use of this list in the product to not provide any Logging
+export const withoutLoggingSupport = new Set<PlatformKey>(['dotnet-xamarin']);
+
+// List of platforms that have metrics onboarding checklist content
+export const withMetricsOnboarding = new Set<PlatformKey>([
+  'android',
+  'flutter',
+  'apple',
+  'apple-ios',
+  'apple-macos',
+  'bun',
+  'deno',
+  'dotnet',
+  'dotnet-aspnet',
+  'dotnet-aspnetcore',
+  'dotnet-awslambda',
+  'dotnet-gcpfunctions',
+  'dotnet-maui',
+  'dotnet-winforms',
+  'dotnet-wpf',
+  'react-native',
+  'expo',
+  'go',
+  'go-echo',
+  'go-fasthttp',
+  'go-fiber',
+  'go-gin',
+  'go-http',
+  'go-iris',
+  'go-negroni',
+  'java',
+  'java-log4j2',
+  'java-logback',
+  'java-spring',
+  'java-spring-boot',
+  'javascript',
+  'javascript-angular',
+  'javascript-astro',
+  'javascript-ember',
+  'javascript-gatsby',
+  'javascript-nextjs',
+  'javascript-nuxt',
+  'javascript-react',
+  'javascript-react-router',
+  'javascript-remix',
+  'javascript-solid',
+  'javascript-solidstart',
+  'javascript-svelte',
+  'javascript-sveltekit',
+  'javascript-tanstackstart-react',
+  'javascript-vue',
+  'node',
+  'node-awslambda',
+  'node-azurefunctions',
+  'node-cloudflare-pages',
+  'node-cloudflare-workers',
+  'node-connect',
+  'node-eve',
+  'node-express',
+  'node-fastify',
+  'node-flue',
+  'node-gcpfunctions',
+  'node-hapi',
+  'node-hono',
+  'node-koa',
+  'node-mastra',
+  'node-nestjs',
+  'node-pi-durable',
+  'php',
+  'php-laravel',
+  'php-symfony',
+  'python',
+  'python-aiohttp',
+  'python-asgi',
+  'python-awslambda',
+  'python-bottle',
+  'python-celery',
+  'python-chalice',
+  'python-django',
+  'python-falcon',
+  'python-fastapi',
+  'python-flask',
+  'python-gcpfunctions',
+  'python-litestar',
+  'python-pyramid',
+  'python-quart',
+  'python-rq',
+  'python-sanic',
+  'python-serverless',
+  'python-starlette',
+  'python-tornado',
+  'python-tryton',
+  'python-wsgi',
+  'ruby',
+  'ruby-rack',
+  'ruby-rails',
+  'unity',
+]);
+
+// List of platforms that do not have metrics support. We make use of this list in the product to not provide any Metrics
+export const withoutMetricsSupport = new Set<PlatformKey>(['dotnet-xamarin']);
+
+export const profiling: PlatformKey[] = [
+  'android',
+  'apple',
+  'apple-ios',
+  'apple-macos',
+  'dotnet',
+  'flutter',
+  'java',
+  'java-log4j2',
+  'java-logback',
+  'java-spring',
+  'java-spring-boot',
+  'javascript',
+  'javascript-angular',
+  'javascript-astro',
+  'javascript-ember',
+  'javascript-gatsby',
+  'javascript-nextjs',
+  'javascript-nuxt',
+  'javascript-react',
+  'javascript-react-router',
+  'javascript-remix',
+  'javascript-solid',
+  'javascript-solidstart',
+  'javascript-svelte',
+  'javascript-sveltekit',
+  'javascript-tanstackstart-react',
+  'javascript-vue',
+  'node',
+  'node-awslambda',
+  'node-azurefunctions',
+  'node-connect',
+  'node-eve',
+  'node-express',
+  'node-fastify',
+  'node-flue',
+  'node-gcpfunctions',
+  'node-hapi',
+  'node-hono',
+  'node-koa',
+  'node-mastra',
+  'node-nestjs',
+  'node-pi-durable',
+  'php',
+  'php-laravel',
+  'php-symfony',
+  'python',
+  'python-aiohttp',
+  'python-asgi',
+  'python-awslambda',
+  'python-bottle',
+  'python-celery',
+  'python-chalice',
+  'python-django',
+  'python-falcon',
+  'python-fastapi',
+  'python-flask',
+  'python-gcpfunctions',
+  'python-litestar',
+  'python-pylons',
+  'python-pyramid',
+  'python-quart',
+  'python-rq',
+  'python-sanic',
+  'python-serverless',
+  'python-starlette',
+  'python-tornado',
+  'python-tryton',
+  'python-wsgi',
+  'react-native',
+  'expo',
+  'ruby-rack',
+  'ruby-rails',
+  'ruby',
 ];
 
 export const releaseHealth: PlatformKey[] = [
-  // frontend
   'javascript',
   'javascript-react',
+  'javascript-react-router',
+  'javascript-remix',
   'javascript-angular',
   'javascript-angularjs',
   'javascript-astro',
@@ -348,16 +584,17 @@ export const releaseHealth: PlatformKey[] = [
   'javascript-vue',
   'javascript-nextjs',
   'javascript-nuxt',
-  'javascript-remix',
   'javascript-solid',
   'javascript-solidstart',
   'javascript-svelte',
   'javascript-sveltekit',
+  'javascript-tanstackstart-react',
   'android',
   'apple-ios',
   'cordova',
   'javascript-cordova',
   'react-native',
+  'expo',
   'flutter',
   'dart-flutter',
   'bun',
@@ -382,13 +619,11 @@ export const releaseHealth: PlatformKey[] = [
   'python-pymongo',
   'rust',
   'apple-macos',
-  'native',
   'native-crashpad',
   'native-breakpad',
   'native-qt',
   'electron',
   'javascript-electron',
-  'rust',
   'php',
   'php-laravel',
   'php-symfony',
@@ -401,6 +636,12 @@ export const releaseHealth: PlatformKey[] = [
   'dotnet-winforms',
   'dotnet-xamarin',
   'unity',
+  'unreal',
+  'nintendo-switch',
+  'playstation',
+  'xbox',
+  'java',
+  'kotlin',
 ];
 
 // These are the backend platforms that can set up replay -- e.g. they can be set up via a linked JS framework or via JS loader.
@@ -432,6 +673,7 @@ export const replayBackendPlatforms: readonly PlatformKey[] = [
   'python-falcon',
   'python-fastapi',
   'python-flask',
+  'python-litestar',
   'python-pyramid',
   'python-quart',
   'python-sanic',
@@ -455,11 +697,13 @@ export const replayFrontendPlatforms: readonly PlatformKey[] = [
   'javascript-nextjs',
   'javascript-nuxt',
   'javascript-react',
+  'javascript-react-router',
   'javascript-remix',
   'javascript-solid',
   'javascript-solidstart',
   'javascript-svelte',
   'javascript-sveltekit',
+  'javascript-tanstackstart-react',
   'javascript-vue',
 ];
 
@@ -468,7 +712,24 @@ export const replayMobilePlatforms: PlatformKey[] = [
   'android',
   'apple-ios',
   'react-native',
+  'expo',
   'flutter',
+  // Old platforms
+  'java-android',
+  'cocoa-objc',
+  'cocoa-swift',
+];
+
+// These are the gaming/engine platforms that can set up replay. Only consumed
+// locally via replayVideoPlatforms / replayPlatforms / replayOnboardingPlatforms.
+const replayGamingPlatforms: readonly PlatformKey[] = ['unreal'];
+
+// These are the platforms whose replays are recorded as video (mobile SDKs +
+// gaming engines). They share the same native replay UI: video-only table
+// columns and platform-specific onboarding rather than the browser (rrweb) flow.
+export const replayVideoPlatforms: readonly PlatformKey[] = [
+  ...replayMobilePlatforms,
+  ...replayGamingPlatforms,
 ];
 
 // These are all the platforms that can set up replay.
@@ -476,6 +737,7 @@ export const replayPlatforms: readonly PlatformKey[] = [
   ...replayFrontendPlatforms,
   ...replayBackendPlatforms,
   ...replayMobilePlatforms,
+  ...replayGamingPlatforms,
 ];
 
 /**
@@ -486,6 +748,7 @@ export const replayOnboardingPlatforms: readonly PlatformKey[] = [
   ...replayFrontendPlatforms.filter(p => !['javascript-backbone'].includes(p)),
   ...replayBackendPlatforms,
   ...replayMobilePlatforms,
+  ...replayGamingPlatforms,
 ];
 
 // These are the supported replay platforms that can also be set up using the JS loader.
@@ -497,6 +760,9 @@ export const replayJsLoaderInstructionsPlatformList: readonly PlatformKey[] = [
 // Feedback platforms that show only NPM widget setup instructions (no loader)
 export const feedbackNpmPlatforms: readonly PlatformKey[] = [
   'ionic',
+  'react-native',
+  'expo',
+  'flutter',
   ...replayFrontendPlatforms,
 ];
 
@@ -521,13 +787,13 @@ export const feedbackCrashApiPlatforms: readonly PlatformKey[] = [
   'dotnet-wpf',
   'dotnet-winforms',
   'dotnet-xamarin',
-  'flutter',
   'java',
   'java-log4j2',
   'java-logback',
   'kotlin',
   'node-koa',
-  'react-native',
+  'node-hapi',
+  'node-hono',
   'unity',
   'unreal',
 ];
@@ -566,143 +832,59 @@ export const feedbackOnboardingPlatforms: readonly PlatformKey[] = [
   ...feedbackCrashApiPlatforms,
 ];
 
-// Feature flag onboarding platforms
+const platformKeys = platforms.map(p => p.id);
+
+// Feature flag platforms with gettingStartedDocs. Note backend js platforms start with 'node-'.
 export const featureFlagOnboardingPlatforms: readonly PlatformKey[] = [
-  'javascript',
-  'python',
-  'javascript-angular',
-  'javascript-astro',
-  'javascript-ember',
-  'javascript-gatsby',
-  'javascript-nextjs',
-  'javascript-nuxt',
-  'javascript-react',
-  'javascript-remix',
-  'javascript-solid',
-  'javascript-solidstart',
-  'javascript-svelte',
-  'javascript-sveltekit',
-  'javascript-vue',
-  'python-aiohttp',
-  'python-bottle',
-  'python-django',
-  'python-falcon',
-  'python-fastapi',
-  'python-flask',
-  'python-pyramid',
-  'python-quart',
-  'python-sanic',
-  'python-starlette',
-  'python-tornado',
+  ...platformKeys.filter(
+    id => id.startsWith('javascript') || id.startsWith('node') || id.startsWith('python')
+  ),
+  'bun',
+  'deno',
 ];
 
-const customMetricBackendPlatforms: readonly PlatformKey[] = [
+// Feature flag platforms to show the issue details distribution drawer for.
+export const featureFlagDrawerPlatforms: readonly PlatformKey[] = [
+  ...platformKeys.filter(
+    id =>
+      id.startsWith('apple') ||
+      // Matches 'javascript*' as well as 'java*'.
+      id.startsWith('java') ||
+      id.startsWith('node') ||
+      id.startsWith('python')
+  ),
+  'android',
   'bun',
   'dart',
   'deno',
-  'dotnet',
-  'dotnet-aspnet',
-  'dotnet-aspnetcore',
-  'dotnet-awslambda',
-  'dotnet-gcpfunctions',
-  'dotnet-maui',
-  'dotnet-uwp',
-  'dotnet-winforms',
-  'dotnet-wpf',
-  'java',
-  'java-appengine',
-  'java-log4j',
-  'java-log4j2',
-  'java-logback',
-  'java-logging',
-  'java-spring',
-  'java-spring-boot',
-  'php',
-  'php-laravel',
-  // TODO: Enable once metrics are available for Symfony
-  // 'php-symfony',
-  'python',
-  'python-aiohttp',
-  'python-asgi',
-  'python-awslambda',
-  'python-bottle',
-  'python-celery',
-  'python-chalice',
-  'python-django',
-  'python-falcon',
-  'python-fastapi',
-  'python-flask',
-  'python-gcpfunctions',
-  'python-pymongo',
-  'python-pylons',
-  'python-pyramid',
-  'python-quart',
-  'python-rq',
-  'python-sanic',
-  'python-serverless',
-  'python-starlette',
-  'python-tornado',
-  'python-tryton',
-  'python-wsgi',
-  'rust',
-  'node',
-  'node-awslambda',
-  'node-azurefunctions',
-  'node-connect',
-  'node-express',
-  'node-gcpfunctions',
-  'node-koa',
-  'ruby',
-  'ruby-rails',
-  'ruby-rack',
+  'react-native',
+  'expo',
 ];
 
-const customMetricFrontendPlatforms: readonly PlatformKey[] = [
-  'android',
-  'apple-ios',
-  'electron',
-  'flutter',
-  'java-android',
-  'javascript-angular',
+const javascriptMetaFrameworks: readonly PlatformKey[] = [
   'javascript-astro',
-  'javascript-backbone',
-  'javascript-capacitor',
-  'javascript-electron',
-  'javascript-ember',
-  'javascript-gatsby',
   'javascript-nextjs',
   'javascript-nuxt',
-  'javascript-react',
+  'javascript-react-router',
   'javascript-remix',
-  'javascript-solid',
   'javascript-solidstart',
-  'javascript-svelte',
   'javascript-sveltekit',
-  'javascript-vue',
-  'javascript',
-  'react-native',
-  'unity',
-];
+  'javascript-tanstackstart-react',
+] as const;
 
-// These are all the platforms that can set up custom metrics.
-export const customMetricPlatforms: readonly PlatformKey[] = [
-  ...customMetricFrontendPlatforms,
-  ...customMetricBackendPlatforms,
-];
+export const agentMonitoringPlatforms: ReadonlySet<PlatformKey> = new Set([
+  ...javascriptMetaFrameworks,
+  ...platformKeys.filter(id => id.startsWith('node')),
+  ...platformKeys.filter(id => id.startsWith('python')),
+  'deno',
+  'bun',
+  'php-laravel',
+]);
 
-/**
- * The list of platforms for which we have created onboarding instructions.
- * Should be a subset of the list of `customMetricPlatforms`.
- */
-export const customMetricOnboardingPlatforms: readonly PlatformKey[] =
-  customMetricPlatforms.filter(
-    p =>
-      // Legacy platforms that do not have in-product docs
-      ![
-        'javascript-backbone',
-        'javascript-capacitor',
-        'javascript-electron',
-        'python-pylons',
-        'python-tryton',
-      ].includes(p)
-  );
+export const mcpMonitoringPlatforms: ReadonlySet<PlatformKey> = new Set([
+  ...javascriptMetaFrameworks,
+  ...platformKeys.filter(id => id.startsWith('node')),
+  ...platformKeys.filter(id => id.startsWith('python')),
+  'bun',
+  'deno',
+]);

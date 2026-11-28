@@ -1,9 +1,9 @@
 import * as Sentry from '@sentry/react';
 import * as moment from 'moment-timezone';
-import * as qs from 'query-string';
 
 import {DEFAULT_LOCALE_DATA, setLocale} from 'sentry/locale';
 import type {Config} from 'sentry/types/system';
+import * as qs from 'sentry/utils/url/qs';
 
 // zh-cn => zh_CN
 function convertToDjangoLocaleFormat(language: string) {
@@ -66,13 +66,21 @@ export async function initializeLocale(config: Config) {
     queryStringLang || config.user?.options?.language || config.languageCode || 'en';
 
   try {
-    const translations = await getTranslations(languageCode);
-    setLocale(translations);
-
-    // No need to import english
-    if (languageCode !== 'en') {
-      await import(`moment/locale/${languageCode}`);
-      moment.locale(languageCode);
+    if (languageCode === 'en') {
+      const translations = await getTranslations(languageCode);
+      setLocale(translations);
+    } else {
+      const [translations, momentLocaleLoaded] = await Promise.all([
+        getTranslations(languageCode),
+        import(`moment/locale/${languageCode}`).then(
+          () => true,
+          () => false
+        ),
+      ]);
+      setLocale(translations);
+      if (momentLocaleLoaded) {
+        moment.locale(languageCode);
+      }
     }
   } catch (err) {
     Sentry.captureException(err);

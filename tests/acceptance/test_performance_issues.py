@@ -1,11 +1,11 @@
 import random
 import string
 from datetime import timedelta
+from typing import Any
 from unittest import mock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fixtures.page_objects.issue_details import IssueDetailsPage
-from sentry import options
 from sentry.issues.grouptype import (
     NoiseConfig,
     PerformanceNPlusOneAPICallsGroupType,
@@ -21,7 +21,7 @@ from sentry.utils import json
 
 @no_silo_test
 class PerformanceIssuesTest(AcceptanceTestCase, SnubaTestCase, PerformanceIssueTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.org = self.create_organization(owner=self.user, name="Rowdy Tiger")
         self.team = self.create_team(
@@ -30,15 +30,23 @@ class PerformanceIssuesTest(AcceptanceTestCase, SnubaTestCase, PerformanceIssueT
         self.project = self.create_project(organization=self.org, teams=[self.team], name="Bengal")
         self.login_as(self.user)
 
-        options.set("performance.issues.all.problem-detection", 1.0)
-        options.set("performance.issues.n_plus_one_db.problem-creation", 1.0)
-        options.set("performance.issues.n_plus_one_api_calls.problem-creation", 1.0)
+        self.enterContext(
+            self.options(
+                {
+                    "performance.issues.all.problem-detection": 1.0,
+                    "performance.issues.n_plus_one_db.problem-creation": 1.0,
+                    "performance.issues.n_plus_one_api_calls.problem-creation": 1.0,
+                }
+            )
+        )
 
         self.page = IssueDetailsPage(self.browser, self.client)
         self.dismiss_assistant()
 
-    def create_sample_event(self, fixture, start_timestamp):
-        event = json.loads(self.load_fixture(f"events/performance_problems/{fixture}.json"))
+    def create_sample_event(self, fixture: str, start_timestamp: float) -> dict[str, Any]:
+        event = json.loads(self.load_fixture(f"events/issue_detection/{fixture}.json"))
+        if not isinstance(event, dict):
+            raise TypeError("Issue detection fixture is not a JSON object")
 
         for key in ["datetime", "location", "title"]:
             del event[key]
@@ -55,17 +63,17 @@ class PerformanceIssuesTest(AcceptanceTestCase, SnubaTestCase, PerformanceIssueT
 
         return event
 
-    def randomize_span_description(self, span):
+    def randomize_span_description(self, span: dict[str, Any]) -> dict[str, Any]:
         return {
             **span,
             "description": "".join(random.choice(string.ascii_lowercase) for _ in range(10)),
         }
 
     @patch("django.utils.timezone.now")
-    def test_with_one_performance_issue(self, mock_now):
+    def test_with_one_performance_issue(self, mock_now: MagicMock) -> None:
         mock_now.return_value = before_now(minutes=5)
         event_data = self.create_sample_event(
-            "n-plus-one-in-django-new-view", mock_now.return_value.timestamp()
+            "n-plus-one-db/n-plus-one-in-django-new-view", mock_now.return_value.timestamp()
         )
 
         with (
@@ -82,13 +90,13 @@ class PerformanceIssuesTest(AcceptanceTestCase, SnubaTestCase, PerformanceIssueT
             self.store_event(data=event_data, project_id=self.project.id)
             group = mock_eventstream.call_args[0][2].group
 
-        self.page.visit_issue(self.org.slug, group.id)
+        self.page.visit_performance_issue(self.org.slug, group.id)
 
     @patch("django.utils.timezone.now")
-    def test_multiple_events_with_one_cause_are_grouped(self, mock_now):
+    def test_multiple_events_with_one_cause_are_grouped(self, mock_now: MagicMock) -> None:
         mock_now.return_value = before_now(minutes=5)
         event_data = self.create_sample_event(
-            "n-plus-one-in-django-new-view", mock_now.return_value.timestamp()
+            "n-plus-one-db/n-plus-one-in-django-new-view", mock_now.return_value.timestamp()
         )
 
         self.create_performance_issue(event_data=event_data)
@@ -96,7 +104,7 @@ class PerformanceIssuesTest(AcceptanceTestCase, SnubaTestCase, PerformanceIssueT
         assert Group.objects.count() == 1
 
     @patch("django.utils.timezone.now")
-    def test_n_one_api_call_performance_issue(self, mock_now):
+    def test_n_one_api_call_performance_issue(self, mock_now: MagicMock) -> None:
         mock_now.return_value = before_now(minutes=5)
         event_data = self.create_sample_event(
             "n-plus-one-api-calls/n-plus-one-api-calls-in-issue-stream",
@@ -118,16 +126,18 @@ class PerformanceIssuesTest(AcceptanceTestCase, SnubaTestCase, PerformanceIssueT
         ):
             self.store_event(data=event_data, project_id=self.project.id)
             group = mock_eventstream.call_args[0][2].group
-        self.page.visit_issue(self.org.slug, group.id)
+        self.page.visit_performance_issue(self.org.slug, group.id)
 
     @patch("django.utils.timezone.now")
-    def test_multiple_events_with_multiple_causes_are_not_grouped(self, mock_now):
+    def test_multiple_events_with_multiple_causes_are_not_grouped(
+        self, mock_now: MagicMock
+    ) -> None:
         mock_now.return_value = before_now(minutes=5)
 
         # Create identical events with different parent spans
         for _ in range(3):
             event_data = self.create_sample_event(
-                "n-plus-one-in-django-new-view", mock_now.return_value.timestamp()
+                "n-plus-one-db/n-plus-one-in-django-new-view", mock_now.return_value.timestamp()
             )
             event_data["spans"] = [
                 self.randomize_span_description(span) if span["op"] == "django.view" else span

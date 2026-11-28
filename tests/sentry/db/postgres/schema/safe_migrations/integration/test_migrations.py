@@ -34,11 +34,11 @@ class BaseSafeMigrationTest(TestCase):
     migrate_from: str
     migrate_to: str
 
-    def run_migration(self):
+    def run_migration(self) -> None:
         self._run_migration(self.app, self.migrate_from)
         self._run_migration(self.app, self.migrate_to)
 
-    def _run_migration(self, app, migration_name):
+    def _run_migration(self, app: str, migration_name: str) -> None:
         with override_settings(
             INSTALLED_APPS=(f"{self.BASE_PATH}.{self.app}",), MIGRATION_MODULES={}
         ):
@@ -49,7 +49,7 @@ class BaseSafeMigrationTest(TestCase):
             executor.loader.project_state(target).apps
             executor.migrate(target)
 
-    def sql_migrate(self, app, migration_name):
+    def sql_migrate(self, app: str, migration_name: str) -> str:
         with override_settings(
             INSTALLED_APPS=(f"{self.BASE_PATH}.{self.app}",), MIGRATION_MODULES={}
         ):
@@ -66,7 +66,7 @@ class AddColWithDefaultTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_add_field_default"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Adding TestTable.field as a not null column with no default is unsafe. "
@@ -80,7 +80,7 @@ class AddColWithNotNullDefaultTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_add_field_notnull_default"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Adding TestTable.field as a not null column with no default is unsafe. Provide a default using db_default.",
@@ -93,7 +93,7 @@ class AddColWithNotNullDbDefaultTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_add_field_notnull_db_default"
 
-    def test(self):
+    def test(self) -> None:
         self.run_migration()
 
 
@@ -102,7 +102,7 @@ class AddColWithNotNullTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_add_field_notnull"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Adding TestTable.field as a not null column with no default is unsafe. Provide a default using db_default",
@@ -115,7 +115,7 @@ class ChangeCharTypeUnsafeTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_change_type_from_char120_to_char100"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Altering the type of column TestTable.field in this way is unsafe",
@@ -128,10 +128,23 @@ class ChangeDecimalToFloatTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_type_conversion"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Altering the type of column Value.amount in this way is unsafe",
+        ):
+            self.run_migration()
+
+
+class AlterIndexedColumnTypeTest(BaseSafeMigrationTest):
+    app = "bad_flow_alter_indexed_column_type_app"
+    migrate_from = "0001_initial"
+    migrate_to = "0002_alter_type"
+
+    def test(self) -> None:
+        with pytest.raises(
+            UnsafeOperationException,
+            match="Altering the type of column TestTable.field .* is unsafe because the column is part of the following index",
         ):
             self.run_migration()
 
@@ -141,7 +154,7 @@ class RenameTableTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_rename_table"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Renaming table for model NewTable from bad_flow_rename_table_app_testtable to bad_flow_rename_table_app_newtable is unsafe",
@@ -154,7 +167,7 @@ class RenameFieldTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_rename_field"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException, match="Renaming column TestTable.field to new_field is unsafe"
         ):
@@ -166,7 +179,7 @@ class DeleteModelTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_delete_model"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Deleting the TestTable model is unsafe.",
@@ -179,7 +192,7 @@ class RemoveFieldTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0002_remove_field"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Removing the TestTable.field field is unsafe",
@@ -192,10 +205,11 @@ class RunSqlDisabledTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0001_initial"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
-            match="Using RunSQL is unsafe because our migrations safety framework can't detect problems with the migration.",
+            match="Using `RunSQL` is unsafe because our migrations safety framework can't detect problems with the "
+            "migration",
         ):
             self.run_migration()
 
@@ -205,21 +219,13 @@ class RunSqlDisabledNestedTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0001_initial"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
-            match="Using RunSQL is unsafe because our migrations safety framework can't detect problems with the migration.",
+            match="Using `RunSQL` is unsafe because our migrations safety framework can't detect problems with the "
+            "migration",
         ):
             self.run_migration()
-
-
-class RunSqlEnabledTest(BaseSafeMigrationTest):
-    app = "good_flow_run_sql_enabled_app"
-    migrate_from = "0001_initial"
-    migrate_to = "0001_initial"
-
-    def test(self):
-        self.run_migration()
 
 
 class SafeRunSqlWithRunSqlDisabledTest(BaseSafeMigrationTest):
@@ -227,7 +233,7 @@ class SafeRunSqlWithRunSqlDisabledTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0001_initial"
 
-    def test(self):
+    def test(self) -> None:
         self.run_migration()
 
 
@@ -236,57 +242,17 @@ class DeleteModelCorrectTest(BaseSafeMigrationTest):
     migrate_from = "0001_initial"
     migrate_to = "0003_delete_table"
 
-    def test(self):
+    def test(self) -> None:
         self.run_migration()
-
-
-class LockTimeoutTest(BaseSafeMigrationTest):
-    app = "run_sql_app"
-
-    def test(self):
-        with override_settings(
-            ZERO_DOWNTIME_MIGRATIONS_LOCK_TIMEOUT="5s",
-            ZERO_DOWNTIME_MIGRATIONS_STATEMENT_TIMEOUT="5s",
-            ZERO_DOWNTIME_MIGRATIONS_LOCK_TIMEOUT_FORCE=True,
-        ):
-            migration_sql = self.sql_migrate(self.app, "0001_initial")
-            # We'd never block while attempting to acquire a lock when creating a table, but since we set
-            # `ZERO_DOWNTIME_MIGRATIONS_LOCK_TIMEOUT_FORCE` we should add a lock_timeout here anyway
-            assert split_sql_queries(migration_sql) == [
-                "SET lock_timeout TO '5s';",
-                'CREATE TABLE "run_sql_app_testtable" ("id" integer NOT NULL PRIMARY KEY '
-                'GENERATED BY DEFAULT AS IDENTITY, "field" integer NULL);',
-                "SET lock_timeout TO '0ms';",
-            ]
-            self._run_migration(self.app, "0001_initial")
-            migration_sql = self.sql_migrate(self.app, "0002_run_sql")
-            # The runsql operation should just have the lock timeout set, since it's relying on
-            # `ZERO_DOWNTIME_MIGRATIONS_LOCK_TIMEOUT_FORCE`
-            assert split_sql_queries(migration_sql) == [
-                "SET lock_timeout TO '5s';",
-                'ALTER TABLE "run_sql_app_testtable" DROP COLUMN "field";',
-                "SET lock_timeout TO '0ms';",
-            ]
-            self._run_migration(self.app, "0002_run_sql")
-            migration_sql = self.sql_migrate(self.app, "0003_add_col")
-            # This should set the statement timeout since it's an operation that dzdm handles
-            assert split_sql_queries(migration_sql) == [
-                "SET statement_timeout TO '5s';",
-                "SET lock_timeout TO '5s';",
-                'ALTER TABLE "run_sql_app_testtable" ADD COLUMN "field" integer NULL;',
-                "SET statement_timeout TO '0ms';",
-                "SET lock_timeout TO '0ms';",
-            ]
 
 
 class SafeRunSQLLockTimeoutTest(BaseSafeMigrationTest):
     app = "safe_run_sql_app"
 
-    def test(self):
+    def test(self) -> None:
         with override_settings(
             ZERO_DOWNTIME_MIGRATIONS_LOCK_TIMEOUT="5s",
             ZERO_DOWNTIME_MIGRATIONS_STATEMENT_TIMEOUT="5s",
-            ZERO_DOWNTIME_MIGRATIONS_LOCK_TIMEOUT_FORCE=False,
         ):
             migration_sql = self.sql_migrate(self.app, "0001_initial")
             # This operation doesn't need any timeouts set, so should just run as usual
@@ -327,7 +293,7 @@ class DeletionModelBadDeleteWithoutPendingTest(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0002"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Model must be in the pending deletion state before full deletion",
@@ -340,10 +306,12 @@ class DeletionModelBadDeleteDoublePendingTest(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
+    def test(self) -> None:
+        # The app's only model is already pending deletion, so the freshly rendered
+        # state doesn't contain the app at all.
         with pytest.raises(
             LookupError,
-            match="App 'bad_flow_delete_model_double_pending_app' doesn't have a 'TestTable' model",
+            match="No installed app with label 'bad_flow_delete_model_double_pending_app'",
         ):
             self.run_migration()
 
@@ -353,7 +321,7 @@ class DeletionModelBadDeletePendingWithFKConstraints(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0002"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Foreign key db constraints must be removed before dropping "
@@ -368,8 +336,7 @@ class DeletionModelGoodDeleteRemoveFKConstraints(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
-
+    def test(self) -> None:
         self._run_migration(self.app, "0001_initial")
         assert f"{self.app}_testtable" in connection.introspection.table_names()
         self._run_migration(self.app, "0002_remove_constraints_and_pending")
@@ -383,7 +350,7 @@ class DeletionModelGoodDeleteSimple(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
+    def test(self) -> None:
         self._run_migration(self.app, "0001_initial")
         assert f"{self.app}_testtable" in connection.introspection.table_names()
         self._run_migration(self.app, "0002_set_pending")
@@ -397,7 +364,7 @@ class DeletionFieldBadDeleteWithoutPendingTest(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0002"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Field must be in the pending deletion state before full deletion",
@@ -410,7 +377,7 @@ class DeletionFieldBadDeleteDoublePendingTest(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             FieldDoesNotExist,
             match="TestTable has no field named 'field'",
@@ -423,7 +390,7 @@ class DeletionFieldBadDeletePendingWithFKConstraint(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0002"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Foreign key db constraint must be removed before dropping "
@@ -437,7 +404,7 @@ class DeletionFieldBadDeletePendingWithNotNull(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0002"
 
-    def test(self):
+    def test(self) -> None:
         with pytest.raises(
             UnsafeOperationException,
             match="Field bad_flow_delete_field_pending_with_not_null_app.testtable.field "
@@ -451,14 +418,58 @@ class DeletionFieldGoodDeletePendingWithNotNullM2M(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0002"
 
-    def test(self):
+    def test(self) -> None:
         self.run_migration()
+
+
+class DropNotNullWithLeftoverCheckTest(BaseSafeMigrationTest):
+    app = "good_flow_drop_not_null_with_check_app"
+    migrate_from = "0001"
+    migrate_to = "0002"
+
+    table = f"{app}_testtable"
+
+    def check_name(self) -> str:
+        with connection.schema_editor() as schema_editor:
+            return schema_editor._create_index_name(  # type: ignore[attr-defined]
+                self.table, ["field"], suffix="_notnull"
+            )
+
+    def constraint_exists(self, name: str) -> bool:
+        with connection.cursor() as cursor:
+            return name in connection.introspection.get_constraints(cursor, self.table)
+
+    def test_drops_leftover_check(self) -> None:
+        self._run_migration(self.app, "0001_initial")
+        name = self.check_name()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'ALTER TABLE "{self.table}" ADD CONSTRAINT "{name}" CHECK ("field" IS NOT NULL)'
+            )
+        assert self.constraint_exists(name)
+
+        self._run_migration(self.app, "0002_drop_not_null")
+
+        assert not self.constraint_exists(name)
+        with connection.cursor() as cursor:
+            cursor.execute(f'INSERT INTO "{self.table}" ("field") VALUES (NULL)')
+
+    def test_without_leftover_check(self) -> None:
+        self.run_migration()
+        with connection.cursor() as cursor:
+            cursor.execute(f'INSERT INTO "{self.table}" ("field") VALUES (NULL)')
+
+    def test_sql(self) -> None:
+        assert split_sql_queries(self.sql_migrate(self.app, "0002")) == [
+            f'ALTER TABLE "{self.table}" ALTER COLUMN "field" DROP NOT NULL;',
+            f'ALTER TABLE "{self.table}" DROP CONSTRAINT IF EXISTS "{self.check_name()}";',
+        ]
 
 
 class ColExistsMixin:
     app = ""
 
-    def col_exists(self, col_name):
+    def col_exists(self, col_name: str) -> bool:
         with connection.cursor() as cursor:
             table_name = f"{self.app}_testtable"
             columns = connection.introspection.get_table_description(cursor, table_name)
@@ -470,7 +481,7 @@ class DeletionFieldGoodDeletePendingWithFKConstraint(BaseSafeMigrationTest, ColE
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
+    def test(self) -> None:
         self._run_migration(self.app, "0001_initial")
         assert self.col_exists("fk_table_id")
         self._run_migration(self.app, "0002_remove_constraints_and_pending")
@@ -484,7 +495,7 @@ class DeletionFieldGoodDeletePendingWithNotNull(BaseSafeMigrationTest, ColExists
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
+    def test(self) -> None:
         self._run_migration(self.app, "0001_initial")
         assert self.col_exists("field")
         self._run_migration(self.app, "0002_remove_not_null_and_pending")
@@ -498,7 +509,7 @@ class DeletionFieldGoodDeleteSimple(BaseSafeMigrationTest, ColExistsMixin):
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
+    def test(self) -> None:
         self._run_migration(self.app, "0001_initial")
         assert self.col_exists("field")
         self._run_migration(self.app, "0002_set_pending")
@@ -512,7 +523,7 @@ class DeletionFieldGoodDeleteSimpleLockTimeoutTest(BaseSafeMigrationTest):
     migrate_from = "0001"
     migrate_to = "0003"
 
-    def test(self):
+    def test(self) -> None:
         with override_settings(
             ZERO_DOWNTIME_MIGRATIONS_LOCK_TIMEOUT="5s",
             ZERO_DOWNTIME_MIGRATIONS_STATEMENT_TIMEOUT="5s",

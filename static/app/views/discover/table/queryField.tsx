@@ -1,20 +1,17 @@
-import {Component, createRef} from 'react';
-import type {SingleValueProps} from 'react-select';
-import {components} from 'react-select';
+import {Component, Fragment, createRef, type ReactNode} from 'react';
+import {withTheme, type CSSObject, type Theme, css} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconWarning} from '@sentry/icons/warning';
 import cloneDeep from 'lodash/cloneDeep';
 
-import Tag from 'sentry/components/badge/tag';
-import type {ControlProps} from 'sentry/components/forms/controls/selectControl';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import type {InputProps} from 'sentry/components/input';
-import Input from 'sentry/components/input';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconWarning} from 'sentry/icons';
+import type {InputProps} from '@sentry/scraps/input';
+import {Input} from '@sentry/scraps/input';
+import type {ControlProps, SelectValue} from '@sentry/scraps/select';
+import {Select} from '@sentry/scraps/select';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t} from 'sentry/locale';
 import {pulse} from 'sentry/styles/animations';
-import {space} from 'sentry/styles/space';
-import type {SelectValue} from 'sentry/types/core';
 import type {
   AggregateParameter,
   AggregationKeyWithAlias,
@@ -23,10 +20,11 @@ import type {
   QueryFieldValue,
   ValidateColumnTypes,
 } from 'sentry/utils/discover/fields';
-import {AGGREGATIONS, DEPRECATED_FIELDS} from 'sentry/utils/discover/fields';
-import {SESSIONS_OPERATIONS} from 'sentry/views/dashboards/widgetBuilder/releaseWidget/fields';
+import {DEPRECATED_FIELDS} from 'sentry/utils/discover/fields';
+import {classifyTagKey, type FieldValueType} from 'sentry/utils/fields';
+import {TypeBadge} from 'sentry/views/explore/components/typeBadge';
 
-import ArithmeticInput from './arithmeticInput';
+import {ArithmeticInput} from './arithmeticInput';
 import type {FieldValue, FieldValueColumns} from './types';
 import {FieldValueKind} from './types';
 
@@ -64,6 +62,7 @@ type Props = {
   fieldValue: QueryFieldValue;
   onChange: (fieldValue: QueryFieldValue) => void;
   className?: string;
+  disableParameterSelector?: boolean;
   disabled?: boolean;
   error?: string;
   /**
@@ -86,47 +85,39 @@ type Props = {
    * render an empty parameter placeholder. Leave blank to avoid adding spacers.
    */
   gridColumns?: number;
-  hideParameterSelector?: boolean;
-  hidePrimarySelector?: boolean;
-  /**
-   * Whether or not to add labels inside of the input fields, currently only
-   * used for the metric alert builder.
-   */
-  inFieldLabels?: boolean;
-  /**
-   * This will be displayed in the select if there are no fields
-   */
-  noFieldsMessage?: string;
   otherColumns?: Column[];
   placeholder?: string;
+  /**
+   * A custom tag renderer for indicating the type of the field.
+   */
+  renderTagOverride?: (
+    kind: FieldValueKind,
+    label: ReactNode,
+    meta: FieldValue['meta']
+  ) => ReactNode;
   /**
    * Whether or not to add the tag explaining the FieldValueKind of each field
    */
   shouldRenderTag?: boolean;
-  skipParameterPlaceholder?: boolean;
   takeFocus?: boolean;
+  theme?: Theme;
+  /**
+   * Whether or not to mount the popover menu in the document.body.
+   * Useful for rendering query fields in scroll containers.
+   */
+  useMenuPortal?: boolean;
 };
 
-// Type for completing generics in react-select
-type OptionType = {
-  label: string;
-  value: FieldValue;
-};
-
-class QueryField extends Component<Props> {
-  FieldSelectComponents = {
-    SingleValue: ({data, ...props}: SingleValueProps<OptionType>) => {
-      return (
-        <components.SingleValue data={data} {...props}>
-          <span data-test-id="label">{data.label}</span>
-          {data.value && this.renderTag(data.value.kind, data.label)}
-        </components.SingleValue>
-      );
-    },
-  };
+class _QueryField extends Component<Props> {
+  SelectedValue = ({option}: {option: FieldValueOption}): ReactNode => (
+    <Fragment>
+      <span data-test-id="label">{option.label}</span>
+      {option.value && this.renderTag(option.value.kind, option.label, option.value.meta)}
+    </Fragment>
+  );
 
   FieldSelectStyles = {
-    singleValue(provided: React.CSSProperties) {
+    singleValue(provided: CSSObject) {
       const custom = {
         display: 'flex',
         justifyContent: 'space-between',
@@ -142,7 +133,7 @@ class QueryField extends Component<Props> {
     }
     const {value} = selected;
     const current = this.props.fieldValue;
-    let fieldValue: QueryFieldValue = cloneDeep(this.props.fieldValue);
+    let fieldValue = cloneDeep(this.props.fieldValue);
 
     switch (value.kind) {
       case FieldValueKind.TAG:
@@ -153,10 +144,7 @@ class QueryField extends Component<Props> {
         fieldValue = {kind: 'field', field: value.meta.name};
         break;
       case FieldValueKind.NUMERIC_METRICS:
-        fieldValue = {
-          kind: 'calculatedField',
-          field: value.meta.name,
-        };
+        fieldValue = {kind: 'calculatedField', field: value.meta.name};
         break;
       case FieldValueKind.FUNCTION:
         if (current.kind === 'function') {
@@ -182,11 +170,7 @@ class QueryField extends Component<Props> {
         }
         break;
       case FieldValueKind.EQUATION:
-        fieldValue = {
-          kind: 'equation',
-          field: value.meta.name,
-          alias: value.meta.name,
-        };
+        fieldValue = {kind: 'equation', field: value.meta.name, alias: value.meta.name};
         break;
       default:
         throw new Error('Invalid field type found in column picker');
@@ -307,6 +291,14 @@ class QueryField extends Component<Props> {
       return fieldOptions[equationName].value;
     }
 
+    // EAP attributes keep their type in the key, e.g. `tags[foo,boolean]`, and
+    // their options are keyed by the attribute's FieldKind. `classifyTagKey`
+    // returns `tag` for untyped keys, so this only adds a lookup for typed ones.
+    const typedTagName = `${classifyTagKey(name)}:${name}`;
+    if (fieldOptions[typedTagName]) {
+      return fieldOptions[typedTagName].value;
+    }
+
     const tagName =
       name.indexOf('tags[') === 0
         ? `tag:${name.replace(/tags\[(.*?)\]/, '$1')}`
@@ -322,23 +314,12 @@ class QueryField extends Component<Props> {
       if (name.startsWith('measurements.')) {
         return {
           kind: FieldValueKind.CUSTOM_MEASUREMENT,
-          meta: {
-            name,
-            dataType: 'number',
-            functions,
-          },
+          meta: {name, dataType: 'number', functions},
         };
       }
       // Likely a tag that was deleted but left behind in a saved query
       // Cook up a tag option so select control works.
-      return {
-        kind: FieldValueKind.TAG,
-        meta: {
-          name,
-          dataType: 'string',
-          unknown: true,
-        },
-      };
+      return {kind: FieldValueKind.TAG, meta: {name, dataType: 'string', unknown: true}};
     }
     return null;
   }
@@ -364,8 +345,7 @@ class QueryField extends Component<Props> {
     let parameterDescriptions: ParameterDescription[] = [];
     // Generate options and values for each parameter.
     if (
-      field &&
-      field.kind === FieldValueKind.FUNCTION &&
+      field?.kind === FieldValueKind.FUNCTION &&
       field.meta.parameters.length > 0 &&
       fieldValue?.kind === FieldValueKind.FUNCTION
     ) {
@@ -425,18 +405,15 @@ class QueryField extends Component<Props> {
   renderParameterInputs(parameters: ParameterDescription[]): React.ReactNode[] {
     const {
       disabled,
-      inFieldLabels,
       filterAggregateParameters,
-      hideParameterSelector,
-      skipParameterPlaceholder,
       fieldValue,
+      useMenuPortal,
+      theme,
+      disableParameterSelector,
     } = this.props;
 
     const inputs = parameters.map((descriptor: ParameterDescription, index: number) => {
       if (descriptor.kind === 'column' && descriptor.options.length > 0) {
-        if (hideParameterSelector) {
-          return null;
-        }
         const aggregateParameters = filterAggregateParameters
           ? descriptor.options.filter(option =>
               filterAggregateParameters(option, fieldValue)
@@ -444,23 +421,42 @@ class QueryField extends Component<Props> {
           : descriptor.options;
 
         aggregateParameters.forEach(opt => {
-          opt.trailingItems = this.renderTag(opt.value.kind, String(opt.label));
+          opt.trailingItems = this.renderTag(
+            opt.value.kind,
+            // eslint-disable-next-line @typescript-eslint/no-base-to-string
+            String(opt.label),
+            opt.value.meta
+          );
         });
 
+        const portalProps = useMenuPortal
+          ? {
+              menuPortalTarget: document.body,
+              styles: {
+                menuPortal: (provided: CSSObject) => ({
+                  ...provided,
+                  // This ensures that the dropdown appears above the widget builder
+                  // because the default dropdown z-index is too low
+                  zIndex: theme?.zIndex.widgetBuilderDrawer
+                    ? theme.zIndex.widgetBuilderDrawer + 1
+                    : undefined,
+                }),
+              },
+            }
+          : {};
+
         return (
-          <SelectControl
+          <Select
             key="select"
             name="parameter"
-            menuPlacement="auto"
             placeholder={t('Select value')}
             options={aggregateParameters}
             value={descriptor.value}
-            required={descriptor.required}
             onChange={this.handleFieldParameterChange}
-            inFieldLabel={inFieldLabels ? t('Parameter: ') : undefined}
-            disabled={disabled}
-            styles={!inFieldLabels ? this.FieldSelectStyles : undefined}
-            components={this.FieldSelectComponents}
+            disabled={disabled || disableParameterSelector}
+            menuPortalTarget={portalProps.menuPortalTarget}
+            styles={{...portalProps.styles, ...this.FieldSelectStyles}}
+            components={{Value: this.SelectedValue}}
           />
         );
       }
@@ -508,26 +504,21 @@ class QueryField extends Component<Props> {
       }
       if (descriptor.kind === 'dropdown') {
         return (
-          <SelectControl
+          <Select
             key="dropdown"
             name="dropdown"
-            menuPlacement="auto"
             placeholder={t('Select value')}
             options={descriptor.options}
             value={descriptor.value}
-            required={descriptor.required}
             onChange={this.handleDropdownParameterChange(index + 1)}
-            inFieldLabel={inFieldLabels ? t('Parameter: ') : undefined}
             disabled={disabled}
           />
         );
       }
-      throw new Error(`Unknown parameter type encountered for ${this.props.fieldValue}`);
+      throw new Error(
+        `Unknown parameter type encountered for ${JSON.stringify(this.props.fieldValue)}`
+      );
     });
-
-    if (skipParameterPlaceholder) {
-      return inputs;
-    }
 
     // Add enough disabled inputs to fill the grid up.
     // We always have 1 input.
@@ -542,43 +533,26 @@ class QueryField extends Component<Props> {
     return inputs;
   }
 
-  renderTag(kind: FieldValueKind, label: string) {
-    const {shouldRenderTag} = this.props;
+  renderTag(kind: FieldValueKind, label: React.ReactNode, meta: FieldValue['meta']) {
+    const {shouldRenderTag, renderTagOverride} = this.props;
     if (shouldRenderTag === false) {
       return null;
     }
-    let text, tagType;
-    switch (kind) {
-      case FieldValueKind.FUNCTION:
-        text = 'f(x)';
-        tagType = 'success';
-        break;
-      case FieldValueKind.CUSTOM_MEASUREMENT:
-      case FieldValueKind.MEASUREMENT:
-        text = 'field';
-        tagType = 'highlight';
-        break;
-      case FieldValueKind.BREAKDOWN:
-        text = 'field';
-        tagType = 'highlight';
-        break;
-      case FieldValueKind.TAG:
-        text = kind;
-        tagType = 'warning';
-        break;
-      case FieldValueKind.NUMERIC_METRICS:
-        text = 'f(x)';
-        tagType = 'success';
-        break;
-      case FieldValueKind.FIELD:
-        text = DEPRECATED_FIELDS.includes(label) ? 'deprecated' : 'field';
-        tagType = 'highlight';
-        break;
-      default:
-        text = kind;
+    if (renderTagOverride) {
+      return renderTagOverride(kind, label, meta);
     }
-    // @ts-expect-error TS(2322): Type 'string | undefined' is not assignable to typ... Remove this comment to see the full error message
-    return <Tag type={tagType}>{text}</Tag>;
+
+    const valueType =
+      meta && 'dataType' in meta ? (meta.dataType as FieldValueType) : undefined;
+
+    return (
+      <TypeBadge
+        label={label}
+        valueKind={kind}
+        valueType={valueType}
+        deprecatedFields={DEPRECATED_FIELDS}
+      />
+    );
   }
 
   render() {
@@ -587,15 +561,11 @@ class QueryField extends Component<Props> {
       takeFocus,
       filterPrimaryOptions,
       fieldValue,
-      inFieldLabels,
       disabled,
       error,
-      hidePrimarySelector,
       gridColumns,
       otherColumns,
       placeholder,
-      noFieldsMessage,
-      skipParameterPlaceholder,
     } = this.props;
     const {field, fieldOptions, parameterDescriptions} = this.getFieldData();
 
@@ -604,19 +574,22 @@ class QueryField extends Component<Props> {
       : Object.values(fieldOptions);
 
     allFieldOptions.forEach(opt => {
-      opt.trailingItems = this.renderTag(opt.value.kind, String(opt.label));
+      opt.trailingItems = this.renderTag(
+        opt.value.kind,
+        // eslint-disable-next-line @typescript-eslint/no-base-to-string
+        String(opt.label),
+        opt.value.meta
+      );
     });
 
-    const selectProps: ControlProps<FieldValueOption> = {
+    const selectProps: ControlProps<FieldValue> = {
       name: 'field',
       options: Object.values(allFieldOptions),
       placeholder: placeholder ?? t('(Required)'),
       value: field,
       onChange: this.handleFieldChange,
-      inFieldLabel: inFieldLabels ? t('Function: ') : undefined,
       disabled,
-      noOptionsMessage: () => noFieldsMessage,
-      menuPlacement: 'auto',
+      noOptionsMessage: () => null,
     };
     if (takeFocus && field === null) {
       selectProps.autoFocus = true;
@@ -637,7 +610,6 @@ class QueryField extends Component<Props> {
             name="arithmetic"
             key="parameter:text"
             type="text"
-            required
             value={fieldValue.field}
             onUpdate={this.handleEquationChange}
             options={otherColumns}
@@ -645,7 +617,7 @@ class QueryField extends Component<Props> {
           />
           {error ? (
             <ArithmeticError title={error}>
-              <IconWarning color="errorText" data-test-id="arithmeticErrorWarning" />
+              <IconWarning variant="danger" data-test-id="arithmeticErrorWarning" />
             </ArithmeticError>
           ) : null}
         </Container>
@@ -656,45 +628,18 @@ class QueryField extends Component<Props> {
     const containerColumns =
       parameters.length > 2 ? 2 : gridColumns ? gridColumns : parameters.length + 1;
 
-    let gridColumnsQuantity: undefined | number = undefined;
-
-    if (skipParameterPlaceholder) {
-      // if the selected field is a function and has parameters, we would like to display each value in separate columns.
-      // Otherwise the field should be displayed in a column, taking up all available space and not displaying the "no parameter" field
-      if (fieldValue.kind !== 'function') {
-        gridColumnsQuantity = 1;
-      } else {
-        const operation =
-          // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-          AGGREGATIONS[fieldValue.function[0]] ??
-          // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-          SESSIONS_OPERATIONS[fieldValue.function[0]];
-        if (operation?.parameters.length > 0) {
-          if (containerColumns === 3 && operation.parameters.length === 1) {
-            gridColumnsQuantity = 2;
-          } else {
-            gridColumnsQuantity = containerColumns;
-          }
-        } else {
-          gridColumnsQuantity = 1;
-        }
-      }
-    }
-
     return (
       <Container
         className={className}
-        gridColumns={gridColumnsQuantity ?? containerColumns}
+        gridColumns={containerColumns}
         tripleLayout={gridColumns === 3 && parameters.length > 2}
         data-test-id="queryField"
       >
-        {!hidePrimarySelector && (
-          <SelectControl
-            {...selectProps}
-            styles={!inFieldLabels ? this.FieldSelectStyles : undefined}
-            components={this.FieldSelectComponents}
-          />
-        )}
+        <Select
+          {...selectProps}
+          styles={this.FieldSelectStyles}
+          components={{Value: this.SelectedValue}}
+        />
         {parameters}
       </Container>
     );
@@ -720,9 +665,11 @@ const Container = styled('div')<{
   display: grid;
   ${p =>
     p.tripleLayout
-      ? `grid-template-columns: 1fr 2fr;`
-      : `grid-template-columns: repeat(${p.gridColumns}, 1fr) ${p.error ? 'auto' : ''};`}
-  gap: ${space(1)};
+      ? 'grid-template-columns: 1fr 2fr;'
+      : css`
+          grid-template-columns: repeat(${p.gridColumns}, 1fr) ${p.error ? 'auto' : ''};
+        `}
+  gap: ${p => p.theme.space.md};
   align-items: center;
 
   flex-grow: 1;
@@ -748,11 +695,9 @@ export class BufferedInput extends Component<BufferedInputProps, InputState> {
     this.input = createRef();
   }
 
-  state: InputState = {
-    value: this.props.value,
-  };
+  state: InputState = {value: this.props.value};
 
-  private input: React.RefObject<HTMLInputElement>;
+  private input: React.RefObject<HTMLInputElement | null>;
 
   get isValid() {
     if (!this.input.current) {
@@ -801,30 +746,32 @@ const StyledInput = styled(Input)`
 
 const BlankSpace = styled('div')`
   /* Match the height of the select boxes */
-  height: ${p => p.theme.form.md.height}px;
+  height: ${p => p.theme.form.md.height};
   min-width: 50px;
-  background: ${p => p.theme.backgroundSecondary};
-  border-radius: ${p => p.theme.borderRadius};
+  background: ${p => p.theme.tokens.background.secondary};
+  border-radius: ${p => p.theme.radius.md};
   display: flex;
   align-items: center;
   justify-content: center;
 
   &:after {
-    font-size: ${p => p.theme.fontSizeMedium};
+    font-size: ${p => p.theme.font.size.md};
     content: '${t('No parameter')}';
-    color: ${p => p.theme.subText};
+    color: ${p => p.theme.tokens.content.secondary};
   }
 `;
 
 const ArithmeticError = styled(Tooltip)`
-  color: ${p => p.theme.errorText};
+  color: ${p => p.theme.tokens.content.danger};
   animation: ${() => pulse(1.15)} 1s ease infinite;
   display: flex;
 `;
 
+const QueryField = withTheme(_QueryField);
+
 export {QueryField};
 
-export function appendFieldIfUnknown(
+function appendFieldIfUnknown(
   fieldOptions: FieldOptions,
   field: FieldValue | null
 ): FieldOptions {
@@ -832,11 +779,11 @@ export function appendFieldIfUnknown(
     return fieldOptions;
   }
 
-  if (field && field.kind === FieldValueKind.TAG && field.meta.unknown) {
+  if (field?.kind === FieldValueKind.TAG && field.meta.unknown) {
     // Clone the options so we don't mutate other rows.
     fieldOptions = Object.assign({}, fieldOptions);
     fieldOptions[field.meta.name] = {label: field.meta.name, value: field};
-  } else if (field && field.kind === FieldValueKind.CUSTOM_MEASUREMENT) {
+  } else if (field?.kind === FieldValueKind.CUSTOM_MEASUREMENT) {
     fieldOptions = Object.assign({}, fieldOptions);
     fieldOptions[`measurement:${field.meta.name}`] = {
       label: field.meta.name,

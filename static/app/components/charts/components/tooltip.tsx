@@ -2,16 +2,21 @@ import 'echarts/lib/component/tooltip';
 
 import type {Theme} from '@emotion/react';
 import {useTheme} from '@emotion/react';
-import type {TooltipComponentFormatterCallback, TooltipComponentOption} from 'echarts';
-import moment from 'moment-timezone';
+import type {TooltipComponentFormatterCallback} from 'echarts';
+import type {CallbackDataParams} from 'echarts/types/dist/shared';
 
-import type BaseChart from 'sentry/components/charts/baseChart';
+import {formatDateTime} from '@sentry/scraps/dateTime';
+
+import type {BaseChart, BaseChartProps} from 'sentry/components/charts/baseChart';
+import {
+  formatChartDateTime,
+  parseChartDateTime,
+} from 'sentry/components/charts/formatChartDateTime';
+import {truncationFormatter} from 'sentry/components/charts/utils';
 import {t} from 'sentry/locale';
 import type {DataPoint} from 'sentry/types/echarts';
-import toArray from 'sentry/utils/array/toArray';
-import {getFormattedDate, getTimeFormat} from 'sentry/utils/dates';
-
-import {truncationFormatter} from '../utils';
+import {toArray} from 'sentry/utils/array/toArray';
+import {getUserTimezone} from 'sentry/utils/dates';
 
 export const CHART_TOOLTIP_VIEWPORT_OFFSET = 20;
 
@@ -29,34 +34,40 @@ export function defaultFormatAxisLabel(
     return value;
   }
 
-  const formatOptions = {local: !utc};
-
-  const timeFormat = showTimeInTooltip
-    ? getTimeFormat({seconds: addSecondsToTimeFormat})
-    : '';
+  const timezone = utc
+    ? 'UTC'
+    : (getUserTimezone() ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const precision = addSecondsToTimeFormat ? 'second' : 'minute';
+  const formatDate = (timestamp: number, year: 'always' | 'never') =>
+    formatDateTime(timestamp, {mode: 'date', year, timezone, showTimezone: false});
+  const formatTime = (timestamp: number) =>
+    formatDateTime(timestamp, {mode: 'time', precision, timezone, showTimezone: false});
+  // BaseChart passes NaN when series data are objects rather than tuples.
+  const zone = formatChartDateTime(bucketSize ? value + bucketSize : value, 'timezone', {
+    timezone,
+  });
 
   if (!bucketSize) {
-    const format = `MMM D, YYYY ${timeFormat} z`.trim();
-    return getFormattedDate(value, format, formatOptions);
+    return `${formatDate(value, 'always')}${showTimeInTooltip ? ` ${formatTime(value)}` : ''} ${zone}`;
   }
 
-  const now = moment();
-  const bucketStart = moment(value);
-  const bucketEnd = moment(value + bucketSize);
-
-  const showYear = now.year() !== bucketStart.year() || now.year() !== bucketEnd.year();
-  const showEndDate = bucketStart.date() !== bucketEnd.date();
-
-  const formatStart = `MMM D${showYear ? ', YYYY' : ''} ${timeFormat}`.trim();
-
-  const formatEndDate = showEndDate ? `MMM D${showYear ? ', YYYY' : ''} ` : '';
-  const formatEnd = `${formatEndDate} ${timeFormat}`.trim();
-
-  const start = getFormattedDate(bucketStart, formatStart, formatOptions);
-  const end = getFormattedDate(bucketEnd, formatEnd, formatOptions);
-  const timezone = getFormattedDate(bucketEnd, 'z', formatOptions);
-
-  return `${start} — ${end} (${timezone})`;
+  const now = parseChartDateTime(Date.now(), timezone);
+  const bucketStart = parseChartDateTime(value, timezone);
+  const bucketEnd = parseChartDateTime(value + bucketSize, timezone);
+  if (!now || !bucketStart || !bucketEnd) {
+    return 'Invalid date';
+  }
+  const year =
+    now.year !== bucketStart.year || now.year !== bucketEnd.year ? 'always' : 'never';
+  const showEndDate = !bucketStart.toPlainDate().equals(bucketEnd.toPlainDate());
+  const start = `${formatDate(value, year)}${showTimeInTooltip ? ` ${formatTime(value)}` : ''}`;
+  const end = [
+    showEndDate ? formatDate(value + bucketSize, year) : '',
+    showTimeInTooltip ? formatTime(value + bucketSize) : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return `${start} — ${end} (${zone})`;
 }
 
 function defaultValueFormatter(value: string | number) {
@@ -77,7 +88,7 @@ function defaultMarkerFormatter(value: string) {
 
 function getSeriesValue(series: any, offset: number) {
   if (!series.data) {
-    return undefined;
+    return;
   }
   if (Array.isArray(series.data)) {
     return series.data[offset];
@@ -86,7 +97,29 @@ function getSeriesValue(series: any, offset: number) {
     return series.data.value[offset];
   }
 
-  return undefined;
+  return;
+}
+
+/**
+ * Orders tooltip series from the highest value to the lowest. Zero values go
+ * last, since they carry the least information, followed by series without a
+ * numeric value.
+ */
+function sortSeriesParamsByValue(
+  seriesParams: CallbackDataParams[]
+): CallbackDataParams[] {
+  const rank = (value: unknown) =>
+    typeof value !== 'number' || Number.isNaN(value) ? 2 : value === 0 ? 1 : 0;
+
+  return seriesParams.toSorted((a, b) => {
+    const aValue = getSeriesValue(a, 1);
+    const bValue = getSeriesValue(b, 1);
+    const rankDifference = rank(aValue) - rank(bValue);
+    if (rankDifference !== 0 || rank(aValue) !== 0) {
+      return rankDifference;
+    }
+    return bValue - aValue;
+  });
 }
 
 type NeededChartProps = 'isGroupedByDate' | 'showTimeInTooltip' | 'utc' | 'bucketSize';
@@ -99,11 +132,7 @@ type TooltipFormatters =
   | 'nameFormatter'
   | 'markerFormatter';
 
-export type TooltipSubLabel = {
-  data: DataPoint[];
-  label: string;
-  parentLabel: string;
-};
+export type TooltipSubLabel = {data: DataPoint[]; label: string; parentLabel: string};
 
 export type FormatterOptions = Pick<
   NonNullable<ChartProps['tooltip']>,
@@ -116,8 +145,21 @@ export type FormatterOptions = Pick<
     addSecondsToTimeFormat?: boolean;
     /**
      * Limit the number of series rendered in the tooltip and display "+X more".
+     * Series are listed from the highest value to the lowest, with zero values
+     * last, so the limit drops zeros before anything else.
      */
     limit?: number;
+    /**
+     * HTML rendered above the series block, e.g. a banner that describes the
+     * data at this point. Receives the series shown in the tooltip.
+     */
+    renderHeader?: (seriesParams: CallbackDataParams[]) => string;
+    /**
+     * Extra HTML appended to the series block, e.g. a legend for abbreviated series
+     * names. Receives the names of the series in the tooltip. Called on each tooltip
+     * render, so it can render a React tree to a string.
+     */
+    renderSeriesDetails?: (seriesNames: string[], timestamp: number) => string;
     /**
      * If true does not display sublabels with a value of 0.
      */
@@ -142,6 +184,8 @@ export function getFormatter({
   subLabels = [],
   addSecondsToTimeFormat = false,
   limit,
+  renderHeader,
+  renderSeriesDetails,
   skipZeroValuedSubLabels,
 }: FormatterOptions): TooltipComponentFormatterCallback<any> {
   const getFilter = (seriesParam: any) => {
@@ -204,14 +248,12 @@ export function getFormatter({
       ].join('');
     }
 
-    let seriesParams = toArray(seriesParamsOrParam);
+    let seriesParams: CallbackDataParams[] = toArray(seriesParamsOrParam);
 
     // If axis, timestamp comes from axis, otherwise for a single item it is defined in the data attribute.
     // The data attribute is usually a list of [name, value] but can also be an object of {name, value} when
     // there is item specific formatting being used.
-    const timestamp = Array.isArray(seriesParamsOrParam)
-      ? seriesParams[0].value[0]
-      : getSeriesValue(seriesParams[0], 0);
+    const timestamp = getSeriesValue(seriesParams[0], 0);
 
     const date =
       seriesParams.length &&
@@ -225,19 +267,15 @@ export function getFormatter({
         seriesParamsOrParam
       );
 
+    let hiddenSeriesCount = 0;
     if (limit) {
-      const originalLength = seriesParams.length;
-      seriesParams = seriesParams.sort((a, b) => b.value[1] - a.value[1]).slice(0, limit);
-      if (originalLength > limit) {
-        seriesParams.push({
-          seriesName: `+${originalLength - limit} more`,
-          value: '',
-          color: 'transparent',
-        });
-      }
+      hiddenSeriesCount = Math.max(seriesParams.length - limit, 0);
+      seriesParams = sortSeriesParamsByValue(seriesParams).slice(0, limit);
     }
 
-    const {series, total} = seriesParams.filter(getFilter).reduce(
+    const visibleSeriesParams = seriesParams.filter(getFilter);
+
+    const {series, total} = visibleSeriesParams.reduce<{series: string[]; total: number}>(
       (acc, serie) => {
         const formattedLabel = nameFormatter(
           truncationFormatter(serie.seriesName ?? '', truncate),
@@ -246,7 +284,11 @@ export function getFormatter({
 
         const value = valueFormatter(getSeriesValue(serie, 1), serie.seriesName, serie);
 
-        const marker = markerFormatter(serie.marker ?? '', serie.seriesName);
+        // `marker` is HTML in the default render mode, an object in rich text mode.
+        const marker = markerFormatter(
+          typeof serie.marker === 'string' ? serie.marker : '',
+          serie.seriesName
+        );
 
         const filteredSubLabels = subLabels.filter(
           subLabel => subLabel.parentLabel === serie.seriesName
@@ -291,15 +333,29 @@ export function getFormatter({
 
         return acc;
       },
-      {
-        series: [],
-        total: 0,
-      }
+      {series: [], total: 0}
     );
+
+    if (hiddenSeriesCount > 0) {
+      // Rendered as its own row rather than as a series, so the value and name
+      // formatters never see a series that doesn't exist on the chart.
+      series.push(
+        `<div><span class="tooltip-label"><strong>${t('+%s more', hiddenSeriesCount)}</strong></span></div>`
+      );
+    }
+
+    const seriesDetails =
+      renderSeriesDetails?.(
+        visibleSeriesParams.map(serie => serie.seriesName ?? ''),
+        timestamp
+      ) ?? '';
+
+    const header = renderHeader?.(visibleSeriesParams) ?? '';
 
     if (subLabels.length > 0) {
       return [
-        `<div class="tooltip-series">${series.join('')}</div>`,
+        header,
+        `<div class="tooltip-series">${series.join('')}${seriesDetails}</div>`,
         '<div class="tooltip-footer">',
         `<div><strong>${t('Date')}:</strong> ${date}</div>`,
         `<div><strong>${t('Total')}:</strong> ${valueFormatter(total)}</div>`,
@@ -309,13 +365,47 @@ export function getFormatter({
     }
 
     return [
-      `<div class="tooltip-series">${series.join('')}</div>`,
+      header,
+      `<div class="tooltip-series">${series.join('')}${seriesDetails}</div>`,
       '<div class="tooltip-footer tooltip-footer-centered">',
       date,
       '</div>',
       '<div class="tooltip-arrow"></div>',
     ].join('');
   };
+}
+
+interface HorizontalTooltipPositionParams {
+  anchorX: number;
+  chartLeft: number;
+  tipWidth: number;
+}
+
+/**
+ * Centres the tooltip on `anchorX`, pinning it inside the viewport when it
+ * would overflow. `left` is relative to the chart, and `arrowLeft` keeps the
+ * arrow pointing at the anchor when the tooltip is pinned.
+ */
+export function horizontalTooltipPosition({
+  anchorX,
+  chartLeft,
+  tipWidth,
+}: HorizontalTooltipPositionParams): {arrowLeft: string; left: number} {
+  const left = anchorX - tipWidth / 2;
+  const rightEdge = chartLeft + anchorX + tipWidth / 2;
+
+  if (rightEdge >= window.innerWidth - CHART_TOOLTIP_VIEWPORT_OFFSET) {
+    const pinnedLeft =
+      left - (rightEdge - window.innerWidth + CHART_TOOLTIP_VIEWPORT_OFFSET);
+    return {left: pinnedLeft, arrowLeft: `${anchorX - pinnedLeft}px`};
+  }
+
+  if (left + chartLeft - CHART_TOOLTIP_VIEWPORT_OFFSET <= 0) {
+    const pinnedLeft = CHART_TOOLTIP_VIEWPORT_OFFSET - chartLeft;
+    return {left: pinnedLeft, arrowLeft: `${anchorX - pinnedLeft}px`};
+  }
+
+  return {left, arrowLeft: '50%'};
 }
 
 type Props = ChartProps['tooltip'] &
@@ -343,13 +433,14 @@ export function computeChartTooltip(
     nameFormatter,
     markerFormatter,
     hideDelay,
+    renderSeriesDetails,
     subLabels,
     chartId,
     skipZeroValuedSubLabels,
     ...props
   }: Props,
   theme: Theme
-): TooltipComponentOption {
+): BaseChartProps['tooltip'] {
   formatter =
     formatter ||
     getFormatter({
@@ -364,6 +455,7 @@ export function computeChartTooltip(
       valueFormatter,
       nameFormatter,
       markerFormatter,
+      renderSeriesDetails,
       subLabels,
       skipZeroValuedSubLabels,
     });
@@ -371,9 +463,9 @@ export function computeChartTooltip(
   return {
     show: true,
     trigger: 'item',
-    backgroundColor: `${theme.backgroundElevated}`,
+    backgroundColor: theme.tokens.background.primary,
     borderWidth: 0,
-    extraCssText: `box-shadow: 0 0 0 1px ${theme.translucentBorder}, ${theme.dropShadowHeavy}`,
+    extraCssText: `box-shadow: 0 0 0 1px ${theme.tokens.border.transparent.neutral.muted}, ${theme.shadow.high}; z-index: ${theme.zIndex.tooltip} !important;`,
     transitionDuration: 0,
     padding: 0,
     className: 'tooltip-container',
@@ -395,13 +487,13 @@ export function computeChartTooltip(
       const [tipWidth, tipHeight] = size.contentSize;
 
       let parentNode: Element = document.body;
-      if (dom.parentNode instanceof Element) {
+      if (dom?.parentNode instanceof Element) {
         parentNode = dom.parentNode;
       }
 
-      const chartElement: Element =
+      const chartElement =
         props.appendToBody && chartId
-          ? document.getElementById(chartId) ?? parentNode
+          ? (document.getElementById(chartId) ?? parentNode)
           : parentNode;
 
       // Get the left offset of the tip container (the chart)
@@ -409,45 +501,37 @@ export function computeChartTooltip(
       const chartBoundingRect = chartElement.getBoundingClientRect();
       const chartLeft = chartBoundingRect.left ?? 0;
 
-      // Determine the new left edge.
-      let leftPos = Number(pos[0]) - tipWidth / 2;
-      // And the right edge taking into account the chart left offset
-      const rightEdge = chartLeft + Number(pos[0]) + tipWidth / 2;
+      const {left: leftPos, arrowLeft: arrowPosition} = horizontalTooltipPosition({
+        anchorX: Number(pos[0]),
+        chartLeft,
+        tipWidth,
+      });
 
-      let arrowPosition: string | undefined;
-      if (rightEdge >= window.innerWidth - CHART_TOOLTIP_VIEWPORT_OFFSET) {
-        // If the tooltip would leave viewport on the right, pin it.
-        leftPos -= rightEdge - window.innerWidth + CHART_TOOLTIP_VIEWPORT_OFFSET;
-        arrowPosition = `${Number(pos[0]) - leftPos}px`;
-      } else if (leftPos + chartLeft - CHART_TOOLTIP_VIEWPORT_OFFSET <= 0) {
-        // If the tooltip would leave viewport on the left, pin it.
-        leftPos = chartLeft * -1 + CHART_TOOLTIP_VIEWPORT_OFFSET;
-        arrowPosition = `${Number(pos[0]) - leftPos}px`;
-      } else {
-        // Tooltip not near the window edge, reset position
-        arrowPosition = '50%';
+      // Prefer rendering the tooltip above the cursor.
+      let topPos = Number(pos[1]) - tipHeight - 20;
+      let arrowOnTop = false;
+      // When the tooltip is too tall to fit above the cursor (e.g. a group-by
+      // chart with many series), render it below the cursor instead of pinning
+      // it to the top edge of the window, which detaches it from the chart.
+      if (topPos + chartBoundingRect.top < CHART_TOOLTIP_VIEWPORT_OFFSET) {
+        topPos = Number(pos[1]) + 20;
+        arrowOnTop = true;
       }
 
-      const arrow = dom.querySelector<HTMLDivElement>('.tooltip-arrow');
+      const arrow = dom?.querySelector<HTMLDivElement>('.tooltip-arrow');
       if (arrow) {
         arrow.style.left = arrowPosition;
+        arrow.classList.toggle('arrow-top', arrowOnTop);
       }
 
-      return {
-        left: leftPos,
-        top: Math.max(
-          Number(pos[1]) - tipHeight - 20,
-          // avoid tooltip from being cut off by the top edge of the window
-          CHART_TOOLTIP_VIEWPORT_OFFSET - chartBoundingRect.top
-        ),
-      };
+      return {left: leftPos, top: topPos};
     },
     formatter,
     ...props,
   };
 }
 
-export function ChartTooltip(props: Props = {}): TooltipComponentOption {
+export function ChartTooltip(props: Props = {}): BaseChartProps['tooltip'] {
   const theme = useTheme();
   return computeChartTooltip(props, theme);
 }

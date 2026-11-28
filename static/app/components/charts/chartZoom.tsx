@@ -5,12 +5,12 @@ import type {
   ToolboxComponentOption,
   XAXisComponentOption,
 } from 'echarts';
+import type {Location} from 'history';
+import isEqual from 'lodash/isEqual';
 import moment, {type MomentInput} from 'moment-timezone';
-import * as qs from 'query-string';
+import {parseAsString, useQueryStates, type SetValues, type Values} from 'nuqs';
 
-import {updateDateTime} from 'sentry/actionCreators/pageFilters';
-import DataZoomInside from 'sentry/components/charts/components/dataZoomInside';
-import ToolBox from 'sentry/components/charts/components/toolBox';
+import {updateDateTime} from 'sentry/components/pageFilters/actions';
 import type {DateString} from 'sentry/types/core';
 import type {
   EChartChartReadyHandler,
@@ -18,19 +18,28 @@ import type {
   EChartFinishedHandler,
   EChartRestoreHandler,
 } from 'sentry/types/echarts';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
 import {getUtcDateString, getUtcToLocalDateObject} from 'sentry/utils/dates';
-// eslint-disable-next-line no-restricted-imports
-import withSentryRouter from 'sentry/utils/withSentryRouter';
+import {useLocation} from 'sentry/utils/useLocation';
+import type {ReactRouter3Navigate} from 'sentry/utils/useNavigate';
+import {useNavigate} from 'sentry/utils/useNavigate';
+
+import {dataZoomInside} from './components/dataZoomInside';
+import {getToolBox} from './components/toolBox';
+import {CHART_ZOOM_MERGE_OPTIONS} from './chartZoomConfig';
+import {activateZoomAreaSelect} from './utils';
 
 const getDate = (date: MomentInput) =>
   date ? moment.utc(date).format(moment.HTML5_FMT.DATETIME_LOCAL_SECONDS) : null;
 
-type Period = {
-  end: DateString;
-  period: string | null;
-  start: DateString;
+const pageDateParsers = {
+  pageEnd: parseAsString,
+  pageStart: parseAsString,
+  pageStatsPeriod: parseAsString,
 };
+
+type PageDate = Values<typeof pageDateParsers>;
+
+type Period = {end: DateString; period: string | null; start: DateString};
 
 type ZoomPropKeys =
   | 'period'
@@ -44,6 +53,8 @@ export interface ZoomRenderProps extends Pick<Props, ZoomPropKeys> {
   dataZoom?: DataZoomComponentOption[];
   end?: Date;
   isGroupedByDate?: boolean;
+  notMerge?: boolean;
+  replaceMerge?: string[];
   showTimeInTooltip?: boolean;
   start?: Date;
   toolBox?: ToolboxComponentOption;
@@ -52,6 +63,10 @@ export interface ZoomRenderProps extends Pick<Props, ZoomPropKeys> {
 
 type Props = {
   children: (props: ZoomRenderProps) => React.ReactNode;
+  location: Location;
+  navigate: ReactRouter3Navigate;
+  pageDate: PageDate;
+  setPageDate: SetValues<typeof pageDateParsers>;
   disabled?: boolean;
   end?: DateString;
   onChartReady?: EChartChartReadyHandler;
@@ -60,7 +75,6 @@ type Props = {
   onRestore?: EChartRestoreHandler;
   onZoom?: (period: Period) => void;
   period?: string | null;
-  router?: InjectedRouter;
   saveOnZoom?: boolean;
   start?: DateString;
   usePageDate?: boolean;
@@ -76,6 +90,8 @@ type Props = {
  *
  * This also is very tightly coupled with the Global Selection Header. We can make it more
  * generic if need be in the future.
+ *
+ * @deprecated use useChartZoom instead
  */
 class ChartZoom extends Component<Props> {
   constructor(props: Props) {
@@ -133,7 +149,8 @@ class ChartZoom extends Component<Props> {
    * Saves a callback function to be called after chart animation is completed
    */
   setPeriod = ({period, start, end}: any, saveHistory = false) => {
-    const {router, onZoom, usePageDate, saveOnZoom} = this.props;
+    const {location, navigate, onZoom, pageDate, setPageDate, usePageDate, saveOnZoom} =
+      this.props;
     const startFormatted = getDate(start);
     const endFormatted = getDate(end);
 
@@ -148,44 +165,35 @@ class ChartZoom extends Component<Props> {
     //
     // Parent container can use this to change into a loading state before
     // URL parameters are changed
-    onZoom?.({
-      period,
-      start: startFormatted,
-      end: endFormatted,
-    });
+    onZoom?.({period, start: startFormatted, end: endFormatted});
 
-    this.zooming = () => {
-      if (usePageDate && router) {
-        const newQuery = {
-          ...router.location.query,
-          pageStart: start ? getUtcDateString(start) : undefined,
-          pageEnd: end ? getUtcDateString(end) : undefined,
-          pageStatsPeriod: period ?? undefined,
-        };
+    if (usePageDate) {
+      const newPageDate: PageDate = {
+        pageEnd: end ? getUtcDateString(end) : null,
+        pageStart: start ? getUtcDateString(start) : null,
+        pageStatsPeriod: period ?? null,
+      };
 
-        // Only push new location if query params has changed because this will cause a heavy re-render
-        if (qs.stringify(newQuery) !== qs.stringify(router.location.query)) {
-          router.push({
-            pathname: router.location.pathname,
-            query: newQuery,
-          });
-        }
-      } else {
-        updateDateTime(
-          {
-            period,
-            start: startFormatted
-              ? getUtcToLocalDateObject(startFormatted)
-              : startFormatted,
-            end: endFormatted ? getUtcToLocalDateObject(endFormatted) : endFormatted,
-          },
-          router,
-          {save: saveOnZoom}
-        );
+      // nuqs pushes a history entry even when the values are unchanged.
+      if (!isEqual(newPageDate, pageDate)) {
+        setPageDate(newPageDate);
       }
+    } else {
+      updateDateTime(
+        {
+          period,
+          start: startFormatted
+            ? getUtcToLocalDateObject(startFormatted)
+            : startFormatted,
+          end: endFormatted ? getUtcToLocalDateObject(endFormatted) : endFormatted,
+        },
+        location,
+        navigate,
+        {save: saveOnZoom}
+      );
+    }
 
-      this.saveCurrentPeriod({period, start, end});
-    };
+    this.saveCurrentPeriod({period, start, end});
   };
 
   /**
@@ -214,9 +222,7 @@ class ChartZoom extends Component<Props> {
       this.isCancellingZoom = true;
 
       // "restore" removes the current chart zoom selection
-      this.chart.dispatchAction({
-        type: 'restore',
-      });
+      this.chart.dispatchAction({type: 'restore'});
     }
   };
 
@@ -290,27 +296,9 @@ class ChartZoom extends Component<Props> {
 
   /**
    * Chart event when *any* rendering+animation finishes
-   *
-   * `this.zooming` acts as a callback function so that
-   * we can let the native zoom animation on the chart complete
-   * before we update URL state and re-render
    */
   handleChartFinished = (_props: any, chart: any) => {
-    if (typeof this.zooming === 'function') {
-      this.zooming();
-      this.zooming = null;
-    }
-
-    // This attempts to activate the area zoom toolbox feature
-    const zoom = chart._componentsViews?.find((c: any) => c._features?.dataZoom);
-    if (zoom && !zoom._features.dataZoom._isZoomActive) {
-      // Calling dispatchAction will re-trigger handleChartFinished
-      chart.dispatchAction({
-        type: 'takeGlobalCursor',
-        key: 'dataZoomSelect',
-        dataZoomSelectActive: true,
-      });
-    }
+    activateZoomAreaSelect(chart);
 
     if (typeof this.props.onFinished === 'function') {
       this.props.onFinished(_props, chart);
@@ -326,12 +314,13 @@ class ChartZoom extends Component<Props> {
       children,
       xAxisIndex,
 
-      router: _router,
       onZoom: _onZoom,
       onRestore: _onRestore,
       onChartReady: _onChartReady,
       onDataZoom: _onDataZoom,
       onFinished: _onFinished,
+      pageDate: _pageDate,
+      setPageDate: _setPageDate,
       ...props
     } = this.props;
 
@@ -340,48 +329,54 @@ class ChartZoom extends Component<Props> {
     const end = _end ? getUtcToLocalDateObject(_end) : undefined;
 
     if (disabled) {
-      return children({
-        utc,
-        start,
-        end,
-        ...props,
-      });
+      return children({utc, start, end, ...CHART_ZOOM_MERGE_OPTIONS, ...props});
     }
     const renderProps = {
-      // Zooming only works when grouped by date
-      isGroupedByDate: true,
+      ...props,
+      ...CHART_ZOOM_MERGE_OPTIONS,
       onChartReady: this.handleChartReady,
       utc,
       start,
       end,
-      dataZoom: DataZoomInside({
-        xAxisIndex,
-      }),
+      dataZoom: dataZoomInside({xAxisIndex}),
       showTimeInTooltip: true,
-      toolBox: ToolBox(
+      toolBox: getToolBox(
         {},
         {
           dataZoom: {
-            title: {
-              zoom: '',
-              back: '',
-            },
-            iconStyle: {
-              borderWidth: 0,
-              color: 'transparent',
-              opacity: 0,
-            },
+            title: {zoom: '', back: ''},
+            iconStyle: {borderWidth: 0, color: 'transparent', opacity: 0},
           },
         }
       ),
       onDataZoom: this.handleDataZoom,
       onFinished: this.handleChartFinished,
       onRestore: this.handleZoomRestore,
-      ...props,
     };
 
     return children(renderProps);
   }
 }
 
-export default withSentryRouter(ChartZoom);
+/**
+ * @deprecated use useChartZoom instead
+ */
+function ChartZoomWithHooks(
+  props: Omit<Props, 'navigate' | 'location' | 'pageDate' | 'setPageDate'>
+) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [pageDate, setPageDate] = useQueryStates(pageDateParsers, {history: 'push'});
+  return (
+    <ChartZoom
+      {...props}
+      navigate={navigate}
+      location={location}
+      pageDate={pageDate}
+      setPageDate={setPageDate}
+    />
+  );
+}
+
+// eslint-disable-next-line @sentry/no-default-exports
+export default ChartZoomWithHooks;

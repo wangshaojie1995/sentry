@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from typing import cast
+
 from django.db import router, transaction
 from django.db.models import (
     Case,
@@ -11,15 +15,15 @@ from django.db.models import (
     When,
 )
 from drf_spectacular.utils import extend_schema
-from rest_framework.request import Request
+from rest_framework.exceptions import ParseError, PermissionDenied
 from rest_framework.response import Response
 
 from sentry import audit_log, quotas
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases import NoProjects
-from sentry.api.bases.organization import OrganizationEndpoint
+from sentry.api.bases.organization import OrganizationAlertRulePermission, OrganizationEndpoint
 from sentry.api.helpers.teams import get_teams
 from sentry.api.paginator import OffsetPaginator
 from sentry.api.serializers import serialize
@@ -29,42 +33,46 @@ from sentry.apidocs.constants import (
     RESPONSE_NOT_FOUND,
     RESPONSE_UNAUTHORIZED,
 )
-from sentry.apidocs.parameters import GlobalParams, MonitorParams, OrganizationParams
+from sentry.apidocs.parameters import (
+    CursorQueryParam,
+    GlobalParams,
+    MonitorParams,
+    OrganizationParams,
+)
 from sentry.apidocs.utils import inline_sentry_response_serializer
 from sentry.constants import ObjectStatus
 from sentry.db.models.query import in_iexact
 from sentry.models.environment import Environment
 from sentry.models.organization import Organization
+from sentry.models.project import Project
+from sentry.monitors.logic.monitor_status import sync_cron_detector_enabled
 from sentry.monitors.models import (
     DEFAULT_STATUS_ORDER,
     MONITOR_ENVIRONMENT_ORDERING,
     Monitor,
     MonitorEnvironment,
-    MonitorLimitsExceeded,
     MonitorStatus,
-    MonitorType,
 )
 from sentry.monitors.serializers import (
     MonitorBulkEditResponse,
     MonitorSerializer,
     MonitorSerializerResponse,
 )
-from sentry.monitors.utils import create_issue_alert_rule, signal_monitor_created
 from sentry.monitors.validators import MonitorBulkEditValidator, MonitorValidator
 from sentry.search.utils import tokenize_query
 from sentry.types.actor import Actor
+from sentry.utils.auth import AuthenticatedHttpRequest
 from sentry.utils.outcomes import Outcome
 
-from .base import OrganizationMonitorPermission
 
-
-def map_value_to_constant(constant, value):
+def map_value_to_constant(constant: type[object], value: str) -> int:
     value = value.upper()
     if value == "OK":
         value = "ACTIVE"
     if not hasattr(constant, value):
         raise ValueError(value)
-    return getattr(constant, value)
+    result = getattr(constant, value)
+    return result
 
 
 def flip_sort_direction(sort_field: str) -> str:
@@ -75,7 +83,7 @@ def flip_sort_direction(sort_field: str) -> str:
     return sort_field
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Crons"])
 class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
     publish_status = {
@@ -84,25 +92,42 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
         # TODO(davidenwang): After this is merged and good to go, make this public
         "PUT": ApiPublishStatus.EXPERIMENTAL,
     }
+    idempotent_methods = frozenset()
     owner = ApiOwner.CRONS
-    permission_classes = (OrganizationMonitorPermission,)
+    permission_classes = (OrganizationAlertRulePermission,)
+
+    def check_can_create_monitor(self, request: AuthenticatedHttpRequest, project: Project) -> None:
+        if (
+            request.access.has_scope("alerts:write")
+            or request.access.has_scope("org:admin")
+            or request.access.has_scope("org:write")
+        ):
+            return
+
+        if not request.access.has_project_scope(project, "alerts:write"):
+            raise PermissionDenied
 
     @extend_schema(
-        operation_id="Retrieve Monitors for an Organization",
+        operation_id="listOrganizationMonitors",
+        summary="Retrieve Monitors for an Organization",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             OrganizationParams.PROJECT,
             GlobalParams.ENVIRONMENT,
             MonitorParams.OWNER,
+            CursorQueryParam,
         ],
         responses={
             200: inline_sentry_response_serializer("MonitorList", list[MonitorSerializerResponse]),
+            400: RESPONSE_BAD_REQUEST,
             401: RESPONSE_UNAUTHORIZED,
             403: RESPONSE_FORBIDDEN,
             404: RESPONSE_NOT_FOUND,
         },
     )
-    def get(self, request: Request, organization: Organization) -> Response:
+    def get(
+        self, request: AuthenticatedHttpRequest, organization: Organization
+    ) -> Response[list[MonitorSerializerResponse]]:
         """
         Lists monitors, including nested monitor environments. May be filtered to a project or environment.
         """
@@ -124,9 +149,8 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
         is_asc = request.GET.get("asc", "1") == "1"
         sort = request.GET.get("sort", "status")
 
-        environments = None
-        if "environment" in filter_params:
-            environments = filter_params["environment_objects"]
+        environments = filter_params.get("environment_objects")
+        if environments is not None:
             environment_ids = [e.id for e in environments]
             # use a distinct() filter as queries spanning multiple tables can include duplicates
             if request.GET.get("includeNew"):
@@ -148,11 +172,17 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
         sort_fields = []
 
         if sort == "status":
+            # Check if all environments are muted by seeing if any unmuted environments exist
+            has_unmuted_env = monitor_environments_query.filter(is_muted=False)
+
             queryset = queryset.annotate(
                 environment_status_ordering=Case(
-                    # Sort DISABLED and is_muted monitors to the bottom of the list
+                    # Sort DISABLED and fully muted monitors to the bottom of the list
                     When(status=ObjectStatus.DISABLED, then=Value(len(DEFAULT_STATUS_ORDER) + 1)),
-                    When(is_muted=True, then=Value(len(DEFAULT_STATUS_ORDER))),
+                    When(
+                        Exists(monitor_environments_query) & ~Exists(has_unmuted_env),
+                        then=Value(len(DEFAULT_STATUS_ORDER)),
+                    ),
                     default=Subquery(
                         monitor_environments_query.annotate(
                             status_ordering=MONITOR_ENVIRONMENT_ORDERING
@@ -174,10 +204,21 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
         elif sort == "name":
             sort_fields = ["name"]
         elif sort == "muted":
+            # Check if any environments are muted
+            has_muted_env = monitor_environments_query.filter(is_muted=True)
+            # Check if all environments are muted
+            has_unmuted_env = monitor_environments_query.filter(is_muted=False)
+
             queryset = queryset.annotate(
                 muted_ordering=Case(
-                    When(is_muted=True, then=Value(2)),
-                    When(Exists(monitor_environments_query.filter(is_muted=True)), then=Value(1)),
+                    # No environments muted (or no environments at all)
+                    When(~Exists(has_muted_env), then=Value(0)),
+                    # Some environments muted (not all)
+                    When(Exists(has_muted_env) & Exists(has_unmuted_env), then=Value(1)),
+                    # All environments muted (and at least one environment exists)
+                    When(
+                        Exists(monitor_environments_query) & ~Exists(has_unmuted_env), then=Value(2)
+                    ),
                     default=0,
                 ),
             )
@@ -187,15 +228,18 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
             sort_fields = [flip_sort_direction(sort_field) for sort_field in sort_fields]
 
         if owners:
-            owners = set(owners)
+            owners_set = set(owners)
 
             # Remove special values from owners, this can't be parsed as an Actor
-            include_myteams = "myteams" in owners
-            owners.discard("myteams")
-            include_unassigned = "unassigned" in owners
-            owners.discard("unassigned")
+            include_myteams = "myteams" in owners_set
+            owners_set.discard("myteams")
+            include_unassigned = "unassigned" in owners_set
+            owners_set.discard("unassigned")
 
-            actors = [Actor.from_identifier(identifier) for identifier in owners]
+            try:
+                actors = [Actor.from_identifier(identifier) for identifier in owners_set]
+            except Actor.InvalidActor:
+                raise ParseError(detail="Invalid owner")
 
             user_ids = [actor.id for actor in actors if actor.is_user]
             team_ids = [actor.id for actor in actors if actor.is_team]
@@ -219,9 +263,9 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
             tokens = tokenize_query(query)
             for key, value in tokens.items():
                 if key == "query":
-                    value = " ".join(value)
+                    text = " ".join(value)
                     queryset = queryset.filter(
-                        Q(name__icontains=value) | Q(id__iexact=value) | Q(slug__icontains=value)
+                        Q(name__icontains=text) | Q(id__iexact=text) | Q(slug__icontains=text)
                     )
                 elif key == "id":
                     queryset = queryset.filter(in_iexact("id", value))
@@ -231,15 +275,8 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
                     try:
                         queryset = queryset.filter(
                             monitorenvironment__status__in=map_value_to_constant(
-                                MonitorStatus, value
+                                MonitorStatus, cast("str", value)
                             )
-                        )
-                    except ValueError:
-                        queryset = queryset.none()
-                elif key == "type":
-                    try:
-                        queryset = queryset.filter(
-                            type__in=map_value_to_constant(MonitorType, value)
                         )
                     except ValueError:
                         queryset = queryset.none()
@@ -257,7 +294,8 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
         )
 
     @extend_schema(
-        operation_id="Create a Monitor",
+        operation_id="createOrganizationMonitor",
+        summary="Create a Monitor",
         parameters=[GlobalParams.ORG_ID_OR_SLUG],
         request=MonitorValidator,
         responses={
@@ -268,60 +306,22 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
             404: RESPONSE_NOT_FOUND,
         },
     )
-    def post(self, request: Request, organization) -> Response:
+    def post(
+        self, request: AuthenticatedHttpRequest, organization: Organization
+    ) -> Response[MonitorSerializerResponse]:
         """
         Create a new monitor.
         """
         validator = MonitorValidator(
-            data=request.data, context={"organization": organization, "access": request.access}
+            data=request.data,
+            context={"organization": organization, "access": request.access, "request": request},
         )
         if not validator.is_valid():
             return self.respond(validator.errors, status=400)
 
-        result = validator.validated_data
+        self.check_can_create_monitor(request, validator.validated_data["project"])
 
-        owner = result.get("owner")
-        owner_user_id = None
-        owner_team_id = None
-        if owner and owner.is_user:
-            owner_user_id = owner.id
-        elif owner and owner.is_team:
-            owner_team_id = owner.id
-
-        try:
-            monitor = Monitor.objects.create(
-                project_id=result["project"].id,
-                organization_id=organization.id,
-                owner_user_id=owner_user_id,
-                owner_team_id=owner_team_id,
-                name=result["name"],
-                slug=result.get("slug"),
-                status=result["status"],
-                type=result["type"],
-                config=result["config"],
-            )
-        except MonitorLimitsExceeded as e:
-            return self.respond({type(e).__name__: str(e)}, status=403)
-
-        # Attempt to assign a seat for this monitor
-        seat_outcome = quotas.backend.assign_monitor_seat(monitor)
-        if seat_outcome != Outcome.ACCEPTED:
-            monitor.update(status=ObjectStatus.DISABLED)
-
-        project = result["project"]
-        signal_monitor_created(project, request.user, False, monitor, request)
-
-        validated_issue_alert_rule = result.get("alert_rule")
-        if validated_issue_alert_rule:
-            issue_alert_rule_id = create_issue_alert_rule(
-                request, project, monitor, validated_issue_alert_rule
-            )
-
-            if issue_alert_rule_id:
-                config = monitor.config
-                config["alert_rule_id"] = issue_alert_rule_id
-                monitor.update(config=config)
-
+        monitor = validator.save()
         return self.respond(serialize(monitor, request.user), status=201)
 
     @extend_schema(
@@ -338,7 +338,9 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
             404: RESPONSE_NOT_FOUND,
         },
     )
-    def put(self, request: Request, organization) -> Response:
+    def put(
+        self, request: AuthenticatedHttpRequest, organization: Organization
+    ) -> Response[MonitorBulkEditResponse]:
         """
         Bulk edit the muted and disabled status of a list of monitors determined by slug
         """
@@ -359,14 +361,17 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
         project_ids = [project.id for project in projects]
 
         monitor_guids = result.pop("ids", [])
-        monitors = Monitor.objects.filter(guid__in=monitor_guids, project_id__in=project_ids)
+        monitors = list(Monitor.objects.filter(guid__in=monitor_guids, project_id__in=project_ids))
 
         status = result.get("status")
         # If enabling monitors, ensure we can assign all before moving forward
         if status == ObjectStatus.ACTIVE:
-            assign_result = quotas.backend.check_assign_monitor_seats(monitors)
+            assign_result = quotas.backend.check_assign_seats(seat_objects=monitors)
             if not assign_result.assignable:
                 return self.respond(assign_result.reason, status=400)
+
+        # Extract is_muted to propagate to environments, don't update Monitor directly
+        is_muted = result.pop("is_muted", None)
 
         updated = []
         errored = []
@@ -374,17 +379,26 @@ class OrganizationMonitorIndexEndpoint(OrganizationEndpoint):
             with transaction.atomic(router.db_for_write(Monitor)):
                 # Attempt to assign a monitor seat
                 if status == ObjectStatus.ACTIVE:
-                    outcome = quotas.backend.assign_monitor_seat(monitor)
+                    outcome = quotas.backend.assign_seat(seat_object=monitor)
                     if outcome != Outcome.ACCEPTED:
                         errored.append(monitor)
                         continue
 
                 # Attempt to unassign the monitor seat
                 if status == ObjectStatus.DISABLED:
-                    quotas.backend.disable_monitor_seat(monitor)
+                    quotas.backend.disable_seat(seat_object=monitor)
 
-                monitor.update(**result)
+                # Propagate is_muted to all monitor environments
+                if is_muted is not None:
+                    MonitorEnvironment.objects.filter(monitor_id=monitor.id).update(
+                        is_muted=is_muted
+                    )
+
+                if result:
+                    monitor.update(**result)
                 updated.append(monitor)
+            if "status" in result:
+                sync_cron_detector_enabled(monitor)
             self.create_audit_entry(
                 request=request,
                 organization=organization,

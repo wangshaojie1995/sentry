@@ -1,26 +1,24 @@
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import {getOrderedContextItems} from 'sentry/components/events/contexts';
-import ContextCard from 'sentry/components/events/contexts/contextCard';
-import {CONTEXT_DOCS_LINK} from 'sentry/components/events/contexts/utils';
-import KeyValueData from 'sentry/components/keyValueData';
-import ExternalLink from 'sentry/components/links/externalLink';
-import {t, tct} from 'sentry/locale';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {KeyValueTableCardGrid} from 'sentry/components/tables/keyValueTable';
+import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
-import type {Group} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
+
+import {ContextCard} from './contextCard';
+import {getOrderedContextItems} from './contextItems';
 
 interface ContextDataSectionProps {
   event: Event;
-  group?: Group;
+  disableCollapsePersistence?: boolean;
   project?: Project;
 }
 
-export default function ContextDataSection({
+export function ContextDataSection({
   event,
-  group,
   project,
+  disableCollapsePersistence,
 }: ContextDataSectionProps) {
   const cards = getOrderedContextItems(event).map(
     ({alias, type, value: contextValue}) => (
@@ -30,7 +28,6 @@ export default function ContextDataSection({
         alias={alias}
         value={contextValue}
         event={event}
-        group={group}
         project={project}
       />
     )
@@ -41,21 +38,14 @@ export default function ContextDataSection({
   }
 
   return (
-    <InterimSection
-      key={'context'}
-      type={SectionKey.CONTEXTS}
+    <FoldSection
+      sectionKey={SectionKey.CONTEXTS}
       title={t('Contexts')}
-      help={tct(
-        'The structured context items attached to this event. [link:Learn more]',
-        {
-          link: <ExternalLink openInNewTab href={CONTEXT_DOCS_LINK} />,
-        }
-      )}
-      isHelpHoverable
+      disableCollapsePersistence={disableCollapsePersistence}
     >
       <ErrorBoundary mini message={t('There was a problem loading event context.')}>
-        <KeyValueData.Container>{cards}</KeyValueData.Container>
+        <KeyValueTableCardGrid>{cards}</KeyValueTableCardGrid>
       </ErrorBoundary>
-    </InterimSection>
+    </FoldSection>
   );
 }

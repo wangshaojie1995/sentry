@@ -29,11 +29,11 @@ class DatabaseBackedOrganizationMemberMappingService(OrganizationMemberMappingSe
         mapping: RpcOrganizationMemberMappingUpdate,
     ) -> RpcOrganizationMemberMapping:
         def apply_update(orm_mapping: OrganizationMemberMapping) -> None:
-            adding_user = orm_mapping.user_id is None and mapping.user_id is not None
+            adding_user = not orm_mapping.user_id and mapping.user_id is not None
             orm_mapping.role = mapping.role
-            orm_mapping.user_id = mapping.user_id
+            setattr(orm_mapping, "user_id", mapping.user_id)
             orm_mapping.email = mapping.email
-            orm_mapping.inviter_id = mapping.inviter_id
+            setattr(orm_mapping, "inviter_id", mapping.inviter_id)
             orm_mapping.invite_status = mapping.invite_status
             orm_mapping.organizationmember_id = organizationmember_id
             orm_mapping.save()
@@ -66,7 +66,7 @@ class DatabaseBackedOrganizationMemberMappingService(OrganizationMemberMappingSe
                 apply_update(orm_mapping)
                 return serialize_org_member_mapping(orm_mapping)
         except IntegrityError as e:
-            # Stale user id, which will happen if a cascading deletion on the user has not reached the region.
+            # Stale user id, which will happen if a cascading deletion on the user has not reached the cell.
             # This is "safe" since the upsert here should be a no-op.
             if "fk_auth_user" in str(e):
                 if "inviter_id" in str(e):
@@ -98,7 +98,7 @@ class DatabaseBackedOrganizationMemberMappingService(OrganizationMemberMappingSe
     ) -> OrganizationMemberMapping | None:
         return OrganizationMemberMapping.objects.filter(
             organization_id=organization_id, organizationmember_id=organizationmember_id
-        ).first()
+        ).first()  # noqa: S035
 
     def delete(
         self,

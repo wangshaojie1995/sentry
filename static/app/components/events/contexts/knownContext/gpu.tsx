@@ -1,4 +1,4 @@
-import {getContextKeys} from 'sentry/components/events/contexts/utils';
+import {getContextKeys} from 'sentry/components/events/contexts/dataUtils';
 import {t} from 'sentry/locale';
 import type {KeyValueListData} from 'sentry/types/group';
 import {formatBytesBase2} from 'sentry/utils/bytes/formatBytesBase2';
@@ -11,6 +11,7 @@ enum GPUContextKeys {
   VENDOR_ID = 'vendor_id',
   VENDOR_NAME = 'vendor_name',
   MEMORY_SIZE = 'memory_size',
+  DRIVER_VERSION = 'driver_version',
   API_TYPE = 'api_type',
   MULTI_THREAD_RENDERING = 'multi_threaded_rendering',
   NPOT_SUPPORT = 'npot_support',
@@ -31,6 +32,7 @@ export interface GPUContext {
   [GPUContextKeys.VERSION]?: string;
   [GPUContextKeys.VENDOR_NAME]?: string;
   [GPUContextKeys.MEMORY_SIZE]?: number;
+  [GPUContextKeys.DRIVER_VERSION]?: string;
   [GPUContextKeys.API_TYPE]?: string;
   [GPUContextKeys.MULTI_THREAD_RENDERING]?: boolean;
   [GPUContextKeys.NPOT_SUPPORT]?: string;
@@ -63,47 +65,25 @@ export function getGPUContextData({
   return getContextKeys({data}).map(ctxKey => {
     switch (ctxKey) {
       case GPUContextKeys.NAME:
-        return {
-          key: ctxKey,
-          subject: t('Name'),
-          value: data.name,
-        };
+        return {key: ctxKey, subject: t('Name'), value: data.name};
       case GPUContextKeys.VERSION:
-        return {
-          key: ctxKey,
-          subject: t('Version'),
-          value: data.version,
-        };
+        return {key: ctxKey, subject: t('Version'), value: data.version};
       case GPUContextKeys.ID:
-        return {
-          key: ctxKey,
-          subject: t('GPU ID'),
-          value: data.id,
-        };
+        return {key: ctxKey, subject: t('GPU ID'), value: data.id};
       case GPUContextKeys.VENDOR_ID:
-        return {
-          key: ctxKey,
-          subject: t('Vendor ID'),
-          value: data.vendor_id,
-        };
+        return {key: ctxKey, subject: t('Vendor ID'), value: data.vendor_id};
       case GPUContextKeys.VENDOR_NAME:
-        return {
-          key: ctxKey,
-          subject: t('Vendor Name'),
-          value: data.vendor_name,
-        };
+        return {key: ctxKey, subject: t('Vendor Name'), value: data.vendor_name};
       case GPUContextKeys.MEMORY_SIZE:
         return {
           key: ctxKey,
           subject: t('Memory'),
           value: data.memory_size ? formatMemory(data.memory_size) : undefined,
         };
+      case GPUContextKeys.DRIVER_VERSION:
+        return {key: ctxKey, subject: t('Driver Version'), value: data.driver_version};
       case GPUContextKeys.API_TYPE:
-        return {
-          key: ctxKey,
-          subject: t('API Type'),
-          value: data.api_type,
-        };
+        return {key: ctxKey, subject: t('API Type'), value: data.api_type};
       case GPUContextKeys.MULTI_THREAD_RENDERING:
         return {
           key: ctxKey,
@@ -111,11 +91,7 @@ export function getGPUContextData({
           value: data.multi_threaded_rendering,
         };
       case GPUContextKeys.NPOT_SUPPORT:
-        return {
-          key: ctxKey,
-          subject: t('NPOT Support'),
-          value: data.npot_support,
-        };
+        return {key: ctxKey, subject: t('NPOT Support'), value: data.npot_support};
       case GPUContextKeys.MAX_TEXTURE_SIZE:
         return {
           key: ctxKey,

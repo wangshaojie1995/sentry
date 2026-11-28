@@ -1,13 +1,12 @@
 import {useCallback, useRef} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 import {vec2} from 'gl-matrix';
 
-import {space} from 'sentry/styles/space';
 import type {CanvasView} from 'sentry/utils/profiling/canvasView';
 import {useFlamegraphTheme} from 'sentry/utils/profiling/flamegraph/useFlamegraphTheme';
 import type {FlamegraphCanvas} from 'sentry/utils/profiling/flamegraphCanvas';
 import {Rect} from 'sentry/utils/profiling/speedscope';
-import theme from 'sentry/utils/theme';
 
 // The cursor icon is drawn with an origin in the top left, which means that if we render
 // a tooltip directly at the cursor's position, it will overlap with the cursor icon.
@@ -31,8 +30,7 @@ const WIDTH_OFFSET = 8;
 function computeBestTooltipPlacement(
   cursor: vec2,
   tooltip: DOMRect,
-  canvas: Rect,
-  container: Rect
+  canvas: FlamegraphCanvas
 ): string {
   // This is because the cursor's origin is in the top left corner of the arrow, so we want
   // to offset it just enough so that the tooltip does not overlap with the arrow's tail.
@@ -41,44 +39,50 @@ function computeBestTooltipPlacement(
   const cursorLeft = cursor[0];
   const cursorTop = cursor[1];
 
-  // Cursor is relative to canvas, not container
-  const cursorRelativeToContainer = cursorLeft + canvas.x;
+  const canvasBounds = canvas.canvas.getBoundingClientRect();
 
   let left =
-    cursorRelativeToContainer > container.width / 2
-      ? cursorLeft - tooltip.width
-      : cursorLeft + CURSOR_LEFT_OFFSET_PX;
+    // Cursor is relative to canvasBounds, not window
+    cursorLeft + canvasBounds.left > window.innerWidth / 2
+      ? cursorLeft - tooltip.width // place tooltip to the right of cursor
+      : cursorLeft + CURSOR_LEFT_OFFSET_PX; // placetooltip on the left of cursor
 
-  const right = left + tooltip.width + canvas.left;
-
-  if (left + canvas.left - WIDTH_OFFSET <= 0) {
-    left = -canvas.left + WIDTH_OFFSET;
-  } else if (right >= container.width - WIDTH_OFFSET) {
-    left = container.width - tooltip.width - canvas.left - WIDTH_OFFSET;
+  if (
+    // the tooltip is overflowing on the left
+    left + canvasBounds.left < WIDTH_OFFSET ||
+    // the tooltip is overflowing on the right
+    left + canvasBounds.left + tooltip.width >= window.innerWidth - WIDTH_OFFSET
+  ) {
+    // align the tooltip to the left edge, this means it's still possible that we
+    // overflow on the right in some cases
+    left = -canvasBounds.left + WIDTH_OFFSET;
   }
 
-  return `translate(${left}px, ${cursorTop + CURSOR_TOP_OFFSET_PX}px)`;
+  const top =
+    // Cursor is relative to canvasBounds, not window
+    cursorTop + canvasBounds.top > window.innerHeight / 2
+      ? cursorTop - tooltip.height // place tooltip above cursor
+      : cursorTop + CURSOR_TOP_OFFSET_PX; // place tooltip below cursor
+
+  return `translate(${left}px, ${top}px)`;
 }
 
 interface BoundTooltipProps {
   canvas: FlamegraphCanvas;
-  canvasBounds: Rect;
   canvasView: CanvasView<any>;
   cursor: vec2;
   children?: React.ReactNode;
-  containerBounds?: Rect;
 }
 
-const DEFAULT_BOUNDS = Rect.Empty();
+const DEFAULT_BOUNDS = Rect.empty();
 
 function BoundTooltip({
-  containerBounds,
-  canvasBounds,
   canvas,
   cursor,
   canvasView,
   children,
 }: BoundTooltipProps): React.ReactElement | null {
+  const theme = useTheme();
   const flamegraphTheme = useFlamegraphTheme();
 
   const physicalSpaceCursor = vec2.transformMat3(
@@ -93,22 +97,17 @@ function BoundTooltip({
     canvas.physicalToLogicalSpace
   );
 
-  const containerBoundsRef = useRef<Rect>(containerBounds ?? DEFAULT_BOUNDS);
+  const containerBoundsRef = useRef(DEFAULT_BOUNDS);
 
-  if (containerBounds) {
-    containerBoundsRef.current = containerBounds;
-  } else if (containerBoundsRef.current.isEmpty()) {
-    const bodyRect = document.body.getBoundingClientRect();
-    containerBoundsRef.current = new Rect(
-      bodyRect.x,
-      bodyRect.y,
-      bodyRect.width,
-      bodyRect.height
-    );
+  // oxlint-disable-next-line react/refs
+  if (containerBoundsRef.current.isEmpty()) {
+    // using the innerWidth and innerHeight here because we only want the size of the visible portions
+    // oxlint-disable-next-line react/refs
+    containerBoundsRef.current = new Rect(0, 0, window.innerWidth, window.innerHeight);
   }
 
   const sizeCache = useRef<{size: DOMRect; value: React.ReactNode} | null>(null);
-  const rafIdRef = useRef<number | undefined>();
+  const rafIdRef = useRef<number | null>(null);
   const onRef = useCallback(
     (node: any) => {
       if (node === null) {
@@ -117,7 +116,7 @@ function BoundTooltip({
 
       if (rafIdRef.current) {
         window.cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = undefined;
+        rafIdRef.current = null;
       }
 
       rafIdRef.current = window.requestAnimationFrame(() => {
@@ -128,12 +127,11 @@ function BoundTooltip({
         node.style.transform = computeBestTooltipPlacement(
           logicalSpaceCursor,
           sizeCache.current.size,
-          canvasBounds,
-          containerBoundsRef.current
+          canvas
         );
       });
     },
-    [canvasBounds, logicalSpaceCursor, children]
+    [canvas, logicalSpaceCursor, children]
   );
 
   return (
@@ -144,6 +142,7 @@ function BoundTooltip({
         fontSize: flamegraphTheme.SIZES.TOOLTIP_FONT_SIZE,
         fontFamily: flamegraphTheme.FONTS.FONT,
         zIndex: theme.zIndex.tooltip,
+        // oxlint-disable-next-line react/refs
         maxWidth: containerBoundsRef.current.width - 2 * WIDTH_OFFSET,
       }}
     >
@@ -153,17 +152,17 @@ function BoundTooltip({
 }
 
 const Tooltip = styled('div')`
-  background: ${p => p.theme.background};
+  background: ${p => p.theme.tokens.background.primary};
   position: absolute;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
   pointer-events: none;
   user-select: none;
-  border-radius: ${p => p.theme.borderRadius};
-  padding: ${space(0.25)} ${space(1)};
-  border: 1px solid ${p => p.theme.border};
-  font-size: ${p => p.theme.fontSizeSmall};
+  border-radius: ${p => p.theme.radius.md};
+  padding: ${p => p.theme.space['2xs']} ${p => p.theme.space.md};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  font-size: ${p => p.theme.font.size.sm};
   line-height: 24px;
 `;
 

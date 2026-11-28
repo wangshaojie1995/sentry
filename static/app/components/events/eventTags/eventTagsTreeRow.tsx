@@ -1,85 +1,78 @@
-import {Fragment, useState} from 'react';
 import styled from '@emotion/styled';
-import * as qs from 'query-string';
+
+import type {MenuItemProps} from '@sentry/scraps/dropdownMenu';
+import {ExternalLink, Link} from '@sentry/scraps/link';
+import {toast} from '@sentry/scraps/toast';
 
 import {openNavigateToExternalLinkModal} from 'sentry/actionCreators/modal';
 import {hasEveryAccess} from 'sentry/components/acl/access';
-import {DropdownMenu, type MenuItemProps} from 'sentry/components/dropdownMenu';
-import type {TagTreeContent} from 'sentry/components/events/eventTags/eventTagsTree';
-import EventTagsValue from 'sentry/components/events/eventTags/eventTagsValue';
 import {AnnotatedTextErrors} from 'sentry/components/events/meta/annotatedText/annotatedTextErrors';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Link from 'sentry/components/links/link';
-import Version from 'sentry/components/version';
-import VersionHoverCard from 'sentry/components/versionHoverCard';
-import {IconEllipsis} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {KeyValueTreeRow} from 'sentry/components/keyValueTree/keyValueTreeRow';
+import {
+  KeyValueTreeRowActions,
+  visitExternalLinkAction,
+} from 'sentry/components/keyValueTree/keyValueTreeRowActions';
+import type {KeyValueTreeRowConfig} from 'sentry/components/keyValueTree/utils';
+import {extractSelectionParameters} from 'sentry/components/pageFilters/parse';
+import {Version} from 'sentry/components/version';
+import {VersionHoverCard} from 'sentry/components/versionHoverCard';
+import {t, tct} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
-import type {Project} from 'sentry/types/project';
-import {generateQueryWithTag} from 'sentry/utils';
-import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
-import {isUrl} from 'sentry/utils/string/isUrl';
-import useCopyToClipboard from 'sentry/utils/useCopyToClipboard';
+import type {DetailedProject} from 'sentry/types/project';
+import {useUpdateProject} from 'sentry/utils/project/useUpdateProject';
+import {escapeIssueTagKey, generateQueryWithTag} from 'sentry/utils/queryString';
+import {isValidUrl} from 'sentry/utils/string/isValidUrl';
+import * as qs from 'sentry/utils/url/qs';
+import {useCopyToClipboard} from 'sentry/utils/useCopyToClipboard';
 import {useLocation} from 'sentry/utils/useLocation';
-import useMutateProject from 'sentry/utils/useMutateProject';
-import useOrganization from 'sentry/utils/useOrganization';
-import {traceAnalytics} from 'sentry/views/performance/newTraceDetails/traceAnalytics';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {makeReleasesPathname} from 'sentry/views/explore/releases/utils/pathnames';
+import {makeReplaysPathname} from 'sentry/views/explore/replays/pathnames';
+import {Tab, TabPaths} from 'sentry/views/issueDetails/types';
+import {traceAnalytics} from 'sentry/views/performance/traceDetails/traceAnalytics';
 import {
   getSearchInExploreTarget,
   TraceDrawerActionKind,
-} from 'sentry/views/performance/newTraceDetails/traceDrawer/details/utils';
-import {useHasTraceNewUi} from 'sentry/views/performance/newTraceDetails/useHasTraceNewUi';
+} from 'sentry/views/performance/traceDetails/traceDrawer/details/utils';
 import {getTransactionSummaryBaseUrl} from 'sentry/views/performance/transactionSummary/utils';
+import {getSizeBuildPath} from 'sentry/views/preprod/utils/buildLinkUtils';
 
-interface EventTagTreeRowConfig {
-  // Omits the dropdown of actions applicable to this tag
-  disableActions?: boolean;
-  // Omit error styling from being displayed, even if context is invalid
-  disableErrors?: boolean;
-  // Displays tag value as plain text, rather than a hyperlink if applicable
-  disableRichValue?: boolean;
-}
+import type {TagTreeContent} from './eventTagsTree';
+import {EventTagsValue} from './eventTagsValue';
 
-export interface EventTagsTreeRowProps {
+interface EventTagsTreeRowProps {
   content: TagTreeContent;
   event: Event;
-  project: Project;
+  project: DetailedProject;
   tagKey: string;
-  config?: EventTagTreeRowConfig;
-  isLast?: boolean;
+  config?: KeyValueTreeRowConfig;
+  hasStem?: boolean;
   spacerCount?: number;
 }
 
-export default function EventTagsTreeRow({
+export function EventTagsTreeRow({
   event,
   content,
   tagKey,
   project,
   spacerCount = 0,
-  isLast = false,
+  hasStem = false,
   config = {},
   ...props
 }: EventTagsTreeRowProps) {
-  const originalTag = content.originalTag;
+  const originalTag = content.original;
   const tagErrors = content.meta?.value?.['']?.err ?? [];
   const hasTagErrors = tagErrors.length > 0 && !config?.disableErrors;
-  const hasStem = !isLast && isEmptyObject(content.subtree);
 
   if (!originalTag) {
     return (
-      <TreeRow hasErrors={hasTagErrors} {...props}>
-        <TreeKeyTrunk spacerCount={spacerCount}>
-          {spacerCount > 0 && (
-            <Fragment>
-              <TreeSpacer spacerCount={spacerCount} hasStem={hasStem} />
-              <TreeBranchIcon hasErrors={hasTagErrors} />
-            </Fragment>
-          )}
-          <TreeKey hasErrors={hasTagErrors}>{tagKey}</TreeKey>
-        </TreeKeyTrunk>
-        <TreeValueTrunk />
-      </TreeRow>
+      <KeyValueTreeRow
+        {...props}
+        hasErrors={hasTagErrors}
+        hasStem={hasStem}
+        label={tagKey}
+        spacerCount={spacerCount}
+      />
     );
   }
 
@@ -92,31 +85,23 @@ export default function EventTagsTreeRow({
   );
 
   return (
-    <TreeRow hasErrors={hasTagErrors} {...props}>
-      <TreeKeyTrunk spacerCount={spacerCount}>
-        {spacerCount > 0 && (
-          <Fragment>
-            <TreeSpacer spacerCount={spacerCount} hasStem={hasStem} />
-            <TreeBranchIcon hasErrors={hasTagErrors} />
-          </Fragment>
-        )}
-        <TreeSearchKey aria-hidden>{originalTag.key}</TreeSearchKey>
-        <TreeKey hasErrors={hasTagErrors} title={originalTag.key}>
-          {tagKey}
-        </TreeKey>
-      </TreeKeyTrunk>
-      <TreeValueTrunk>
-        <TreeValue hasErrors={hasTagErrors}>
-          <EventTagsTreeValue
-            config={config}
-            content={content}
-            event={event}
-            project={project}
-          />
-        </TreeValue>
-        {!config?.disableActions && tagActions}
-      </TreeValueTrunk>
-    </TreeRow>
+    <KeyValueTreeRow
+      {...props}
+      actions={config?.disableActions ? undefined : tagActions}
+      hasErrors={hasTagErrors}
+      hasStem={hasStem}
+      fullKey={originalTag.key}
+      label={tagKey}
+      spacerCount={spacerCount}
+      value={
+        <EventTagsTreeValue
+          config={config}
+          content={content}
+          event={event}
+          project={project}
+        />
+      }
+    />
   );
 }
 
@@ -126,73 +111,78 @@ function EventTagsTreeRowDropdown({
   project,
 }: Pick<EventTagsTreeRowProps, 'content' | 'event' | 'project'>) {
   const location = useLocation();
-  const hasNewTraceUi = useHasTraceNewUi();
   const organization = useOrganization();
-  const hasTraceDrawerAction = organization.features.includes('trace-drawer-action');
-  const {onClick: handleCopy} = useCopyToClipboard({
-    text: content.value,
-  });
-  const {mutate: saveTag} = useMutateProject({organization, project});
-  const [isVisible, setIsVisible] = useState(false);
-  const originalTag = content.originalTag;
+  const hasExploreEnabled = organization.features.includes('visibility-explore-view');
+  const {copy} = useCopyToClipboard();
+  const {mutate: saveTag} = useUpdateProject(project);
+  const originalTag = content.original;
 
   if (!originalTag) {
     return null;
   }
 
   const referrer = 'event-tags-table';
-  const highlightTagSet = new Set(project?.highlightTags ?? []);
+  const highlightTagSet = new Set(project?.highlightTags);
   const hideAddHighlightsOption =
     // Check for existing highlight record to prevent replacing all with a single tag if we receive a project summary (instead of a detailed project)
     project?.highlightTags &&
     // Skip tags already highlighted
     highlightTagSet.has(originalTag.key);
-  const query = generateQueryWithTag({referrer}, originalTag);
-  const isProjectAdmin = hasEveryAccess(['project:admin'], {
-    organization,
-    project,
-  });
+  const query = generateQueryWithTag(
+    {referrer},
+    {...originalTag, key: escapeIssueTagKey(originalTag.key)}
+  );
+  const globalSelectionParams = extractSelectionParameters(location.query);
+
+  const isProjectAdmin = hasEveryAccess(['project:admin'], {organization, project});
   const isIssueDetailsRoute = location.pathname.includes(`issues/${event.groupID}/`);
+  const isFeedback = Boolean(event.contexts.feedback);
 
   const items: MenuItemProps[] = [
-    ...(isIssueDetailsRoute
-      ? [
-          {
-            key: 'tag-details',
-            label: t('Tag breakdown'),
-            to: {
-              pathname: `/organizations/${organization.slug}/issues/${event.groupID}/tags/${encodeURIComponent(originalTag.key)}/`,
-              query: location.query,
-            },
-          },
-        ]
-      : []),
+    {
+      key: 'tag-details',
+      label: t('Tag breakdown'),
+      hidden: !isIssueDetailsRoute,
+      to: {
+        pathname: `/organizations/${organization.slug}/issues/${event.groupID}/${TabPaths[Tab.DISTRIBUTIONS]}${encodeURIComponent(originalTag.key)}/`,
+        query: location.query,
+      },
+    },
     {
       key: 'view-events',
       label: t('View other events with this tag value'),
-      hidden: !event.groupID,
+      hidden: !event.groupID || isFeedback,
       to: {
         pathname: `/organizations/${organization.slug}/issues/${event.groupID}/events/`,
-        query,
+        query: {...globalSelectionParams, ...query},
       },
     },
     {
       key: 'view-issues',
       label: t('Search issues with this tag value'),
+      hidden: isFeedback,
       to: {
         pathname: `/organizations/${organization.slug}/issues/`,
-        query,
+        query: {...globalSelectionParams, ...query},
       },
     },
-  ];
-
-  if (hasNewTraceUi && hasTraceDrawerAction) {
-    items.push({
+    {
+      key: 'view-feedback',
+      label: t('Search feedback with this tag value'),
+      hidden: !isFeedback,
+      to: {
+        pathname: `/organizations/${organization.slug}/issues/feedback/`,
+        query: {...globalSelectionParams, ...query},
+      },
+    },
+    {
       key: 'view-traces',
       label: t('Find more samples with this value'),
+      hidden: !hasExploreEnabled || isFeedback,
       to: getSearchInExploreTarget(
         organization,
         location,
+        project.id,
         originalTag.key,
         originalTag.value,
         TraceDrawerActionKind.INCLUDE
@@ -202,26 +192,41 @@ function EventTagsTreeRowDropdown({
           organization,
           originalTag.key,
           originalTag.value,
-          TraceDrawerActionKind.INCLUDE
+          TraceDrawerActionKind.INCLUDE,
+          'drawer'
         );
       },
-    });
-  }
-
-  items.push(
+    },
     {
       key: 'copy-value',
       label: t('Copy tag value to clipboard'),
-      onAction: handleCopy,
+      onAction: () =>
+        copy(content.value, {successMessage: t('Tag value copied to clipboard.')}),
     },
     {
       key: 'add-to-highlights',
       label: t('Add to event highlights'),
-      hidden: hideAddHighlightsOption || !isProjectAdmin,
+      hidden: hideAddHighlightsOption || !isProjectAdmin || isFeedback,
       onAction: () => {
-        saveTag({
-          highlightTags: [...(project?.highlightTags ?? []), originalTag.key],
-        });
+        saveTag(
+          {highlightTags: [...(project?.highlightTags ?? []), originalTag.key]},
+          {
+            onError: () => {
+              toast.error(
+                tct("Failed to update '[projectName]' project", {
+                  projectName: project.name,
+                })
+              );
+            },
+            onSuccess: () => {
+              toast.success(
+                tct("Successfully updated '[projectName]' project", {
+                  projectName: project.name,
+                })
+              );
+            },
+          }
+        );
       },
     },
     {
@@ -230,7 +235,10 @@ function EventTagsTreeRowDropdown({
       hidden: originalTag.key !== 'release',
       to:
         originalTag.key === 'release'
-          ? `/organizations/${organization.slug}/releases/${encodeURIComponent(content.value)}/`
+          ? makeReleasesPathname({
+              organization,
+              path: `/${encodeURIComponent(content.value)}/`,
+            })
           : undefined,
     },
     {
@@ -241,11 +249,7 @@ function EventTagsTreeRowDropdown({
         originalTag.key === 'transaction'
           ? {
               pathname: `${getTransactionSummaryBaseUrl(organization)}/`,
-              query: {
-                project: event.projectID,
-                transaction: content.value,
-                referrer,
-              },
+              query: {project: event.projectID, transaction: content.value, referrer},
             }
           : undefined,
     },
@@ -256,37 +260,18 @@ function EventTagsTreeRowDropdown({
       to:
         originalTag.key === 'replay_id' || originalTag.key === 'replayId'
           ? {
-              pathname: `/organizations/${organization.slug}/replays/${encodeURIComponent(content.value)}/`,
+              pathname: makeReplaysPathname({
+                path: `/${encodeURIComponent(content.value)}/`,
+                organization,
+              }),
               query: {referrer},
             }
           : undefined,
     },
-    {
-      key: 'external-link',
-      label: t('Visit this external link'),
-      hidden: !isUrl(content.value),
-      onAction: () => {
-        openNavigateToExternalLinkModal({linkText: content.value});
-      },
-    }
-  );
+    visitExternalLinkAction(content.value),
+  ];
 
-  return (
-    <TreeValueDropdown
-      preventOverflowOptions={{padding: 4}}
-      className={isVisible ? '' : 'invisible'}
-      position="bottom-end"
-      size="xs"
-      onOpenChange={isOpen => setIsVisible(isOpen)}
-      triggerProps={{
-        'aria-label': t('Tag Actions Menu'),
-        icon: <IconEllipsis />,
-        showChevron: false,
-        className: 'tag-button',
-      }}
-      items={items}
-    />
-  );
+  return <KeyValueTreeRowActions ariaLabel={t('Tag Actions Menu')} items={items} />;
 }
 
 function EventTagsTreeValue({
@@ -296,7 +281,7 @@ function EventTagsTreeValue({
   project,
 }: Pick<EventTagsTreeRowProps, 'config' | 'content' | 'event' | 'project'>) {
   const organization = useOrganization();
-  const {originalTag} = content;
+  const originalTag = content.original;
   const tagMeta = content.meta?.value?.[''];
   if (!originalTag) {
     return null;
@@ -320,7 +305,7 @@ function EventTagsTreeValue({
           projectSlug={project.slug}
           releaseVersion={content.value}
           showUnderline
-          underlineColor="linkUnderline"
+          underlineColor="muted"
         >
           <Version version={content.value} truncate shouldWrapText />
         </VersionHoverCard>
@@ -342,144 +327,67 @@ function EventTagsTreeValue({
     }
     case 'replayId':
     case 'replay_id': {
-      const replayQuery = qs.stringify({referrer});
-      const replayDestination = `/organizations/${organization.slug}/replays/${encodeURIComponent(content.value)}/?${replayQuery}`;
+      const replayPath = makeReplaysPathname({
+        path: `/${encodeURIComponent(content.value)}/`,
+        organization,
+      });
       tagValue = (
         <TagLinkText>
-          <Link to={replayDestination}>{content.value}</Link>
+          <Link to={{pathname: replayPath, query: {referrer}}}>{content.value}</Link>
         </TagLinkText>
       );
+      break;
+    }
+    case 'head.artifact_id':
+    case 'base.artifact_id': {
+      const buildPath = getSizeBuildPath({
+        organizationSlug: organization.slug,
+        baseArtifactId: content.value,
+      });
+      if (buildPath) {
+        tagValue = (
+          <TagLinkText>
+            <Link to={buildPath}>{content.value}</Link>
+          </TagLinkText>
+        );
+      }
       break;
     }
     default:
       tagValue = defaultValue;
   }
 
-  return !isUrl(content.value) ? (
-    tagValue
-  ) : (
+  return isValidUrl(content.value) ? (
     <TagLinkText>
       <ExternalLink
+        tabIndex={0}
         onClick={e => {
           e.preventDefault();
           openNavigateToExternalLinkModal({linkText: content.value});
+        }}
+        onKeyDown={e => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            openNavigateToExternalLinkModal({linkText: content.value});
+          }
         }}
       >
         {content.value}
       </ExternalLink>
     </TagLinkText>
+  ) : (
+    tagValue
   );
 }
 
-const TreeRow = styled('div')<{hasErrors: boolean}>`
-  border-radius: ${space(0.5)};
-  padding-left: ${space(1)};
-  position: relative;
-  display: grid;
-  align-items: center;
-  grid-column: span 2;
-  column-gap: ${space(1.5)};
-  grid-template-columns: subgrid;
-  :nth-child(odd) {
-    background-color: ${p =>
-      p.hasErrors ? p.theme.alert.error.backgroundLight : p.theme.backgroundSecondary};
-  }
-  .invisible {
-    visibility: hidden;
-  }
-  &:hover,
-  &:active {
-    .invisible {
-      visibility: visible;
-    }
-  }
-  color: ${p => (p.hasErrors ? p.theme.alert.error.color : p.theme.subText)};
-  background-color: ${p =>
-    p.hasErrors ? p.theme.alert.error.backgroundLight : p.theme.background};
-  box-shadow: inset 0 0 0 1px
-    ${p => (p.hasErrors ? p.theme.alert.error.border : 'transparent')};
-`;
-
-const TreeSpacer = styled('div')<{hasStem: boolean; spacerCount: number}>`
-  grid-column: span 1;
-  /* Allows TreeBranchIcons to appear connected vertically */
-  border-right: 1px solid ${p => (p.hasStem ? p.theme.border : 'transparent')};
-  margin-right: -1px;
-  height: 100%;
-  width: ${p => (p.spacerCount - 1) * 20 + 3}px;
-`;
-
-const TreeBranchIcon = styled('div')<{hasErrors: boolean}>`
-  border: 1px solid ${p => (p.hasErrors ? p.theme.alert.error.border : p.theme.border)};
-  border-width: 0 0 1px 1px;
-  border-radius: 0 0 0 5px;
-  grid-column: span 1;
-  height: 12px;
-  align-self: start;
-  margin-right: ${space(0.5)};
-`;
-
-const TreeKeyTrunk = styled('div')<{spacerCount: number}>`
-  grid-column: 1 / 2;
-  display: grid;
-  height: 100%;
-  align-items: center;
-  grid-template-columns: ${p => (p.spacerCount > 0 ? `auto 1rem 1fr` : '1fr')};
-`;
-
-const TreeValueTrunk = styled('div')`
-  grid-column: 2 / 3;
-  display: grid;
-  height: 100%;
-  align-items: center;
-  min-height: 22px;
-  grid-template-columns: 1fr auto;
-  grid-column-gap: ${space(0.5)};
-`;
-
-const TreeValue = styled('div')<{hasErrors?: boolean}>`
-  padding: ${space(0.25)} 0;
-  align-self: start;
-  font-family: ${p => p.theme.text.familyMono};
-  font-size: ${p => p.theme.fontSizeSmall};
-  word-break: break-word;
-  grid-column: span 1;
-  color: ${p => (p.hasErrors ? 'inherit' : p.theme.textColor)};
-`;
-
-const TreeKey = styled(TreeValue)<{hasErrors?: boolean}>`
-  color: ${p => (p.hasErrors ? 'inherit' : p.theme.subText)};
-`;
-
-/**
- * Hidden element to allow browser searching for exact key name
- */
-const TreeSearchKey = styled('span')`
-  font-size: 0;
-  position: absolute;
-`;
-
-const TreeValueDropdown = styled(DropdownMenu)`
-  display: block;
-  margin: 1px;
-  height: 20px;
-  .tag-button {
-    height: 20px;
-    min-height: 20px;
-    padding: 0 ${space(0.75)};
-    border-radius: ${space(0.5)};
-    z-index: 0;
-  }
-`;
-
 const TreeValueErrors = styled('div')`
   height: 20px;
-  margin-right: ${space(0.75)};
+  margin-right: ${p => p.theme.space.sm};
 `;
 
 const TagLinkText = styled('span')`
-  color: ${p => p.theme.linkColor};
-  text-decoration: ${p => p.theme.linkUnderline} underline dotted;
+  color: ${p => p.theme.tokens.interactive.link.accent.rest};
+  text-decoration: ${p => p.theme.tokens.interactive.link.accent.rest} underline dotted;
   margin: 0;
   &:hover,
   &:focus {

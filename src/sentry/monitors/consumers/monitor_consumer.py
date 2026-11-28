@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import logging
+import random
+import threading
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, wait
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal, NotRequired, TypedDict
 
@@ -17,21 +20,31 @@ from arroyo.processing.strategies.batching import BatchStep, ValuesBatch
 from arroyo.processing.strategies.commit import CommitOffsets
 from arroyo.processing.strategies.run_task import RunTask
 from arroyo.types import BrokerValue, Commit, FilteredPayload, Message, Partition
-from django.db import router, transaction
+from django.conf import settings
+from django.db import IntegrityError, router, transaction
+from rest_framework import serializers
 from sentry_kafka_schemas.codecs import Codec
 from sentry_kafka_schemas.schema_types.ingest_monitors_v1 import IngestMonitorMessage
-from sentry_sdk.tracing import Span, Transaction
+from sentry_sdk import traces
+from sentry_sdk.scope import Scope
+from sentry_sdk.traces import StreamedSpan
 
-from sentry import quotas, ratelimits
+from sentry import options, quotas, ratelimits
 from sentry.conf.types.kafka_definition import Topic, get_topic_codec
 from sentry.constants import DataCategory, ObjectStatus
 from sentry.db.postgres.transactions import in_test_hide_transaction_boundary
 from sentry.killswitches import killswitch_matches_context
 from sentry.models.project import Project
-from sentry.monitors.clock_dispatch import try_monitor_clock_tick
-from sentry.monitors.constants import PermitCheckInStatus
+from sentry.monitors.clock_dispatch import record_pulse_partitions, try_monitor_clock_tick
+from sentry.monitors.constants import MAX_MARGIN, MAX_TIMEOUT, PermitCheckInStatus
+from sentry.monitors.logic.checkin_config import get_checkin_config_id
 from sentry.monitors.logic.mark_failed import mark_failed
 from sentry.monitors.logic.mark_ok import mark_ok
+from sentry.monitors.logic.monitor_environment import (
+    monitor_has_newer_status_affecting_checkins,
+    update_monitor_environment,
+)
+from sentry.monitors.logic.monitor_status import update_monitor_status
 from sentry.monitors.models import (
     CheckInStatus,
     Monitor,
@@ -40,7 +53,6 @@ from sentry.monitors.models import (
     MonitorEnvironmentLimitsExceeded,
     MonitorEnvironmentValidationFailed,
     MonitorLimitsExceeded,
-    MonitorType,
 )
 from sentry.monitors.processing_errors.errors import (
     CheckinEnvironmentMismatch,
@@ -67,6 +79,8 @@ from sentry.monitors.processing_errors.manager import handle_processing_errors
 from sentry.monitors.system_incidents import update_check_in_volume
 from sentry.monitors.types import CheckinItem
 from sentry.monitors.utils import (
+    ensure_cron_detector,
+    get_max_timeout_at,
     get_new_timeout_at,
     get_timeout_at,
     signal_first_checkin,
@@ -74,8 +88,10 @@ from sentry.monitors.utils import (
     valid_duration,
 )
 from sentry.monitors.validators import ConfigValidator, MonitorCheckInValidator
+from sentry.options.rollout import in_rollout_group
 from sentry.types.actor import parse_and_validate_actor
 from sentry.utils import json, metrics
+from sentry.utils.concurrent import ContextPropagatingThreadPoolExecutor
 from sentry.utils.dates import to_datetime
 from sentry.utils.outcomes import Outcome, track_outcome
 
@@ -83,26 +99,123 @@ logger = logging.getLogger(__name__)
 
 MONITOR_CODEC: Codec[IngestMonitorMessage] = get_topic_codec(Topic.INGEST_MONITORS)
 
-CHECKIN_QUOTA_LIMIT = 6
-CHECKIN_QUOTA_WINDOW = 60
+DROP_LOG_SAMPLE_RATE = 0.01
+
+# Shared pool for timing out quotas seat checks without creating an executor
+# per check-in. The check itself is expected to be cheap (Redis/local cache);
+# this only exists so a hung backend cannot block the consumer indefinitely.
+#
+# `future.result(timeout=...)` only stops waiting; timed-out work keeps running
+# until the backend returns. Bound outstanding hand-offs so a prolonged hang
+# cannot grow an unbounded queue of stale seat checks (and eventually OOM).
+_CHECK_ACCEPT_MAX_IN_FLIGHT = 1000
+_CHECK_ACCEPT_EXECUTOR = ContextPropagatingThreadPoolExecutor(
+    max_workers=8,
+    thread_name_prefix="monitors.check_accept",
+)
+_CHECK_ACCEPT_SLOTS = threading.BoundedSemaphore(_CHECK_ACCEPT_MAX_IN_FLIGHT)
+
+
+def _check_accept_monitor_checkin_with_timeout(
+    project_id: int,
+    monitor_slug: str,
+    metric_kwargs: dict[str, str],
+) -> PermitCheckInStatus:
+    """
+    Call quotas seat acceptance, optionally with a wall-clock timeout.
+
+    The timeout path is gated by
+    ``crons.check_accept_monitor_checkin.timeout_rollout_rate`` (deterministic
+    per project). Outside the rollout group the backend is called directly.
+
+    If the backend does not respond in time, or too many seat checks are already
+    in flight, fail open and ACCEPT the check-in so a slow or hung quotas path
+    cannot stall crons ingest or accumulate unbounded pending work.
+
+    Note: a timed-out worker keeps running until the underlying call returns;
+    the wait bound only limits how long ingest blocks before failing open. The
+    in-flight slot bound limits how many of those late calls can pile up.
+    """
+    if not in_rollout_group("crons.check_accept_monitor_checkin.timeout_rollout_rate", project_id):
+        return quotas.backend.check_accept_monitor_checkin(project_id, monitor_slug)
+
+    timeout_sec = options.get("crons.check_accept_monitor_checkin.timeout_sec")
+    if not timeout_sec or timeout_sec <= 0:
+        return quotas.backend.check_accept_monitor_checkin(project_id, monitor_slug)
+
+    if not _CHECK_ACCEPT_SLOTS.acquire(blocking=False):
+        metrics.incr(
+            "monitors.checkin.check_accept_shed",
+            tags=metric_kwargs,
+        )
+        logger.warning(
+            "monitors.consumer.check_accept_shed",
+            extra={
+                "project_id": project_id,
+                "slug": monitor_slug,
+                "max_in_flight": _CHECK_ACCEPT_MAX_IN_FLIGHT,
+            },
+        )
+        return PermitCheckInStatus.ACCEPT
+
+    def _done(f: Future[PermitCheckInStatus]) -> None:
+        _CHECK_ACCEPT_SLOTS.release()
+        # Drain late results/errors after we stop waiting so timed-out futures
+        # do not log "exception was never retrieved".
+        f.exception()
+
+    handed_off = False
+    try:
+        future = _CHECK_ACCEPT_EXECUTOR.submit(
+            quotas.backend.check_accept_monitor_checkin,
+            project_id,
+            monitor_slug,
+        )
+        # From here the future owns the permit and _done will release it.
+        future.add_done_callback(_done)
+        handed_off = True
+    finally:
+        if not handed_off:
+            _CHECK_ACCEPT_SLOTS.release()
+
+    try:
+        return future.result(timeout=timeout_sec)
+    except FuturesTimeoutError:
+        metrics.incr(
+            "monitors.checkin.check_accept_timeout",
+            tags=metric_kwargs,
+        )
+        logger.warning(
+            "monitors.consumer.check_accept_timeout",
+            extra={
+                "project_id": project_id,
+                "slug": monitor_slug,
+                "timeout_sec": timeout_sec,
+            },
+        )
+        # Fail open: prefer accepting a check-in over blocking ingest.
+        return PermitCheckInStatus.ACCEPT
 
 
 def _ensure_monitor_with_config(
     project: Project,
     monitor_slug: str,
     config: dict[str, Any] | None,
-) -> Monitor | None:
-    try:
-        monitor = Monitor.objects.get(
-            slug=monitor_slug,
-            project_id=project.id,
-            organization_id=project.organization_id,
-        )
-    except Monitor.DoesNotExist:
-        monitor = None
+    monitor: Monitor | None = None,
+) -> tuple[Monitor | None, ProcessingErrorsException | None]:
+    non_fatal_errors: list[ProcessingError] = []
+    if monitor is None:
+        try:
+            monitor = Monitor.objects.get(
+                slug=monitor_slug,
+                project_id=project.id,
+                organization_id=project.organization_id,
+            )
+        except Monitor.DoesNotExist:
+            monitor = None
 
     if not config:
-        return monitor
+        return (monitor, None)
 
     # The upsert payload doesn't quite match the api one. Pop out the owner here since
     # it's not part of the monitor config
@@ -111,6 +224,14 @@ def _ensure_monitor_with_config(
     owner_team_id = None
     try:
         owner_actor = parse_and_validate_actor(owner, project.organization_id)
+    except serializers.ValidationError as e:
+        validation_error = CheckinValidationFailed(
+            {
+                "type": ProcessingErrorType.CHECKIN_VALIDATION_FAILED,
+                "errors": {str(owner): [str(e.detail)]},
+            }
+        )
+        non_fatal_errors.append(validation_error)
     except Exception:
         logger.exception(
             "Error attempting to resolve owner",
@@ -124,6 +245,13 @@ def _ensure_monitor_with_config(
             owner_user_id = owner_actor.id
         elif owner_actor and owner_actor.is_team:
             owner_team_id = owner_actor.id
+
+    # Clamp instead of rejecting so upserts sent with values above the limits
+    # still create and update the monitor.
+    for key, limit in (("max_runtime", MAX_TIMEOUT), ("checkin_margin", MAX_MARGIN)):
+        value = config.get(key)
+        if isinstance(value, (int, float)) and value > limit:
+            config[key] = limit
 
     validator = ConfigValidator(data=config)
 
@@ -140,7 +268,7 @@ def _ensure_monitor_with_config(
                 "errors": validator.errors,
             }
             raise ProcessingErrorsException([error])
-        return monitor
+        return (monitor, _non_fatal_exception(non_fatal_errors, monitor))
 
     validated_config = validator.validated_data
     created = False
@@ -154,25 +282,33 @@ def _ensure_monitor_with_config(
             defaults={
                 "name": monitor_slug,
                 "status": ObjectStatus.ACTIVE,
-                "type": MonitorType.CRON_JOB,
                 "config": validated_config,
                 "owner_user_id": owner_user_id,
                 "owner_team_id": owner_team_id,
+                "is_upserting": True,
             },
         )
         if created:
+            ensure_cron_detector(monitor)
             signal_monitor_created(project, None, True, monitor, None)
 
     # Update existing monitor
     if monitor and not created:
-        if monitor.config != validated_config:
-            monitor.update_config(config, validated_config)
+        monitor.update_config(config, validated_config)
+        if not monitor.is_upserting:
+            monitor.update(is_upserting=True)
         if (owner_user_id or owner_team_id) and (
             owner_user_id != monitor.owner_user_id or owner_team_id != monitor.owner_team_id
         ):
             monitor.update(owner_user_id=owner_user_id, owner_team_id=owner_team_id)
 
-    return monitor
+    return (monitor, _non_fatal_exception(non_fatal_errors, monitor))
+
+
+def _non_fatal_exception(
+    errors: list[ProcessingError], monitor: Monitor | None
+) -> ProcessingErrorsException | None:
+    return ProcessingErrorsException(errors, monitor) if errors else None
 
 
 def check_killswitch(
@@ -197,6 +333,12 @@ def check_killswitch(
 def check_ratelimit(metric_kwargs: dict[str, str], item: CheckinItem) -> bool:
     """
     Enforce check-in rate limits. Returns True if rate limit is enforced.
+
+    Rate limits are typically already enforced by quotas in relay, however
+    relay cron monitor quotas are limited at the project level (see
+    sentry.monitors.rate_limit for more details), so it is possible in
+    some scenarios that we still need to accurately enforce rate-limits at the
+    monitor level in the consumer here.
     """
     # Use the kafka message timestamp as part of the key to ensure we do not
     # rate-limit during backlog processing.
@@ -206,8 +348,8 @@ def check_ratelimit(metric_kwargs: dict[str, str], item: CheckinItem) -> bool:
 
     is_blocked = ratelimits.backend.is_limited(
         f"monitor-checkins:{ratelimit_key}",
-        limit=CHECKIN_QUOTA_LIMIT,
-        window=CHECKIN_QUOTA_WINDOW,
+        limit=options.get("crons.per_monitor_rate_limit"),
+        window=60,
     )
 
     if is_blocked:
@@ -219,14 +361,15 @@ def check_ratelimit(metric_kwargs: dict[str, str], item: CheckinItem) -> bool:
 
 
 class _CheckinUpdateKwargs(TypedDict):
-    status: NotRequired[CheckInStatus]
-    duration: int | None
+    status: NotRequired[int]
+    duration: NotRequired[int]
     timeout_at: NotRequired[datetime | None]
     date_updated: NotRequired[datetime]
+    date_in_progress: NotRequired[datetime]
 
 
 def transform_checkin_uuid(
-    txn: Transaction | Span,
+    span: StreamedSpan,
     metric_kwargs: dict[str, str],
     monitor_slug: str,
     check_in_id: str,
@@ -248,11 +391,7 @@ def transform_checkin_uuid(
         pass
 
     if check_in_guid is None:
-        metrics.incr(
-            "monitors.checkin.result",
-            tags={**metric_kwargs, "status": "failed_guid_validation"},
-        )
-        txn.set_tag("result", "failed_guid_validation")
+        span.set_attribute("result", "failed_guid_validation")
         logger.info(
             "monitors.consumer.guid_validation_failed",
             extra={"guid": check_in_id, "slug": monitor_slug},
@@ -271,23 +410,19 @@ def transform_checkin_uuid(
 
 
 def update_existing_check_in(
-    txn: Transaction | Span,
+    span: StreamedSpan,
     metric_kwargs: dict[str, str],
     project_id: int,
     monitor_environment: MonitorEnvironment,
     start_time: datetime,
     existing_check_in: MonitorCheckIn,
-    updated_status: CheckInStatus,
+    updated_status: int,
     updated_duration: int | None,
 ) -> None:
     monitor = monitor_environment.monitor
     processing_errors: list[ProcessingError] = []
 
-    if (
-        existing_check_in.project_id != project_id
-        or existing_check_in.monitor_id != monitor.id
-        or existing_check_in.monitor_environment_id != monitor_environment.id
-    ):
+    if existing_check_in.monitor_environment_id != monitor_environment.id:
         mismatch_error: CheckinGuidProjectMismatch = {
             "type": ProcessingErrorType.CHECKIN_GUID_PROJECT_MISMATCH,
             "guid": existing_check_in.guid.hex,
@@ -298,12 +433,12 @@ def update_existing_check_in(
             "monitors.checkin.result",
             tags={"source": "consumer", "status": "guid_mismatch"},
         )
-        txn.set_tag("result", "guid_mismatch")
+        span.set_attribute("result", "guid_mismatch")
         logger.info(
             "monitors.consumer.guid_exists",
             extra={
                 "guid": existing_check_in.guid.hex,
-                "slug": existing_check_in.monitor.slug,
+                "slug": existing_check_in.monitor_environment.monitor.slug,
                 "payload_slug": monitor.slug,
             },
         )
@@ -320,14 +455,28 @@ def update_existing_check_in(
         and updated_status in CheckInStatus.USER_TERMINAL_VALUES
     )
 
-    if already_user_complete and not updated_duration_only:
-        # If we receive an in-progress check-in after a user-terminal value it
-        # could likely be due to the user's job running very quickly and events
-        # coming in slightly out of order. We can just ignore this type of
-        # error, and also return to not update the duration
-        if updated_status == CheckInStatus.IN_PROGRESS:
-            return
+    # If we receive an in-progress check-in after a user-terminal value it
+    # could likely be due to the user's job running very quickly and events
+    # coming in slightly out of order. In this case we want to
+    # and also return to not update the duration
+    is_out_of_order_in_progress = (
+        already_user_complete and updated_status == CheckInStatus.IN_PROGRESS
+    )
 
+    # Check-ins can not change once they are older than MAX_TIMEOUT
+    is_past_max_timeout = start_time >= get_max_timeout_at(existing_check_in)
+
+    # In-progress updates can not reopen a timed out check-in
+    is_reopening_timeout = (
+        existing_check_in.status == CheckInStatus.TIMEOUT
+        and updated_status == CheckInStatus.IN_PROGRESS
+    )
+
+    if (
+        (already_user_complete and not updated_duration_only and not is_out_of_order_in_progress)
+        or is_past_max_timeout
+        or is_reopening_timeout
+    ):
         finished_error: CheckinFinished = {
             "type": ProcessingErrorType.CHECKIN_FINISHED,
         }
@@ -337,18 +486,20 @@ def update_existing_check_in(
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "checkin_finished"},
         )
-        txn.set_tag("result", "checkin_finished")
+        span.set_attribute("result", "checkin_finished")
         logger.info(
             "monitors.consumer.check_in_closed",
             extra={
                 "guid": existing_check_in.guid.hex,
-                "slug": existing_check_in.monitor.slug,
+                "slug": monitor.slug,
                 "status": existing_check_in.status,
                 "updated_status": updated_status,
             },
         )
 
-    if updated_duration is None:
+    # Only compute a new duration if there isn't already an existing duration
+    # set, and a duration hasn't been explicitly provided in this update.
+    if updated_duration is None and existing_check_in.duration is None:
         # We use abs here because in some cases we might end up having checkins arrive
         # slightly out of order due to race conditions in relay. In cases like this,
         # we're happy to just assume that the duration is the absolute difference between
@@ -367,12 +518,12 @@ def update_existing_check_in(
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "failed_duration_check"},
         )
-        txn.set_tag("result", "failed_duration_check")
+        span.set_attribute("result", "failed_duration_check")
         logger.info(
             "monitors.consumer.invalid_implicit_duration",
             extra={
                 "guid": existing_check_in.guid.hex,
-                "slug": existing_check_in.monitor.slug,
+                "slug": monitor.slug,
                 "duration": updated_duration,
             },
         )
@@ -380,10 +531,25 @@ def update_existing_check_in(
     if processing_errors:
         raise ProcessingErrorsException(processing_errors, monitor=monitor)
 
-    updated_checkin: _CheckinUpdateKwargs = {
-        "status": updated_status,
-        "duration": updated_duration,
-    }
+    updated_checkin: _CheckinUpdateKwargs = {}
+
+    if updated_duration:
+        updated_checkin["duration"] = updated_duration
+
+    # When processing an out-of-order in-progress check-in we ONLY need to set
+    # the date_in_progress. We do NOT update the duration, since it's likely
+    # we want to actually calculate this
+    if is_out_of_order_in_progress:
+        updated_checkin["date_in_progress"] = start_time
+        existing_check_in.update(**updated_checkin)
+        metrics.incr(
+            "monitors.checkin.result",
+            tags={**metric_kwargs, "status": "out_of_order_in_progress"},
+        )
+        return
+
+    updated_checkin["status"] = updated_status
+    updated_checkin["date_updated"] = start_time
 
     # XXX(epurkhiser): We currently allow a existing timed-out check-in to
     # have it's duration updated. This helps users understand that a check-in
@@ -396,7 +562,7 @@ def update_existing_check_in(
     if updated_duration_only:
         del updated_checkin["status"]
 
-    # IN_PROGRESS heartbeats bump the timeout
+    # IN_PROGRESS heartbeats bump the timeout, terminal staus's set None
     updated_checkin["timeout_at"] = get_new_timeout_at(
         existing_check_in,
         updated_status,
@@ -407,22 +573,50 @@ def update_existing_check_in(
         tags={**metric_kwargs, "status": "updated_existing_checkin"},
     )
 
-    # IN_PROGRESS heartbeats bump the date_updated
+    # XXX(epurkhiser): Tracking metrics on updating the date_updated since
+    # we may want to remove this 'heart-beat' feature at some point.
     if updated_status == CheckInStatus.IN_PROGRESS:
-        updated_checkin["date_updated"] = start_time
+        metrics.incr("monitors.in_progress_heart_beat", tags=metric_kwargs)
 
     existing_check_in.update(**updated_checkin)
 
 
-def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
+def _cache_checkin_relations(
+    check_in: MonitorCheckIn, monitor_environment: MonitorEnvironment
+) -> None:
+    # Avoid re-fetching already loaded objects; only when the ids match
+    if check_in.monitor_environment_id == monitor_environment.id:
+        check_in.monitor_environment = monitor_environment
+
+
+def _process_checkin(item: CheckinItem, span: StreamedSpan) -> None:
     params = item.payload
 
+    # XXX: The start_time is when relay received the original envelope store
+    # request sent by the SDK.
     start_time = to_datetime(float(item.message["start_time"]))
+
     project_id = int(item.message["project_id"])
     source_sdk = item.message["sdk"]
 
     monitor_slug = item.valid_monitor_slug
     environment = params.get("environment")
+
+    # XXX(epurkhiser): Adding VERY early logging specific to a sentry monitor
+    # that we're seeing have intermittent missed in-progress check-ins. We
+    # would like to verify that these check-ins truley are NOT being received
+    # at all (and not being drooped somewhere in this consumer)
+    if project_id == 1 and monitor_slug == "monitors-clock-pulse":
+        clock_time = item.ts.replace(second=0, microsecond=0, tzinfo=UTC)
+        logger.info(
+            "monitors.consumer.sentry_clock_pulse_debug_entry",
+            extra={
+                "clock_time": clock_time,
+                "item_ts": item.ts,
+                "start_time": start_time,
+                **params,
+            },
+        )
 
     project = Project.objects.get_from_cache(id=project_id)
 
@@ -435,6 +629,10 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
     }
 
     if check_killswitch(metric_kwargs, project):
+        metrics.incr(
+            "monitors.checkin.result",
+            tags={**metric_kwargs, "status": "organization_killswitch_enabled"},
+        )
         track_outcome(
             org_id=project.organization_id,
             project_id=project.id,
@@ -450,6 +648,20 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
         raise ProcessingErrorsException([killswitch_error])
 
     if check_ratelimit(metric_kwargs, item):
+        metrics.incr(
+            "monitors.checkin.result",
+            tags={**metric_kwargs, "status": "monitor_environment_ratelimited"},
+        )
+        if random.random() < DROP_LOG_SAMPLE_RATE:
+            logger.info(
+                "monitors.consumer.monitor_environment_ratelimited",
+                extra={
+                    "organization_id": project.organization_id,
+                    "project": project.id,
+                    "slug": monitor_slug,
+                    "environment": environment,
+                },
+            )
         track_outcome(
             org_id=project.organization_id,
             project_id=project.id,
@@ -465,11 +677,26 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
         raise ProcessingErrorsException([ratelimit_error])
 
     # Does quotas allow for this check-in to be accepted?
-    quotas_outcome: PermitCheckInStatus = quotas.backend.check_accept_monitor_checkin(
-        project.id, monitor_slug
+    # Bound the wait so a hung quotas backend cannot stall the consumer poll.
+    quotas_outcome: PermitCheckInStatus = _check_accept_monitor_checkin_with_timeout(
+        project.id, monitor_slug, metric_kwargs
     )
 
     if quotas_outcome == PermitCheckInStatus.DROP:
+        metrics.incr(
+            "monitors.checkin.result",
+            tags={**metric_kwargs, "status": "monitor_over_quota"},
+        )
+        if random.random() < DROP_LOG_SAMPLE_RATE:
+            logger.info(
+                "monitors.consumer.monitor_over_quota",
+                extra={
+                    "organization_id": project.organization_id,
+                    "project": project.id,
+                    "slug": monitor_slug,
+                    "environment": environment,
+                },
+            )
         track_outcome(
             org_id=project.organization_id,
             project_id=project.id,
@@ -485,13 +712,17 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
         raise ProcessingErrorsException([overquota_error])
 
     guid, use_latest_checkin = transform_checkin_uuid(
-        txn,
+        span,
         metric_kwargs,
         monitor_slug,
         params["check_in_id"],
     )
 
     if guid is None:
+        metrics.incr(
+            "monitors.checkin.result",
+            tags={**metric_kwargs, "status": "checkin_invalid_guid"},
+        )
         track_outcome(
             org_id=project.organization_id,
             project_id=project.id,
@@ -526,10 +757,10 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "failed_checkin_validation"},
         )
-        txn.set_tag("result", "failed_checkin_validation")
+        span.set_attribute("result", "failed_checkin_validation")
         logger.info(
             "monitors.consumer.checkin_validation_failed",
-            extra={"guid": guid.hex, **params},
+            extra={"guid": guid.hex, "payload": params},
         )
         track_outcome(
             org_id=project.organization_id,
@@ -548,16 +779,24 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
 
     validated_params = validator.validated_data
 
+    non_fatal_processing_errors = None
     ensure_config_errors: list[ProcessingError] = []
     monitor = None
     # 01
     # Retrieve or upsert monitor for this check-in
+    existing_monitor_environment = MonitorEnvironment.objects.get_existing(
+        project, monitor_slug, environment
+    )
     try:
-        monitor = _ensure_monitor_with_config(
-            project,
-            monitor_slug,
-            monitor_config,
-        )
+        if existing_monitor_environment and not monitor_config:
+            monitor = existing_monitor_environment.monitor
+        else:
+            (monitor, non_fatal_processing_errors) = _ensure_monitor_with_config(
+                project,
+                monitor_slug,
+                monitor_config,
+                existing_monitor_environment.monitor if existing_monitor_environment else None,
+            )
     except ProcessingErrorsException as e:
         ensure_config_errors = list(e.processing_errors)
     except MonitorLimitsExceeded as e:
@@ -565,7 +804,7 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "failed_monitor_limits"},
         )
-        txn.set_tag("result", "failed_monitor_limits")
+        span.set_attribute("result", "failed_monitor_limits")
         logger.info(
             "monitors.consumer.monitor_limit_exceeded",
             extra={"guid": guid.hex, "project": project.id, "slug": monitor_slug},
@@ -586,21 +825,28 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
         raise ProcessingErrorsException([limit_error])
 
     # When accepting for upsert attempt to assign a seat for the monitor,
-    # otherwise the monitor is marked as disabled
-    if monitor and quotas_outcome == PermitCheckInStatus.ACCEPTED_FOR_UPSERT:
-        seat_outcome = quotas.backend.assign_monitor_seat(monitor)
+    # otherwise the monitor is marked as disabled. A disabled monitor gets its
+    # seat when it is enabled.
+    seat_refused = False
+    if (
+        monitor
+        and monitor.status != ObjectStatus.DISABLED
+        and quotas_outcome == PermitCheckInStatus.ACCEPTED_FOR_UPSERT
+    ):
+        seat_outcome = quotas.backend.assign_seat(seat_object=monitor)
         if seat_outcome != Outcome.ACCEPTED:
-            monitor.update(status=ObjectStatus.DISABLED)
+            update_monitor_status(monitor, ObjectStatus.DISABLED)
+            seat_refused = True
 
     if not monitor:
         metrics.incr(
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "failed_validation"},
         )
-        txn.set_tag("result", "failed_validation")
+        span.set_attribute("result", "failed_validation")
         logger.info(
             "monitors.consumer.monitor_validation_failed",
-            extra={"guid": guid.hex, "project": project.id, **params},
+            extra={"guid": guid.hex, "project": project.id, "payload": params},
         )
         track_outcome(
             org_id=project.organization_id,
@@ -617,12 +863,13 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
         ensure_config_errors.append(monitor_missing_error)
         raise ProcessingErrorsException(ensure_config_errors)
 
-    # When a monitor was accepted for upsert but is disabled we were unable to
-    # assign a seat. Discard the check-in in this case.
-    if (
-        quotas_outcome == PermitCheckInStatus.ACCEPTED_FOR_UPSERT
-        and monitor.status == ObjectStatus.DISABLED
-    ):
+    # When a monitor was accepted for upsert but we were unable to assign a
+    # seat, discard the check-in.
+    if seat_refused:
+        metrics.incr(
+            "monitors.checkin.result",
+            tags={**metric_kwargs, "status": "monitor_disabled_no_quota"},
+        )
         track_outcome(
             org_id=project.organization_id,
             project_id=project.id,
@@ -648,7 +895,7 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "monitor_disabled"},
         )
-        txn.set_tag("result", "monitor_disabled")
+        span.set_attribute("result", "monitor_disabled")
         track_outcome(
             org_id=project.organization_id,
             project_id=project.id,
@@ -666,15 +913,20 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
     # 02
     # Retrieve or upsert monitor environment for this check-in
     try:
-        monitor_environment = MonitorEnvironment.objects.ensure_environment(
-            project, monitor, environment
-        )
+        if existing_monitor_environment:
+            # Use the monitor the upsert may have just updated
+            existing_monitor_environment.monitor = monitor
+            monitor_environment = existing_monitor_environment
+        else:
+            monitor_environment = MonitorEnvironment.objects.ensure_environment(
+                project, monitor, environment
+            )
     except MonitorEnvironmentLimitsExceeded as e:
         metrics.incr(
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "failed_monitor_environment_limits"},
         )
-        txn.set_tag("result", "failed_monitor_environment_limits")
+        span.set_attribute("result", "failed_monitor_environment_limits")
         logger.info(
             "monitors.consumer.monitor_environment_limit_exceeded",
             extra={
@@ -703,7 +955,7 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "failed_monitor_environment_name_length"},
         )
-        txn.set_tag("result", "failed_monitor_environment_name_length")
+        span.set_attribute("result", "failed_monitor_environment_name_length")
         logger.info(
             "monitors.consumer.monitor_environment_validation_failed",
             extra={
@@ -731,11 +983,14 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
     # 03
     # Create or update check-in
 
+    # Outside the transaction, so a rolled back config row is never cached
+    checkin_config_id = get_checkin_config_id(monitor.get_validated_config())
+
     try:
         with transaction.atomic(router.db_for_write(Monitor)):
-            status = getattr(CheckInStatus, validated_params["status"].upper())
-            trace_id = validated_params.get("contexts", {}).get("trace", {}).get("trace_id")
-            duration = validated_params.get("duration")
+            status: int = getattr(CheckInStatus, validated_params["status"].upper())
+            trace_id: str = validated_params.get("contexts", {}).get("trace", {}).get("trace_id")
+            duration: int = validated_params.get("duration")
 
             # 03-A
             # Retrieve existing check-in for update
@@ -763,7 +1018,7 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
                                 "status": "failed_monitor_environment_guid_match",
                             },
                         )
-                        txn.set_tag("result", "failed_monitor_environment_guid_match")
+                        span.set_attribute("result", "failed_monitor_environment_guid_match")
                         logger.info(
                             "monitors.consumer.monitor_environment_mismatch",
                             extra={
@@ -792,9 +1047,10 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
                         }
                         raise ProcessingErrorsException([env_mismatch_error], monitor)
 
-                txn.set_tag("outcome", "process_existing_checkin")
+                _cache_checkin_relations(check_in, monitor_environment)
+                span.set_attribute("outcome", "process_existing_checkin")
                 update_existing_check_in(
-                    txn,
+                    span,
                     metric_kwargs,
                     project_id,
                     monitor_environment,
@@ -807,37 +1063,55 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             # 03-B
             # Create a brand new check-in object
             except MonitorCheckIn.DoesNotExist:
-                # Infer the original start time of the check-in from the duration.
-                # Note that the clock of this worker may be off from what Relay is reporting.
-                date_added = start_time
-                if duration is not None:
-                    date_added -= timedelta(milliseconds=duration)
-
                 # When was this check-in expected to have happened?
                 expected_time = monitor_environment.next_checkin
 
                 # denormalize the monitor configration into the check-in.
                 # Useful to show details about the configuration of the
                 # monitor at the time of the check-in
-                monitor_config = monitor.get_validated_config()
-                timeout_at = get_timeout_at(monitor_config, status, date_added)
+                checkin_monitor_config = monitor.get_validated_config()
+                timeout_at = get_timeout_at(checkin_monitor_config, status, start_time)
 
-                check_in, created = MonitorCheckIn.objects.get_or_create(
-                    defaults={
-                        "duration": duration,
-                        "status": status,
-                        "date_added": date_added,
-                        "date_updated": start_time,
-                        "expected_time": expected_time,
-                        "timeout_at": timeout_at,
-                        "monitor_config": monitor_config,
-                        "trace_id": trace_id,
-                    },
-                    project_id=project_id,
-                    monitor=monitor,
-                    monitor_environment=monitor_environment,
-                    guid=guid,
-                )
+                # The "date_clock" is recorded as the "clock time" of when the
+                # check-in was processed. The clock time is derived from the
+                # kafka item timestamps (which are monotonic, thus why they
+                # drive our clock).
+                #
+                # XXX: They are NOT timezone aware date times, set the timezone
+                # to UTC
+                clock_time = item.ts.replace(second=0, microsecond=0, tzinfo=UTC)
+
+                # Record the reported in_progress time when the check is in progress
+                date_in_progress = start_time if status == CheckInStatus.IN_PROGRESS else None
+
+                lookup = {
+                    "guid": guid,
+                    "monitor_environment": monitor_environment,
+                }
+                # The guid lookup above found nothing, so create directly
+                # rather than repeat the lookup with get_or_create.
+                try:
+                    with transaction.atomic(router.db_for_write(MonitorCheckIn)):
+                        check_in = MonitorCheckIn.objects.create(
+                            **lookup,
+                            duration=duration,
+                            status=status,
+                            date_added=start_time,
+                            date_updated=start_time,
+                            date_clock=clock_time,
+                            date_in_progress=date_in_progress,
+                            expected_time=expected_time,
+                            timeout_at=timeout_at,
+                            checkin_config_id=checkin_config_id,
+                            trace_id=trace_id,
+                        )
+                    created = True
+                except IntegrityError:
+                    existing = MonitorCheckIn.objects.select_for_update().get_or_none(**lookup)
+                    if existing is None:
+                        raise
+                    check_in = existing
+                    created = False
 
                 # Race condition. The check-in was created (such as an
                 # in_progress) while this check-in was being processed.
@@ -846,9 +1120,10 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
                 # XXX(epurkhiser): Is this needed since we're already
                 # locking this entire process?
                 if not created:
-                    txn.set_tag("outcome", "process_existing_checkin_race_condition")
+                    _cache_checkin_relations(check_in, monitor_environment)
+                    span.set_attribute("outcome", "process_existing_checkin_race_condition")
                     update_existing_check_in(
-                        txn,
+                        span,
                         metric_kwargs,
                         project_id,
                         monitor_environment,
@@ -858,7 +1133,7 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
                         duration,
                     )
                 else:
-                    txn.set_tag("outcome", "create_new_checkin")
+                    span.set_attribute("outcome", "create_new_checkin")
                     with in_test_hide_transaction_boundary():
                         signal_first_checkin(project, monitor)
                     metrics.incr(
@@ -882,9 +1157,13 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
                 # Note: We use `start_time` for received here since it's the time that this
                 # checkin was received by relay. Potentially, `ts` should be the client
                 # timestamp. If we change that, leave `received` the same.
-                mark_failed(check_in, failed_at=start_time, received=start_time)
+                if not monitor_has_newer_status_affecting_checkins(
+                    monitor_environment, check_in.date_added
+                ):
+                    update_monitor_environment(monitor_environment, check_in.date_added, start_time)
+                    mark_failed(check_in, failed_at=start_time, received=start_time)
             else:
-                mark_ok(check_in, succeeded_at=start_time)
+                mark_ok(check_in, start_time)
 
             # track how much time it took for the message to make it through
             # relay into kafka. This should help us understand when missed
@@ -892,7 +1171,7 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             # the clock forward, if that is delayed it's possible for the
             # check-in to come in late
             kafka_delay = item.ts - start_time.replace(tzinfo=None)
-            metrics.gauge("monitors.checkin.relay_kafka_delay", kafka_delay.total_seconds())
+            metrics.timing("monitors.checkin.relay_kafka_delay", kafka_delay.total_seconds())
 
             # how long in wall-clock time did it take for us to process this
             # check-in. This records from when the message was first appended
@@ -900,12 +1179,7 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             #
             # XXX: We are ONLY recording this metric for completed check-ins.
             delay = datetime.now() - item.ts
-            metrics.gauge("monitors.checkin.completion_time", delay.total_seconds())
-
-            metrics.incr(
-                "monitors.checkin.result",
-                tags={**metric_kwargs, "status": "complete"},
-            )
+            metrics.timing("monitors.checkin.completion_time", delay.total_seconds())
     except Exception as e:
         if isinstance(e, ProcessingErrorsException):
             raise
@@ -914,26 +1188,41 @@ def _process_checkin(item: CheckinItem, txn: Transaction | Span) -> None:
             "monitors.checkin.result",
             tags={**metric_kwargs, "status": "error"},
         )
-        txn.set_tag("result", "error")
+        span.set_attribute("result", "error")
         logger.exception("Failed to process check-in")
+
+    if non_fatal_processing_errors:
+        raise non_fatal_processing_errors
 
 
 def process_checkin(item: CheckinItem) -> None:
     """
     Process an individual check-in
     """
+    traces.new_trace()
+    propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+    prev_sampling_context = propagation_context.custom_sampling_context
+    Scope.set_custom_sampling_context(
+        {"sample_rate": settings.SENTRY_MONITORS_CHECKIN_APM_SAMPLING}
+    )
     try:
-        with sentry_sdk.start_transaction(
-            op="_process_checkin",
+        span = traces.start_span(
             name="monitors.monitor_consumer",
-        ) as txn:
+            attributes={"sentry.op": "_process_checkin"},
+            parent_span=None,
+        )
+    finally:
+        propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+        propagation_context.custom_sampling_context = prev_sampling_context
+    with span:
+        try:
             # Deepcopy the checkin here so that it's not modified. We need the original when we get a
             # `ProcessingErrorsException`
-            _process_checkin(deepcopy(item), txn)
-    except ProcessingErrorsException as e:
-        handle_processing_errors(item, e)
-    except Exception:
-        logger.exception("Failed to process check-in")
+            _process_checkin(deepcopy(item), span)
+        except ProcessingErrorsException as e:
+            handle_processing_errors(item, e)
+        except Exception:
+            logger.exception("Failed to process check-in")
 
 
 def process_checkin_group(items: list[CheckinItem]) -> None:
@@ -946,7 +1235,7 @@ def process_checkin_group(items: list[CheckinItem]) -> None:
 
 
 def process_batch(
-    executor: ThreadPoolExecutor, message: Message[ValuesBatch[KafkaPayload]]
+    executor: ContextPropagatingThreadPoolExecutor, message: Message[ValuesBatch[KafkaPayload]]
 ) -> None:
     """
     Receives batches of check-in messages. This function will take the batch
@@ -972,10 +1261,11 @@ def process_batch(
 
         latest_partition_ts[item.partition.index] = item.timestamp
 
-        # Nothing needs to be done with a clock pulse, we will have already
-        # stored the latest_partition_ts to be used to tick the clock at the
-        # end of this batch if necessary
+        # A clock pulse only tells us the partition list, we will have
+        # already stored the latest_partition_ts to be used to tick the clock
+        # at the end of this batch if necessary
         if wrapper["message_type"] == "clock_pulse":
+            record_pulse_partitions(wrapper)
             continue
 
         checkin_item = CheckinItem(
@@ -993,7 +1283,22 @@ def process_batch(
     metrics.gauge("monitors.checkin.parallel_batch_groups", len(checkin_mapping))
 
     # Submit check-in groups for processing
-    with sentry_sdk.start_transaction(op="process_batch", name="monitors.monitor_consumer"):
+    traces.new_trace()
+    propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+    prev_sampling_context = propagation_context.custom_sampling_context
+    Scope.set_custom_sampling_context(
+        {"sample_rate": settings.SENTRY_MONITORS_CHECKIN_APM_SAMPLING}
+    )
+    try:
+        span = traces.start_span(
+            name="monitors.monitor_consumer",
+            attributes={"sentry.op": "process_batch"},
+            parent_span=None,
+        )
+    finally:
+        propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+        propagation_context.custom_sampling_context = prev_sampling_context
+    with span:
         futures = [
             executor.submit(process_checkin_group, group) for group in checkin_mapping.values()
         ]
@@ -1021,6 +1326,9 @@ def process_single(message: Message[KafkaPayload | FilteredPayload]) -> None:
 
         update_check_in_volume([ts])
 
+        if wrapper["message_type"] == "clock_pulse":
+            record_pulse_partitions(wrapper)
+
         try:
             try_monitor_clock_tick(ts, partition)
         except Exception:
@@ -1042,9 +1350,9 @@ def process_single(message: Message[KafkaPayload | FilteredPayload]) -> None:
 
 
 class StoreMonitorCheckInStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
-    parallel_executor: ThreadPoolExecutor | None = None
+    parallel_executor: ContextPropagatingThreadPoolExecutor | None = None
 
-    parallel = False
+    batched_parallel = False
     """
     Does the consumer process unrelated check-ins in parallel?
     """
@@ -1061,14 +1369,14 @@ class StoreMonitorCheckInStrategyFactory(ProcessingStrategyFactory[KafkaPayload]
 
     def __init__(
         self,
-        mode: Literal["parallel", "serial"] | None = None,
+        mode: Literal["batched-parallel", "serial"] | None = None,
         max_batch_size: int | None = None,
         max_batch_time: int | None = None,
         max_workers: int | None = None,
     ) -> None:
-        if mode == "parallel":
-            self.parallel = True
-            self.parallel_executor = ThreadPoolExecutor(max_workers=max_workers)
+        if mode == "batched-parallel":
+            self.batched_parallel = True
+            self.parallel_executor = ContextPropagatingThreadPoolExecutor(max_workers=max_workers)
 
         if max_batch_size is not None:
             self.max_batch_size = max_batch_size
@@ -1102,7 +1410,7 @@ class StoreMonitorCheckInStrategyFactory(ProcessingStrategyFactory[KafkaPayload]
         commit: Commit,
         partitions: Mapping[Partition, int],
     ) -> ProcessingStrategy[KafkaPayload]:
-        if self.parallel:
+        if self.batched_parallel:
             return self.create_parallel_worker(commit)
         else:
             return self.create_synchronous_worker(commit)

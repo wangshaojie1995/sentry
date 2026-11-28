@@ -1,15 +1,13 @@
 import {DataScrubbingRelayPiiConfigFixture} from 'sentry-fixture/dataScrubbingRelayPiiConfig';
 import {EventFixture} from 'sentry-fixture/event';
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import {EventPackageData} from 'sentry/components/events/packageData';
+import {EventPackageData} from './packageData';
 
-describe('EventPackageData', function () {
+describe('EventPackageData', () => {
   const event = EventFixture({
     packages: {
       certifi: '',
@@ -21,53 +19,29 @@ describe('EventPackageData', function () {
       wheel: '0.31.1',
       wsgiref: '0.1.2',
     },
-    _meta: {
-      packages: {
-        certifi: {'': {rem: [['organization:1', 'x']]}},
-      },
-    },
+    _meta: {packages: {certifi: {'': {rem: [['organization:1', 'x']]}}}},
   });
   const organization = OrganizationFixture({
     relayPiiConfig: JSON.stringify(DataScrubbingRelayPiiConfigFixture()),
   });
 
-  it('changes section title depending on the platform', function () {
-    render(<EventPackageData event={event} />, {
-      organization,
-      router: RouterFixture({
-        location: LocationFixture({query: {streamline: '1'}}),
-      }),
-    });
+  it('changes section title depending on the platform', () => {
+    render(<EventPackageData event={event} />, {organization});
     expect(screen.getByText('Packages')).toBeInTheDocument();
-    render(<EventPackageData event={{...event, platform: 'csharp'}} />, {
-      organization,
-      router: RouterFixture({
-        location: LocationFixture({query: {streamline: '1'}}),
-      }),
-    });
+    render(<EventPackageData event={{...event, platform: 'csharp'}} />, {organization});
     expect(screen.getByText('Assemblies')).toBeInTheDocument();
-    render(<EventPackageData event={{...event, platform: 'java'}} />, {
-      organization,
-      router: RouterFixture({
-        location: LocationFixture({query: {streamline: '1'}}),
-      }),
-    });
+    render(<EventPackageData event={{...event, platform: 'java'}} />, {organization});
     expect(screen.getByText('Dependencies')).toBeInTheDocument();
   });
 
-  it('displays all the data in column format', async function () {
-    render(<EventPackageData event={event} />, {
-      organization,
-      router: RouterFixture({
-        location: LocationFixture({query: {streamline: '1'}}),
-      }),
-    });
+  it('displays all the data in column format', async () => {
+    render(<EventPackageData event={event} />, {organization});
     // Should be collapsed by default
     expect(screen.queryByText(/python/)).not.toBeInTheDocument();
     // Displays when open
     await userEvent.click(screen.getByText('Packages'));
     expect(screen.getByText(/python/)).toBeInTheDocument();
-    expect(screen.getByText(event?.packages?.python as string)).toBeInTheDocument();
+    expect(screen.getByText(event?.packages?.python!)).toBeInTheDocument();
     // Respects _meta annotations
     expect(screen.getByText(/redacted/)).toBeInTheDocument();
     await userEvent.hover(screen.getByText(/redacted/));
@@ -80,13 +54,10 @@ describe('EventPackageData', function () {
     ).toBeInTheDocument();
   });
 
-  it('display redacted data', async function () {
+  it('display redacted data', async () => {
     render(<EventPackageData event={event} />, {organization});
-
     expect(screen.getByText(/redacted/)).toBeInTheDocument();
-
     await userEvent.hover(screen.getByText(/redacted/));
-
     expect(
       await screen.findByText(
         textWithMarkupMatcher(

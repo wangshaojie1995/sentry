@@ -1,23 +1,25 @@
 import {Fragment, useCallback, useEffect, useMemo, useReducer, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
 import * as Sentry from '@sentry/react';
 import type {LocationDescriptor} from 'history';
 
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import Link from 'sentry/components/links/link';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import Placeholder from 'sentry/components/placeholder';
+import {Button, ButtonBar} from '@sentry/scraps/button';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {Panel} from 'sentry/components/panels/panel';
+import {Placeholder} from 'sentry/components/placeholder';
 import {DifferentialFlamegraph} from 'sentry/components/profiling/flamegraph/differentialFlamegraph';
 import {DifferentialFlamegraphToolbar} from 'sentry/components/profiling/flamegraph/flamegraphToolbar/differentialFlamegraphToolbar';
-import {IconChevron} from 'sentry/icons/iconChevron';
 import {t} from 'sentry/locale';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {space} from 'sentry/styles/space';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Event} from 'sentry/types/event';
+import type {Group} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import {formatAbbreviatedNumber} from 'sentry/utils/formatters';
 import {formatPercentage} from 'sentry/utils/number/formatPercentage';
 import {
@@ -36,12 +38,14 @@ import type {DifferentialFlamegraphQueryResult} from 'sentry/utils/profiling/hoo
 import {useDifferentialFlamegraphQuery} from 'sentry/utils/profiling/hooks/useDifferentialFlamegraphQuery';
 import {generateProfileRouteFromProfileReference} from 'sentry/utils/profiling/routes';
 import {relativeChange} from 'sentry/utils/profiling/units/units';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {LOADING_PROFILE_GROUP} from 'sentry/views/profiling/profileGroupProvider';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {LOADING_PROFILE_GROUP} from 'sentry/views/explore/profiling/profileGroupProvider';
+
+import {getResolvedAt} from './getResolvedAt';
 
 interface EventDifferentialFlamegraphProps {
   event: Event;
+  group: Group;
 }
 
 export function EventDifferentialFlamegraph(props: EventDifferentialFlamegraphProps) {
@@ -61,10 +65,7 @@ export function EventDifferentialFlamegraph(props: EventDifferentialFlamegraphPr
     }
 
     Sentry.withScope(scope => {
-      scope.setContext('evidence data fields', {
-        fingerprint,
-        breakpoint,
-      });
+      scope.setContext('evidence data fields', {fingerprint, breakpoint});
 
       Sentry.captureException(
         new Error('Missing required evidence data on function regression issue.')
@@ -77,18 +78,14 @@ export function EventDifferentialFlamegraph(props: EventDifferentialFlamegraphPr
     breakpoint,
     environments: selection.selection.environments,
     fingerprint: props.event.occurrence?.evidenceData?.fingerprint,
+    resolvedAt: getResolvedAt(props.group),
   });
 
   return (
     <Fragment>
       <FlamegraphThemeProvider>
         <FlamegraphStateProvider
-          initialState={{
-            preferences: {
-              sorting: 'alphabetical',
-              view: 'top down',
-            },
-          }}
+          initialState={{preferences: {sorting: 'alphabetical', view: 'top down'}}}
         >
           <EventDifferentialFlamegraphView
             project={project}
@@ -128,7 +125,7 @@ function EventDifferentialFlamegraphView(props: EventDifferentialFlamegraphViewP
         ? systemFrameOnly
         : undefined;
 
-  const [negated, setNegated] = useState<boolean>(false);
+  const [negated, setNegated] = useState(false);
   const canvasPoolManager = useMemo(() => new CanvasPoolManager(), []);
   const scheduler = useCanvasScheduler(canvasPoolManager);
 
@@ -155,7 +152,7 @@ function EventDifferentialFlamegraphView(props: EventDifferentialFlamegraphViewP
 
       return (
         generateProfileRouteFromProfileReference({
-          orgSlug: organization.slug,
+          organization,
           projectSlug: props.project.slug,
           reference: profile,
           framePackage: frame.frame.package,
@@ -163,11 +160,11 @@ function EventDifferentialFlamegraphView(props: EventDifferentialFlamegraphViewP
         }) ?? ''
       );
     },
-    [organization.slug, props.project]
+    [organization, props.project]
   );
 
   return (
-    <FlamegraphContainer>
+    <Stack gap="lg">
       <StyledPanel>
         <DifferentialFlamegraphToolbar
           frameFilter={frameFilterSetting}
@@ -177,11 +174,11 @@ function EventDifferentialFlamegraphView(props: EventDifferentialFlamegraphViewP
           flamegraph={differentialFlamegraph}
           canvasPoolManager={canvasPoolManager}
         />
-        <DifferentialFlamegraphContainer>
+        <Container width="100%" height="420px" position="relative">
           {props.after.isPending || props.before.isPending ? (
-            <LoadingIndicatorContainer>
+            <Stack justify="center" width="100%" height="100%" position="absolute">
               <LoadingIndicator />
-            </LoadingIndicatorContainer>
+            </Stack>
           ) : props.before.isError && props.after.isError ? (
             <ErrorMessageContainer>
               {t('Failed to load flamegraph for before and after regression time range.')}
@@ -201,12 +198,12 @@ function EventDifferentialFlamegraphView(props: EventDifferentialFlamegraphViewP
             canvasPoolManager={canvasPoolManager}
             scheduler={scheduler}
           />
-        </DifferentialFlamegraphContainer>
+        </Container>
         <DifferentialFlamegraphExplanationBar negated={negated} />
       </StyledPanel>
 
       <StyledPanel>
-        <DifferentialFlamegraphFunctionsContainer>
+        <Flex padding="md">
           <DifferentialFlamegraphChangedFunctions
             loading={props.after.isPending || props.before.isPending}
             title={t('Slower functions')}
@@ -223,11 +220,11 @@ function EventDifferentialFlamegraphView(props: EventDifferentialFlamegraphViewP
             flamegraph={differentialFlamegraph}
             makeFunctionLink={makeFunctionFlamechartLink}
           />
-        </DifferentialFlamegraphFunctionsContainer>
+        </Flex>
       </StyledPanel>
 
       <StyledPanel>
-        <DifferentialFlamegraphFunctionsContainer>
+        <Flex padding="md">
           <DifferentialFlamegraphChangedFunctions
             loading={props.after.isPending || props.before.isPending}
             title={t('New functions')}
@@ -244,9 +241,9 @@ function EventDifferentialFlamegraphView(props: EventDifferentialFlamegraphViewP
             flamegraph={differentialFlamegraph}
             makeFunctionLink={makeFunctionFlamechartLink}
           />
-        </DifferentialFlamegraphFunctionsContainer>
+        </Flex>
       </StyledPanel>
-    </FlamegraphContainer>
+    </Stack>
   );
 }
 
@@ -259,7 +256,7 @@ interface PaginationReducerState {
 type PaginationReducerAction =
   | {type: 'next'}
   | {type: 'previous'}
-  | {list: any[]; pageSize: number; type: 'initialize'};
+  | {list: readonly unknown[]; pageSize: number; type: 'initialize'};
 
 function paginationReducer(
   state: PaginationReducerState,
@@ -274,15 +271,9 @@ function paginationReducer(
       };
     }
     case 'next':
-      return {
-        ...state,
-        page: Math.min(state.page + 1, state.pageCount - 1),
-      };
+      return {...state, page: Math.min(state.page + 1, state.pageCount - 1)};
     case 'previous':
-      return {
-        ...state,
-        page: Math.max(state.page - 1, 0),
-      };
+      return {...state, page: Math.max(state.page - 1, 0)};
     default:
       return state;
   }
@@ -290,9 +281,7 @@ function paginationReducer(
 
 interface DifferentialFlamegraphChangedFunctionsProps {
   flamegraph: DifferentialFlamegraphModel;
-  functions:
-    | DifferentialFlamegraphModel['increasedFrames']
-    | DifferentialFlamegraphModel['newFrames'];
+  functions: FlamegraphFrame[];
   loading: boolean;
   makeFunctionLink: (frame: FlamegraphFrame) => LocationDescriptor;
   subtitle: string;
@@ -310,23 +299,19 @@ function DifferentialFlamegraphChangedFunctions(
 
   const onPreviousPaginationClick = useMemo(() => {
     if (state.page === 0) {
-      return undefined;
+      return;
     }
     return () => dispatch({type: 'previous'});
   }, [state.page]);
 
   const onNextPaginationClick = useMemo(() => {
     if (state.page + 1 === state.pageCount) {
-      return undefined;
+      return;
     }
     return () => dispatch({type: 'next'});
   }, [state.page, state.pageCount]);
   useEffect(() => {
-    dispatch({
-      list: props.functions,
-      pageSize: 5,
-      type: 'initialize',
-    });
+    dispatch({list: props.functions, pageSize: 5, type: 'initialize'});
   }, [props.functions]);
 
   return (
@@ -338,28 +323,30 @@ function DifferentialFlamegraphChangedFunctions(
         onPreviousPageClick={onPreviousPaginationClick}
       />
       {props.loading
-        ? new Array(5).fill(0).map((_, idx) => {
-            return (
-              <DifferentialFlamegraphChangedFunctionContainer key={idx}>
-                <div>
-                  <Placeholder
-                    height="16px"
-                    width="66%"
-                    style={MARGIN_BOTTOM_PLACEHOLDER_STYLES}
-                  />
-                  <Placeholder height="16px" width="48%" />
-                </div>
-                <DifferentialFlamegraphChangedFunctionStats>
-                  <Placeholder
-                    height="16px"
-                    width="32px"
-                    style={RIGHT_ALIGN_PLACEHOLDER_STYLES}
-                  />
-                  <Placeholder height="16px" width="56px" />
-                </DifferentialFlamegraphChangedFunctionStats>
-              </DifferentialFlamegraphChangedFunctionContainer>
-            );
-          })
+        ? Array.from({length: 5})
+            .fill(0)
+            .map((_, idx) => {
+              return (
+                <DifferentialFlamegraphChangedFunctionContainer key={idx}>
+                  <div>
+                    <Placeholder
+                      height="16px"
+                      width="66%"
+                      style={MARGIN_BOTTOM_PLACEHOLDER_STYLES}
+                    />
+                    <Placeholder height="16px" width="48%" />
+                  </div>
+                  <DifferentialFlamegraphChangedFunctionStats>
+                    <Placeholder
+                      height="16px"
+                      width="32px"
+                      style={RIGHT_ALIGN_PLACEHOLDER_STYLES}
+                    />
+                    <Placeholder height="16px" width="56px" />
+                  </DifferentialFlamegraphChangedFunctionStats>
+                </DifferentialFlamegraphChangedFunctionContainer>
+              );
+            })
         : props.functions
             .slice(
               state.page * state.pageSize,
@@ -419,10 +406,10 @@ const DifferentialFlamegraphFunctionsWrapper = styled('div')`
   flex: 1;
   width: 50%;
   &:first-child {
-    padding-right: ${space(0.5)};
+    padding-right: ${p => p.theme.space.xs};
   }
   &:nth-child(2) {
-    padding-left: ${space(0.5)};
+    padding-left: ${p => p.theme.space.xs};
   }
 `;
 
@@ -431,9 +418,9 @@ const DifferentialFlamegraphFunctionColorIndicator = styled('div')`
   height: 10px;
   border-radius: 2px;
   display: inline-block;
-  border: 1px solid ${p => p.theme.border};
-  margin-right: ${space(0.25)};
-  background-color: ${p => p.theme.green300};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  margin-right: ${p => p.theme.space['2xs']};
+  background-color: ${p => p.theme.colors.green400};
 `;
 
 const RIGHT_ALIGN_PLACEHOLDER_STYLES: React.CSSProperties = {
@@ -442,9 +429,7 @@ const RIGHT_ALIGN_PLACEHOLDER_STYLES: React.CSSProperties = {
   justifySelf: 'flex-end',
 };
 
-const MARGIN_BOTTOM_PLACEHOLDER_STYLES: React.CSSProperties = {
-  marginBottom: '4px',
-};
+const MARGIN_BOTTOM_PLACEHOLDER_STYLES: React.CSSProperties = {marginBottom: '4px'};
 
 const DifferentialFlamegraphChangedFunctionStats = styled('div')`
   text-align: right;
@@ -452,8 +437,8 @@ const DifferentialFlamegraphChangedFunctionStats = styled('div')`
 `;
 
 const DifferentialFlamegraphFunctionSecondaryStats = styled('div')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;
 
 const DifferentialFlamegraphChangedFunctionNameLink = styled(Link)`
@@ -470,7 +455,7 @@ const DifferentialFlamegraphChangedFunctionNameLink = styled(Link)`
 `;
 
 const DifferentialFlamegraphChangedFunctionModule = styled('div')`
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
   min-width: 0;
   text-overflow: ellipsis;
   overflow: hidden;
@@ -481,8 +466,8 @@ const DifferentialFlamegraphChangedFunctionContainer = styled('div')`
   display: flex;
   flex-direction: row;
   justify-content: space-between;
-  gap: ${space(1)};
-  padding: ${space(0.5)} 0;
+  gap: ${p => p.theme.space.md};
+  padding: ${p => p.theme.space.xs} 0;
 
   > *:first-child {
     min-width: 0;
@@ -500,8 +485,8 @@ function DifferentialFlamegraphExplanationBar(
     <DifferentialFlamegraphExplanationBarContainer>
       <div>
         {props.negated
-          ? t(`Flamegraph is showing how stack frequency will change.`)
-          : t(`Flamegraph is showing how stack frequency has changed.`)}
+          ? t('Flamegraph is showing how stack frequency will change.')
+          : t('Flamegraph is showing how stack frequency has changed.')}
       </div>
       <DifferentialFlamegraphLegend />
     </DifferentialFlamegraphExplanationBarContainer>
@@ -511,12 +496,12 @@ function DifferentialFlamegraphExplanationBar(
 const DifferentialFlamegraphExplanationBarContainer = styled('div')`
   display: flex;
   justify-content: space-between;
-  border-radius: 0 0 ${p => p.theme.borderRadius} ${p => p.theme.borderRadius};
-  padding: ${space(0.5)} ${space(1)};
-  font-size: ${p => p.theme.fontSizeExtraSmall};
-  color: ${p => p.theme.subText};
-  border-top: 1px solid ${p => p.theme.border};
-  background: ${p => p.theme.backgroundSecondary};
+  border-radius: 0 0 ${p => p.theme.radius.md} ${p => p.theme.radius.md};
+  padding: ${p => p.theme.space.xs} ${p => p.theme.space.md};
+  font-size: ${p => p.theme.font.size.xs};
+  color: ${p => p.theme.tokens.content.secondary};
+  border-top: 1px solid ${p => p.theme.tokens.border.primary};
+  background: ${p => p.theme.tokens.background.secondary};
 `;
 
 function DifferentialFlamegraphLegend() {
@@ -537,30 +522,20 @@ function DifferentialFlamegraphLegend() {
     };
   }, [theme]);
   return (
-    <DifferentialFlamegraphLegendContainer>
+    <Flex justify="between" align="center">
       <div>+</div>
-      <DifferentialFlamegraphLegendBar
+      <Container
+        margin="0 xs"
+        width="60px"
+        height="14px"
         style={{
           background: `linear-gradient(90deg, rgba(${increaseColor}) 0%, rgba(${neutralColor}) 50%, rgba(${decreaseColor}) 100%)`,
         }}
       />
       <div>-</div>
-    </DifferentialFlamegraphLegendContainer>
+    </Flex>
   );
 }
-
-const DifferentialFlamegraphLegendContainer = styled('div')`
-  display: flex;
-  flex-direction: row;
-  justify-content: space-between;
-  align-items: center;
-`;
-
-const DifferentialFlamegraphLegendBar = styled('div')`
-  width: 60px;
-  height: 14px;
-  margin: 0 ${space(0.5)};
-`;
 
 function DifferentialFlamegraphChangedFunctionsTitle(props: {
   onNextPageClick: (() => void) | undefined;
@@ -569,14 +544,14 @@ function DifferentialFlamegraphChangedFunctionsTitle(props: {
   title: string;
 }) {
   return (
-    <DifferentialFlamegraphChangedFunctionsTitleContainer>
+    <Flex justify="between" align="center">
       <DifferentialFlamegraphChangedFunctionsTitleText>
         <div>{props.title}</div>
         <DifferentialFlamegraphChangedFunctionsSubtitleText>
           {props.subtitle}
         </DifferentialFlamegraphChangedFunctionsSubtitleText>
       </DifferentialFlamegraphChangedFunctionsTitleText>
-      <ButtonBar merged>
+      <ButtonBar>
         <DifferentialFlamegraphPaginationButton
           size="xs"
           disabled={!props.onPreviousPageClick}
@@ -592,36 +567,24 @@ function DifferentialFlamegraphChangedFunctionsTitle(props: {
           aria-label={t('Next page')}
         />
       </ButtonBar>
-    </DifferentialFlamegraphChangedFunctionsTitleContainer>
+    </Flex>
   );
 }
 
-const DifferentialFlamegraphChangedFunctionsTitleContainer = styled('div')`
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-`;
-
 const DifferentialFlamegraphChangedFunctionsTitleText = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   flex: 1;
 `;
 
 const DifferentialFlamegraphChangedFunctionsSubtitleText = styled('div')`
-  font-weight: ${p => p.theme.fontWeightNormal};
-  font-size: ${p => p.theme.fontSizeSmall};
-  color: ${p => p.theme.subText};
-`;
-
-const DifferentialFlamegraphFunctionsContainer = styled('div')`
-  display: flex;
-  flex-direction: row;
-  padding: ${space(1)};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
+  font-size: ${p => p.theme.font.size.sm};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const DifferentialFlamegraphPaginationButton = styled(Button)`
-  padding-left: ${space(0.75)};
-  padding-right: ${space(0.75)};
+  padding-left: ${p => p.theme.space.sm};
+  padding-right: ${p => p.theme.space.sm};
 `;
 
 const ErrorMessageContainer = styled('div')`
@@ -631,31 +594,10 @@ const ErrorMessageContainer = styled('div')`
   justify-content: center;
   width: 100%;
   height: 100%;
-  background-color: ${p => p.theme.background};
-  color: ${p => p.theme.subText};
+  background-color: ${p => p.theme.tokens.background.primary};
+  color: ${p => p.theme.tokens.content.secondary};
   text-align: center;
-  padding: ${space(2)} ${space(4)};
-`;
-
-const LoadingIndicatorContainer = styled('div')`
-  position: absolute;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  width: 100%;
-  height: 100%;
-`;
-
-const DifferentialFlamegraphContainer = styled('div')`
-  position: relative;
-  width: 100%;
-  height: 420px;
-`;
-
-const FlamegraphContainer = styled('div')`
-  display: flex;
-  flex-direction: column;
-  gap: ${space(1.5)};
+  padding: ${p => p.theme.space.xl} ${p => p.theme.space['3xl']};
 `;
 
 const StyledPanel = styled(Panel)`

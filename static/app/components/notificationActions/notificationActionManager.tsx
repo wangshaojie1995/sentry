@@ -1,11 +1,11 @@
 import {Fragment, useEffect, useMemo, useState} from 'react';
+import {IconAdd} from '@sentry/icons/add';
 
-import DropdownButton from 'sentry/components/dropdownButton';
-import type {MenuItemProps} from 'sentry/components/dropdownMenu';
-import {DropdownMenu} from 'sentry/components/dropdownMenu';
-import NotificationActionItem from 'sentry/components/notificationActions/notificationActionItem';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconAdd} from 'sentry/icons';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import type {MenuItemProps} from '@sentry/scraps/dropdownMenu';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t} from 'sentry/locale';
 import type {
   AvailableNotificationAction,
@@ -14,6 +14,8 @@ import type {
 import {NotificationActionService} from 'sentry/types/notificationActions';
 import type {Project} from 'sentry/types/project';
 import {capitalize} from 'sentry/utils/string/capitalize';
+
+import {NotificationActionItem} from './notificationActionItem';
 
 type NotificationActionManagerProps = {
   /**
@@ -34,13 +36,9 @@ type NotificationActionManagerProps = {
    * Optional list of roles to display as recipients of Sentry notifications
    */
   recipientRoles?: string[];
-  /**
-   * Updates the notification alert count for this project
-   */
-  updateAlertCount?: (projectId: number, alertCount: number) => void;
 };
 
-function NotificationActionManager({
+export function NotificationActionManager({
   actions,
   availableActions,
   recipientRoles,
@@ -51,6 +49,7 @@ function NotificationActionManager({
     useState<Array<Partial<NotificationAction>>>(actions);
 
   useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-derived-state, react/set-state-in-effect, react/no-deriving-state-in-effects
     setNotificationActions(actions);
   }, [actions]);
 
@@ -69,10 +68,7 @@ function NotificationActionManager({
   };
 
   // Lists the available actions for each service
-  const availableServices: Record<
-    NotificationActionService,
-    AvailableNotificationAction[]
-  > = useMemo(() => {
+  const availableServices = useMemo(() => {
     const availableServicesMap: Record<
       NotificationActionService,
       AvailableNotificationAction[]
@@ -94,10 +90,7 @@ function NotificationActionManager({
 
   // Groups the notification actions together by service
   // Will render the notif actions in the order the keys are listed in
-  const actionsMap: Record<
-    NotificationActionService,
-    Array<{action: NotificationAction; index: number}>
-  > = useMemo(() => {
+  const actionsMap = useMemo(() => {
     const notificationActionsMap: Record<
       NotificationActionService,
       Array<{action: NotificationAction; index: number}>
@@ -121,37 +114,35 @@ function NotificationActionManager({
   }, [notificationActions]);
 
   // Groups the pagerduty integrations with their corresponding allowed services
-  const pagerdutyIntegrations: Record<number, AvailableNotificationAction[]> =
-    useMemo(() => {
-      const integrations: Record<number, AvailableNotificationAction[]> = {};
-      availableServices[NotificationActionService.PAGERDUTY].forEach(service => {
-        const integrationId = service.action.integrationId;
-        if (integrationId) {
-          if (integrationId in integrations) {
-            integrations[integrationId]!.push(service);
-          } else {
-            integrations[integrationId] = [service];
-          }
+  const pagerdutyIntegrations = useMemo(() => {
+    const integrations: Record<number, AvailableNotificationAction[]> = {};
+    availableServices[NotificationActionService.PAGERDUTY].forEach(service => {
+      const integrationId = service.action.integrationId;
+      if (integrationId) {
+        if (integrationId in integrations) {
+          integrations[integrationId]!.push(service);
+        } else {
+          integrations[integrationId] = [service];
         }
-      });
-      return integrations;
-    }, [availableServices]);
+      }
+    });
+    return integrations;
+  }, [availableServices]);
 
-  const opsgenieIntegrations: Record<number, AvailableNotificationAction[]> =
-    useMemo(() => {
-      const integrations: Record<number, AvailableNotificationAction[]> = {};
-      availableServices[NotificationActionService.OPSGENIE].forEach(team => {
-        const integrationId = team.action.integrationId;
-        if (integrationId) {
-          if (integrationId in integrations) {
-            integrations[integrationId]!.push(team);
-          } else {
-            integrations[integrationId] = [team];
-          }
+  const opsgenieIntegrations = useMemo(() => {
+    const integrations: Record<number, AvailableNotificationAction[]> = {};
+    availableServices[NotificationActionService.OPSGENIE].forEach(team => {
+      const integrationId = team.action.integrationId;
+      if (integrationId) {
+        if (integrationId in integrations) {
+          integrations[integrationId]!.push(team);
+        } else {
+          integrations[integrationId] = [team];
         }
-      });
-      return integrations;
-    }, [availableServices]);
+      }
+    });
+    return integrations;
+  }, [availableServices]);
   const renderNotificationActions = () => {
     if (!notificationActions) {
       return [];
@@ -216,9 +207,10 @@ function NotificationActionManager({
       });
     });
     return dropdownMenuItems;
+    // oxlint-disable-next-line react/memo-dependencies
   }, [actionsMap, availableServices, notificationActions]);
 
-  let toolTipText: undefined | string = undefined;
+  let toolTipText: undefined | string;
   if (disabled) {
     toolTipText = t(
       'You do not have permission to add notification actions for this project'
@@ -234,16 +226,16 @@ function NotificationActionManager({
       <DropdownMenu
         items={menuItems}
         trigger={(triggerProps, isOpen) => (
-          <DropdownButton
+          <OverlayTrigger.Button
             {...triggerProps}
             isOpen={isOpen}
             aria-label={t('Add Action')}
             size="xs"
-            icon={<IconAdd isCircled color="gray300" />}
+            icon={<IconAdd />}
             disabled={isAddAlertDisabled}
           >
             {t('Add Action')}
-          </DropdownButton>
+          </OverlayTrigger.Button>
         )}
         isDisabled={isAddAlertDisabled}
         data-test-id="add-action-button"
@@ -258,5 +250,3 @@ function NotificationActionManager({
     </Fragment>
   );
 }
-
-export default NotificationActionManager;

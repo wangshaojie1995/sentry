@@ -7,7 +7,7 @@ from sentry.db.models import (
     BoundedPositiveIntegerField,
     FlexibleForeignKey,
     Model,
-    region_silo_model,
+    cell_silo_model,
 )
 from sentry.locks import locks
 from sentry.models.environment import Environment
@@ -15,7 +15,7 @@ from sentry.types.activity import ActivityType
 from sentry.utils.retries import TimedRetryPolicy
 
 
-@region_silo_model
+@cell_silo_model
 class Deploy(Model):
     __relocation_scope__ = RelocationScope.Excluded
 
@@ -33,11 +33,11 @@ class Deploy(Model):
         db_table = "sentry_deploy"
 
     @staticmethod
-    def get_lock_key(deploy_id):
+    def get_lock_key(deploy_id: int) -> str:
         return "deploy-notify:%s" % deploy_id
 
     @classmethod
-    def notify_if_ready(cls, deploy_id, fetch_complete=False):
+    def notify_if_ready(cls, deploy_id: int, fetch_complete: bool = False) -> None:
         """
         create activity and send deploy notifications
         if they haven't been sent

@@ -1,4 +1,4 @@
-import type {KeyValueDataContentProps} from 'sentry/components/keyValueData';
+import {type KeyValueTableDataRowProps} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
 
 export enum OrderBy {
@@ -7,23 +7,6 @@ export enum OrderBy {
   A_TO_Z = 'a-z',
   Z_TO_A = 'z-a',
 }
-
-export enum SortBy {
-  EVAL_ORDER = 'eval',
-  ALPHABETICAL = 'alphabetical',
-}
-
-export const getSelectionType = (selection: string) => {
-  switch (selection) {
-    case OrderBy.A_TO_Z:
-    case OrderBy.Z_TO_A:
-      return 'alphabetical';
-    case OrderBy.OLDEST:
-    case OrderBy.NEWEST:
-    default:
-      return 'eval';
-  }
-};
 
 const getOrderByLabel = (sort: string) => {
   switch (sort) {
@@ -39,48 +22,11 @@ const getOrderByLabel = (sort: string) => {
   }
 };
 
-const getSortByLabel = (sort: string) => {
-  switch (sort) {
-    case SortBy.ALPHABETICAL:
-      return t('Alphabetical');
-    case SortBy.EVAL_ORDER:
-    default:
-      return t('Evaluation Order');
-  }
-};
-
-export const getDefaultOrderBy = (sortBy: SortBy) => {
-  return sortBy === SortBy.EVAL_ORDER ? OrderBy.NEWEST : OrderBy.A_TO_Z;
-};
-
-export const SORT_BY_OPTIONS = [
-  {
-    label: getSortByLabel(SortBy.EVAL_ORDER),
-    value: SortBy.EVAL_ORDER,
-  },
-  {
-    label: getSortByLabel(SortBy.ALPHABETICAL),
-    value: SortBy.ALPHABETICAL,
-  },
-];
-
 export const ORDER_BY_OPTIONS = [
-  {
-    label: getOrderByLabel(OrderBy.NEWEST),
-    value: OrderBy.NEWEST,
-  },
-  {
-    label: getOrderByLabel(OrderBy.OLDEST),
-    value: OrderBy.OLDEST,
-  },
-  {
-    label: getOrderByLabel(OrderBy.A_TO_Z),
-    value: OrderBy.A_TO_Z,
-  },
-  {
-    label: getOrderByLabel(OrderBy.Z_TO_A),
-    value: OrderBy.Z_TO_A,
-  },
+  {label: getOrderByLabel(OrderBy.NEWEST), value: OrderBy.NEWEST},
+  {label: getOrderByLabel(OrderBy.OLDEST), value: OrderBy.OLDEST},
+  {label: getOrderByLabel(OrderBy.A_TO_Z), value: OrderBy.A_TO_Z},
+  {label: getOrderByLabel(OrderBy.Z_TO_A), value: OrderBy.Z_TO_A},
 ];
 
 export const enum FlagControlOptions {
@@ -88,8 +34,8 @@ export const enum FlagControlOptions {
   SORT = 'sort',
 }
 
-export const handleSortAlphabetical = (flags: KeyValueDataContentProps[]) => {
-  return [...flags].sort((a, b) => {
+const handleSortAlphabetical = (flags: KeyValueTableDataRowProps[]) => {
+  return flags.toSorted((a, b) => {
     return a.item.key.localeCompare(b.item.key);
   });
 };
@@ -98,39 +44,49 @@ export const sortedFlags = ({
   flags,
   sort,
 }: {
-  flags: KeyValueDataContentProps[];
+  flags: KeyValueTableDataRowProps[];
   sort: OrderBy;
-}): KeyValueDataContentProps[] => {
+}): KeyValueTableDataRowProps[] => {
   switch (sort) {
     case OrderBy.A_TO_Z:
       return handleSortAlphabetical(flags);
     case OrderBy.Z_TO_A:
-      return [...handleSortAlphabetical(flags)].reverse();
+      return handleSortAlphabetical(flags).toReversed();
     case OrderBy.OLDEST:
-      return [...flags].reverse();
+      return flags.toReversed();
     default:
       return flags;
   }
 };
 
-export enum ProviderOptions {
+// Supported Feature Flag Providers. Ordered by display order in the feature flag onboarding drawer. We prefer Generic to be last.
+export enum WebhookProviderEnum {
   LAUNCHDARKLY = 'LaunchDarkly',
-  GENERIC = 'Generic',
+  STATSIG = 'Statsig',
   UNLEASH = 'Unleash',
+  GENERIC = 'Generic',
 }
 
-export enum IntegrationOptions {
+// Supported Feature Flag SDKs. Ordered by display order in the feature flag onboarding drawer. We prefer Generic to be last.
+export enum SdkProviderEnum {
   LAUNCHDARKLY = 'LaunchDarkly',
   OPENFEATURE = 'OpenFeature',
-  GENERIC = 'Generic',
+  STATSIG = 'Statsig',
   UNLEASH = 'Unleash',
+  GENERIC = 'Generic',
 }
 
-export const PROVIDER_OPTION_TO_URLS: Record<ProviderOptions, string | undefined> = {
-  [ProviderOptions.LAUNCHDARKLY]:
-    'https://app.launchdarkly.com/settings/integrations/webhooks/new?q=Webhooks',
-  [ProviderOptions.UNLEASH]:
-    'https://docs.sentry.io/organization/integrations/feature-flag/unleash/#set-up-change-tracking',
-  [ProviderOptions.GENERIC]:
+export const PROVIDER_TO_SETUP_WEBHOOK_URL: Record<WebhookProviderEnum, string> = {
+  [WebhookProviderEnum.GENERIC]:
     'https://docs.sentry.io/organization/integrations/feature-flag/generic/#set-up-change-tracking',
+  [WebhookProviderEnum.LAUNCHDARKLY]:
+    'https://app.launchdarkly.com/settings/integrations/webhooks/new?q=Webhooks',
+  [WebhookProviderEnum.STATSIG]: 'https://console.statsig.com/integrations', // Expecting this to redirect to /<proj-id>/integrations
+  [WebhookProviderEnum.UNLEASH]:
+    'https://docs.sentry.io/organization/integrations/feature-flag/unleash/#set-up-change-tracking',
 };
+
+// Issues search backend expects a certain format for feature flag search keys.
+export function makeFeatureFlagSearchKey(flagKey: string) {
+  return `flags[${flagKey}]`;
+}

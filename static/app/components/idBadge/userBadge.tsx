@@ -1,11 +1,12 @@
 import styled from '@emotion/styled';
 
-import {space} from 'sentry/styles/space';
+import {InfoText} from '@sentry/scraps/info';
+import {Container} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+
 import type {AvatarUser} from 'sentry/types/user';
 
-import Link from '../links/link';
-
-import BadgeDisplayName from './badgeDisplayName';
+import {BadgeDisplayName} from './badgeDisplayName';
 import {BaseBadge, type BaseBadgeProps} from './baseBadge';
 
 export interface UserBadgeProps extends BaseBadgeProps {
@@ -16,7 +17,7 @@ export interface UserBadgeProps extends BaseBadgeProps {
   user?: AvatarUser;
 }
 
-function UserBadge({
+export function UserBadge({
   hideEmail = false,
   displayName,
   displayEmail,
@@ -37,6 +38,7 @@ function UserBadge({
         user.ip ||
         user.id));
 
+  const email = displayEmail || user?.email;
   const name = <Name hideEmail={!!hideEmail}>{title}</Name>;
 
   return (
@@ -44,7 +46,22 @@ function UserBadge({
       displayName={
         <BadgeDisplayName>
           {to ? <Link to={to}>{name}</Link> : name}
-          {!hideEmail && <Email>{displayEmail || user?.email}</Email>}
+          {!hideEmail && (
+            <Container paddingTop="2xs" width="100%">
+              {containerProps => (
+                <InfoText
+                  {...containerProps}
+                  as="div"
+                  title={email}
+                  mode="overflowOnly"
+                  size="sm"
+                  variant="muted"
+                >
+                  {email}
+                </InfoText>
+              )}
+            </Container>
+          )}
         </BadgeDisplayName>
       }
       user={user}
@@ -56,14 +73,9 @@ function UserBadge({
 const Name = styled('span')<{hideEmail: boolean}>`
   font-weight: ${p => (p.hideEmail ? 'inherit' : 'bold')};
   line-height: 1.15em;
-  ${p => p.theme.overflowEllipsis};
+  display: block;
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 `;
-
-const Email = styled('div')`
-  font-size: 0.875em;
-  margin-top: ${space(0.25)};
-  color: ${p => p.theme.gray300};
-  ${p => p.theme.overflowEllipsis};
-`;
-
-export default UserBadge;

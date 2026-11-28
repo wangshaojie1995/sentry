@@ -1,4 +1,4 @@
-import {IntegrationProvider} from 'sentry/types/integrations';
+import type {IntegrationProvider} from 'sentry/types/integrations';
 
 export function GitHubIntegrationProviderFixture(
   params: Partial<IntegrationProvider> = {}
@@ -9,11 +9,6 @@ export function GitHubIntegrationProviderFixture(
     name: 'GitHub',
     canAdd: true,
     features: [],
-    setupDialog: {
-      url: '/github-integration-setup-uri/',
-      width: 100,
-      height: 100,
-    },
     canDisable: true,
     metadata: {
       description: '*markdown* formatted _description_',
@@ -28,14 +23,7 @@ export function GitHubIntegrationProviderFixture(
       noun: 'Installation',
       issue_url: 'http://example.com/integration_issue_url',
       source_url: 'http://example.com/integration_source_url',
-      aspects: {
-        alerts: [
-          {
-            type: 'warning',
-            text: 'This is a an alert example',
-          },
-        ],
-      },
+      aspects: {alerts: [{variant: 'warning', text: 'This is a an alert example'}]},
     },
     ...params,
   };

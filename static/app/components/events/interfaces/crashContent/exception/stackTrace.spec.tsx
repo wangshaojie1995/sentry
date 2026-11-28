@@ -3,8 +3,9 @@ import {EventFixture} from 'sentry-fixture/event';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import ExceptionStacktraceContent from 'sentry/components/events/interfaces/crashContent/exception/stackTrace';
 import {StackType, StackView} from 'sentry/types/stacktrace';
+
+import {StackTrace as ExceptionStacktraceContent} from './stackTrace';
 
 const frames = [
   {
@@ -46,12 +47,7 @@ const frames = [
 ];
 
 const stacktrace: React.ComponentProps<typeof ExceptionStacktraceContent>['stacktrace'] =
-  {
-    framesOmitted: null,
-    hasSystemFrames: false,
-    registers: {},
-    frames,
-  };
+  {framesOmitted: null, hasSystemFrames: false, registers: {}, frames};
 
 const props: React.ComponentProps<typeof ExceptionStacktraceContent> = {
   platform: 'node',
@@ -89,12 +85,23 @@ const props: React.ComponentProps<typeof ExceptionStacktraceContent> = {
   meta: undefined,
 };
 
-describe('ExceptionStacktraceContent', function () {
-  it('default behaviour', function () {
-    render(<ExceptionStacktraceContent {...props} />);
+describe('ExceptionStacktraceContent', () => {
+  beforeEach(() => {
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/sentry-app-components/',
+      body: [],
+    });
   });
 
-  it('should return an emptyRender', function () {
+  it('default behaviour', () => {
+    render(<ExceptionStacktraceContent {...props} />);
+
+    expect(
+      screen.getByText(textWithMarkupMatcher('foo/baz.c at line 1'))
+    ).toBeInTheDocument();
+  });
+
+  it('should return an emptyRender', () => {
     const {container} = render(
       <ExceptionStacktraceContent {...props} stacktrace={null} />
     );
@@ -102,7 +109,7 @@ describe('ExceptionStacktraceContent', function () {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('shows stack trace', function () {
+  it('shows an empty message when there are no app frames', () => {
     render(
       <ExceptionStacktraceContent
         {...props}
@@ -117,7 +124,7 @@ describe('ExceptionStacktraceContent', function () {
     ).toBeInTheDocument();
   });
 
-  it('does not show stack trace', function () {
+  it('shows stack trace', () => {
     render(
       <ExceptionStacktraceContent
         {...props}
@@ -129,7 +136,7 @@ describe('ExceptionStacktraceContent', function () {
     ).toBeInTheDocument();
   });
 
-  it('should render system frames if "stackView: app" and there are no inApp frames and is a chained exceptions', function () {
+  it('should render system frames if "stackView: app" and there are no inApp frames and is a chained exceptions', () => {
     render(
       <ExceptionStacktraceContent {...props} stackView={StackView.APP} chainedException />
     );

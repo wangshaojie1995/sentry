@@ -19,7 +19,7 @@ class PostgresIndexerV2Test(TestCase):
     def tearDown(self) -> None:
         cache.clear()
 
-    def test_get_db_records(self):
+    def test_get_db_records(self) -> None:
         """
         Make sure that calling `_get_db_records` doesn't populate the cache
         """
@@ -33,3 +33,11 @@ class PostgresIndexerV2Test(TestCase):
         )
 
         assert indexer_cache.get("br", key) is None
+
+    def test_resolve_unsupported_use_case_returns_none(self) -> None:
+        assert (
+            PGStringIndexerV2().resolve(
+                UseCaseID.TRANSACTIONS, self.org2.id, "c:custom/checkout.failed@none"
+            )
+            is None
+        )

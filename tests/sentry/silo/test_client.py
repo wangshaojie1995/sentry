@@ -1,4 +1,5 @@
 import ipaddress
+import socket
 from hashlib import sha256
 from unittest import mock
 from unittest.mock import MagicMock, patch
@@ -13,58 +14,58 @@ from sentry.silo.base import SiloMode
 from sentry.silo.client import (
     CACHE_TIMEOUT,
     REQUEST_ATTEMPTS_LIMIT,
-    RegionSiloClient,
+    CellSiloClient,
     SiloClientError,
-    get_region_ip_addresses,
-    validate_region_ip_address,
+    get_cell_ip_addresses,
+    validate_cell_ip_address,
 )
 from sentry.silo.util import PROXY_DIRECT_LOCATION_HEADER, PROXY_SIGNATURE_HEADER
 from sentry.testutils.cases import TestCase
-from sentry.testutils.hybrid_cloud import override_allowed_region_silo_ip_addresses
-from sentry.testutils.region import override_regions
-from sentry.types.region import Region, RegionCategory, RegionResolutionError
+from sentry.testutils.cell import override_cells
+from sentry.testutils.hybrid_cloud import override_allowed_cell_silo_ip_addresses
+from sentry.types.cell import Cell, CellResolutionError
 from sentry.utils import json
 
 
 class SiloClientTest(TestCase):
     dummy_address = "http://eu.testserver"
-    region = Region("eu", 1, dummy_address, RegionCategory.MULTI_TENANT)
-    region_config = (region,)
+    cell = Cell("eu", 1, dummy_address)
+    cell_config = (cell,)
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.factory = RequestFactory()
 
     @override_settings(SILO_MODE=SiloMode.MONOLITH)
-    def test_init_clients_from_monolith(self):
+    def test_init_clients_from_monolith(self) -> None:
         with raises(SiloClientError):
-            RegionSiloClient(self.region)
+            CellSiloClient(self.cell)
 
     @override_settings(SILO_MODE=SiloMode.CONTROL)
-    def test_init_clients_from_control(self):
-        with override_regions(self.region_config):
+    def test_init_clients_from_control(self) -> None:
+        with override_cells(self.cell_config):
             with raises(SiloClientError):
-                RegionSiloClient("atlantis")  # type: ignore[arg-type]
+                CellSiloClient("atlantis")  # type: ignore[arg-type]
 
-            with raises(RegionResolutionError):
-                region = Region("atlantis", 1, self.dummy_address, RegionCategory.MULTI_TENANT)
-                RegionSiloClient(region)
+            with raises(CellResolutionError):
+                cell = Cell("atlantis", 1, self.dummy_address)
+                CellSiloClient(cell)
 
-            client = RegionSiloClient(self.region)
+            client = CellSiloClient(self.cell)
             assert client.base_url is not None
-            assert self.region.address in client.base_url
+            assert self.cell.address in client.base_url
 
-    @override_settings(SILO_MODE=SiloMode.REGION)
+    @override_settings(SILO_MODE=SiloMode.CELL)
     @override_settings(SENTRY_CONTROL_ADDRESS=dummy_address)
-    def test_init_clients_from_region(self):
+    def test_init_clients_from_region(self) -> None:
         with raises(SiloClientError):
-            RegionSiloClient(self.region)
+            CellSiloClient(self.cell)
 
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
     @mock.patch("sentry.silo.client.cache")
-    def test_client_request_success(self, mock_cache):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_request_success(self, mock_cache: MagicMock) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = "/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.GET,
@@ -86,9 +87,9 @@ class SiloClientTest(TestCase):
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
     @mock.patch("sentry.silo.client.cache")
-    def test_client_request_success_with_retry(self, mock_cache):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_request_success_with_retry(self, mock_cache: MagicMock) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = "/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.GET,
@@ -111,9 +112,9 @@ class SiloClientTest(TestCase):
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
     @mock.patch("sentry.silo.client.cache")
-    def test_client_request_retry_limit_reached(self, mock_cache):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_request_retry_limit_reached(self, mock_cache: MagicMock) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = "/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.POST,
@@ -123,7 +124,7 @@ class SiloClientTest(TestCase):
             )
 
             prefix_hash = "123"
-            hash = sha256(f"{prefix_hash}{self.region.name}POST{path}".encode()).hexdigest()
+            hash = sha256(f"{prefix_hash}{self.cell.name}POST{path}".encode()).hexdigest()
             cache_key = f"region_silo_client:request_attempts:{hash}"
             num_of_request_attempts = 0
 
@@ -172,9 +173,9 @@ class SiloClientTest(TestCase):
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
     @mock.patch("sentry.silo.client.cache")
-    def test_client_request_retry_within_limit(self, mock_cache):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_request_retry_within_limit(self, mock_cache: MagicMock) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = "/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.POST,
@@ -184,7 +185,7 @@ class SiloClientTest(TestCase):
             )
 
             prefix_hash = "123"
-            hash = sha256(f"{prefix_hash}{self.region.name}POST{path}".encode()).hexdigest()
+            hash = sha256(f"{prefix_hash}{self.cell.name}POST{path}".encode()).hexdigest()
             cache_key = f"region_silo_client:request_attempts:{hash}"
             num_of_request_attempts = 0
 
@@ -195,7 +196,7 @@ class SiloClientTest(TestCase):
                 if num_of_request_attempts == (REQUEST_ATTEMPTS_LIMIT - 1):
                     responses.replace(
                         responses.POST,
-                        f"{self.region.address}{path}",
+                        f"{self.cell.address}{path}",
                         status=200,
                         json={"ok": True},
                     )
@@ -233,9 +234,9 @@ class SiloClientTest(TestCase):
 
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
-    def test_client_request_on_3xx(self):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_request_on_3xx(self) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = "/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.POST,
@@ -252,9 +253,9 @@ class SiloClientTest(TestCase):
 
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
-    def test_client_request_on_4xx(self):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_request_on_4xx(self) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = "/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.POST,
@@ -268,9 +269,9 @@ class SiloClientTest(TestCase):
 
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
-    def test_client_request_on_5xx(self):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_request_on_5xx(self) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = "/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.POST,
@@ -284,9 +285,9 @@ class SiloClientTest(TestCase):
 
     @responses.activate
     @override_settings(SILO_MODE=SiloMode.CONTROL)
-    def test_client_proxy_request(self):
-        with override_regions(self.region_config):
-            client = RegionSiloClient(self.region)
+    def test_client_proxy_request(self) -> None:
+        with override_cells(self.cell_config):
+            client = CellSiloClient(self.cell)
             path = f"{self.dummy_address}/api/0/imaginary-public-endpoint/"
             responses.add(
                 responses.GET,
@@ -306,18 +307,18 @@ class SiloClientTest(TestCase):
             assert response[PROXY_DIRECT_LOCATION_HEADER] == path
 
     @override_settings(SILO_MODE=SiloMode.CONTROL)
-    def test_invalid_region_silo_ip_address(self):
-        region = Region("eu", 1, "http://172.31.255.31:9000", RegionCategory.MULTI_TENANT)
+    def test_invalid_cell_silo_ip_address(self) -> None:
+        cell = Cell("eu", 1, "http://172.31.255.31:9000")
 
-        # Disallow any region silo ip address by default.
+        # Disallow any cell silo ip address by default.
         with (
-            override_regions((region,)),
+            override_cells((cell,)),
             patch("sentry_sdk.capture_exception") as mock_capture_exception,
             raises(ApiHostError),
         ):
             assert mock_capture_exception.call_count == 0
 
-            client = RegionSiloClient(region)
+            client = CellSiloClient(cell)
             client.base_url = "http://172.31.255.255:9000"
             request = self.factory.get(
                 "/api/0/imaginary-public-endpoint/", HTTP_HOST="https://control.sentry.io"
@@ -326,18 +327,18 @@ class SiloClientTest(TestCase):
 
         assert mock_capture_exception.call_count == 1
         err = mock_capture_exception.call_args.args[0]
-        assert isinstance(err, RegionResolutionError)
-        assert err.args == ("Disallowed Region Silo IP address: 172.31.255.255",)
+        assert isinstance(err, CellResolutionError)
+        assert err.args == ("Disallowed Cell Silo IP address: 172.31.255.255",)
 
         with (
-            override_regions((region,)),
+            override_cells((cell,)),
             patch("sentry_sdk.capture_exception") as mock_capture_exception,
-            override_allowed_region_silo_ip_addresses("172.31.255.255"),
+            override_allowed_cell_silo_ip_addresses("172.31.255.255"),
             raises(ApiHostError),
         ):
             assert mock_capture_exception.call_count == 0
 
-            client = RegionSiloClient(region)
+            client = CellSiloClient(cell)
             request = self.factory.get(
                 "/api/0/imaginary-public-endpoint/", HTTP_HOST="https://control.sentry.io"
             )
@@ -345,93 +346,167 @@ class SiloClientTest(TestCase):
 
         assert mock_capture_exception.call_count == 1
         err = mock_capture_exception.call_args.args[0]
-        assert isinstance(err, RegionResolutionError)
-        assert err.args == ("Disallowed Region Silo IP address: 172.31.255.31",)
+        assert isinstance(err, CellResolutionError)
+        assert err.args == ("Disallowed Cell Silo IP address: 172.31.255.31",)
 
     @override_settings(SILO_MODE=SiloMode.CONTROL)
-    @override_allowed_region_silo_ip_addresses("172.31.255.255")
-    def test_client_restricted_ip_address(self):
-        internal_region_address = "http://172.31.255.255:9000"
-        region = Region("eu", 1, internal_region_address, RegionCategory.MULTI_TENANT)
-        region_config = (region,)
+    @responses.activate
+    def test_cell_gateway_address_is_allowed(self) -> None:
+        cell = Cell(
+            name="us",
+            snowflake_id=1,
+            address="http://10.2.0.88:9000",
+            api_gateway_address="http://10.2.0.66:9000",
+        )
+
+        responses.add(
+            responses.GET,
+            "http://10.2.0.66:9000/api/0/imaginary-public-endpoint/",
+            json={"ok": "66"},
+            headers={"X-Some-Header": "Some-Value", PROXY_SIGNATURE_HEADER: "123"},
+        )
+
+        # We're not mocking allowed_cell_silo_ip_addresses, so the cell attributes
+        # above are used.
+        with (
+            override_cells((cell,)),
+            patch("sentry_sdk.capture_exception") as mock_capture_exception,
+        ):
+            assert mock_capture_exception.call_count == 0
+
+            client = CellSiloClient(cell)
+            assert client.base_url == "http://10.2.0.66:9000"
+            request = self.factory.get(
+                "/api/0/imaginary-public-endpoint/", HTTP_HOST="http://control.sentry.io"
+            )
+            res = client.proxy_request(request)
+            assert res.content == b'{"ok": "66"}'
+
+            assert mock_capture_exception.call_count == 0
+
+    @override_settings(SILO_MODE=SiloMode.CONTROL)
+    @override_allowed_cell_silo_ip_addresses("172.31.255.255")
+    def test_client_restricted_ip_address(self) -> None:
+        internal_cell_address = "http://172.31.255.255:9000"
+        cell = Cell("eu", 1, internal_cell_address)
+        cell_config = (cell,)
 
         with (
-            override_regions(region_config),
-            patch(
-                "sentry.silo.client.validate_region_ip_address"
-            ) as mock_validate_region_ip_address,
+            override_cells(cell_config),
+            patch("sentry.silo.client.validate_cell_ip_address") as mock_validate_cell_ip_address,
         ):
-            client = RegionSiloClient(region)
-            path = f"{internal_region_address}/api/0/imaginary-public-endpoint/"
+            client = CellSiloClient(cell)
+            path = f"{internal_cell_address}/api/0/imaginary-public-endpoint/"
             request = self.factory.get(path, HTTP_HOST="https://control.sentry.io")
 
             class BailOut(Exception):
                 pass
 
-            def test_validate_region_ip_address(ip):
+            def test_validate_cell_ip_address(ip: str) -> None:
                 assert ip == "172.31.255.255"
                 # We can't use responses library for this unit test as it hooks Session.send. So we assert that the
-                # validate_region_ip_address function is properly called for the proxy request code path.
+                # validate_cell_ip_address function is properly called for the proxy request code path.
                 raise BailOut()
 
-            mock_validate_region_ip_address.side_effect = test_validate_region_ip_address
+            mock_validate_cell_ip_address.side_effect = test_validate_cell_ip_address
 
-            assert mock_validate_region_ip_address.call_count == 0
+            assert mock_validate_cell_ip_address.call_count == 0
             with raises(BailOut):
                 client.proxy_request(request)
-            assert mock_validate_region_ip_address.call_count == 1
+            assert mock_validate_cell_ip_address.call_count == 1
 
 
-def test_validate_region_ip_address():
+def test_validate_cell_ip_address() -> None:
     with (
         patch("sentry_sdk.capture_exception") as mock_capture_exception,
-        override_allowed_region_silo_ip_addresses(),
+        override_allowed_cell_silo_ip_addresses(),
     ):
-        assert validate_region_ip_address("172.31.255.255") is False
+        assert validate_cell_ip_address("172.31.255.255") is False
         assert mock_capture_exception.call_count == 1
         err = mock_capture_exception.call_args.args[0]
-        assert isinstance(err, RegionResolutionError)
-        assert err.args == ("allowed_region_ip_addresses is empty for: 172.31.255.255",)
+        assert isinstance(err, CellResolutionError)
+        assert err.args == ("allowed_cell_ip_addresses is empty for: 172.31.255.255",)
 
     with (
         patch("sentry_sdk.capture_exception") as mock_capture_exception,
-        override_allowed_region_silo_ip_addresses("192.88.99.0"),
+        override_allowed_cell_silo_ip_addresses("192.88.99.0"),
     ):
-        assert validate_region_ip_address("172.31.255.255") is False
+        assert validate_cell_ip_address("172.31.255.255") is False
         assert mock_capture_exception.call_count == 1
         err = mock_capture_exception.call_args.args[0]
-        assert isinstance(err, RegionResolutionError)
-        assert err.args == ("Disallowed Region Silo IP address: 172.31.255.255",)
+        assert isinstance(err, CellResolutionError)
+        assert err.args == ("Disallowed Cell Silo IP address: 172.31.255.255",)
 
     with (
         patch("sentry_sdk.capture_exception") as mock_capture_exception,
-        override_allowed_region_silo_ip_addresses("192.88.99.0", "172.31.255.255"),
+        override_allowed_cell_silo_ip_addresses("192.88.99.0", "172.31.255.255"),
     ):
-        assert validate_region_ip_address("172.31.255.255") is True
+        assert validate_cell_ip_address("172.31.255.255") is True
         assert mock_capture_exception.call_count == 0
 
 
-def test_get_region_ip_addresses():
-    internal_region_address = "http://i.am.an.internal.hostname:9000"
-    region = Region("eu", 1, internal_region_address, RegionCategory.MULTI_TENANT)
-    region_config = (region,)
+def test_get_cell_ip_addresses() -> None:
+    internal_cell_address = "http://i.am.an.internal.hostname:9000"
+    cell = Cell("eu", 1, internal_cell_address)
+    cell_config = (cell,)
 
     with (
-        override_regions(region_config),
+        override_cells(cell_config),
         patch("socket.gethostbyname") as mock_gethostbyname,
         patch("sentry_sdk.capture_exception") as mock_capture_exception,
     ):
         mock_gethostbyname.return_value = "172.31.255.255"
-        assert get_region_ip_addresses() == frozenset([ipaddress.ip_address("172.31.255.255")])
+        assert get_cell_ip_addresses() == frozenset([ipaddress.ip_address("172.31.255.255")])
         assert mock_capture_exception.call_count == 0
 
     with (
-        override_regions(region_config),
+        override_cells(cell_config),
         patch("socket.gethostbyname") as mock_gethostbyname,
         patch("urllib3.util.parse_url") as mock_parse_url,
         patch("sentry_sdk.capture_exception") as mock_capture_exception,
     ):
         mock_parse_url.return_value = MagicMock(host=None)
-        assert get_region_ip_addresses() == frozenset([])
+        assert get_cell_ip_addresses() == frozenset([])
         assert mock_gethostbyname.call_count == 0
         assert mock_capture_exception.call_count == 1
+
+
+@mock.patch("sentry.utils.metrics.incr")
+def test_get_cell_ip_addresses_when_single_host_invalid(mock_incr: MagicMock) -> None:
+    us1_cell_address = "http://i.am.us1.internal.hostname:9000"
+    us1_cell = Cell("us1", 1, us1_cell_address)
+
+    us2_cell_address = "http://i.am.us2.internal.hostname:9000"
+    us2_cell = Cell("us2", 1, us2_cell_address)
+
+    dead_cell_address = "http://i.am.dead.internal.hostname:9000"
+    dead_cell = Cell("dead", 1, dead_cell_address)
+
+    cell_config = (us1_cell, us2_cell, dead_cell)
+
+    def mock_gethostbyname_for_cells(hostname: str) -> str:
+        if hostname == us1_cell_address.split("//")[1].split(":")[0]:
+            return "172.31.10.1"
+        elif hostname == us2_cell_address.split("//")[1].split(":")[0]:
+            return "172.31.20.1"
+        elif hostname == dead_cell_address.split("//")[1].split(":")[0]:
+            raise socket.gaierror("no_such_host")
+        else:
+            raise Exception(f"Unexpected hostname: {hostname}")
+
+    with (
+        override_cells(cell_config),
+        patch("socket.gethostbyname") as mock_gethostbyname,
+        patch("sentry_sdk.capture_exception") as mock_capture_exception,
+    ):
+        mock_gethostbyname.side_effect = mock_gethostbyname_for_cells
+        result = get_cell_ip_addresses()
+        expected = frozenset(
+            [ipaddress.ip_address("172.31.10.1"), ipaddress.ip_address("172.31.20.1")]
+        )
+        assert result == expected
+        assert mock_capture_exception.call_count == 1
+
+        # Ensure we log a single metric when IP resolution fails
+        assert mock_incr.call_count == 1
+        assert mock_incr.call_args.args[0] == "hybrid_cloud.silo_client.ip_address_resolution_error"

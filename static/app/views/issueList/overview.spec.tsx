@@ -1,38 +1,34 @@
 import merge from 'lodash/merge';
 import {GroupFixture} from 'sentry-fixture/group';
+import {GroupSearchViewFixture} from 'sentry-fixture/groupSearchView';
 import {GroupStatsFixture} from 'sentry-fixture/groupStats';
 import {MemberFixture} from 'sentry-fixture/member';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
-import {SearchFixture} from 'sentry-fixture/search';
 import {TagsFixture} from 'sentry-fixture/tags';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {
   act,
   render,
   screen,
   userEvent,
   waitFor,
-  waitForElementToBeRemoved,
+  within,
 } from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import StreamGroup from 'sentry/components/stream/group';
-import {DEFAULT_QUERY} from 'sentry/constants';
-import PageFiltersStore from 'sentry/stores/pageFiltersStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import TagStore from 'sentry/stores/tagStore';
-import {SavedSearchVisibility} from 'sentry/types/group';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import localStorageWrapper from 'sentry/utils/localStorage';
-import * as parseLinkHeader from 'sentry/utils/parseLinkHeader';
-import IssueListOverview from 'sentry/views/issueList/overview';
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
+import {TagStore} from 'sentry/stores/tagStore';
+import {localStorageWrapper} from 'sentry/utils/localStorage';
+import * as parseLinkHeaderModule from 'sentry/utils/parseLinkHeader';
 
-// Mock <IssueListActions>
-jest.mock('sentry/views/issueList/actions', () => jest.fn(() => null));
-jest.mock('sentry/components/stream/group', () => jest.fn(() => null));
+import IssueListOverview from './overview';
+import {
+  DEFAULT_QUERY,
+  getStoredIssueSort,
+  IssueSortOptions,
+  setStoredIssueSort,
+} from './utils';
 
 const DEFAULT_LINKS_HEADER =
   '<http://127.0.0.1:8000/api/0/organizations/org-slug/issues/?cursor=1443575731:0:1>; rel="previous"; results="false"; cursor="1443575731:0:1", ' +
@@ -45,34 +41,15 @@ const project = ProjectFixture({
   firstEvent: new Date().toISOString(),
 });
 
-const {organization, projects, router} = initializeOrg({
-  organization: {
-    id: '1337',
-    slug: 'org-slug',
-    features: ['global-views'],
-    access: [],
-  },
-  router: {
-    location: {query: {query: DEFAULT_QUERY}},
-    params: {},
-  },
-  projects: [project],
-});
-
-const routerProps = {
-  params: router.params,
-  location: router.location,
-} as RouteComponentProps<{}, {searchId?: string}>;
+const organization = OrganizationFixture({id: '1337', slug: 'org-slug', access: []});
 
 const initialRouterConfig = {
   routes: [
     '/organizations/:orgId/issues/',
     '/organizations/:orgId/issues/searches/:searchId/',
+    '/organizations/:orgId/issues/views/:viewId/',
   ],
-  location: {
-    pathname: '/organizations/org-slug/issues/',
-    query: {},
-  },
+  location: {pathname: '/organizations/org-slug/issues/', query: {}},
 };
 
 function getSearchInput() {
@@ -83,41 +60,24 @@ function getSearchInput() {
   return input!;
 }
 
-describe('IssueList', function () {
+describe('IssueList', () => {
   const tags = TagsFixture();
   const group = GroupFixture({project});
   const groupStats = GroupStatsFixture();
-  const savedSearch = SearchFixture({
-    id: '789',
-    query: 'is:unresolved TypeError',
-    sort: 'date',
-    name: 'Unresolved TypeErrors',
-  });
-
   let fetchMembersRequest: jest.Mock;
-  const parseLinkHeaderSpy = jest.spyOn(parseLinkHeader, 'default');
+  const parseLinkHeaderSpy = jest.spyOn(parseLinkHeaderModule, 'parseLinkHeader');
 
-  beforeEach(function () {
-    // The tests fail because we have a "component update was not wrapped in act" error.
-    // It should be safe to ignore this error, but we should remove the mock once we move to react testing library
-
-    jest.spyOn(console, 'error').mockImplementation(jest.fn());
+  beforeEach(() => {
     Object.defineProperty(Element.prototype, 'clientWidth', {value: 1000});
 
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/issues/',
       body: [group],
-      headers: {
-        Link: DEFAULT_LINKS_HEADER,
-      },
+      headers: {Link: DEFAULT_LINKS_HEADER},
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/issues-stats/',
       body: [groupStats],
-    });
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/searches/',
-      body: [savedSearch],
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/recent-searches/',
@@ -134,18 +94,6 @@ describe('IssueList', function () {
       body: [{}],
     });
     MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/processingissues/',
-      method: 'GET',
-      body: [
-        {
-          project: 'test-project',
-          numIssues: 1,
-          hasIssues: true,
-          lastSeen: '2019-01-16T15:39:11.081Z',
-        },
-      ],
-    });
-    MockApiClient.addMockResponse({
       url: '/organizations/org-slug/tags/',
       method: 'GET',
       body: tags,
@@ -156,6 +104,11 @@ describe('IssueList', function () {
       body: [MemberFixture({projects: [project.slug]})],
     });
     MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/members/',
+      method: 'GET',
+      body: [MemberFixture()],
+    });
+    MockApiClient.addMockResponse({
       url: '/organizations/org-slug/sent-first-event/',
       body: {sentFirstEvent: true},
     });
@@ -164,71 +117,55 @@ describe('IssueList', function () {
       body: [project],
     });
 
-    PageFiltersStore.onInitializeUrlState(
-      {
-        projects: [parseInt(projects[0]!.id, 10)],
-        environments: [],
-        datetime: {period: '14d', start: null, end: null, utc: null},
-      },
-      new Set()
-    );
+    PageFiltersStore.onInitializeUrlState({
+      projects: [parseInt(project.id, 10)],
+      environments: [],
+      datetime: {period: '14d', start: null, end: null, utc: null},
+    });
 
-    TagStore.init?.();
+    TagStore.reset();
   });
 
-  afterEach(function () {
+  afterEach(() => {
     jest.clearAllMocks();
     MockApiClient.clearMockResponses();
     localStorageWrapper.clear();
   });
 
-  describe('withStores and feature flags', function () {
+  describe('withStores and feature flags', () => {
     let issuesRequest: jest.Mock;
 
-    beforeEach(function () {
-      jest.mocked(StreamGroup).mockClear();
-
+    beforeEach(() => {
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/recent-searches/',
         method: 'GET',
         body: [],
       });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [savedSearch],
-      });
       issuesRequest = MockApiClient.addMockResponse({
         url: '/organizations/org-slug/issues/',
         body: [group],
-        headers: {
-          Link: DEFAULT_LINKS_HEADER,
-        },
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
     });
 
-    it('loads group rows with default query (no pinned queries, async and no query in URL)', async function () {
-      render(<IssueListOverview {...routerProps} />, {
+    it('loads group uses the provided initial query when no query is in the URL', async () => {
+      render(<IssueListOverview initialQuery="is:unresolved" />, {
         organization,
-        disableRouterMocks: true,
+
         initialRouterConfig: {
-          location: {
-            pathname: '/organizations/org-slug/issues/',
-            query: {},
-          },
+          location: {pathname: '/organizations/org-slug/issues/', query: {}},
         },
       });
 
-      await screen.findByRole('grid', {name: 'Create a search query'});
-      expect(screen.getByRole('row', {name: 'is:unresolved'})).toBeInTheDocument();
-      expect(screen.getByRole('button', {name: /custom search/i})).toBeInTheDocument();
+      // Should display the initial query in the UI
+      expect(await screen.findByRole('row', {name: 'is:unresolved'})).toBeInTheDocument();
 
-      // primary /issues/ request
+      // Should make a request with the initial query
       await waitFor(() => {
         expect(issuesRequest).toHaveBeenCalledWith(
           expect.anything(),
           expect.objectContaining({
-            // Should not be called with a "query" param, endpoint will find the default query itself
-            data: expect.not.stringContaining('query'),
+            data: expect.stringContaining('query=is%3Aunresolved'),
           })
         );
       });
@@ -236,113 +173,22 @@ describe('IssueList', function () {
       expect(issuesRequest).toHaveBeenCalledTimes(1);
     });
 
-    it('loads with query in URL and pinned queries', async function () {
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [
-          savedSearch,
-          SearchFixture({
-            id: '123',
-            name: 'My Pinned Search',
-            isPinned: true,
-            query: 'is:resolved',
-          }),
-        ],
-      });
+    it('renders a header for each cell of an issue row', async () => {
+      render(<IssueListOverview />, {organization, initialRouterConfig});
 
-      render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
-        initialRouterConfig: {
-          ...initialRouterConfig,
-          location: {
-            ...initialRouterConfig.location,
-            query: {query: 'level:foo'},
-          },
-        },
-      });
+      const row = await screen.findByTestId('group');
 
-      await waitFor(() => {
-        // Main /issues/ request
-        expect(issuesRequest).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.objectContaining({
-            // Should be called with default query
-            data: expect.stringContaining('level%3Afoo'),
-          })
-        );
-      });
-
-      expect(screen.getByRole('row', {name: 'level:foo'})).toBeInTheDocument();
-
-      // Tab shows "custom search"
-      expect(screen.getByRole('button', {name: 'Custom Search'})).toBeInTheDocument();
+      expect(screen.getAllByRole('columnheader')).toHaveLength(
+        within(row).getAllByRole('cell').length
+      );
     });
 
-    it('loads with a saved query', async function () {
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [
-          SearchFixture({
-            id: '123',
-            name: 'Assigned to Me',
-            isPinned: false,
-            isGlobal: true,
-            query: 'assigned:me',
-            sort: 'trends',
-            type: 0,
-          }),
-        ],
-      });
-
-      render(<IssueListOverview {...routerProps} />, {
+    it('loads with a query in URL', async () => {
+      render(<IssueListOverview />, {
         organization,
-        disableRouterMocks: true,
-        initialRouterConfig: {
-          ...initialRouterConfig,
-          location: {
-            pathname: '/organizations/org-slug/issues/searches/123/',
-          },
-        },
-      });
 
-      await waitFor(() => {
-        expect(issuesRequest).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.objectContaining({
-            data: expect.stringContaining('searchId=123'),
-          })
-        );
-      });
-
-      expect(screen.getByRole('row', {name: 'assigned:me'})).toBeInTheDocument();
-
-      // Organization saved search selector should have default saved search selected
-      expect(screen.getByRole('button', {name: 'Assigned to Me'})).toBeInTheDocument();
-    });
-
-    it('loads with a query in URL', async function () {
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [
-          SearchFixture({
-            id: '123',
-            name: 'Assigned to Me',
-            isPinned: false,
-            isGlobal: true,
-            query: 'assigned:me',
-            type: 0,
-          }),
-        ],
-      });
-
-      render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
         initialRouterConfig: merge({}, initialRouterConfig, {
-          location: {
-            query: {query: 'level:error'},
-          },
+          location: {query: {query: 'level:error'}},
         }),
       });
 
@@ -357,449 +203,85 @@ describe('IssueList', function () {
       });
 
       expect(screen.getByRole('row', {name: 'level:error'})).toBeInTheDocument();
-
-      // Organization saved search selector should have default saved search selected
-      expect(screen.getByRole('button', {name: 'Custom Search'})).toBeInTheDocument();
     });
 
-    it('loads with an empty query in URL', async function () {
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [
-          SearchFixture({
-            id: '123',
-            name: 'My Pinned Search',
-            isPinned: true,
-            isGlobal: false,
-            query: 'is:resolved',
-          }),
-        ],
-      });
-
-      render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
-        initialRouterConfig: {
-          ...initialRouterConfig,
-          location: {
-            ...initialRouterConfig.location,
-            query: {},
-          },
-        },
+    it('requests derived data when the issue inbox flag is enabled', async () => {
+      render(<IssueListOverview />, {
+        organization: OrganizationFixture({features: ['issue-inbox']}),
+        initialRouterConfig,
       });
 
       await waitFor(() => {
         expect(issuesRequest).toHaveBeenCalledWith(
           expect.anything(),
+          expect.objectContaining({data: expect.stringContaining('expand=derivedData')})
+        );
+      });
+    });
+
+    it('does not request derived data when the issue inbox flag is disabled', async () => {
+      render(<IssueListOverview />, {organization, initialRouterConfig});
+
+      await waitFor(() => {
+        expect(issuesRequest).toHaveBeenCalledWith(
+          expect.anything(),
           expect.objectContaining({
-            // Should be called with empty query
-            data: expect.stringContaining(''),
+            data: expect.not.stringContaining('expand=derivedData'),
           })
         );
       });
-
-      expect(screen.getByRole('row', {name: 'is:resolved'})).toBeInTheDocument();
-
-      // Organization saved search selector should have default saved search selected
-      expect(screen.getByRole('button', {name: 'My Default Search'})).toBeInTheDocument();
     });
 
-    it('caches the search results', async function () {
+    it('caches the search results', async () => {
       issuesRequest = MockApiClient.addMockResponse({
         url: '/organizations/org-slug/issues/',
-        body: [...new Array(25)].map((_, i) => ({id: i})),
-        headers: {
-          Link: DEFAULT_LINKS_HEADER,
-          'X-Hits': '500',
-          'X-Max-Hits': '1000',
-        },
+        body: Array.from(Array.from({length: 5}), (_, i) =>
+          GroupFixture({id: `${i}`, project})
+        ),
+        headers: {Link: DEFAULT_LINKS_HEADER, 'X-Hits': '500', 'X-Max-Hits': '1000'},
       });
 
-      PageFiltersStore.onInitializeUrlState(
-        {
-          projects: [],
-          environments: [],
-          datetime: {period: '14d', start: null, end: null, utc: null},
-        },
-        new Set()
-      );
+      PageFiltersStore.onInitializeUrlState({
+        projects: [],
+        environments: [],
+        datetime: {period: '14d', start: null, end: null, utc: null},
+      });
 
-      const {unmount} = render(<IssueListOverview {...routerProps} />, {
+      const {unmount} = render(<IssueListOverview />, {
         organization,
-        disableRouterMocks: true,
+
         initialRouterConfig,
       });
 
       expect(
-        await screen.findByText(textWithMarkupMatcher('1-25 of 500'))
+        await screen.findByText(textWithMarkupMatcher('1-5 of 500'))
       ).toBeInTheDocument();
       expect(issuesRequest).toHaveBeenCalledTimes(1);
       unmount();
 
       // Mount component again, getting from cache
-      render(<IssueListOverview {...routerProps} />, {
+      render(<IssueListOverview />, {
         organization,
-        disableRouterMocks: true,
+
         initialRouterConfig,
       });
 
       expect(
-        await screen.findByText(textWithMarkupMatcher('1-25 of 500'))
+        await screen.findByText(textWithMarkupMatcher('1-5 of 500'))
       ).toBeInTheDocument();
       expect(issuesRequest).toHaveBeenCalledTimes(1);
     });
 
-    it('1 search', async function () {
-      const localSavedSearch = {...savedSearch, projectId: null};
+    it('does not allow pagination to "previous" while on first page and resets cursors when navigating back to initial page', async () => {
       MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [localSavedSearch],
+        url: '/organizations/org-slug/issues/',
+        body: [],
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
 
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
+      const {router: testRouter} = render(<IssueListOverview />, {
         organization,
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
 
-      await userEvent.click(await screen.findByRole('button', {name: /custom search/i}));
-      await userEvent.click(screen.getByRole('button', {name: localSavedSearch.name}));
-
-      await waitFor(() => {
-        expect(testRouter.location.pathname).toBe(
-          '/organizations/org-slug/issues/searches/789/'
-        );
-      });
-    });
-
-    it('clears a saved search when a custom one is entered', async function () {
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [
-          savedSearch,
-          SearchFixture({
-            id: '123',
-            name: 'Pinned search',
-            isPinned: true,
-            isGlobal: false,
-            query: 'is:resolved',
-          }),
-        ],
-      });
-
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
-
-      await screen.findByRole('grid', {name: 'Create a search query'});
-      await userEvent.click(screen.getByRole('button', {name: 'Clear search query'}));
-      await userEvent.click(getSearchInput());
-      await userEvent.keyboard('dogs{Enter}');
-
-      await waitFor(() => {
-        expect(testRouter.location.pathname).toBe('/organizations/org-slug/issues/');
-      });
-
-      expect(testRouter.location.query).toEqual(
-        expect.objectContaining({
-          project: '3559',
-          referrer: 'issue-list',
-          sort: '',
-          query: 'dogs',
-          statsPeriod: '14d',
-        })
-      );
-    });
-
-    it('pins a custom query', async function () {
-      const pinnedSearch = {
-        id: '666',
-        name: 'My Pinned Search',
-        query: 'assigned:me level:fatal',
-        sort: 'date',
-        isPinned: true,
-        visibility: SavedSearchVisibility.ORGANIZATION,
-      };
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [savedSearch],
-      });
-
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
-
-      await screen.findByRole('grid', {name: 'Create a search query'});
-      await userEvent.click(screen.getByRole('button', {name: 'Clear search query'}));
-      await userEvent.click(getSearchInput());
-      await userEvent.paste('assigned:me level:fatal');
-      await userEvent.keyboard('{Enter}');
-
-      await waitFor(() => {
-        expect(testRouter.location.query.query).toBe('assigned:me level:fatal');
-      });
-
-      expect(
-        await screen.findByRole('button', {name: 'Custom Search'})
-      ).toBeInTheDocument();
-
-      MockApiClient.clearMockResponses();
-      const createPin = MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/pinned-searches/',
-        method: 'PUT',
-        body: pinnedSearch,
-      });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [savedSearch, pinnedSearch],
-      });
-      await userEvent.click(screen.getByLabelText(/Set as Default/i));
-
-      await waitFor(() => {
-        expect(createPin).toHaveBeenCalled();
-      });
-
-      await waitFor(() => {
-        expect(testRouter.location.pathname).toBe(
-          '/organizations/org-slug/issues/searches/666/'
-        );
-      });
-
-      expect(testRouter.location.query.referrer).toBe('search-bar');
-    });
-
-    it('unpins a custom query', async function () {
-      const pinnedSearch = SearchFixture({
-        id: '666',
-        name: 'My Pinned Search',
-        query: 'assigned:me level:fatal',
-        sort: 'date',
-        isPinned: true,
-        visibility: SavedSearchVisibility.ORGANIZATION,
-      });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [pinnedSearch],
-      });
-      const deletePin = MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/pinned-searches/',
-        method: 'DELETE',
-      });
-
-      const routerWithSavedSearch = RouterFixture({
-        params: {searchId: pinnedSearch.id},
-      });
-
-      render(<IssueListOverview {...merge({}, routerProps, routerWithSavedSearch)} />, {
-        router: routerWithSavedSearch,
-        organization,
-      });
-
-      expect(
-        await screen.findByRole('button', {name: 'My Default Search'})
-      ).toBeInTheDocument();
-
-      await userEvent.click(screen.getByLabelText(/Remove Default/i));
-
-      await waitFor(() => {
-        expect(deletePin).toHaveBeenCalled();
-      });
-
-      await waitFor(() => {
-        expect(routerWithSavedSearch.replace).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            pathname: '/organizations/org-slug/issues/',
-          })
-        );
-      });
-    });
-
-    it('pins a saved query', async function () {
-      const assignedToMe = SearchFixture({
-        id: '234',
-        name: 'Assigned to Me',
-        isPinned: false,
-        isGlobal: true,
-        query: 'assigned:me',
-        sort: 'date',
-        type: 0,
-      });
-
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [savedSearch, assignedToMe],
-      });
-
-      const createPin = MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/pinned-searches/',
-        method: 'PUT',
-        body: {
-          ...savedSearch,
-          isPinned: true,
-        },
-      });
-      const routerWithSavedSearch = RouterFixture({params: {searchId: '789'}});
-
-      render(<IssueListOverview {...merge({}, routerProps, routerWithSavedSearch)} />, {
-        router: routerWithSavedSearch,
-        organization,
-      });
-
-      expect(
-        await screen.findByRole('button', {name: savedSearch.name})
-      ).toBeInTheDocument();
-
-      await userEvent.click(screen.getByLabelText(/set as default/i));
-
-      await waitFor(() => {
-        expect(createPin).toHaveBeenCalled();
-      });
-
-      expect(routerWithSavedSearch.replace).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          pathname: '/organizations/org-slug/issues/searches/789/',
-        })
-      );
-    });
-
-    it('pinning search should keep project selected', async function () {
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [savedSearch],
-      });
-
-      PageFiltersStore.onInitializeUrlState(
-        {
-          projects: [123],
-          environments: ['prod'],
-          datetime: {
-            period: null,
-            start: null,
-            end: null,
-            utc: null,
-          },
-        },
-        new Set()
-      );
-
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
-        initialRouterConfig: merge({}, initialRouterConfig, {
-          location: {
-            query: {
-              project: '123',
-              environment: 'prod',
-              query: 'assigned:me level:fatal',
-            },
-          },
-        }),
-      });
-
-      const createPin = MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/pinned-searches/',
-        method: 'PUT',
-        body: {
-          ...savedSearch,
-          id: '666',
-          name: 'My Pinned Search',
-          query: 'assigned:me level:fatal',
-          sort: 'date',
-          isPinned: true,
-        },
-      });
-
-      await userEvent.click(await screen.findByLabelText(/set as default/i));
-
-      await waitFor(() => {
-        expect(createPin).toHaveBeenCalled();
-      });
-
-      await waitFor(() => {
-        expect(testRouter.location.pathname).toBe(
-          '/organizations/org-slug/issues/searches/666/'
-        );
-      });
-
-      expect(testRouter.location.query).toEqual(
-        expect.objectContaining({
-          project: '123',
-          environment: 'prod',
-          query: 'assigned:me level:fatal',
-        })
-      );
-    });
-
-    it('unpinning search should keep project selected', async function () {
-      const localSavedSearch = {
-        ...savedSearch,
-        id: '666',
-        isPinned: true,
-        query: 'assigned:me level:fatal',
-      };
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/searches/',
-        body: [localSavedSearch],
-      });
-      const deletePin = MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/pinned-searches/',
-        method: 'DELETE',
-      });
-
-      PageFiltersStore.onInitializeUrlState(
-        {
-          projects: [123],
-          environments: ['prod'],
-          datetime: {
-            period: null,
-            start: null,
-            end: null,
-            utc: null,
-          },
-        },
-        new Set()
-      );
-
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
-        initialRouterConfig: {
-          ...initialRouterConfig,
-          location: {
-            pathname: '/organizations/org-slug/issues/searches/666/',
-            query: {
-              project: '123',
-              environment: 'prod',
-              query: 'assigned:me level:fatal',
-            },
-          },
-        },
-      });
-
-      await userEvent.click(await screen.findByLabelText(/Remove Default/i));
-
-      await waitFor(() => {
-        expect(deletePin).toHaveBeenCalled();
-      });
-
-      expect(testRouter.location.pathname).toBe('/organizations/org-slug/issues/');
-      expect(testRouter.location.query).toEqual(
-        expect.objectContaining({
-          project: '123',
-          environment: 'prod',
-          query: 'assigned:me level:fatal',
-        })
-      );
-    });
-
-    it('does not allow pagination to "previous" while on first page and resets cursors when navigating back to initial page', async function () {
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
-        organization,
-        disableRouterMocks: true,
         initialRouterConfig,
       });
 
@@ -818,9 +300,11 @@ describe('IssueList', function () {
       await waitFor(() => {
         expect(testRouter.location.query).toEqual({
           cursor: '1443575000:0:0',
+          groupStatsPeriod: 'auto',
           page: '1',
           project: '3559',
           query: DEFAULT_QUERY,
+          sort: IssueSortOptions.RECOMMENDED,
           statsPeriod: '14d',
           referrer: 'issue-list',
         });
@@ -836,9 +320,11 @@ describe('IssueList', function () {
       await waitFor(() => {
         expect(testRouter.location.query).toEqual({
           cursor: '1443574000:0:0',
+          groupStatsPeriod: 'auto',
           page: '2',
           project: '3559',
           query: DEFAULT_QUERY,
+          sort: IssueSortOptions.RECOMMENDED,
           statsPeriod: '14d',
           referrer: 'issue-list',
         });
@@ -850,9 +336,11 @@ describe('IssueList', function () {
       await waitFor(() => {
         expect(testRouter.location.query).toEqual({
           cursor: '1443575000:0:1',
+          groupStatsPeriod: 'auto',
           page: '1',
           project: '3559',
           query: DEFAULT_QUERY,
+          sort: IssueSortOptions.RECOMMENDED,
           statsPeriod: '14d',
           referrer: 'issue-list',
         });
@@ -868,20 +356,52 @@ describe('IssueList', function () {
     });
   });
 
-  describe('transitionTo', function () {
-    it('pushes to history when query is updated', async function () {
+  describe('sort persistence', () => {
+    it('persists sort to localStorage', async () => {
+      render(<IssueListOverview />, {organization, initialRouterConfig});
+
+      await userEvent.click(await screen.findByRole('button', {name: /Recommended/}));
+      await userEvent.click(screen.getByRole('option', {name: 'Events'}));
+
+      expect(getStoredIssueSort(organization.slug)).toBe(IssueSortOptions.FREQ);
+    });
+
+    it('does not read or write the stored sort on a view page', async () => {
+      setStoredIssueSort(organization.slug, IssueSortOptions.FREQ);
       MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/issues/',
-        body: [],
-        headers: {
-          Link: DEFAULT_LINKS_HEADER,
+        url: '/organizations/org-slug/group-search-views/1/',
+        body: GroupSearchViewFixture({querySort: IssueSortOptions.DATE}),
+      });
+
+      render(<IssueListOverview />, {
+        organization,
+        initialRouterConfig: {
+          ...initialRouterConfig,
+          location: {
+            ...initialRouterConfig.location,
+            pathname: '/organizations/org-slug/issues/views/1/',
+          },
         },
       });
 
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
-        initialRouterConfig,
+      // The view's saved sort applies, not the stored feed sort
+      await userEvent.click(await screen.findByRole('button', {name: 'Last Seen'}));
+      await userEvent.click(screen.getByRole('option', {name: 'Users'}));
+
+      // Changing the sort within a view does not overwrite the feed's stored sort
+      expect(getStoredIssueSort(organization.slug)).toBe(IssueSortOptions.FREQ);
+    });
+  });
+
+  describe('transitionTo', () => {
+    it('pushes to history when query is updated', async () => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/issues/',
+        body: [],
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
+
+      const {router: testRouter} = render(<IssueListOverview />, {initialRouterConfig});
 
       await userEvent.click(screen.getByRole('button', {name: 'Clear search query'}));
       await userEvent.click(getSearchInput());
@@ -890,8 +410,10 @@ describe('IssueList', function () {
 
       await waitFor(() => {
         expect(testRouter.location.query).toEqual({
+          groupStatsPeriod: 'auto',
           project: project.id.toString(),
           query: 'is:ignored',
+          sort: IssueSortOptions.RECOMMENDED,
           statsPeriod: '14d',
           referrer: 'issue-list',
         });
@@ -899,184 +421,198 @@ describe('IssueList', function () {
     });
   });
 
-  it('fetches members', async function () {
-    render(<IssueListOverview {...routerProps} />, {
-      disableRouterMocks: true,
-      initialRouterConfig,
-    });
+  it('fetches members', async () => {
+    render(<IssueListOverview />, {initialRouterConfig});
 
     await waitFor(() => {
       expect(fetchMembersRequest).toHaveBeenCalled();
     });
   });
 
-  describe('componentDidUpdate fetching groups', function () {
+  it('renders assignees for projects with Object prototype key slugs', async () => {
+    const constructorProject = ProjectFixture({
+      id: '999',
+      slug: 'constructor',
+      name: 'Constructor',
+      firstEvent: new Date().toISOString(),
+    });
+    const constructorGroup = GroupFixture({project: constructorProject});
+
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/issues/',
+      body: [constructorGroup],
+      headers: {Link: DEFAULT_LINKS_HEADER},
+    });
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/users/',
+      method: 'GET',
+      body: [MemberFixture({projects: [constructorProject.slug]})],
+    });
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/projects/',
+      body: [constructorProject],
+    });
+
+    PageFiltersStore.onInitializeUrlState({
+      projects: [parseInt(constructorProject.id, 10)],
+      environments: [],
+      datetime: {period: '14d', start: null, end: null, utc: null},
+    });
+
+    render(<IssueListOverview />, {organization, initialRouterConfig});
+
+    expect(await screen.findByText(constructorGroup.shortId)).toBeInTheDocument();
+    expect(
+      await screen.findByRole('button', {name: 'Modify issue assignee'})
+    ).toBeInTheDocument();
+  });
+
+  describe('componentDidUpdate fetching groups', () => {
     let fetchDataMock: jest.Mock;
 
-    beforeEach(function () {
+    beforeEach(() => {
       fetchDataMock = MockApiClient.addMockResponse({
         url: '/organizations/org-slug/issues/',
         body: [group],
-        headers: {
-          Link: DEFAULT_LINKS_HEADER,
-        },
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
-      fetchDataMock.mockReset();
     });
 
-    it('fetches data on selection change', async function () {
-      const {rerender} = render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
+    it('fetches data on selection change', async () => {
+      const {rerender} = render(<IssueListOverview />, {initialRouterConfig});
 
-      PageFiltersStore.onInitializeUrlState(
-        {
+      act(() =>
+        PageFiltersStore.onInitializeUrlState({
           projects: [99],
           environments: [],
           datetime: {period: '24h', start: null, end: null, utc: null},
-        },
-        new Set()
+        })
       );
 
-      rerender(<IssueListOverview {...routerProps} />);
+      rerender(<IssueListOverview />);
 
       await waitFor(() => {
         expect(fetchDataMock).toHaveBeenCalled();
       });
     });
 
-    it('fetches data on savedSearch change', async function () {
-      const {rerender} = render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
-
-      rerender(<IssueListOverview {...routerProps} />);
-
-      await waitFor(() => {
-        expect(fetchDataMock).toHaveBeenCalled();
-      });
-    });
-
-    it('uses correct statsPeriod when fetching issues list and no datetime given', async function () {
-      const {rerender} = render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
+    it('uses correct statsPeriod when fetching issues list and no datetime given', async () => {
+      const {rerender} = render(<IssueListOverview />, {
         initialRouterConfig: merge({}, initialRouterConfig, {
-          location: {
-            query: {
-              query: DEFAULT_QUERY,
-            },
-          },
+          location: {query: {query: DEFAULT_QUERY}},
         }),
       });
 
-      PageFiltersStore.onInitializeUrlState(
-        {
+      act(() =>
+        PageFiltersStore.onInitializeUrlState({
           projects: [99],
           environments: [],
           datetime: {period: '14d', start: null, end: null, utc: null},
-        },
-        new Set()
+        })
       );
 
-      rerender(<IssueListOverview {...routerProps} />);
+      rerender(<IssueListOverview />);
 
       await waitFor(() => {
         expect(fetchDataMock).toHaveBeenLastCalledWith(
           '/organizations/org-slug/issues/',
           expect.objectContaining({
-            data: 'collapse=stats&collapse=unhandled&expand=owners&expand=inbox&limit=25&project=99&query=is%3Aunresolved%20issue.priority%3A%5Bhigh%2C%20medium%5D&savedSearch=0&shortIdLookup=1&statsPeriod=14d',
+            data: 'collapse=stats&collapse=unhandled&expand=owners&groupStatsPeriod=auto&limit=25&project=99&query=is%3Aunresolved%20issue.priority%3A%5Bhigh%2C%20medium%5D&shortIdLookup=1&sort=recommended&statsPeriod=14d',
+          })
+        );
+      });
+    });
+
+    it('defaults the row graph period to auto so it follows the global time range', async () => {
+      const {rerender} = render(<IssueListOverview />, {
+        initialRouterConfig: merge({}, initialRouterConfig, {
+          location: {query: {query: DEFAULT_QUERY}},
+        }),
+      });
+
+      act(() =>
+        PageFiltersStore.onInitializeUrlState({
+          projects: [99],
+          environments: [],
+          datetime: {period: '14d', start: null, end: null, utc: null},
+        })
+      );
+
+      rerender(<IssueListOverview />);
+
+      await waitFor(() => {
+        expect(fetchDataMock).toHaveBeenNthCalledWith(
+          2,
+          '/organizations/org-slug/issues/',
+          expect.objectContaining({
+            data: 'collapse=stats&collapse=unhandled&expand=owners&groupStatsPeriod=auto&limit=25&project=99&query=is%3Aunresolved%20issue.priority%3A%5Bhigh%2C%20medium%5D&shortIdLookup=1&sort=recommended&statsPeriod=14d',
           })
         );
       });
     });
   });
 
-  describe('componentDidUpdate fetching members', function () {
-    it('fetches memberlist on project change', async function () {
-      const {rerender} = render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
+  describe('componentDidUpdate fetching members', () => {
+    it('fetches memberlist on project change', async () => {
+      const {rerender} = render(<IssueListOverview />, {initialRouterConfig});
       // Called during componentDidMount
       await waitFor(() => {
         expect(fetchMembersRequest).toHaveBeenCalled();
       });
 
-      PageFiltersStore.onInitializeUrlState(
-        {
+      act(() =>
+        PageFiltersStore.onInitializeUrlState({
           projects: [99],
           environments: [],
           datetime: {period: '24h', start: null, end: null, utc: null},
-        },
-        new Set()
+        })
       );
-      rerender(<IssueListOverview {...routerProps} />);
+      rerender(<IssueListOverview />);
 
       await waitFor(() => {
         expect(fetchMembersRequest).toHaveBeenCalledWith(
           expect.anything(),
-          expect.objectContaining({
-            query: {
-              project: ['99'],
-            },
-          })
+          expect.objectContaining({query: {project: ['99']}})
         );
       });
     });
   });
 
-  describe('render states', function () {
-    it('displays an error when issues fail to load', async function () {
+  describe('render states', () => {
+    it('displays an error when issues fail to load', async () => {
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/issues/',
         status: 500,
         statusCode: 500,
       });
-      render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
+      render(<IssueListOverview />, {initialRouterConfig});
 
       expect(await screen.findByTestId('loading-error')).toBeInTheDocument();
     });
 
-    it('displays "Get out there and write some broken code" with default query', async function () {
+    it('displays "Get out there and write some broken code" with default query', async () => {
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/issues/',
         body: [],
-        headers: {
-          Link: DEFAULT_LINKS_HEADER,
-        },
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
-      render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
+      render(<IssueListOverview />, {initialRouterConfig});
 
       expect(
         await screen.findByText(/Get out there and write some broken code!/i)
       ).toBeInTheDocument();
     });
 
-    it('displays "no issues match your search" with a non-default query', async function () {
+    it('displays "no issues match your search" with a non-default query', async () => {
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/issues/',
         body: [],
-        headers: {
-          Link: DEFAULT_LINKS_HEADER,
-        },
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
 
-      const {router: testRouter} = render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
+      const {router: testRouter} = render(<IssueListOverview />, {
         initialRouterConfig: merge({}, initialRouterConfig, {
-          location: {
-            query: {
-              query: DEFAULT_QUERY,
-            },
-          },
+          location: {query: {query: DEFAULT_QUERY}},
         }),
       });
 
@@ -1092,362 +628,194 @@ describe('IssueList', function () {
 
       expect(await screen.findByText(/No issues match your search/i)).toBeInTheDocument();
     });
-  });
 
-  describe('Error Robot', function () {
-    beforeEach(() => {
-      PageFiltersStore.onInitializeUrlState(
-        {
-          projects: [],
-          environments: [],
-          datetime: {period: '14d', start: null, end: null, utc: null},
-        },
-        new Set()
-      );
-    });
+    it('sets statsLoading to false when fetchStats returns early with empty groupIds', async () => {
+      // Start with some groups to trigger stats loading
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/issues/',
+        body: [group],
+        headers: {Link: DEFAULT_LINKS_HEADER},
+      });
 
-    const createWrapper = async (moreProps: any) => {
+      const statsRequest = MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/issues-stats/',
+        body: [groupStats],
+        asyncDelay: 5000,
+      });
+
+      render(<IssueListOverview />, {organization, initialRouterConfig});
+
+      // Verify stats request was made
+      await waitFor(() => {
+        expect(statsRequest).toHaveBeenCalled();
+      });
+
+      // Now simulate a query that returns empty results
       MockApiClient.addMockResponse({
         url: '/organizations/org-slug/issues/',
         body: [],
-        headers: {
-          Link: DEFAULT_LINKS_HEADER,
-        },
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
 
-      render(<IssueListOverview {...routerProps} {...moreProps} />, {
-        organization,
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
+      // Trigger a new search that returns empty results
+      await userEvent.click(getSearchInput());
+      await userEvent.keyboard('void{enter}');
 
-      await waitForElementToBeRemoved(() => screen.queryByTestId('loading-indicator'));
-    };
-
-    it('displays when no projects selected and all projects user is member of, async does not have first event', async function () {
-      const projectsBody = [
-        ProjectFixture({
-          id: '1',
-          slug: 'foo',
-          isMember: true,
-          firstEvent: null,
-        }),
-        ProjectFixture({
-          id: '2',
-          slug: 'bar',
-          isMember: true,
-          firstEvent: null,
-        }),
-        ProjectFixture({
-          id: '3',
-          slug: 'baz',
-          isMember: true,
-          firstEvent: null,
-        }),
-      ];
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/sent-first-event/',
-        query: {
-          is_member: true,
-        },
-        body: {sentFirstEvent: false},
+      // Wait for the empty state to appear (not loading skeleton)
+      await waitFor(() => {
+        expect(screen.getByText(/No issues match your search/i)).toBeInTheDocument();
       });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/projects/',
-        body: projectsBody,
-      });
-      MockApiClient.addMockResponse({
-        url: '/projects/org-slug/foo/issues/',
-        body: [],
-      });
-
-      await createWrapper({
-        organization: OrganizationFixture(),
-      });
-
-      expect(await screen.findByTestId('awaiting-events')).toBeInTheDocument();
-    });
-
-    it('does not display when no projects selected and any projects have a first event', async function () {
-      const projectsBody = [
-        ProjectFixture({
-          id: '1',
-          slug: 'foo',
-          isMember: true,
-          firstEvent: null,
-        }),
-        ProjectFixture({
-          id: '2',
-          slug: 'bar',
-          isMember: true,
-          firstEvent: new Date().toISOString(),
-        }),
-        ProjectFixture({
-          id: '3',
-          slug: 'baz',
-          isMember: true,
-          firstEvent: null,
-        }),
-      ];
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/sent-first-event/',
-        query: {
-          is_member: true,
-        },
-        body: {sentFirstEvent: true},
-      });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/projects/',
-        body: projectsBody,
-      });
-      await createWrapper({
-        organization: OrganizationFixture(),
-      });
-
-      expect(screen.queryByTestId('awaiting-events')).not.toBeInTheDocument();
-    });
-
-    it('displays when all selected projects do not have first event', async function () {
-      const projectsBody = [
-        ProjectFixture({
-          id: '1',
-          slug: 'foo',
-          isMember: true,
-          firstEvent: null,
-        }),
-        ProjectFixture({
-          id: '2',
-          slug: 'bar',
-          isMember: true,
-          firstEvent: null,
-        }),
-        ProjectFixture({
-          id: '3',
-          slug: 'baz',
-          isMember: true,
-          firstEvent: null,
-        }),
-      ];
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/sent-first-event/',
-        query: {
-          project: [1, 2],
-        },
-        body: {sentFirstEvent: false},
-      });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/projects/',
-        body: projectsBody,
-      });
-      MockApiClient.addMockResponse({
-        url: '/projects/org-slug/foo/issues/',
-        body: [],
-      });
-
-      await createWrapper({
-        selection: {
-          projects: [1, 2],
-          environments: [],
-          datetime: {period: '14d'},
-        },
-        organization: OrganizationFixture(),
-      });
-
-      expect(await screen.findByTestId('awaiting-events')).toBeInTheDocument();
-    });
-
-    it('does not display when any selected projects have first event', async function () {
-      const projectsBody = [
-        ProjectFixture({
-          id: '1',
-          slug: 'foo',
-          isMember: true,
-          firstEvent: null,
-        }),
-        ProjectFixture({
-          id: '2',
-          slug: 'bar',
-          isMember: true,
-          firstEvent: new Date().toISOString(),
-        }),
-        ProjectFixture({
-          id: '3',
-          slug: 'baz',
-          isMember: true,
-          firstEvent: new Date().toISOString(),
-        }),
-      ];
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/sent-first-event/',
-        query: {
-          project: [1, 2],
-        },
-        body: {sentFirstEvent: true},
-      });
-      MockApiClient.addMockResponse({
-        url: '/organizations/org-slug/projects/',
-        body: projectsBody,
-      });
-
-      await createWrapper({
-        selection: {
-          projects: [1, 2],
-          environments: [],
-          datetime: {period: '14d'},
-        },
-        organization: OrganizationFixture(),
-      });
-
-      expect(screen.queryByTestId('awaiting-events')).not.toBeInTheDocument();
     });
   });
 
-  it('displays a count that represents the current page', async function () {
+  describe('Error Robot', () => {
+    beforeEach(() => {
+      PageFiltersStore.onInitializeUrlState({
+        projects: [],
+        environments: [],
+        datetime: {period: '14d', start: null, end: null, utc: null},
+      });
+    });
+
+    const renderEmptyIssueList = async () => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/issues/',
+        body: [],
+        headers: {Link: DEFAULT_LINKS_HEADER},
+      });
+
+      render(<IssueListOverview />, {organization, initialRouterConfig});
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
+      });
+    };
+
+    it('displays when the issue list is empty and no project has a first event', async () => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/sent-first-event/',
+        body: {sentFirstEvent: false},
+      });
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/projects/',
+        body: [ProjectFixture({slug: 'foo', firstEvent: null})],
+      });
+      MockApiClient.addMockResponse({url: '/projects/org-slug/foo/issues/', body: []});
+
+      await renderEmptyIssueList();
+
+      expect(
+        await screen.findByRole('heading', {name: /waiting for events/i})
+      ).toBeInTheDocument();
+    });
+
+    it('checks first events for the selected projects', async () => {
+      PageFiltersStore.onInitializeUrlState({
+        projects: [1, 2],
+        environments: [],
+        datetime: {period: '14d', start: null, end: null, utc: null},
+      });
+      const sentFirstEvent = MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/sent-first-event/',
+        body: {sentFirstEvent: true},
+        match: [MockApiClient.matchQuery({project: [1, 2]})],
+      });
+
+      await renderEmptyIssueList();
+
+      await waitFor(() => expect(sentFirstEvent).toHaveBeenCalled());
+      expect(
+        screen.queryByRole('heading', {name: /waiting for events/i})
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('displays a count that represents the current page', async () => {
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/issues/',
-      body: [...new Array(25)].map((_, i) => ({id: i})),
-      headers: {
-        Link: DEFAULT_LINKS_HEADER,
-        'X-Hits': '500',
-        'X-Max-Hits': '1000',
-      },
+      body: Array.from(Array.from({length: 5}), (_, i) =>
+        GroupFixture({id: `${i}`, project})
+      ),
+      headers: {Link: DEFAULT_LINKS_HEADER, 'X-Hits': '500', 'X-Max-Hits': '1000'},
     });
 
     parseLinkHeaderSpy.mockReturnValue({
-      next: {
-        results: true,
-        cursor: '',
-        href: '',
-      },
-      previous: {
-        results: false,
-        cursor: '',
-        href: '',
-      },
+      next: {results: true, cursor: '', href: ''},
+      previous: {results: false, cursor: '', href: ''},
     });
 
-    const {rerender} = render(<IssueListOverview {...routerProps} />, {
+    const {rerender} = render(<IssueListOverview />, {
       organization,
-      disableRouterMocks: true,
+
       initialRouterConfig: merge({}, initialRouterConfig, {
-        location: {
-          query: {
-            cursor: 'some cursor',
-            page: 1,
-          },
-        },
+        location: {query: {cursor: 'some cursor', page: 1}},
       }),
     });
 
     await waitFor(() => {
-      expect(screen.getByText(textWithMarkupMatcher('1-25 of 500'))).toBeInTheDocument();
+      expect(screen.getByText(textWithMarkupMatcher('1-5 of 500'))).toBeInTheDocument();
     });
 
     parseLinkHeaderSpy.mockReturnValue({
-      next: {
-        results: true,
-        cursor: '',
-        href: '',
-      },
-      previous: {
-        results: true,
-        cursor: '',
-        href: '',
-      },
+      next: {results: true, cursor: '', href: ''},
+      previous: {results: true, cursor: '', href: ''},
     });
-    rerender(<IssueListOverview {...routerProps} />);
+    rerender(<IssueListOverview />);
 
     await waitFor(() => {
-      expect(screen.getByText(textWithMarkupMatcher('26-50 of 500'))).toBeInTheDocument();
+      expect(screen.getByText(textWithMarkupMatcher('26-30 of 500'))).toBeInTheDocument();
     });
   });
 
-  describe('project low trends queue alert', function () {
-    beforeEach(function () {
-      act(() => ProjectsStore.reset());
-    });
-
-    it('does not render event processing alert', async function () {
-      act(() => ProjectsStore.loadInitialData([project]));
-
-      render(<IssueListOverview {...routerProps} />, {
-        disableRouterMocks: true,
-        initialRouterConfig,
-      });
-
-      await waitFor(() => {
-        expect(screen.queryByText(/event processing/i)).not.toBeInTheDocument();
+  describe('new view page', () => {
+    beforeEach(() => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/group-search-views/1/',
+        body: GroupSearchViewFixture(),
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
     });
 
-    describe('renders alert', function () {
-      it('for one project', async function () {
-        act(() =>
-          ProjectsStore.loadInitialData([
-            {...project, eventProcessing: {symbolicationDegraded: true}},
-          ])
-        );
-
-        render(<IssueListOverview {...routerProps} />, {
-          organization,
-          disableRouterMocks: true,
-          initialRouterConfig,
-        });
-
-        await waitFor(() => {
-          expect(
-            screen.getByText(/Event Processing for this project is currently degraded/i)
-          ).toBeInTheDocument();
-        });
+    it('displays empty state when first loaded', async () => {
+      const fetchDataMock = MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/issues/',
+        body: [group],
+        headers: {Link: DEFAULT_LINKS_HEADER},
       });
 
-      it('for multiple projects', async function () {
-        const projectBar = ProjectFixture({
-          id: '3560',
-          name: 'Bar Project',
-          slug: 'project-slug-bar',
-        });
-
-        act(() =>
-          ProjectsStore.loadInitialData([
-            {
-              ...project,
-              slug: 'project-slug',
-              eventProcessing: {symbolicationDegraded: true},
+      const {router: testRouter} = render(
+        <IssueListOverview initialQuery="" shouldFetchOnMount={false} />,
+        {
+          initialRouterConfig: {
+            ...initialRouterConfig,
+            location: {
+              ...initialRouterConfig.location,
+              pathname: '/organizations/org-slug/issues/views/1/',
+              query: {new: 'true'},
             },
-            {
-              ...projectBar,
-              slug: 'project-slug-bar',
-              eventProcessing: {symbolicationDegraded: true},
-            },
-          ])
-        );
-
-        PageFiltersStore.onInitializeUrlState(
-          {
-            projects: [Number(project.id), Number(projectBar.id)],
-            environments: [],
-            datetime: {period: '14d', start: null, end: null, utc: null},
           },
-          new Set()
-        );
+        }
+      );
 
-        render(<IssueListOverview {...routerProps} />, {
-          organization,
-          disableRouterMocks: true,
-          initialRouterConfig,
-        });
+      await screen.findByText('Suggested Queries');
+      expect(fetchDataMock).not.toHaveBeenCalled();
 
-        await waitFor(() => {
-          expect(
-            screen.getByText(
-              textWithMarkupMatcher(
-                'Event Processing for the project-slug, project-slug-bar projects is currently degraded.'
-              )
-            )
-          ).toBeInTheDocument();
-        });
+      const highVolumeIssuesQuery = screen.getByRole('button', {
+        name: 'High Volume Issues is:unresolved timesSeen:>100',
       });
+
+      // Clicking query should add it, remove suggested queries, and search issues
+      await userEvent.click(highVolumeIssuesQuery);
+      await waitFor(() => {
+        expect(testRouter.location.query.query).toBe('is:unresolved timesSeen:>100');
+      });
+      // ?new=true should be removed
+      await waitFor(() => {
+        expect(testRouter.location.query.new).toBeUndefined();
+      });
+
+      expect(fetchDataMock).toHaveBeenCalled();
+      expect(screen.queryByText('Suggested Queries')).not.toBeInTheDocument();
     });
   });
 });

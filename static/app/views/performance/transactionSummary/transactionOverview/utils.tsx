@@ -1,39 +1,56 @@
-import type {Organization} from 'sentry/types/organization';
-import type {MetricsCardinalityContext} from 'sentry/utils/performance/contexts/metricsCardinality';
-import type {MetricsEnhancedPerformanceDataContext} from 'sentry/utils/performance/contexts/metricsEnhancedPerformanceDataContext';
-import type {MetricsEnhancedSettingContext} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
-import {canUseMetricsData} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
-import {getMEPQueryParams} from 'sentry/views/performance/landing/widgets/utils';
+import type {Location} from 'history';
 
-export function canUseTransactionMetricsData(
-  organization: Organization,
-  mepDataContext: MetricsEnhancedPerformanceDataContext
-) {
-  const isUsingMetrics = canUseMetricsData(organization);
+import {EventView} from 'sentry/utils/discover/eventView';
+import {isAggregateField} from 'sentry/utils/discover/fields';
+import {DiscoverDatasets} from 'sentry/utils/discover/types';
+import {decodeScalar} from 'sentry/utils/queryString';
+import {MutableSearch} from 'sentry/utils/tokenizeSearch';
 
-  if (!isUsingMetrics) {
-    return false;
-  }
+export function generateTransactionOverviewEventView({
+  location,
+  transactionName,
+}: {
+  location: Location;
+  transactionName: string;
+}): EventView {
+  const query = decodeScalar(location.query.query, '');
+  const conditions = new MutableSearch(query);
 
-  if (mepDataContext.isMetricsData === false) {
-    return false;
-  }
+  conditions.setFilterValues('is_transaction', ['true']);
+  conditions.setFilterValues(
+    'transaction.method',
+    conditions.getFilterValues('http.method')
+  );
+  conditions.removeFilter('http.method');
+  conditions.setFilterValues('transaction', [transactionName]);
 
-  return true;
-}
+  Object.keys(conditions.filters).forEach(field => {
+    if (isAggregateField(field)) {
+      conditions.removeFilter(field);
+    }
+  });
 
-export function getTransactionMEPParamsIfApplicable(
-  mepSetting: MetricsEnhancedSettingContext,
-  mepCardinality: MetricsCardinalityContext,
-  organization: Organization
-) {
-  if (!canUseMetricsData(organization)) {
-    return undefined;
-  }
+  const fields = [
+    'id',
+    'user.email',
+    'user.username',
+    'user.id',
+    'user.ip',
+    'span.duration',
+    'trace',
+    'timestamp',
+  ];
 
-  if (mepCardinality.outcome?.forceTransactionsOnly) {
-    return undefined;
-  }
-
-  return getMEPQueryParams(mepSetting, true);
+  return EventView.fromNewQueryWithLocation(
+    {
+      id: undefined,
+      version: 2,
+      name: transactionName,
+      fields,
+      query: conditions.formatString(),
+      projects: [],
+      dataset: DiscoverDatasets.SPANS,
+    },
+    location
+  );
 }

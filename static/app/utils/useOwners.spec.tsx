@@ -3,13 +3,10 @@ import {OrganizationFixture} from 'sentry-fixture/organization';
 import {TeamFixture} from 'sentry-fixture/team';
 import {UserFixture} from 'sentry-fixture/user';
 
-import {makeTestQueryClient} from 'sentry-test/queryClient';
-import {renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
+import {renderHookWithProviders, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import MemberListStore from 'sentry/stores/memberListStore';
-import OrganizationStore from 'sentry/stores/organizationStore';
-import TeamStore from 'sentry/stores/teamStore';
-import {QueryClientProvider} from 'sentry/utils/queryClient';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 
 import {useOwners} from './useOwners';
 
@@ -21,81 +18,59 @@ describe('useOwners', () => {
   let teamsRequest: jest.Mock;
   let membersRequest: jest.Mock;
 
-  const queryClient = makeTestQueryClient();
-
-  function Wrapper({children}: {children: React.ReactNode}) {
-    return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
-  }
-
   beforeEach(() => {
-    MemberListStore.init();
-    MemberListStore.loadInitialData(mockUsers);
     TeamStore.init();
     TeamStore.loadInitialData(mockTeams);
     OrganizationStore.onUpdate(org, {replace: true});
 
     MockApiClient.clearMockResponses();
-    MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/user-teams/`,
-      body: [],
-    });
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/user-teams/', body: []});
     teamsRequest = MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/teams/`,
+      url: '/organizations/org-slug/teams/',
       body: [],
     });
     membersRequest = MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/members/`,
-      body: [],
+      url: '/organizations/org-slug/members/',
+      body: mockUsers.map(user => ({user})),
     });
   });
 
   it('includes members and teams', async () => {
-    const {result} = renderHook(useOwners, {
-      wrapper: Wrapper,
-      initialProps: {},
-    });
+    const {result} = renderHookWithProviders(useOwners, {initialProps: {}});
 
-    await waitFor(() => !result.current.fetching);
+    await waitFor(() => expect(result.current.fetching).toBe(false));
 
     expect(result.current.members).toEqual(mockUsers);
     expect(result.current.teams).toEqual(mockTeams);
   });
 
-  it('fetches users and memberrs', async () => {
-    const members = [
-      MemberFixture({
-        user: UserFixture({id: '5'}),
-      }),
-    ];
+  it('fetches users and members', async () => {
+    const members = [MemberFixture({user: UserFixture({id: '5'})})];
     const teams = [TeamFixture({id: '4', slug: 'other-slug'})];
 
     teamsRequest = MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/teams/`,
+      url: '/organizations/org-slug/teams/',
       body: teams,
     });
     membersRequest = MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/members/`,
+      url: '/organizations/org-slug/members/',
       body: members,
+      match: [MockApiClient.matchQuery({query: 'user.id:5'})],
     });
 
-    const {result} = renderHook(useOwners, {
-      wrapper: Wrapper,
+    const {result} = renderHookWithProviders(useOwners, {
       initialProps: {currentValue: ['user:5', 'team:4']},
     });
 
-    await waitFor(() => !result.current.fetching);
+    await waitFor(() => expect(result.current.fetching).toBe(false));
 
     expect(teamsRequest).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({
-        query: {query: 'id:4'},
-      })
+      expect.objectContaining({query: {query: 'id:4'}})
     );
     expect(membersRequest).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({
-        query: {query: 'user.id:5'},
-      })
+      expect.objectContaining({query: {query: 'user.id:5'}})
     );
 
     expect(result.current.members).toEqual([

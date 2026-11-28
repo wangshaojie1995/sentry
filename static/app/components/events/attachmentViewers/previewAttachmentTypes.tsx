@@ -1,36 +1,94 @@
-import ImageViewer from 'sentry/components/events/attachmentViewers/imageViewer';
-import JsonViewer from 'sentry/components/events/attachmentViewers/jsonViewer';
-import LogFileViewer from 'sentry/components/events/attachmentViewers/logFileViewer';
-import RRWebJsonViewer from 'sentry/components/events/attachmentViewers/rrwebJsonViewer';
 import type {IssueAttachment} from 'sentry/types/group';
 
-export const getInlineAttachmentRenderer = (
+import {ImageViewer} from './imageViewer';
+import {JsonViewer} from './jsonViewer';
+import {LogFileViewer} from './logFileViewer';
+import {RRWebJsonViewer} from './rrwebJsonViewer';
+import {VideoViewer} from './videoViewer';
+
+export const imageMimeTypes = [
+  'application/octet-stream',
+  'application/png',
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+];
+
+export const logFileMimeTypes = [
+  'text/css',
+  'text/csv',
+  'text/html',
+  'text/javascript',
+  'text/plain',
+];
+
+export const jsonMimeTypes = [
+  'application/json',
+  'application/ld+json',
+  'text/json',
+  'text/x-json',
+];
+
+export const webmMimeTypes = ['video/webm', 'video/mp4'];
+
+type AttachmentRenderer =
+  | typeof ImageViewer
+  | typeof LogFileViewer
+  | typeof RRWebJsonViewer
+  | typeof VideoViewer;
+
+const getImageAttachmentRenderer = (
   attachment: IssueAttachment
-): typeof ImageViewer | typeof LogFileViewer | typeof RRWebJsonViewer | undefined => {
-  switch (attachment.mimetype) {
-    case 'text/css':
-    case 'text/csv':
-    case 'text/html':
-    case 'text/javascript':
-    case 'text/plain':
-      return attachment.size > 0 ? LogFileViewer : undefined;
-    case 'application/json':
-    case 'application/ld+json':
-    case 'text/json':
-    case 'text/x-json':
-      if (attachment.name === 'rrweb.json' || attachment.name.startsWith('rrweb-')) {
-        return RRWebJsonViewer;
-      }
-      return JsonViewer;
-    case 'image/jpeg':
-    case 'image/png':
-    case 'image/gif':
-      return ImageViewer;
-    default:
-      return undefined;
+): AttachmentRenderer | undefined => {
+  if (imageMimeTypes.includes(attachment.mimetype)) {
+    return ImageViewer;
   }
+  if (webmMimeTypes.includes(attachment.mimetype)) {
+    return VideoViewer;
+  }
+  return undefined;
+};
+
+export const nonPreviewableExtensions = ['.prosperodmp', '.prosperomemdmp'];
+
+const getInlineAttachmentRenderer = (
+  attachment: IssueAttachment
+): AttachmentRenderer | undefined => {
+  if (nonPreviewableExtensions.some(ext => attachment.name.endsWith(ext))) {
+    return undefined;
+  }
+
+  const imageAttachmentRenderer = getImageAttachmentRenderer(attachment);
+  if (imageAttachmentRenderer) {
+    return imageAttachmentRenderer;
+  }
+
+  if (logFileMimeTypes.includes(attachment.mimetype)) {
+    return LogFileViewer;
+  }
+
+  if (jsonMimeTypes.includes(attachment.mimetype)) {
+    if (attachment.name === 'rrweb.json' || attachment.name.startsWith('rrweb-')) {
+      return RRWebJsonViewer;
+    }
+
+    return JsonViewer;
+  }
+
+  return undefined;
 };
 
 export const hasInlineAttachmentRenderer = (attachment: IssueAttachment): boolean => {
   return !!getInlineAttachmentRenderer(attachment);
+};
+
+const MAX_TEXT_PREVIEW_SIZE = 1 * 1024 * 1024; // 1 MiB
+
+export const isAttachmentTooLargeForPreview = (attachment: IssueAttachment): boolean => {
+  if (getImageAttachmentRenderer(attachment)) {
+    return false;
+  }
+  return attachment.size > MAX_TEXT_PREVIEW_SIZE;
 };

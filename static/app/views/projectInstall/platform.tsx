@@ -1,269 +1,180 @@
-import {Fragment, useCallback, useContext, useEffect, useMemo} from 'react';
-import styled from '@emotion/styled';
+import {Fragment} from 'react';
 import type {LocationDescriptorObject} from 'history';
-import omit from 'lodash/omit';
+import {parseAsStringLiteral, useQueryStates} from 'nuqs';
 
-import Feature from 'sentry/components/acl/feature';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import NotFound from 'sentry/components/errors/notFound';
-import HookOrDefault from 'sentry/components/hookOrDefault';
+import {Button} from '@sentry/scraps/button';
+import {Grid} from '@sentry/scraps/layout';
+
+import {NotFound} from 'sentry/components/errors/notFound';
 import {SdkDocumentation} from 'sentry/components/onboarding/gettingStartedDoc/sdkDocumentation';
-import type {ProductSolution} from 'sentry/components/onboarding/gettingStartedDoc/types';
-import {OnboardingContext} from 'sentry/components/onboarding/onboardingContext';
+import type {
+  DocsFlow,
+  ProductSolution,
+} from 'sentry/components/onboarding/gettingStartedDoc/types';
 import {platformProductAvailability} from 'sentry/components/onboarding/productSelection';
-import {getMergedTasks} from 'sentry/components/onboardingWizard/taskConfig';
-import {taskIsDone} from 'sentry/components/onboardingWizard/utils';
-import {setPageFiltersStorage} from 'sentry/components/organizations/pageFilters/persistence';
-import {performance as performancePlatforms} from 'sentry/data/platformCategories';
-import type {Platform} from 'sentry/data/platformPickerCategories';
-import platforms from 'sentry/data/platforms';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
+import {setPageFiltersStorage} from 'sentry/components/pageFilters/persistence';
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
+import {PeekingBug} from 'sentry/components/peekingBug/peekingBug';
 import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import PageFiltersStore from 'sentry/stores/pageFiltersStore';
-import {space} from 'sentry/styles/space';
-import type {IssueAlertRule} from 'sentry/types/alerts';
-import type {OnboardingSelectedSDK} from 'sentry/types/onboarding';
-import type {PlatformIntegration, PlatformKey, Project} from 'sentry/types/project';
+import {ConfigStore} from 'sentry/stores/configStore';
+import type {PlatformIntegration, Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {isDemoModeEnabled} from 'sentry/utils/demoMode';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import {decodeList} from 'sentry/utils/queryString';
-import {useLocation} from 'sentry/utils/useLocation';
+import type {ProjectCreationVariant} from 'sentry/utils/analytics/projectCreationAnalyticsEvents';
+import {useRouteAnalyticsEventNames} from 'sentry/utils/routeAnalytics/useRouteAnalyticsEventNames';
+import {useRouteAnalyticsParams} from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
+import {parseAsStringArray} from 'sentry/utils/url/parseAsStringArray';
 import {useNavigate} from 'sentry/utils/useNavigate';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useOnboardingSidebar} from 'sentry/views/onboarding/useOnboardingSidebar';
-import {GettingStartedWithProjectContext} from 'sentry/views/projects/gettingStartedWithProjectContext';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 import {OtherPlatformsInfo} from './otherPlatformsInfo';
 import {PlatformDocHeader} from './platformDocHeader';
+import {useScmCreateProjectProductSync} from './scmCreateProjectSession';
 
-const ProductUnavailableCTAHook = HookOrDefault({
-  hookName: 'component:product-unavailable-cta',
+const ProductUnavailableCTA = OverrideOrDefault({
+  overrideName: 'component:product-unavailable-cta',
 });
 
-type Props = {
-  currentPlatformKey: PlatformKey;
-  loading: boolean;
-  platform: PlatformIntegration | undefined;
-  project: Project | undefined;
+type Props = {platform: PlatformIntegration | undefined; project: Project};
+
+type ProjectCreationGettingStartedAnalyticsProps = {
+  platform: string;
+  products: ProductSolution[];
+  projectId: string;
+  variant: ProjectCreationVariant;
 };
 
-export function ProjectInstallPlatform({
-  loading,
-  project,
-  currentPlatformKey,
-  platform: currentPlatform,
-}: Props) {
+function ProjectCreationGettingStartedAnalytics({
+  platform,
+  products,
+  projectId,
+  variant,
+}: ProjectCreationGettingStartedAnalyticsProps) {
+  useRouteAnalyticsEventNames(
+    'project_creation.getting_started_viewed',
+    'Project Creation: Getting Started Viewed'
+  );
+  useRouteAnalyticsParams({platform, products, project_id: projectId, variant});
+
+  return null;
+}
+
+const platformParsers = {
+  projectCreationVariant: parseAsStringLiteral(['scm', 'legacy'] as const),
+  product: parseAsStringArray,
+};
+
+export function ProjectInstallPlatform({project, platform}: Props) {
   const organization = useOrganization();
-  const location = useLocation();
   const navigate = useNavigate();
-  const gettingStartedWithProjectContext = useContext(GettingStartedWithProjectContext);
-  const onboardingContext = useContext(OnboardingContext);
-  const {activateSidebar} = useOnboardingSidebar();
+  const [{projectCreationVariant: variantParam, product}] =
+    useQueryStates(platformParsers);
+  const projectCreationVariant = variantParam ?? undefined;
 
   const isSelfHosted = ConfigStore.get('isSelfHosted');
 
-  const products = useMemo(
-    () => decodeList(location.query.product ?? []) as ProductSolution[],
-    [location.query.product]
-  );
+  const onProductSelectionSync = useScmCreateProjectProductSync(project);
 
-  const {
-    data: projectAlertRules,
-    isPending: projectAlertRulesIsLoading,
-    isError: projectAlertRulesIsError,
-  } = useApiQuery<IssueAlertRule[]>(
-    [`/projects/${organization.slug}/${project?.slug}/rules/`],
-    {
-      enabled: !!project?.slug,
-      staleTime: 0,
-    }
-  );
+  // Attribute setup-docs analytics from the flow that actually created this
+  // project. Experiment enrollment alone is insufficient: users can visit
+  // getting-started for older or unrelated projects while still enrolled.
+  const docsFlow: DocsFlow | undefined =
+    projectCreationVariant === 'scm'
+      ? 'project-creation-scm'
+      : projectCreationVariant === 'legacy'
+        ? 'project-creation'
+        : undefined;
 
-  useEffect(() => {
-    if (!project || projectAlertRulesIsLoading || projectAlertRulesIsError) {
+  const products = product as ProductSolution[];
+
+  const redirectWithProjectSelection = (to: LocationDescriptorObject) => {
+    if (!project?.id) {
       return;
     }
+    // We need to persist and pin the project filter
+    // so the selection does not reset on further navigation
+    PageFiltersStore.updateProjects([Number(project?.id)], null);
+    PageFiltersStore.pin('projects', true);
+    setPageFiltersStorage(organization.slug, new Set(['projects']));
 
-    if (gettingStartedWithProjectContext.project?.id === project.id) {
-      return;
-    }
-
-    const platformKey = Object.keys(platforms).find(
-      // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
-      key => platforms[key].id === project.platform
-    );
-
-    if (!platformKey) {
-      return;
-    }
-
-    gettingStartedWithProjectContext.setProject({
-      id: project.id,
-      name: project.name,
-      // sometimes the team slug here can be undefined
-      teamSlug: project.team?.slug,
-      alertRules: projectAlertRules,
-      platform: {
-        // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
-        ...omit(platforms[platformKey], 'id'),
-        // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
-        key: platforms[platformKey].id,
-      } as OnboardingSelectedSDK,
-    });
-  }, [
-    gettingStartedWithProjectContext,
-    project,
-    projectAlertRules,
-    projectAlertRulesIsLoading,
-    projectAlertRulesIsError,
-  ]);
-
-  const platform: Platform = {
-    key: currentPlatformKey,
-    id: currentPlatform?.id,
-    name: currentPlatform?.name,
-    link: currentPlatform?.link,
+    navigate({...to, query: {...to.query, project: project?.id}});
   };
 
-  const openOnboardingSidebar = useCallback(() => {
-    if (isDemoModeEnabled()) {
-      return;
-    }
-
-    const tasks = getMergedTasks({
-      organization,
-      projects: project ? [project] : undefined,
-      onboardingContext,
-    });
-
-    const allDisplayedTasks = tasks.filter(task => task.display);
-    const doneTasks = allDisplayedTasks.filter(taskIsDone);
-
-    if (!(doneTasks.length >= allDisplayedTasks.length)) {
-      activateSidebar();
-    }
-  }, [onboardingContext, organization, project, activateSidebar]);
-
-  const redirectWithProjectSelection = useCallback(
-    (to: LocationDescriptorObject) => {
-      if (!project?.id) {
-        return;
-      }
-      // We need to persist and pin the project filter
-      // so the selection does not reset on further navigation
-      PageFiltersStore.updateProjects([Number(project?.id)], null);
-      PageFiltersStore.pin('projects', true);
-      setPageFiltersStorage(organization.slug, new Set(['projects']));
-
-      navigate({
-        ...to,
-        query: {
-          ...to.query,
-          project: project?.id,
-        },
-      });
-    },
-    [navigate, organization.slug, project?.id]
-  );
-
-  if (!project) {
-    return null;
-  }
-
-  if (!platform.id && platform.key !== 'other') {
+  if (!platform) {
     return <NotFound />;
   }
 
-  // because we fall back to 'other' this will always be defined
-  if (!currentPlatform) {
-    return null;
-  }
-
   const issueStreamLink = `/organizations/${organization.slug}/issues/`;
-  const showPerformancePrompt = performancePlatforms.includes(platform.id as PlatformKey);
-  const isGettingStarted = window.location.href.indexOf('getting-started') > 0;
   const showDocsWithProductSelection =
-    (platformProductAvailability[platform.key] ?? []).length > 0;
+    (platformProductAvailability[platform.id] ?? []).length > 0;
 
   return (
     <Fragment>
-      {!isSelfHosted && showDocsWithProductSelection && (
-        <ProductUnavailableCTAHook organization={organization} />
+      {projectCreationVariant && (
+        <ProjectCreationGettingStartedAnalytics
+          platform={platform.name ?? 'unknown'}
+          products={products}
+          projectId={project.id}
+          variant={projectCreationVariant}
+        />
       )}
-      <PlatformDocHeader projectSlug={project.slug} platform={platform} />
-      {platform.key === 'other' ? (
+      {!isSelfHosted && showDocsWithProductSelection && (
+        <ProductUnavailableCTA organization={organization} />
+      )}
+      <PlatformDocHeader
+        projectSlug={project.slug}
+        platform={platform}
+        projectCreationVariant={projectCreationVariant}
+      />
+      {platform.id === 'other' ? (
         <OtherPlatformsInfo
           projectSlug={project.slug}
           platform={platform.name ?? 'other'}
         />
       ) : (
         <SdkDocumentation
-          platform={currentPlatform}
+          platform={platform}
           organization={organization}
-          projectSlug={project.slug}
-          projectId={project.id}
+          project={project}
           activeProductSelection={products}
+          onProductSelectionSync={onProductSelectionSync}
+          docsFlow={docsFlow}
         />
       )}
       <div>
-        {isGettingStarted && showPerformancePrompt && (
-          <Feature
-            features="performance-view"
-            hookName="feature-disabled:performance-new-project"
-          >
-            {({hasFeature}) => {
-              if (hasFeature) {
-                return null;
-              }
-              return (
-                <StyledAlert type="info" showIcon>
-                  {t(
-                    `Your selected platform supports performance, but your organization does not have performance enabled.`
-                  )}
-                </StyledAlert>
-              );
-            }}
-          </Feature>
-        )}
-        <StyledButtonBar gap={1}>
-          <Button
-            priority="primary"
-            busy={loading}
-            onClick={() => {
-              trackAnalytics('onboarding.take_me_to_issues_clicked', {
-                organization,
-                platform: platform.name ?? 'unknown',
-                project_id: project.id,
-                products,
-              });
-              redirectWithProjectSelection({
-                pathname: issueStreamLink,
-              });
-              openOnboardingSidebar();
-            }}
-          >
-            {t('Take me to Issues')}
-          </Button>
-        </StyledButtonBar>
+        <Grid
+          flow={{zero: 'row', xl: 'column'}}
+          align="center"
+          gap="md"
+          marginTop="2xl"
+          width={{zero: 'auto', xl: 'max-content'}}
+        >
+          <PeekingBug>
+            <Button
+              variant="primary"
+              onClick={() => {
+                const analyticsParams = {
+                  organization,
+                  platform: platform.name ?? 'unknown',
+                  project_id: project.id,
+                  products,
+                };
+                if (projectCreationVariant) {
+                  trackAnalytics('project_creation.take_me_to_issues_clicked', {
+                    ...analyticsParams,
+                    variant: projectCreationVariant,
+                  });
+                } else {
+                  trackAnalytics('onboarding.take_me_to_issues_clicked', analyticsParams);
+                }
+                redirectWithProjectSelection({pathname: issueStreamLink});
+              }}
+            >
+              {t('Take me to Issues')}
+            </Button>
+          </PeekingBug>
+        </Grid>
       </div>
     </Fragment>
   );
 }
-
-const StyledButtonBar = styled(ButtonBar)`
-  margin-top: ${space(3)};
-  width: max-content;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    width: auto;
-    grid-row-gap: ${space(1)};
-    grid-auto-flow: row;
-  }
-`;
-
-const StyledAlert = styled(Alert)`
-  margin-top: ${space(2)};
-`;

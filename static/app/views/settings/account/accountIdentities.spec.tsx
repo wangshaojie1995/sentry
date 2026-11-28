@@ -6,26 +6,22 @@ import {
   waitFor,
 } from 'sentry-test/reactTestingLibrary';
 
-import AccountIdentities from 'sentry/views/settings/account/accountIdentities';
+import AccountIdentities from './accountIdentities';
 
 const ENDPOINT = '/users/me/user-identities/';
 
-describe('AccountIdentities', function () {
-  beforeEach(function () {
+describe('AccountIdentities', () => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('renders empty', function () {
-    MockApiClient.addMockResponse({
-      url: ENDPOINT,
-      method: 'GET',
-      body: [],
-    });
+  it('renders empty', () => {
+    MockApiClient.addMockResponse({url: ENDPOINT, method: 'GET', body: []});
 
     render(<AccountIdentities />);
   });
 
-  it('renders list', async function () {
+  it('renders list', async () => {
     MockApiClient.addMockResponse({
       url: ENDPOINT,
       method: 'GET',
@@ -33,20 +29,14 @@ describe('AccountIdentities', function () {
         {
           category: 'social-identity',
           id: '1',
-          provider: {
-            key: 'github',
-            name: 'GitHub',
-          },
+          provider: {key: 'github', name: 'GitHub'},
           status: 'can_disconnect',
           organization: null,
         },
         {
           category: 'org-identity',
           id: '2',
-          provider: {
-            key: 'google',
-            name: 'Google',
-          },
+          provider: {key: 'google', name: 'Google'},
           status: 'needed_for_global_auth',
           organization: null,
         },
@@ -63,7 +53,7 @@ describe('AccountIdentities', function () {
     expect(await screen.findByText('Google')).toBeInTheDocument();
   });
 
-  it('renders loading error', async function () {
+  it('renders loading error', async () => {
     MockApiClient.addMockResponse({
       url: ENDPOINT,
       method: 'GET',
@@ -77,7 +67,7 @@ describe('AccountIdentities', function () {
     ).toBeInTheDocument();
   });
 
-  it('disconnects identity', async function () {
+  it('disconnects identity', async () => {
     MockApiClient.addMockResponse({
       url: ENDPOINT,
       method: 'GET',
@@ -85,10 +75,7 @@ describe('AccountIdentities', function () {
         {
           category: 'social-identity',
           id: '1',
-          provider: {
-            key: 'github',
-            name: 'GitHub',
-          },
+          provider: {key: 'github', name: 'GitHub'},
           status: 'can_disconnect',
           organization: null,
         },
@@ -97,10 +84,7 @@ describe('AccountIdentities', function () {
 
     render(<AccountIdentities />);
 
-    const disconnectRequest = {
-      url: `${ENDPOINT}social-identity/1/`,
-      method: 'DELETE',
-    };
+    const disconnectRequest = {url: `${ENDPOINT}social-identity/1/`, method: 'DELETE'};
 
     const mock = MockApiClient.addMockResponse(disconnectRequest);
 
@@ -119,9 +103,7 @@ describe('AccountIdentities', function () {
     expect(mock).toHaveBeenCalledTimes(1);
     expect(mock).toHaveBeenCalledWith(
       `${ENDPOINT}social-identity/1/`,
-      expect.objectContaining({
-        method: 'DELETE',
-      })
+      expect.objectContaining({method: 'DELETE'})
     );
   });
 });

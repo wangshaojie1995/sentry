@@ -2,41 +2,56 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from typing import Any
 
 import orjson
 import sentry_sdk
+from django.db import router, transaction
 from django.utils import timezone
 from sentry_protos.snuba.v1.endpoint_create_subscription_pb2 import CreateSubscriptionRequest
 from sentry_protos.snuba.v1.endpoint_time_series_pb2 import TimeSeriesRequest
+from sentry_sdk import traces
+from snuba_sdk import Request
+from taskbroker_client.retry import Retry
 
-from sentry import features
+from sentry.exceptions import IncompatibleMetricsQuery, InvalidSearchQuery
+from sentry.search.events.types import ParamsType
 from sentry.snuba.dataset import Dataset, EntityKey
 from sentry.snuba.entity_subscription import (
+    BaseEntitySubscription,
     get_entity_key_from_query_builder,
     get_entity_key_from_request,
     get_entity_key_from_snuba_query,
     get_entity_subscription,
     get_entity_subscription_from_snuba_query,
 )
-from sentry.snuba.models import QuerySubscription, SnubaQuery
+from sentry.snuba.models import ExtrapolationMode, QuerySubscription, SnubaQuery
 from sentry.snuba.utils import build_query_strings
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import alerts_tasks
 from sentry.utils import metrics, snuba_rpc
+from sentry.utils.cursored_scheduler import CursoredScheduler
 from sentry.utils.snuba import SNUBA_INFO, SnubaError, _snuba_pool
 
 logger = logging.getLogger(__name__)
 
 
 SUBSCRIPTION_STATUS_MAX_AGE = timedelta(minutes=10)
+# How long a subscription's query must keep failing to build before we mark it BROKEN.
+# Some failures are transient, e.g. a metrics filter value that hasn't been indexed yet.
+BROKEN_GRACE_PERIOD = timedelta(hours=1)
+
+
+class SubscriptionError(Exception):
+    pass
 
 
 @instrumented_task(
     name="sentry.snuba.tasks.create_subscription_in_snuba",
-    queue="subscriptions",
-    default_retry_delay=5,
-    max_retries=5,
+    namespace=alerts_tasks,
+    retry=Retry(times=5, delay=5),
 )
-def create_subscription_in_snuba(query_subscription_id, **kwargs):
+def create_subscription_in_snuba(query_subscription_id: int, **kwargs: Any) -> None:
     """
     Task to create a corresponding subscription in Snuba from a `QuerySubscription` in
     Sentry. We store the snuba subscription id locally on success.
@@ -57,19 +72,22 @@ def create_subscription_in_snuba(query_subscription_id, **kwargs):
         # into this state. Just attempt to delete the existing subscription and then
         # create a new one.
         query_dataset = Dataset(subscription.snuba_query.dataset)
-        entity_key = get_entity_key_from_snuba_query(
-            subscription.snuba_query, subscription.project.organization_id, subscription.project_id
-        )
-        try:
-            _delete_from_snuba(
-                query_dataset,
-                subscription.subscription_id,
-                entity_key,
-            )
-        except SnubaError:
-            logger.exception("Failed to delete subscription")
+        entity_key = _get_entity_key_for_delete(subscription, "create")
+        if entity_key is not None:
+            try:
+                _delete_from_snuba(
+                    query_dataset,
+                    subscription.subscription_id,
+                    entity_key,
+                )
+            except SnubaError:
+                logger.exception("Failed to delete subscription")
 
-    subscription_id = _create_in_snuba(subscription)
+    try:
+        subscription_id = _create_in_snuba(subscription)
+    except SubscriptionError as e:
+        _maybe_mark_broken(subscription, "create", e)
+        return
     subscription.update(
         status=QuerySubscription.Status.ACTIVE.value, subscription_id=subscription_id
     )
@@ -77,18 +95,17 @@ def create_subscription_in_snuba(query_subscription_id, **kwargs):
 
 @instrumented_task(
     name="sentry.snuba.tasks.update_subscription_in_snuba",
-    queue="subscriptions",
-    default_retry_delay=5,
-    max_retries=5,
+    namespace=alerts_tasks,
+    retry=Retry(times=5, delay=5),
 )
 def update_subscription_in_snuba(
-    query_subscription_id,
-    old_query_type=None,
-    old_dataset=None,
-    old_aggregate=None,
-    old_query=None,
-    **kwargs,
-):
+    query_subscription_id: int,
+    old_query_type: int | None = None,
+    old_dataset: str | None = None,
+    old_aggregate: str | None = None,
+    old_query: str | None = None,
+    **kwargs: Any,
+) -> None:
     """
     Task to update a corresponding subscription in Snuba from a `QuerySubscription` in
     Sentry. Updating in Snuba means deleting the existing subscription, then creating a
@@ -115,35 +132,48 @@ def update_subscription_in_snuba(
         aggregate = (
             old_aggregate if old_aggregate is not None else subscription.snuba_query.aggregate
         )
-        old_entity_subscription = get_entity_subscription(
-            query_type,
-            dataset,
-            aggregate,
-            subscription.snuba_query.time_window,
-            extra_fields={
-                "org_id": subscription.project.organization_id,
-                "event_types": subscription.snuba_query.event_types,
-            },
-        )
-        old_entity_key = (
-            EntityKey.EAPSpans
-            if dataset == Dataset.EventsAnalyticsPlatform
-            else get_entity_key_from_query_builder(
-                old_entity_subscription.build_query_builder(
-                    query,
-                    [subscription.project_id],
-                    None,
-                    {"organization_id": subscription.project.organization_id},
-                ),
+        try:
+            old_entity_subscription = get_entity_subscription(
+                query_type,
+                dataset,
+                aggregate,
+                subscription.snuba_query.time_window,
+                extra_fields={
+                    "org_id": subscription.project.organization_id,
+                    "event_types": subscription.snuba_query.event_types,
+                    "extrapolation_mode": ExtrapolationMode(
+                        subscription.snuba_query.extrapolation_mode
+                    ),
+                },
             )
-        )
-        _delete_from_snuba(
-            Dataset(dataset),
-            subscription.subscription_id,
-            old_entity_key,
-        )
+            old_entity_key: EntityKey | None = (
+                EntityKey.EAPItems
+                if dataset == Dataset.EventsAnalyticsPlatform
+                else get_entity_key_from_query_builder(
+                    old_entity_subscription.build_query_builder(
+                        query,
+                        [subscription.project_id],
+                        None,
+                        {"organization_id": subscription.project.organization_id},
+                        skip_field_validation_for_entity_subscription_deletion=True,
+                    ),
+                )
+            )
+        except (InvalidSearchQuery, IncompatibleMetricsQuery):
+            _record_unresolved_entity_key("update")
+            old_entity_key = None
+        if old_entity_key is not None:
+            _delete_from_snuba(
+                Dataset(dataset),
+                subscription.subscription_id,
+                old_entity_key,
+            )
 
-    subscription_id = _create_in_snuba(subscription)
+    try:
+        subscription_id = _create_in_snuba(subscription)
+    except SubscriptionError as e:
+        _maybe_mark_broken(subscription, "update", e)
+        return
     subscription.update(
         status=QuerySubscription.Status.ACTIVE.value, subscription_id=subscription_id
     )
@@ -151,11 +181,10 @@ def update_subscription_in_snuba(
 
 @instrumented_task(
     name="sentry.snuba.tasks.delete_subscription_from_snuba",
-    queue="subscriptions",
-    default_retry_delay=5,
-    max_retries=5,
+    namespace=alerts_tasks,
+    retry=Retry(times=5, delay=5),
 )
-def delete_subscription_from_snuba(query_subscription_id, **kwargs):
+def delete_subscription_from_snuba(query_subscription_id: int, **kwargs: Any) -> None:
     """
     Task to delete a corresponding subscription in Snuba from a `QuerySubscription` in
     Sentry.
@@ -179,17 +208,18 @@ def delete_subscription_from_snuba(query_subscription_id, **kwargs):
 
     if subscription.subscription_id is not None and subscription.snuba_query is not None:
         query_dataset = Dataset(subscription.snuba_query.dataset)
-        entity_key = get_entity_key_from_snuba_query(
-            subscription.snuba_query,
-            subscription.project.organization_id,
-            subscription.project_id,
-            skip_field_validation_for_entity_subscription_deletion=True,
-        )
-        _delete_from_snuba(
-            query_dataset,
-            subscription.subscription_id,
-            entity_key,
-        )
+        if query_dataset == Dataset.PerformanceMetrics:
+            # Snuba dropped the generic_metrics dataset and its subscriptions, and the indexer
+            # can no longer resolve the tags these queries use, so only the local rows remain.
+            metrics.incr("snuba.subscriptions.delete.removed_dataset")
+        else:
+            entity_key = _get_entity_key_for_delete(subscription, "delete")
+            if entity_key is not None:
+                _delete_from_snuba(
+                    query_dataset,
+                    subscription.subscription_id,
+                    entity_key,
+                )
 
     if subscription.status == QuerySubscription.Status.DELETING.value:
         snuba_query = subscription.snuba_query
@@ -206,50 +236,133 @@ def delete_subscription_from_snuba(query_subscription_id, **kwargs):
         subscription.update(subscription_id=None)
 
 
-def _create_in_snuba(subscription: QuerySubscription) -> str:
-    with sentry_sdk.start_span(op="snuba.tasks", name="create_in_snuba") as span:
-        span.set_tag(
-            "uses_metrics_layer",
-            features.has("organizations:use-metrics-layer", subscription.project.organization),
-        )
-        span.set_tag("dataset", subscription.snuba_query.dataset)
+def _record_unresolved_entity_key(action: str) -> None:
+    # We can't tell Snuba which entity to delete from, so we leave the Snuba
+    # subscription in place. Once no QuerySubscription has its subscription_id, the
+    # subscription consumer deletes it when its next result arrives.
+    metrics.incr("snuba.subscriptions.entity_key_unresolved", tags={"action": action})
 
-        snuba_query = subscription.snuba_query
-        entity_subscription = get_entity_subscription_from_snuba_query(
-            snuba_query,
+
+def _get_entity_key_for_delete(subscription: QuerySubscription, action: str) -> EntityKey | None:
+    try:
+        return get_entity_key_from_snuba_query(
+            subscription.snuba_query,
             subscription.project.organization_id,
+            subscription.project_id,
+            skip_field_validation_for_entity_subscription_deletion=True,
         )
-        query_string = build_query_strings(subscription, snuba_query).query_string
-        if entity_subscription.dataset == Dataset.EventsAnalyticsPlatform:
-            rpc_time_series_request = entity_subscription.build_rpc_request(
-                query=query_string,
-                project_ids=[subscription.project_id],
-                environment=snuba_query.environment,
-                params={
-                    "organization_id": subscription.project.organization_id,
-                    "project_id": [subscription.project_id],
-                },
-            )
-            return _create_rpc_in_snuba(
-                subscription, snuba_query, rpc_time_series_request, entity_subscription
-            )
-        else:
-            snql_query = entity_subscription.build_query_builder(
-                query=query_string,
-                project_ids=[subscription.project_id],
-                environment=snuba_query.environment,
-                params={
-                    "organization_id": subscription.project.organization_id,
-                    "project_id": [subscription.project_id],
-                },
-            ).get_snql_query()
+    except (InvalidSearchQuery, IncompatibleMetricsQuery):
+        _record_unresolved_entity_key(action)
+        return None
 
-            return _create_snql_in_snuba(subscription, snuba_query, snql_query, entity_subscription)
+
+def _maybe_mark_broken(
+    subscription: QuerySubscription, action: str, error: SubscriptionError
+) -> bool:
+    """
+    Marks a subscription whose query has failed to build, or been rejected by Snuba,
+    for longer than BROKEN_GRACE_PERIOD as BROKEN, so that `subscription_checker` stops
+    retrying it.
+    Until then, it's left as is for `subscription_checker` to retry.
+    Returns whether the subscription was marked BROKEN.
+    """
+    with transaction.atomic(router.db_for_write(QuerySubscription)):
+        # Check against the locked row, so that we skip if a concurrent edit or delete
+        # changed its status or restarted the grace period since we loaded it.
+        # Model.update (rather than QuerySet.update) clears the cached subscription_id
+        # lookup.
+        current = QuerySubscription.objects.select_for_update().get_or_none(
+            id=subscription.id, status=subscription.status
+        )
+        if current is None or (
+            current.date_updated is not None
+            and timezone.now() - current.date_updated < BROKEN_GRACE_PERIOD
+        ):
+            return False
+        current.update(
+            status=QuerySubscription.Status.BROKEN.value,
+            subscription_id=None,
+            date_updated=timezone.now(),
+        )
+
+    tags = {
+        "action": action,
+        "dataset": subscription.snuba_query.dataset,
+        "error_type": type(error.__cause__ or error).__name__,
+    }
+    metrics.incr("snuba.subscriptions.marked_broken", tags=tags)
+    # Already-BROKEN subscriptions aren't retried, so this reports each one once.
+    sentry_sdk.capture_exception(
+        error,
+        tags=tags,
+        contexts={
+            "query_subscription": {
+                "id": subscription.id,
+                "snuba_query_id": subscription.snuba_query_id,
+            }
+        },
+    )
+    return True
+
+
+def _create_in_snuba(subscription: QuerySubscription) -> str:
+    with traces.start_span(
+        name="create_in_snuba",
+        attributes={
+            "sentry.op": "snuba.tasks",
+            "dataset": subscription.snuba_query.dataset,
+        },
+    ):
+        snuba_query = subscription.snuba_query
+        entity_subscription, request = _build_snuba_request(subscription)
+        if isinstance(request, TimeSeriesRequest):
+            return _create_rpc_in_snuba(subscription, snuba_query, request, entity_subscription)
+        return _create_snql_in_snuba(subscription, snuba_query, request, entity_subscription)
+
+
+def _build_snuba_request(
+    subscription: QuerySubscription,
+) -> tuple[BaseEntitySubscription, TimeSeriesRequest | Request]:
+    """
+    Builds the request used to create the subscription in Snuba.
+    Raises SubscriptionError if the query can't be built.
+    """
+    snuba_query = subscription.snuba_query
+    entity_subscription = get_entity_subscription_from_snuba_query(
+        snuba_query,
+        subscription.project.organization_id,
+    )
+    query_string = build_query_strings(subscription, snuba_query).query_string
+    params: ParamsType = {
+        "organization_id": subscription.project.organization_id,
+        "project_id": [subscription.project_id],
+    }
+    try:
+        if entity_subscription.dataset == Dataset.EventsAnalyticsPlatform:
+            return entity_subscription, entity_subscription.build_rpc_request(
+                query=query_string,
+                project_ids=[subscription.project_id],
+                environment=snuba_query.environment,
+                params=params,
+            )
+        return entity_subscription, entity_subscription.build_query_builder(
+            query=query_string,
+            project_ids=[subscription.project_id],
+            environment=snuba_query.environment,
+            params=params,
+        ).get_snql_query()
+    except (InvalidSearchQuery, IncompatibleMetricsQuery) as e:
+        raise SubscriptionError(e) from e
 
 
 # This indirection function only exists such that snql queries can be rewritten
 # by sentry.utils.pytest.metrics
-def _create_snql_in_snuba(subscription, snuba_query, snql_query, entity_subscription):
+def _create_snql_in_snuba(
+    subscription: QuerySubscription,
+    snuba_query: SnubaQuery,
+    snql_query: Request,
+    entity_subscription: BaseEntitySubscription,
+) -> str:
     body = {
         "project_id": subscription.project_id,
         "query": str(snql_query.query),
@@ -260,7 +373,7 @@ def _create_snql_in_snuba(subscription, snuba_query, snql_query, entity_subscrip
     if SNUBA_INFO:
         import pprint
 
-        print(  # NOQA: only prints when an env variable is set
+        print(  # noqa: S002, T201 -- only prints when an env variable is set
             f"subscription.body:\n {pprint.pformat(body)}"
         )
 
@@ -274,14 +387,29 @@ def _create_snql_in_snuba(subscription, snuba_query, snql_query, entity_subscrip
     )
     if response.status != 202:
         metrics.incr("snuba.snql.subscription.http.error", tags={"dataset": snuba_query.dataset})
-        raise SnubaError("HTTP %s response from Snuba!" % response.status)
+        error = SnubaError(
+            f"HTTP {response.status} response from Snuba: {_response_text(response.data)}"
+        )
+        # Snuba rejected the subscription itself (e.g. an out-of-range time window), so
+        # retrying won't help. Rate limiting is transient, so it's retried as usual.
+        if 400 <= response.status < 500 and response.status != 429:
+            raise SubscriptionError(error) from error
+        raise error
 
-    return orjson.loads(response.data)["subscription_id"]
+    subscription_id = orjson.loads(response.data)["subscription_id"]
+    return subscription_id
+
+
+def _response_text(data: bytes) -> str:
+    return data[:500].decode("utf-8", errors="replace")
 
 
 def _create_rpc_in_snuba(
-    subscription, snuba_query, rpc_time_series_request: TimeSeriesRequest, entity_subscription
-):
+    subscription: QuerySubscription,
+    snuba_query: SnubaQuery,
+    rpc_time_series_request: TimeSeriesRequest,
+    entity_subscription: BaseEntitySubscription,
+) -> str:
     subscription_request = CreateSubscriptionRequest(
         time_series_request=rpc_time_series_request,
         time_window_secs=snuba_query.time_window,
@@ -290,8 +418,10 @@ def _create_rpc_in_snuba(
 
     try:
         response = snuba_rpc.create_subscription(subscription_request)
-    except snuba_rpc.SnubaRPCError:
+    except snuba_rpc.SnubaRPCError as e:
         metrics.incr("snuba.snql.subscription.http.error", tags={"dataset": snuba_query.dataset})
+        if isinstance(e, snuba_rpc.SnubaRPCBadRequest):
+            raise SubscriptionError(e) from e
         raise
 
     return response.subscription_id
@@ -302,14 +432,16 @@ def _delete_from_snuba(dataset: Dataset, subscription_id: str, entity_key: Entit
         "DELETE", f"/{dataset.value}/{entity_key.value}/subscriptions/{subscription_id}"
     )
     if response.status != 202:
-        raise SnubaError("HTTP %s response from Snuba!" % response.status)
+        raise SnubaError(
+            f"HTTP {response.status} response from Snuba: {_response_text(response.data)}"
+        )
 
 
 @instrumented_task(
     name="sentry.snuba.tasks.subscription_checker",
-    queue="subscriptions",
+    namespace=alerts_tasks,
 )
-def subscription_checker(**kwargs):
+def subscription_checker(**kwargs: Any) -> None:
     """
     Checks for subscriptions stuck in a transition status and attempts to repair them
     """
@@ -322,9 +454,14 @@ def subscription_checker(**kwargs):
         ),
         date_updated__lt=timezone.now() - SUBSCRIPTION_STATUS_MAX_AGE,
     ):
-        with sentry_sdk.start_span(op="repair_subscription") as span:
-            span.set_data("subscription_id", subscription.id)
-            span.set_data("status", subscription.status)
+        with traces.start_span(
+            name="repair_subscription",
+            attributes={
+                "sentry.op": "repair_subscription",
+                "subscription_id": subscription.id,
+                "status": subscription.status,
+            },
+        ):
             count += 1
             if subscription.status == QuerySubscription.Status.CREATING.value:
                 create_subscription_in_snuba.delay(query_subscription_id=subscription.id)
@@ -334,3 +471,62 @@ def subscription_checker(**kwargs):
                 delete_subscription_from_snuba.delay(query_subscription_id=subscription.id)
 
     metrics.incr("snuba.subscriptions.repair", amount=count)
+
+
+@instrumented_task(
+    name="sentry.snuba.tasks.recheck_broken_subscription",
+    namespace=alerts_tasks,
+)
+def recheck_broken_subscription(query_subscription_id: int, **kwargs: Any) -> None:
+    """
+    Checks whether a BROKEN subscription is valid now (e.g. a removed environment was
+    restored) by creating it in Snuba. If its query still can't be built, or Snuba still
+    rejects it, it stays BROKEN without being reported again.
+    """
+    try:
+        subscription = QuerySubscription.objects.get(id=query_subscription_id)
+    except QuerySubscription.DoesNotExist:
+        return
+    if subscription.status != QuerySubscription.Status.BROKEN.value:
+        return
+
+    try:
+        subscription_id = _create_in_snuba(subscription)
+    except SubscriptionError:
+        metrics.incr("snuba.subscriptions.broken.verified")
+        return
+
+    with transaction.atomic(router.db_for_write(QuerySubscription)):
+        # Edits and deletes change the status and date_updated, so this only matches if
+        # the subscription wasn't modified during the Snuba call.
+        current = QuerySubscription.objects.select_for_update().get_or_none(
+            id=subscription.id,
+            status=QuerySubscription.Status.BROKEN.value,
+            date_updated=subscription.date_updated,
+        )
+        if current is None:
+            # The new Snuba subscription is unreferenced, so the consumer deletes it when
+            # it sees its results.
+            return
+        current.update(
+            status=QuerySubscription.Status.ACTIVE.value,
+            subscription_id=subscription_id,
+            date_updated=timezone.now(),
+        )
+    metrics.incr("snuba.subscriptions.broken.recovered")
+
+
+# Re-check regularly so that broken subscriptions get re-enabled automatically once
+# their queries can be built again.
+@instrumented_task(
+    name="sentry.snuba.tasks.schedule_broken_subscription_rechecks",
+    namespace=alerts_tasks,
+)
+def schedule_broken_subscription_rechecks(**kwargs: Any) -> None:
+    CursoredScheduler(
+        name="snuba_broken_subscription_recheck",
+        schedule_key="snuba-broken-subscription-recheck",
+        queryset=QuerySubscription.objects.filter(status=QuerySubscription.Status.BROKEN.value),
+        task=recheck_broken_subscription,
+        cycle_duration=timedelta(days=1),
+    ).tick()

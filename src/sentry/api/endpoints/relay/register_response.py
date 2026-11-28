@@ -1,4 +1,5 @@
 import orjson
+from django.conf import settings
 from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.request import Request
@@ -6,15 +7,15 @@ from rest_framework.response import Response
 from sentry_relay.auth import validate_register_response
 from sentry_relay.exceptions import UnpackErrorSignatureExpired
 
-from sentry import options
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.authentication import is_internal_relay, relay_from_id
-from sentry.api.base import Endpoint, region_silo_endpoint
+from sentry.api.base import Endpoint, internal_cell_silo_endpoint
 from sentry.api.endpoints.relay.constants import RELAY_AUTH_RATE_LIMITS
 from sentry.api.serializers import serialize
 from sentry.models.relay import Relay, RelayUsage
 from sentry.relay.utils import get_header_relay_id, get_header_relay_signature
+from sentry.tasks.process_buffer import buffer_incr
 
 from . import RelayIdSerializer
 
@@ -23,7 +24,7 @@ class RelayRegisterResponseSerializer(RelayIdSerializer):
     token = serializers.CharField(required=True)
 
 
-@region_silo_endpoint
+@internal_cell_silo_endpoint
 class RelayRegisterResponseEndpoint(Endpoint):
     publish_status = {
         "POST": ApiPublishStatus.PRIVATE,
@@ -60,7 +61,7 @@ class RelayRegisterResponseEndpoint(Endpoint):
                 {"detail": "Missing relay signature"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        secret = options.get("system.secret-key")
+        secret = settings.SECRET_KEY
 
         try:
             validated = validate_register_response(request.body, sig, secret)
@@ -101,9 +102,12 @@ class RelayRegisterResponseEndpoint(Endpoint):
             except RelayUsage.DoesNotExist:
                 RelayUsage.objects.create(relay_id=relay_id, version=version, public_key=public_key)
             else:
-                relay_usage.last_seen = timezone.now()
-                relay_usage.public_key = public_key
-                relay_usage.save()
+                buffer_incr(
+                    model=RelayUsage,
+                    columns={},
+                    filters={"id": relay_usage.id},
+                    extra={"last_seen": timezone.now(), "public_key": public_key},
+                )
 
         assert relay is not None
         return Response(serialize({"relay_id": relay.relay_id}))

@@ -1,7 +1,5 @@
 ---
-created: '2024-11-08T22:03:16.451923+00:00'
-creator: sentry
-source: tests/sentry/grouping/test_fingerprinting.py
+source: tests/sentry/grouping/test_fingerprinting.py::test_event_hash_variant
 ---
 config:
   rules:
@@ -16,7 +14,8 @@ config:
       - sentry.*
     - - level
       - ERROR
-    text: logger:"sentry.*" level:"ERROR" -> "log-{{ logger }}-{{ level }}"
+    text: logger:"sentry.*" level:"ERROR" -> "log-", "{{ logger }}", "-", "{{ level
+      }}"
   version: 1
 fingerprint:
 - log-
@@ -25,8 +24,12 @@ fingerprint:
 - '{{ level }}'
 title: Love not found.
 variants:
-  custom_fingerprint:
-    matched_rule: logger:"sentry.*" level:"ERROR" -> "log-{{ logger }}-{{ level }}"
+  custom_server_fingerprint:
+    contributes: true
+    hint: null
+    key: custom_server_fingerprint
+    matched_rule: logger:"sentry.*" level:"ERROR" -> "log-", "{{ logger }}", "-",
+      "{{ level }}"
     type: custom_fingerprint
     values:
     - log-
@@ -36,5 +39,8 @@ variants:
   default:
     component:
       contributes: false
-      hint: custom fingerprint takes precedence
+      hint: ignored because custom server fingerprint takes precedence
+    contributes: false
+    hint: ignored because custom server fingerprint takes precedence
+    key: message
     type: component

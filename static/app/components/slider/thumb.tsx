@@ -1,32 +1,30 @@
-import {forwardRef, useRef} from 'react';
+import {useRef} from 'react';
+import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 import type {AriaSliderThumbOptions} from '@react-aria/slider';
 import {useSliderThumb} from '@react-aria/slider';
+import {mergeRefs} from '@react-aria/utils';
 import {VisuallyHidden} from '@react-aria/visually-hidden';
 import type {SliderState} from '@react-stately/slider';
 
-import {space} from 'sentry/styles/space';
-import mergeRefs from 'sentry/utils/mergeRefs';
-
-export interface SliderThumbProps extends Omit<AriaSliderThumbOptions, 'inputRef'> {
+interface SliderThumbProps extends Omit<AriaSliderThumbOptions, 'inputRef'> {
   getFormattedValue: (value: number) => React.ReactNode;
   state: SliderState;
   error?: boolean;
+  ref?: React.Ref<HTMLInputElement>;
   showLabel?: boolean;
 }
 
-function BaseSliderThumb(
-  {
-    index,
-    state,
-    trackRef,
-    error = false,
-    getFormattedValue,
-    showLabel,
-    ...props
-  }: SliderThumbProps,
-  forwardedRef: React.ForwardedRef<HTMLInputElement>
-) {
+export function SliderThumb({
+  index,
+  state,
+  trackRef,
+  error = false,
+  getFormattedValue,
+  showLabel,
+  ref,
+  ...props
+}: SliderThumbProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const {thumbProps, inputProps, isDisabled, isFocused} = useSliderThumb(
     {...props, index, trackRef, inputRef, validationState: error ? 'invalid' : 'valid'},
@@ -55,15 +53,11 @@ function BaseSliderThumb(
         </SliderThumbLabel>
       )}
       <VisuallyHidden>
-        <input ref={mergeRefs([inputRef, forwardedRef])} {...inputProps} />
+        <input ref={mergeRefs(inputRef, ref)} {...inputProps} />
       </VisuallyHidden>
     </SliderThumbWrap>
   );
 }
-
-const SliderThumb = forwardRef(BaseSliderThumb);
-
-export {SliderThumb};
 
 const SliderThumbWrap = styled('div')<{
   error: boolean;
@@ -74,47 +68,47 @@ const SliderThumbWrap = styled('div')<{
   width: 1rem;
   height: 1rem;
   border-radius: 50%;
-  background: ${p => p.theme.active};
-  color: ${p => p.theme.activeText};
-  border: solid 2px ${p => p.theme.background};
+  background: ${p => p.theme.tokens.background.accent.vibrant};
+  color: ${p => p.theme.tokens.interactive.link.accent.rest};
+  border: solid 2px ${p => p.theme.tokens.border.primary};
   cursor: pointer;
   transition:
     box-shadow 0.1s,
     background 0.1s;
 
   &:hover {
-    background: ${p => p.theme.activeHover};
+    background: ${p => p.theme.tokens.interactive.chonky.embossed.accent.chonk};
   }
 
   ${p =>
     p.error &&
-    `
-    background: ${p.theme.error};
-    color: ${p.theme.errorText};
+    css`
+      background: ${p.theme.tokens.background.danger.vibrant};
+      color: ${p.theme.tokens.content.danger};
 
-    &:hover {
-      background: ${p.theme.error};
-    }
-  `}
+      &:hover {
+        background: ${p.theme.tokens.background.danger.vibrant};
+      }
+    `}
 
   ${p =>
     p.isFocused &&
-    `
-      box-shadow: 0 0 0 2px ${p.error ? p.theme.errorFocus : p.theme.focus};
-      z-index:1;
+    css`
+      box-shadow: 0 0 0 2px ${p.theme.tokens.focus[p.error ? 'invalid' : 'default']};
+      z-index: 1;
     `}
 
-    ${p =>
+  ${p =>
     p.isDisabled &&
-    `
-        cursor: initial;
-        background: ${p.theme.subText};
-        color: ${p.theme.subText};
+    css`
+      cursor: initial;
+      background: ${p.theme.tokens.background.secondary};
+      color: ${p.theme.tokens.content.disabled};
 
-        &:hover {
-          background: ${p.theme.subText};
-        }
-      `};
+      &:hover {
+        background: ${p.theme.tokens.background.secondary};
+      }
+    `}
 
   /* Extend click area */
   &::before {
@@ -131,9 +125,9 @@ const SliderThumbWrap = styled('div')<{
 
 const SliderThumbLabel = styled('span')`
   position: absolute;
-  bottom: calc(100% + ${space(0.25)});
+  bottom: calc(100% + ${p => p.theme.space['2xs']});
 
-  font-size: ${p => p.theme.fontSizeSmall};
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-size: ${p => p.theme.font.size.sm};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   font-variant-numeric: tabular-nums;
 `;

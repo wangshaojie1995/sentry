@@ -1,75 +1,68 @@
 import {useState} from 'react';
-import styled from '@emotion/styled';
+import {IconStar} from '@sentry/icons/star';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import {update} from 'sentry/actionCreators/projects';
-import {Button} from 'sentry/components/button';
-import {IconStar} from 'sentry/icons';
+import {Button, type ButtonProps} from '@sentry/scraps/button';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {useMutation} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
 
-type Props = {
+import {useUpdateProjectBookmark} from './useUpdateProjectBookmark';
+
+interface BookmarkStarProps extends Omit<
+  ButtonProps,
+  'as' | 'onToggle' | 'tooltipProps'
+> {
   organization: Organization;
   project: Project;
-  className?: string;
   onToggle?: (isBookmarked: boolean) => void;
-};
+  /**
+   * Called once the bookmark request finishes, whether it succeeded or failed. The
+   * projects store holds the final bookmark state by then.
+   */
+  onToggleSettled?: () => void;
+  tooltipProps?: Omit<NonNullable<ButtonProps['tooltipProps']>, 'title'>;
+}
 
-function BookmarkStar({className, organization, project, onToggle}: Props) {
-  const api = useApi({persistInFlight: true});
+export function BookmarkStarIcon({isBookmarked}: {isBookmarked: boolean}) {
+  return <IconStar variant={isBookmarked ? 'warning' : 'muted'} isSolid={isBookmarked} />;
+}
+
+export function BookmarkStar({
+  organization,
+  project,
+  onToggle,
+  onToggleSettled,
+  tooltipProps,
+  ...props
+}: BookmarkStarProps) {
   const [isBookmarked, setIsBookmarked] = useState(project.isBookmarked);
 
-  const {mutate: handleBookmarkToggle, isPending: isBookmarking} = useMutation({
-    mutationFn: (variables: {isBookmarked: boolean}) => {
-      return update(api, {
-        orgId: organization.slug,
-        projectId: project.slug,
-        data: {isBookmarked: variables.isBookmarked},
-      });
-    },
-    onMutate: variables => {
-      onToggle?.(variables.isBookmarked);
-      setIsBookmarked(variables.isBookmarked);
-    },
-    onError: (_data, variables) => {
-      addErrorMessage(t('Unable to toggle bookmark for %s', project.slug));
-      setIsBookmarked(!variables.isBookmarked);
-    },
-  });
-
-  const label = isBookmarked ? t('Remove Bookmark') : t('Bookmark');
+  const {mutate: handleBookmarkToggle, isPending: isBookmarking} =
+    useUpdateProjectBookmark({
+      organization,
+      onMutate: variables => {
+        onToggle?.(variables.isBookmarked);
+        setIsBookmarked(variables.isBookmarked);
+      },
+      onError: variables => setIsBookmarked(!variables.isBookmarked),
+      onSettled: () => onToggleSettled?.(),
+    });
 
   return (
-    <BookmarkStarButton
-      title={label}
-      aria-label={label}
+    <Button
+      tooltipProps={{
+        ...tooltipProps,
+        title: isBookmarked ? t('Remove Bookmark') : t('Bookmark'),
+      }}
+      aria-label={isBookmarked ? t('Remove Bookmark') : t('Bookmark')}
       aria-pressed={isBookmarked}
       busy={isBookmarking}
-      onClick={() => handleBookmarkToggle({isBookmarked: !isBookmarked})}
+      onClick={() => handleBookmarkToggle({project, isBookmarked: !isBookmarked})}
       size="zero"
-      borderless
-      className={className}
-      icon={
-        <IconStar color={isBookmarked ? 'yellow300' : 'subText'} isSolid={isBookmarked} />
-      }
+      variant="transparent"
+      icon={<BookmarkStarIcon isBookmarked={isBookmarked} />}
+      {...props}
     />
   );
 }
-
-const BookmarkStarButton = styled(Button)`
-  border-radius: 50%;
-  width: 24px;
-  height: 24px;
-  margin: -${space(0.5)};
-
-  svg {
-    /* Negative margin for visual centering within the button */
-    margin-top: -1px;
-  }
-`;
-
-export default BookmarkStar;

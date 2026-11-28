@@ -1,12 +1,11 @@
 import {Fragment, useMemo} from 'react';
 import styled from '@emotion/styled';
+import {IconLightning} from '@sentry/icons/lightning';
 import type {vec2} from 'gl-matrix';
 
 import {BoundTooltip} from 'sentry/components/profiling/boundTooltip';
-import {IconLightning} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {defined} from 'sentry/utils';
+import {t, tn} from 'sentry/locale';
+import {defined} from 'sentry/utils/defined';
 import {formatPercentage} from 'sentry/utils/number/formatPercentage';
 import type {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
 import type {CanvasView} from 'sentry/utils/profiling/canvasView';
@@ -19,21 +18,15 @@ import type {FlamegraphRenderer} from 'sentry/utils/profiling/renderers/flamegra
 import {Rect} from 'sentry/utils/profiling/speedscope';
 import {relativeChange} from 'sentry/utils/profiling/units/units';
 
-export const PROFILING_SAMPLES_FORMATTER = Intl.NumberFormat(undefined, {
-  notation: 'compact',
-});
+const PROFILING_SAMPLES_FORMATTER = Intl.NumberFormat(undefined, {notation: 'compact'});
 
-export function formatWeightToProfileDuration(
-  frame: CallTreeNode,
-  flamegraph: Flamegraph
-) {
+function formatWeightToProfileDuration(frame: CallTreeNode, flamegraph: Flamegraph) {
   const weight = (frame.totalWeight / flamegraph.profile.duration) * 100;
 
   return `${Math.round(weight * 100) / 100}%`;
 }
 
-export interface FlamegraphTooltipProps {
-  canvasBounds: Rect;
+interface FlamegraphTooltipProps {
   configSpaceCursor: vec2;
   flamegraph: Flamegraph | DifferentialFlamegraph;
   flamegraphCanvas: FlamegraphCanvas;
@@ -102,13 +95,12 @@ function DifferentialFlamegraphTooltip(props: DifferentialFlamegraphTooltipProps
       : `${relative > 0 ? '+' : ''}${formatPercentage(relative)}`
     : props.flamegraph.negated
       ? t('removed function')
-      : t(`new function`);
+      : t('new function');
 
   return (
     <BoundTooltip
       cursor={props.configSpaceCursor}
       canvas={props.flamegraphCanvas}
-      canvasBounds={props.canvasBounds}
       canvasView={props.flamegraphView}
     >
       <FlamegraphTooltipFrameMainInfo>
@@ -116,7 +108,7 @@ function DifferentialFlamegraphTooltip(props: DifferentialFlamegraphTooltipProps
           backgroundColor={formatColorForFrame(props.frame, props.flamegraphRenderer)}
         />
         {PROFILING_SAMPLES_FORMATTER.format(props.frame.node.totalWeight)}{' '}
-        {t('samples, ') + formattedChange}{' '}
+        {tn('sample, ', 'samples, ', props.frame.node.totalWeight) + formattedChange}{' '}
         {`(${formatWeightToProfileDuration(props.frame.node, flamegraph)})`}{' '}
         {props.frame.frame.name}
       </FlamegraphTooltipFrameMainInfo>
@@ -140,7 +132,6 @@ interface AggregateFlamegraphTooltipProps extends FlamegraphTooltipProps {
 function AggregateFlamegraphTooltip(props: AggregateFlamegraphTooltipProps) {
   return (
     <BoundTooltip
-      canvasBounds={props.canvasBounds}
       cursor={props.configSpaceCursor}
       canvas={props.flamegraphCanvas}
       canvasView={props.flamegraphView}
@@ -150,7 +141,7 @@ function AggregateFlamegraphTooltip(props: AggregateFlamegraphTooltipProps) {
           backgroundColor={formatColorForFrame(props.frame, props.flamegraphRenderer)}
         />
         {PROFILING_SAMPLES_FORMATTER.format(props.frame.node.totalWeight)}{' '}
-        {t('samples') + ' '}
+        {tn('sample', 'samples', props.frame.node.totalWeight) + ' '}
         {`(${formatWeightToProfileDuration(
           props.frame.node,
           props.flamegraphRenderer.flamegraph
@@ -173,7 +164,6 @@ interface FlamechartTooltipProps extends FlamegraphTooltipProps {
 function FlamechartTooltip(props: FlamechartTooltipProps) {
   return (
     <BoundTooltip
-      canvasBounds={props.canvasBounds}
       cursor={props.configSpaceCursor}
       canvas={props.flamegraphCanvas}
       canvasView={props.flamegraphView}
@@ -217,12 +207,12 @@ function FlamechartTooltip(props: FlamechartTooltipProps) {
 }
 
 const FlamegraphInlineIndicator = styled('span')`
-  border: 1px solid ${p => p.theme.border};
-  border-radius: ${p => p.theme.borderRadius};
-  font-size: ${p => p.theme.fontSizeExtraSmall};
-  padding: ${space(0.25)} ${space(0.25)};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  border-radius: ${p => p.theme.radius.md};
+  font-size: ${p => p.theme.font.size.xs};
+  padding: ${p => p.theme.space['2xs']} ${p => p.theme.space['2xs']};
   line-height: 12px;
-  margin: 0 ${space(0.5)};
+  margin: 0 ${p => p.theme.space.xs};
   align-self: flex-end;
 
   svg {
@@ -233,7 +223,7 @@ const FlamegraphInlineIndicator = styled('span')`
 `;
 
 export const FlamegraphTooltipTimelineInfo = styled('div')`
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 export const FlamegraphTooltipFrameMainInfo = styled('div')`
@@ -243,8 +233,8 @@ export const FlamegraphTooltipFrameMainInfo = styled('div')`
 `;
 
 export const FlamegraphTooltipColorIndicator = styled('div')<{
-  backgroundColor: React.CSSProperties['backgroundColor'];
-  backgroundImage?: React.CSSProperties['backgroundImage'];
+  backgroundColor: string;
+  backgroundImage?: string;
 }>`
   width: 12px;
   height: 12px;
@@ -255,6 +245,6 @@ export const FlamegraphTooltipColorIndicator = styled('div')<{
   background-image: ${p => p.backgroundImage};
   background-size: 16px 16px;
   background-color: ${p => p.backgroundColor};
-  margin-right: ${space(1)};
+  margin-right: ${p => p.theme.space.md};
   transform: translateY(2px);
 `;

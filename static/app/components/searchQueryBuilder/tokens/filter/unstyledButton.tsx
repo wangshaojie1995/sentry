@@ -1,6 +1,17 @@
 import styled from '@emotion/styled';
 
-export const UnstyledButton = styled('button')`
+export function UnstyledButton({
+  children,
+  ...props
+}: React.ComponentPropsWithRef<'button'>) {
+  return (
+    <RemovedStylesButton type="button" {...props}>
+      {children}
+    </RemovedStylesButton>
+  );
+}
+
+const RemovedStylesButton = styled('button')`
   background: none;
   border: none;
   outline: none;

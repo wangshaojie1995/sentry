@@ -1,58 +1,37 @@
-import type {ReactNode} from 'react';
+import {OrganizationFixture} from 'sentry-fixture/organization';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
-import {makeTestQueryClient} from 'sentry-test/queryClient';
-import {renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
+import {renderHookWithProviders, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import {useProfileEventsStats} from 'sentry/utils/profiling/hooks/useProfileEventsStats';
-import {QueryClientProvider} from 'sentry/utils/queryClient';
-import {OrganizationContext} from 'sentry/views/organizationContext';
+import {useProfileEventsStats} from './useProfileEventsStats';
 
-const {organization} = initializeOrg();
-function TestContext({children}: {children?: ReactNode}) {
-  return (
-    <QueryClientProvider client={makeTestQueryClient()}>
-      <OrganizationContext.Provider value={organization}>
-        {children}
-      </OrganizationContext.Provider>
-    </QueryClientProvider>
-  );
-}
-
-describe('useProfileEvents', function () {
-  afterEach(function () {
+describe('useProfileEvents', () => {
+  const organization = OrganizationFixture();
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('handles no axis', async function () {
+  it('handles no axis', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events-stats/`,
       body: {},
       match: [MockApiClient.matchQuery({dataset: 'discover'})],
     });
 
-    const {result} = renderHook(useProfileEventsStats, {
-      wrapper: TestContext,
-      initialProps: {
-        dataset: 'profiles' as const,
-        yAxes: [],
-        referrer: '',
-      },
+    const {result} = renderHookWithProviders(useProfileEventsStats, {
+      organization,
+      initialProps: {dataset: 'profiles' as const, yAxes: [], referrer: ''},
     });
 
-    await waitFor(() => result.current.isSuccess);
+    await waitFor(() => expect(result.current.data).toBeDefined());
     expect(result.current.data).toEqual({
       data: [],
-      meta: {
-        dataset: 'discover',
-        end: 0,
-        start: 0,
-      },
+      meta: {dataset: 'discover', end: 0, start: 0},
       timestamps: [],
     });
   });
 
-  it('handles 1 axis', async function () {
+  it('handles 1 axis', async () => {
     const yAxes = ['count()'];
 
     MockApiClient.addMockResponse({
@@ -64,10 +43,7 @@ describe('useProfileEvents', function () {
         ],
         start: 0,
         end: 10,
-        meta: {
-          fields: {count: 'integer'},
-          units: {count: null},
-        },
+        meta: {fields: {count: 'integer'}, units: {count: null}},
       },
       match: [
         MockApiClient.matchQuery({
@@ -77,8 +53,8 @@ describe('useProfileEvents', function () {
       ],
     });
 
-    const {result} = renderHook(useProfileEventsStats, {
-      wrapper: TestContext,
+    const {result} = renderHookWithProviders(useProfileEventsStats, {
+      organization,
       initialProps: {
         dataset: 'profiles' as const,
         yAxes,
@@ -87,19 +63,15 @@ describe('useProfileEvents', function () {
       },
     });
 
-    await waitFor(() => result.current.isSuccess);
+    await waitFor(() => expect(result.current.data).toBeDefined());
     expect(result.current.data).toEqual({
       data: [{axis: 'count()', values: [1, 2]}],
-      meta: {
-        dataset: 'discover',
-        start: 0,
-        end: 10,
-      },
+      meta: {dataset: 'discover', start: 0, end: 10},
       timestamps: [0, 5],
     });
   });
 
-  it('handles n axes', async function () {
+  it('handles n axes', async () => {
     const yAxes = ['count()', 'p99()'];
 
     MockApiClient.addMockResponse({
@@ -138,8 +110,8 @@ describe('useProfileEvents', function () {
       ],
     });
 
-    const {result} = renderHook(useProfileEventsStats, {
-      wrapper: TestContext,
+    const {result} = renderHookWithProviders(useProfileEventsStats, {
+      organization,
       initialProps: {
         dataset: 'profiles' as const,
         yAxes,
@@ -148,33 +120,19 @@ describe('useProfileEvents', function () {
       },
     });
 
-    await waitFor(() => result.current.isSuccess);
+    await waitFor(() => expect(result.current.data).toBeDefined());
     expect(result.current.data).toEqual({
       data: [
         {axis: 'count()', values: [1, 2]},
         {axis: 'p99()', values: [3, 4]},
       ],
-      meta: {
-        dataset: 'discover',
-        start: 0,
-        end: 10,
-      },
+      meta: {dataset: 'discover', start: 0, end: 10},
       timestamps: [0, 5],
     });
   });
 
-  it('handles 1 axis using discover', async function () {
+  it('handles 1 axis using discover', async () => {
     const {organization: organizationUsingTransactions} = initializeOrg();
-
-    function TestContextUsingTransactions({children}: {children?: ReactNode}) {
-      return (
-        <QueryClientProvider client={makeTestQueryClient()}>
-          <OrganizationContext.Provider value={organizationUsingTransactions}>
-            {children}
-          </OrganizationContext.Provider>
-        </QueryClientProvider>
-      );
-    }
 
     const yAxes = ['count()'];
 
@@ -187,10 +145,7 @@ describe('useProfileEvents', function () {
         ],
         start: 0,
         end: 10,
-        meta: {
-          fields: {count: 'integer'},
-          units: {count: null},
-        },
+        meta: {fields: {count: 'integer'}, units: {count: null}},
       },
       match: [
         MockApiClient.matchQuery({
@@ -200,8 +155,8 @@ describe('useProfileEvents', function () {
       ],
     });
 
-    const {result} = renderHook(useProfileEventsStats, {
-      wrapper: TestContextUsingTransactions,
+    const {result} = renderHookWithProviders(useProfileEventsStats, {
+      organization: organizationUsingTransactions,
       initialProps: {
         dataset: 'profiles' as const,
         yAxes,
@@ -210,14 +165,10 @@ describe('useProfileEvents', function () {
       },
     });
 
-    await waitFor(() => result.current.isSuccess);
+    await waitFor(() => expect(result.current.data).toBeDefined());
     expect(result.current.data).toEqual({
       data: [{axis: 'count()', values: [1, 2]}],
-      meta: {
-        dataset: 'discover',
-        start: 0,
-        end: 10,
-      },
+      meta: {dataset: 'discover', start: 0, end: 10},
       timestamps: [0, 5],
     });
   });

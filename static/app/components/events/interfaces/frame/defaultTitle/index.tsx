@@ -1,44 +1,65 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconInfo} from '@sentry/icons/info';
+import {IconOpen} from '@sentry/icons/open';
 
+import {ExternalLink} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {openNavigateToExternalLinkModal} from 'sentry/actionCreators/modal';
+import {FunctionName} from 'sentry/components/events/interfaces/frame/functionName';
+import {
+  getPlatform,
+  isDotnet,
+  trimPackage,
+} from 'sentry/components/events/interfaces/frame/utils';
 import {AnnotatedText} from 'sentry/components/events/meta/annotatedText';
-import ExternalLink from 'sentry/components/links/externalLink';
-import QuestionTooltip from 'sentry/components/questionTooltip';
-import {Tooltip} from 'sentry/components/tooltip';
-import Truncate from 'sentry/components/truncate';
+import {QuestionTooltip} from 'sentry/components/questionTooltip';
+import {Truncate} from 'sentry/components/truncate';
 import {SLOW_TOOLTIP_DELAY} from 'sentry/constants';
-import {IconOpen, IconQuestion} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Frame} from 'sentry/types/event';
 import type {Meta} from 'sentry/types/group';
-import type {PlatformKey} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
-import {isUrl} from 'sentry/utils/string/isUrl';
+import type {PlatformKey} from 'sentry/types/platform';
+import {defined} from 'sentry/utils/defined';
+import {isValidUrl} from 'sentry/utils/string/isValidUrl';
 
-import {FunctionName} from '../functionName';
-import GroupingIndicator from '../groupingIndicator';
-import {getPlatform, isDotnet, trimPackage} from '../utils';
+/**
+ * File paths can get very long, so increase it for the tooltips within this component.
+ */
+export const FRAME_TOOLTIP_MAX_WIDTH = 750;
 
 type Props = {
   frame: Frame;
   platform: PlatformKey;
   /**
+   * Name of the debug image containing the frame's instruction address, used
+   * when the frame itself carries no `package`. Some symbolicated native
+   * frames only carry a symbol and file, so the binary name would otherwise
+   * be missing from the frame title.
+   */
+  fallbackPackageName?: string;
+  /**
    * Is the stack trace being previewed in a hovercard?
    */
   isHoverPreviewed?: boolean;
-  isUsedForGrouping?: boolean;
+  /**
+   * Determines if the frame potentially originates from a third party
+   */
+  isPotentiallyThirdParty?: boolean;
   meta?: Record<any, any>;
 };
 
 type GetPathNameOutput = {key: string; value: string; meta?: Meta};
 
-function DefaultTitle({
+export function DefaultTitle({
   frame,
   platform,
   isHoverPreviewed,
-  isUsedForGrouping,
   meta,
+  isPotentiallyThirdParty,
+  fallbackPackageName,
 }: Props) {
   const title: React.ReactElement[] = [];
   const framePlatform = getPlatform(frame.platform, platform);
@@ -46,15 +67,15 @@ function DefaultTitle({
 
   const handleExternalLink = (event: React.MouseEvent<HTMLAnchorElement>) => {
     event.stopPropagation();
+    if (isPotentiallyThirdParty && frame.absPath && isValidUrl(frame.absPath)) {
+      event.preventDefault();
+      openNavigateToExternalLinkModal({linkText: frame.absPath});
+    }
   };
 
   const getModule = (): GetPathNameOutput | undefined => {
     if (frame.module) {
-      return {
-        key: 'module',
-        value: frame.module,
-        meta: meta?.module?.[''],
-      };
+      return {key: 'module', value: frame.module, meta: meta?.module?.['']};
     }
 
     return undefined;
@@ -68,21 +89,13 @@ function DefaultTitle({
         return getModule();
       }
       if (frame.filename) {
-        return {
-          key: 'filename',
-          value: frame.filename,
-          meta: meta?.filename?.[''],
-        };
+        return {key: 'filename', value: frame.filename, meta: meta?.filename?.['']};
       }
       return undefined;
     }
 
     if (frame.filename) {
-      return {
-        key: 'filename',
-        value: frame.filename,
-        meta: meta?.filename?.[''],
-      };
+      return {key: 'filename', value: frame.filename, meta: meta?.filename?.['']};
     }
 
     if (frame.module) {
@@ -100,24 +113,39 @@ function DefaultTitle({
 
     const pathNameOrModule = getPathNameOrModule(shouldPrioritizeModuleName);
     const enablePathTooltip =
-      defined(frame.absPath) && frame.absPath !== pathNameOrModule?.value;
+      (defined(frame.absPath) && frame.absPath !== pathNameOrModule?.value) ||
+      (pathNameOrModule?.value.length ?? 0) > 100;
 
     if (pathNameOrModule) {
       title.push(
         <Tooltip
           key={pathNameOrModule.key}
-          title={frame.absPath}
+          title={frame.absPath || pathNameOrModule.value}
           disabled={!enablePathTooltip}
           delay={tooltipDelay}
+          maxWidth={FRAME_TOOLTIP_MAX_WIDTH}
+          position="auto-start"
         >
           <code key="filename" className="filename" data-test-id="filename">
-            {!!pathNameOrModule.meta && !pathNameOrModule.value ? (
+            {isPotentiallyThirdParty && frame.absPath ? (
+              <Truncate
+                value={frame.absPath}
+                maxLength={100}
+                leftTrim
+                expandable={false}
+              />
+            ) : !!pathNameOrModule.meta && !pathNameOrModule.value ? (
               <AnnotatedText
                 value={pathNameOrModule.value}
                 meta={pathNameOrModule.meta}
               />
             ) : (
-              <Truncate value={pathNameOrModule.value} maxLength={100} leftTrim />
+              <Truncate
+                value={pathNameOrModule.value}
+                maxLength={100}
+                leftTrim
+                expandable={false}
+              />
             )}
           </code>
         </Tooltip>
@@ -128,15 +156,21 @@ function DefaultTitle({
     // we want to show a litle (?) icon that on hover shows the actual filename
     if (shouldPrioritizeModuleName && frame.filename) {
       title.push(
-        <Tooltip key={frame.filename} title={frame.filename} delay={tooltipDelay}>
+        <Tooltip
+          key={frame.filename}
+          title={frame.filename}
+          delay={tooltipDelay}
+          maxWidth={FRAME_TOOLTIP_MAX_WIDTH}
+          position="auto-start"
+        >
           <a className="in-at real-filename">
-            <IconQuestion size="xs" />
+            <IconInfo size="xs" />
           </a>
         </Tooltip>
       );
     }
 
-    if (frame.absPath && isUrl(frame.absPath)) {
+    if (frame.absPath && isValidUrl(frame.absPath)) {
       title.push(
         <StyledExternalLink href={frame.absPath} key="share" onClick={handleExternalLink}>
           <IconOpen size="xs" />
@@ -184,61 +218,54 @@ function DefaultTitle({
     );
   }
 
-  if (defined(frame.package) && !isDotnet(framePlatform)) {
+  const packageName = frame.package ?? fallbackPackageName;
+
+  if (defined(packageName) && !isDotnet(framePlatform)) {
     title.push(<InFramePosition key="within">{` ${t('within')} `}</InFramePosition>);
     title.push(
-      <code title={frame.package} className="package" key="package">
-        {trimPackage(frame.package)}
+      <code title={packageName} className="package" key="package">
+        {trimPackage(packageName)}
       </code>
     );
   }
 
   if (defined(frame.origAbsPath) && (frame.mapUrl || frame.map)) {
-    const text = (frame.mapUrl ?? frame.map) as string;
+    const text = (frame.mapUrl ?? frame.map)!;
     title.push(
       <StyledQuestionTooltip
         key="info-tooltip"
-        isHoverable
         size="xs"
         delay={tooltipDelay}
-        overlayStyle={{maxWidth: 400, wordBreak: 'break-all'}}
+        maxWidth={400}
         skipWrapper
         title={
           <Fragment>
             <div>
               <strong>{t('Source Map')}</strong>
             </div>
-            {text}
+            <Text as="div" wordBreak="break-all">
+              {text}
+            </Text>
           </Fragment>
         }
       />
     );
   }
 
-  if (isUsedForGrouping) {
-    title.push(<StyledGroupingIndicator key="info-tooltip" />);
-  }
-
   return <Fragment>{title}</Fragment>;
 }
 
-export default DefaultTitle;
-
 const StyledExternalLink = styled(ExternalLink)`
   position: relative;
-  top: ${space(0.25)};
-  margin-left: ${space(0.5)};
+  top: ${p => p.theme.space['2xs']};
+  margin-left: ${p => p.theme.space.xs};
 `;
 
 const InFramePosition = styled('span')`
-  color: ${p => p.theme.textColor};
+  color: ${p => p.theme.tokens.content.primary};
   opacity: 0.6;
 `;
 
-const StyledGroupingIndicator = styled(GroupingIndicator)`
-  margin-left: ${space(0.75)};
-`;
-
 const StyledQuestionTooltip = styled(QuestionTooltip)`
-  margin-left: ${space(0.5)};
+  margin-left: ${p => p.theme.space.xs};
 `;

@@ -1,6 +1,7 @@
-import MissingReplayAlert from 'sentry/components/replays/alerts/missingReplayAlert';
-import storyBook from 'sentry/stories/storyBook';
+import * as Storybook from 'sentry/stories';
 
-export default storyBook('MissingReplayAlert', story => {
+import {MissingReplayAlert} from './missingReplayAlert';
+
+export default Storybook.story('MissingReplayAlert', story => {
   story('All', () => <MissingReplayAlert orgSlug="MY-ORG" />);
 });

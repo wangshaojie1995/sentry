@@ -1,10 +1,11 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypedDict
 from unittest import mock
 
 import pytest
+import sentry_sdk
 
 from sentry.logging.handlers import (
     GKEStructLogHandler,
@@ -12,15 +13,17 @@ from sentry.logging.handlers import (
     SamplingFilter,
     StructLogHandler,
 )
+from sentry.testutils.helpers.sdk import reset_trace_context
+from sentry.utils.sdk import get_trace_id
 
 
 @pytest.fixture
-def handler():
+def handler() -> StructLogHandler:
     return StructLogHandler()
 
 
 @pytest.fixture
-def logger():
+def logger() -> mock.MagicMock:
     return mock.MagicMock()
 
 
@@ -36,7 +39,7 @@ def snafu() -> Any:
 @contextmanager
 def filter_context(
     logger: logging.Logger, filters: list[logging.Filter | Callable[[logging.LogRecord], bool]]
-):
+) -> Iterator[None]:
     """Manages adding and cleaning up log filters"""
     for f in filters:
         logger.addFilter(f)
@@ -48,7 +51,7 @@ def filter_context(
 
 
 @contextmanager
-def level_context(level: int):
+def level_context(level: int) -> Iterator[None]:
     curr_level = logging.getLogger().level
     logging.basicConfig(level=level)
     try:
@@ -58,9 +61,15 @@ def level_context(level: int):
 
 
 @pytest.fixture
-def set_level_debug():
+def set_level_debug() -> Iterator[None]:
     with level_context(logging.DEBUG):
         yield
+
+
+class _LogRecordOverrides(TypedDict, total=False):
+    msg: str
+    args: tuple[object, ...]
+    exc_info: bool
 
 
 def make_logrecord(
@@ -95,16 +104,55 @@ def make_logrecord(
         ({"exc_info": True}, {"exc_info": True}),
     ),
 )
-def test_emit(record, out, handler, logger):
-    record = make_logrecord(**record)
-    handler.emit(record, logger=logger)
-    expected = dict(level=logging.INFO, event="msg", name="name")
+def test_emit(
+    record: _LogRecordOverrides,
+    out: dict[str, object],
+    handler: StructLogHandler,
+    logger: mock.MagicMock,
+) -> None:
+    log_record = make_logrecord(**record)
+    with reset_trace_context():
+        handler.emit(log_record, logger=logger)
+    expected: dict[str, object] = {
+        "level": logging.INFO,
+        "event": "msg",
+        "name": "name",
+        "sentry.trace.trace_id": None,
+    }
     expected.update(out)
     logger.log.assert_called_once_with(**expected)
 
 
+@pytest.mark.parametrize(
+    "record,out",
+    (
+        ({}, {}),
+        ({"msg": "%s", "args": (1,)}, {"event": "%s", "positional_args": (1,)}),
+        ({"args": ({"a": 1},)}, {"positional_args": ({"a": 1},)}),
+        ({"exc_info": True}, {"exc_info": True}),
+    ),
+)
+def test_emit_with_trace_id(
+    record: _LogRecordOverrides,
+    out: dict[str, object],
+    handler: StructLogHandler,
+    logger: mock.MagicMock,
+) -> None:
+    with sentry_sdk.traces.start_span(name="test_emit_with_trace_id"):
+        log_record = make_logrecord(**record)
+        handler.emit(log_record, logger=logger)
+        expected: dict[str, object] = {
+            "level": logging.INFO,
+            "event": "msg",
+            "name": "name",
+            "sentry.trace.trace_id": get_trace_id(),
+        }
+        expected.update(out)
+        logger.log.assert_called_once_with(**expected)
+
+
 @mock.patch("sentry.logging.handlers.metrics")
-def test_log_to_metric(metrics):
+def test_log_to_metric(metrics: mock.MagicMock) -> None:
     logger = logging.getLogger("django.request")
     logger.warning("CSRF problem")
     metrics.incr.assert_called_once_with("django.request.csrf_problem", skip_internal=False)
@@ -116,7 +164,7 @@ def test_log_to_metric(metrics):
 
 
 @mock.patch("logging.raiseExceptions", True)
-def test_emit_invalid_keys_nonprod(handler):
+def test_emit_invalid_keys_nonprod(handler: mock.MagicMock) -> None:
     logger = mock.MagicMock()
     logger.log.side_effect = TypeError("invalid keys")
     with pytest.raises(TypeError):
@@ -124,27 +172,29 @@ def test_emit_invalid_keys_nonprod(handler):
 
 
 @mock.patch("logging.raiseExceptions", False)
-def test_emit_invalid_keys_prod(handler):
+def test_emit_invalid_keys_prod(handler: mock.MagicMock) -> None:
     logger = mock.MagicMock()
     logger.log.side_effect = TypeError("invalid keys")
     handler.emit(make_logrecord(), logger=logger)
 
 
 @mock.patch("logging.raiseExceptions", True)
-def test_JSONRenderer_nonprod():
+def test_JSONRenderer_nonprod() -> None:
     renderer = JSONRenderer()
     with pytest.raises(TypeError):
-        renderer(None, None, {"foo": {mock.Mock(): "foo"}})
+        renderer(None, "test", {"foo": {mock.Mock(): "foo"}})
 
 
 @mock.patch("logging.raiseExceptions", False)
-def test_JSONRenderer_prod():
+def test_JSONRenderer_prod() -> None:
     renderer = JSONRenderer()
-    renderer(None, None, {"foo": {mock.Mock(): "foo"}})
+    renderer(None, "test", {"foo": {mock.Mock(): "foo"}})
 
 
 @mock.patch("logging.raiseExceptions", True)
-def test_logging_raiseExcpetions_enabled_generic_logging(caplog, snafu):
+def test_logging_raiseExcpetions_enabled_generic_logging(
+    caplog: pytest.LogCaptureFixture, snafu: object
+) -> None:
     logger = logging.getLogger(__name__)
 
     with pytest.raises(Exception) as exc_info:
@@ -153,25 +203,30 @@ def test_logging_raiseExcpetions_enabled_generic_logging(caplog, snafu):
 
 
 @mock.patch("logging.raiseExceptions", False)
-def test_logging_raiseExcpetions_disabled_generic_logging(caplog, snafu):
+def test_logging_raiseExcpetions_disabled_generic_logging(
+    caplog: pytest.LogCaptureFixture, snafu: object
+) -> None:
     logger = logging.getLogger(__name__)
     logger.log(logging.INFO, snafu)
 
 
 def test_gke_emit() -> None:
     logger = mock.Mock()
-    GKEStructLogHandler().emit(make_logrecord(), logger=logger)
+    # Isolate from any ambient trace left by a previous test; get_trace_id()
+    # must return None when no span is active.
+    with reset_trace_context():
+        GKEStructLogHandler().emit(make_logrecord(), logger=logger)
     logger.log.assert_called_once_with(
         name="name",
         level=logging.INFO,
         severity="INFO",
         event="msg",
-        **{"logging.googleapis.com/labels": {"name": "name"}},
+        **{"logging.googleapis.com/labels": {"name": "name"}, "sentry.trace.trace_id": None},
     )
 
 
 @mock.patch("random.random", lambda: 0.1)
-def test_sampling_filter(caplog, set_level_debug):
+def test_sampling_filter(caplog: pytest.LogCaptureFixture, set_level_debug: object) -> None:
     logger = logging.getLogger(__name__)
     with filter_context(logger, [SamplingFilter(0.2)]):
         logger.info("msg1")
@@ -186,7 +241,7 @@ def test_sampling_filter(caplog, set_level_debug):
 
 
 @mock.patch("random.random", lambda: 0.1)
-def test_sampling_filter_level(caplog, set_level_debug):
+def test_sampling_filter_level(caplog: pytest.LogCaptureFixture, set_level_debug: object) -> None:
     logger = logging.getLogger(__name__)
     with filter_context(logger, [SamplingFilter(0.05, level=logging.WARNING)]):
         logger.debug("debug")
@@ -200,7 +255,9 @@ def test_sampling_filter_level(caplog, set_level_debug):
 
 
 @mock.patch("random.random", lambda: 0.1)
-def test_sampling_filter_level_default(caplog, set_level_debug):
+def test_sampling_filter_level_default(
+    caplog: pytest.LogCaptureFixture, set_level_debug: object
+) -> None:
     logger = logging.getLogger(__name__)
     with filter_context(logger, [SamplingFilter(0.05)]):
         logger.debug("debug")

@@ -1,121 +1,145 @@
+import {useCallback, useEffect, useMemo} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconOpen} from '@sentry/icons/open';
+import {useQuery} from '@tanstack/react-query';
 
-import DocIntegrationAvatar from 'sentry/components/avatar/docIntegrationAvatar';
-import {Button} from 'sentry/components/button';
-import type DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import ExternalLink from 'sentry/components/links/externalLink';
-import {IconOpen} from 'sentry/icons';
+import {DocIntegrationAvatar} from '@sentry/scraps/avatar';
+import {Button} from '@sentry/scraps/button';
+import {ExternalLink} from '@sentry/scraps/link';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {DocIntegration} from 'sentry/types/integrations';
-import withOrganization from 'sentry/utils/withOrganization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {trackIntegrationAnalytics} from 'sentry/utils/integrationUtil';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
 
-import AbstractIntegrationDetailedView from './abstractIntegrationDetailedView';
+import {IntegrationLayout} from './detailedView/integrationLayout';
 
-type Tab = AbstractIntegrationDetailedView['state']['tab'];
+export default function DocIntegrationDetailsView() {
+  const theme = useTheme();
+  const organization = useOrganization();
+  const {integrationSlug} = useParams<{integrationSlug: string}>();
 
-type State = {
-  doc: DocIntegration;
-};
+  const {data: doc, isPending} = useQuery({
+    ...apiOptions.as<DocIntegration>()('/doc-integrations/$docIntegrationIdOrSlug/', {
+      path: {docIntegrationIdOrSlug: integrationSlug},
+      staleTime: Infinity,
+    }),
+    retry: false,
+  });
 
-class DocIntegrationDetailedView extends AbstractIntegrationDetailedView<
-  AbstractIntegrationDetailedView['props'],
-  State & AbstractIntegrationDetailedView['state']
-> {
-  tabs: Tab[] = ['overview'];
+  const integrationType = 'document';
+  const description = doc?.description ?? '';
+  const author = doc?.author ?? '';
+  const installationStatus = null;
+  const resourceLinks = useMemo(() => doc?.resources ?? [], [doc]);
+  const integrationName = doc?.name ?? '';
+  const featureData = useMemo(() => doc?.features ?? [], [doc]);
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {
-      params: {integrationSlug},
-    } = this.props;
-    return [['doc', `/doc-integrations/${integrationSlug}/`]];
-  }
-
-  get integrationType() {
-    return 'document' as const;
-  }
-
-  get integration(): DocIntegration {
-    return this.state.doc;
-  }
-
-  get description() {
-    return this.integration.description;
-  }
-
-  get author() {
-    return this.integration.author;
-  }
-
-  get resourceLinks() {
-    return this.integration.resources ?? [];
-  }
-
-  get installationStatus() {
-    return null;
-  }
-
-  get integrationName() {
-    return this.integration.name;
-  }
-
-  get featureData() {
-    return this.integration.features ?? [];
-  }
-
-  get requiresAccess() {
-    return false;
-  }
-
-  componentDidMount() {
-    super.componentDidMount();
-    this.trackIntegrationAnalytics('integrations.integration_viewed', {
+  useEffect(() => {
+    trackIntegrationAnalytics('integrations.integration_viewed', {
+      view: 'integrations_directory_integration_detail',
+      integration: integrationSlug,
+      integration_type: integrationType,
+      already_installed: installationStatus !== 'Not Installed',
+      organization,
       integration_tab: 'overview',
     });
-  }
+  }, [integrationSlug, integrationType, installationStatus, organization]);
 
-  trackClick = () => {
-    this.trackIntegrationAnalytics('integrations.installation_start');
-  };
-
-  renderTopButton() {
+  const renderTopButton = useCallback(() => {
+    if (!doc) {
+      return null;
+    }
     return (
       <ExternalLink
-        href={this.integration.url}
-        onClick={this.trackClick}
+        href={doc.url}
+        onClick={() => {
+          trackIntegrationAnalytics('integrations.installation_start', {
+            view: 'integrations_directory_integration_detail',
+            integration: integrationSlug,
+            integration_type: integrationType,
+            is_scm: false,
+            already_installed: installationStatus !== 'Not Installed',
+            organization,
+          });
+        }}
         data-test-id="learn-more"
       >
         <LearnMoreButton
           size="sm"
-          priority="primary"
-          style={{marginLeft: space(1)}}
+          variant="primary"
+          style={{marginLeft: theme.space.md}}
           icon={<StyledIconOpen />}
         >
           {t('Learn More')}
         </LearnMoreButton>
       </ExternalLink>
     );
+  }, [
+    doc,
+    integrationSlug,
+    integrationType,
+    installationStatus,
+    organization,
+    theme.space,
+  ]);
+
+  if (isPending) {
+    return <LoadingIndicator />;
   }
 
-  renderIntegrationIcon() {
-    return <DocIntegrationAvatar docIntegration={this.integration} size={50} />;
+  if (!doc) {
+    return <LoadingError message={t('There was an error loading this integration.')} />;
   }
 
-  // No configurations.
-  renderConfigurations() {
-    return null;
-  }
+  return (
+    <IntegrationLayout.Body
+      title={integrationName}
+      alert={null}
+      topSection={
+        <IntegrationLayout.TopSection
+          featureData={featureData}
+          integrationName={integrationName}
+          installationStatus={installationStatus}
+          integrationIcon={<DocIntegrationAvatar docIntegration={doc} size={50} />}
+          addInstallButton={
+            <IntegrationLayout.AddInstallButton
+              featureData={featureData}
+              hideButtonIfDisabled={false}
+              requiresAccess={false}
+              renderTopButton={renderTopButton}
+            />
+          }
+          additionalCTA={null}
+        />
+      }
+      tabs={null}
+      content={
+        <IntegrationLayout.InformationCard
+          integrationSlug={integrationSlug}
+          description={description}
+          featureData={featureData}
+          author={author}
+          resourceLinks={resourceLinks}
+          permissions={null}
+        />
+      }
+    />
+  );
 }
 
 const LearnMoreButton = styled(Button)`
-  margin-left: ${space(1)};
+  margin-left: ${p => p.theme.space.md};
 `;
 
 const StyledIconOpen = styled(IconOpen)`
   transition: 0.1s linear color;
-  margin: 0 ${space(0.5)};
+  margin: 0 ${p => p.theme.space.xs};
   position: relative;
   top: 1px;
 `;
-
-export default withOrganization(DocIntegrationDetailedView);

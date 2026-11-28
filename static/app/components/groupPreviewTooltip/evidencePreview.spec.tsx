@@ -2,36 +2,19 @@ import {EventFixture} from 'sentry-fixture/event';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import * as useApi from 'sentry/utils/useApi';
-
 import {EvidencePreview} from './evidencePreview';
 
 describe('EvidencePreview', () => {
   beforeEach(() => {
-    jest.useFakeTimers();
-    jest.restoreAllMocks();
     MockApiClient.clearMockResponses();
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/issues/group-id/',
-    });
-  });
-
-  it('does not fetch before hover', () => {
-    const api = new MockApiClient();
-    jest.spyOn(useApi, 'default').mockReturnValue(api);
-    const spy = jest.spyOn(api, 'requestPromise');
-
-    render(<EvidencePreview groupId="group-id">Hover me</EvidencePreview>);
-
-    jest.runAllTimers();
-
-    expect(spy).not.toHaveBeenCalled();
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/issues/group-id/'});
   });
 
   it('shows error when request fails', async () => {
-    const api = new MockApiClient();
-    jest.spyOn(useApi, 'default').mockReturnValue(api);
-    jest.spyOn(api, 'requestPromise').mockRejectedValue(new Error());
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/issues/group-id/events/recommended/',
+      statusCode: 500,
+    });
 
     render(<EvidencePreview groupId="group-id">Hover me</EvidencePreview>);
 
@@ -51,26 +34,30 @@ describe('EvidencePreview', () => {
       },
     });
 
-    MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/issues/group-id/events/recommended/`,
+    const mockApi = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/issues/group-id/events/recommended/',
       body: event,
     });
 
     render(<EvidencePreview groupId="group-id">Hover me</EvidencePreview>);
 
+    // Does not fetch before hover
+    expect(mockApi).not.toHaveBeenCalled();
+
     await userEvent.hover(screen.getByText('Hover me'), {delay: null});
 
     await screen.findByTestId('evidence-preview-body');
 
-    expect(screen.getByRole('cell', {name: 'Transaction'})).toBeInTheDocument();
-    expect(
-      screen.getByRole('cell', {name: '/api/0/transaction-test-endpoint/'})
-    ).toBeInTheDocument();
+    // Fetches after hover
+    expect(mockApi).toHaveBeenCalled();
 
-    expect(screen.getByRole('cell', {name: 'Parent Span'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: 'db - connect'})).toBeInTheDocument();
+    expect(screen.getByText('Transaction')).toBeInTheDocument();
+    expect(screen.getByText('/api/0/transaction-test-endpoint/')).toBeInTheDocument();
 
-    expect(screen.getByRole('cell', {name: 'Repeating Span'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: 'db - group me'})).toBeInTheDocument();
+    expect(screen.getByText('Parent Span')).toBeInTheDocument();
+    expect(screen.getByText('db - connect')).toBeInTheDocument();
+
+    expect(screen.getByText('Repeating Span')).toBeInTheDocument();
+    expect(screen.getByText('db - group me')).toBeInTheDocument();
   });
 });

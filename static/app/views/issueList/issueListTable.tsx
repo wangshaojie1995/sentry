@@ -1,19 +1,29 @@
-import {Fragment, useContext} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {useQueryState} from 'nuqs';
 
-import type {IndexedMembersByProject} from 'sentry/actionCreators/members';
-import type {CursorHandler} from 'sentry/components/pagination';
-import Pagination from 'sentry/components/pagination';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
+import {useResponsivePropValue} from '@sentry/scraps/layout';
+import type {CursorHandler} from '@sentry/scraps/pagination';
+import {Pagination} from '@sentry/scraps/pagination';
+import {HoverOverlayGroupProvider} from '@sentry/scraps/useHoverOverlay';
+
+import {
+  StreamGroupTable,
+  useStreamGroupColumns,
+} from 'sentry/components/stream/groupColumns';
+import {t} from 'sentry/locale';
 import type {PageFilters} from 'sentry/types/core';
-import type {SavedSearch} from 'sentry/types/group';
+import {DemoTourElement, DemoTourStep} from 'sentry/utils/demoMode/demoTours';
+import type {IndexedMembersByProject} from 'sentry/utils/members/shared';
+import {getPaginationProps} from 'sentry/utils/pagination';
 import {VisuallyCompleteWithData} from 'sentry/utils/performanceForSentry';
-import IssueListActions from 'sentry/views/issueList/actions';
-import AddViewPage from 'sentry/views/issueList/addViewPage';
-import GroupListBody from 'sentry/views/issueList/groupListBody';
-import type {IssueUpdateData} from 'sentry/views/issueList/types';
-import {NewTabContext} from 'sentry/views/issueList/utils/newTabContext';
+
+import {IssueListActions} from './actions';
+import {GroupListBody, ISSUE_LIST_COLUMNS} from './groupListBody';
+import {IssueListBulkCommandPaletteActions} from './issueListBulkCommandPaletteActions';
+import {NewViewEmptyState} from './newViewEmptyState';
+import type {IssueUpdateData} from './types';
+import type {IssueSortOptions} from './utils';
 
 interface IssueListTableProps {
   allResultsVisible: boolean;
@@ -21,33 +31,31 @@ interface IssueListTableProps {
   error: string | null;
   groupIds: string[];
   issuesLoading: boolean;
-  memberList: IndexedMembersByProject;
+  issuesSuccessfullyLoaded: boolean;
+  memberList: IndexedMembersByProject | undefined;
   onActionTaken: (itemIds: string[], data: IssueUpdateData) => void;
   onCursor: CursorHandler;
   onDelete: () => void;
   onSelectStatsPeriod: (period: string) => void;
-  onSortChange: (sort: string) => void;
-  organizationSavedSearches: SavedSearch[];
   pageLinks: string;
+  pageSize: number;
   paginationAnalyticsEvent: (direction: string) => void;
   paginationCaption: React.ReactNode;
-  personalSavedSearches: SavedSearch[];
   query: string;
   queryCount: number;
   refetchGroups: (fetchAllCounts?: boolean) => void;
-  selectedProjectIds: number[];
   selection: PageFilters;
-  sort: string;
+  sort: IssueSortOptions;
+  statsLoading: boolean;
   statsPeriod: string;
 }
 
-function IssueListTable({
+export function IssueListTable({
   allResultsVisible,
   displayReprocessingActions,
   groupIds,
   onDelete,
   onSelectStatsPeriod,
-  onSortChange,
   query,
   queryCount,
   selection,
@@ -55,6 +63,7 @@ function IssueListTable({
   statsPeriod,
   onActionTaken,
   issuesLoading,
+  statsLoading,
   memberList,
   refetchGroups,
   error,
@@ -62,61 +71,99 @@ function IssueListTable({
   pageLinks,
   onCursor,
   paginationAnalyticsEvent,
-  personalSavedSearches,
-  organizationSavedSearches,
+  issuesSuccessfullyLoaded,
+  pageSize,
 }: IssueListTableProps) {
-  const {newViewActive} = useContext(NewTabContext);
+  const [newParam] = useQueryState('new');
+  const selectDisabled = useResponsivePropValue({zero: true, xl: false});
+  const {columns, selectionEnabled} = useStreamGroupColumns({
+    canSelect: !selectDisabled,
+    displayReprocessingLayout: displayReprocessingActions,
+    withChart: true,
+    withColumns: ISSUE_LIST_COLUMNS,
+  });
 
-  return newViewActive ? (
-    <AddViewPage
-      personalSavedSearches={personalSavedSearches}
-      organizationSavedSearches={organizationSavedSearches}
-    />
-  ) : (
+  const isNewViewEmptyStateActive =
+    newParam === 'true' && !issuesLoading && !error && !issuesSuccessfullyLoaded;
+
+  if (isNewViewEmptyStateActive) {
+    return <NewViewEmptyState />;
+  }
+
+  return (
     <Fragment>
-      <Panel>
-        {groupIds.length !== 0 && (
-          <IssueListActions
-            selection={selection}
-            query={query}
-            queryCount={queryCount}
-            onSelectStatsPeriod={onSelectStatsPeriod}
-            onActionTaken={onActionTaken}
-            onDelete={onDelete}
-            statsPeriod={statsPeriod}
-            groupIds={groupIds}
-            allResultsVisible={allResultsVisible}
-            displayReprocessingActions={displayReprocessingActions}
-            sort={sort}
-            onSortChange={onSortChange}
-          />
+      <DemoTourElement
+        id={DemoTourStep.ISSUES_STREAM}
+        title={t('Issues')}
+        description={t(
+          'Sentry automatically groups similar events together into an issue. Similarity is determined by stack trace and other factors. Click on an issue to learn more.'
         )}
-        <PanelBody>
-          <VisuallyCompleteWithData
-            hasData={groupIds.length > 0}
-            id="IssueList-Body"
-            isLoading={issuesLoading}
-          >
-            <GroupListBody
-              memberList={memberList}
-              groupStatsPeriod={statsPeriod}
-              groupIds={groupIds}
-              displayReprocessingLayout={displayReprocessingActions}
+        disabled={issuesLoading}
+      >
+        {tourProps => (
+          <div {...tourProps}>
+            <IssueListBulkCommandPaletteActions
               query={query}
-              selectedProjectIds={selection.projects}
-              loading={issuesLoading}
-              error={error}
-              refetchGroups={refetchGroups}
+              queryCount={queryCount}
+              selection={selection}
+              sort={sort}
+              groupIds={groupIds}
               onActionTaken={onActionTaken}
             />
-          </VisuallyCompleteWithData>
-        </PanelBody>
-      </Panel>
+            <StreamGroupTable columns={columns} data-test-id="issue-list">
+              {(groupIds.length > 0 || issuesLoading) && (
+                <HoverOverlayGroupProvider>
+                  <IssueListActions
+                    columns={columns}
+                    selectionEnabled={selectionEnabled}
+                    selection={selection}
+                    sort={sort}
+                    query={query}
+                    queryCount={queryCount}
+                    onSelectStatsPeriod={onSelectStatsPeriod}
+                    onActionTaken={onActionTaken}
+                    onDelete={onDelete}
+                    statsPeriod={statsPeriod}
+                    groupIds={groupIds}
+                    allResultsVisible={allResultsVisible}
+                    displayReprocessingActions={displayReprocessingActions}
+                  />
+                </HoverOverlayGroupProvider>
+              )}
+              <HoverOverlayGroupProvider>
+                <VisuallyCompleteWithData
+                  hasData={groupIds.length > 0}
+                  id="IssueList-Body"
+                  isLoading={issuesLoading}
+                >
+                  <GroupListBody
+                    canSelect={!selectDisabled}
+                    memberList={memberList}
+                    groupStatsPeriod={statsPeriod}
+                    groupIds={groupIds}
+                    displayReprocessingLayout={displayReprocessingActions}
+                    query={query}
+                    selectedProjectIds={selection.projects}
+                    // we need the stats loading and group id check because group ids do not update immediately
+                    loading={issuesLoading || (statsLoading && !groupIds.length)}
+                    error={error}
+                    pageSize={pageSize}
+                    refetchGroups={refetchGroups}
+                    onActionTaken={onActionTaken}
+                  />
+                </VisuallyCompleteWithData>
+              </HoverOverlayGroupProvider>
+            </StreamGroupTable>
+          </div>
+        )}
+      </DemoTourElement>
       <StyledPagination
         caption={paginationCaption}
-        pageLinks={pageLinks}
+        {...getPaginationProps(pageLinks)}
         onCursor={onCursor}
-        paginationAnalyticsEvent={paginationAnalyticsEvent}
+        onPageChange={(_cursor, delta) =>
+          paginationAnalyticsEvent(delta === -1 ? 'Previous' : 'Next')
+        }
       />
     </Fragment>
   );
@@ -125,5 +172,3 @@ function IssueListTable({
 const StyledPagination = styled(Pagination)`
   margin-top: 0;
 `;
-
-export default IssueListTable;

@@ -1,25 +1,24 @@
+import type {UIMatch} from 'react-router';
 import styled from '@emotion/styled';
 import type {Location, LocationDescriptor, Query} from 'history';
 
-import {space} from 'sentry/styles/space';
-import type {PlainRoute} from 'sentry/types/legacyReactRouter';
 import type {Organization} from 'sentry/types/organization';
 import {getDateFromTimestamp} from 'sentry/utils/dates';
 import type {TableDataRow} from 'sentry/utils/discover/discoverQuery';
-import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
-import getRouteStringFromRoutes from 'sentry/utils/getRouteStringFromRoutes';
+import {getRouteStringFromRoutes} from 'sentry/utils/getRouteStringFromRoutes';
 import {
   generateContinuousProfileFlamechartRouteWithQuery,
-  generateProfileFlamechartRoute,
+  generateProfileFlamechartRouteWithQuery,
 } from 'sentry/utils/profiling/routes';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import {DOMAIN_VIEW_BASE_URL} from 'sentry/views/insights/pages/settings';
+import {makeReplaysPathname} from 'sentry/views/explore/replays/pathnames';
 import type {DomainView} from 'sentry/views/insights/pages/useFilters';
-import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/utils';
-import {getPerformanceBaseUrl} from 'sentry/views/performance/utils';
+import {TraceViewSources} from 'sentry/views/performance/traceDetails/traceHeader/traceViewSources';
+import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/traceUrl';
 
-import {TraceViewSources} from '../newTraceDetails/traceHeader/breadcrumbs';
+import {getTransactionSummaryBaseUrl} from './pathnames';
+
+export {getTransactionSummaryBaseUrl} from 'sentry/views/performance/transactionSummary/pathnames';
 
 export enum DisplayModes {
   DURATION_PERCENTILE = 'durationpercentile',
@@ -78,11 +77,7 @@ export function transactionSummaryRouteWithQuery({
   transaction,
   projectID,
   query,
-  unselectedSeries = ['p100()', 'avg()'],
   display,
-  trendFunction,
-  trendColumn,
-  showTransactions,
   additionalQuery,
   subPath,
   view,
@@ -93,18 +88,10 @@ export function transactionSummaryRouteWithQuery({
   additionalQuery?: Record<string, string | undefined>;
   display?: DisplayModes;
   projectID?: string | string[];
-  showTransactions?: TransactionFilterOptions;
   subPath?: string;
-  trendColumn?: string;
-  trendFunction?: string;
-  unselectedSeries?: string | string[];
   view?: DomainView;
 }) {
-  const pathname = generateTransactionSummaryRoute({
-    organization,
-    subPath,
-    view,
-  });
+  const pathname = generateTransactionSummaryRoute({organization, subPath, view});
 
   let searchFilter: typeof query.query;
   if (typeof query.query === 'string') {
@@ -123,24 +110,21 @@ export function transactionSummaryRouteWithQuery({
       start: query.start,
       end: query.end,
       query: searchFilter,
-      unselectedSeries,
-      showTransactions,
+      unselectedSeries: ['p100()', 'avg()'],
       display,
-      trendFunction,
-      trendColumn,
       referrer: 'performance-transaction-summary',
       ...additionalQuery,
     },
   };
 }
 
-export function generateTraceLink(dateSelection: any, view?: DomainView) {
+export function generateTraceLink(dateSelection: any) {
   return (
     organization: Organization,
     tableRow: TableDataRow,
     location: Location
   ): LocationDescriptor => {
-    const traceId = `${tableRow.trace}`;
+    const traceId = tableRow.trace ? `${tableRow.trace}` : '';
     if (!traceId) {
       return {};
     }
@@ -152,29 +136,6 @@ export function generateTraceLink(dateSelection: any, view?: DomainView) {
       timestamp: tableRow.timestamp,
       location,
       source: TraceViewSources.PERFORMANCE_TRANSACTION_SUMMARY,
-      view,
-    });
-  };
-}
-
-export function generateTransactionIdLink(transactionName?: string, view?: DomainView) {
-  return (
-    organization: Organization,
-    tableRow: TableDataRow,
-    location: Location,
-    spanId?: string
-  ): LocationDescriptor => {
-    return generateLinkToEventInTraceView({
-      eventId: tableRow.id,
-      timestamp: tableRow.timestamp!,
-      traceSlug: tableRow.trace?.toString()!,
-      projectSlug: tableRow['project.name']?.toString()!,
-      location,
-      organization,
-      spanId,
-      transactionName,
-      source: TraceViewSources.PERFORMANCE_TRANSACTION_SUMMARY,
-      view,
     });
   };
 }
@@ -185,14 +146,17 @@ export function generateProfileLink() {
     tableRow: TableDataRow,
     _location: Location | undefined
   ) => {
-    const projectSlug = tableRow['project.name'];
+    // The preferred attribute for EAP spans is `project`, but the old discover
+    // dataset rows use `project.name`.
+    const projectSlug = tableRow.project ?? tableRow['project.name'];
 
     const profileId = tableRow['profile.id'];
     if (projectSlug && profileId) {
-      return generateProfileFlamechartRoute({
-        orgSlug: organization.slug,
-        projectSlug: String(tableRow['project.name']),
+      return generateProfileFlamechartRouteWithQuery({
+        organization,
+        projectSlug: String(projectSlug),
         profileId: String(profileId),
+        query: {referrer: 'performance'},
       });
     }
 
@@ -206,15 +170,24 @@ export function generateProfileLink() {
       typeof tableRow['precise.finish_ts'] === 'number'
         ? getDateFromTimestamp(tableRow['precise.finish_ts'] * 1000)
         : null;
-    if (projectSlug && profilerId && threadId && start && finish) {
-      const query: Record<string, string> = {tid: String(threadId)};
+    const hasThreadId =
+      typeof threadId === 'number' ||
+      (typeof threadId === 'string' && threadId.length > 0);
+    if (projectSlug && profilerId && hasThreadId && start && finish) {
+      const query: Record<string, string> = {
+        tid: String(threadId),
+        referrer: 'performance',
+      };
       if (tableRow.id && tableRow.trace) {
         query.eventId = String(tableRow.id);
         query.traceId = String(tableRow.trace);
       }
+      if (tableRow['transaction.span_id']) {
+        query.transactionId = String(tableRow['transaction.span_id']);
+      }
 
       return generateContinuousProfileFlamechartRouteWithQuery({
-        orgSlug: organization.slug,
+        organization,
         projectSlug: String(projectSlug),
         profilerId: String(profilerId),
         start: start.toISOString(),
@@ -227,8 +200,8 @@ export function generateProfileLink() {
   };
 }
 
-export function generateReplayLink(routes: Array<PlainRoute<any>>) {
-  const referrer = getRouteStringFromRoutes(routes);
+export function generateReplayLink(matches: UIMatch[]) {
+  const referrer = getRouteStringFromRoutes({matches});
 
   return (
     organization: Organization,
@@ -242,12 +215,8 @@ export function generateReplayLink(routes: Array<PlainRoute<any>>) {
 
     if (!tableRow.timestamp) {
       return {
-        pathname: normalizeUrl(
-          `/organizations/${organization.slug}/replays/${replayId}/`
-        ),
-        query: {
-          referrer,
-        },
+        pathname: makeReplaysPathname({path: `/${replayId}/`, organization}),
+        query: {referrer},
       };
     }
 
@@ -257,35 +226,12 @@ export function generateReplayLink(routes: Array<PlainRoute<any>>) {
       : undefined;
 
     return {
-      pathname: normalizeUrl(`/organizations/${organization.slug}/replays/${replayId}/`),
-      query: {
-        event_t: transactionStartTimestamp,
-        referrer,
-      },
+      pathname: makeReplaysPathname({path: `/${replayId}/`, organization}),
+      query: {event_t: transactionStartTimestamp, referrer},
     };
   };
 }
 
-export function getTransactionSummaryBaseUrl(
-  organization: Organization,
-  view?: DomainView,
-  bare: boolean = false
-) {
-  const hasPerfLandingRemovalFlag = organization?.features.includes(
-    'insights-performance-landing-removal'
-  );
-
-  // Eventually the performance landing page will be removed, so there is no need to rely on `getPerformanceBaseUrl`
-  if (hasPerfLandingRemovalFlag) {
-    const url = view
-      ? `${DOMAIN_VIEW_BASE_URL}/${view}/summary`
-      : `${DOMAIN_VIEW_BASE_URL}/summary`;
-
-    return bare ? url : normalizeUrl(`/organizations/${organization.slug}/${url}`);
-  }
-  return `${getPerformanceBaseUrl(organization.slug, view, bare)}/summary`;
-}
-
 export const SidebarSpacer = styled('div')`
-  margin-top: ${space(3)};
+  margin-top: ${p => p.theme.space['2xl']};
 `;

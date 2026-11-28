@@ -1,26 +1,22 @@
-import ExternalLink from 'sentry/components/links/externalLink';
-import {StepType} from 'sentry/components/onboarding/gettingStartedDoc/step';
+import {ExternalLink} from '@sentry/scraps/link';
+
 import type {
   DocsParams,
   OnboardingConfig,
 } from 'sentry/components/onboarding/gettingStartedDoc/types';
+import {StepType} from 'sentry/components/onboarding/gettingStartedDoc/types';
 import {tct} from 'sentry/locale';
 
 export const getReplayMobileConfigureDescription = ({link}: {link: string}) =>
   tct(
     'The SDK aggressively redacts all text and images by default. You can easily configure the unmasking or masking behavior. Learn more about configuring Session Replay by reading the [link:configuration docs].',
-    {
-      link: <ExternalLink href={link} />,
-    }
+    {link: <ExternalLink href={link} />}
   );
 
 export const getReplayConfigureDescription = ({link}: {link: string}) =>
   tct(
     'Add the following to your SDK config. There are several privacy and sampling options available, all of which can be set using the [code:integrations] constructor. Learn more about configuring Session Replay by reading the [link:configuration docs].',
-    {
-      code: <code />,
-      link: <ExternalLink href={link} />,
-    }
+    {code: <code />, link: <ExternalLink href={link} />}
   );
 
 export const getReplayJsLoaderSdkSetupSnippet = (params: DocsParams) => `
@@ -47,14 +43,25 @@ export const getReplayVerifyStep = ({
   return () => [
     {
       type: StepType.VERIFY,
-      description: tct(
-        "While you're testing, we recommend that you set [codeSampleRate] to [code:1.0]. This ensures that every user session will be sent to Sentry.",
-        {codeSampleRate: <code>{replaySessionSampleRateName}</code>, code: <code />}
-      ),
-      additionalInfo: tct(
-        'Once testing is complete, we recommend lowering this value in production. We still recommend keeping [codeErrorSampleRate] set to [code:1.0].',
-        {codeErrorSampleRate: <code>{replayOnErrorSampleRateName}</code>, code: <code />}
-      ),
+      content: [
+        {
+          type: 'text',
+          text: tct(
+            "While you're testing, we recommend that you set [codeSampleRate] to [code:1.0]. This ensures that every user session will be sent to Sentry.",
+            {codeSampleRate: <code>{replaySessionSampleRateName}</code>, code: <code />}
+          ),
+        },
+        {
+          type: 'text',
+          text: tct(
+            'Once testing is complete, we recommend lowering this value in production. We still recommend keeping [codeErrorSampleRate] set to [code:1.0].',
+            {
+              codeErrorSampleRate: <code>{replayOnErrorSampleRateName}</code>,
+              code: <code />,
+            }
+          ),
+        },
+      ],
     },
   ];
 };
@@ -76,10 +83,7 @@ export const getReplaySDKSetupSnippet = ({
     dsn: "${dsn}",
 
     integrations: [
-      Sentry.replayIntegration(${getReplayConfigOptions({
-        mask,
-        block,
-      })}),
+      Sentry.replayIntegration(${getReplayConfigOptions({mask, block})}),
     ],
     // Session Replay
     replaysSessionSampleRate: 0.1, // This sets the sample rate at 10%. You may want to change it to 100% while in development and then sample at a lower rate in production.
@@ -89,12 +93,9 @@ export const getReplaySDKSetupSnippet = ({
 export const getReplayConfigOptions = ({
   mask,
   block,
-}: {
-  block?: boolean;
-  mask?: boolean;
-} = {}) => {
+}: {block?: boolean; mask?: boolean} = {}) => {
   if (mask && block) {
-    return ``;
+    return '';
   }
   if (mask) {
     return `{

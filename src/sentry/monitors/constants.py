@@ -4,17 +4,33 @@ from enum import Enum
 TIMEOUT = 30
 
 # hard maximum runtime for a monitor, in minutes
+# current limit is 7 days
+MAX_TIMEOUT = 10_080
+
+# hard maximum miss margin for a monitor, in minutes
 # current limit is 28 days
-MAX_TIMEOUT = 40_320
+MAX_MARGIN = 40_320
 
 # maximum value for incident + recovery thresholds to be set
 # affects the performance of recent check-ins query
 # lowering this may invalidate monitors + block check-ins
 MAX_THRESHOLD = 720
 
+# minimum value for failure issue + recovery thresholds
+MIN_THRESHOLD = 1
+
 # minimum value in minutes for monitor to not receive a check-in before
 # being marked as missed
 DEFAULT_CHECKIN_MARGIN = 1
+
+# minimum number of padding ticks to be generated for a sample window
+SAMPLE_PADDING_TICKS_MIN_COUNT = 3
+
+# ratio of padding ticks to be generated for a sample window, relative to the total thresholds
+SAMPLE_PADDING_RATIO_OF_THRESHOLD = 1
+
+# ratio of issue open period ticks to be generated for a sample window, relative to the total thresholds
+SAMPLE_OPEN_PERIOD_RATIO = 2
 
 
 class PermitCheckInStatus(Enum):
@@ -39,3 +55,10 @@ class PermitCheckInStatus(Enum):
     This status is used when an unknown monitor slug is seen and has yet to
     have been assigned a seat.
     """
+
+
+class ScheduleSampleStatus(Enum):
+    OK = "ok"
+    ERROR = "error"
+    SUB_FAILURE_ERROR = "sub_failure_error"
+    SUB_RECOVERY_OK = "sub_recovery_ok"

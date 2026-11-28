@@ -1,39 +1,48 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.urls import reverse
 
 from sentry.constants import ObjectStatus
 from sentry.integrations.example import ExampleRepositoryProvider
 from sentry.models.repository import Repository
-from sentry.plugins.providers.dummy.repository import DummyRepositoryProvider
+from sentry.models.repositorysettings import CodeReviewTrigger
+from sentry.seer.scm_connect import SCM_CONNECT_HEADER
 from sentry.testutils.cases import APITestCase
 
 
 class OrganizationRepositoriesListTest(APITestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
 
         self.org = self.create_organization(owner=self.user, name="baz")
+        self.integration = self.create_integration(
+            organization=self.org,
+            provider="example",
+            external_id="example:1",
+        )
         self.url = reverse("sentry-api-0-organization-repositories", args=[self.org.slug])
 
         self.login_as(user=self.user)
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         repo = Repository.objects.create(name="example", organization_id=self.org.id)
 
         response = self.client.get(self.url, format="json")
 
         assert response.status_code == 200, response.content
         assert len(response.data) == 1
+        assert "X-Hits" in response
+        assert int(response["X-Hits"]) == 1
         assert response.data[0]["id"] == str(repo.id)
         assert response.data[0]["externalSlug"] is None
 
-    def test_get_integration_repository(self):
+    def test_get_integration_repository(self) -> None:
         repo = Repository.objects.create(
             name="getsentry/example",
             organization_id=self.org.id,
             external_id=12345,
-            provider="dummy",
+            provider="integrations:example",
+            integration_id=self.integration.id,
             config={"name": "getsentry/example"},
         )
 
@@ -43,22 +52,24 @@ class OrganizationRepositoriesListTest(APITestCase):
         assert len(response.data) == 1
         first_row = response.data[0]
         assert first_row["id"] == str(repo.id)
-        assert first_row["provider"] == {"id": "dummy", "name": "Example"}
-        assert first_row["externalSlug"] == str(repo.external_id)
+        assert first_row["provider"] == {"id": "integrations:example", "name": "Example"}
+        assert first_row["externalSlug"] == repo.name
 
-    def test_get_active_repos(self):
+    def test_get_active_repos(self) -> None:
         repo1 = Repository.objects.create(
             name="getsentry/example",
             organization_id=self.org.id,
             external_id=12345,
-            provider="dummy",
+            provider="integrations:example",
+            integration_id=self.integration.id,
             config={"name": "getsentry/example"},
         )
         repo2 = Repository.objects.create(
             name="getsentry/sentry",
             organization_id=self.org.id,
             external_id=54321,
-            provider="dummy",
+            provider="integrations:example",
+            integration_id=self.integration.id,
             config={"name": "getsentry/sentry"},
         )
 
@@ -66,30 +77,34 @@ class OrganizationRepositoriesListTest(APITestCase):
 
         assert response.status_code == 200, response.content
         assert len(response.data) == 2
+        assert "X-Hits" in response
+        assert int(response["X-Hits"]) == 2
 
         first_row = response.data[0]
         assert first_row["id"] == str(repo1.id)
-        assert first_row["provider"] == {"id": "dummy", "name": "Example"}
-        assert first_row["externalSlug"] == str(repo1.external_id)
+        assert first_row["provider"] == {"id": "integrations:example", "name": "Example"}
+        assert first_row["externalSlug"] == repo1.name
 
         second_row = response.data[1]
         assert second_row["id"] == str(repo2.id)
-        assert second_row["provider"] == {"id": "dummy", "name": "Example"}
-        assert second_row["externalSlug"] == str(repo2.external_id)
+        assert second_row["provider"] == {"id": "integrations:example", "name": "Example"}
+        assert second_row["externalSlug"] == repo2.name
 
-    def test_get_exclude_hidden_repo(self):
+    def test_get_exclude_hidden_repo(self) -> None:
         repo = Repository.objects.create(
             name="getsentry/example",
             organization_id=self.org.id,
             external_id=12345,
-            provider="dummy",
+            provider="integrations:example",
+            integration_id=self.integration.id,
             config={"name": "getsentry/example"},
         )
         Repository.objects.create(
             name="getsentry/sentry",
             organization_id=self.org.id,
             external_id=54321,
-            provider="dummy",
+            provider="integrations:example",
+            integration_id=self.integration.id,
             config={"name": "getsentry/sentry"},
             status=ObjectStatus.HIDDEN,
         )
@@ -100,22 +115,24 @@ class OrganizationRepositoriesListTest(APITestCase):
         assert len(response.data) == 1
         first_row = response.data[0]
         assert first_row["id"] == str(repo.id)
-        assert first_row["provider"] == {"id": "dummy", "name": "Example"}
-        assert first_row["externalSlug"] == str(repo.external_id)
+        assert first_row["provider"] == {"id": "integrations:example", "name": "Example"}
+        assert first_row["externalSlug"] == repo.name
 
-    def test_get_all_repos(self):
+    def test_get_all_repos(self) -> None:
         repo1 = Repository.objects.create(
             name="getsentry/example",
             organization_id=self.org.id,
             external_id=12345,
-            provider="dummy",
+            provider="integrations:example",
+            integration_id=self.integration.id,
             config={"name": "getsentry/example"},
         )
         repo2 = Repository.objects.create(
             name="getsentry/sentry",
             organization_id=self.org.id,
             external_id=54321,
-            provider="dummy",
+            provider="integrations:example",
+            integration_id=self.integration.id,
             config={"name": "getsentry/sentry"},
             status=ObjectStatus.HIDDEN,
         )
@@ -129,122 +146,15 @@ class OrganizationRepositoriesListTest(APITestCase):
 
         first_row = response.data[0]
         assert first_row["id"] == str(repo1.id)
-        assert first_row["provider"] == {"id": "dummy", "name": "Example"}
-        assert first_row["externalSlug"] == str(repo1.external_id)
+        assert first_row["provider"] == {"id": "integrations:example", "name": "Example"}
+        assert first_row["externalSlug"] == repo1.name
 
         second_row = response.data[1]
         assert second_row["id"] == str(repo2.id)
-        assert second_row["provider"] == {"id": "dummy", "name": "Example"}
-        assert second_row["externalSlug"] == str(repo2.external_id)
+        assert second_row["provider"] == {"id": "integrations:example", "name": "Example"}
+        assert second_row["externalSlug"] == repo2.name
 
-    def test_status_unmigratable(self):
-        self.url = self.url + "?status=unmigratable"
-
-        self.create_integration(
-            organization=self.org,
-            provider="github",
-            external_id="github:1",
-        )
-
-        unmigratable_repo = Repository.objects.create(
-            name="NotConnected/foo", organization_id=self.org.id
-        )
-
-        with patch(
-            "sentry.integrations.github.integration.GitHubIntegration.get_unmigratable_repositories"
-        ) as f:
-            f.return_value = [unmigratable_repo]
-
-            response = self.client.get(self.url, format="json")
-
-            assert response.status_code == 200, response.content
-            assert response.data[0]["name"] == unmigratable_repo.name
-
-    def test_status_unmigratable_missing_org_integration(self):
-        self.url = self.url + "?status=unmigratable"
-
-        self.create_integration(
-            organization=self.create_organization(),
-            provider="github",
-            external_id="github:1",
-        )
-
-        unmigratable_repo = Repository.objects.create(
-            name="NotConnected/foo", organization_id=self.org.id
-        )
-
-        with patch(
-            "sentry.integrations.github.integration.GitHubIntegration.get_unmigratable_repositories"
-        ) as f:
-            f.return_value = [unmigratable_repo]
-
-            response = self.client.get(self.url, format="json")
-
-            # Doesn't return anything when the OrganizatioIntegration doesn't
-            # exist (the Integration has been disabled)
-            assert response.status_code == 200, response.content
-            assert len(response.data) == 0
-
-    def test_status_unmigratable_disabled_integration(self):
-        self.url = self.url + "?status=unmigratable"
-
-        self.create_integration(
-            organization=self.org,
-            provider="github",
-            external_id="github:1",
-            status=ObjectStatus.DISABLED,
-        )
-
-        unmigratable_repo = Repository.objects.create(
-            name="NotConnected/foo", organization_id=self.org.id
-        )
-
-        with patch(
-            "sentry.integrations.github.integration.GitHubIntegration.get_unmigratable_repositories"
-        ) as f:
-            f.return_value = [unmigratable_repo]
-
-            response = self.client.get(self.url, format="json")
-
-            assert response.status_code == 200
-
-            # Shouldn't return the above "unmigratable repo" since the
-            # Integration is disabled.
-            assert len(response.data) == 0
-
-            # Shouldn't even make the request to get repos
-            assert not f.called
-
-    def test_status_unmigratable_disabled_org_integration(self):
-        self.url = self.url + "?status=unmigratable"
-        self.create_integration(
-            organization=self.org,
-            provider="github",
-            external_id="github:1",
-            oi_params={"status": ObjectStatus.DISABLED},
-        )
-
-        unmigratable_repo = Repository.objects.create(
-            name="NotConnected/foo", organization_id=self.org.id
-        )
-
-        with patch(
-            "sentry.integrations.github.integration.GitHubIntegration.get_unmigratable_repositories"
-        ) as f:
-            f.return_value = [unmigratable_repo]
-
-            response = self.client.get(self.url, format="json")
-
-            assert response.status_code == 200
-
-            # Shouldn't return the above "unmigratable repo" since the
-            # Integration is disabled.
-            assert len(response.data) == 0
-
-            # Shouldn't even make the request to get repos
-            assert not f.called
-
-    def test_passing_integration_id(self):
+    def test_passing_integration_id(self) -> None:
         integration = self.create_integration(
             organization=self.org,
             provider="github",
@@ -268,26 +178,136 @@ class OrganizationRepositoriesListTest(APITestCase):
         assert response.data[0]["id"] == str(repo.id)
         assert response.data[0]["externalSlug"] is None
 
+    def test_without_expand_settings_and_has_settings(self) -> None:
+        repo = Repository.objects.create(name="example", organization_id=self.org.id)
+        self.create_repository_settings(
+            repository=repo,
+            enabled_code_review=True,
+            code_review_triggers=[CodeReviewTrigger.ON_NEW_COMMIT],
+        )
+
+        response = self.client.get(self.url, format="json")
+
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 1
+        assert response.data[0]["id"] == str(repo.id)
+        assert "settings" not in response.data[0]
+
+    def test_expand_settings_with_settings(self) -> None:
+        repo = Repository.objects.create(name="example", organization_id=self.org.id)
+        self.create_repository_settings(
+            repository=repo,
+            enabled_code_review=True,
+            code_review_triggers=[
+                CodeReviewTrigger.ON_NEW_COMMIT,
+                CodeReviewTrigger.ON_READY_FOR_REVIEW,
+            ],
+        )
+
+        response = self.client.get(f"{self.url}?expand=settings", format="json")
+
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 1
+        assert response.data[0]["id"] == str(repo.id)
+        assert "settings" in response.data[0]
+        assert response.data[0]["settings"]["enabledCodeReview"] is True
+        assert response.data[0]["settings"]["codeReviewTriggers"] == [
+            "on_new_commit",
+            "on_ready_for_review",
+        ]
+
+    def test_expand_settings_without_settings(self) -> None:
+        repo = Repository.objects.create(name="example", organization_id=self.org.id)
+
+        response = self.client.get(f"{self.url}?expand=settings", format="json")
+
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 1
+        assert response.data[0]["id"] == str(repo.id)
+        assert "settings" in response.data[0]
+        assert response.data[0]["settings"] is None
+
+
+class OrganizationRepositoriesScmConnectHeaderTest(APITestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.org = self.create_organization(owner=self.user)
+        self.url = reverse("sentry-api-0-organization-repositories", args=[self.org.slug])
+        self.login_as(user=self.user)
+
+    def test_empty_list_without_source_control(self) -> None:
+        response = self.client.get(self.url, format="json")
+
+        assert response.status_code == 200, response.content
+        assert response.data == []
+        assert response[SCM_CONNECT_HEADER] == "no_scm_integration"
+
+    def test_empty_list_with_only_source_control_seer_cant_use(self) -> None:
+        self.create_integration(organization=self.org, provider="example", external_id="example:1")
+
+        response = self.client.get(self.url, format="json")
+
+        assert response.status_code == 200, response.content
+        assert response[SCM_CONNECT_HEADER] == "no_scm_integration"
+
+    def test_empty_list_with_source_control_connected(self) -> None:
+        # Connected, but no repositories added yet: connecting source control wouldn't help.
+        self.create_integration(organization=self.org, provider="github", external_id="github:1")
+
+        response = self.client.get(self.url, format="json")
+
+        assert response.status_code == 200, response.content
+        assert response.data == []
+        assert SCM_CONNECT_HEADER not in response
+
+    def test_list_with_repositories(self) -> None:
+        self.create_repo(project=self.create_project(organization=self.org), name="example")
+
+        response = self.client.get(self.url, format="json")
+
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 1
+        assert SCM_CONNECT_HEADER not in response
+
+    def test_empty_later_page(self) -> None:
+        response = self.client.get(self.url, {"cursor": "100:1:0"}, format="json")
+
+        assert response.status_code == 200, response.content
+        assert response.data == []
+        assert SCM_CONNECT_HEADER not in response
+
 
 class OrganizationRepositoriesCreateTest(APITestCase):
-    def test_simple(self):
+    def test_simple(self) -> None:
         self.login_as(user=self.user)
 
         org = self.create_organization(owner=self.user, name="baz")
+        self.integration = self.create_integration(
+            organization=org, provider="example", external_id="example:1"
+        )
 
-        with patch.object(DummyRepositoryProvider, "needs_auth", return_value=False):
-            url = reverse("sentry-api-0-organization-repositories", args=[org.slug])
-            response = self.client.post(url, data={"provider": "dummy", "name": "getsentry/sentry"})
+        url = reverse("sentry-api-0-organization-repositories", args=[org.slug])
+        response = self.client.post(
+            url,
+            data={
+                "provider": "integrations:example",
+                "name": "getsentry/sentry",
+                "installation": self.integration.id,
+            },
+        )
 
         assert response.status_code == 201, (response.status_code, response.content)
         assert response.data["id"]
 
         repo = Repository.objects.get(id=response.data["id"])
-        assert repo.provider == "dummy"
+        assert repo.provider == "integrations:example"
         assert repo.name == "getsentry/sentry"
 
-    def test_admin_ok(self):
+    def test_admin_ok(self) -> None:
         org = self.create_organization(owner=self.user, name="baz")
+        self.integration = self.create_integration(
+            organization=org, provider="example", external_id="example:1"
+        )
         team = self.create_team(name="people", organization=org)
 
         user = self.create_user(email="admin@example.org")
@@ -295,14 +315,23 @@ class OrganizationRepositoriesCreateTest(APITestCase):
 
         self.login_as(user=user)
 
-        with patch.object(DummyRepositoryProvider, "needs_auth", return_value=False):
-            url = reverse("sentry-api-0-organization-repositories", args=[org.slug])
-            response = self.client.post(url, data={"provider": "dummy", "name": "getsentry/sentry"})
+        url = reverse("sentry-api-0-organization-repositories", args=[org.slug])
+        response = self.client.post(
+            url,
+            data={
+                "provider": "integrations:example",
+                "name": "getsentry/sentry",
+                "installation": self.integration.id,
+            },
+        )
 
         assert response.status_code == 201, (response.status_code, response.content)
 
-    def test_member_ok(self):
+    def test_member_ok(self) -> None:
         org = self.create_organization(owner=self.user, name="baz")
+        self.integration = self.create_integration(
+            organization=org, provider="example", external_id="example:1"
+        )
         team = self.create_team(name="people", organization=org)
 
         user = self.create_user(email="member@example.org")
@@ -310,15 +339,21 @@ class OrganizationRepositoriesCreateTest(APITestCase):
 
         self.login_as(user=user)
 
-        with patch.object(DummyRepositoryProvider, "needs_auth", return_value=False):
-            url = reverse("sentry-api-0-organization-repositories", args=[org.slug])
-            response = self.client.post(url, data={"provider": "dummy", "name": "getsentry/sentry"})
+        url = reverse("sentry-api-0-organization-repositories", args=[org.slug])
+        response = self.client.post(
+            url,
+            data={
+                "provider": "integrations:example",
+                "name": "getsentry/sentry",
+                "installation": self.integration.id,
+            },
+        )
 
         assert response.status_code == 201, (response.status_code, response.content)
 
 
 class OrganizationIntegrationRepositoriesCreateTest(APITestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.org = self.create_organization(owner=self.user, name="baz")
         self.integraiton = self.create_integration(
@@ -337,8 +372,7 @@ class OrganizationIntegrationRepositoriesCreateTest(APITestCase):
     @patch.object(
         ExampleRepositoryProvider, "get_repository_data", return_value={"my_config_key": "some_var"}
     )
-    def test_simple(self, mock_build_repository_config):
-
+    def test_simple(self, mock_build_repository_config: MagicMock) -> None:
         with patch.object(
             ExampleRepositoryProvider, "build_repository_config", return_value=self.repo_config_data
         ) as mock_get_repository_data:
@@ -361,7 +395,7 @@ class OrganizationIntegrationRepositoriesCreateTest(APITestCase):
     @patch.object(
         ExampleRepositoryProvider, "get_repository_data", return_value={"my_config_key": "some_var"}
     )
-    def test_floating_repo(self, mock_build_repository_config):
+    def test_floating_repo(self, mock_build_repository_config: MagicMock) -> None:
         repo = Repository.objects.create(
             organization_id=self.org.id,
             name="getsentry/sentry",
@@ -392,13 +426,13 @@ class OrganizationIntegrationRepositoriesCreateTest(APITestCase):
     @patch.object(
         ExampleRepositoryProvider, "get_repository_data", return_value={"my_config_key": "some_var"}
     )
-    def test_existing_repo(self, mock_build_repository_config):
+    def test_existing_repo(self, mock_build_repository_config: MagicMock) -> None:
         Repository.objects.create(
             organization_id=self.org.id,
             name="getsentry/sentry",
             status=0,
             external_id="my_external_id",
-            integration_id="2",
+            integration_id=2,
             provider="integrations:example",
             url="https://github.com/getsentry/sentry",
         )
@@ -418,3 +452,31 @@ class OrganizationIntegrationRepositoriesCreateTest(APITestCase):
             response.content
             == b'{"detail":{"code":"repo_exists","message":"A repository with that configuration already exists","extra":{}}}'
         )
+
+    @patch.object(
+        ExampleRepositoryProvider, "get_repository_data", return_value={"my_config_key": "some_var"}
+    )
+    def test_existing_repo_race_returns_201(self, mock_build_repository_config: MagicMock) -> None:
+        # Simulates a concurrent writer (e.g. link_all_repos) having already
+        # inserted the row: matching provider/external_id AND integration_id.
+        # Dispatch should return the existing row as 201 rather than 400.
+        existing = Repository.objects.create(
+            organization_id=self.org.id,
+            name="getsentry/sentry",
+            status=0,
+            external_id="my_external_id",
+            integration_id=self.integration.id,
+            provider="integrations:example",
+            url="https://github.com/getsentry/sentry",
+        )
+
+        with patch.object(
+            ExampleRepositoryProvider, "build_repository_config", return_value=self.repo_config_data
+        ):
+            response = self.client.post(
+                self.url, data={"provider": "integrations:example", "name": "getsentry/sentry"}
+            )
+
+        assert response.status_code == 201, (response.status_code, response.content)
+        assert response.data["id"] == str(existing.id)
+        assert Repository.objects.count() == 1

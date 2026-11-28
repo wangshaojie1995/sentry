@@ -1,40 +1,80 @@
+import logging
 import re
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
+import jsonschema
 import sentry_sdk
 from cronsim import CronSimError
 from django.core.exceptions import ValidationError
+from django.db.models import F
+from django.db.models.functions import TruncMinute
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import extend_schema_field, extend_schema_serializer
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
+from rest_framework.fields import empty
 
-from sentry import quotas
-from sentry.api.fields.actor import ActorField
+from sentry import audit_log, quotas
+from sentry.api.fields.actor import OwnerActorField
 from sentry.api.fields.empty_integer import EmptyIntegerField
 from sentry.api.fields.sentry_slug import SentrySerializerSlugField
+from sentry.api.helpers.creator import get_creator_reference
 from sentry.api.serializers.rest_framework import CamelSnakeSerializer
 from sentry.api.serializers.rest_framework.project import ProjectField
+from sentry.apidocs.omissions import sentry_schema_serializer
 from sentry.constants import ObjectStatus
 from sentry.db.models import BoundedPositiveIntegerField
 from sentry.db.models.fields.slug import DEFAULT_SLUG_MAX_LENGTH
-from sentry.monitors.constants import MAX_THRESHOLD, MAX_TIMEOUT
-from sentry.monitors.models import CheckInStatus, Monitor, MonitorType, ScheduleType
+from sentry.db.postgres.transactions import in_test_hide_transaction_boundary
+from sentry.monitors.constants import MAX_MARGIN, MAX_THRESHOLD, MAX_TIMEOUT
+from sentry.monitors.logic.monitor_environment import update_monitor_environment
+from sentry.monitors.logic.monitor_status import sync_cron_detector_enabled
+from sentry.monitors.models import (
+    MONITOR_CONFIG,
+    CheckInStatus,
+    CronMonitorDataSourceHandler,
+    Monitor,
+    MonitorCheckIn,
+    MonitorEnvironment,
+    MonitorLimitsExceeded,
+    ScheduleType,
+    check_organization_monitor_limit,
+    get_cron_monitor,
+)
 from sentry.monitors.schedule import get_next_schedule, get_prev_schedule
-from sentry.monitors.types import CrontabSchedule
+from sentry.monitors.types import CrontabSchedule, slugify_monitor_slug
+from sentry.monitors.utils import (
+    ensure_cron_detector,
+    get_checkin_margin,
+    get_max_runtime,
+    get_request_attribution,
+    signal_monitor_created,
+)
+from sentry.utils.audit import create_audit_entry
 from sentry.utils.dates import AVAILABLE_TIMEZONES
+from sentry.utils.outcomes import Outcome
+from sentry.workflow_engine.endpoints.validators.base import (
+    BaseDataSourceValidator,
+    BaseDetectorTypeValidator,
+)
+from sentry.workflow_engine.models import Detector
 
-MONITOR_TYPES = {"cron_job": MonitorType.CRON_JOB}
+if TYPE_CHECKING:
+    from sentry.models.project import Project
+
+logger = logging.getLogger(__name__)
 
 MONITOR_STATUSES = {
     "active": ObjectStatus.ACTIVE,
     "disabled": ObjectStatus.DISABLED,
 }
+MONITOR_STATUSES_REVERSE = {val: key for key, val in MONITOR_STATUSES.items()}
 
 SCHEDULE_TYPES = {
     "crontab": ScheduleType.CRONTAB,
     "interval": ScheduleType.INTERVAL,
 }
+SCHEDULE_TYPES_REVERSE = {val: key for key, val in SCHEDULE_TYPES.items()}
 
 IntervalNames = Literal["year", "month", "week", "day", "hour", "minute"]
 
@@ -54,29 +94,46 @@ NONSTANDARD_CRONTAB_SCHEDULES = {
 
 
 @extend_schema_field(OpenApiTypes.ANY)
-class ObjectField(serializers.Field):
-    def to_internal_value(self, data):
+class ObjectField(serializers.Field[Any, Any, Any, Any]):
+    def to_internal_value(self, data: Any) -> Any:
         return data
 
 
-class MonitorAlertRuleTargetValidator(serializers.Serializer):
-    target_identifier = serializers.IntegerField(help_text="ID of target object")
-    target_type = serializers.CharField(help_text="One of [Member, Team]")
+@extend_schema_field(OpenApiTypes.ANY)
+class ScheduleField(ObjectField):
+    """
+    DRF's default Field.get_value() doesn't handle QueryDict
+    multi-values for interval schedules.
 
+    For example, we want the following query params:
+      ?schedule=1&schedule=hour
+    to be interpreted as:
+      [1, "hour"]
+    """
 
-class MonitorAlertRuleValidator(serializers.Serializer):
-    environment = serializers.CharField(
-        max_length=64, required=False, allow_null=True, help_text="Name of the environment"
-    )
-    targets = MonitorAlertRuleTargetValidator(
-        many=True,
-        help_text="Array of dictionaries with information of the user or team to be notified",
-    )
+    def get_value(self, dictionary: Any) -> Any:
+        if hasattr(dictionary, "getlist"):
+            values = dictionary.getlist(self.field_name)
+            if not values:
+                return empty
+            if len(values) == 1:
+                return values[0]
+
+            count: Any = values[0]
+            try:
+                count = int(values[0])
+            except (TypeError, ValueError):
+                # We let the validator surface a consistent error message.
+                pass
+
+            return [count, values[1]]
+
+        return super().get_value(dictionary)
 
 
 class MissedMarginField(EmptyIntegerField):
-    def to_internal_value(self, value):
-        value = super().to_internal_value(value)
+    def to_internal_value(self, data: float | int | str) -> int:
+        value = super().to_internal_value(data)
 
         # XXX(epurkhiser): As part of GH-56526 we changed the minimum value
         # allowed for the checkin_margin to 1 from 0. Some monitors may still
@@ -103,7 +160,7 @@ class ConfigValidator(serializers.Serializer):
         required=False,
     )
 
-    schedule = ObjectField(
+    schedule = ScheduleField(
         help_text="Varies depending on the schedule_type. Is either a crontab string, or a 2 element tuple for intervals (e.g. [1, 'day'])",
     )
     """
@@ -121,15 +178,20 @@ class ConfigValidator(serializers.Serializer):
         default=None,
         help_text="How long (in minutes) after the expected checkin time will we wait until we consider the checkin to have been missed.",
         min_value=1,
+        max_value=MAX_MARGIN,
     )
 
     max_runtime = EmptyIntegerField(
         required=False,
         allow_null=True,
         default=None,
-        help_text="How long (in minutes) is the checkin allowed to run for in CheckInStatus.IN_PROGRESS before it is considered failed.",
+        help_text="How long (in minutes) is the checkin allowed to run for in CheckInStatus.IN_PROGRESS before it is considered failed. "
+        f"Maximum {MAX_TIMEOUT} ({MAX_TIMEOUT // 1440} days).",
         min_value=1,
         max_value=MAX_TIMEOUT,
+        error_messages={
+            "max_value": f"Max runtime must be {MAX_TIMEOUT} minutes ({MAX_TIMEOUT // 1440} days) or less. Lower it to save this monitor."
+        },
     )
 
     timezone = serializers.ChoiceField(
@@ -157,19 +219,19 @@ class ConfigValidator(serializers.Serializer):
         max_value=MAX_THRESHOLD,
     )
 
-    def bind(self, *args, **kwargs):
+    def bind(self, *args: Any, **kwargs: Any) -> None:
         super().bind(*args, **kwargs)
         # Inherit instance data when used as a nested serializer
         if self.parent.instance:
-            self.instance = self.parent.instance.get("config")
+            self.instance = self.parent.instance.config
         self.partial = self.parent.partial
 
-    def validate_schedule_type(self, value):
+    def validate_schedule_type(self, value: str | None) -> int | str | None:
         if value:
-            value = SCHEDULE_TYPES[value]
+            return SCHEDULE_TYPES[value]
         return value
 
-    def validate(self, attrs):
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         if "schedule_type" in attrs:
             schedule_type = attrs["schedule_type"]
         elif self.instance:
@@ -187,8 +249,7 @@ class ConfigValidator(serializers.Serializer):
 
         # Translate alternative schedule type key
         if isinstance(schedule, dict) and schedule.get("type"):
-            schedule_type = schedule.get("type")
-            schedule_type = SCHEDULE_TYPES.get(schedule_type)
+            schedule_type = SCHEDULE_TYPES.get(schedule["type"])
 
         if schedule_type is None:
             raise ValidationError({"schedule_type": "Missing or invalid schedule type"})
@@ -244,12 +305,21 @@ class ConfigValidator(serializers.Serializer):
         return attrs
 
 
-@extend_schema_serializer(exclude_fields=["project", "config", "alert_rule"])
-class MonitorValidator(CamelSnakeSerializer):
-    project = ProjectField(scope="project:read")
+@sentry_schema_serializer(
+    omit_from_public_schema={
+        "alert_rule": "Deprecated issue alert configuration; use the dedicated Workflow APIs.",
+    }
+)
+class MonitorValidator(CamelSnakeSerializer[Monitor]):
+    project = ProjectField(
+        scope="project:read",
+        id_allowed=True,
+        required=True,
+        help_text="The project ID or slug to associate the monitor to.",
+    )
     name = serializers.CharField(
         max_length=128,
-        help_text="Name of the monitor. Used for notifications.",
+        help_text="Name of the monitor. Used for notifications. If not set the slug will be derived from your monitor name.",
     )
     slug = SentrySerializerSlugField(
         max_length=DEFAULT_SLUG_MAX_LENGTH,
@@ -261,7 +331,7 @@ class MonitorValidator(CamelSnakeSerializer):
         default="active",
         help_text="Status of the monitor. Disabled monitors will not accept events and will not count towards the monitor quota.",
     )
-    owner = ActorField(
+    owner = OwnerActorField(
         required=False,
         allow_null=True,
         help_text="The ID of the team or user that owns the monitor. (eg. user:51 or team:6)",
@@ -270,37 +340,63 @@ class MonitorValidator(CamelSnakeSerializer):
         required=False,
         help_text="Disable creation of monitor incidents",
     )
-    type = serializers.ChoiceField(
-        choices=list(zip(MONITOR_TYPES.keys(), MONITOR_TYPES.keys())),
+    config = ConfigValidator(help_text="The configuration for the monitor.")
+    alert_rule = ObjectField(
         required=False,
-        default="cron_job",
+        help_text="Deprecated alert rule configuration.",
     )
-    config = ConfigValidator()
-    alert_rule = MonitorAlertRuleValidator(required=False)
 
-    def validate_status(self, value):
-        status = MONITOR_STATUSES.get(value, value)
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        # When creating a new monitor, check if we would exceed the organization limit
+        if not self.instance:
+            organization = self.context["organization"]
+            try:
+                check_organization_monitor_limit(organization.id)
+            except MonitorLimitsExceeded as e:
+                raise serializers.ValidationError(str(e))
+
+        alert_rule = attrs.get("alert_rule")
+        if alert_rule is not None:
+            organization = self.context["organization"]
+            request = self.context["request"]
+            logger.info(
+                "monitors.validator.alert_rule_rejected",
+                extra={
+                    "organization_id": organization.id,
+                    "operation": "update" if self.instance else "create",
+                    **get_request_attribution(request),
+                },
+            )
+            raise serializers.ValidationError(
+                {"alert_rule": "Cron monitor alert rules are disabled for this organization."}
+            )
+
+        return attrs
+
+    def validate_status(self, value: str | None) -> int | str | None:
+        status = MONITOR_STATUSES[value] if value in MONITOR_STATUSES else value
         monitor = self.context.get("monitor")
 
         # Activating a monitor may only be done if the monitor may be assigned
         # a seat, otherwise fail with the reason it cannot.
         #
         # XXX: This check will ONLY be performed when a monitor is provided via
-        #      context. It is the callers responsabiliy to ensure that a
+        #      context. It is the caller's responsibility to ensure that a
         #      monitor is provided in context for this to be validated.
         if status == ObjectStatus.ACTIVE and monitor:
-            result = quotas.backend.check_assign_monitor_seat(monitor)
+            result = quotas.backend.check_assign_seat(seat_object=monitor)
             if not result.assignable:
                 raise ValidationError(result.reason)
 
         return status
 
-    def validate_type(self, value):
-        return MONITOR_TYPES.get(value, value)
+    def validate_slug(self, value: str | None) -> str | None:
+        if not value:
+            return value
 
-    def validate_slug(self, value):
+        value = slugify_monitor_slug(value)
         # Ignore if slug is equal to current value
-        if not value or (self.instance and value == self.instance.get("slug")):
+        if self.instance and value == self.instance.slug:
             return value
 
         if Monitor.objects.filter(
@@ -309,16 +405,167 @@ class MonitorValidator(CamelSnakeSerializer):
             raise ValidationError(f'The slug "{value}" is already in use.')
         return value
 
-    def update(self, instance, validated_data):
-        config = instance.get("config", {})
-        config.update(validated_data.get("config", {}))
-        instance.update(validated_data)
-        if "config" in instance or "config" in validated_data:
-            instance["config"] = config
-        return instance
+    def create(self, validated_data: dict[str, Any]) -> Monitor:
+        project = validated_data.get("project", self.context.get("project"))
+        organization = self.context["organization"]
 
-    def create(self, validated_data):
-        return validated_data
+        owner = validated_data.get("owner")
+        owner_user_id: int | None = None
+        owner_team_id: int | None = None
+        if owner and owner.is_user:
+            owner_user_id = cast("int", owner.id)
+        elif owner and owner.is_team:
+            owner_team_id = cast("int", owner.id)
+
+        monitor = Monitor.objects.create(
+            project_id=project.id if project else self.context["project"].id,
+            organization_id=organization.id,
+            owner_user_id=owner_user_id,
+            owner_team_id=cast("int", owner_team_id),
+            **get_creator_reference(self.context["request"]),
+            name=validated_data["name"],
+            slug=cast("str", validated_data.get("slug")),
+            status=validated_data["status"],
+            config=validated_data["config"],
+        )
+
+        # When called from the new detector flow, skip detector and quota operations
+        # since they're handled at a higher level by the detector validator
+        from_detector_flow = self.context.get("from_detector_flow", False)
+
+        if not from_detector_flow:
+            detector = ensure_cron_detector(monitor, get_creator_reference(self.context["request"]))
+            assert detector
+
+            # A monitor created disabled gets its seat when it is enabled.
+            if monitor.status == ObjectStatus.ACTIVE:
+                seat_outcome = quotas.backend.assign_seat(seat_object=monitor)
+                if seat_outcome != Outcome.ACCEPTED:
+                    detector.update(enabled=False)
+                    monitor.update(status=ObjectStatus.DISABLED)
+
+        request = self.context["request"]
+        signal_monitor_created(cast("Project", project), request.user, False, monitor, request)
+        return monitor
+
+    def update(self, instance: Monitor, validated_data: dict[str, Any]) -> Monitor:
+        """
+        Update an existing Monitor instance.
+        """
+        if "project" in validated_data and validated_data["project"].id != instance.project_id:
+            raise serializers.ValidationError(
+                {"detail": {"message": "existing monitors may not be moved between projects"}}
+            )
+
+        existing_config = instance.config.copy()
+        existing_margin = existing_config.get("checkin_margin")
+        existing_max_runtime = existing_config.get("max_runtime")
+        existing_schedule_type = existing_config.get("schedule_type")
+        existing_schedule = existing_config.get("schedule")
+        existing_slug = instance.slug
+
+        params: dict[str, Any] = {}
+        if "owner" in validated_data:
+            owner = validated_data["owner"]
+            params["owner_user_id"] = None
+            params["owner_team_id"] = None
+            if owner and owner.is_user:
+                params["owner_user_id"] = owner.id
+            elif owner and owner.is_team:
+                params["owner_team_id"] = owner.id
+
+        if "name" in validated_data:
+            params["name"] = validated_data["name"]
+        if "slug" in validated_data:
+            params["slug"] = validated_data["slug"]
+        if "status" in validated_data:
+            params["status"] = validated_data["status"]
+        if "is_muted" in validated_data:
+            params["is_muted"] = validated_data["is_muted"]
+        if "config" in validated_data:
+            merged_config = instance.config.copy()
+            merged_config.update(validated_data["config"])
+
+            try:
+                jsonschema.validate(merged_config, MONITOR_CONFIG)
+            except jsonschema.ValidationError as e:
+                raise serializers.ValidationError({"config": f"Invalid config: {e.message}"})
+
+            params["config"] = merged_config
+            # The config is now managed here, until a check-in upserts it again
+            params["is_upserting"] = False
+
+        if "status" in params:
+            # Attempt to assign a monitor seat
+            if params["status"] == ObjectStatus.ACTIVE and instance.status != ObjectStatus.ACTIVE:
+                outcome = quotas.backend.assign_seat(seat_object=instance)
+                # The MonitorValidator checks if a seat assignment is available.
+                # This protects against a race condition
+                if outcome != Outcome.ACCEPTED:
+                    raise serializers.ValidationError(
+                        {"status": "Failed to enable monitor due to quota limits"}
+                    )
+
+            # Attempt to unassign the monitor seat
+            if (
+                params["status"] == ObjectStatus.DISABLED
+                and instance.status != ObjectStatus.DISABLED
+            ):
+                quotas.backend.disable_seat(seat_object=instance)
+
+        # Forward propagate is_muted to all monitor environments when changed
+        is_muted = params.pop("is_muted", None)
+        if is_muted is not None:
+            MonitorEnvironment.objects.filter(monitor_id=instance.id).update(is_muted=is_muted)
+
+        if params:
+            instance.update(**params)
+            if "status" in params:
+                sync_cron_detector_enabled(instance)
+            create_audit_entry(
+                request=self.context["request"],
+                organization_id=instance.organization_id,
+                target_object=instance.id,
+                event=audit_log.get_event_id("MONITOR_EDIT"),
+                data=instance.get_audit_log_data(),
+            )
+
+        # Update monitor slug in billing
+        if "slug" in params:
+            quotas.backend.update_monitor_slug(existing_slug, params["slug"], instance.project_id)
+
+        if "config" in validated_data:
+            # Use the merged config from the instance (not the partial config from the request)
+            # to avoid false positives when comparing against existing values
+            updated_config = instance.config
+            checkin_margin = updated_config.get("checkin_margin")
+            if checkin_margin != existing_margin:
+                MonitorEnvironment.objects.filter(monitor_id=instance.id).update(
+                    next_checkin_latest=F("next_checkin") + get_checkin_margin(checkin_margin)
+                )
+
+            max_runtime = updated_config.get("max_runtime")
+            if max_runtime != existing_max_runtime:
+                MonitorCheckIn.objects.filter(
+                    monitor_environment_id__in=list(
+                        MonitorEnvironment.objects.filter(monitor_id=instance.id).values_list(
+                            "id", flat=True
+                        )
+                    ),
+                    status=CheckInStatus.IN_PROGRESS,
+                ).update(timeout_at=TruncMinute(F("date_added")) + get_max_runtime(max_runtime))
+
+            # If the schedule changed, recompute next_checkin and next_checkin_latest for all environments
+            schedule_type = updated_config.get("schedule_type")
+            schedule = updated_config.get("schedule")
+            if schedule_type != existing_schedule_type or schedule != existing_schedule:
+                now = timezone.now()
+                for monitor_env in MonitorEnvironment.objects.filter(monitor_id=instance.id):
+                    # Use last_checkin if available, otherwise use current time
+                    last_checkin = monitor_env.last_checkin or now
+                    update_monitor_environment(monitor_env, last_checkin, now)
+
+        return instance
 
 
 class TraceContextValidator(serializers.Serializer):
@@ -329,7 +576,6 @@ class ContextsValidator(serializers.Serializer):
     trace = TraceContextValidator(required=False)
 
 
-@extend_schema_serializer(exclude_fields=["monitor_config", "contexts"])
 class MonitorCheckInValidator(serializers.Serializer):
     status = serializers.ChoiceField(
         choices=(
@@ -351,59 +597,11 @@ class MonitorCheckInValidator(serializers.Serializer):
         allow_null=True,
         help_text="Name of the environment.",
     )
-    monitor_config = ConfigValidator(required=False)
-    contexts = ContextsValidator(required=False, allow_null=True)
-
-    def validate(self, attrs):
-        attrs = super().validate(attrs)
-
-        # Support specifying monitor configuration via a check-in
-        #
-        # NOTE: Most monitor attributes are contextual (project, slug, etc),
-        #       the monitor config is passed in via this checkin serializer's
-        #       monitor_config attribute.
-        #
-        # NOTE: We have already validated the monitor_config in the
-        #       ConfigValidator field, to keep things simple, we'll just stick
-        #       the initial_data back into the monitor validator
-        monitor_config = self.initial_data.get("monitor_config")
-        if monitor_config:
-            project = self.context["project"]
-            instance = {}
-            monitor = self.context.get("monitor", None)
-            if monitor:
-                instance = {
-                    "name": monitor.name,
-                    "slug": monitor.slug,
-                    "status": monitor.status,
-                    "type": monitor.type,
-                    "config": monitor.config,
-                    "project": project,
-                }
-
-            # Use context to complete the full monitor validator object
-            monitor_validator = MonitorValidator(
-                data={
-                    "type": "cron_job",
-                    "name": self.context["monitor_slug"],
-                    "slug": self.context["monitor_slug"],
-                    "project": project.slug,
-                    "config": monitor_config,
-                },
-                instance=instance,
-                context={
-                    "organization": project.organization,
-                    "access": self.context["request"].access,
-                },
-            )
-            monitor_validator.is_valid(raise_exception=True)
-
-            # Drop the `monitor_config` attribute favor in favor of the fully
-            # validated monitor data
-            attrs["monitor"] = monitor_validator.validated_data
-            del attrs["monitor_config"]
-
-        return attrs
+    contexts = ContextsValidator(
+        required=False,
+        allow_null=True,
+        help_text="Additional context sent with the check-in, such as the trace it belongs to.",
+    )
 
 
 class MonitorBulkEditValidator(MonitorValidator):
@@ -412,9 +610,220 @@ class MonitorBulkEditValidator(MonitorValidator):
         required=True,
     )
 
-    def validate_ids(self, value):
+    def validate_ids(self, value: list[str]) -> list[str]:
         if Monitor.objects.filter(
             guid__in=value, organization_id=self.context["organization"].id
         ).count() != len(value):
             raise ValidationError("Not all ids are valid for this organization.")
         return value
+
+
+class MonitorDataSourceValidator(BaseDataSourceValidator[Monitor]):
+    """
+    Data source validator for cron monitors.
+
+    This handles creating/updating the Monitor when a detector is created/updated.
+    """
+
+    name = serializers.CharField(
+        max_length=128, required=False, help_text="Name of the monitor. Used for notifications."
+    )
+    slug = serializers.SlugField(
+        max_length=50,
+        required=False,
+        help_text="Uniquely identifies your monitor within your organization.",
+    )
+    status = serializers.CharField(required=False)
+    owner = serializers.CharField(required=False, allow_null=True)
+    is_muted = serializers.BooleanField(required=False)
+    config = serializers.JSONField(required=True)
+
+    class Meta:
+        model = Monitor
+        fields = ["name", "slug", "status", "owner", "is_muted", "config"]
+
+    def validate_status(self, value: str | int | None) -> str | int | None:
+        if isinstance(value, str) and value.isdigit():
+            return MONITOR_STATUSES_REVERSE[int(value)]
+        return value
+
+    def validate_config(self, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value and "schedule_type" in value:
+            schedule_type = value["schedule_type"]
+            if isinstance(schedule_type, int):
+                value["schedule_type"] = SCHEDULE_TYPES_REVERSE[int(schedule_type)]
+        return value
+
+    @property
+    def data_source_type_handler(self) -> type[CronMonitorDataSourceHandler]:
+        return CronMonitorDataSourceHandler
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if not attrs.get("name") and not attrs.get("slug"):
+            raise serializers.ValidationError("Either name or slug must be provided")
+
+        if not attrs.get("name") and attrs.get("slug"):
+            attrs["name"] = attrs["slug"]
+
+        monitor_data = attrs.copy()
+
+        if "is_muted" in monitor_data:
+            monitor_data["isMuted"] = monitor_data.pop("is_muted")
+
+        monitor_data["project"] = self.context["project"].slug
+
+        monitor_instance = None
+        if self.instance:
+            monitor_instance = self.instance
+
+        monitor_validator = MonitorValidator(
+            data=monitor_data,
+            context={**self.context, "from_detector_flow": True},
+            instance=monitor_instance,
+            partial=self.partial,
+        )
+
+        if not monitor_validator.is_valid():
+            raise serializers.ValidationError(monitor_validator.errors)
+
+        attrs["_monitor_validator"] = monitor_validator
+
+        validated = monitor_validator.validated_data
+        if "name" in validated:
+            attrs["name"] = validated["name"]
+        if "slug" in validated:
+            attrs["slug"] = validated["slug"]
+        if "config" in validated:
+            attrs["config"] = validated["config"]
+        if "status" in validated:
+            attrs["status"] = validated["status"]
+        if "owner" in validated:
+            attrs["owner"] = validated["owner"]
+        if "is_muted" in validated:
+            attrs["is_muted"] = validated["is_muted"]
+
+        return super().validate(attrs)
+
+    def create_source(self, validated_data: dict[str, Any]) -> Monitor:
+        """Create the Monitor using MonitorValidator."""
+        monitor_validator = validated_data.pop("_monitor_validator")
+        with in_test_hide_transaction_boundary():
+            return monitor_validator.create(monitor_validator.validated_data)
+
+    def update(self, instance: Monitor, validated_data: dict[str, Any]) -> Monitor:
+        monitor_validator = validated_data.pop("_monitor_validator")
+        with in_test_hide_transaction_boundary():
+            return monitor_validator.update(instance, monitor_validator.validated_data)
+
+
+class MonitorDataSourceListField(serializers.ListField):
+    """
+    Custom ListField that properly binds the Monitor instance to child validators.
+
+    When updating a detector, we need to ensure the MonitorDataSourceValidator
+    knows about the existing Monitor so slug validation works correctly.
+    """
+
+    def to_internal_value(self, data: list[Any]) -> list[Any]:
+        # If we're updating (parent has instance), bind the Monitor instance to child validator
+        if hasattr(self.parent, "instance") and self.parent.instance:
+            detector = self.parent.instance
+            monitor = get_cron_monitor(detector)
+
+            # Bind the monitor instance so slug validation recognizes this as an update
+            # Type ignore: self.child is typed as Field but is actually MonitorDataSourceValidator
+            self.child.instance = monitor  # type: ignore[attr-defined]
+            self.child.partial = self.parent.partial  # type: ignore[attr-defined]
+
+        return super().to_internal_value(data)
+
+
+class MonitorIncidentDetectorValidator(BaseDetectorTypeValidator):
+    """
+    Validator for monitor incident detection configuration.
+
+    This is a lightweight validator that delegates Monitor creation/update to the
+    data_source field (MonitorDataSourceValidator).
+    """
+
+    enforce_single_datasource = True
+    data_sources = MonitorDataSourceListField(child=MonitorDataSourceValidator(), required=False)
+
+    def validate_enabled(self, value: bool) -> bool:
+        """
+        Validate that enabling a detector is allowed based on seat availability.
+        """
+        detector = self.instance
+        if detector and value and not detector.enabled:
+            monitor = get_cron_monitor(detector)
+            result = quotas.backend.check_assign_seat(seat_object=monitor)
+            if not result.assignable:
+                raise serializers.ValidationError(result.reason)
+        return value
+
+    def create(self, validated_data: dict[str, Any]) -> Detector:
+        detector = super().create(validated_data)
+
+        with in_test_hide_transaction_boundary():
+            monitor = get_cron_monitor(detector)
+
+        # A monitor created disabled gets its seat when it is enabled.
+        if monitor.status == ObjectStatus.ACTIVE:
+            seat_outcome = quotas.backend.assign_seat(seat_object=monitor)
+            if seat_outcome != Outcome.ACCEPTED:
+                monitor.update(status=ObjectStatus.DISABLED)
+        if monitor.status != ObjectStatus.ACTIVE:
+            detector.update(enabled=False)
+
+        return detector
+
+    def update(self, instance: Detector, validated_data: dict[str, Any]) -> Detector:
+        was_enabled = instance.enabled
+        enabled = validated_data.get("enabled", was_enabled)
+
+        # Handle enable/disable seat operations
+        if was_enabled != enabled:
+            monitor = get_cron_monitor(instance)
+
+            if enabled:
+                seat_outcome = quotas.backend.assign_seat(seat_object=monitor)
+                # We should have already validated that a seat was available in
+                # validate_enabled, avoid races by failing here if we can't
+                # accept the seat
+                if seat_outcome != Outcome.ACCEPTED:
+                    raise serializers.ValidationError("Failed to update monitor")
+                monitor.update(status=ObjectStatus.ACTIVE)
+            else:
+                quotas.backend.disable_seat(seat_object=monitor)
+                monitor.update(status=ObjectStatus.DISABLED)
+
+        super().update(instance, validated_data)
+
+        data_source_data = None
+        if "data_sources" in validated_data:
+            data_source_data = validated_data.pop("data_sources")[0]
+
+        if data_source_data is not None:
+            monitor = get_cron_monitor(instance)
+
+            monitor_validator = MonitorDataSourceValidator(
+                instance=monitor,
+                data=data_source_data,
+                context=self.context,
+                partial=True,
+            )
+
+            if monitor_validator.is_valid(raise_exception=True):
+                with in_test_hide_transaction_boundary():
+                    monitor_validator.save()
+
+        return instance
+
+    def delete(self) -> None:
+        assert self.instance is not None
+        monitor = get_cron_monitor(self.instance)
+
+        # Remove the seat immediately
+        quotas.backend.remove_seat(seat_object=monitor)
+
+        super().delete()

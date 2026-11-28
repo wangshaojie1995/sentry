@@ -1,11 +1,10 @@
 import {Fragment} from 'react';
-import type {PopperProps} from 'react-popper';
 import isPropValid from '@emotion/is-prop-valid';
 import styled from '@emotion/styled';
 
-import Radio from 'sentry/components/radio';
-import {Tooltip} from 'sentry/components/tooltip';
-import {space} from 'sentry/styles/space';
+import type {OverlayPlacement} from '@sentry/scraps/overlayPositioning';
+import {Radio} from '@sentry/scraps/radio';
+import {Tooltip} from '@sentry/scraps/tooltip';
 
 interface ContainerProps extends React.HTMLAttributes<HTMLDivElement> {
   orientInline?: boolean;
@@ -31,7 +30,7 @@ interface BaseRadioGroupProps<C extends string> {
    * Switch the radio items to flow left to right, instead of vertically.
    */
   orientInline?: boolean;
-  tooltipPosition?: PopperProps<any>['placement'];
+  tooltipPosition?: OverlayPlacement;
 }
 
 /**
@@ -44,17 +43,16 @@ export type RadioOption<C extends string = string> = [
 ];
 
 export interface RadioGroupProps<C extends string = string>
-  extends BaseRadioGroupProps<C>,
-    Omit<ContainerProps, 'onChange'> {
+  extends BaseRadioGroupProps<C>, Omit<ContainerProps, 'onChange'> {
   name?: string;
 }
 
-function RadioGroup<C extends string>({
+export function RadioGroup<C extends string>({
   name: groupName,
   value,
   disabled: groupDisabled,
   disabledChoices = [],
-  choices = [],
+  choices,
   label,
   onChange,
   orientInline,
@@ -88,12 +86,10 @@ function RadioGroup<C extends string>({
             <RadioLineItem index={index} aria-checked={value === id} disabled={disabled}>
               <Radio
                 name={groupName}
-                aria-label={name?.toString()}
+                aria-label={typeof name === 'string' ? name : undefined}
                 disabled={disabled}
                 checked={value === id}
-                onChange={(e: React.FormEvent<HTMLInputElement>) =>
-                  !disabled && onChange(id, e)
-                }
+                onChange={e => !disabled && onChange(id, e)}
               />
               <RadioLineText disabled={disabled}>{name}</RadioLineText>
               {description && (
@@ -113,7 +109,7 @@ function RadioGroup<C extends string>({
 
 const Container = styled('div')<ContainerProps>`
   display: flex;
-  gap: ${p => space(p.orientInline ? 3 : 1)};
+  gap: ${p => (p.orientInline ? p.theme.space['2xl'] : p.theme.space.md)};
   flex-direction: ${p => (p.orientInline ? 'row' : 'column')};
 `;
 
@@ -125,12 +121,12 @@ export const RadioLineItem = styled('label', {shouldForwardProp})<{
   disabled?: boolean;
 }>`
   display: grid;
-  gap: 0.25em 0.5em;
+  gap: 0 ${p => p.theme.space.sm};
   grid-template-columns: max-content auto;
   align-items: center;
   cursor: ${p => (p.disabled ? 'default' : 'pointer')};
   outline: none;
-  font-weight: ${p => p.theme.fontWeightNormal};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
   margin: 0;
 `;
 
@@ -139,9 +135,7 @@ const RadioLineText = styled('div', {shouldForwardProp})<{disabled?: boolean}>`
 `;
 
 const Description = styled('div')`
-  color: ${p => p.theme.gray300};
-  font-size: ${p => p.theme.fontSizeRelativeSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
   line-height: 1.4em;
 `;
-
-export default RadioGroup;

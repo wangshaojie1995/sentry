@@ -1,44 +1,37 @@
-import {ProjectFixture} from 'sentry-fixture/project';
+import {DetailedProjectFixture} from 'sentry-fixture/project';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
 import ProjectUserFeedback from 'sentry/views/settings/projectUserFeedback';
 
-describe('ProjectUserFeedback', function () {
-  const {routerProps, organization, project, router} = initializeOrg();
+describe('ProjectUserFeedback', () => {
+  const {project, organization} = initializeOrg();
   const url = `/projects/${organization.slug}/${project.slug}/`;
+  let seerSetupMock: any;
 
-  beforeEach(function () {
+  const mockSeerSetup = () => {
+    return MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/seer/setup-check/`,
+      body: {billing: {hasAutofixQuota: false, hasScannerQuota: false}},
+    });
+  };
+
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
+    MockApiClient.addMockResponse({url: `${url}keys/`, method: 'GET', body: []});
     MockApiClient.addMockResponse({
       url,
       method: 'GET',
-      body: ProjectFixture(),
+      body: DetailedProjectFixture(project),
     });
-    MockApiClient.addMockResponse({
-      url: `${url}keys/`,
-      method: 'GET',
-      body: [],
-    });
+    seerSetupMock = mockSeerSetup();
   });
 
-  it('can toggle sentry branding option', async function () {
-    render(
-      <ProjectUserFeedback
-        {...routerProps}
-        organization={organization}
-        project={project}
-      />,
-      {
-        router,
-      }
-    );
+  it('can toggle sentry branding option', async () => {
+    render(<ProjectUserFeedback />, {organization, outletContext: {project}});
 
-    const mock = MockApiClient.addMockResponse({
-      url,
-      method: 'PUT',
-    });
+    const mock = MockApiClient.addMockResponse({url, method: 'PUT'});
 
     await userEvent.click(
       screen.getByRole('checkbox', {name: 'Show Sentry Branding in Crash Report Modal'})
@@ -48,59 +41,94 @@ describe('ProjectUserFeedback', function () {
       url,
       expect.objectContaining({
         method: 'PUT',
-        data: {
-          options: {'feedback:branding': true},
-        },
+        data: {options: {'feedback:branding': true}},
       })
     );
   });
-});
 
-describe('ProjectUserFeedbackProcessing', function () {
-  const {routerProps, organization, project, router} = initializeOrg();
-  const url = `/projects/${organization.slug}/${project.slug}/`;
+  it('renders all fields with correct labels', () => {
+    render(<ProjectUserFeedback />, {organization, outletContext: {project}});
 
-  beforeEach(function () {
-    MockApiClient.clearMockResponses();
-    MockApiClient.addMockResponse({
-      url,
-      method: 'GET',
-      body: ProjectFixture(),
-    });
-    MockApiClient.addMockResponse({
-      url: `${url}keys/`,
-      method: 'GET',
-      body: [],
-    });
+    expect(
+      screen.getByRole('checkbox', {name: 'Show Sentry Branding in Crash Report Modal'})
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByRole('checkbox', {name: 'Enable Crash Report Notifications'})
+    ).toBeInTheDocument();
   });
 
-  it('can toggle spam detection', async function () {
-    render(
-      <ProjectUserFeedback
-        {...routerProps}
-        organization={organization}
-        project={project}
-      />,
-      {
-        router,
-      }
+  it('can toggle crash report notifications', async () => {
+    render(<ProjectUserFeedback />, {organization, outletContext: {project}});
+
+    const mock = MockApiClient.addMockResponse({url, method: 'PUT'});
+
+    await userEvent.click(
+      screen.getByRole('checkbox', {name: 'Enable Crash Report Notifications'})
     );
-
-    const mock = MockApiClient.addMockResponse({
-      url,
-      method: 'PUT',
-    });
-
-    await userEvent.click(screen.getByRole('checkbox', {name: 'Enable Spam Detection'}));
 
     expect(mock).toHaveBeenCalledWith(
       url,
       expect.objectContaining({
         method: 'PUT',
-        data: {
-          options: {'sentry:feedback_ai_spam_detection': true},
-        },
+        data: {options: {'sentry:feedback_user_report_notifications': true}},
       })
     );
+  });
+
+  it('cannot toggle spam detection when the user does not have the spam feature flag', () => {
+    seerSetupMock = mockSeerSetup();
+
+    render(<ProjectUserFeedback />, {organization, outletContext: {project}});
+
+    expect(
+      screen.queryByRole('checkbox', {name: 'Enable Spam Detection'})
+    ).not.toBeInTheDocument();
+  });
+
+  it('can toggle spam detection', async () => {
+    organization.features.push('user-feedback-spam-ingest');
+    seerSetupMock = mockSeerSetup();
+
+    const detailedProject = DetailedProjectFixture(project);
+    const update = Promise.withResolvers<typeof detailedProject>();
+    const mock = MockApiClient.addMockResponse({
+      url,
+      method: 'PUT',
+      body: () => update.promise,
+    });
+
+    render(<ProjectUserFeedback />, {
+      organization,
+      outletContext: {project: detailedProject},
+    });
+
+    await waitFor(() => {
+      expect(seerSetupMock).toHaveBeenCalled();
+    });
+
+    const checkbox = await screen.findByRole('checkbox', {name: 'Enable Spam Detection'});
+
+    await userEvent.click(checkbox);
+
+    expect(mock).toHaveBeenCalledWith(
+      url,
+      expect.objectContaining({
+        method: 'PUT',
+        data: {options: {'sentry:feedback_ai_spam_detection': true}},
+      })
+    );
+    expect(checkbox).toBeChecked();
+    expect(checkbox).toBeDisabled();
+
+    const updatedProject = {
+      ...detailedProject,
+      options: {...detailedProject.options, 'sentry:feedback_ai_spam_detection': true},
+    };
+    MockApiClient.addMockResponse({url, method: 'GET', body: updatedProject});
+    update.resolve(updatedProject);
+
+    await waitFor(() => expect(checkbox).toBeEnabled());
+    expect(checkbox).toBeChecked();
   });
 });

@@ -1,15 +1,11 @@
 import type {Scope} from 'sentry/types/core';
 import type {Organization, Team} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {isRenderFunc} from 'sentry/utils/isRenderFunc';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useUser} from 'sentry/utils/useUser';
 
 // Props that function children will get.
-type ChildRenderProps = {
-  hasAccess: boolean;
-  hasSuperuser: boolean;
-};
+type ChildRenderProps = {hasAccess: boolean; hasSuperuser: boolean};
 
 // TODO(TS): This should be ReactNode but conflicts between react 17 & 18
 type ChildFunction = (props: ChildRenderProps) => any;
@@ -23,10 +19,6 @@ type Props = {
    * Children can be a node or a function as child.
    */
   children: React.ReactNode | ChildFunction;
-  /**
-   * Requires superuser
-   */
-  isSuperuser?: boolean;
   /**
    * Evaluate access against a defined organization. If this is not provided,
    * the access is evaluated against the currently active organization.
@@ -54,10 +46,9 @@ type Props = {
 /**
  * Component to handle access restrictions.
  */
-function Access({
+export function Access({
   children,
   organization: overrideOrganization,
-  isSuperuser,
   access,
   team,
   project,
@@ -67,21 +58,13 @@ function Access({
   const organization = overrideOrganization || implicitOrganization;
 
   const hasSuperuser = Boolean(user?.isSuperuser);
-  const hasAccess = hasEveryAccess(access, {
-    organization,
-    team,
-    project,
-  });
+  const hasAccess = hasEveryAccess(access, {organization, team, project});
 
-  if (isRenderFunc<ChildFunction>(children)) {
-    return children({
-      hasAccess,
-      hasSuperuser,
-    });
+  if (typeof children === 'function') {
+    return children({hasAccess, hasSuperuser});
   }
 
-  const render = hasAccess && (!isSuperuser || hasSuperuser);
-  return render ? children : null;
+  return hasAccess ? children : null;
 }
 
 export function hasEveryAccess(
@@ -104,5 +87,3 @@ export function hasEveryAccess(
 
   return !access.length || hasOrganizationAccess || hasTeamAccess || hasProjectAccess;
 }
-
-export default Access;

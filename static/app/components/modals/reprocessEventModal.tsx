@@ -1,40 +1,88 @@
-import {Fragment, useState} from 'react';
 import styled from '@emotion/styled';
+import {useMutation} from '@tanstack/react-query';
+import {z} from 'zod';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import NumberField from 'sentry/components/forms/fields/numberField';
-import RadioField from 'sentry/components/forms/fields/radioField';
-import Form from 'sentry/components/forms/form';
-import ExternalLink from 'sentry/components/links/externalLink';
-import List from 'sentry/components/list';
-import ListItem from 'sentry/components/list/listItem';
+import {Button} from '@sentry/scraps/button';
+import {defaultFormOptions, setFieldErrors, useScrapsForm} from '@sentry/scraps/form';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {Separator} from '@sentry/scraps/separator';
+import {toast} from '@sentry/scraps/toast';
+
+import {List} from 'sentry/components/list';
+import {ListItem} from 'sentry/components/list/listItem';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Group} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {RequestError} from 'sentry/utils/requestError/requestError';
+import {requestErrorToFieldErrors} from 'sentry/utils/requestError/requestErrorToFieldErrors';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
 
 export type ReprocessEventModalOptions = {
   groupId: Group['id'];
   organization: Organization;
 };
 
+const schema = z.object({
+  maxEvents: z.number().positive(t('Must be a positive integer')).nullable(),
+  remainingEvents: z.enum(['keep', 'delete']),
+});
+
+type FormValues = z.infer<typeof schema>;
+
 export function ReprocessingEventModal({
   Header,
   Body,
+  Footer,
   organization,
   closeModal,
   groupId,
 }: ModalRenderProps & ReprocessEventModalOptions) {
-  const [maxEvents, setMaxEvents] = useState<number | undefined>(undefined);
+  const mutation = useMutation({
+    mutationFn: (data: FormValues) => {
+      return fetchMutation({
+        url: getApiUrl(
+          '/organizations/$organizationIdOrSlug/issues/$issueId/reprocessing/',
+          {path: {organizationIdOrSlug: organization.slug, issueId: groupId}}
+        ),
+        method: 'POST',
+        data,
+      });
+    },
+  });
 
-  function handleSuccess() {
-    closeModal();
-    window.location.reload();
-  }
+  const defaultValues: FormValues = {maxEvents: null, remainingEvents: 'keep'};
+
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues,
+    validators: {onDynamic: schema},
+    onSubmit: ({value, formApi}) =>
+      mutation
+        .mutateAsync(value)
+        .then(() => {
+          closeModal();
+          testableWindowLocation.reload();
+        })
+        .catch((error: unknown) => {
+          const handled =
+            error instanceof RequestError
+              ? setFieldErrors(
+                  formApi,
+                  requestErrorToFieldErrors(error, formApi.state.values)
+                )
+              : false;
+          if (!handled) {
+            toast.error(t('Failed to reprocess. Please check your input.'));
+          }
+        }),
+  });
 
   return (
-    <Fragment>
+    <form.AppForm form={form}>
       <Header closeButton>
         <h4>{t('Reprocess Events')}</h4>
       </Header>
@@ -75,52 +123,73 @@ export function ReprocessingEventModal({
             ),
           })}
         </Introduction>
-        <Form
-          submitLabel={t('Reprocess Events')}
-          apiEndpoint={`/organizations/${organization.slug}/issues/${groupId}/reprocessing/`}
-          apiMethod="POST"
-          initialData={{maxEvents: undefined, remainingEvents: 'keep'}}
-          onSubmitSuccess={handleSuccess}
-          onSubmitError={() =>
-            addErrorMessage(t('Failed to reprocess. Please check your input.'))
-          }
-          onCancel={closeModal}
-          footerClass="modal-footer"
-        >
-          <NumberField
-            name="maxEvents"
-            label={t('Number of events to be reprocessed')}
-            help={t('If you set a limit, we will reprocess your most recent events.')}
-            placeholder={t('Reprocess all events')}
-            onChange={(value: any) =>
-              setMaxEvents(!isNaN(value) ? Number(value) : undefined)
-            }
-            min={1}
-          />
 
-          <RadioField
-            orientInline
-            label={t('Remaining events')}
-            help={t('What to do with the events that are not reprocessed.')}
-            name="remainingEvents"
-            choices={[
-              ['keep', t('Keep')],
-              ['delete', t('Delete')],
-            ]}
-            disabled={maxEvents === undefined}
-          />
-        </Form>
+        <Stack gap="xl">
+          <form.AppField name="maxEvents">
+            {field => (
+              <field.Layout.Row
+                label={t('Number of events to be reprocessed')}
+                hintText={t(
+                  'If you set a limit, we will reprocess your most recent events.'
+                )}
+              >
+                <field.Number
+                  min={1}
+                  placeholder={t('Reprocess all events')}
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                />
+              </field.Layout.Row>
+            )}
+          </form.AppField>
+
+          <Separator orientation="horizontal" border="secondary" />
+
+          <form.Subscribe selector={state => state.values.maxEvents === null}>
+            {isDisabled => (
+              <form.AppField name="remainingEvents">
+                {field => (
+                  <field.RadioGroup
+                    value={field.state.value}
+                    onChange={field.handleChange}
+                    disabled={isDisabled}
+                  >
+                    {({Item}) => (
+                      <field.Layout.Row
+                        label={t('Remaining events')}
+                        hintText={t(
+                          'What to do with the events that are not reprocessed.'
+                        )}
+                      >
+                        <Flex gap="2xl">
+                          <Item value="keep">{t('Keep')}</Item>
+                          <Item value="delete">{t('Delete')}</Item>
+                        </Flex>
+                      </field.Layout.Row>
+                    )}
+                  </field.RadioGroup>
+                )}
+              </form.AppField>
+            )}
+          </form.Subscribe>
+        </Stack>
       </Body>
-    </Fragment>
+      <Footer>
+        <Flex gap="md" justify="end">
+          <Button onClick={closeModal}>{t('Cancel')}</Button>
+          <form.SubmitButton>{t('Reprocess Events')}</form.SubmitButton>
+        </Flex>
+      </Footer>
+    </form.AppForm>
   );
 }
 
 const Introduction = styled('p')`
-  font-size: ${p => p.theme.fontSizeLarge};
+  font-size: ${p => p.theme.font.size.lg};
 `;
 
 const StyledList = styled(List)`
-  gap: ${space(1)};
-  margin-bottom: ${space(4)};
-  font-size: ${p => p.theme.fontSizeMedium};
+  gap: ${p => p.theme.space.md};
+  margin-bottom: ${p => p.theme.space['3xl']};
+  font-size: ${p => p.theme.font.size.md};
 `;

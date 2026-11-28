@@ -1,16 +1,13 @@
 import styled from '@emotion/styled';
 import {PlatformIcon} from 'platformicons';
 
-import {Tooltip} from 'sentry/components/tooltip';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {trackAnalytics} from 'sentry/utils/analytics';
-import useOrganization from 'sentry/utils/useOrganization';
+import {Tooltip} from '@sentry/scraps/tooltip';
 
-type RenderingSystemProps = {
-  platform?: string;
-  system?: string;
-};
+import {t} from 'sentry/locale';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+type RenderingSystemProps = {platform?: string; system?: string};
 
 function RenderingSystem({platform, system}: RenderingSystemProps) {
   const organization = useOrganization();
@@ -40,7 +37,7 @@ export {RenderingSystem};
 const Container = styled('div')`
   position: absolute;
   top: -0.5px;
-  left: -${space(3)};
+  left: -${p => p.theme.space['2xl']};
   z-index: 1;
 
   img {

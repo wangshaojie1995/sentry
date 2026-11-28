@@ -1,40 +1,31 @@
 import type {Location} from 'history';
 
-import {COL_WIDTH_UNDEFINED} from 'sentry/components/gridEditable';
-import ExternalLink from 'sentry/components/links/externalLink';
+import {ExternalLink} from '@sentry/scraps/link';
+import {COL_WIDTH_UNDEFINED} from '@sentry/scraps/table';
+
+import {ALL_ACCESS_PROJECTS} from 'sentry/components/pageFilters/constants';
 import {wrapQueryInWildcards} from 'sentry/components/performance/searchBar';
-import {ALL_ACCESS_PROJECTS} from 'sentry/constants/pageFilters';
 import {t, tct} from 'sentry/locale';
-import type {SelectValue} from 'sentry/types/core';
 import type {NewQuery, Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import EventView from 'sentry/utils/discover/eventView';
-import {WEB_VITAL_DETAILS} from 'sentry/utils/performance/vitals/constants';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {isReactNativePlatform} from 'sentry/utils/platform';
 import {decodeScalar} from 'sentry/utils/queryString';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import {getCurrentTrendParameter} from 'sentry/views/performance/trends/utils';
 
-import {getCurrentLandingDisplay, LandingDisplayField} from './landing/utils';
-import {
-  getVitalDetailTableMehStatusFunction,
-  getVitalDetailTablePoorStatusFunction,
-  vitalNameFromLocation,
-} from './vitalDetail/utils';
-
-export const DEFAULT_STATS_PERIOD = '7d';
-export const DEFAULT_PROJECT_THRESHOLD_METRIC = 'duration';
+export const DEFAULT_STATS_PERIOD = '14d';
 export const DEFAULT_PROJECT_THRESHOLD = 300;
 
 export const COLUMN_TITLES = [
-  'transaction',
-  'project',
-  'tpm',
+  'Transaction',
+  'Project',
+  'TPM',
   'p50',
   'p95',
-  'failure rate',
-  'apdex',
-  'users',
-  'user misery',
+  'Failure rate',
+  'Apdex',
+  'Users',
+  'User misery',
 ];
 
 export const USER_MISERY_TOOLTIP = tct(
@@ -47,13 +38,6 @@ export const USER_MISERY_TOOLTIP = tct(
 );
 
 const TOKEN_KEYS_SUPPORTED_IN_LIMITED_SEARCH = ['transaction'];
-
-export const getDefaultStatsPeriod = (organization: Organization) => {
-  if (organization.features.includes('performance-landing-page-stats-period')) {
-    return '14d';
-  }
-  return DEFAULT_STATS_PERIOD;
-};
 
 export enum PerformanceTerm {
   TPM = 'tpm',
@@ -87,265 +71,9 @@ export enum PerformanceTerm {
   HIGHEST_CACHE_MISS_RATE_TRANSACTIONS = 'highestCacheMissRateTransactions',
 }
 
-export type TooltipOption = SelectValue<string> & {
-  tooltip: string;
-};
-
-export function getAxisOptions(organization: Organization): TooltipOption[] {
-  return [
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APDEX),
-      value: 'apdex()',
-      label: t('Apdex'),
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.TPM),
-      value: 'tpm()',
-      label: t('Transactions Per Minute'),
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.FAILURE_RATE),
-      value: 'failure_rate()',
-      label: t('Failure Rate'),
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P50),
-      value: 'p50()',
-      label: t('p50 Duration'),
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P95),
-      value: 'p95()',
-      label: t('p95 Duration'),
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P99),
-      value: 'p99()',
-      label: t('p99 Duration'),
-    },
-  ];
-}
-
-export type AxisOption = TooltipOption & {
-  field: string;
-  label: string;
-  backupOption?: AxisOption;
-  isDistribution?: boolean;
-  isLeftDefault?: boolean;
-  isRightDefault?: boolean;
-};
-
-export function getFrontendAxisOptions(organization: Organization): AxisOption[] {
-  return [
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.LCP),
-      value: `p75(lcp)`,
-      label: t('LCP p75'),
-      field: 'p75(measurements.lcp)',
-      isLeftDefault: true,
-      backupOption: {
-        tooltip: getTermHelp(organization, PerformanceTerm.FCP),
-        value: `p75(fcp)`,
-        label: t('FCP p75'),
-        field: 'p75(measurements.fcp)',
-      },
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.DURATION_DISTRIBUTION),
-      value: 'lcp_distribution',
-      label: t('LCP Distribution'),
-      field: 'measurements.lcp',
-      isDistribution: true,
-      isRightDefault: true,
-      backupOption: {
-        tooltip: getTermHelp(organization, PerformanceTerm.DURATION_DISTRIBUTION),
-        value: 'fcp_distribution',
-        label: t('FCP Distribution'),
-        field: 'measurements.fcp',
-        isDistribution: true,
-      },
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.TPM),
-      value: 'tpm()',
-      label: t('Transactions Per Minute'),
-      field: 'tpm()',
-    },
-  ];
-}
-
-export function getFrontendOtherAxisOptions(organization: Organization): AxisOption[] {
-  return [
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P50),
-      value: `p50()`,
-      label: t('Duration p50'),
-      field: 'p50(transaction.duration)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P75),
-      value: `p75()`,
-      label: t('Duration p75'),
-      field: 'p75(transaction.duration)',
-      isLeftDefault: true,
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P95),
-      value: `p95()`,
-      label: t('Duration p95'),
-      field: 'p95(transaction.duration)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.DURATION_DISTRIBUTION),
-      value: 'duration_distribution',
-      label: t('Duration Distribution'),
-      field: 'transaction.duration',
-      isDistribution: true,
-      isRightDefault: true,
-    },
-  ];
-}
-
-export function getBackendAxisOptions(organization: Organization): AxisOption[] {
-  return [
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P50),
-      value: `p50()`,
-      label: t('Duration p50'),
-      field: 'p50(transaction.duration)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P75),
-      value: `p75()`,
-      label: t('Duration p75'),
-      field: 'p75(transaction.duration)',
-      isLeftDefault: true,
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P95),
-      value: `p95()`,
-      label: t('Duration p95'),
-      field: 'p95(transaction.duration)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.P99),
-      value: `p99()`,
-      label: t('Duration p99'),
-      field: 'p99(transaction.duration)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.TPM),
-      value: 'tpm()',
-      label: t('Transactions Per Minute'),
-      field: 'tpm()',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.FAILURE_RATE),
-      value: 'failure_rate()',
-      label: t('Failure Rate'),
-      field: 'failure_rate()',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.DURATION_DISTRIBUTION),
-      value: 'duration_distribution',
-      label: t('Duration Distribution'),
-      field: 'transaction.duration',
-      isDistribution: true,
-      isRightDefault: true,
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APDEX),
-      value: 'apdex()',
-      label: t('Apdex'),
-      field: 'apdex()',
-    },
-  ];
-}
-
-export function getMobileAxisOptions(organization: Organization): AxisOption[] {
-  return [
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_COLD),
-      value: `p50(measurements.app_start_cold)`,
-      label: t('Cold Start Duration p50'),
-      field: 'p50(measurements.app_start_cold)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_COLD),
-      value: `p75(measurements.app_start_cold)`,
-      label: t('Cold Start Duration p75'),
-      field: 'p75(measurements.app_start_cold)',
-      isLeftDefault: true,
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_COLD),
-      value: `p95(measurements.app_start_cold)`,
-      label: t('Cold Start Duration p95'),
-      field: 'p95(measurements.app_start_cold)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_COLD),
-      value: `p99(measurements.app_start_cold)`,
-      label: t('Cold Start Duration p99'),
-      field: 'p99(measurements.app_start_cold)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.DURATION_DISTRIBUTION),
-      value: 'app_start_cold_distribution',
-      label: t('Cold Start Distribution'),
-      field: 'measurements.app_start_cold',
-      isDistribution: true,
-      isRightDefault: true,
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_WARM),
-      value: `p50(measurements.app_start_warm)`,
-      label: t('Warm Start Duration p50'),
-      field: 'p50(measurements.app_start_warm)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_WARM),
-      value: `p75(measurements.app_start_warm)`,
-      label: t('Warm Start Duration p75'),
-      field: 'p75(measurements.app_start_warm)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_WARM),
-      value: `p95(measurements.app_start_warm)`,
-      label: t('Warm Start Duration p95'),
-      field: 'p95(measurements.app_start_warm)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.APP_START_WARM),
-      value: `p99(measurements.app_start_warm)`,
-      label: t('Warm Start Duration p99'),
-      field: 'p99(measurements.app_start_warm)',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.DURATION_DISTRIBUTION),
-      value: 'app_start_warm_distribution',
-      label: t('Warm Start Distribution'),
-      field: 'measurements.app_start_warm',
-      isDistribution: true,
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.TPM),
-      value: 'tpm()',
-      label: t('Transactions Per Minute'),
-      field: 'tpm()',
-    },
-    {
-      tooltip: getTermHelp(organization, PerformanceTerm.FAILURE_RATE),
-      value: 'failure_rate()',
-      label: t('Failure Rate'),
-      field: 'failure_rate()',
-    },
-  ];
-}
-
 type TermFormatter = (organization: Organization) => string;
 
-export const PERFORMANCE_TERMS: Record<PerformanceTerm, TermFormatter> = {
+const PERFORMANCE_TERMS: Record<PerformanceTerm, TermFormatter> = {
   tpm: () => t('TPM is the number of recorded transaction events per minute.'),
   throughput: () =>
     t('Throughput is the number of recorded transaction events per minute.'),
@@ -418,13 +146,13 @@ export function getTermHelp(
   organization: Organization,
   term: keyof typeof PERFORMANCE_TERMS
 ): string {
-  if (!PERFORMANCE_TERMS.hasOwnProperty(term)) {
+  if (!Object.hasOwn(PERFORMANCE_TERMS, term)) {
     return '';
   }
   return PERFORMANCE_TERMS[term](organization);
 }
 
-export function prepareQueryForLandingPage(searchQuery: any, withStaticFilters: any) {
+function prepareQueryForLandingPage(searchQuery: any, withStaticFilters: any) {
   const conditions = new MutableSearch(searchQuery);
 
   // If there is a bare text search, we want to treat it as a search
@@ -450,8 +178,7 @@ export function prepareQueryForLandingPage(searchQuery: any, withStaticFilters: 
 
 export function generateGenericPerformanceEventView(
   location: Location,
-  withStaticFilters: boolean,
-  organization: Organization
+  withStaticFilters: boolean
 ): EventView {
   const {query} = location;
 
@@ -479,12 +206,15 @@ export function generateGenericPerformanceEventView(
     version: 2,
   };
 
-  const widths = Array(savedQuery.fields.length).fill(COL_WIDTH_UNDEFINED);
+  const widths = Array.from<number | string>({length: savedQuery.fields.length}).fill(
+    COL_WIDTH_UNDEFINED
+  );
   widths[savedQuery.fields.length - 1] = '110';
+  // @ts-expect-error -- TODO: resolve this types mismatch
   savedQuery.widths = widths;
 
   if (!query.statsPeriod && !hasStartAndEnd) {
-    savedQuery.range = getDefaultStatsPeriod(organization);
+    savedQuery.range = DEFAULT_STATS_PERIOD;
   }
   savedQuery.orderby = decodeScalar(query.sort, '-tpm');
 
@@ -494,26 +224,12 @@ export function generateGenericPerformanceEventView(
   const eventView = EventView.fromNewQueryWithLocation(savedQuery, location);
   eventView.additionalConditions.addFilterValues('event.type', ['transaction']);
 
-  if (query.trendParameter) {
-    // projects and projectIds are not necessary here since trendParameter will always
-    // be present in location and will not be determined based on the project type
-    const trendParameter = getCurrentTrendParameter(location, [], []);
-    if (
-      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-      WEB_VITAL_DETAILS[trendParameter.column] &&
-      !organization.features.includes('performance-new-trends')
-    ) {
-      eventView.additionalConditions.addFilterValues('has', [trendParameter.column]);
-    }
-  }
-
   return eventView;
 }
 
 export function generateBackendPerformanceEventView(
   location: Location,
-  withStaticFilters: boolean,
-  organization: Organization
+  withStaticFilters: boolean
 ): EventView {
   const {query} = location;
 
@@ -543,12 +259,16 @@ export function generateBackendPerformanceEventView(
     version: 2,
   };
 
-  const widths = Array(savedQuery.fields.length).fill(COL_WIDTH_UNDEFINED);
+  const widths = Array.from<number | string>({length: savedQuery.fields.length}).fill(
+    COL_WIDTH_UNDEFINED
+  );
   widths[savedQuery.fields.length - 1] = '110';
+
+  // @ts-expect-error -- TODO: resolve this types mismatch
   savedQuery.widths = widths;
 
   if (!query.statsPeriod && !hasStartAndEnd) {
-    savedQuery.range = getDefaultStatsPeriod(organization);
+    savedQuery.range = DEFAULT_STATS_PERIOD;
   }
   savedQuery.orderby = decodeScalar(query.sort, '-tpm');
 
@@ -567,7 +287,7 @@ export function generateMobilePerformanceEventView(
   projects: Project[],
   genericEventView: EventView,
   withStaticFilters: boolean,
-  organization: Organization
+  useEap = false
 ): EventView {
   const {query} = location;
 
@@ -580,9 +300,6 @@ export function generateMobilePerformanceEventView(
     'p75(measurements.frames_slow_rate)',
     'p75(measurements.frames_frozen_rate)',
   ];
-  if (organization.features.includes('mobile-vitals')) {
-    fields.push('p75(measurements.time_to_initial_display)');
-  }
 
   // At this point, all projects are mobile projects.
   // If in addition to that, all projects are react-native projects,
@@ -594,7 +311,7 @@ export function generateMobilePerformanceEventView(
     );
     if (
       selectedProjects.length > 0 &&
-      selectedProjects.every(project => project.platform === 'react-native')
+      selectedProjects.every(project => isReactNativePlatform(project.platform))
     ) {
       fields.push('p75(measurements.stall_percentage)');
     }
@@ -604,18 +321,21 @@ export function generateMobilePerformanceEventView(
   const savedQuery: NewQuery = {
     id: undefined,
     name: t('Performance'),
-    query: 'event.type:transaction',
+    query: useEap ? 'is_transaction:true' : 'event.type:transaction',
     projects: [],
     fields: [...fields, 'count_unique(user)', 'count_miserable(user)', 'user_misery()'],
     version: 2,
   };
 
-  const widths = Array(savedQuery.fields.length).fill(COL_WIDTH_UNDEFINED);
+  const widths = Array.from<number | string>({length: savedQuery.fields.length}).fill(
+    COL_WIDTH_UNDEFINED
+  );
   widths[savedQuery.fields.length - 1] = '110';
+  // @ts-expect-error -- TODO: resolve this types mismatch
   savedQuery.widths = widths;
 
   if (!query.statsPeriod && !hasStartAndEnd) {
-    savedQuery.range = getDefaultStatsPeriod(organization);
+    savedQuery.range = DEFAULT_STATS_PERIOD;
   }
   savedQuery.orderby = decodeScalar(query.sort, '-tpm');
 
@@ -624,66 +344,18 @@ export function generateMobilePerformanceEventView(
 
   const eventView = EventView.fromNewQueryWithLocation(savedQuery, location);
 
-  eventView.additionalConditions.addFilterValues('event.type', ['transaction']);
-
-  return eventView;
-}
-
-function generateFrontendPageloadPerformanceEventView(
-  location: Location,
-  withStaticFilters: boolean,
-  organization: Organization
-): EventView {
-  const {query} = location;
-
-  const fields = [
-    'team_key_transaction',
-    'transaction',
-    'project',
-    'tpm()',
-    'p75(measurements.fcp)',
-    'p75(measurements.lcp)',
-    'p75(measurements.fid)',
-    'p75(measurements.cls)',
-    'count_unique(user)',
-    'count_miserable(user)',
-    'user_misery()',
-  ];
-
-  const hasStartAndEnd = query.start && query.end;
-  const savedQuery: NewQuery = {
-    id: undefined,
-    name: t('Performance'),
-    query: 'event.type:transaction',
-    projects: [],
-    fields,
-    version: 2,
-  };
-
-  const widths = Array(savedQuery.fields.length).fill(COL_WIDTH_UNDEFINED);
-  widths[savedQuery.fields.length - 1] = '110';
-  savedQuery.widths = widths;
-
-  if (!query.statsPeriod && !hasStartAndEnd) {
-    savedQuery.range = getDefaultStatsPeriod(organization);
+  if (useEap) {
+    eventView.additionalConditions.addFilterValues('is_transaction', ['true']);
+  } else {
+    eventView.additionalConditions.addFilterValues('event.type', ['transaction']);
   }
-  savedQuery.orderby = decodeScalar(query.sort, '-tpm');
-
-  const searchQuery = decodeScalar(query.query, '');
-  savedQuery.query = prepareQueryForLandingPage(searchQuery, withStaticFilters);
-
-  const eventView = EventView.fromNewQueryWithLocation(savedQuery, location);
-
-  eventView.additionalConditions.addFilterValues('event.type', ['transaction']);
-  eventView.additionalConditions.addFilterValues('transaction.op', ['pageload']);
 
   return eventView;
 }
 
 export function generateFrontendOtherPerformanceEventView(
   location: Location,
-  withStaticFilters: boolean,
-  organization: Organization
+  withStaticFilters: boolean
 ): EventView {
   const {query} = location;
 
@@ -711,12 +383,15 @@ export function generateFrontendOtherPerformanceEventView(
     version: 2,
   };
 
-  const widths = Array(savedQuery.fields.length).fill(COL_WIDTH_UNDEFINED);
+  const widths = Array.from<number | string>({length: savedQuery.fields.length}).fill(
+    COL_WIDTH_UNDEFINED
+  );
   widths[savedQuery.fields.length - 1] = '110';
+  // @ts-expect-error -- TODO: resolve this types mismatch
   savedQuery.widths = widths;
 
   if (!query.statsPeriod && !hasStartAndEnd) {
-    savedQuery.range = getDefaultStatsPeriod(organization);
+    savedQuery.range = DEFAULT_STATS_PERIOD;
   }
   savedQuery.orderby = decodeScalar(query.sort, '-tpm');
 
@@ -726,100 +401,6 @@ export function generateFrontendOtherPerformanceEventView(
   const eventView = EventView.fromNewQueryWithLocation(savedQuery, location);
 
   eventView.additionalConditions.addFilterValues('event.type', ['transaction']);
-
-  return eventView;
-}
-
-export function generatePerformanceEventView(
-  location: Location,
-  projects: Project[],
-  {isTrends = false, withStaticFilters = false} = {},
-  organization: Organization
-) {
-  const eventView = generateGenericPerformanceEventView(
-    location,
-    withStaticFilters,
-    organization
-  );
-  if (isTrends) {
-    return eventView;
-  }
-
-  const display = getCurrentLandingDisplay(location, projects, eventView);
-  switch (display?.field) {
-    case LandingDisplayField.FRONTEND_PAGELOAD:
-      return generateFrontendPageloadPerformanceEventView(
-        location,
-        withStaticFilters,
-        organization
-      );
-    case LandingDisplayField.FRONTEND_OTHER:
-      return generateFrontendOtherPerformanceEventView(
-        location,
-        withStaticFilters,
-        organization
-      );
-    case LandingDisplayField.BACKEND:
-      return generateBackendPerformanceEventView(
-        location,
-        withStaticFilters,
-        organization
-      );
-    case LandingDisplayField.MOBILE:
-      return generateMobilePerformanceEventView(
-        location,
-        projects,
-        eventView,
-        withStaticFilters,
-        organization
-      );
-    default:
-      return eventView;
-  }
-}
-
-export function generatePerformanceVitalDetailView(
-  location: Location,
-  organization: Organization
-): EventView {
-  const {query} = location;
-
-  const vitalName = vitalNameFromLocation(location);
-
-  const hasStartAndEnd = query.start && query.end;
-  const savedQuery: NewQuery = {
-    id: undefined,
-    name: t('Vitals Performance Details'),
-    query: 'event.type:transaction',
-    projects: [],
-    fields: [
-      'team_key_transaction',
-      'transaction',
-      'project',
-      'count_unique(user)',
-      'count()',
-      `p50(${vitalName})`,
-      `p75(${vitalName})`,
-      `p95(${vitalName})`,
-      getVitalDetailTablePoorStatusFunction(vitalName),
-      getVitalDetailTableMehStatusFunction(vitalName),
-    ],
-    version: 2,
-    yAxis: [`p75(${vitalName})`],
-  };
-
-  if (!query.statsPeriod && !hasStartAndEnd) {
-    savedQuery.range = getDefaultStatsPeriod(organization);
-  }
-  savedQuery.orderby = decodeScalar(query.sort, '-count');
-
-  const searchQuery = decodeScalar(query.query, '');
-  savedQuery.query = prepareQueryForLandingPage(searchQuery, false);
-
-  const eventView = EventView.fromNewQueryWithLocation(savedQuery, location);
-
-  eventView.additionalConditions.addFilterValues('event.type', ['transaction']);
-  eventView.additionalConditions.addFilterValues('has', [vitalName]);
 
   return eventView;
 }

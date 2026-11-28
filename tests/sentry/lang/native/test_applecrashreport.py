@@ -2,7 +2,34 @@ from sentry.constants import NATIVE_UNKNOWN_STRING
 from sentry.lang.native.applecrashreport import AppleCrashReport
 
 
-def test_get_threads_apple_string():
+def _make_acr_with_context() -> AppleCrashReport:
+    return AppleCrashReport(
+        context={
+            "device": {
+                "arch": "x86",
+                "family": "iPhone",
+                "freeMemory": 169684992,
+                "memorySize": 17179869184,
+                "model": "iPhone9,1",
+                "simulator": True,
+                "storageSize": 249695305728,
+                "type": "device",
+                "usableMemory": 14919622656,
+            },
+            "os": {
+                "build": "16C67",
+                "bundleID": "com.rokkincat.SentryExample",
+                "bundleVersion": "2",
+                "kernel_version": "Darwin Kernel Version 16.3.0: Thu Nov 17 20:23:58 PST 2016; root:xnu-3789.31.2~1/RELEASE_X86_64",
+                "name": "iOS",
+                "type": "os",
+                "version": "10.2",
+            },
+        }
+    )
+
+
+def test_get_threads_apple_string() -> None:
     acr = AppleCrashReport(
         threads=[
             {
@@ -95,7 +122,116 @@ Thread 2 name: com.apple.test\n\
     )
 
 
-def test_get_threads_apple_string_symbolicated():
+def test_get_threads_apple_string_deduplicates_exception_thread() -> None:
+    """
+    When an exception's thread_id matches a thread's id, prefer the thread
+    entry (richer metadata) and skip the exception to avoid duplication.
+    """
+    acr = AppleCrashReport(
+        exceptions=[
+            {
+                "thread_id": 1,
+                "mechanism": {"type": "mach"},
+                "stacktrace": {
+                    "frames": [
+                        {
+                            "image_addr": "0x2c8000",
+                            "instruction_addr": "0x31c3e8",
+                            "symbol_addr": "0x31b9f8",
+                            "package": "/path/to/MainApp.framework/MainApp",
+                        },
+                    ]
+                },
+            }
+        ],
+        threads=[
+            {
+                "crashed": True,
+                "id": 1,
+                "name": "com.apple.main-thread",
+                "stacktrace": {
+                    "frames": [
+                        {
+                            "image_addr": "0x2c8000",
+                            "instruction_addr": "0x31c3e8",
+                            "symbol_addr": "0x31b9f8",
+                            "package": "/path/to/MainApp.framework/MainApp",
+                        },
+                    ]
+                },
+            },
+            {
+                "crashed": False,
+                "id": 2,
+                "name": "background",
+                "stacktrace": {
+                    "frames": [
+                        {
+                            "image_addr": "0xf0000",
+                            "instruction_addr": "0xf6c78",
+                            "symbol_addr": "0xf6c04",
+                            "package": "/path/to/BackgroundLib.framework/BackgroundLib",
+                        },
+                    ]
+                },
+            },
+        ],
+    )
+    threads = acr.get_threads_apple_string()
+    assert threads.count("Thread 1") == 1
+    assert threads.count("Thread 2") == 1
+    assert "com.apple.main-thread" in threads
+    assert (
+        threads
+        == "Thread 1 name: com.apple.main-thread Crashed:\n\
+0   MainApp                         0x31c3e8            0x2c8000 + 2544\n\n\
+Thread 2 name: background\n\
+0   BackgroundLib                   0xf6c78             0xf0000 + 116"
+    )
+
+
+def _thread(thread_id: int) -> dict[str, object]:
+    return {
+        "id": thread_id,
+        "stacktrace": {
+            "frames": [
+                {
+                    "image_addr": "0x2c8000",
+                    "instruction_addr": "0x31c3e8",
+                    "symbol_addr": "0x31b9f8",
+                    "package": "/path/to/Lib.framework/Lib",
+                }
+            ]
+        },
+    }
+
+
+def _thread_order(output: str) -> list[int]:
+    return [int(line.split()[1]) for line in output.splitlines() if line.startswith("Thread ")]
+
+
+def test_get_threads_apple_string_prioritized_thread_id() -> None:
+    threads = [_thread(965139), _thread(1874743)]
+
+    # Default: payload order.
+    default = AppleCrashReport(threads=threads).get_threads_apple_string()
+    assert _thread_order(default) == [965139, 1874743]
+
+    # Prioritized id moves to the top; accepts int or string.
+    for thread_id in (1874743, "1874743"):
+        output = AppleCrashReport(
+            threads=threads, prioritized_thread_id=thread_id
+        ).get_threads_apple_string()
+        assert _thread_order(output) == [1874743, 965139]
+
+    # Unknown id is a no-op.
+    unknown = AppleCrashReport(
+        threads=threads, prioritized_thread_id=999
+    ).get_threads_apple_string()
+    assert _thread_order(unknown) == [965139, 1874743]
+
+
+def test_get_threads_apple_string_symbolicated() -> None:
     acr = AppleCrashReport(
         symbolicated=True,
         threads=[
@@ -207,7 +343,7 @@ Thread 2 name: com.apple.test
 # 7   SentrySwift                     0x000000010031caa4 0x1002c8000 + 346788
 
 
-def test_get_thread_apple_string():
+def test_get_thread_apple_string() -> None:
     acr = AppleCrashReport()
     thread = acr.get_thread_apple_string(
         {
@@ -222,94 +358,94 @@ def test_get_thread_apple_string():
                         "colno": 0,
                         "filename": "SentrySwizzle.swift",
                         "function": "@objc UIApplication.sentryClient_sendAction(Selector, to : AnyObject?, from : AnyObject?, for : UIEvent?) -> Bool",
-                        "image_addr": "0x2c8000",
+                        "image_addr": 0x2C8000,
                         "in_app": False,
-                        "instruction_addr": "0x31caa4",
+                        "instruction_addr": 0x31CAA4,
                         "lineno": 0,
-                        "object_addr": "0x2c8000",
+                        "object_addr": 0x2C8000,
                         "package": "/private/var/containers/Bundle/Application/06EA18D0-49C5-452C-B431-92B1098FB4AD/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
                         "symbol": "_TToFE11SentrySwiftCSo13UIApplication23sentryClient_sendActionfTV10ObjectiveC8Selector2toGSqPs9AnyObject__4fromGSqPS3___3forGSqCSo7UIEvent__Sb",
-                        "symbol_addr": "0x31ca38",
+                        "symbol_addr": 0x31CA38,
                     },
                     {
                         "abs_path": "/Users/haza/Projects/sentry-swift/Sources/ios/SentrySwizzle.swift",
                         "colno": 84,
                         "filename": "SentrySwizzle.swift",
                         "function": "UIApplication.sentryClient_sendAction(Selector, to : AnyObject?, from : AnyObject?, for : UIEvent?) -> Bool",
-                        "image_addr": "0x2c8000",
+                        "image_addr": 0x2C8000,
                         "in_app": False,
-                        "instruction_addr": "0x31c3e8",
+                        "instruction_addr": 0x31C3E8,
                         "lineno": 92,
-                        "object_addr": "0x2c8000",
+                        "object_addr": 0x2C8000,
                         "package": "/private/var/containers/Bundle/Application/06EA18D0-49C5-452C-B431-92B1098FB4AD/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
                         "symbol": "_TFE11SentrySwiftCSo13UIApplication23sentryClient_sendActionfTV10ObjectiveC8Selector2toGSqPs9AnyObject__4fromGSqPS3___3forGSqCSo7UIEvent__Sb",
-                        "symbol_addr": "0x31b9f8",
+                        "symbol_addr": 0x31B9F8,
                     },
                     {
                         "function": "<redacted>",
-                        "image_addr": "0x8751b000",
+                        "image_addr": 0x8751B000,
                         "in_app": False,
-                        "instruction_addr": "0x8755fd30",
+                        "instruction_addr": 0x8755FD30,
                         "package": "/System/Library/Frameworks/UIKit.framework/UIKit",
-                        "symbol_addr": "0x8755fcd0",
+                        "symbol_addr": 0x8755FCD0,
                     },
                     {
                         "abs_path": "/Users/haza/Projects/sentry-swift/Examples/SwiftExample/SwiftExample/ViewController.swift",
                         "colno": 0,
                         "filename": "ViewController.swift",
                         "function": "@objc ViewController.onClickFatalError(AnyObject) -> ()",
-                        "image_addr": "0xf0000",
+                        "image_addr": 0xF0000,
                         "in_app": True,
-                        "instruction_addr": "0xf6cd4",
+                        "instruction_addr": 0xF6CD4,
                         "lineno": 0,
-                        "object_addr": "0xf0000",
+                        "object_addr": 0xF0000,
                         "package": "/var/containers/Bundle/Application/06EA18D0-49C5-452C-B431-92B1098FB4AD/SwiftExample.app/SwiftExample",
                         "symbol": "_TToFC12SwiftExample14ViewController17onClickFatalErrorfPs9AnyObject_T_",
-                        "symbol_addr": "0xf6c98",
+                        "symbol_addr": 0xF6C98,
                     },
                     {
                         "abs_path": "/Users/haza/Projects/sentry-swift/Examples/SwiftExample/SwiftExample/ViewController.swift",
                         "colno": 36,
                         "filename": "ViewController.swift",
                         "function": "ViewController.onClickFatalError(AnyObject) -> ()",
-                        "image_addr": "0xf0000",
+                        "image_addr": 0xF0000,
                         "in_app": True,
-                        "instruction_addr": "0xf6c78",
+                        "instruction_addr": 0xF6C78,
                         "lineno": 110,
-                        "object_addr": "0xf0000",
+                        "object_addr": 0xF0000,
                         "package": "/var/containers/Bundle/Application/06EA18D0-49C5-452C-B431-92B1098FB4AD/SwiftExample.app/SwiftExample",
                         "symbol": "_TFC12SwiftExample14ViewController17onClickFatalErrorfPs9AnyObject_T_",
-                        "symbol_addr": "0xf6c04",
+                        "symbol_addr": 0xF6C04,
                     },
                     {
                         "abs_path": "/Users/haza/Projects/sentry-swift/Sources/Sentry.swift",
                         "colno": 0,
                         "filename": "Sentry.swift",
                         "function": "@objc SentryClient.crash() -> ()",
-                        "image_addr": "0x2c8000",
+                        "image_addr": 0x2C8000,
                         "in_app": False,
-                        "instruction_addr": "0x312308",
+                        "instruction_addr": 0x312308,
                         "lineno": 0,
-                        "object_addr": "0x2c8000",
+                        "object_addr": 0x2C8000,
                         "package": "/private/var/containers/Bundle/Application/06EA18D0-49C5-452C-B431-92B1098FB4AD/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
                         "symbol": "_TToFC11SentrySwift12SentryClient5crashfT_T_",
-                        "symbol_addr": "0x312280",
+                        "symbol_addr": 0x312280,
                     },
                     {
                         "function": "specialized _assertionFailed(StaticString, String, StaticString, UInt) -> ()",
-                        "image_addr": "0x3f8000",
+                        "image_addr": 0x3F8000,
                         "in_app": False,
-                        "instruction_addr": "0x556cc4",
+                        "instruction_addr": 0x556CC4,
                         "package": "/private/var/containers/Bundle/Application/06EA18D0-49C5-452C-B431-92B1098FB4AD/SwiftExample.app/Frameworks/libswiftCore.dylib",
-                        "symbol_addr": "0x556c24",
+                        "symbol_addr": 0x556C24,
                     },
                     {
                         "function": "specialized _assertionFailed(StaticString, String, StaticString, UInt) -> ()",
-                        "image_addr": "0x3f8000",
+                        "image_addr": 0x3F8000,
                         "in_app": False,
-                        "instruction_addr": "0x556cc4",
+                        "instruction_addr": 0x556CC4,
                         "package": "/private/var/containers/Bundle/Application/06EA18D0-49C5-452C-B431-92B1098FB4AD/SwiftExample.app/Frameworks/libswiftCore.dylib",
-                        "symbol_addr": "0x556c24",
+                        "symbol_addr": 0x556C24,
                     },
                 ]
             },
@@ -330,20 +466,20 @@ def test_get_thread_apple_string():
     )
 
 
-def test__convert_frame_to_apple_string():
+def test__convert_frame_to_apple_string() -> None:
     acr = AppleCrashReport()
     frame = acr._convert_frame_to_apple_string(
         frame={
             "abs_path": None,
             "colno": 0,
             "function": "SentryClient.crash() -> ()",
-            "image_addr": "0xabd7000",
+            "image_addr": 0xABD7000,
             "in_app": False,
-            "instruction_addr": "0xac24ab6",
+            "instruction_addr": 0xAC24AB6,
             "lineno": 0,
             "package": "/Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/4C903BE8-ED5E-414A-AC42-2D4ACCACE781/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
             "symbol": "_TFC11SentrySwift12SentryClient5crashfT_T_",
-            "symbol_addr": "0xac24a10",
+            "symbol_addr": 0xAC24A10,
         }
     )
     assert frame == "0   SentrySwift                     0xac24ab6           0xabd7000 + 166"
@@ -353,13 +489,13 @@ def test__convert_frame_to_apple_string():
             "abs_path": None,
             "colno": 0,
             "function": "SentryClient.crash() -> ()",
-            "image_addr": "0xabd7000",
+            "image_addr": 0xABD7000,
             "in_app": False,
-            "instruction_addr": "0xac24ab6",
+            "instruction_addr": 0xAC24AB6,
             "lineno": 0,
             "package": "/Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/4C903BE8-ED5E-414A-AC42-2D4ACCACE781/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
             "symbol": "_TFC11SentrySwift12SentryClient5crashfT_T_",
-            "symbol_addr": "0xac24a10",
+            "symbol_addr": 0xAC24A10,
         },
         number=1,
     )
@@ -369,27 +505,27 @@ def test__convert_frame_to_apple_string():
     )
 
 
-def test_get_binary_images_apple_string():
+def test_get_binary_images_apple_string() -> None:
     acr = AppleCrashReport(
         debug_images=[
             {
-                "image_addr": "0x141c5000",
+                "image_addr": 0x141C5000,
                 "image_size": 20480,
-                "image_vmaddr": "0x0",
+                "image_vmaddr": 0x0,
                 "code_file": "/Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/8C286977-D498-44FF-B7BE-42BFE3DE38BD/SwiftExample.app/Frameworks/libswiftContacts.dylib",
                 "type": "native",
                 "debug_id": "4B5A054F-B7A1-3AD0-81E1-513B4DBE2A33",
             },
             {
-                "image_addr": "0x1400c000",
+                "image_addr": 0x1400C000,
                 "image_size": 266240,
-                "image_vmaddr": "0x0",
+                "image_vmaddr": 0x0,
                 "code_file": "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk/System/Library/PrivateFrameworks/ContentIndex.framework/ContentIndex",
                 "type": "native",
                 "debug_id": "766DFB14-72EE-32D2-8961-687D32548F2B",
             },
             {
-                "image_addr": "0x1406f000",
+                "image_addr": 0x1406F000,
                 "image_size": 913408,
                 # image_vmaddr defaults to 0x0
                 "code_file": "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk/System/Library/PrivateFrameworks/CorePDF.framework/CorePDF",
@@ -430,7 +566,7 @@ def test_get_binary_images_apple_string():
     )
 
 
-def test_binary_images_without_code_file():
+def test_binary_images_without_code_file() -> None:
     acr = AppleCrashReport(
         debug_images=[
             {
@@ -481,47 +617,22 @@ def test_binary_images_without_code_file():
     binary_images = acr.get_binary_images_apple_string()
     assert (
         binary_images
-        == "Binary Images:\n\
-0x1400c000 - 0x1404cfff {0} x86  <766dfb1472ee32d28961687d32548f2b> {0}\n\
-0x1406f000 - 0x1414dfff {0} x86  <be602dc1d3a03389b8f4922c37dea3dc> {0}\n\
-0x141c5000 - 0x141c9fff {0} x86  <4b5a054fb7a13ad081e1513b4dbe2a33> {0}".format(
-            NATIVE_UNKNOWN_STRING
-        )
+        == f"Binary Images:\n\
+0x1400c000 - 0x1404cfff {NATIVE_UNKNOWN_STRING} x86  <766dfb1472ee32d28961687d32548f2b> {NATIVE_UNKNOWN_STRING}\n\
+0x1406f000 - 0x1414dfff {NATIVE_UNKNOWN_STRING} x86  <be602dc1d3a03389b8f4922c37dea3dc> {NATIVE_UNKNOWN_STRING}\n\
+0x141c5000 - 0x141c9fff {NATIVE_UNKNOWN_STRING} x86  <4b5a054fb7a13ad081e1513b4dbe2a33> {NATIVE_UNKNOWN_STRING}"
     )
 
 
-def test__convert_debug_meta_to_binary_image_row():
-    acr = AppleCrashReport(
-        context={
-            "device": {
-                "arch": "x86",
-                "family": "iPhone",
-                "freeMemory": 169684992,
-                "memorySize": 17179869184,
-                "model": "iPhone9,1",
-                "simulator": True,
-                "storageSize": 249695305728,
-                "type": "device",
-                "usableMemory": 14919622656,
-            },
-            "os": {
-                "build": "16C67",
-                "bundleID": "com.rokkincat.SentryExample",
-                "bundleVersion": "2",
-                "kernel_version": "Darwin Kernel Version 16.3.0: Thu Nov 17 20:23:58 PST 2016; root:xnu-3789.31.2~1/RELEASE_X86_64",
-                "name": "iOS",
-                "type": "os",
-                "version": "10.2",
-            },
-        }
-    )
+def test__convert_debug_meta_to_binary_image_row() -> None:
+    acr = _make_acr_with_context()
     binary_image = acr._convert_debug_meta_to_binary_image_row(
         debug_image={
             "cpu_subtype": 3,
             "cpu_type": 16777223,
-            "image_addr": "0xd69a000",
+            "image_addr": 0xD69A000,
             "image_size": 495616,
-            "image_vmaddr": "0x0",
+            "image_vmaddr": 0x0,
             "code_file": "/Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/8F8140DF-B25B-4088-B5FB-57F474A49CD6/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
             "type": "apple",
             "debug_id": "B427AE1D-BF36-3B50-936F-D78A7D1C8340",
@@ -533,7 +644,46 @@ def test__convert_debug_meta_to_binary_image_row():
     )
 
 
-def test__get_exception_info():
+def test__convert_debug_meta_to_binary_image_row_debug_id_none() -> None:
+    acr = _make_acr_with_context()
+    binary_image = acr._convert_debug_meta_to_binary_image_row(
+        debug_image={
+            "cpu_subtype": 3,
+            "cpu_type": 16777223,
+            "image_addr": 0xD69A000,
+            "image_size": 495616,
+            "image_vmaddr": 0x0,
+            "code_file": "/Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/8F8140DF-B25B-4088-B5FB-57F474A49CD6/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
+            "type": "apple",
+            "debug_id": None,
+        }
+    )
+    assert (
+        binary_image
+        == "0xd69a000 - 0xd712fff SentrySwift x86  <<unknown>> /Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/8F8140DF-B25B-4088-B5FB-57F474A49CD6/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift"
+    )
+
+
+def test__convert_debug_meta_to_binary_image_row_image_size_missing() -> None:
+    acr = _make_acr_with_context()
+    binary_image = acr._convert_debug_meta_to_binary_image_row(
+        debug_image={
+            "cpu_subtype": 3,
+            "cpu_type": 16777223,
+            "image_addr": 0xD69A000,
+            "image_vmaddr": 0x0,
+            "code_file": "/Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/8F8140DF-B25B-4088-B5FB-57F474A49CD6/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift",
+            "type": "apple",
+            "debug_id": "B427AE1D-BF36-3B50-936F-D78A7D1C8340",
+        }
+    )
+    assert (
+        binary_image
+        == "0xd69a000 - <unknown> SentrySwift x86  <b427ae1dbf363b50936fd78a7d1c8340> /Users/haza/Library/Developer/CoreSimulator/Devices/DDB32F4C-97CF-4E2B-BD10-EB940553F223/data/Containers/Bundle/Application/8F8140DF-B25B-4088-B5FB-57F474A49CD6/SwiftExample.app/Frameworks/SentrySwift.framework/SentrySwift"
+    )
+
+
+def test__get_exception_info() -> None:
     acr = AppleCrashReport(
         exceptions=[
             {
@@ -572,7 +722,7 @@ Attempted to dereference garbage pointer 0x10."
     )
 
 
-def test__get_exception_info_legacy_mechanism():
+def test__get_exception_info_legacy_mechanism() -> None:
     acr = AppleCrashReport(
         exceptions=[
             {
@@ -608,7 +758,7 @@ Attempted to dereference garbage pointer 0x10."
     )
 
 
-def test__get_exception_info_partial():
+def test__get_exception_info_partial() -> None:
     acr = AppleCrashReport(
         exceptions=[
             {
@@ -628,7 +778,7 @@ Attempted to dereference garbage pointer 0x10."
     )
 
 
-def test__get_crashed_thread_registers_no_exception():
+def test__get_crashed_thread_registers_no_exception() -> None:
     acr = AppleCrashReport(
         exceptions=[],
         threads=[{"id": 1, "crashed": True, "stacktrace": {"registers": {}}}],
@@ -637,7 +787,7 @@ def test__get_crashed_thread_registers_no_exception():
     assert acr._get_crashed_thread_registers() == ""
 
 
-def test__get_crashed_thread_registers_no_thread_registers():
+def test__get_crashed_thread_registers_no_thread_registers() -> None:
     acr = AppleCrashReport(
         exceptions=[{"thread_id": 1}],
         threads=[],
@@ -646,7 +796,7 @@ def test__get_crashed_thread_registers_no_thread_registers():
     assert acr._get_crashed_thread_registers() == ""
 
 
-def test__get_crashed_thread_registers_arm64():
+def test__get_crashed_thread_registers_arm64() -> None:
     acr = AppleCrashReport(
         exceptions=[{"thread_id": 1}],
         context={"device": {"arch": "arm64"}},
@@ -711,7 +861,7 @@ def test__get_crashed_thread_registers_arm64():
     )
 
 
-def test__get_crashed_thread_registers_x86():
+def test__get_crashed_thread_registers_x86() -> None:
     acr = AppleCrashReport(
         exceptions=[{"thread_id": 1}],
         context={"device": {"arch": "x86"}},
@@ -740,7 +890,7 @@ def test__get_crashed_thread_registers_x86():
     )
 
 
-def test__get_crashed_thread_registers_unknown_arch():
+def test__get_crashed_thread_registers_unknown_arch() -> None:
     acr = AppleCrashReport(
         exceptions=[{"thread_id": 1}],
         context={"device": {"arch": "ABC"}},

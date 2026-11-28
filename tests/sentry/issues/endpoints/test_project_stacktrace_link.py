@@ -2,9 +2,15 @@ from collections.abc import Mapping
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from drf_spectacular.openapi import AutoSchema
+from openapi_schema_validator import OAS30Validator
+
+from sentry.apidocs.extensions import SentryInlineResponseSerializerExtension
+from sentry.apidocs.utils import inline_sentry_response_serializer
 from sentry.integrations.example.integration import ExampleIntegration
 from sentry.integrations.models.integration import Integration
 from sentry.integrations.models.repository_project_path_config import RepositoryProjectPathConfig
+from sentry.issues.endpoints.project_stacktrace_link import StacktraceLinkResponse
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.silo import assume_test_silo_mode
@@ -68,6 +74,8 @@ def serialized_integration(integration: Integration) -> Mapping[str, Any]:
         "icon": None,
         "id": str(integration.id),
         "name": "Example",
+        "outOfDate": None,
+        "missingFeatures": None,
         "provider": serialized_provider(),
         "scopes": None,
         "status": "active",
@@ -93,11 +101,24 @@ class BaseProjectStacktraceLink(APITestCase):
 
         self.login_as(self.user)
 
+    def _create_code_mapping(
+        self, stack_root: str, source_root: str, automatically_generated: bool = False
+    ) -> RepositoryProjectPathConfig:
+        return super().create_code_mapping(
+            organization_integration=self.oi,
+            project=self.project,
+            repo=self.repo,
+            stack_root=stack_root,
+            source_root=source_root,
+            automatically_generated=automatically_generated,
+        )
+
     def expected_configurations(
         self, code_mapping: RepositoryProjectPathConfig
     ) -> Mapping[str, Any]:
         return {
             "automaticallyGenerated": code_mapping.automatically_generated,
+            "hasCodeOwner": False,
             "defaultBranch": "master",
             "id": str(code_mapping.id),
             "integrationId": str(self.integration.id),
@@ -112,27 +133,7 @@ class BaseProjectStacktraceLink(APITestCase):
 
 
 class ProjectStacktraceLinkTest(BaseProjectStacktraceLink):
-    endpoint = "sentry-api-0-project-stacktrace-link"
-
-    def setUp(self) -> None:
-        BaseProjectStacktraceLink.setUp(self)
-        self.code_mapping1 = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
-            stack_root="usr/src/getsentry/",
-            source_root="",
-        )
-        self.code_mapping2 = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
-            stack_root="sentry/",
-            source_root="src/sentry/",
-            automatically_generated=True,  # Created by the automation
-        )
-
-        self.filepath = "usr/src/getsentry/src/sentry/src/sentry/utils/safe.py"
+    filepath = "usr/src/getsentry/src/sentry/src/sentry/utils/safe.py"
 
     def test_no_filepath(self) -> None:
         """The file query search is missing"""
@@ -159,13 +160,22 @@ class ProjectStacktraceLinkTest(BaseProjectStacktraceLink):
             "integrations": [serialized_integration(self.integration)],
             "error": "no_code_mappings_for_project",
         }
+        serializer = inline_sentry_response_serializer(
+            "StacktraceLinkResponse", StacktraceLinkResponse
+        )
+        schema = SentryInlineResponseSerializerExtension(serializer).map_serializer(
+            AutoSchema(), "response"
+        )
+        assert set(schema["required"]) == {"error", "config", "sourceUrl", "integrations"}
+        OAS30Validator(schema).validate(response.data)
 
     def test_file_not_found_error(self) -> None:
         """File matches code mapping but it cannot be found in the source repository."""
+        cm = self._create_code_mapping(stack_root="usr/src/getsentry/", source_root="")
         response = self.get_success_response(
             self.organization.slug, self.project.slug, qs_params={"file": self.filepath}
         )
-        assert response.data["config"] == self.expected_configurations(self.code_mapping1)
+        assert response.data["config"] == self.expected_configurations(cm)
         assert not response.data["sourceUrl"]
         assert response.data["error"] == "file_not_found"
         assert response.data["integrations"] == [serialized_integration(self.integration)]
@@ -176,6 +186,8 @@ class ProjectStacktraceLinkTest(BaseProjectStacktraceLink):
 
     def test_stack_root_mismatch_error(self) -> None:
         """Looking for a stacktrace file path that will not match any code mappings"""
+        # At least one code mapping to produce the stack_root_mismatch error
+        self._create_code_mapping(stack_root="usr/src/getsentry/", source_root="")
         response = self.get_success_response(
             self.organization.slug, self.project.slug, qs_params={"file": "wrong/file/path"}
         )
@@ -189,18 +201,33 @@ class ProjectStacktraceLinkTest(BaseProjectStacktraceLink):
         with patch.object(
             ExampleIntegration, "get_stacktrace_link", return_value="https://sourceurl.com/"
         ):
+            cm = self._create_code_mapping(stack_root="usr/src/getsentry/", source_root="")
             response = self.get_success_response(
                 self.organization.slug, self.project.slug, qs_params={"file": self.filepath}
             )
-            assert response.data["config"] == self.expected_configurations(self.code_mapping1)
+            assert response.data["config"] == self.expected_configurations(cm)
             assert response.data["sourceUrl"] == "https://sourceurl.com/"
             assert response.data["integrations"] == [serialized_integration(self.integration)]
+
+    @patch.object(ExampleIntegration, "get_stacktrace_link", return_value="https://sourceurl.com/")
+    def test_file_revision_takes_precedence_over_commit_id(
+        self, mock_get_stacktrace_link: MagicMock
+    ) -> None:
+        self._create_code_mapping(stack_root="usr/src/getsentry/", source_root="")
+        self.get_success_response(
+            self.organization.slug,
+            self.project.slug,
+            qs_params={"file": self.filepath, "commitId": "abc123", "fileRevision": "12345"},
+        )
+        assert mock_get_stacktrace_link.call_args.args[3] == "12345"
 
     @patch.object(ExampleIntegration, "get_stacktrace_link")
     def test_file_no_stack_root_match(self, mock_integration: MagicMock) -> None:
         # Pretend that the file was not found in the repository
         mock_integration.return_value = None
 
+        # At least one code mapping to produce the stack_root_mismatch error
+        self._create_code_mapping(stack_root="usr/src/getsentry/", source_root="")
         response = self.get_success_response(
             self.organization.slug,
             self.project.slug,
@@ -216,31 +243,19 @@ class ProjectStacktraceLinkTest(BaseProjectStacktraceLink):
 class ProjectStacktraceLinkTestMobile(BaseProjectStacktraceLink):
     def setUp(self) -> None:
         BaseProjectStacktraceLink.setUp(self)
-        self.android_code_mapping = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
+        self.android_code_mapping = self._create_code_mapping(
             stack_root="usr/src/getsentry/",
             source_root="src/getsentry/",
         )
-        self.flutter_code_mapping = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
+        self.flutter_code_mapping = self._create_code_mapping(
             stack_root="a/b/",
             source_root="",
         )
-        self.cocoa_code_mapping_filename = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
+        self.cocoa_code_mapping_filename = self._create_code_mapping(
             stack_root="AppDelegate",
             source_root="src/AppDelegate",
         )
-        self.cocoa_code_mapping_abs_path = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
+        self.cocoa_code_mapping_abs_path = self._create_code_mapping(
             stack_root="/Users/user/code/SwiftySampleProject/",
             source_root="src/",
         )
@@ -254,6 +269,7 @@ class ProjectStacktraceLinkTestMobile(BaseProjectStacktraceLink):
             self.project.slug,
             qs_params={
                 "file": "file.java",
+                "absPath": "file.java",
                 "module": "usr.src.getsentry.file",
                 "platform": "java",
             },
@@ -374,74 +390,32 @@ class ProjectStacktraceLinkTestMobile(BaseProjectStacktraceLink):
 class ProjectStacktraceLinkTestMultipleMatches(BaseProjectStacktraceLink):
     def setUp(self) -> None:
         BaseProjectStacktraceLink.setUp(self)
-        # Created by the user, not well defined stack root
-        self.code_mapping1 = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
-            stack_root="",
-            source_root="",
-            automatically_generated=False,
-        )
-        # Created by automation, not as well defined stack root
-        self.code_mapping2 = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
-            stack_root="usr/src/getsentry/src/",
-            source_root="",
-            automatically_generated=True,
-        )
-        # Created by the user, well defined stack root
-        self.code_mapping3 = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
-            stack_root="usr/src/getsentry/",
-            source_root="",
-            automatically_generated=False,
-        )
-        # Created by the user, not as well defined stack root
-        self.code_mapping4 = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
-            stack_root="usr/src/",
-            source_root="",
-            automatically_generated=False,
-        )
-        # Created by automation, well defined stack root
-        self.code_mapping5 = self.create_code_mapping(
-            organization_integration=self.oi,
-            project=self.project,
-            repo=self.repo,
-            stack_root="usr/src/getsentry/src/sentry/",
-            source_root="",
-            automatically_generated=True,
-        )
-        self.code_mappings = [
-            self.code_mapping1,
-            self.code_mapping2,
-            self.code_mapping3,
-            self.code_mapping4,
-            self.code_mapping5,
-        ]
-
-        self.filepath = "usr/src/getsentry/src/sentry/src/sentry/utils/safe.py"
 
     def test_multiple_code_mapping_matches(self) -> None:
+        """
+        Test that the code mapping that is user generated and has the most defined stack
+        root of the user generated code mappings is chosen
+        """
+        prefix = "/usr/src/getsentry"
+        src_path = "src/sentry/utils/safe.py"
+        filepath = f"{prefix}/src/sentry/{src_path}"
+
+        # All of these code mappings would match filepath
+        self._create_code_mapping("", "", False)
+        self._create_code_mapping(f"{prefix}/src/", "", True)
+        cm = self._create_code_mapping(prefix, "", False)
+        self._create_code_mapping("/usr/src/", "", False)
+        self._create_code_mapping(f"{prefix}/src/sentry/", "", True)
+
         with patch.object(
             ExampleIntegration,
             "get_stacktrace_link",
-            return_value="https://github.com/usr/src/getsentry/src/sentry/src/sentry/utils/safe.py",
+            return_value=f"https://github.com/getsentry/sentry/{src_path}",
         ):
             response = self.get_success_response(
-                self.organization.slug, self.project.slug, qs_params={"file": self.filepath}
+                self.organization.slug, self.project.slug, qs_params={"file": filepath}
             )
             # Assert that the code mapping that is user generated and has the most defined stack
             # trace of the user generated code mappings is chosen
-            assert response.data["config"] == self.expected_configurations(self.code_mapping3)
-            assert (
-                response.data["sourceUrl"]
-                == "https://github.com/usr/src/getsentry/src/sentry/src/sentry/utils/safe.py"
-            )
+            assert response.data["config"] == self.expected_configurations(cm)
+            assert response.data["sourceUrl"] == f"https://github.com/getsentry/sentry/{src_path}"

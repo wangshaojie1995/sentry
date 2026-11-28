@@ -1,14 +1,12 @@
 import {Fragment, isValidElement} from 'react';
 import styled from '@emotion/styled';
 
-import AnnotatedValue from 'sentry/components/structuredEventData/annotatedValue';
-import {CollapsibleValue} from 'sentry/components/structuredEventData/collapsibleValue';
-import LinkHint from 'sentry/components/structuredEventData/linkHint';
-import {
-  looksLikeStrippedValue,
-  naturalCaseInsensitiveSort,
-} from 'sentry/components/structuredEventData/utils';
-import containsCRLF from 'sentry/utils/string/containsCRLF';
+import {containsCRLF} from 'sentry/utils/string/containsCRLF';
+
+import {AnnotatedValue} from './annotatedValue';
+import {CollapsibleValue} from './collapsibleValue';
+import {LinkHint} from './linkHint';
+import {looksLikeStrippedValue, naturalCaseInsensitiveSort} from './utils';
 
 type Config = {
   isBoolean?: (value: unknown) => boolean;
@@ -32,6 +30,11 @@ interface Props {
   withOnlyFormattedText?: boolean;
 }
 
+function getTotalChildrenFromMeta(m: Record<any, any> | undefined): number | undefined {
+  const rootMeta = m?.[''];
+  return typeof rootMeta?.len === 'number' ? rootMeta.len : undefined;
+}
+
 export function RecursiveStructuredData({
   config,
   meta,
@@ -43,38 +46,36 @@ export function RecursiveStructuredData({
 }: Props) {
   let i = 0;
   const formattedObjectKey =
-    objectKey !== undefined ? (
+    objectKey === undefined ? null : (
       <Fragment>
         <ValueObjectKey>
           {config?.renderObjectKeys?.(objectKey) ?? objectKey}
         </ValueObjectKey>
         <span>{': '}</span>
       </Fragment>
-    ) : null;
-
-  function Wrapper({children}: {children: React.ReactNode}) {
-    return (
-      <Fragment>
-        {formattedObjectKey}
-        {children}
-      </Fragment>
     );
-  }
 
   if (config?.isNull?.(value) || value === null) {
     const nullValue = config?.renderNull?.(value) ?? String(value);
+    const metaEntry: Record<string, any> | undefined = meta?.[''] ?? meta;
+    const isRedacted = !!(
+      withAnnotatedText &&
+      metaEntry &&
+      (metaEntry.rem?.length || metaEntry.err?.length || metaEntry.chunks?.length)
+    );
 
     return (
-      <Wrapper>
+      <Fragment>
+        {formattedObjectKey}
         <ValueNull data-test-id="value-null">
           <AnnotatedValue
-            value={nullValue}
+            value={isRedacted ? null : nullValue}
             meta={meta}
             withAnnotatedText={withAnnotatedText}
             withOnlyFormattedText={withOnlyFormattedText}
           />
         </ValueNull>
-      </Wrapper>
+      </Fragment>
     );
   }
 
@@ -82,7 +83,8 @@ export function RecursiveStructuredData({
     const booleanValue = config?.renderBoolean?.(value) ?? String(value);
 
     return (
-      <Wrapper>
+      <Fragment>
+        {formattedObjectKey}
         <ValueBoolean data-test-id="value-boolean">
           <AnnotatedValue
             value={booleanValue}
@@ -91,13 +93,14 @@ export function RecursiveStructuredData({
             withOnlyFormattedText={withOnlyFormattedText}
           />
         </ValueBoolean>
-      </Wrapper>
+      </Fragment>
     );
   }
 
   if (typeof value === 'number' || config?.isNumber?.(value)) {
     return (
-      <Wrapper>
+      <Fragment>
+        {formattedObjectKey}
         <ValueNumber data-test-id="value-number">
           <AnnotatedValue
             value={value}
@@ -106,7 +109,7 @@ export function RecursiveStructuredData({
             withOnlyFormattedText={withOnlyFormattedText}
           />
         </ValueNumber>
-      </Wrapper>
+      </Fragment>
     );
   }
 
@@ -115,7 +118,8 @@ export function RecursiveStructuredData({
       const stringValue = config.renderString?.(value) ?? value;
 
       return (
-        <Wrapper>
+        <Fragment>
+          {formattedObjectKey}
           <ValueString data-test-id="value-string">
             {'"'}
             <AnnotatedValue
@@ -127,13 +131,14 @@ export function RecursiveStructuredData({
             {'"'}
             <LinkHint meta={meta} value={stringValue} />
           </ValueString>
-        </Wrapper>
+        </Fragment>
       );
     }
 
     if (looksLikeStrippedValue(value)) {
       return (
-        <Wrapper>
+        <Fragment>
+          {formattedObjectKey}
           <ValueStrippedString>
             <AnnotatedValue
               value={value}
@@ -142,13 +147,14 @@ export function RecursiveStructuredData({
               withOnlyFormattedText={withOnlyFormattedText}
             />
           </ValueStrippedString>
-        </Wrapper>
+        </Fragment>
       );
     }
 
     if (containsCRLF(value)) {
       return (
-        <Wrapper>
+        <Fragment>
+          {formattedObjectKey}
           <ValueMultiLineString data-test-id="value-multiline-string">
             <AnnotatedValue
               value={value}
@@ -157,12 +163,13 @@ export function RecursiveStructuredData({
               withOnlyFormattedText={withOnlyFormattedText}
             />
           </ValueMultiLineString>
-        </Wrapper>
+        </Fragment>
       );
     }
 
     return (
-      <Wrapper>
+      <Fragment>
+        {formattedObjectKey}
         <span data-test-id="value-unformatted">
           <AnnotatedValue
             value={value}
@@ -172,13 +179,15 @@ export function RecursiveStructuredData({
           />
           <LinkHint meta={meta} value={value} />
         </span>
-      </Wrapper>
+      </Fragment>
     );
   }
 
   const children: React.ReactNode[] = [];
 
   if (Array.isArray(value)) {
+    const containerLen = getTotalChildrenFromMeta(meta);
+    // oxlint-disable-next-line react/todo
     for (i = 0; i < value.length; i++) {
       children.push(
         <div key={i}>
@@ -194,7 +203,13 @@ export function RecursiveStructuredData({
       );
     }
     return (
-      <CollapsibleValue closeTag="]" openTag="[" path={path} prefix={formattedObjectKey}>
+      <CollapsibleValue
+        closeTag="]"
+        openTag="["
+        path={path}
+        prefix={formattedObjectKey}
+        totalChildren={containerLen}
+      >
         {children}
       </CollapsibleValue>
     );
@@ -206,6 +221,7 @@ export function RecursiveStructuredData({
 
   const keys = Object.keys(value);
   keys.sort(naturalCaseInsensitiveSort);
+  // oxlint-disable-next-line react/todo
   for (i = 0; i < keys.length; i++) {
     const key = keys[i]!;
 
@@ -224,20 +240,28 @@ export function RecursiveStructuredData({
     );
   }
 
+  const objectLen = getTotalChildrenFromMeta(meta);
+
   return (
-    <CollapsibleValue closeTag="}" openTag="{" path={path} prefix={formattedObjectKey}>
+    <CollapsibleValue
+      closeTag="}"
+      openTag="{"
+      path={path}
+      prefix={formattedObjectKey}
+      totalChildren={objectLen}
+    >
       {children}
     </CollapsibleValue>
   );
 }
 
 const ValueNull = styled('span')`
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   color: var(--prism-property);
 `;
 
 const ValueBoolean = styled('span')`
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   color: var(--prism-property);
 `;
 
@@ -255,11 +279,11 @@ const ValueMultiLineString = styled('pre')`
   border-radius: 4px;
   padding: 2px 4px;
   background-color: transparent;
-  color: ${p => p.theme.textColor};
+  color: ${p => p.theme.tokens.content.primary};
 `;
 
 const ValueStrippedString = styled('span')`
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   color: var(--prism-keyword);
 `;
 

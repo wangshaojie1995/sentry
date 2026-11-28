@@ -1,15 +1,9 @@
 import {RawReplayErrorFixture} from 'sentry-fixture/replay/error';
-import {ReplayRequestFrameFixture} from 'sentry-fixture/replay/replaySpanFrameData';
 import {ReplayRecordFixture} from 'sentry-fixture/replayRecord';
 
-import {
-  countColumns,
-  findVideoSegmentIndex,
-  flattenFrames,
-  getFramesByColumn,
-} from 'sentry/components/replays/utils';
-import hydrateErrors from 'sentry/utils/replays/hydrateErrors';
-import hydrateSpans from 'sentry/utils/replays/hydrateSpans';
+import {hydrateErrors} from 'sentry/utils/replays/hydrateErrors';
+
+import {countColumns, findVideoSegmentIndex, getFramesByColumn} from './utils';
 
 const SECOND = 1000;
 
@@ -78,32 +72,20 @@ describe('getFramesByColumn', () => {
   const {
     errorFrames: [CRUMB_1, CRUMB_2, CRUMB_3, CRUMB_4, CRUMB_5],
   } = hydrateErrors(
-    ReplayRecordFixture({
-      started_at: new Date('2022-04-14T14:19:47.326000Z'),
-    }),
+    ReplayRecordFixture({started_at: new Date('2022-04-14T14:19:47.326000Z')}),
     [
-      RawReplayErrorFixture({
-        timestamp: new Date('2022-04-14T14:19:47.326000Z'),
-      }),
-      RawReplayErrorFixture({
-        timestamp: new Date('2022-04-14T14:19:49.249000Z'),
-      }),
-      RawReplayErrorFixture({
-        timestamp: new Date('2022-04-14T14:19:51.512000Z'),
-      }),
-      RawReplayErrorFixture({
-        timestamp: new Date('2022-04-14T14:19:57.326000Z'),
-      }),
-      RawReplayErrorFixture({
-        timestamp: new Date('2022-04-14T14:20:13.036000Z'),
-      }),
+      RawReplayErrorFixture({timestamp: new Date('2022-04-14T14:19:47.326000Z')}),
+      RawReplayErrorFixture({timestamp: new Date('2022-04-14T14:19:49.249000Z')}),
+      RawReplayErrorFixture({timestamp: new Date('2022-04-14T14:19:51.512000Z')}),
+      RawReplayErrorFixture({timestamp: new Date('2022-04-14T14:19:57.326000Z')}),
+      RawReplayErrorFixture({timestamp: new Date('2022-04-14T14:20:13.036000Z')}),
     ]
   );
 
   it('should return an empty list when no crumbs exist', () => {
     const columnCount = 3;
     const columns = getFramesByColumn(durationMs, [], columnCount);
-    expect(columns).toEqual(new Map([]));
+    expect(columns).toEqual(new Map());
   });
 
   it('should put a crumbs in the first and last buckets', () => {
@@ -135,154 +117,17 @@ describe('getFramesByColumn', () => {
   });
 });
 
-describe('flattenFrames', () => {
-  it('should return an empty array if there ar eno spans', () => {
-    expect(flattenFrames([])).toStrictEqual([]);
-  });
-
-  it('should return the FlattenedSpanRange for a single span', () => {
-    const frames = hydrateSpans(ReplayRecordFixture(), [
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(10000),
-        endTimestamp: new Date(30000),
-      }),
-    ]);
-    expect(flattenFrames(frames)).toStrictEqual([
-      {
-        duration: 20000,
-        endTimestamp: 30000,
-        frameCount: 1,
-        startTimestamp: 10000,
-      },
-    ]);
-  });
-
-  it('should return two non-overlapping spans', () => {
-    const frames = hydrateSpans(ReplayRecordFixture(), [
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(10000),
-        endTimestamp: new Date(30000),
-      }),
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(60000),
-        endTimestamp: new Date(90000),
-      }),
-    ]);
-
-    expect(flattenFrames(frames)).toStrictEqual([
-      {
-        duration: 20000,
-        endTimestamp: 30000,
-        frameCount: 1,
-        startTimestamp: 10000,
-      },
-      {
-        duration: 30000,
-        endTimestamp: 90000,
-        frameCount: 1,
-        startTimestamp: 60000,
-      },
-    ]);
-  });
-
-  it('should merge two overlapping spans', () => {
-    const frames = hydrateSpans(ReplayRecordFixture(), [
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(10000),
-        endTimestamp: new Date(30000),
-      }),
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(20000),
-        endTimestamp: new Date(40000),
-      }),
-    ]);
-
-    expect(flattenFrames(frames)).toStrictEqual([
-      {
-        duration: 30000,
-        endTimestamp: 40000,
-        frameCount: 2,
-        startTimestamp: 10000,
-      },
-    ]);
-  });
-
-  it('should merge overlapping spans that are not first in the list', () => {
-    const frames = hydrateSpans(ReplayRecordFixture(), [
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(0),
-        endTimestamp: new Date(1000),
-      }),
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(10000),
-        endTimestamp: new Date(30000),
-      }),
-      ReplayRequestFrameFixture({
-        op: 'resource.fetch',
-        startTimestamp: new Date(20000),
-        endTimestamp: new Date(40000),
-      }),
-    ]);
-
-    expect(flattenFrames(frames)).toStrictEqual([
-      {
-        duration: 1000,
-        endTimestamp: 1000,
-        frameCount: 1,
-        startTimestamp: 0,
-      },
-      {
-        duration: 30000,
-        endTimestamp: 40000,
-        frameCount: 2,
-        startTimestamp: 10000,
-      },
-    ]);
-  });
-});
-
 describe('findVideoSegmentIndex', () => {
   const segments = [
-    {
-      id: 0,
-      timestamp: 0,
-      duration: 5000,
-    },
+    {id: 0, timestamp: 0, duration: 5000},
     // no gap
-    {
-      id: 1,
-      timestamp: 5000,
-      duration: 5000,
-    },
-    {
-      id: 2,
-      timestamp: 10_001,
-      duration: 5000,
-    },
+    {id: 1, timestamp: 5000, duration: 5000},
+    {id: 2, timestamp: 10_001, duration: 5000},
     // 5 second gap
-    {
-      id: 3,
-      timestamp: 20_000,
-      duration: 5000,
-    },
+    {id: 3, timestamp: 20_000, duration: 5000},
     // 5 second gap
-    {
-      id: 4,
-      timestamp: 30_000,
-      duration: 5000,
-    },
-    {
-      id: 5,
-      timestamp: 35_002,
-      duration: 5000,
-    },
+    {id: 4, timestamp: 30_000, duration: 5000},
+    {id: 5, timestamp: 35_002, duration: 5000},
   ];
   const trackList = segments.map(
     ({timestamp}, index) => [timestamp, index] as [ts: number, index: number]
@@ -310,13 +155,7 @@ describe('findVideoSegmentIndex', () => {
   );
 
   it('returns first segment if target timestamp is before the first segment when there is only a single attachment', () => {
-    const segments2 = [
-      {
-        id: 0,
-        timestamp: 5000,
-        duration: 5000,
-      },
-    ];
+    const segments2 = [{id: 0, timestamp: 5000, duration: 5000}];
     const trackList2 = segments2.map(
       ({timestamp}, index) => [timestamp, index] as [ts: number, index: number]
     );
@@ -325,26 +164,10 @@ describe('findVideoSegmentIndex', () => {
 
   it('returns first segment if target timestamp is before the first segment', () => {
     const segments2 = [
-      {
-        id: 0,
-        timestamp: 5000,
-        duration: 5000,
-      },
-      {
-        id: 1,
-        timestamp: 10000,
-        duration: 5000,
-      },
-      {
-        id: 2,
-        timestamp: 15000,
-        duration: 5000,
-      },
-      {
-        id: 3,
-        timestamp: 25000,
-        duration: 5000,
-      },
+      {id: 0, timestamp: 5000, duration: 5000},
+      {id: 1, timestamp: 10000, duration: 5000},
+      {id: 2, timestamp: 15000, duration: 5000},
+      {id: 3, timestamp: 25000, duration: 5000},
     ];
     const trackList2 = segments2.map(
       ({timestamp}, index) => [timestamp, index] as [ts: number, index: number]

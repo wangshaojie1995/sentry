@@ -1,17 +1,17 @@
-import type {Organization} from 'sentry/types/organization';
+import type {OrganizationSummary} from 'sentry/types/organization';
 
-import BadgeDisplayName from './badgeDisplayName';
+import {BadgeDisplayName} from './badgeDisplayName';
 import {BaseBadge, type BaseBadgeProps} from './baseBadge';
 
 export interface OrganizationBadgeProps extends BaseBadgeProps {
-  organization: Organization;
+  organization: OrganizationSummary;
   /**
    * When true will default max-width, or specify one as a string
    */
   hideOverflow?: boolean | string;
 }
 
-function OrganizationBadge({
+export function OrganizationBadge({
   hideOverflow = true,
   organization,
   ...props
@@ -20,7 +20,7 @@ function OrganizationBadge({
     <BaseBadge
       displayName={
         <BadgeDisplayName hideOverflow={hideOverflow}>
-          {organization.slug}
+          {organization.name}
         </BadgeDisplayName>
       }
       organization={organization}
@@ -28,5 +28,3 @@ function OrganizationBadge({
     />
   );
 }
-
-export default OrganizationBadge;

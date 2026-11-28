@@ -39,7 +39,11 @@ from sentry.organizations.absolute_url import customer_domain_path
         ("/join-request/acme/", "/join-request/"),
         ("/onboarding/acme/", "/onboarding/"),
         ("/onboarding/acme/project/", "/onboarding/project/"),
+        ("/checkout/acme/", "/checkout/"),
+        ("/checkout/acme/?query=value", "/checkout/?query=value"),
         ("/organizations/new/", "/organizations/new/"),
+        ("/organizations/new-moray/issues/", "/issues/"),
+        ("/organizations/newco/", "/"),
         ("/organizations/albertos-apples/issues/", "/issues/"),
         ("/organizations/albertos-apples/issues/?_q=all#hash", "/issues/?_q=all#hash"),
         ("/acme/project-slug/getting-started/", "/getting-started/project-slug/"),
@@ -62,11 +66,14 @@ from sentry.organizations.absolute_url import customer_domain_path
             "/settings/projects/getting-started/abc123/",
         ),
         ("/settings/teams/peeps/", "/settings/teams/peeps/"),
-        ("/settings/billing/checkout/?_q=all#hash", "/settings/billing/checkout/?_q=all#hash"),
-        (
-            "/settings/billing/bundle-checkout/?_q=all#hash",
-            "/settings/billing/bundle-checkout/?_q=all#hash",
-        ),
+        # Prevent routes should remain as-is
+        ("/prevent/", "/prevent/"),
+        ("/prevent/tokens/", "/prevent/tokens/"),
+        ("/prevent/tests/", "/prevent/tests/"),
+        # Seer org settings: strip org slug but keep /settings/seer/... paths
+        ("/settings/acme/seer/", "/settings/seer/"),
+        ("/settings/acme/seer/repos/", "/settings/seer/repos/"),
+        ("/settings/seer/repos/", "/settings/seer/repos/"),
     ),
 )
 def test_customer_domain_path(input: str, expected: str) -> None:

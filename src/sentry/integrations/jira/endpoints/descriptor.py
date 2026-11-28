@@ -6,10 +6,9 @@ from rest_framework.response import Response
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import Endpoint, control_silo_endpoint
+from sentry.integrations.utils.jira import get_jira_key
 from sentry.utils.assets import get_frontend_app_asset_url
 from sentry.utils.http import absolute_uri
-
-from .. import JIRA_KEY
 
 scopes = ["read", "write", "act_as_user"]
 # For Jira, only approved apps can use the access_email_addresses scope
@@ -21,14 +20,17 @@ if settings.JIRA_USE_EMAIL_SCOPE:
 
 @control_silo_endpoint
 class JiraDescriptorEndpoint(Endpoint):
-    owner = ApiOwner.INTEGRATIONS
+    owner = ApiOwner.PROJECT_MANAGEMENT_INTEGRATIONS
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
     }
     """
-    Provides the metadata needed by Jira to setup an instance of the Sentry integration within Jira.
-    Only used by on-prem orgs and devs setting up local instances of the integration. (Sentry SAAS
-    already has an established, official instance of the Sentry integration registered with Jira.)
+    Provides the Atlassian Connect descriptor metadata for the Sentry Jira app.
+
+    Used by both on-prem installs and Sentry SaaS — the Atlassian Marketplace listing
+    `sentry.io.jira` points its artifact at this endpoint, and Atlassian re-fetches it when
+    a new Marketplace version is published. Existing tenants get the descriptor snapshot
+    from their installed version, so changes here only reach them after a version bump.
     """
 
     authentication_classes = ()
@@ -42,7 +44,7 @@ class JiraDescriptorEndpoint(Endpoint):
             {
                 "name": "Sentry",
                 "description": "Connect your Sentry organization to one or more of your Jira cloud instances. Get started streamlining your bug-squashing workflow by allowing your Sentry and Jira instances to work together.",
-                "key": JIRA_KEY,
+                "key": get_jira_key(),
                 "baseUrl": absolute_uri(),
                 "vendor": {"name": "Sentry", "url": "https://sentry.io"},
                 "authentication": {"type": "jwt"},
@@ -68,7 +70,7 @@ class JiraDescriptorEndpoint(Endpoint):
                             "content": {"type": "label", "label": {"value": "Linked Issues"}},
                             "target": {
                                 "type": "web_panel",
-                                "url": "/extensions/jira/issue/{issue.key}/",
+                                "url": "/extensions/jira/issue-details/{issue.key}/",
                             },
                             "name": {"value": "Sentry "},
                             "key": "sentry-issues-glance",

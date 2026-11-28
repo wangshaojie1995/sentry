@@ -1,3 +1,4 @@
+from typing import Any, TypeAlias, TypedDict
 from uuid import uuid4
 
 import orjson
@@ -6,9 +7,10 @@ from rest_framework import serializers
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+from sentry import features
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.project import ProjectEndpoint
 from sentry.apidocs.constants import (
     RESPONSE_BAD_REQUEST,
@@ -22,6 +24,7 @@ from sentry.lang.native.sources import (
     REDACTED_SOURCE_SCHEMA,
     REDACTED_SOURCES_SCHEMA,
     VALID_CASINGS,
+    VALID_FILE_TYPES,
     VALID_LAYOUTS,
     InvalidSourcesError,
     backfill_source,
@@ -43,6 +46,7 @@ class LayoutSerializer(serializers.Serializer):
     - `ssqp` - Microsoft SSQP
     - `unified` - Unified Symbol Server Layout
     - `debuginfod` - debuginfod
+    - `nnsymstore` - Nintendo Symbol Store
 
     **`casing`** ***(string)*** - The layout of the folder structure. The options are:
     - `default` - Default (mixed case)
@@ -67,12 +71,63 @@ class LayoutSerializer(serializers.Serializer):
     )
 
 
+class FiltersSerializer(serializers.Serializer):
+    """
+    Filter settings for the source. This is optional for all sources.
+
+    **`filetypes`** ***(list)*** - A list of file types that can be found on this source. If this is left empty, all file types will be enabled. The options are:
+    - `pe` - Windows executable files
+    - `pdb` - Windows debug files
+    - `portablepdb` - .NET portable debug files
+    - `mach_code` - MacOS executable files
+    - `mach_debug` - MacOS debug files
+    - `elf_code` - ELF executable files
+    - `elf_debug` - ELF debug files
+    - `wasm_code` - WASM executable files
+    - `wasm_debug` - WASM debug files
+    - `breakpad` - Breakpad symbol files
+    - `sourcebundle` - Source code bundles
+    - `uuidmap` - Apple UUID mapping files
+    - `bcsymbolmap` - Apple bitcode symbol maps
+    - `il2cpp` - Unity IL2CPP mapping files
+    - `proguard` - ProGuard mapping files
+
+    **`path_patterns`** ***(list)*** - A list of glob patterns to check against the debug and code file paths of debug files. Only files that match one of these patterns will be requested from the source. If this is left empty, no path-based filtering takes place.
+
+    **`requires_checksum`** ***(boolean)*** - Whether this source requires a debug checksum to be sent with each request. Defaults to `false`.
+
+    ```json
+    {
+        "filters": {
+            "filetypes": ["pe", "pdb", "portablepdb"],
+            "path_patterns": ["*ffmpeg*"]
+        }
+    }
+    ```
+    """
+
+    filetypes = serializers.MultipleChoiceField(
+        choices=VALID_FILE_TYPES,
+        required=False,
+        help_text="The file types enabled for the source.",
+    )
+    path_patterns = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        help_text="The debug and code file paths enabled for the source.",
+    )
+    requires_checksum = serializers.BooleanField(
+        required=False, help_text="Whether the source requires debug checksums."
+    )
+
+
 class SourceSerializer(serializers.Serializer):
     type = serializers.ChoiceField(
         choices=[
             ("http", "SymbolServer (HTTP)"),
             ("gcs", "Google Cloud Storage"),
             ("s3", "Amazon S3"),
+            ("azure", "Azure Blob Storage"),
         ],
         required=True,
         help_text="The type of the source.",
@@ -88,6 +143,7 @@ class SourceSerializer(serializers.Serializer):
     layout = LayoutSerializer(
         required=False,
     )
+    filters = FiltersSerializer(required=False)
     url = serializers.CharField(
         required=False,
         help_text="The source's URL. Optional for HTTP sources, invalid for all others.",
@@ -141,7 +197,7 @@ class SourceSerializer(serializers.Serializer):
     )
     prefix = serializers.CharField(
         required=False,
-        help_text="The GCS or [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-prefixes.html) prefix. Optional for GCS and S3 sourcse, invalid for HTTP.",
+        help_text="The GCS, Azure or [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-prefixes.html) prefix. Optional for GCS, Azure and S3 sources, invalid for HTTP.",
     )
     client_email = serializers.CharField(
         required=False,
@@ -149,19 +205,51 @@ class SourceSerializer(serializers.Serializer):
     )
     private_key = serializers.CharField(
         required=False,
-        help_text="The GCS private key. Required for GCS sources, invalid for all others.",
+        help_text="The GCS private key. Required for GCS sources if not using impersonated tokens. Invalid for all others.",
+    )
+    account = serializers.CharField(
+        required=False,
+        help_text="The Azure storage account name. Required for Azure sources, invalid for all others.",
+    )
+    container = serializers.CharField(
+        required=False,
+        help_text="The Azure blob container name. Required for Azure sources, invalid for all others.",
+    )
+    tenant_id = serializers.CharField(
+        required=False,
+        help_text="The Microsoft Entra tenant ID. Required for Azure sources, invalid for all others.",
+    )
+    client_id = serializers.CharField(
+        required=False,
+        help_text="The Microsoft Entra application (client) ID. Required for Azure sources, invalid for all others.",
+    )
+    client_secret = serializers.CharField(
+        required=False,
+        help_text="The Microsoft Entra client secret. Required for Azure sources, invalid for all others.",
     )
 
-    def validate(self, data):
+    def validate(self, data: dict[str, object]) -> dict[str, object]:
         if data["type"] == "http":
             required = ["type", "name", "url", "layout"]
             allowed = required + ["username", "password"]
         elif data["type"] == "s3":
             required = ["type", "name", "bucket", "region", "access_key", "secret_key", "layout"]
             allowed = required + ["prefix"]
-        else:
-            required = ["type", "name", "bucket", "client_email", "private_key", "layout"]
+        elif data["type"] == "azure":
+            required = [
+                "type",
+                "name",
+                "account",
+                "container",
+                "tenant_id",
+                "client_id",
+                "client_secret",
+                "layout",
+            ]
             allowed = required + ["prefix"]
+        else:
+            required = ["type", "name", "bucket", "client_email", "layout"]
+            allowed = required + ["prefix", "private_key"]
 
         missing = [field for field in required if field not in data]
         invalid = [field for field in data if field not in allowed]
@@ -178,8 +266,29 @@ class SourceSerializer(serializers.Serializer):
         return data
 
 
+_SymbolSource: TypeAlias = dict[str, Any]
+"""A custom symbol source entry. Shape varies by `type` (gcs, http, s3, …);
+the parsed/redacted representation is a loose dict whose key set depends on
+the source kind. Kept as `dict[str, Any]` rather than a closed TypedDict to
+preserve current wire flexibility."""
+
+
+class _SymbolSourceErrorResponse(TypedDict):
+    """`{"error": "..."}` envelope used by symbol-source endpoints in place of
+    the DRF-standard `{"detail": ...}`. Retained for backward compatibility
+    with existing API consumers."""
+
+    error: str
+
+
+def _can_use_source_type(project: Project, source: Any) -> bool:
+    return source.get("type") != "azure" or features.has(
+        "organizations:azure-symbol-sources", project.organization
+    )
+
+
 @extend_schema(tags=["Projects"])
-@region_silo_endpoint
+@cell_silo_endpoint
 class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
     owner = ApiOwner.OWNERS_INGEST
     publish_status = {
@@ -188,9 +297,11 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         "POST": ApiPublishStatus.PUBLIC,
         "PUT": ApiPublishStatus.PUBLIC,
     }
+    idempotent_methods = frozenset()
 
     @extend_schema(
-        operation_id="Retrieve a Project's Symbol Sources",
+        operation_id="listProjectSymbolSources",
+        summary="Retrieve a Project's Symbol Sources",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             GlobalParams.PROJECT_ID_OR_SLUG,
@@ -206,14 +317,16 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         },
         examples=ProjectExamples.GET_SYMBOL_SOURCES,
     )
-    def get(self, request: Request, project: Project) -> Response:
+    def get(
+        self, request: Request, project: Project
+    ) -> Response[list[_SymbolSource]] | Response[_SymbolSourceErrorResponse]:
         """
         List custom symbol sources configured for a project.
         """
         id = request.GET.get("id")
         custom_symbol_sources_json = project.get_option("sentry:symbol_sources") or []
         sources = parse_sources(custom_symbol_sources_json, filter_appconnect=False)
-        redacted = redact_source_secrets(sources)
+        redacted: list[_SymbolSource] = redact_source_secrets(sources)
 
         if id:
             for source in redacted:
@@ -224,7 +337,8 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         return Response(redacted)
 
     @extend_schema(
-        operation_id="Delete a Symbol Source from a Project",
+        operation_id="deleteProjectSymbolSource",
+        summary="Delete a Symbol Source from a Project",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             GlobalParams.PROJECT_ID_OR_SLUG,
@@ -237,7 +351,9 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         },
         examples=ProjectExamples.DELETE_SYMBOL_SOURCE,
     )
-    def delete(self, request: Request, project: Project) -> Response:
+    def delete(
+        self, request: Request, project: Project
+    ) -> Response[None] | Response[_SymbolSourceErrorResponse]:
         """
         Delete a custom symbol source from a project.
         """
@@ -258,7 +374,8 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         return Response(data={"error": "Missing source id"}, status=404)
 
     @extend_schema(
-        operation_id="Add a Symbol Source to a Project",
+        operation_id="addProjectSymbolSource",
+        summary="Add a Symbol Source to a Project",
         parameters=[GlobalParams.ORG_ID_OR_SLUG, GlobalParams.PROJECT_ID_OR_SLUG],
         request=SourceSerializer,
         responses={
@@ -268,7 +385,7 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         },
         examples=ProjectExamples.ADD_SYMBOL_SOURCE,
     )
-    def post(self, request: Request, project: Project) -> Response:
+    def post(self, request: Request, project: Project) -> Response[_SymbolSource] | Response[None]:
         """
         Add a custom symbol source to a project.
         """
@@ -276,6 +393,9 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         sources = parse_sources(custom_symbol_sources_json, filter_appconnect=False)
 
         source = request.data
+
+        if not _can_use_source_type(project, source):
+            return Response(status=400)
 
         if "id" in source:
             id = source["id"]
@@ -293,11 +413,12 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         serialized = orjson.dumps(sources).decode()
         project.update_option("sentry:symbol_sources", serialized)
 
-        redacted = redact_source_secrets([source])
-        return Response(data=redacted[0], status=201)
+        redacted_single: list[_SymbolSource] = redact_source_secrets([source])
+        return Response(data=redacted_single[0], status=201)
 
     @extend_schema(
-        operation_id="Update a Project's Symbol Source",
+        operation_id="updateProjectSymbolSource",
+        summary="Update a Project's Symbol Source",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             GlobalParams.PROJECT_ID_OR_SLUG,
@@ -312,12 +433,17 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         },
         examples=ProjectExamples.UPDATE_SYMBOL_SOURCE,
     )
-    def put(self, request: Request, project: Project) -> Response:
+    def put(
+        self, request: Request, project: Project
+    ) -> Response[_SymbolSource] | Response[None] | Response[_SymbolSourceErrorResponse]:
         """
         Update a custom symbol source in a project.
         """
         id = request.GET.get("id")
         source = request.data
+
+        if not _can_use_source_type(project, source):
+            return Response(status=400)
 
         custom_symbol_sources_json = project.get_option("sentry:symbol_sources") or []
         sources = parse_sources(custom_symbol_sources_json, filter_appconnect=False)
@@ -328,23 +454,20 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         if "id" not in source:
             source["id"] = str(uuid4())
 
+        index = next((i for i, src in enumerate(sources) if src["id"] == id), None)
+        if index is None:
+            return Response(data={"error": f"Unknown source id: {id}"}, status=404)
+
         try:
-            sources_by_id = {src["id"]: src for src in sources}
-            backfill_source(source, sources_by_id)
-        except InvalidSourcesError:
-            return Response(status=400)
+            # Secrets are always restored from the source being replaced (`?id=`), never from the
+            # source named by the body's `id`, which may refer to a different source.
+            backfill_source(source, sources[index])
+        except InvalidSourcesError as e:
+            return Response(data={"error": str(e)}, status=400)
         except KeyError:
             return Response(status=400)
 
-        found = False
-        for i in range(len(sources)):
-            if sources[i]["id"] == id:
-                found = True
-                sources[i] = source
-                break
-
-        if not found:
-            return Response(data={"error": f"Unknown source id: {id}"}, status=404)
+        sources[index] = source
 
         try:
             validate_sources(sources)
@@ -354,5 +477,5 @@ class ProjectSymbolSourcesEndpoint(ProjectEndpoint):
         serialized = orjson.dumps(sources).decode()
         project.update_option("sentry:symbol_sources", serialized)
 
-        redacted = redact_source_secrets([source])
-        return Response(data=redacted[0], status=200)
+        redacted_put: list[_SymbolSource] = redact_source_secrets([source])
+        return Response(data=redacted_put[0], status=200)

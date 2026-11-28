@@ -1,31 +1,36 @@
 from __future__ import annotations
 
-from sentry.eventstore.models import GroupEvent
+from collections.abc import Generator, Sequence
+from typing import Any
+
 from sentry.integrations.messaging.metrics import (
     MessagingInteractionEvent,
     MessagingInteractionType,
 )
-from sentry.integrations.msteams.actions.form import MsTeamsNotifyServiceForm
 from sentry.integrations.msteams.card_builder.issues import MSTeamsIssueMessageBuilder
 from sentry.integrations.msteams.client import MsTeamsClient
 from sentry.integrations.msteams.metrics import record_lifecycle_termination_level
 from sentry.integrations.msteams.spec import MsTeamsMessagingSpec
-from sentry.integrations.msteams.utils import get_channel_id
 from sentry.integrations.services.integration import RpcIntegration
+from sentry.integrations.types import IntegrationProviderSlug
+from sentry.notifications.platform.shadow.capture import record_legacy_render
+from sentry.notifications.platform.types import NotificationProviderKey
+from sentry.notifications.types import RuleFuture
 from sentry.rules.actions import IntegrationEventAction
-from sentry.shared_integrations.exceptions import ApiError
+from sentry.rules.base import CallbackFuture
+from sentry.services.eventstore.models import GroupEvent
+from sentry.shared_integrations.exceptions import ApiError, IntegrationError
 from sentry.utils import metrics
 
 
 class MsTeamsNotifyServiceAction(IntegrationEventAction):
     id = "sentry.integrations.msteams.notify_action.MsTeamsNotifyServiceAction"
-    form_cls = MsTeamsNotifyServiceForm
     label = "Send a notification to the {team} Team to {channel}"
     prompt = "Send a Microsoft Teams notification"
-    provider = "msteams"
+    provider = IntegrationProviderSlug.MSTEAMS.value
     integration_key = "team"
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.form_fields = {
             "team": {
@@ -42,18 +47,22 @@ class MsTeamsNotifyServiceAction(IntegrationEventAction):
             a for a in super().get_integrations() if a.metadata.get("installation_type") != "tenant"
         ]
 
-    def after(self, event: GroupEvent, notification_uuid: str | None = None):
+    def after(
+        self, event: GroupEvent, notification_uuid: str | None = None
+    ) -> Generator[CallbackFuture]:
         channel = self.get_option("channel_id")
 
         integration = self.get_integration()
         if not integration:
             return
 
-        def send_notification(event, futures):
-            rules = [f.rule for f in futures]
+        def send_notification(event: GroupEvent, futures: Sequence[RuleFuture]) -> None:
+            contexts = [future.context for future in futures]
+            rules = [context.origin for context in contexts]
             card = MSTeamsIssueMessageBuilder(
                 event.group, event, rules, integration
             ).build_group_card(notification_uuid=notification_uuid)
+            record_legacy_render(NotificationProviderKey.MSTEAMS, card)
 
             client = MsTeamsClient(integration)
             with MessagingInteractionEvent(
@@ -63,25 +72,24 @@ class MsTeamsNotifyServiceAction(IntegrationEventAction):
                 lifecycle.add_extras({"integration_id": integration.id, "channel": channel})
                 try:
                     client.send_card(channel, card)
-                except ApiError as e:
+                except (ApiError, IntegrationError) as e:
                     record_lifecycle_termination_level(lifecycle, e)
-            rule = rules[0] if rules else None
-            self.record_notification_sent(event, channel, rule, notification_uuid)
+            context = contexts[0] if contexts else None
+            self.record_notification_sent(event, channel, context, notification_uuid)
 
         key = f"msteams:{integration.id}:{channel}"
 
-        metrics.incr("notifications.sent", instance="msteams.notification", skip_internal=False)
+        metrics.incr(
+            "notifications.sent",
+            instance="msteams.notification",
+            tags={
+                "issue_type": event.group.issue_type.slug,
+            },
+            skip_internal=False,
+        )
         yield self.future(send_notification, key=key)
 
-    def render_label(self):
+    def render_label(self) -> str:
         return self.label.format(
             team=self.get_integration_name(), channel=self.get_option("channel")
         )
-
-    def get_form_instance(self):
-        return self.form_cls(
-            self.data, integrations=self.get_integrations(), channel_transformer=self.get_channel_id
-        )
-
-    def get_channel_id(self, integration_id, name):
-        return get_channel_id(self.project.organization, integration_id, name)

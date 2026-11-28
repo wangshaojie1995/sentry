@@ -1,23 +1,48 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+import contextlib
+from collections.abc import Collection, Generator, Mapping, Sequence
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, cast
 
-from sentry.hybridcloud.outbox.signals import process_control_outbox, process_region_outbox
+from sentry.hybridcloud.outbox.signals import process_cell_outbox, process_control_outbox
+from sentry.silo.base import SiloMode
+from sentry.utils import metrics
+from sentry.utils.metrics import MutableTags
 
 if TYPE_CHECKING:
     from sentry.db.models import BaseModel
-    from sentry.hybridcloud.models.outbox import ControlOutboxBase, RegionOutboxBase
-    from sentry.hybridcloud.outbox.base import HasControlReplicationHandlers, ReplicatedRegionModel
+    from sentry.hybridcloud.models.outbox import CellOutboxBase, ControlOutboxBase
+    from sentry.hybridcloud.outbox.base import HasControlReplicationHandlers, ReplicatedCellModel
 
 _outbox_categories_for_scope: dict[int, set[OutboxCategory]] = {}
 _used_categories: set[OutboxCategory] = set()
 
 
+@contextlib.contextmanager
+def _record_replication(category: OutboxCategory, direction: str) -> Generator[MutableTags]:
+    """
+    Time a replication receiver and count its outcome. The yielded tags are
+    the ones emitted, so the receiver can add ``action`` once it knows whether
+    it is replicating or deleting.
+    """
+    base_tags = {
+        "silo": SiloMode.get_current_mode().value.lower(),
+        "category": category.name,
+        "direction": direction,
+    }
+    # metrics.timer yields a copy of the tags and sets result=success|failure on
+    # exit; the counter reuses that dict so both carry the receiver's action.
+    try:
+        with metrics.timer("hybridcloud.replication.handler.duration", tags=base_tags) as tags:
+            yield tags
+    finally:
+        metrics.incr("hybridcloud.replication.processed", tags=tags)
+
+
 class OutboxCategory(IntEnum):
     USER_UPDATE = 0
-    WEBHOOK_PROXY = 1
+    WEBHOOK_PROXY = 1  # no longer in use
     ORGANIZATION_UPDATE = 2
     ORGANIZATION_MEMBER_UPDATE = 3
     UNUSED_TWO = 4
@@ -36,15 +61,14 @@ class OutboxCategory(IntEnum):
     PROVISION_ORGANIZATION = 17
     POST_ORGANIZATION_PROVISION = 18
     UNUSED_ONE = 19
-    # No longer in use.
-    DISABLE_AUTH_PROVIDER = 20
+    DISABLE_AUTH_PROVIDER = 20  # no longer in use
     RESET_IDP_FLAGS = 21
     MARK_INVALID_SSO = 22
     SUBSCRIPTION_UPDATE = 23
 
     AUTH_PROVIDER_UPDATE = 24
     AUTH_IDENTITY_UPDATE = 25
-    ORGANIZATION_MEMBER_TEAM_UPDATE = 26
+    UNUSED_EIGHT = 26  # was ORGANIZATION_MEMBER_TEAM_UPDATE, no longer in use
     ORGANIZATION_SLUG_RESERVATION_UPDATE = 27
     API_KEY_UPDATE = 28
     PARTNER_ACCOUNT_UPDATE = 29
@@ -53,16 +77,39 @@ class OutboxCategory(IntEnum):
     API_TOKEN_UPDATE = 32
     ORG_AUTH_TOKEN_UPDATE = 33
     ISSUE_COMMENT_UPDATE = 34
-    EXTERNAL_ACTOR_UPDATE = 35
+    UNUSED_SEVEN = 35  # was EXTERNAL_ACTOR_UPDATE, no longer in use
 
-    RELOCATION_EXPORT_REQUEST = 36
-    RELOCATION_EXPORT_REPLY = 37
+    UNUSED_FIVE = 36
+    UNUSED_SIX = 37
+
+    SEND_VERCEL_INVOICE = 38
+    FTC_CONSENT = 39
+
+    SERVICE_HOOK_UPDATE = 40
+    SENTRY_APP_DELETE = 41
+    SENTRY_APP_INSTALLATION_DELETE = 42
+    IDENTITY_UPDATE = 43
+    SENTRY_APP_NORMALIZE_ACTIONS = 44
+    PROJECT_KEY_UPDATE = 45
+    SCM_INTEGRATION_CONFIG_BACKFILL = 46
+    ORGANIZATION_AVATAR_UPDATE = 47
+    SEER_RUN_CREATE = 48
+    GROUP_ACTION_LOG_EVENT = 49
+    SERVICE_ACCOUNT_UPDATE = 50
+    ORGANIZATION_PROVISION_ANALYTICS = 51
+    SERVICE_ACCOUNT_CREATE = 52
+    SERVICE_ACCOUNT_TOKEN_UPDATE = 53
+    SERVICE_ACCOUNT_GRANT_UPDATE = 54
 
     @classmethod
     def as_choices(cls) -> Sequence[tuple[int, int]]:
         return [(i.value, i.value) for i in cls]
 
-    def connect_region_model_updates(self, model: type[ReplicatedRegionModel]) -> None:
+    def is_non_coalescing(self) -> bool:
+        """True if messages in this category must not be coalesced."""
+        return self in {OutboxCategory.GROUP_ACTION_LOG_EVENT}
+
+    def connect_cell_model_updates(self, model: type[ReplicatedCellModel]) -> None:
         def receiver(
             object_identifier: int,
             payload: Mapping[str, Any] | None,
@@ -72,43 +119,51 @@ class OutboxCategory(IntEnum):
         ) -> None:
             from sentry.receivers.outbox import maybe_process_tombstone
 
-            maybe_instance: ReplicatedRegionModel | None = maybe_process_tombstone(
-                cast(Any, model), object_identifier, region_name=None
-            )
-            if maybe_instance is None:
-                model.handle_async_deletion(
-                    identifier=object_identifier, shard_identifier=shard_identifier, payload=payload
+            with _record_replication(self, "cell_to_control") as tags:
+                maybe_instance: ReplicatedCellModel | None = maybe_process_tombstone(
+                    cast(Any, model), object_identifier, cell_name=None
                 )
-            else:
-                maybe_instance.handle_async_replication(shard_identifier=shard_identifier)
+                if maybe_instance is None:
+                    tags["action"] = "delete"
+                    model.handle_async_deletion(
+                        identifier=object_identifier,
+                        shard_identifier=shard_identifier,
+                        payload=payload,
+                    )
+                else:
+                    tags["action"] = "replicate"
+                    maybe_instance.handle_async_replication(shard_identifier=shard_identifier)
 
-        process_region_outbox.connect(receiver, weak=False, sender=self)
+        process_cell_outbox.connect(receiver, weak=False, sender=self)
 
     def connect_control_model_updates(self, model: type[HasControlReplicationHandlers]) -> None:
         def receiver(
             object_identifier: int,
             payload: Mapping[str, Any] | None,
             shard_identifier: int,
-            region_name: str,
+            cell_name: str,
             *args: Any,
             **kwds: Any,
         ) -> None:
             from sentry.receivers.outbox import maybe_process_tombstone
 
-            maybe_instance: HasControlReplicationHandlers | None = maybe_process_tombstone(
-                cast(Any, model), object_identifier, region_name=region_name
-            )
-            if maybe_instance is None:
-                model.handle_async_deletion(
-                    identifier=object_identifier,
-                    region_name=region_name,
-                    shard_identifier=shard_identifier,
-                    payload=payload,
+            with _record_replication(self, "control_to_cell") as tags:
+                maybe_instance: HasControlReplicationHandlers | None = maybe_process_tombstone(
+                    cast(Any, model), object_identifier, cell_name=cell_name
                 )
-            else:
-                maybe_instance.handle_async_replication(
-                    shard_identifier=shard_identifier, region_name=region_name
-                )
+                if maybe_instance is None:
+                    tags["action"] = "delete"
+                    model.handle_async_deletion(
+                        identifier=object_identifier,
+                        cell_name=cell_name,
+                        shard_identifier=shard_identifier,
+                        payload=payload,
+                    )
+                else:
+                    tags["action"] = "replicate"
+                    maybe_instance.handle_async_replication(
+                        shard_identifier=shard_identifier, cell_name=cell_name
+                    )
 
         process_control_outbox.connect(receiver, weak=False, sender=self)
 
@@ -121,15 +176,15 @@ class OutboxCategory(IntEnum):
             raise KeyError
         return OutboxScope(scope_int)
 
-    def as_region_outbox(
+    def as_cell_outbox(
         self,
         model: Any | None = None,
         payload: dict[str, Any] | None = None,
         shard_identifier: int | None = None,
         object_identifier: int | None = None,
-        outbox: type[RegionOutboxBase] | None = None,
-    ) -> RegionOutboxBase:
-        from sentry.hybridcloud.models.outbox import RegionOutbox
+        outbox: type[CellOutboxBase] | None = None,
+    ) -> CellOutboxBase:
+        from sentry.hybridcloud.models.outbox import CellOutbox
 
         scope = self.get_scope()
 
@@ -137,7 +192,7 @@ class OutboxCategory(IntEnum):
             scope, model, object_identifier=object_identifier, shard_identifier=shard_identifier
         )
 
-        Outbox = outbox or RegionOutbox
+        Outbox = outbox or CellOutbox
 
         return Outbox(
             shard_scope=scope,
@@ -149,7 +204,7 @@ class OutboxCategory(IntEnum):
 
     def as_control_outboxes(
         self,
-        region_names: Collection[str],
+        cell_names: Collection[str],
         model: Any | None = None,
         payload: dict[str, Any] | None = None,
         shard_identifier: int | None = None,
@@ -172,10 +227,10 @@ class OutboxCategory(IntEnum):
                 shard_identifier=shard_identifier,
                 category=self,
                 object_identifier=object_identifier,
-                region_name=region_name,
+                cell_name=cell_name,
                 payload=payload,
             )
-            for region_name in region_names
+            for cell_name in cell_names
         ]
 
     def infer_identifiers(
@@ -188,12 +243,14 @@ class OutboxCategory(IntEnum):
     ) -> tuple[int, int]:
         from sentry.integrations.models.integration import Integration
         from sentry.models.apiapplication import ApiApplication
+        from sentry.models.apitoken import ApiToken
         from sentry.models.organization import Organization
+        from sentry.seer.models.run import SeerRun
         from sentry.users.models.user import User
 
-        assert (model is not None) ^ (
-            object_identifier is not None
-        ), "Either model or object_identifier must be specified"
+        assert (model is not None) ^ (object_identifier is not None), (
+            "Either model or object_identifier must be specified"
+        )
 
         if model is not None and hasattr(model, "id"):
             object_identifier = model.id
@@ -221,10 +278,18 @@ class OutboxCategory(IntEnum):
                     shard_identifier = model.id
                 elif hasattr(model, "integration_id"):
                     shard_identifier = model.integration_id
+            if scope == OutboxScope.API_TOKEN_SCOPE:
+                if isinstance(model, ApiToken):
+                    shard_identifier = model.id
+                elif hasattr(model, "api_token_id"):
+                    shard_identifier = model.api_token_id
+            if scope == OutboxScope.SEER_SCOPE:
+                if isinstance(model, SeerRun):
+                    shard_identifier = model.id
 
-        assert (
-            model is not None
-        ) or shard_identifier is not None, "Either model or shard_identifier must be specified"
+        assert (model is not None) or shard_identifier is not None, (
+            "Either model or shard_identifier must be specified"
+        )
 
         assert object_identifier is not None
         assert shard_identifier is not None
@@ -252,30 +317,39 @@ class OutboxScope(IntEnum):
             OutboxCategory.SEND_SIGNAL,
             OutboxCategory.ORGAUTHTOKEN_UPDATE_USED,
             OutboxCategory.POST_ORGANIZATION_PROVISION,
+            OutboxCategory.ORGANIZATION_PROVISION_ANALYTICS,
             OutboxCategory.DISABLE_AUTH_PROVIDER,
             OutboxCategory.ORGANIZATION_MAPPING_CUSTOMER_ID_UPDATE,
             OutboxCategory.TEAM_UPDATE,
             OutboxCategory.AUTH_PROVIDER_UPDATE,
-            OutboxCategory.ORGANIZATION_MEMBER_TEAM_UPDATE,
+            OutboxCategory.UNUSED_EIGHT,
             OutboxCategory.API_KEY_UPDATE,
             OutboxCategory.ORGANIZATION_SLUG_RESERVATION_UPDATE,
             OutboxCategory.ORG_AUTH_TOKEN_UPDATE,
+            OutboxCategory.SERVICE_ACCOUNT_UPDATE,
+            OutboxCategory.SERVICE_ACCOUNT_TOKEN_UPDATE,
             OutboxCategory.PARTNER_ACCOUNT_UPDATE,
             OutboxCategory.UNUSED_FOUR,
             OutboxCategory.ISSUE_COMMENT_UPDATE,
+            OutboxCategory.SEND_VERCEL_INVOICE,
+            OutboxCategory.FTC_CONSENT,
+            OutboxCategory.PROJECT_KEY_UPDATE,
+            OutboxCategory.SCM_INTEGRATION_CONFIG_BACKFILL,
+            OutboxCategory.ORGANIZATION_AVATAR_UPDATE,
         },
     )
     USER_SCOPE = scope_categories(
         1,
         {
             OutboxCategory.USER_UPDATE,
-            OutboxCategory.API_TOKEN_UPDATE,
             OutboxCategory.UNUSED_ONE,
             OutboxCategory.UNUSED_TWO,
             OutboxCategory.UNUSUED_THREE,
             OutboxCategory.AUTH_IDENTITY_UPDATE,
+            OutboxCategory.IDENTITY_UPDATE,
         },
     )
+    # Webhook scope is no longer in use
     WEBHOOK_SCOPE = scope_categories(2, {OutboxCategory.WEBHOOK_PROXY})
     AUDIT_LOG_SCOPE = scope_categories(3, {OutboxCategory.AUDIT_LOG_EVENT})
     USER_IP_SCOPE = scope_categories(
@@ -286,7 +360,7 @@ class OutboxScope(IntEnum):
     )
     INTEGRATION_SCOPE = scope_categories(
         5,
-        {OutboxCategory.INTEGRATION_UPDATE, OutboxCategory.EXTERNAL_ACTOR_UPDATE},
+        {OutboxCategory.INTEGRATION_UPDATE, OutboxCategory.UNUSED_SEVEN},
     )
     APP_SCOPE = scope_categories(
         6,
@@ -294,13 +368,13 @@ class OutboxScope(IntEnum):
             OutboxCategory.API_APPLICATION_UPDATE,
             OutboxCategory.SENTRY_APP_INSTALLATION_UPDATE,
             OutboxCategory.SENTRY_APP_UPDATE,
+            OutboxCategory.SERVICE_HOOK_UPDATE,
+            OutboxCategory.SENTRY_APP_DELETE,
+            OutboxCategory.SENTRY_APP_INSTALLATION_DELETE,
         },
     )
-    # Deprecate?
-    TEAM_SCOPE = scope_categories(
-        7,
-        set(),
-    )
+    # No longer in use
+    TEAM_SCOPE = scope_categories(7, set())
     PROVISION_SCOPE = scope_categories(
         8,
         {
@@ -308,8 +382,15 @@ class OutboxScope(IntEnum):
         },
     )
     SUBSCRIPTION_SCOPE = scope_categories(9, {OutboxCategory.SUBSCRIPTION_UPDATE})
-    RELOCATION_SCOPE = scope_categories(
-        10, {OutboxCategory.RELOCATION_EXPORT_REQUEST, OutboxCategory.RELOCATION_EXPORT_REPLY}
+    # relocation scope is no longer in use.
+    RELOCATION_SCOPE = scope_categories(10, {OutboxCategory.UNUSED_FIVE, OutboxCategory.UNUSED_SIX})
+    API_TOKEN_SCOPE = scope_categories(11, {OutboxCategory.API_TOKEN_UPDATE})
+    ACTION_SCOPE = scope_categories(12, {OutboxCategory.SENTRY_APP_NORMALIZE_ACTIONS})
+    SEER_SCOPE = scope_categories(13, {OutboxCategory.SEER_RUN_CREATE})
+    GROUP_SCOPE = scope_categories(14, {OutboxCategory.GROUP_ACTION_LOG_EVENT})
+    SERVICE_ACCOUNT_SCOPE = scope_categories(
+        15,
+        {OutboxCategory.SERVICE_ACCOUNT_CREATE, OutboxCategory.SERVICE_ACCOUNT_GRANT_UPDATE},
     )
 
     def __str__(self) -> str:
@@ -331,14 +412,22 @@ class OutboxScope(IntEnum):
             return "user_id"
         if scope == OutboxScope.APP_SCOPE:
             return "app_id"
+        if scope == OutboxScope.API_TOKEN_SCOPE:
+            return "api_token_id"
+        if scope == OutboxScope.SEER_SCOPE:
+            return "seer_run_id"
+        if scope == OutboxScope.GROUP_SCOPE:
+            return "group_id"
+        if scope == OutboxScope.SERVICE_ACCOUNT_SCOPE:
+            return "organization_id"
 
         return "shard_identifier"
 
 
 _missing_categories = set(OutboxCategory) - _used_categories
-assert (
-    not _missing_categories
-), f"OutboxCategories {_missing_categories} not registered to an OutboxScope"
+assert not _missing_categories, (
+    f"OutboxCategories {_missing_categories} not registered to an OutboxScope"
+)
 
 
 class WebhookProviderIdentifier(IntEnum):
@@ -357,3 +446,4 @@ class WebhookProviderIdentifier(IntEnum):
     DISCORD = 12
     VERCEL = 13
     GOOGLE = 14
+    CURSOR_ORIGIN = 15

@@ -2,30 +2,117 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 from sentry.integrations.services.integration import RpcOrganizationIntegration
-from sentry.shared_integrations.exceptions import ApiError, IntegrationError
+from sentry.integrations.source_code_management.repository import RepositoryInfo
+from sentry.issues.auto_source_code_config.utils.platform import get_supported_extensions
+from sentry.shared_integrations.exceptions import ApiConflictError, ApiError, IntegrationError
+from sentry.utils import metrics
 from sentry.utils.cache import cache
 
 logger = logging.getLogger(__name__)
 
-
-# We only care about extensions of files which would show up in stacktraces after symbolication
-SUPPORTED_EXTENSIONS = ["js", "jsx", "tsx", "ts", "mjs", "py", "rb", "rake", "php", "go", "cs"]
+METRICS_KEY_PREFIX = "integrations.source_code_management"
 EXCLUDED_EXTENSIONS = ["spec.jsx"]
 EXCLUDED_PATHS = ["tests/"]
+
+
+# ---------------------------------------------------------------------------
+# Noise-scoping ignore-list for recursive tree traversal
+#
+# Used by any provider that walks a repository tree.
+#
+# Based on GitHub Linguist's vendor.yml (https://github.com/github/linguist/
+# blob/master/lib/linguist/vendor.yml) — the list GitHub uses to exclude
+# third-party/generated paths from repository language statistics. Sentry has
+# no canonical equivalent; the closest is the JS stacktrace folder regex in
+# sentry/src/sentry/lang/javascript/utils.py.
+#
+# Matching is done on individual path segments (split on "/"), not substring,
+# so a file named "build.gradle" is never confused with a "build/" directory.
+#
+# Deliberately NOT ignored:
+#   packages/   — JS monorepo workspaces (the thing we want to detect)
+#   test/       — often contain real framework signals
+#   tests/      — same
+#   examples/   — borderline; revisit if Mode A shows false positives
+# ---------------------------------------------------------------------------
+
+IGNORED_TREE_SEGMENTS = frozenset(
+    {
+        # JS / front-end dependency directories
+        "node_modules",
+        "bower_components",
+        "jspm_packages",
+        "web_modules",
+        # General vendored dependencies
+        "vendor",
+        "vendors",
+        "third_party",
+        "third-party",
+        "3rdparty",
+        "extern",
+        "external",
+        # iOS / macOS dependency managers
+        "Pods",
+        "Carthage",
+        # Dart / Flutter tooling
+        ".dart_tool",
+        ".pub-cache",
+        # Python virtual environments committed to repo
+        "site-packages",
+        ".venv",
+        "venv",
+        "virtualenv",
+        # Build / compiled output
+        "dist",
+        "build",
+        "out",
+        "target",
+        "bin",
+        "obj",
+        # Framework-specific build caches
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".angular",
+        ".output",
+        "__pycache__",
+        "coverage",
+        # VCS internals
+        ".git",
+        ".svn",
+        ".hg",
+        # Tooling / IDE / cache
+        ".gradle",
+        ".idea",
+        ".vscode",
+        ".cache",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        "tmp",
+        "temp",
+    }
+)
+
+
+def segments_are_ignored(segments: list[str]) -> bool:
+    """Return True if any path segment is in the ignore-list."""
+    return any(segment in IGNORED_TREE_SEGMENTS for segment in segments)
 
 
 class RepoAndBranch(NamedTuple):
     name: str
     branch: str
+    external_id: str
 
 
 class RepoTree(NamedTuple):
     repo: RepoAndBranch
-    files: list[str]
+    files: Sequence[str]
 
 
 # Tasks which hit the API multiple connection errors should give up.
@@ -51,7 +138,10 @@ class RepoTreesIntegration(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def get_repositories(self, query: str | None = None) -> list[dict[str, Any]]:
+    def get_repositories(
+        self,
+        query: str | None = None,
+    ) -> list[RepositoryInfo]:
         raise NotImplementedError
 
     @property
@@ -64,11 +154,13 @@ class RepoTreesIntegration(ABC):
 
     def get_trees_for_org(self) -> dict[str, RepoTree]:
         trees = {}
-        repositories = self._populate_repositories()
+        with metrics.timer(f"{METRICS_KEY_PREFIX}.populate_repositories.duration"):
+            repositories = self._populate_repositories()
         if not repositories:
             logger.warning("Fetching repositories returned an empty list.")
         else:
-            trees = self._populate_trees(repositories)
+            with metrics.timer(f"{METRICS_KEY_PREFIX}.populate_trees.duration"):
+                trees = self._populate_trees(repositories)
 
         return trees
 
@@ -81,16 +173,24 @@ class RepoTreesIntegration(ABC):
         )
         repositories: list[dict[str, str]] = cache.get(cache_key, [])
 
+        use_cache = True
         if not repositories:
+            use_cache = False
             repositories = [
                 # Do not use RepoAndBranch so it stores in the cache as a simple dict
                 {
-                    "full_name": repo_info["identifier"],
-                    "default_branch": repo_info["default_branch"],
+                    "full_name": str(repo_info["identifier"]),
+                    "default_branch": repo_info.get("default_branch") or "",
+                    "external_id": repo_info["external_id"],
                 }
                 for repo_info in self.get_repositories()
                 if not repo_info.get("archived")
             ]
+
+        metrics.incr(
+            f"{METRICS_KEY_PREFIX}.populate_repositories",
+            tags={"cached": use_cache, "integration": self.integration_name},
+        )
 
         if repositories:
             cache.set(cache_key, repositories, self.CACHE_SECONDS)
@@ -109,10 +209,17 @@ class RepoTreesIntegration(ABC):
         remaining_requests = MINIMUM_REQUESTS_REMAINING
         try:
             remaining_requests = self.get_client().get_remaining_api_requests()
-        except ApiError:
+        except Exception:
             use_cache = True
             # Report so we can investigate
-            logger.warning("Loading trees from cache. Execution will continue. Check logs.")
+            logger.warning(
+                "Loading trees from cache. Execution will continue. Check logs.", exc_info=True
+            )
+
+        metrics.incr(
+            f"{METRICS_KEY_PREFIX}.populate_trees",
+            tags={"cached": use_cache, "integration": self.integration_name},
+        )
 
         for index, repo_info in enumerate(repositories):
             repo_full_name = repo_info["full_name"]
@@ -128,7 +235,13 @@ class RepoTreesIntegration(ABC):
                 # The API rate limit is reset every hour
                 # Spread the expiration of the cache of each repo across the day
                 trees[repo_full_name] = self._populate_tree(
-                    RepoAndBranch(repo_full_name, repo_info["default_branch"]),
+                    # Use .get() for external_id since cached entries from before this field
+                    # was added won't have it. The cache TTL will naturally cycle them out.
+                    RepoAndBranch(
+                        repo_full_name,
+                        repo_info["default_branch"],
+                        repo_info.get("external_id", ""),
+                    ),
                     use_cache,
                     3600 * (index % 24),
                 )
@@ -137,7 +250,7 @@ class RepoTreesIntegration(ABC):
                     connection_error_count += 1
             except Exception:
                 # Report for investigation but do not stop processing
-                logger.exception(
+                logger.warning(
                     "Failed to populate_tree. Investigate. Contining execution.", extra=extra
                 )
 
@@ -169,33 +282,86 @@ class RepoTreesIntegration(ABC):
         only_source_code_files: bool = True,
         only_use_cache: bool = False,
     ) -> list[str]:
-        """It return all files for a repo or just source code files.
+        """It returns all files for a repo or just source code files.
 
         repo_full_name: e.g. getsentry/sentry
         tree_sha: A branch or a commit sha
+        shifted_seconds: Staggers cache expiration times across repositories
+            so cache misses and API refreshes are spread out over time.
         only_source_code_files: Include all files or just the source code files
         only_use_cache: Do not hit the network but use the value from the cache
             if any. This is useful if the remaining API requests are low
         """
         key = f"{self.integration_name}:repo:{repo_full_name}:{'source-code' if only_source_code_files else 'all'}"
+        cache_hit = cache.has_key(key)
+        use_api = not cache_hit and not only_use_cache
         repo_files: list[str] = cache.get(key, [])
-        if not repo_files and not only_use_cache:
-            tree = self.get_client().get_tree(repo_full_name, tree_sha)
+        if use_api:
+            tree = None
+            # Cache miss – fetch from API
+            try:
+                tree = self.get_client().get_tree(repo_full_name, tree_sha)
+            except ApiConflictError:
+                # Empty repos return 409 — cache the empty result so we don't
+                # keep burning API calls on repos we know have no files.
+                logger.info(
+                    "Caching empty files result for repo",
+                    extra={"repo": repo_full_name},
+                )
+            except ApiError as error:
+                if _is_not_found_error(error):
+                    # Keep visibility when transient 404s happen while still
+                    # caching an empty result to avoid repeated API calls.
+                    logger.warning(
+                        "Caching empty files result for missing repo or ref",
+                        extra={"repo": repo_full_name, "error_code": error.code},
+                    )
+                else:
+                    raise
             if tree:
                 # Keep files; discard directories
-                repo_files = [x["path"] for x in tree if x["type"] == "blob"]
+                repo_files = [node["path"] for node in tree if node["type"] == "blob"]
                 if only_source_code_files:
                     repo_files = filter_source_code_files(files=repo_files)
                 # The backend's caching will skip silently if the object size greater than 5MB
+                # (due to Memcached's max value size limit).
                 # The trees API does not return structures larger than 7MB
                 # As an example, all file paths in Sentry is about 1.3MB
                 # Larger customers may have larger repositories, however,
-                # the cost of not having cached the files cached for those
+                # the cost of not having the files cached
                 # repositories is a single API network request, thus,
                 # being acceptable to sometimes not having everything cached
                 cache.set(key, repo_files, self.CACHE_SECONDS + shifted_seconds)
+            else:
+                cache.set(key, [], self.CACHE_SECONDS + shifted_seconds)
+
+            metrics.incr(
+                f"{METRICS_KEY_PREFIX}.get_tree",
+                tags={"fetched": tree is not None, "integration": self.integration_name},
+            )
+
+        metrics.incr(
+            f"{METRICS_KEY_PREFIX}.get_repo_files",
+            tags={
+                "cached": not use_api,
+                "only_source_code_files": only_source_code_files,
+                "integration": self.integration_name,
+            },
+        )
 
         return repo_files
+
+    def get_repo_files_from_cache(self, repo_full_name: str) -> list[str] | None:
+        """Return source-code files from the warm cache, or None on a miss.
+
+        Does not touch the network. Callers can skip expensive branch lookups
+        on a hit and fall back to the full get_cached_repo_files on a miss.
+        """
+        key = f"{self.integration_name}:repo:{repo_full_name}:source-code"
+        if cache.has_key(key):
+            files = cache.get(key, [])
+            return files
+        return None
 
 
 # These are methods that the client for the integration must implement
@@ -205,7 +371,8 @@ class RepoTreesClient(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def get_tree(self, repo_full_name: str, tree_sha: str) -> list[dict[str, Any]]:
+    def get_tree(self, repo_full_name: str, tree_sha: str) -> Sequence[Mapping[str, Any]]:
+        """Entries under the tree. Abstract so an implementation can return its own type."""
         raise NotImplementedError
 
     @abstractmethod
@@ -224,11 +391,10 @@ def filter_source_code_files(files: list[str]) -> list[str]:
     # represent a directory in the path
     for file_path in files:
         try:
-            extension = get_extension(file_path)
-            if extension in SUPPORTED_EXTENSIONS and should_include(file_path):
+            if should_include(file_path):
                 supported_files.append(file_path)
         except Exception:
-            logger.exception("We've failed to store the file path.")
+            logger.warning("We've failed to store the file path.")
 
     return supported_files
 
@@ -244,9 +410,21 @@ def get_extension(file_path: str) -> str:
 
 
 def should_include(file_path: str) -> bool:
-    include = True
+    extension = get_extension(file_path)
+    if extension not in get_supported_extensions():
+        return False
     if any(file_path.endswith(ext) for ext in EXCLUDED_EXTENSIONS):
-        include = False
+        return False
     if any(file_path.startswith(path) for path in EXCLUDED_PATHS):
-        include = False
-    return include
+        return False
+    return True
+
+
+def _is_not_found_error(error: ApiError) -> bool:
+    if error.code == 404:
+        return True
+    if error.code is not None:
+        return False
+
+    error_message = error.json.get("message") if error.json else error.text
+    return error_message in ("Not Found", "Not Found.")

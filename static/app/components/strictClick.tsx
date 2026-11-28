@@ -1,8 +1,6 @@
 import {cloneElement, useCallback, useRef} from 'react';
 
-type ClickProps<T> = {
-  onClick?: React.HTMLAttributes<T>['onClick'];
-};
+type ClickProps<T> = {onClick?: React.HTMLAttributes<T>['onClick']};
 
 interface Props<T extends HTMLElement> extends ClickProps<T> {
   children: React.ReactElement;
@@ -19,7 +17,7 @@ interface Props<T extends HTMLElement> extends ClickProps<T> {
 const MAX_DELTA_X = 10;
 const MAX_DELTA_Y = 10;
 
-function StrictClick<T extends HTMLElement>({onClick, children}: Props<T>) {
+export function StrictClick<T extends HTMLElement>({onClick, children}: Props<T>) {
   const mouseDownCoordinates = useRef<[number, number] | null>(null);
 
   const handleMouseDown = useCallback((event: React.MouseEvent<T>) => {
@@ -57,10 +55,9 @@ function StrictClick<T extends HTMLElement>({onClick, children}: Props<T>) {
     return children;
   }
 
+  // oxlint-disable-next-line react/refs
   return cloneElement(children, {
     onMouseDown: handleMouseDown,
     onClick: handleMouseClick,
-  });
+  } as any);
 }
-
-export default StrictClick;

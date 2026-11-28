@@ -1,20 +1,54 @@
+from unittest.mock import MagicMock, patch
+
 from django.test import override_settings
 from django.urls import reverse
 
+import sentry
 from sentry import options
+from sentry.templatetags.sentry_helpers import security_contact
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers.options import override_options
+from sentry.web.client_config import get_client_config
 
 
 class SystemOptionsTest(APITestCase):
     url = reverse("sentry-api-0-system-options")
 
-    def test_without_superuser(self):
+    def test_admin_contact_emails_take_effect(self) -> None:
+        self.login_as(user=self.user, superuser=True)
+        self.add_user_permission(self.user, "options.admin")
+
+        with override_settings(SENTRY_OPTIONS={}):  # noqa: S011
+            response = self.client.put(
+                self.url,
+                {
+                    "system.support-email": "support@example.com",
+                    "system.security-email": "security@example.com",
+                },
+            )
+
+            assert response.status_code == 200
+            with patch("sentry.web.client_config._get_version_info"):
+                assert get_client_config()["supportEmail"] == "support@example.com"
+            assert security_contact() == "security@example.com"
+
+    def test_without_superuser(self) -> None:
         self.login_as(user=self.user, superuser=False)
         response = self.client.get(self.url)
         assert response.status_code == 403
 
-    def test_simple(self):
+    def test_setup_records_configured_version(self) -> None:
+        self.login_as(user=self.user, superuser=True)
+        options.delete("sentry:version-configured")
+        response = self.client.put(self.url, {}, format="json")
+        assert response.status_code == 200
+        assert options.get("sentry:version-configured") == sentry.get_version()
+        assert (
+            options.get_last_update_channel("sentry:version-configured")
+            == options.UpdateChannel.APPLICATION
+        )
+
+    def test_simple(self) -> None:
         self.login_as(user=self.user, superuser=True)
         response = self.client.get(self.url)
         assert response.status_code == 200
@@ -22,71 +56,98 @@ class SystemOptionsTest(APITestCase):
         assert "system.url-prefix" in response.data
         assert "system.admin-email" in response.data
 
-    def test_redacted_secret(self):
+    def test_redacted_secret(self) -> None:
         self.login_as(user=self.user, superuser=True)
         response = self.client.get(self.url)
         assert response.status_code == 200
-        assert response.data["github-login.client-secret"]["value"] == "[redacted]"
+        assert response.data["system.secret-key"]["value"] == "[redacted]"
 
-    def test_bad_query(self):
+    def test_bad_query(self) -> None:
         self.login_as(user=self.user, superuser=True)
         response = self.client.get(self.url, {"query": "nonsense"})
         assert response.status_code == 400
         assert "nonsense" in response.data
 
-    def test_required(self):
+    def test_required(self) -> None:
         self.login_as(user=self.user, superuser=True)
         response = self.client.get(self.url, {"query": "is:required"})
         assert response.status_code == 200
-        assert "system.rate-limit" not in response.data
         assert "system.url-prefix" in response.data
 
-    def test_not_logged_in(self):
+    def test_required_disables_mail_tls_ssl_pair_when_one_disk_value_is_non_default(self) -> None:
+        self.login_as(user=self.user, superuser=True)
+
+        with override_options({"mail.use-tls": True, "mail.use-ssl": False}):
+            response = self.client.get(self.url, {"query": "is:required"})
+
+        assert response.status_code == 200
+        assert response.data["mail.use-tls"]["field"]["disabled"] is True
+        assert response.data["mail.use-tls"]["field"]["disabledReason"] == "diskPriority"
+        assert response.data["mail.use-ssl"]["field"]["disabled"] is True
+        assert response.data["mail.use-ssl"]["field"]["disabledReason"] == "diskPriority"
+
+    def test_required_keeps_mail_tls_ssl_pair_enabled_when_disk_values_match_defaults(self) -> None:
+        self.login_as(user=self.user, superuser=True)
+
+        with override_options({"mail.use-tls": False, "mail.use-ssl": False}):
+            response = self.client.get(self.url, {"query": "is:required"})
+
+        assert response.status_code == 200
+        assert response.data["mail.use-tls"]["field"]["disabled"] is False
+        assert response.data["mail.use-tls"]["field"]["disabledReason"] is None
+        assert response.data["mail.use-ssl"]["field"]["disabled"] is False
+        assert response.data["mail.use-ssl"]["field"]["disabledReason"] is None
+
+    def test_not_logged_in(self) -> None:
         response = self.client.get(self.url)
         assert response.status_code == 401
         response = self.client.put(self.url)
         assert response.status_code == 401
 
-    def test_disabled_smtp(self):
+    def test_disabled_smtp(self) -> None:
         self.login_as(user=self.user, superuser=True)
 
-        with self.options({"mail.backend": "smtp"}):
+        with override_settings(EMAIL_BACKEND="smtp"):
             response = self.client.get(self.url)
             assert response.status_code == 200
             assert response.data["mail.host"]["field"]["disabled"] is False
             assert response.data["mail.host"]["field"]["disabledReason"] is None
 
-        with self.options({"mail.backend": "dummy"}):
+        with override_settings(EMAIL_BACKEND="dummy"):
             response = self.client.get(self.url)
             assert response.status_code == 200
             assert response.data["mail.host"]["field"]["disabled"] is True
             assert response.data["mail.host"]["field"]["disabledReason"] == "smtpDisabled"
+            assert response.data["mail.use-tls"]["field"]["disabled"] is True
+            assert response.data["mail.use-tls"]["field"]["disabledReason"] == "smtpDisabled"
+            assert response.data["mail.use-ssl"]["field"]["disabled"] is True
+            assert response.data["mail.use-ssl"]["field"]["disabledReason"] == "smtpDisabled"
 
-    def test_put_user_access_forbidden(self):
+    def test_put_user_access_forbidden(self) -> None:
         self.login_as(user=self.user, superuser=False)
         response = self.client.put(self.url, {"auth.allow-registration": 1})
         assert response.status_code == 403
 
-    def test_put_self_hosted_superuser_access_allowed(self):
+    def test_put_self_hosted_superuser_access_allowed(self) -> None:
         with override_settings(SENTRY_SELF_HOSTED=True):
             self.login_as(user=self.user, superuser=True)
             response = self.client.put(self.url, {"auth.allow-registration": 1})
             assert response.status_code == 200
 
-    def test_put_int_for_boolean(self):
+    def test_put_int_for_boolean(self) -> None:
         self.login_as(user=self.user, superuser=True)
         self.add_user_permission(self.user, "options.admin")
         response = self.client.put(self.url, {"auth.allow-registration": 1})
         assert response.status_code == 200
 
-    def test_put_unknown_option(self):
+    def test_put_unknown_option(self) -> None:
         self.login_as(user=self.user, superuser=True)
         self.add_user_permission(self.user, "options.admin")
         response = self.client.put(self.url, {"xxx": "lol"})
         assert response.status_code == 400
         assert response.data["error"] == "unknown_option"
 
-    def test_put_hardwired_option(self):
+    def test_put_hardwired_option(self) -> None:
         with override_options({"system.url-prefix": "cheese"}):
             self.login_as(user=self.user, superuser=True)
             self.add_user_permission(self.user, "options.admin")
@@ -94,13 +155,25 @@ class SystemOptionsTest(APITestCase):
             assert response.status_code == 400
             assert response.data["error"] == "immutable_option"
 
-    def test_allowed_option_without_permission(self):
+    def test_allowed_option_without_permission(self) -> None:
         self.login_as(user=self.user, superuser=True)
         response = self.client.put(self.url, {"system.admin-email": "new_admin@example.com"})
         assert response.status_code == 200
         assert options.get("system.admin-email") == "new_admin@example.com"
 
-    def test_put_simple(self):
+    def test_empty_payload_without_permission(self) -> None:
+        with override_settings(SENTRY_SELF_HOSTED=False):
+            self.login_as(user=self.user, superuser=True)
+            response = self.client.put(self.url, {})
+            assert response.status_code == 403
+
+    def test_disallowed_substring_key_without_permission(self) -> None:
+        with override_settings(SENTRY_SELF_HOSTED=False):
+            self.login_as(user=self.user, superuser=True)
+            response = self.client.put(self.url, {"system": "x"})
+            assert response.status_code == 403
+
+    def test_put_simple(self) -> None:
         self.login_as(user=self.user, superuser=True)
         self.add_user_permission(self.user, "options.admin")
         assert options.get("mail.host") != "lolcalhost"
@@ -108,7 +181,34 @@ class SystemOptionsTest(APITestCase):
         assert response.status_code == 200
         assert options.get("mail.host") == "lolcalhost"
 
-    def test_update_channel(self):
+    @patch("sentry.api.endpoints.system_options.logger")
+    def test_put_redacts_credential_option_value_in_log(self, mock_logger: MagicMock) -> None:
+        self.login_as(user=self.user, superuser=True)
+        self.add_user_permission(self.user, "options.admin")
+        response = self.client.put(self.url, {"github-app.webhook-secret": "super-secret-value"})
+        assert response.status_code == 200
+        assert options.get("github-app.webhook-secret") == "super-secret-value"
+
+        mock_logger.info.assert_called_once()
+        args, kwargs = mock_logger.info.call_args
+        assert args[0] == "options.update"
+        assert kwargs["extra"]["option_key"] == "github-app.webhook-secret"
+        assert kwargs["extra"]["option_value"] == "[redacted]"
+
+    @patch("sentry.api.endpoints.system_options.logger")
+    def test_put_does_not_redact_non_secret_option(self, mock_logger: MagicMock) -> None:
+        self.login_as(user=self.user, superuser=True)
+        self.add_user_permission(self.user, "options.admin")
+        response = self.client.put(self.url, {"system.admin-email": "new_admin@example.com"})
+        assert response.status_code == 200
+
+        mock_logger.info.assert_called_once()
+        args, kwargs = mock_logger.info.call_args
+        assert args[0] == "options.update"
+        assert kwargs["extra"]["option_key"] == "system.admin-email"
+        assert kwargs["extra"]["option_value"] == "new_admin@example.com"
+
+    def test_update_channel(self) -> None:
         assert options.get_last_update_channel("auth.allow-registration") is None
         self.login_as(user=self.user, superuser=True)
         self.add_user_permission(self.user, "options.admin")

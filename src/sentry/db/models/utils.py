@@ -1,17 +1,71 @@
 from __future__ import annotations
 
-from collections.abc import Container
+from collections.abc import Callable, Container
 from typing import TYPE_CHECKING, Any, Generic, Self, overload
 from uuid import uuid4
 
+from django.db import IntegrityError, router, transaction
 from django.db.models import Field, Model
 from django.utils.crypto import get_random_string
 from django.utils.text import slugify
 
 from sentry.db.models.fields.types import FieldGetType, FieldSetType
+from sentry.db.postgres.transactions import enforce_constraints
 
 if TYPE_CHECKING:
     from sentry.db.models.base import Model as SentryModel
+
+
+def is_model_attr_cached(model: Model, attr: str) -> bool:
+    """
+    This method will check to see if the given attribute is already annotated / cached
+    on the given model instance. The primary use case for this method is to determine
+    if django will issue a query to fetch a related attribute or not.
+
+    If the attribute has been prefetched or selected, then this method will return True,
+    otherwise it will return False.
+
+    model `Model`: The model instance to check, this can be any model that's based on `django.db.models.Model`
+    attr `str`: The attribute, as a string, to check if it's cached or prefetched on the django model
+    """
+    is_prefetched = (
+        hasattr(model, "_prefetched_objects_cache") and attr in model._prefetched_objects_cache
+    )
+    field = getattr(type(model), attr)
+
+    if hasattr(field, "is_cached"):
+        is_selected = field.is_cached(model)
+    else:
+        # For regular fields, check if not deferred
+        is_selected = attr not in model.get_deferred_fields()
+
+    return is_prefetched or is_selected
+
+
+MAX_SLUG_ATTEMPTS = 3
+
+
+def save_with_unique_slug(
+    inst: SentryModel,
+    pick_slug: Callable[[], None],
+    save_callback: Callable[[], object],
+) -> None:
+    """
+    Handles the situation where two concurrent creates pick the same slug; unique constraint fails,
+    and we retry with a newly picked slug.
+    """
+    using = router.db_for_write(type(inst))
+    pick_slug()
+    for attempt in range(MAX_SLUG_ATTEMPTS):
+        try:
+            with enforce_constraints(transaction.atomic(using=using)):
+                save_callback()
+            return
+        except IntegrityError:
+            failed_slug = getattr(inst, "slug")
+            pick_slug()
+            if getattr(inst, "slug") == failed_slug or attempt == MAX_SLUG_ATTEMPTS - 1:
+                raise
 
 
 def unique_db_instance(

@@ -1,18 +1,51 @@
+import {skipToken, useQuery, type UseQueryOptions} from '@tanstack/react-query';
+
 import type {Client} from 'sentry/api';
 import {MAX_AUTOCOMPLETE_RECENT_SEARCHES} from 'sentry/constants';
 import type {RecentSearch, SavedSearch, SavedSearchType} from 'sentry/types/group';
-import {defined} from 'sentry/utils';
+import type {ApiResponse} from 'sentry/utils/api/apiFetch';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import type {ApiQueryKey} from 'sentry/utils/api/apiQueryKey';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
 import {handleXhrErrorResponse} from 'sentry/utils/handleXhrErrorResponse';
-import {
-  type ApiQueryKey,
-  useApiQuery,
-  type UseApiQueryOptions,
-} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {RequestError} from 'sentry/utils/requestError/requestError';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-const getRecentSearchUrl = (orgSlug: string): string =>
-  `/organizations/${orgSlug}/recent-searches/`;
+export const NAMESPACE_SYMBOL = '\uF00D';
+
+const getRecentSearchUrl = (orgSlug: string) =>
+  getApiUrl('/organizations/$organizationIdOrSlug/recent-searches/', {
+    path: {organizationIdOrSlug: orgSlug},
+  });
+
+// HACK: This prefix is used to prefix the recent searches query to isolate
+// search results among the same search type. It intentionally doesn't follow
+// typical search syntax because it is meant to be filtered out of the UI
+function getNamespacePrefix(namespace?: string): string {
+  return `${NAMESPACE_SYMBOL}namespace${NAMESPACE_SYMBOL}${namespace}${NAMESPACE_SYMBOL}`;
+}
+
+function encodeNamespacedRecentSearch(namespace?: string, query = ''): string {
+  if (!namespace) {
+    return query;
+  }
+
+  return getNamespacePrefix(namespace) + query;
+}
+
+function decodeNamespacedRecentSearch(namespace?: string, query = ''): string {
+  if (!namespace) {
+    return query;
+  }
+
+  const namespacePrefix = getNamespacePrefix(namespace);
+
+  if (query && namespacePrefix && query.startsWith(namespacePrefix)) {
+    return query.slice(namespacePrefix.length);
+  }
+
+  return query;
+}
 
 /**
  * Saves search term for `user` + `orgSlug`
@@ -21,20 +54,19 @@ const getRecentSearchUrl = (orgSlug: string): string =>
  * @param orgSlug Organization slug
  * @param type Context for where search happened, 0 for issue, 1 for event
  * @param query The search term that was used
+ * @param namespace The namespace to prefix the search term with
  */
 export function saveRecentSearch(
   api: Client,
   orgSlug: string,
   type: SavedSearchType,
-  query: string
+  query: string,
+  namespace?: string
 ): Promise<SavedSearch> {
   const url = getRecentSearchUrl(orgSlug);
   const promise = api.requestPromise(url, {
     method: 'POST',
-    data: {
-      query,
-      type,
-    },
+    data: {query: encodeNamespacedRecentSearch(namespace, query), type},
   });
 
   promise.catch((err: RequestError) =>
@@ -44,98 +76,60 @@ export function saveRecentSearch(
   return promise;
 }
 
-/**
- * Fetches a list of recent search terms conducted by `user` for `orgSlug`
- *
- * @param api API client
- * @param orgSlug Organization slug
- * @param type Context for where search happened, 0 for issue, 1 for event
- * @param query A query term used to filter results
- *
- * @return Returns a list of objects of recent search queries performed by user
- */
-export function fetchRecentSearches(
-  api: Client,
-  orgSlug: string,
-  type: SavedSearchType,
-  query?: string
-): Promise<RecentSearch[]> {
-  const url = getRecentSearchUrl(orgSlug);
-
-  // Prevent requests that are too long
-  // 8k is the default max size for a URL in nginx
-  // Docs - http://nginx.org/en/docs/http/ngx_http_core_module.html#large_client_header_buffers
-  // 5000 saves us room for other query params and url
-  // Recent searches stops being useful at a certain point
-  if (query && query.length > 5000) {
-    query = query.substring(0, 5000);
-  }
-
-  const promise = api.requestPromise(url, {
-    query: {
-      query,
-      type,
-      limit: MAX_AUTOCOMPLETE_RECENT_SEARCHES,
-    },
-  });
-
-  promise.catch((resp: RequestError) => {
-    if (resp.status !== 401 && resp.status !== 403) {
-      handleXhrErrorResponse('Unable to fetch recent searches', resp);
-    }
-  });
-
-  return promise;
-}
-
-export function makeRecentSearchesQueryKey({
+function recentSearchesApiOptions({
   limit,
+  namespace,
   orgSlug,
   savedSearchType,
-  query,
 }: {
   limit: number;
   orgSlug: string;
   savedSearchType: SavedSearchType | null;
-  query?: string;
-}): ApiQueryKey {
-  return [
-    getRecentSearchUrl(orgSlug),
-    {
-      query: {
-        query,
-        type: savedSearchType,
-        limit,
-      },
-    },
-  ];
+  namespace?: string;
+}) {
+  return {
+    ...apiOptions.as<RecentSearch[]>()(
+      '/organizations/$organizationIdOrSlug/recent-searches/',
+      {
+        path: savedSearchType === null ? skipToken : {organizationIdOrSlug: orgSlug},
+        query: {
+          query: encodeNamespacedRecentSearch(namespace),
+          type: savedSearchType,
+          limit,
+        },
+        staleTime: 0,
+      }
+    ),
+    select: ({json}: ApiResponse<RecentSearch[]>) =>
+      json.map(search => ({
+        ...search,
+        query: decodeNamespacedRecentSearch(namespace, search.query),
+      })),
+  };
 }
+
+type RecentSearchesQueryOptions = Omit<
+  UseQueryOptions<ApiResponse<RecentSearch[]>, Error, RecentSearch[], ApiQueryKey>,
+  'queryKey' | 'queryFn' | 'select'
+>;
 
 export function useFetchRecentSearches(
   {
-    query,
     savedSearchType,
     limit = MAX_AUTOCOMPLETE_RECENT_SEARCHES,
-  }: {
-    savedSearchType: SavedSearchType | null;
-    limit?: number;
-    query?: string;
-  },
-  options: Partial<UseApiQueryOptions<RecentSearch[]>> = {}
+    namespace,
+  }: {savedSearchType: SavedSearchType | null; limit?: number; namespace?: string},
+  options: RecentSearchesQueryOptions = {}
 ) {
   const organization = useOrganization();
 
-  return useApiQuery<RecentSearch[]>(
-    makeRecentSearchesQueryKey({
+  return useQuery({
+    ...recentSearchesApiOptions({
       limit,
+      namespace,
       orgSlug: organization.slug,
-      query,
       savedSearchType,
     }),
-    {
-      staleTime: 0,
-      enabled: defined(savedSearchType),
-      ...options,
-    }
-  );
+    ...options,
+  });
 }

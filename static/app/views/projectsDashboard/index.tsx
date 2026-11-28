@@ -1,62 +1,75 @@
 import {Fragment, useEffect, useMemo, useState} from 'react';
 import LazyLoad, {forceCheck} from 'react-lazyload';
-import styled from '@emotion/styled';
+import {IconAdd} from '@sentry/icons/add';
+import {IconUser} from '@sentry/icons/user';
 import {withProfiler} from '@sentry/react';
-import debounce from 'lodash/debounce';
+import {useDebouncedValue} from '@tanstack/react-pacer';
 import uniqBy from 'lodash/uniqBy';
+import {createMultiParser, useQueryState} from 'nuqs';
 
-import {LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {LinkButton} from '@sentry/scraps/button';
+import {Container, Flex, Grid, Stack} from '@sentry/scraps/layout';
+
+import {DocumentationHint} from 'sentry/components/documentationHint';
 import * as Layout from 'sentry/components/layouts/thirds';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import NoProjectMessage from 'sentry/components/noProjectMessage';
-import {PageHeadingQuestionTooltip} from 'sentry/components/pageHeadingQuestionTooltip';
-import {canCreateProject} from 'sentry/components/projects/canCreateProject';
-import SearchBar from 'sentry/components/searchBar';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {NoProjectMessage} from 'sentry/components/noProjectMessage';
+import {SearchBar} from 'sentry/components/searchBar';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {TeamFilter} from 'sentry/components/teamFilter';
 import {DEFAULT_DEBOUNCE_DURATION} from 'sentry/constants';
-import {IconAdd, IconUser} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import ProjectsStatsStore from 'sentry/stores/projectsStatsStore';
-import {space} from 'sentry/styles/space';
+import type {Team} from 'sentry/types/organization';
 import type {Project, TeamWithProjects} from 'sentry/types/project';
+import {toArray} from 'sentry/utils/array/toArray';
 import {
   onRenderCallback,
   Profiler,
   setGroupedEntityTag,
 } from 'sentry/utils/performanceForSentry';
 import {sortProjects} from 'sentry/utils/project/sortProjects';
-import {useLocation} from 'sentry/utils/useLocation';
-import {useNavigate} from 'sentry/utils/useNavigate';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
+import {useIsSeerExplorerSidebarEnabled} from 'sentry/utils/seer/isSeerExplorerEnabled';
+import {useCanCreateProject} from 'sentry/utils/useCanCreateProject';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 import {useTeamsById} from 'sentry/utils/useTeamsById';
 import {useUser} from 'sentry/utils/useUser';
 import {useUserTeams} from 'sentry/utils/useUserTeams';
-import TeamFilter from 'sentry/views/alerts/list/rules/teamFilter';
+import {TopBar} from 'sentry/views/navigation/topBar';
+import {makeProjectsPathname} from 'sentry/views/projects/pathname';
 
-import ProjectCard from './projectCard';
-import Resources from './resources';
+import {ProjectCard} from './projectCard';
+import {Resources} from './resources';
 import {getTeamParams} from './utils';
 
 function ProjectCardList({projects}: {projects: Project[]}) {
   const organization = useOrganization();
   const hasProjectAccess = organization.access.includes('project:read');
+  // Sidebar mode scrolls the content pane instead of the window, even when Seer is closed.
+  const isSidebarMode = useIsSeerExplorerSidebarEnabled();
 
   // By default react-lazyload will only check for intesecting components on scroll
   // This forceCheck call is necessary to recalculate when filtering projects
   useEffect(() => {
     forceCheck();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
   }, [projects]);
 
   return (
-    <ProjectCards>
+    <Grid
+      gap="2xl"
+      columns={{
+        zero: 'repeat(auto-fill, minmax(min(400px, 100%), 1fr))',
+        lg: 'repeat(auto-fill, minmax(350px, 1fr))',
+      }}
+    >
       {sortProjects(projects).map(project => (
         <LazyLoad
           debounce={50}
           height={330}
           offset={400}
+          overflow={isSidebarMode}
           unmountIfInvisible
           key={project.slug}
         >
@@ -67,32 +80,89 @@ function ProjectCardList({projects}: {projects: Project[]}) {
           />
         </LazyLoad>
       ))}
-    </ProjectCards>
+    </Grid>
   );
 }
 
+function addProjectsToTeams(teams: Team[], projects: Project[]): TeamWithProjects[] {
+  return teams.map(team => ({
+    ...team,
+    projects: projects.filter(project => project.teams.some(tm => tm.id === team.id)),
+  }));
+}
+
+function getFilteredProjectsBasedOnTeams({
+  allTeams,
+  userTeams,
+  selectedTeams,
+  isAllTeams,
+  showNonMemberProjects,
+  projects,
+  projectQuery,
+}: {
+  allTeams: Team[];
+  isAllTeams: boolean;
+  projectQuery: string;
+  projects: Project[];
+  selectedTeams: string[];
+  showNonMemberProjects: boolean;
+  userTeams: Team[];
+}): Project[] {
+  const myTeamIds = new Set(userTeams.map(team => team.id));
+  const includeMyTeams = isAllTeams || selectedTeams.includes('myteams');
+  const selectedOtherTeamIds = new Set(
+    selectedTeams.filter(teamId => teamId !== 'myteams')
+  );
+  const myTeams = includeMyTeams ? allTeams.filter(team => myTeamIds.has(team.id)) : [];
+  const otherTeams = isAllTeams
+    ? allTeams
+    : allTeams.filter(team => selectedOtherTeamIds.has(String(team.id)));
+
+  const visibleTeams = [...myTeams, ...otherTeams].filter(team => {
+    if (showNonMemberProjects) {
+      return true;
+    }
+    return team.isMember;
+  });
+  const teamsWithProjects = addProjectsToTeams(visibleTeams, projects);
+  const currentProjects = uniqBy(
+    teamsWithProjects.flatMap(team => team.projects),
+    'id'
+  );
+  const currentProjectIds = new Set(currentProjects.map(p => p.id));
+  const unassignedProjects =
+    isAllTeams && showNonMemberProjects
+      ? projects.filter(project => !currentProjectIds.has(project.id))
+      : [];
+  return [...currentProjects, ...unassignedProjects].filter(project =>
+    project.slug.includes(projectQuery)
+  );
+}
+
+// `team=` (all teams) must stay distinct from no param (my teams).
+const parseAsTeam = createMultiParser({
+  parse: values => (values.length > 1 ? [...values] : (values[0] ?? null)),
+  serialize: (value: string | string[]) => toArray(value),
+});
+
 function Dashboard() {
-  const navigate = useNavigate();
-  const location = useLocation();
   const organization = useOrganization();
-  useEffect(() => {
-    return function cleanup() {
-      ProjectsStatsStore.reset();
-    };
-  }, []);
+  const [teamParam, setTeamParam] = useQueryState('team', parseAsTeam);
+
   const {teams: userTeams, isLoading: loadingTeams, isError} = useUserTeams();
-  const isAllTeams = location.query.team === '';
-  const selectedTeams = getTeamParams(location.query.team ?? 'myteams');
+  const isAllTeams = teamParam === '';
+  const selectedTeams = getTeamParams(teamParam ?? 'myteams');
   const {teams: allTeams} = useTeamsById({
     ids: selectedTeams.filter(team => team !== 'myteams'),
   });
   const user = useUser();
   const [projectQuery, setProjectQuery] = useState('');
-  const debouncedSearchQuery = useMemo(
-    () => debounce(handleSearch, DEFAULT_DEBOUNCE_DURATION),
-    []
-  );
+  const [debouncedProjectQuery] = useDebouncedValue(projectQuery, {
+    wait: DEFAULT_DEBOUNCE_DURATION,
+    leading: true,
+  });
   const {projects, fetching, fetchError} = useProjects();
+  const canUserCreateProject = useCanCreateProject();
 
   const showNonMemberProjects = useMemo(() => {
     const isOrgAdminOrManager =
@@ -110,123 +180,102 @@ function Dashboard() {
     return <LoadingError message={t('An error occurred while fetching your projects')} />;
   }
 
-  const includeMyTeams = isAllTeams || selectedTeams.some(team => team === 'myteams');
-  const hasOtherTeams = selectedTeams.some(team => team !== 'myteams');
-  const myTeams = includeMyTeams ? (userTeams as TeamWithProjects[]) : [];
-  const otherTeams = isAllTeams
-    ? allTeams
-    : hasOtherTeams
-      ? allTeams.filter(team => selectedTeams.includes(`${team.id}`))
-      : [];
-  const filteredTeams = ([...myTeams, ...otherTeams] as TeamWithProjects[]).filter(
-    team => {
-      if (showNonMemberProjects) {
-        return true;
-      }
+  const filteredProjects = getFilteredProjectsBasedOnTeams({
+    allTeams,
+    userTeams,
+    selectedTeams,
+    isAllTeams,
+    showNonMemberProjects,
+    projects,
+    projectQuery: debouncedProjectQuery,
+  });
 
-      return team.isMember;
-    }
-  );
-
-  const currentProjects = uniqBy(
-    filteredTeams.flatMap(team => team.projects),
-    'id'
-  );
   setGroupedEntityTag('projects.total', 1000, projects.length);
-
-  const filteredProjects = currentProjects.filter(project =>
-    project.slug.includes(projectQuery)
-  );
 
   const showResources = projects.length === 1 && !projects[0]!.firstEvent;
 
   const canJoinTeam = organization.access.includes('team:read');
-  const canUserCreateProject = canCreateProject(organization);
-
-  function handleSearch(searchQuery: string) {
-    setProjectQuery(searchQuery);
-  }
 
   function handleChangeFilter(activeFilters: string[]) {
-    navigate({
-      pathname: location.pathname,
-      query: {
-        ...location.query,
-        team: activeFilters.length > 0 ? activeFilters : '',
-      },
-    });
+    setTeamParam(activeFilters.length > 0 ? activeFilters : '', {history: 'push'});
   }
 
   return (
     <Fragment>
       <SentryDocumentTitle title={t('Projects Dashboard')} orgSlug={organization.slug} />
-      <Layout.Header>
-        <Layout.HeaderContent>
-          <Layout.Title>
-            {t('Projects')}
-            <PageHeadingQuestionTooltip
-              docsUrl="https://docs.sentry.io/product/projects/"
-              title={t(
+      <TopBar.Slot
+        name="breadcrumbs"
+        title={{
+          type: 'page-title',
+          label: t('All Projects'),
+          labelTooltip: (
+            <DocumentationHint docsUrl="https://docs.sentry.io/product/projects/">
+              {t(
                 "A high-level overview of errors, transactions, and deployments filtered by teams you're part of."
               )}
-            />
-          </Layout.Title>
-        </Layout.HeaderContent>
-        <Layout.HeaderActions>
-          <ButtonBar gap={1}>
-            <LinkButton
-              size="sm"
-              icon={<IconUser />}
-              title={
-                canJoinTeam ? undefined : t('You do not have permission to join a team.')
-              }
-              disabled={!canJoinTeam}
-              to={`/settings/${organization.slug}/teams/`}
-              data-test-id="join-team"
-            >
-              {t('Join a Team')}
-            </LinkButton>
-            <LinkButton
-              size="sm"
-              priority="primary"
-              disabled={!canUserCreateProject}
-              title={
-                !canUserCreateProject
-                  ? t('You do not have permission to create projects')
-                  : undefined
-              }
-              to={`/organizations/${organization.slug}/projects/new/`}
-              icon={<IconAdd isCircled />}
-              data-test-id="create-project"
-            >
-              {t('Create Project')}
-            </LinkButton>
-          </ButtonBar>
-        </Layout.HeaderActions>
-      </Layout.Header>
+            </DocumentationHint>
+          ),
+        }}
+      />
+      <TopBar.Slot name="actions">
+        <LinkButton
+          icon={<IconUser />}
+          tooltipProps={{
+            title: canJoinTeam
+              ? undefined
+              : t('You do not have permission to join a team.'),
+          }}
+          disabled={!canJoinTeam}
+          to={`/settings/${organization.slug}/teams/`}
+          data-test-id="join-team"
+        >
+          {t('Join a Team')}
+        </LinkButton>
+        <LinkButton
+          variant="primary"
+          disabled={!canUserCreateProject}
+          tooltipProps={{
+            title: canUserCreateProject
+              ? undefined
+              : t('You do not have permission to create projects'),
+          }}
+          to={makeProjectsPathname({path: '/new/', organization})}
+          icon={<IconAdd />}
+          data-test-id="create-project"
+        >
+          {t('Create Project')}
+        </LinkButton>
+      </TopBar.Slot>
       <Layout.Body>
-        <Layout.Main fullWidth>
-          <SearchAndSelectorWrapper>
+        <Layout.Main width="full">
+          <Flex
+            direction={{zero: 'column', xl: 'row'}}
+            gap={{zero: 'md', xl: 'xl'}}
+            justify="end"
+            align={{zero: 'stretch', xl: 'end'}}
+            marginBottom="xl"
+          >
             <TeamFilter
               selectedTeams={selectedTeams}
               handleChangeFilter={handleChangeFilter}
               hideUnassigned
               hideOtherTeams={!showNonMemberProjects}
             />
-            <StyledSearchBar
-              defaultQuery=""
-              placeholder={t('Search for projects by name')}
-              onChange={debouncedSearchQuery}
-              query={projectQuery}
-            />
-          </SearchAndSelectorWrapper>
+            <Container flexGrow={1}>
+              <SearchBar
+                placeholder={t('Search for projects by name')}
+                onChange={setProjectQuery}
+                query={projectQuery}
+              />
+            </Container>
+          </Flex>
 
           <Profiler id="ProjectCardList" onRender={onRenderCallback}>
             <ProjectCardList projects={filteredProjects} />
           </Profiler>
         </Layout.Main>
       </Layout.Body>
-      {showResources && <Resources organization={organization} />}
+      {showResources && <Resources />}
     </Fragment>
   );
 }
@@ -234,50 +283,12 @@ function Dashboard() {
 function OrganizationDashboard() {
   const organization = useOrganization();
   return (
-    <Layout.Page>
+    <Stack flex={1}>
       <NoProjectMessage organization={organization}>
         <Dashboard />
       </NoProjectMessage>
-    </Layout.Page>
+    </Stack>
   );
 }
-
-const SearchAndSelectorWrapper = styled('div')`
-  display: flex;
-  gap: ${space(2)};
-  justify-content: flex-end;
-  align-items: flex-end;
-  margin-bottom: ${space(2)};
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: block;
-  }
-
-  @media (min-width: ${p => p.theme.breakpoints.xlarge}) {
-    display: flex;
-  }
-`;
-
-const StyledSearchBar = styled(SearchBar)`
-  flex-grow: 1;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    margin-top: ${space(1)};
-  }
-`;
-
-const ProjectCards = styled('div')`
-  display: grid;
-  gap: ${space(3)};
-  grid-template-columns: repeat(auto-fill, minmax(1fr, 400px));
-
-  @media (min-width: ${p => p.theme.breakpoints.small}) {
-    grid-template-columns: repeat(auto-fill, minmax(470px, 1fr));
-  }
-
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    grid-template-columns: repeat(auto-fill, minmax(450px, 1fr));
-  }
-`;
 
 export default withProfiler(OrganizationDashboard);

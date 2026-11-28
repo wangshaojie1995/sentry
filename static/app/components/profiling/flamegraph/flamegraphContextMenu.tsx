@@ -1,12 +1,18 @@
-import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Fragment, useCallback, useMemo, useState} from 'react';
 import {createPortal} from 'react-dom';
-import {usePopper} from 'react-popper';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
+import {autoUpdate, offset, useFloating} from '@floating-ui/react-dom';
+import {IconChevron} from '@sentry/icons/chevron';
+import {IconCopy} from '@sentry/icons/copy';
+import {IconGithub} from '@sentry/icons/github';
+import {IconProfiling} from '@sentry/icons/profiling';
 
-import {Flex} from 'sentry/components/container/flex';
-import Link from 'sentry/components/links/link';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {Flex} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import {flipOverlay, shiftOverlay} from '@sentry/scraps/overlayPositioning';
+
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {
   ProfilingContextMenu,
   ProfilingContextMenuGroup,
@@ -15,10 +21,15 @@ import {
   ProfilingContextMenuItemCheckbox,
   ProfilingContextMenuLayer,
 } from 'sentry/components/profiling/profilingContextMenu';
-import {IconChevron, IconCopy, IconGithub, IconProfiling} from 'sentry/icons';
 import {t} from 'sentry/locale';
+import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import type {
+  AggregateProfileSource,
+  ProfileSource,
+} from 'sentry/utils/analytics/profilingAnalyticsEvents';
+import {defined} from 'sentry/utils/defined';
 import {getShortEventId} from 'sentry/utils/events';
 import type {
   FlamegraphColorCodings,
@@ -33,8 +44,8 @@ import type {useContextMenu} from 'sentry/utils/profiling/hooks/useContextMenu';
 import {useSourceCodeLink} from 'sentry/utils/profiling/hooks/useSourceLink';
 import type {ProfileGroup} from 'sentry/utils/profiling/profile/importProfile';
 import {generateProfileRouteFromProfileReference} from 'sentry/utils/profiling/routes';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 
 const FLAMEGRAPH_COLOR_CODINGS: FlamegraphColorCodings = [
   'by system vs application frame',
@@ -67,6 +78,7 @@ export interface FlamegraphContextMenuProps {
   onCopyFunctionSource: () => void;
   onHighlightAllOccurrencesClick: () => void;
   profileGroup: ProfileGroup | null;
+  profileType: ProfileSource | AggregateProfileSource;
   disableCallOrderSort?: boolean;
   disableColorCoding?: boolean;
 }
@@ -138,16 +150,23 @@ export function FlamegraphContextMenu(props: FlamegraphContextMenuProps) {
               <ProfileIdsSubMenu
                 contextMenu={props.contextMenu}
                 profileIds={props.hoveredNode.profileIds}
+                profileType={props.profileType}
                 frameName={props.hoveredNode.frame.name}
                 framePackage={props.hoveredNode.frame.package}
-                organizationSlug={organization.slug}
+                organization={organization}
                 projectSlug={project?.slug}
                 subMenuPortalRef={props.contextMenu.subMenuRef.current}
               />
             )}
             <ProfilingContextMenuItemCheckbox
               {...props.contextMenu.getMenuItemProps({
-                onClick: props.onHighlightAllOccurrencesClick,
+                onClick: () => {
+                  trackAnalytics(
+                    'profiling_views.flamegraph.click.highlight_all_occurrences',
+                    {organization, profile_type: props.profileType}
+                  );
+                  props.onHighlightAllOccurrencesClick();
+                },
               })}
               checked={props.isHighlightingAllOccurrences}
             >
@@ -158,6 +177,10 @@ export function FlamegraphContextMenu(props: FlamegraphContextMenuProps) {
               disabled={!(props.hoveredNode.frame.file ?? props.hoveredNode.frame.path)}
               {...props.contextMenu.getMenuItemProps({
                 onClick: () => {
+                  trackAnalytics('profiling_views.flamegraph.click.copy_function_name', {
+                    organization,
+                    profile_type: props.profileType,
+                  });
                   props.onCopyFunctionNameClick();
                   // This is a button, so close the context menu.
                   props.contextMenu.setOpen(false);
@@ -170,6 +193,10 @@ export function FlamegraphContextMenu(props: FlamegraphContextMenuProps) {
             <ProfilingContextMenuItemButton
               {...props.contextMenu.getMenuItemProps({
                 onClick: () => {
+                  trackAnalytics(
+                    'profiling_views.flamegraph.click.copy_function_source',
+                    {organization, profile_type: props.profileType}
+                  );
                   props.onCopyFunctionSource();
                   // This is a button, so close the context menu.
                   props.contextMenu.setOpen(false);
@@ -182,22 +209,20 @@ export function FlamegraphContextMenu(props: FlamegraphContextMenuProps) {
             <ProfilingContextMenuItemButton
               disabled={!sourceCodeLink.isSuccess || !sourceCodeLink.data?.sourceUrl}
               tooltip={
-                !isSupportedPlatformForGitHubLink(props.profileGroup?.metadata?.platform)
-                  ? t('Open in GitHub is not supported for this platform')
-                  : sourceCodeLink.isPending
+                isSupportedPlatformForGitHubLink(props.profileGroup?.metadata?.platform)
+                  ? sourceCodeLink.isLoading
                     ? 'Resolving link'
-                    : sourceCodeLink.isSuccess &&
-                        (!sourceCodeLink.data.sourceUrl ||
-                          sourceCodeLink.data.config?.provider?.key !== 'github')
+                    : !sourceCodeLink.isSuccess ||
+                        !sourceCodeLink.data.sourceUrl ||
+                        sourceCodeLink.data.config?.provider?.key !== 'github'
                       ? t('Could not find source code location in GitHub')
                       : undefined
+                  : t('Open in GitHub is not supported for this platform')
               }
-              {...props.contextMenu.getMenuItemProps({
-                onClick: onOpenInGithubClick,
-              })}
+              {...props.contextMenu.getMenuItemProps({onClick: onOpenInGithubClick})}
               icon={
-                sourceCodeLink.isPending ? (
-                  <StyledLoadingIndicator size={10} hideMessage />
+                sourceCodeLink.isLoading ? (
+                  <StyledLoadingIndicator size={10} />
                 ) : (
                   <IconGithub size="xs" />
                 )
@@ -257,7 +282,13 @@ export function FlamegraphContextMenu(props: FlamegraphContextMenuProps) {
           })}
         </ProfilingContextMenuGroup>
       </ProfilingContextMenu>
-      <div ref={el => (props.contextMenu.subMenuRef.current = el)} id="sub-menu-portal" />
+      <div
+        ref={el => {
+          // oxlint-disable-next-line react/immutability
+          props.contextMenu.subMenuRef.current = el;
+        }}
+        id="sub-menu-portal"
+      />
     </Fragment>
   ) : null;
 }
@@ -357,6 +388,11 @@ export function ContinuousFlamegraphContextMenu(props: FlamegraphContextMenuProp
       return;
     }
 
+    trackAnalytics('profiling_views.flamegraph.click.open_in', {
+      organization,
+      profile_type: props.profileType,
+    });
+
     // make a best effort to link to the exact line if we can
     const url =
       defined(props.hoveredNode) && defined(props.hoveredNode.frame.line)
@@ -364,7 +400,7 @@ export function ContinuousFlamegraphContextMenu(props: FlamegraphContextMenuProp
         : sourceCodeLink.data.sourceUrl;
 
     window.open(url, '_blank', 'noopener,noreferrer');
-  }, [props.hoveredNode, sourceCodeLink]);
+  }, [organization, props.profileType, props.hoveredNode, sourceCodeLink]);
 
   return props.contextMenu.open ? (
     <Fragment>
@@ -385,9 +421,10 @@ export function ContinuousFlamegraphContextMenu(props: FlamegraphContextMenuProp
               <ProfileIdsSubMenu
                 contextMenu={props.contextMenu}
                 profileIds={props.hoveredNode.profileIds}
+                profileType={props.profileType}
                 frameName={props.hoveredNode.frame.name}
                 framePackage={props.hoveredNode.frame.package}
-                organizationSlug={organization.slug}
+                organization={organization}
                 projectSlug={project?.slug}
                 subMenuPortalRef={props.contextMenu.subMenuRef.current}
               />
@@ -429,20 +466,18 @@ export function ContinuousFlamegraphContextMenu(props: FlamegraphContextMenuProp
             <ProfilingContextMenuItemButton
               disabled={!sourceCodeLink.isSuccess || !sourceCodeLink.data?.sourceUrl}
               tooltip={
-                sourceCodeLink.isPending
+                sourceCodeLink.isLoading
                   ? 'Resolving link'
-                  : sourceCodeLink.isSuccess &&
-                      (!sourceCodeLink.data.sourceUrl ||
-                        sourceCodeLink.data.config?.provider?.key !== 'github')
+                  : !sourceCodeLink.isSuccess ||
+                      !sourceCodeLink.data.sourceUrl ||
+                      sourceCodeLink.data.config?.provider?.key !== 'github'
                     ? t('Could not find source code location in GitHub')
                     : undefined
               }
-              {...props.contextMenu.getMenuItemProps({
-                onClick: onOpenInGithubClick,
-              })}
+              {...props.contextMenu.getMenuItemProps({onClick: onOpenInGithubClick})}
               icon={
-                sourceCodeLink.isPending ? (
-                  <StyledLoadingIndicator size={10} hideMessage />
+                sourceCodeLink.isLoading ? (
+                  <StyledLoadingIndicator size={10} />
                 ) : (
                   <IconGithub size="xs" />
                 )
@@ -502,7 +537,13 @@ export function ContinuousFlamegraphContextMenu(props: FlamegraphContextMenuProp
           })}
         </ProfilingContextMenuGroup>
       </ProfilingContextMenu>
-      <div ref={el => (props.contextMenu.subMenuRef.current = el)} id="sub-menu-portal" />
+      <div
+        ref={el => {
+          // oxlint-disable-next-line react/immutability
+          props.contextMenu.subMenuRef.current = el;
+        }}
+        id="sub-menu-portal"
+      />
     </Fragment>
   ) : null;
 }
@@ -511,9 +552,9 @@ const StyledLoadingIndicator = styled(LoadingIndicator)`
   margin: 0;
   transform: translateX(-2px);
 
-  > div {
-    border: 2px solid ${p => p.theme.gray100} !important;
-    border-left-color: ${p => p.theme.gray200} !important;
+  .scraps-spinner-ring {
+    border: 2px solid ${p => p.theme.colors.gray100} !important;
+    border-left-color: ${p => p.theme.colors.gray200} !important;
   }
 `;
 
@@ -525,63 +566,63 @@ function makeProjectIdLookupTable(projects: Project[]): Record<number, Project> 
   }
   return table;
 }
+const SUB_MENU_MIDDLEWARE = [
+  offset({crossAxis: -16, mainAxis: 0}),
+  flipOverlay(),
+  shiftOverlay(),
+];
+
 function ProfileIdsSubMenu(props: {
   contextMenu: FlamegraphContextMenuProps['contextMenu'];
   frameName: string;
   framePackage: string | undefined;
-  organizationSlug: string;
+  organization: Organization;
   profileIds: Profiling.ProfileReference[];
+  profileType: ProfileSource | AggregateProfileSource;
   projectSlug: string | undefined;
   subMenuPortalRef: HTMLElement | null;
 }) {
   const {projects} = useProjects();
-  const [isOpen, _setIsOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const popper = usePopper(triggerRef.current, props.subMenuPortalRef, {
+  const [isOpen, setIsOpen] = useState(false);
+  const {
+    refs: {reference: triggerRef, setReference: setTriggerElement},
+    floatingStyles,
+  } = useFloating<HTMLButtonElement>({
+    elements: {floating: props.subMenuPortalRef},
     placement: 'right-start',
-    modifiers: [
-      {
-        name: 'offset',
-        options: {
-          offset: [-16, 0],
-        },
-      },
-    ],
+    middleware: SUB_MENU_MIDDLEWARE,
+    whileElementsMounted: isOpen ? autoUpdate : undefined,
   });
 
   const projectLookupTable = useMemo(
     () => makeProjectIdLookupTable(projects),
     [projects]
   );
-  const setIsOpen: typeof _setIsOpen = useCallback(
-    nextState => {
-      _setIsOpen(nextState);
-      popper.update?.();
-    },
-    [popper]
-  );
 
-  const currentTarget = useRef<Node | null>();
-  useEffect(() => {
-    const listener = (e: MouseEvent) => {
-      currentTarget.current = e.target as Node;
-      setTimeout(() => {
-        if (!currentTarget.current) {
-          return;
-        }
-        if (
-          !triggerRef.current?.contains(currentTarget.current) &&
-          !props.subMenuPortalRef?.contains(currentTarget.current)
-        ) {
-          setIsOpen(false);
-        }
-      }, 250);
-    };
-    document.addEventListener('mouseover', listener);
-    return () => {
-      document.removeEventListener('mouseover', listener);
-    };
-  }, [props.subMenuPortalRef, setIsOpen]);
+  // Close the submenu once the pointer has left both the item and the submenu
+  const subMenuRef = useCallback(
+    (subMenu: HTMLDivElement) => {
+      let currentTarget: EventTarget | null = null;
+      const listener = (e: MouseEvent) => {
+        currentTarget = e.target;
+        setTimeout(() => {
+          if (
+            currentTarget instanceof Node &&
+            !triggerRef.current?.contains(currentTarget) &&
+            !subMenu.contains(currentTarget)
+          ) {
+            setIsOpen(false);
+          }
+        }, 250);
+      };
+      document.addEventListener('mouseover', listener);
+
+      return () => {
+        document.removeEventListener('mouseover', listener);
+      };
+    },
+    [triggerRef]
+  );
 
   return (
     <Fragment>
@@ -591,22 +632,23 @@ function ProfileIdsSubMenu(props: {
           onClick: () => {
             setIsOpen(true);
           },
-          ref: el => (triggerRef.current = el),
+          ref: setTriggerElement,
         })}
         onMouseEnter={() => {
           setIsOpen(true);
         }}
       >
-        <Flex w="100%" justify="space-between" align="center">
-          <Flex.Item>{t('Appears in %s profiles', props.profileIds.length)}</Flex.Item>
+        <FullWidthFlex justify="between" align="center">
+          <div>{t('Appears in %s profiles', props.profileIds.length)}</div>
           <IconChevron direction="right" size="xs" />
-        </Flex>
+        </FullWidthFlex>
       </ProfilingContextMenuItemButton>
       {isOpen &&
         props.subMenuPortalRef &&
         createPortal(
           <ProfilingContextMenu
-            style={popper.styles.popper}
+            ref={subMenuRef}
+            style={floatingStyles}
             css={css`
               max-height: 250px;
             `}
@@ -616,7 +658,8 @@ function ProfileIdsSubMenu(props: {
               {props.profileIds.map((profileId, i) => {
                 const projectSlug =
                   typeof profileId !== 'string' && 'project_id' in profileId
-                    ? projectLookupTable[profileId.project_id]?.slug ?? props.projectSlug
+                    ? (projectLookupTable[profileId.project_id]?.slug ??
+                      props.projectSlug)
                     : props.projectSlug;
 
                 if (!projectSlug) {
@@ -624,7 +667,7 @@ function ProfileIdsSubMenu(props: {
                 }
 
                 const to = generateProfileRouteFromProfileReference({
-                  orgSlug: props.organizationSlug,
+                  organization: props.organization,
                   projectSlug,
                   reference: profileId,
                   frameName: props.frameName,
@@ -637,6 +680,12 @@ function ProfileIdsSubMenu(props: {
                     {...props.contextMenu.getMenuItemProps({})}
                   >
                     <Link
+                      onClick={() => {
+                        trackAnalytics('profiling_views.flamegraph.click.profile', {
+                          organization: props.organization,
+                          profile_type: props.profileType,
+                        });
+                      }}
                       to={to}
                       css={css`
                         color: unset;
@@ -660,3 +709,7 @@ function ProfileIdsSubMenu(props: {
     </Fragment>
   );
 }
+
+const FullWidthFlex = styled(Flex)`
+  width: 100%;
+`;

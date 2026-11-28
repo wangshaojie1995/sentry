@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from sentry.features.manager import FeatureCheckBatch
     from sentry.models.organization import Organization
     from sentry.models.project import Project
+    from sentry.organizations.services.organization.model import RpcOrganization
     from sentry.users.models.user import User
     from sentry.users.services.user import RpcUser
 
@@ -31,7 +32,11 @@ class FeatureHandler:
 
     features: set[str] = set()
 
-    def __call__(self, feature: Feature, actor: User) -> bool | None:
+    def __call__(
+        self,
+        feature: Feature,
+        actor: User | RpcUser | AnonymousUser | None,
+    ) -> bool | None:
         if feature.name not in self.features:
             return None
 
@@ -43,6 +48,7 @@ class FeatureHandler:
         feature: Feature,
         actor: User | RpcUser | AnonymousUser | None,
         skip_entity: bool | None = False,
+        skip_experiment_exposure: bool = False,
     ) -> bool | None:
         raise NotImplementedError
 
@@ -53,16 +59,30 @@ class FeatureHandler:
             for (obj, feature) in batch.get_feature_objects().items()
         }
 
-    @abc.abstractmethod
     def batch_has(
         self,
         feature_names: Sequence[str],
         actor: User | RpcUser | AnonymousUser | None,
         projects: Sequence[Project] | None = None,
-        organization: Organization | None = None,
+        organization: Organization | RpcOrganization | None = None,
         batch: bool = True,
+        skip_experiment_exposure: bool = False,
     ) -> dict[str, dict[str, bool | None]] | None:
         raise NotImplementedError
+
+    def batch_has_for_organizations(
+        self,
+        feature_name: str,
+        organizations: Sequence[Organization | RpcOrganization],
+    ) -> Mapping[str, bool | None] | None:
+        raise NotImplementedError
+
+    def get_experiment_assignments(
+        self,
+        organization: Organization,
+        actor: User | RpcUser | AnonymousUser | None = None,
+    ) -> dict[str, str]:
+        return {}
 
 
 class BatchFeatureHandler(FeatureHandler):
@@ -83,7 +103,7 @@ class BatchFeatureHandler(FeatureHandler):
     def _check_for_batch(
         self,
         feature_name: str,
-        entity: Organization | User | RpcUser | AnonymousUser | None,
+        entity: Organization | RpcOrganization | User | RpcUser | AnonymousUser | None,
         actor: User | RpcUser | AnonymousUser | None,
     ) -> bool | None:
         raise NotImplementedError
@@ -93,6 +113,7 @@ class BatchFeatureHandler(FeatureHandler):
         feature: Feature,
         actor: User | RpcUser | AnonymousUser | None,
         skip_entity: bool | None = False,
+        skip_experiment_exposure: bool = False,
     ) -> bool | None:
         return self._check_for_batch(feature.name, feature.get_subject(), actor)
 

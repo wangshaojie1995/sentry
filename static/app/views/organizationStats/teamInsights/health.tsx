@@ -1,32 +1,29 @@
 import {Fragment} from 'react';
-import styled from '@emotion/styled';
 
 import * as Layout from 'sentry/components/layouts/thirds';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import NoProjectMessage from 'sentry/components/noProjectMessage';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {NoProjectMessage} from 'sentry/components/noProjectMessage';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
 import type {TeamWithProjects} from 'sentry/types/project';
-import localStorage from 'sentry/utils/localStorage';
-import useRouteAnalyticsEventNames from 'sentry/utils/routeAnalytics/useRouteAnalyticsEventNames';
-import useOrganization from 'sentry/utils/useOrganization';
+import {localStorageWrapper} from 'sentry/utils/localStorage';
+import {decodeScalar} from 'sentry/utils/queryString';
+import {useRouteAnalyticsEventNames} from 'sentry/utils/routeAnalytics/useRouteAnalyticsEventNames';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useUserTeams} from 'sentry/utils/useUserTeams';
+import {StatsHeader as Header} from 'sentry/views/organizationStats/header';
 
-import Header from '../header';
-
-import TeamStatsControls from './controls';
-import DescriptionCard from './descriptionCard';
-import TeamAlertsTriggered from './teamAlertsTriggered';
-import TeamMisery from './teamMisery';
-import TeamReleases from './teamReleases';
-import TeamStability from './teamStability';
+import {TeamStatsControls} from './controls';
+import {DescriptionCard} from './descriptionCard';
+import {TeamMiseryWrapper as TeamMisery} from './teamMisery';
+import {TeamReleases} from './teamReleases';
+import {TeamStability} from './teamStability';
 import {dataDatetime} from './utils';
 
-type Props = RouteComponentProps<{}, {}>;
-
-function TeamStatsHealth({location, router}: Props) {
+export default function TeamStatsHealth() {
+  const location = useLocation();
   const organization = useOrganization();
   const {teams, isLoading, isError} = useUserTeams();
 
@@ -36,8 +33,8 @@ function TeamStatsHealth({location, router}: Props) {
   const localStorageKey = `teamInsightsSelectedTeamId:${organization.slug}`;
 
   let localTeamId: string | null | undefined =
-    query.team ?? localStorage.getItem(localStorageKey);
-  if (localTeamId && !teams.find(team => team.id === localTeamId)) {
+    decodeScalar(query.team) ?? localStorageWrapper.getItem(localStorageKey);
+  if (localTeamId && !teams.some(team => team.id === localTeamId)) {
     localTeamId = null;
   }
   const currentTeamId = localTeamId ?? teams[0]?.id;
@@ -49,9 +46,7 @@ function TeamStatsHealth({location, router}: Props) {
   const {period, start, end, utc} = dataDatetime(query);
 
   if (teams.length === 0) {
-    return (
-      <NoProjectMessage organization={organization} superuserNeedsToBeProjectMember />
-    );
+    return <NoProjectMessage organization={organization} requireProjectMembership />;
   }
 
   if (isError) {
@@ -63,16 +58,12 @@ function TeamStatsHealth({location, router}: Props) {
       <SentryDocumentTitle title={t('Project Health')} orgSlug={organization.slug} />
       <Header organization={organization} activeTab="health" />
 
-      <Body>
-        <TeamStatsControls
-          location={location}
-          router={router}
-          currentTeam={currentTeam}
-        />
+      <div>
+        <TeamStatsControls currentTeam={currentTeam} />
 
         {isLoading && <LoadingIndicator />}
         {!isLoading && (
-          <Layout.Main fullWidth>
+          <Layout.Main width="full">
             <DescriptionCard
               title={t('Crash Free Sessions')}
               description={t(
@@ -107,20 +98,6 @@ function TeamStatsHealth({location, router}: Props) {
             </DescriptionCard>
 
             <DescriptionCard
-              title={t('Metric Alerts Triggered')}
-              description={t('Alerts triggered from the Alert Rules your team created.')}
-            >
-              <TeamAlertsTriggered
-                organization={organization}
-                projects={projects}
-                teamSlug={currentTeam!.slug}
-                period={period}
-                start={start?.toString()}
-                end={end?.toString()}
-              />
-            </DescriptionCard>
-
-            <DescriptionCard
               title={t('Number of Releases')}
               description={t('The releases that were created in your team’s projects.')}
             >
@@ -136,15 +113,7 @@ function TeamStatsHealth({location, router}: Props) {
             </DescriptionCard>
           </Layout.Main>
         )}
-      </Body>
+      </div>
     </Fragment>
   );
 }
-
-export default TeamStatsHealth;
-
-const Body = styled(Layout.Body)`
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    display: block;
-  }
-`;

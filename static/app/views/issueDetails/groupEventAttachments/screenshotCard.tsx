@@ -1,29 +1,32 @@
 import {useState} from 'react';
 import styled from '@emotion/styled';
+import {IconEllipsis} from '@sentry/icons/ellipsis';
 
-import {openModal} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
-import Card from 'sentry/components/card';
-import {openConfirmModal} from 'sentry/components/confirm';
-import {DateTime} from 'sentry/components/dateTime';
-import {DropdownMenu} from 'sentry/components/dropdownMenu';
-import ImageVisualization from 'sentry/components/events/eventTagsAndScreenshot/screenshot/imageVisualization';
-import ScreenshotModal, {
+import {openConfirmModal} from '@sentry/scraps/confirm';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import {useModal} from '@sentry/scraps/modal';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {Card} from 'sentry/components/card';
+import {ImageVisualization} from 'sentry/components/events/eventTagsAndScreenshot/screenshot/imageVisualization';
+import {
   modalCss,
+  ScreenshotModal,
 } from 'sentry/components/events/eventTagsAndScreenshot/screenshot/modal';
 import {LazyRender} from 'sentry/components/lazyRender';
-import Link from 'sentry/components/links/link';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import PanelBody from 'sentry/components/panels/panelBody';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconEllipsis} from 'sentry/icons/iconEllipsis';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {PanelBody} from 'sentry/components/panels/panelBody';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {IssueAttachment} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import {resolveHostname} from 'sentry/utils/api/resolveHostname';
 import {getShortEventId} from 'sentry/utils/events';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 type Props = {
   attachments: IssueAttachment[];
@@ -42,10 +45,14 @@ export function ScreenshotCard({
   eventId,
   onDelete,
 }: Props) {
+  const {openModal} = useModal();
+
   const organization = useOrganization();
   const [loadingImage, setLoadingImage] = useState(true);
 
-  const downloadUrl = `/api/0/projects/${organization.slug}/${projectSlug}/events/${eventId}/attachments/${eventAttachment.id}/?download=1`;
+  const downloadUrl = resolveHostname(
+    `/api/0/projects/${organization.slug}/${projectSlug}/events/${eventId}/attachments/${eventAttachment.id}/?download=1`
+  );
 
   function handleDelete() {
     trackAnalytics('issue_details.attachment_tab.screenshot_modal_deleted', {
@@ -81,9 +88,11 @@ export function ScreenshotCard({
 
   return (
     <StyledCard>
-      <CardHeader>
-        <div>
-          <AttachmentName>{eventAttachment.name}</AttachmentName>
+      <Flex justify="between" flexShrink={0} paddingBottom="md">
+        <Stack minWidth="0">
+          <Tooltip title={eventAttachment.name} showOnlyOnOverflow skipWrapper>
+            <AttachmentName>{eventAttachment.name}</AttachmentName>
+          </Tooltip>
           <div>
             <DateTime date={eventAttachment.dateCreated} /> &middot;{' '}
             <Link
@@ -94,7 +103,7 @@ export function ScreenshotCard({
               </Tooltip>
             </Link>
           </div>
-        </div>
+        </Stack>
         <DropdownMenu
           items={[
             {
@@ -115,20 +124,21 @@ export function ScreenshotCard({
                   confirmText: t('Delete'),
                 });
               },
+              priority: 'danger',
             },
           ]}
           position="bottom-end"
           trigger={triggerProps => (
-            <Button
+            <OverlayTrigger.IconButton
               {...triggerProps}
               aria-label={t('Actions')}
               size="xs"
-              borderless
+              variant="transparent"
               icon={<IconEllipsis direction="down" size="sm" />}
             />
           )}
         />
-      </CardHeader>
+      </Flex>
       <CardBody>
         <StyledPanelBody
           onClick={() => openVisualizationModal()}
@@ -144,9 +154,9 @@ export function ScreenshotCard({
               onError={() => setLoadingImage(false)}
             />
             {loadingImage && (
-              <StyledLoadingIndicator>
+              <Flex align="center" justify="center" position="absolute" inset="0">
                 <LoadingIndicator mini />
-              </StyledLoadingIndicator>
+              </Flex>
             )}
           </LazyRender>
         </StyledPanelBody>
@@ -157,26 +167,23 @@ export function ScreenshotCard({
 
 const StyledCard = styled(Card)`
   margin: 0;
+  padding: ${p => p.theme.space.md} ${p => p.theme.space.lg};
 `;
 
-const AttachmentName = styled('div')`
-  font-weight: bold;
-  ${p => p.theme.overflowEllipsis};
-`;
-
-const CardHeader = styled('div')`
-  display: flex;
-  justify-content: space-between;
-  padding: ${space(1.5)} ${space(1.5)} ${space(1.5)} ${space(2)};
+const AttachmentName = styled('span')`
+  font-weight: ${p => p.theme.font.weight.sans.medium};
+  display: block;
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 `;
 
 const CardBody = styled('div')`
-  background: ${p => p.theme.gray100};
-  padding: ${space(1)} ${space(1.5)};
   max-height: 250px;
   min-height: 250px;
   overflow: hidden;
-  border-bottom: 1px solid ${p => p.theme.gray100};
+  border-bottom: 1px solid ${p => p.theme.colors.gray100};
 `;
 
 const StyledPanelBody = styled(PanelBody)`
@@ -189,14 +196,11 @@ const StyledPanelBody = styled(PanelBody)`
   align-items: center;
   justify-content: center;
   flex: 1;
-`;
-
-const StyledLoadingIndicator = styled('div')`
-  align-self: center;
+  border-radius: ${p => p.theme.radius.md};
 `;
 
 const StyledImageVisualization = styled(ImageVisualization)`
   height: 100%;
-  z-index: 1;
+  object-fit: contain;
   border: 0;
 `;

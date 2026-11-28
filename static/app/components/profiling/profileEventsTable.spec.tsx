@@ -3,35 +3,30 @@ import {ProjectFixture} from 'sentry-fixture/project';
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import {ProfileEventsTable} from 'sentry/components/profiling/profileEventsTable';
-import ProjectsStore from 'sentry/stores/projectsStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import {FieldValueType} from 'sentry/utils/fields';
 import type {EventsResults} from 'sentry/utils/profiling/hooks/types';
 
+import {ProfileEventsTable} from './profileEventsTable';
+
 function customEncodeURIComponent(str: string) {
-  return encodeURIComponent(str).replace(/[!'()*]/g, function (c) {
+  return encodeURIComponent(str).replace(/[!'()*]/g, c => {
     return '%' + c.charCodeAt(0).toString(16);
   });
 }
 
-const project = ProjectFixture({
-  id: '1',
-  slug: 'foo',
-});
+const project = ProjectFixture({id: '1', slug: 'foo'});
 
-describe('ProfileEventsTable', function () {
-  beforeEach(function () {
+describe('ProfileEventsTable', () => {
+  beforeEach(() => {
     ProjectsStore.loadInitialData([project]);
   });
 
-  it('renders loading', function () {
-    const {organization, router} = initializeOrg();
+  it('renders loading', () => {
+    const {organization} = initializeOrg();
 
     const columns = ['count()' as const];
-    const sort = {
-      key: 'count()' as const,
-      order: 'desc' as const,
-    };
+    const sort = {key: 'count()' as const, order: 'desc' as const};
 
     render(
       <ProfileEventsTable
@@ -41,20 +36,17 @@ describe('ProfileEventsTable', function () {
         isLoading
         sort={sort}
       />,
-      {router, organization}
+      {organization}
     );
 
     expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
   });
 
-  it('renders error', function () {
-    const {organization, router} = initializeOrg();
+  it('renders error', () => {
+    const {organization} = initializeOrg();
 
     const columns = ['count()' as const];
-    const sort = {
-      key: 'count()' as const,
-      order: 'desc' as const,
-    };
+    const sort = {key: 'count()' as const, order: 'desc' as const};
 
     render(
       <ProfileEventsTable
@@ -64,20 +56,17 @@ describe('ProfileEventsTable', function () {
         isLoading={false}
         sort={sort}
       />,
-      {router, organization}
+      {organization}
     );
 
-    expect(screen.getByTestId('error-indicator')).toBeInTheDocument();
+    expect(screen.getByTestId('loading-error')).toBeInTheDocument();
   });
 
-  it('renders asc sort links on the header', function () {
-    const {organization, router} = initializeOrg();
+  it('renders asc sort links on the header', () => {
+    const {organization} = initializeOrg();
 
     const columns = ['count()' as const];
-    const sort = {
-      key: 'count()' as const,
-      order: 'desc' as const,
-    };
+    const sort = {key: 'count()' as const, order: 'desc' as const};
 
     render(
       <ProfileEventsTable
@@ -88,7 +77,7 @@ describe('ProfileEventsTable', function () {
         sort={sort}
         sortableColumns={new Set(columns)}
       />,
-      {router, organization}
+      {organization}
     );
 
     const link = screen.getByRole('link', {name: 'Count()'});
@@ -99,14 +88,11 @@ describe('ProfileEventsTable', function () {
     );
   });
 
-  it('renders desc sort links on the header', function () {
-    const {organization, router} = initializeOrg();
+  it('renders desc sort links on the header', () => {
+    const {organization} = initializeOrg();
 
     const columns = ['count()' as const];
-    const sort = {
-      key: 'count()' as const,
-      order: 'asc' as const,
-    };
+    const sort = {key: 'count()' as const, order: 'asc' as const};
 
     render(
       <ProfileEventsTable
@@ -117,7 +103,7 @@ describe('ProfileEventsTable', function () {
         sort={sort}
         sortableColumns={new Set(columns)}
       />,
-      {router, organization}
+      {organization}
     );
 
     const link = screen.getByRole('link', {name: 'Count()'});
@@ -128,8 +114,8 @@ describe('ProfileEventsTable', function () {
     );
   });
 
-  it('renders formatted values', function () {
-    const {organization, router} = initializeOrg();
+  it('renders formatted values', () => {
+    const {organization} = initializeOrg();
 
     const columns = [
       'id',
@@ -175,10 +161,7 @@ describe('ProfileEventsTable', function () {
       },
     };
 
-    const sort = {
-      key: 'transaction' as const,
-      order: 'asc' as const,
-    };
+    const sort = {key: 'transaction' as const, order: 'asc' as const};
 
     render(
       <ProfileEventsTable
@@ -189,7 +172,7 @@ describe('ProfileEventsTable', function () {
         sort={sort}
         sortableColumns={new Set(columns)}
       />,
-      {router, organization}
+      {organization}
     );
 
     // id

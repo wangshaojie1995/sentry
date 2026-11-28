@@ -3,6 +3,7 @@ from unittest import mock
 import orjson
 
 from sentry.models.activity import Activity
+from sentry.models.group import Group
 from sentry.notifications.notifications.activity.resolved_in_pull_request import (
     ResolvedInPullRequestActivityNotification,
 )
@@ -17,11 +18,11 @@ pytestmark = [requires_snuba]
 class SlackResolvedInPullRequestNotificationTest(
     SlackActivityNotificationTest, PerformanceIssueTestCase
 ):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.pull_request_url = "https://github.com/example/pull/123"
 
-    def create_notification(self, group):
+    def create_notification(self, group: Group) -> ResolvedInPullRequestActivityNotification:
         return ResolvedInPullRequestActivityNotification(
             Activity(
                 project=self.project,
@@ -32,7 +33,7 @@ class SlackResolvedInPullRequestNotificationTest(
             )
         )
 
-    def test_resolved_in_pull_request_block(self):
+    def test_resolved_in_pull_request_block(self) -> None:
         notification = self.create_notification(self.group)
         with self.tasks():
             notification.send()
@@ -56,16 +57,19 @@ class SlackResolvedInPullRequestNotificationTest(
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_PERF_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_resolved_in_pull_request_performance_issue_block_with_culprit_blocks(self, occurrence):
+    def test_resolved_in_pull_request_performance_issue_block_with_culprit_blocks(
+        self, occurrence: mock.MagicMock
+    ) -> None:
         """
         Test that a Slack message is sent with the expected payload when a performance issue is resolved in a pull request
         and block kit is enabled.
         """
         event = self.create_performance_issue()
+        assert event.group is not None
         notification = self.create_notification(event.group)
         with self.tasks():
             notification.send()
@@ -88,11 +92,11 @@ class SlackResolvedInPullRequestNotificationTest(
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_resolved_in_pull_request_generic_issue_block(self, occurrence):
+    def test_resolved_in_pull_request_generic_issue_block(self, occurrence: mock.MagicMock) -> None:
         """
         Test that a Slack message is sent with the expected payload when a generic issue type is resolved in a pull request
         and block kit is enabled.

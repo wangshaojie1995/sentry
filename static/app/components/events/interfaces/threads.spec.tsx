@@ -1,4 +1,7 @@
 import merge from 'lodash/merge';
+import {EventFixture} from 'sentry-fixture/event';
+import {ExceptionValueFixture} from 'sentry-fixture/exceptionValue';
+import {FrameFixture} from 'sentry-fixture/frame';
 import {GitHubIntegrationFixture} from 'sentry-fixture/githubIntegration';
 import {GroupFixture} from 'sentry-fixture/group';
 import {OrganizationFixture} from 'sentry-fixture/organization';
@@ -9,15 +12,17 @@ import {UserFixture} from 'sentry-fixture/user';
 
 import {render, screen, userEvent, within} from 'sentry-test/reactTestingLibrary';
 
-import {Threads} from 'sentry/components/events/interfaces/threads';
-import {displayOptions} from 'sentry/components/events/traceEventDataSection';
-import ConfigStore from 'sentry/stores/configStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import type {Event} from 'sentry/types/event';
+import {stackTraceDisplayOptionLabels} from 'sentry/components/events/traceEventDataSection';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import type {Event, Thread} from 'sentry/types/event';
 import {EntryType, EventOrGroupType} from 'sentry/types/event';
-import localStorage from 'sentry/utils/localStorage';
+import type {StacktraceType} from 'sentry/types/stacktrace';
+import {localStorageWrapper} from 'sentry/utils/localStorage';
 
-describe('Threads', function () {
+import {Threads} from './threads';
+
+describe('Threads', () => {
   const organization = OrganizationFixture();
   const project = ProjectFixture();
   const integration = GitHubIntegrationFixture();
@@ -26,10 +31,11 @@ describe('Threads', function () {
 
   beforeEach(() => {
     MockApiClient.clearMockResponses();
-    const promptResponse = {
-      dismissed_ts: undefined,
-      snoozed_ts: undefined,
-    };
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/sentry-app-components/',
+      body: [],
+    });
+    const promptResponse = {dismissed_ts: undefined, snoozed_ts: undefined};
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/prompts-activity/`,
       body: promptResponse,
@@ -38,17 +44,497 @@ describe('Threads', function () {
       url: `/projects/${organization.slug}/${project.slug}/stacktrace-link/`,
       body: {config, sourceUrl: 'https://something.io', integrations: [integration]},
     });
+    MockApiClient.addMockResponse({
+      url: `/projects/${organization.slug}/${project.slug}/`,
+      body: project,
+    });
     ProjectsStore.loadInitialData([project]);
     ConfigStore.set('user', UserFixture());
 
-    localStorage.setItem(
+    localStorageWrapper.setItem(
       `issue-details-stracktrace-display-${organization.slug}-${project.slug}`,
       JSON.stringify([])
     );
   });
 
-  describe('non native platform', function () {
-    describe('other platform', function () {
+  describe('copying selected threads', () => {
+    const stacktrace: StacktraceType = {
+      frames: [
+        FrameFixture({
+          platform: null,
+          filename: 'example.py',
+          function: 'run',
+          lineNo: 42,
+        }),
+      ],
+      framesOmitted: null,
+      registers: {},
+      hasSystemFrames: true,
+    };
+    const thread: Thread = {
+      id: 1,
+      name: 'worker',
+      crashed: true,
+      current: true,
+      stacktrace,
+      rawStacktrace: null,
+    };
+
+    beforeEach(() => {
+      Object.assign(navigator, {clipboard: {writeText: jest.fn().mockResolvedValue('')}});
+    });
+
+    it('copies a thread without an exception entry', async () => {
+      const data = {values: [thread]};
+      const event = EventFixture({
+        projectID: project.id,
+        platform: 'python',
+        entries: [{type: EntryType.THREADS, data}],
+      });
+      render(
+        <Threads
+          event={event}
+          data={data}
+          projectSlug={project.slug}
+          group={undefined}
+          groupingCurrentLevel={0}
+        />
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'Copy as'}));
+      await userEvent.click(screen.getByRole('menuitemradio', {name: 'Text'}));
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+        'Thread: worker\nTraceback (most recent call last):\n  File "example.py", line 42, in run'
+      );
+    });
+
+    it('copies the selected thread with matching exceptions or just its frames', async () => {
+      const data = {
+        values: [
+          thread,
+          {...thread, id: 2, crashed: false, current: false},
+          {...thread, id: 3, crashed: false, current: false},
+        ],
+      };
+      const event = EventFixture({
+        projectID: project.id,
+        platform: 'python',
+        entries: [
+          {
+            type: EntryType.EXCEPTION,
+            data: {
+              values: [
+                ExceptionValueFixture({
+                  type: 'CauseError',
+                  value: 'Original failure',
+                  threadId: null,
+                }),
+                ExceptionValueFixture({
+                  type: 'ExampleError',
+                  value: 'Example failure',
+                  threadId: 1,
+                  stacktrace: null,
+                }),
+                ExceptionValueFixture({
+                  type: 'SecondError',
+                  value: 'Second failure',
+                  threadId: 2,
+                  stacktrace: {
+                    ...stacktrace,
+                    frames: [
+                      FrameFixture({
+                        platform: null,
+                        filename: 'report.py',
+                        function: 'build_report',
+                        lineNo: 10,
+                      }),
+                    ],
+                  },
+                }),
+              ],
+            },
+          },
+          {type: EntryType.THREADS, data},
+        ],
+      });
+      render(
+        <Threads
+          event={event}
+          data={data}
+          projectSlug={project.slug}
+          group={undefined}
+          groupingCurrentLevel={0}
+        />
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'Copy as'}));
+      await userEvent.click(screen.getByRole('menuitemradio', {name: 'Text'}));
+      expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+        'Traceback (most recent call last):\nCauseError: Original failure\n\nTraceback (most recent call last):\n  File "example.py", line 42, in run\nExampleError: Example failure'
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'Next Thread'}));
+      await userEvent.click(screen.getByRole('button', {name: 'Copy as'}));
+      await userEvent.click(screen.getByRole('menuitemradio', {name: 'Text'}));
+      expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+        'Traceback (most recent call last):\nCauseError: Original failure\n\nTraceback (most recent call last):\n  File "report.py", line 10, in build_report\nSecondError: Second failure'
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'Next Thread'}));
+      await userEvent.click(screen.getByRole('button', {name: 'Copy as'}));
+      await userEvent.click(screen.getByRole('menuitemradio', {name: 'Text'}));
+      expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+        'Thread: worker\nTraceback (most recent call last):\n  File "example.py", line 42, in run'
+      );
+    });
+
+    it('keeps unassigned exceptions when copying a crashed thread in a mixed event', async () => {
+      const data = {values: [thread, {...thread, id: 2, crashed: false}]};
+      const event = EventFixture({
+        projectID: project.id,
+        platform: 'python',
+        entries: [
+          {
+            type: EntryType.EXCEPTION,
+            data: {
+              values: [
+                ExceptionValueFixture({type: 'CrashError', value: 'Crash failure'}),
+                ExceptionValueFixture({
+                  type: 'OtherThreadError',
+                  value: 'Other thread failure',
+                  threadId: 2,
+                  stacktrace,
+                }),
+              ],
+            },
+          },
+          {type: EntryType.THREADS, data},
+        ],
+      });
+      render(
+        <Threads
+          event={event}
+          data={data}
+          projectSlug={project.slug}
+          group={undefined}
+          groupingCurrentLevel={0}
+        />
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'Copy as'}));
+      await userEvent.click(screen.getByRole('menuitemradio', {name: 'Text'}));
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+        'Traceback (most recent call last):\n  File "example.py", line 42, in run\nCrashError: Crash failure'
+      );
+    });
+
+    it.each([1, null])(
+      'copies chains with thread-owned frames and thread ID %s',
+      async threadId => {
+        const data = {
+          values: [
+            {...thread, name: null},
+            {...thread, id: 2, crashed: false},
+          ],
+        };
+        const event = EventFixture({
+          projectID: project.id,
+          platform: 'python',
+          entries: [
+            {
+              type: EntryType.EXCEPTION,
+              data: {
+                values: [
+                  ExceptionValueFixture({
+                    type: 'CauseError',
+                    value: 'Original failure',
+                    threadId,
+                  }),
+                  ExceptionValueFixture({
+                    type: 'ExampleError',
+                    value: 'Example failure',
+                    threadId,
+                    stacktrace: null,
+                  }),
+                ],
+              },
+            },
+            {type: EntryType.THREADS, data},
+          ],
+        });
+        render(
+          <Threads
+            event={event}
+            data={data}
+            projectSlug={project.slug}
+            group={undefined}
+            groupingCurrentLevel={0}
+          />
+        );
+
+        expect(screen.getByRole('button', {name: 'Thread #1: run'})).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole('button', {name: 'Copy as'}));
+        await userEvent.click(screen.getByRole('menuitemradio', {name: 'Text'}));
+        expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+          'Traceback (most recent call last):\nCauseError: Original failure\n\nTraceback (most recent call last):\n  File "example.py", line 42, in run\nExampleError: Example failure'
+        );
+      }
+    );
+
+    it('keeps another crashed thread searchable by its exception frame', async () => {
+      const data = {
+        values: [
+          {...thread, name: 'first', stacktrace: null},
+          {
+            ...thread,
+            id: 2,
+            name: 'second',
+            stacktrace: null,
+            crashed: false,
+            current: false,
+          },
+        ],
+      };
+      const event = EventFixture({
+        projectID: project.id,
+        platform: 'python',
+        entries: [
+          {
+            type: EntryType.EXCEPTION,
+            data: {
+              values: [
+                ExceptionValueFixture({threadId: 1, stacktrace}),
+                ExceptionValueFixture({threadId: 2, stacktrace}),
+              ],
+            },
+          },
+          {type: EntryType.THREADS, data},
+        ],
+      });
+      render(
+        <Threads
+          event={event}
+          data={data}
+          projectSlug={project.slug}
+          group={undefined}
+          groupingCurrentLevel={0}
+        />
+      );
+      await userEvent.click(screen.getByRole('button', {name: 'Next Thread'}));
+      await userEvent.click(screen.getByRole('button', {name: 'Thread #2: second'}));
+      await userEvent.type(screen.getByPlaceholderText('Filter threads'), 'run');
+      expect(screen.getByRole('option', {name: /first.*run/})).toBeInTheDocument();
+    });
+
+    it('preserves redaction indicators on a later exception', () => {
+      const data = {values: [{...thread, id: 2}]};
+      const event = EventFixture({
+        projectID: project.id,
+        platform: 'python',
+        _meta: {
+          entries: {
+            0: {
+              data: {
+                values: {1: {value: {'': {rem: [['project:0', 's', 0, 0]], len: 43}}}},
+              },
+            },
+          },
+        },
+        entries: [
+          {
+            type: EntryType.EXCEPTION,
+            data: {
+              values: [
+                ExceptionValueFixture({threadId: 1, stacktrace}),
+                ExceptionValueFixture({value: null, threadId: 2, stacktrace}),
+              ],
+            },
+          },
+          {type: EntryType.THREADS, data},
+        ],
+      });
+      render(
+        <Threads
+          event={event}
+          data={data}
+          projectSlug={project.slug}
+          group={undefined}
+          groupingCurrentLevel={0}
+        />
+      );
+      expect(screen.getByText(/redacted/)).toBeInTheDocument();
+    });
+
+    it('copies unsymbolicated frames with the matching exception', async () => {
+      const data = {
+        values: [
+          {
+            ...thread,
+            rawStacktrace: {
+              ...stacktrace,
+              frames: [
+                FrameFixture({
+                  platform: 'java',
+                  module: 'a.b',
+                  function: 'c',
+                  filename: 'a.java',
+                  lineNo: 3,
+                }),
+              ],
+            },
+          },
+        ],
+      };
+      const event = EventFixture({
+        projectID: project.id,
+        platform: 'java',
+        entries: [
+          {
+            type: EntryType.EXCEPTION,
+            data: {
+              values: [
+                ExceptionValueFixture({
+                  type: 'ExampleError',
+                  value: 'Example failure',
+                  rawType: 'a',
+                  rawValue: 'Raw failure',
+                  threadId: 1,
+                }),
+              ],
+            },
+          },
+          {type: EntryType.THREADS, data},
+        ],
+      });
+      render(
+        <Threads
+          event={event}
+          data={data}
+          projectSlug={project.slug}
+          group={undefined}
+          groupingCurrentLevel={0}
+        />
+      );
+
+      await userEvent.click(screen.getByRole('button', {name: 'Display as'}));
+      await userEvent.click(screen.getByRole('option', {name: 'Unsymbolicated'}));
+      await userEvent.keyboard('{Escape}');
+      await userEvent.click(screen.getByRole('button', {name: 'Copy as'}));
+      await userEvent.click(screen.getByRole('menuitemradio', {name: 'Text'}));
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+        'a: Raw failure\n    at a.b.c(a.java:3)'
+      );
+    });
+  });
+
+  describe('thread selector', () => {
+    const stacktrace: StacktraceType = {
+      frames: [FrameFixture({function: 'run'})],
+      framesOmitted: null,
+      registers: {},
+      hasSystemFrames: false,
+    };
+
+    function renderThreads(threads: Thread[]) {
+      const data = {values: threads};
+      const event = EventFixture({
+        projectID: project.id,
+        platform: 'python',
+        entries: [{type: EntryType.THREADS, data}],
+      });
+      render(
+        <Threads
+          event={event}
+          data={data}
+          projectSlug={project.slug}
+          group={undefined}
+          groupingCurrentLevel={0}
+        />
+      );
+    }
+
+    function getOptionNames() {
+      return screen.getAllByRole('option').map(option => option.textContent);
+    }
+
+    const threads: Thread[] = [
+      {
+        id: 1,
+        name: 'main',
+        crashed: true,
+        current: true,
+        state: 'RUNNABLE',
+        stacktrace,
+        rawStacktrace: null,
+      },
+      ...[
+        {id: 2, name: 'charlie', state: 'WAITING'},
+        {id: 3, name: 'alpha', state: 'BLOCKED'},
+        {id: 4, name: 'bravo', state: 'NEW'},
+      ].map(thread => ({
+        ...thread,
+        crashed: false,
+        current: false,
+        stacktrace,
+        rawStacktrace: null,
+      })),
+    ];
+
+    it('sorts threads by the clicked column header, keeping the active thread first', async () => {
+      renderThreads(threads);
+
+      await userEvent.click(screen.getByRole('button', {name: 'Thread #1: main'}));
+      const table = screen.getByRole('table', {name: 'Sort threads'});
+      const idOrder = getOptionNames();
+      await userEvent.click(within(table).getByRole('button', {name: 'Name'}));
+      const nameAscendingOrder = getOptionNames();
+      const nameAscendingSort = within(table)
+        .getAllByRole('columnheader')
+        .map(header => header.getAttribute('aria-sort'));
+      await userEvent.click(within(table).getByRole('button', {name: 'Name'}));
+
+      expect(idOrder).toEqual([
+        '#1mainrunRunnable',
+        '#2charlierunWaiting',
+        '#3alpharunBlocked',
+        '#4bravorunNew',
+      ]);
+      expect(nameAscendingOrder).toEqual([
+        '#1mainrunRunnable',
+        '#3alpharunBlocked',
+        '#4bravorunNew',
+        '#2charlierunWaiting',
+      ]);
+      expect(nameAscendingSort).toEqual([null, null, 'ascending', null, null]);
+      expect(getOptionNames()).toEqual([
+        '#1mainrunRunnable',
+        '#2charlierunWaiting',
+        '#4bravorunNew',
+        '#3alpharunBlocked',
+      ]);
+      expect(within(table).getByRole('columnheader', {name: 'Name'})).toHaveAttribute(
+        'aria-sort',
+        'descending'
+      );
+    });
+
+    it('omits the state column when no thread has a known state', async () => {
+      renderThreads(threads.map(thread => ({...thread, state: undefined})));
+
+      await userEvent.click(screen.getByRole('button', {name: 'Thread #1: main'}));
+
+      expect(
+        within(screen.getByRole('table', {name: 'Sort threads'}))
+          .getAllByRole('columnheader')
+          .map(header => header.textContent)
+      ).toEqual(['', 'ID', 'Name', 'Label']);
+      expect(getOptionNames()[0]).toBe('#1mainrun');
+    });
+  });
+
+  describe('non native platform', () => {
+    describe('other platform', () => {
       const event: Event = {
         id: '020eb33f6ce64ed6adc60f8993535816',
         groupID: '68',
@@ -231,20 +717,19 @@ describe('Threads', function () {
         group: undefined,
       };
 
-      it('renders', async function () {
-        render(<Threads {...props} />, {
-          organization,
-        });
+      it('renders', async () => {
+        render(<Threads {...props} />, {organization});
 
         // Title
         expect(
-          await screen.findByRole('heading', {name: 'Stack Trace'})
+          await screen.findByRole('region', {name: 'Stack Trace'})
         ).toBeInTheDocument();
 
         // Actions
         expect(screen.getByRole('radio', {name: 'Full Stack Trace'})).toBeInTheDocument();
         expect(screen.getByRole('radio', {name: 'Full Stack Trace'})).not.toBeChecked();
-        expect(screen.getByRole('button', {name: 'Options'})).toBeInTheDocument();
+        expect(screen.getByRole('button', {name: 'Display as'})).toBeInTheDocument();
+        expect(screen.getByRole('button', {name: 'Copy as'})).toBeInTheDocument();
 
         // Stack Trace
         expect(
@@ -256,7 +741,7 @@ describe('Threads', function () {
         expect(screen.queryAllByTestId('line')).toHaveLength(3);
       });
 
-      it('toggle full stack trace button', async function () {
+      it('toggle full stack trace button', async () => {
         render(<Threads {...props} />, {organization});
 
         expect(screen.queryAllByTestId('line')).toHaveLength(3);
@@ -270,7 +755,7 @@ describe('Threads', function () {
         expect(screen.queryAllByTestId('line')).toHaveLength(4);
       });
 
-      it('toggle sort by display option', async function () {
+      it('toggle sort by display option', async () => {
         render(<Threads {...props} />, {organization});
 
         expect(
@@ -310,14 +795,14 @@ describe('Threads', function () {
         ).toBeInTheDocument();
       });
 
-      it('check display options', async function () {
+      it('check display options', async () => {
         render(<Threads {...props} />, {organization});
 
-        await userEvent.click(screen.getByRole('button', {name: 'Options'}));
+        await userEvent.click(screen.getByRole('button', {name: 'Display as'}));
 
         expect(await screen.findByText('Display')).toBeInTheDocument();
 
-        Object.entries(displayOptions).forEach(([key, value]) => {
+        Object.entries(stackTraceDisplayOptionLabels).forEach(([key, value]) => {
           if (key === 'minified' || key === 'raw-stack-trace') {
             expect(screen.getByText(value)).toBeInTheDocument();
             return;
@@ -327,7 +812,7 @@ describe('Threads', function () {
         });
 
         // Hover over the Minified option
-        await userEvent.hover(screen.getByText(displayOptions.minified));
+        await userEvent.hover(screen.getByText(stackTraceDisplayOptionLabels.minified));
 
         // Minified option is disabled
         expect(
@@ -335,9 +820,8 @@ describe('Threads', function () {
         ).toBeInTheDocument();
       });
 
-      it('renders suspect commits', async function () {
+      it('renders suspect commits', async () => {
         const user = UserFixture();
-        user.options.prefersIssueDetailsStreamlinedUI = true;
         ConfigStore.set('user', user);
         const group = GroupFixture();
         const committers = [
@@ -357,13 +841,9 @@ describe('Threads', function () {
         MockApiClient.addMockResponse({
           method: 'GET',
           url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/committers/`,
-          body: {
-            committers,
-          },
+          body: {committers},
         });
-        render(<Threads {...props} group={group} />, {
-          organization,
-        });
+        render(<Threads {...props} group={group} />, {organization});
         expect(await screen.findByText('Stack Trace')).toBeInTheDocument();
 
         // Suspect commits
@@ -372,8 +852,8 @@ describe('Threads', function () {
     });
   });
 
-  describe('native platform', function () {
-    describe('cocoa', function () {
+  describe('native platform', () => {
+    describe('cocoa', () => {
       const event: Event = {
         id: 'bfe4379d82934b2b91d70b1167bcae8d',
         groupID: '24',
@@ -909,7 +1389,7 @@ describe('Threads', function () {
         group: undefined,
       };
 
-      it('renders', async function () {
+      it('renders', async () => {
         render(<Threads {...props} />, {organization});
         // Title
         const threadSelector = await screen.findByTestId('thread-selector');
@@ -919,7 +1399,8 @@ describe('Threads', function () {
         // Actions
         expect(screen.getByRole('radio', {name: 'Full Stack Trace'})).toBeInTheDocument();
         expect(screen.getByRole('radio', {name: 'Full Stack Trace'})).not.toBeChecked();
-        expect(screen.getByRole('button', {name: 'Options'})).toBeInTheDocument();
+        expect(screen.getByRole('button', {name: 'Display as'})).toBeInTheDocument();
+        expect(screen.getByRole('button', {name: 'Copy as'})).toBeInTheDocument();
 
         expect(screen.getByText('Threads')).toBeInTheDocument();
         expect(screen.getByText('Thread State')).toBeInTheDocument();
@@ -937,7 +1418,7 @@ describe('Threads', function () {
         expect(screen.queryAllByTestId('stack-trace-frame')).toHaveLength(3);
       });
 
-      it('renders thread state and lock reason', async function () {
+      it('renders thread state and lock reason', async () => {
         const newProps = {...props, organization};
         render(<Threads {...newProps} />, {organization});
         // Title
@@ -954,7 +1435,8 @@ describe('Threads', function () {
         // Actions
         expect(screen.getByRole('radio', {name: 'Full Stack Trace'})).toBeInTheDocument();
         expect(screen.getByRole('radio', {name: 'Full Stack Trace'})).not.toBeChecked();
-        expect(screen.getByRole('button', {name: 'Options'})).toBeInTheDocument();
+        expect(screen.getByRole('button', {name: 'Display as'})).toBeInTheDocument();
+        expect(screen.getByRole('button', {name: 'Copy as'})).toBeInTheDocument();
 
         // Stack Trace
         expect(screen.getByRole('heading', {name: 'EXC_BAD_ACCESS'})).toBeInTheDocument();
@@ -968,7 +1450,7 @@ describe('Threads', function () {
         expect(screen.queryAllByTestId('stack-trace-frame')).toHaveLength(3);
       });
 
-      it('hides thread tag event entry if none', async function () {
+      it('hides thread tag event entry if none', async () => {
         const newProps = {
           ...props,
           data: {
@@ -1000,11 +1482,7 @@ describe('Threads', function () {
                     },
                   ],
                   framesOmitted: null,
-                  registers: {
-                    cpsr: '0x60000000',
-                    fp: '0x16fd79870',
-                    lr: '0x10008c5ac',
-                  },
+                  registers: {cpsr: '0x60000000', fp: '0x16fd79870', lr: '0x10008c5ac'},
                   hasSystemFrames: true,
                 },
                 rawStacktrace: null,
@@ -1013,11 +1491,13 @@ describe('Threads', function () {
           },
         };
         render(<Threads {...newProps} />, {organization});
-        expect(await screen.findByTestId('event-section-threads')).toBeInTheDocument();
+        expect(
+          await screen.findByRole('region', {name: 'Stack Trace'})
+        ).toBeInTheDocument();
         expect(screen.queryByText('Thread Tags')).not.toBeInTheDocument();
       });
 
-      it('maps android vm states to java vm states', async function () {
+      it('maps android vm states to java vm states', async () => {
         const newEvent = {...event};
         const threadsEntry = newEvent.entries[1]!.data as React.ComponentProps<
           typeof Threads
@@ -1055,15 +1535,7 @@ describe('Threads', function () {
           rawStacktrace: null,
           state: 'WaitingPerformingGc',
         };
-        threadsEntry.values = [
-          {
-            ...thread,
-          },
-          {
-            ...thread,
-            id: 1,
-          },
-        ];
+        threadsEntry.values = [{...thread}, {...thread, id: 1}];
 
         const newProps = {...props, event: newEvent};
         render(<Threads {...newProps} />, {organization});
@@ -1077,7 +1549,7 @@ describe('Threads', function () {
         expect(screen.getAllByText('Waiting')).toHaveLength(2);
       });
 
-      it('toggle full stack trace button', async function () {
+      it('toggle full stack trace button', async () => {
         render(<Threads {...props} />, {organization});
 
         expect(screen.queryAllByTestId('stack-trace-frame')).toHaveLength(3);
@@ -1091,7 +1563,7 @@ describe('Threads', function () {
         expect(screen.queryAllByTestId('stack-trace-frame')).toHaveLength(4);
       });
 
-      it('toggle sort by option', async function () {
+      it('toggle sort by option', async () => {
         render(<Threads {...props} />, {organization});
 
         expect(
@@ -1136,19 +1608,21 @@ describe('Threads', function () {
         ).toBeInTheDocument();
       });
 
-      it('check display options', async function () {
+      it('check display options', async () => {
         render(<Threads {...props} />, {organization});
 
-        await userEvent.click(screen.getByRole('button', {name: 'Options'}));
+        await userEvent.click(screen.getByRole('button', {name: 'Display as'}));
 
         expect(await screen.findByText('Display')).toBeInTheDocument();
 
-        Object.values(displayOptions).forEach(value => {
+        Object.values(stackTraceDisplayOptionLabels).forEach(value => {
           expect(screen.getByText(value)).toBeInTheDocument();
         });
 
         // Hover over absolute file paths option
-        await userEvent.hover(screen.getByText(displayOptions['absolute-file-paths']));
+        await userEvent.hover(
+          screen.getByText(stackTraceDisplayOptionLabels['absolute-file-paths'])
+        );
 
         // Absolute file paths option is disabled
         expect(
@@ -1156,7 +1630,7 @@ describe('Threads', function () {
         ).toBeInTheDocument();
 
         // Hover over Minified option
-        await userEvent.hover(screen.getByText(displayOptions.minified));
+        await userEvent.hover(screen.getByText(stackTraceDisplayOptionLabels.minified));
 
         // Minified option is disabled
         expect(
@@ -1171,7 +1645,9 @@ describe('Threads', function () {
         ).toBeInTheDocument();
 
         // Click on verbose function name option
-        await userEvent.click(screen.getByText(displayOptions['verbose-function-names']));
+        await userEvent.click(
+          screen.getByText(stackTraceDisplayOptionLabels['verbose-function-names'])
+        );
 
         // Function name is now verbose
         expect(
@@ -1186,7 +1662,9 @@ describe('Threads', function () {
         ).toBeInTheDocument();
 
         // Click on absolute file paths option
-        await userEvent.click(screen.getByText(displayOptions['absolute-addresses']));
+        await userEvent.click(
+          screen.getByText(stackTraceDisplayOptionLabels['absolute-addresses'])
+        );
 
         // Address is now absolute
         expect(
@@ -1194,12 +1672,15 @@ describe('Threads', function () {
         ).toBeInTheDocument();
 
         MockApiClient.addMockResponse({
-          url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report?minified=false`,
+          url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report`,
+          match: [MockApiClient.matchQuery({minified: 'false', thread_id: '0'})],
           body: '',
         });
 
         // Click on raw stack trace option
-        await userEvent.click(screen.getByText(displayOptions['raw-stack-trace']));
+        await userEvent.click(
+          screen.getByText(stackTraceDisplayOptionLabels['raw-stack-trace'])
+        );
 
         // Download button is displayed
         expect(screen.getByRole('button', {name: 'Download'})).toBeInTheDocument();
@@ -1219,7 +1700,7 @@ describe('Threads', function () {
         expect(screen.getByRole('option', {name: 'Raw stack trace'})).toBeInTheDocument();
       });
 
-      it('uses thread label in selector if name not available', async function () {
+      it('uses thread label in selector if name not available', async () => {
         const newEvent = {...event};
         const threadsEntry = newEvent.entries[1]!.data as React.ComponentProps<
           typeof Threads
@@ -1256,15 +1737,7 @@ describe('Threads', function () {
           },
           rawStacktrace: null,
         };
-        threadsEntry.values = [
-          {
-            ...thread,
-          },
-          {
-            ...thread,
-            id: 1,
-          },
-        ];
+        threadsEntry.values = [{...thread}, {...thread, id: 1}];
         const newProps = {...props, event: newEvent};
         render(<Threads {...newProps} />, {organization});
         // Title
@@ -1273,7 +1746,7 @@ describe('Threads', function () {
         within(threadSelector).getByText('ViewController.causeCrash');
       });
 
-      it('can navigate to next/previous thread', async function () {
+      it('can navigate to next/previous thread', async () => {
         render(<Threads {...props} />, {organization});
         const threadSelector = await screen.findByTestId('thread-selector');
         expect(threadSelector).toHaveTextContent('Thread #0');
@@ -1285,47 +1758,72 @@ describe('Threads', function () {
         expect(threadSelector).toHaveTextContent('Thread #0');
       });
 
-      it('renders raw stack trace', async function () {
+      it('renders raw stack trace', async () => {
+        const activeThreadId = 123;
+
         MockApiClient.addMockResponse({
-          url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report?minified=false`,
+          url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report`,
+          match: [
+            MockApiClient.matchQuery({
+              minified: 'false',
+              thread_id: String(activeThreadId),
+            }),
+          ],
           body: 'crash report content',
         });
         MockApiClient.addMockResponse({
-          url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report?minified=true`,
+          url: `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report`,
+          match: [
+            MockApiClient.matchQuery({
+              minified: 'true',
+              thread_id: String(activeThreadId),
+            }),
+          ],
           body: 'crash report content (minified)',
         });
 
         // Need rawStacktrace: true to enable the "minified" option in the UI
         const eventWithMinifiedOption = merge({}, event, {
-          entries: [{data: {values: [{rawStacktrace: true}]}}],
+          entries: [
+            {data: {values: [{rawStacktrace: true, threadId: activeThreadId}]}},
+            {data: {values: [{id: activeThreadId}]}},
+          ],
         });
-        render(<Threads {...props} event={eventWithMinifiedOption} />, {organization});
+        const threadsEntry = eventWithMinifiedOption.entries[1]!
+          .data as React.ComponentProps<typeof Threads>['data'];
+        render(
+          <Threads {...props} data={threadsEntry} event={eventWithMinifiedOption} />,
+          {organization}
+        );
 
-        await userEvent.click(screen.getByRole('button', {name: 'Options'}));
+        await userEvent.click(screen.getByRole('button', {name: 'Display as'}));
         expect(await screen.findByText('Display')).toBeInTheDocument();
 
         // Click on raw stack trace option
-        await userEvent.click(screen.getByText(displayOptions['raw-stack-trace']));
+        await userEvent.click(
+          await screen.findByText(stackTraceDisplayOptionLabels['raw-stack-trace'])
+        );
 
         // Raw crash report content should be displayed
         await screen.findByText('crash report content');
 
-        // Download button should have correct URL
+        // Download button should have correct URL, including the active
+        // (crashed) thread id so the report is sorted with that thread first.
         expect(screen.getByRole('button', {name: 'Download'})).toHaveAttribute(
           'href',
-          `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report?minified=false&download=1`
+          `/api/0/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report?minified=false&thread_id=${activeThreadId}&download=1`
         );
 
         // Click on minified option
-        await userEvent.click(screen.getByText(displayOptions.minified));
+        await userEvent.click(screen.getByText(stackTraceDisplayOptionLabels.minified));
 
         // Raw crash report content should be displayed (now with minified response)
         await screen.findByText('crash report content (minified)');
 
-        // Download button should nonw have minified=true
+        // Download button should now have minified=true
         expect(screen.getByRole('button', {name: 'Download'})).toHaveAttribute(
           'href',
-          `/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report?minified=true&download=1`
+          `/api/0/projects/${organization.slug}/${project.slug}/events/${event.id}/apple-crash-report?minified=true&thread_id=${activeThreadId}&download=1`
         );
       });
     });

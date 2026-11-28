@@ -14,11 +14,10 @@ This document is structured by resource with each resource having actions that c
 ## Replays [/organizations/<organization_id_or_slug>/replays/]
 
 - Parameters
-
   - field (optional, string)
   - environment (optional, string)
   - project (optional, string)
-  - sort (optional, string)
+  - sort, sortBy, orderBy (optional, string)
     Default: -startedAt
     Members: + projectId + -projectId + startedAt + -startedAt + finishedAt + -finishedAt + duration + -duration + countErrors + -countErrors
   - statsPeriod (optional, string) - A positive integer suffixed with a unit type.
@@ -121,10 +120,7 @@ Retrieve a collection of replays.
     "data": [
       {
         "activity": 5,
-        "browser": {
-          "name": "Chome",
-          "version": "103.0.38"
-        },
+        "browser": {"name": "Chome", "version": "103.0.38"},
         "count_dead_clicks": 6,
         "count_rage_clicks": 1,
         "count_errors": 1,
@@ -144,21 +140,13 @@ Retrieve a collection of replays.
         "has_viewed": true,
         "id": "7e07485f-12f9-416b-8b14-26260799b51f",
         "is_archived": false,
-        "os": {
-          "name": "iOS",
-          "version": "16.2"
-        },
+        "os": {"name": "iOS", "version": "16.2"},
         "platform": "Sentry",
         "project_id": "639195",
         "releases": ["version@1.4"],
-        "sdk": {
-          "name": "Thundercat",
-          "version": "27.1"
-        },
+        "sdk": {"name": "Thundercat", "version": "27.1"},
         "started_at": "2022-07-07T14:05:57.909921",
-        "tags": {
-          "hello": ["world", "Lionel Richie"]
-        },
+        "tags": {"hello": ["world", "Lionel Richie"]},
         "trace_ids": ["7e07485f-12f9-416b-8b14-26260799b51f"],
         "urls": ["/organizations/abc123/issues"],
         "user": {
@@ -188,10 +176,7 @@ Retrieve a single replay instance.
   {
     "data": {
       "activity": 5,
-      "browser": {
-        "name": "Chome",
-        "version": "103.0.38"
-      },
+      "browser": {"name": "Chome", "version": "103.0.38"},
       "count_dead_clicks": 6,
       "count_rage_clicks": 1,
       "count_errors": 1,
@@ -210,21 +195,13 @@ Retrieve a single replay instance.
       "finished_at": "2022-07-07T14:15:33.201019",
       "has_viewed": false,
       "id": "7e07485f-12f9-416b-8b14-26260799b51f",
-      "os": {
-        "name": "iOS",
-        "version": "16.2"
-      },
+      "os": {"name": "iOS", "version": "16.2"},
       "platform": "Sentry",
       "project_id": "639195",
       "releases": ["version@1.4"],
-      "sdk": {
-        "name": "Thundercat",
-        "version": "27.1"
-      },
+      "sdk": {"name": "Thundercat", "version": "27.1"},
       "started_at": "2022-07-07T14:05:57.909921",
-      "tags": {
-        "hello": ["world", "Lionel Richie"]
-      },
+      "tags": {"hello": ["world", "Lionel Richie"]},
       "trace_ids": ["7e07485f-12f9-416b-8b14-26260799b51f"],
       "urls": ["/organizations/abc123/issues"],
       "user": {
@@ -247,9 +224,8 @@ Deletes a replay instance.
 ## Replay Selectors [/organizations/<organization_id_or_slug>/replay-selectors/]
 
 - Parameters
-
   - project (optional, string)
-  - sort (optional, string)
+  - sort, sortBy, orderBy (optional, string)
     Default: -count_dead_clicks
     Members:
     - count_dead_clicks
@@ -266,6 +242,7 @@ Deletes a replay instance.
     - w
   - start (optional, string) - ISO 8601 format (`YYYY-MM-DDTHH:mm:ss.sssZ`)
   - end (optional, string) - ISO 8601 format. Required if `start` is set.
+  - environment (optional, string)
   - per_page (optional, number)
     Default: 10
   - offset (optional, number)
@@ -428,13 +405,7 @@ Retrieve a collection of tag keys associated with the replays dataset.
 - Response 200
 
   ```json
-  [
-    {
-      "key": "plan.total_members",
-      "name": "Plan.Total Members",
-      "totalValues": 630661
-    }
-  ]
+  [{"key": "plan.total_members", "name": "Plan.Total Members", "totalValues": 630661}]
   ```
 
 ## Replay Tag Values [/projects/<organization_id_or_slug>/<project_id_or_slug>/replays/tags/<key>/values/]
@@ -512,14 +483,7 @@ Retrieve a collection of click events associated with a replay.
 - Response 200
 
   ```json
-  {
-    "data": [
-      {
-        "node_id": 339,
-        "timestamp": 1681226444
-      }
-    ]
-  }
+  {"data": [{"node_id": 339, "timestamp": 1681226444}]}
   ```
 
 ## Replay Viewed By [/projects/<organization_id_or_slug>/<project_id_or_slug>/replays/<replay_id>/viewed-by/]
@@ -553,11 +517,7 @@ Retrieve a collection of click events associated with a replay.
           "isStaff": false,
           "experiments": {},
           "emails": [
-            {
-              "id": "2231333",
-              "email": "some.body@sentry.io",
-              "is_verified": true
-            }
+            {"id": "2231333", "email": "some.body@sentry.io", "is_verified": true}
           ],
           "avatar": {
             "avatarType": "upload",
@@ -576,9 +536,185 @@ Retrieve a collection of click events associated with a replay.
 A POST request is issued with no body. The URL and authorization context is used to construct a new viewed replay entry.
 
 - Request
-
   - Headers
 
     Cookie: \_ga=GA1.2.17576183...
 
 - Response 204
+
+## Replay Summary [/projects/<organization_id_or_slug>/<project_id_or_slug>/replays/<replay_id>/summarize/]
+
+### Fetch Replay Summary Task State [GET]
+
+Retrieve the last status of a replay summary task. If the status is "completed", summary results are returned in `data`.
+
+| Column                        | Type             | Description                                                                                                            |
+| ----------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| status                        | str              | One of "processing", "not_started", "error", or "completed".                                                           |
+| created_at                    | optional[str]    | Time this status was last updated. ISO 8601 format. Null if not started.                                               |
+| num_segments                  | optional[number] | The number of replay segments used for this summary. E.g. 8 means the first 8 segments were used. Null if not started. |
+| data                          | optional[object] | The summary results. Null if not completed.                                                                            |
+| data.title                    | str              | The main title of the user journey summary.                                                                            |
+| data.summary                  | str              | A concise summary featuring the highlights of the user's journey while using the application.                          |
+| data.time_ranges              | list[TimeRange]  | A list of TimeRange objects.                                                                                           |
+| data.time_ranges.period_start | number           | The start time (UNIX timestamp) of the analysis window.                                                                |
+| data.time_ranges.period_end   | number           | The end time (UNIX timestamp) of the analysis window.                                                                  |
+| data.time_ranges.period_title | str              | A concise summary utilizing 9 words or fewer describing what happened during the time range.                           |
+
+- Response 200
+
+  ```json
+  {
+    "status": "completed",
+    "created_at": "2025-06-06T14:05:57.909921",
+    "num_segments": 5,
+    "data": {
+      "title": "Something Happened",
+      "summary": "The application broke",
+      "time_ranges": [
+        {
+          "period_start": 1749584581.5356228,
+          "period_end": 1749584992.912,
+          "period_title": "Second Replay Load Failure"
+        }
+      ]
+    }
+  }
+  ```
+
+  ```json
+  {
+    "status": "error",
+    "created_at": "2025-06-06T14:05:11.909921",
+    "num_segments": 5,
+    "data": null
+  }
+  ```
+
+  ```json
+  {"status": "not_started", "created_at": null, "num_segments": null, "data": null}
+  ```
+
+### Submit a Replay Summary Task [POST]
+
+Submit a task to generate a replay summary for the first `num_segments` segments of the replay recording. This will overwrite any previous task state. If an older task is processing the same replay and `num_segments`, the new task will be dropped. If `num_segments` has increased or the other task is too old, the new one will overwrite it.
+
+- Request
+
+  ```json
+  {"num_segments": 5, "temperature": 0.3}
+  ```
+
+  To summarize the whole replay, submit an up-to-date segment count in `num_segments`. `temperature` must be a number between 0 and 1 (inclusive).
+  Higher `temperature` causes more randomness in the results. Submitting it is optional - defaults to 0.2.
+
+- Response 200 (Empty Response)
+
+  ```json
+  {}
+  ```
+
+## Replay Deletion Jobs [/projects/<organization_id_or_slug>/<project_id_or_slug>/replays/jobs/delete/]
+
+- Parameters
+  - per_page (optional, number)
+    Default: 10
+  - offset (optional, number)
+    Default: 0
+
+### List Replay Deletion Jobs [GET]
+
+Retrieve a collection of replay delete jobs.
+
+**Attributes**
+
+| Column       | Type         | Description                                                                                                                |
+| ------------ | ------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| id           | string       | -                                                                                                                          |
+| dateCreated  | string       | -                                                                                                                          |
+| dateUpdated  | string       | -                                                                                                                          |
+| rangeStart   | string       | The minimum UTC timestamp in the deletion range.                                                                           |
+| rangeEnd     | string       | The maximum UTC timestamp in the deletion range.                                                                           |
+| environments | list[string] | The environment to delete replays from. If not specified, applies to all environments                                      |
+| status       | string       | The status of the deletion job. One of `pending`, `in-progress`, `completed` or `failed`.                                  |
+| query        | string       | The query string which matches the to-be-deleted replays. Conforms to https://docs.sentry.io/concepts/search/#query-syntax |
+| countDeleted | number       | The count of replays deleted by the job.                                                                                   |
+
+- Response 200
+
+  ```json
+  {
+    "data": [
+      {
+        "id": 23,
+        "dateCreated": "2025-06-06T14:05:57.909921",
+        "dateUpdated": "2025-06-06T14:05:57.909921",
+        "rangeStart": "2025-06-01T00:00:00.000000",
+        "rangeEnd": "2025-06-04T00:00:00.000000",
+        "environments": ["production"],
+        "status": "in-progress",
+        "query": "release:2.3.0 AND url:*/billing*",
+        "countDeleted": 104
+      }
+    ]
+  }
+  ```
+
+### Create a Replay Batch Deletion Job [POST]
+
+Delete a collection of replays. Deletes are throttled and will take some time to complete. The number of events expected to be deleted is returned on the meta object. This number is ephemeral and can change. It is only returned for informational reasons.
+
+- Request
+
+  ```json
+  {
+    "data": {
+      "rangeStart": "2025-06-01T00:00:00.000000",
+      "rangeEnd": "2025-06-04T00:00:00.000000",
+      "environments": ["production"],
+      "query": "release:2.3.0 AND url:*/billing*"
+    }
+  }
+  ```
+
+- Response 201
+
+  ```json
+  {
+    "data": {
+      "id": 23,
+      "dateCreated": "2025-06-06T14:05:57.909921",
+      "dateUpdated": "2025-06-06T14:05:57.909921",
+      "rangeStart": "2025-06-01T00:00:00.000000",
+      "rangeEnd": "2025-06-04T00:00:00.000000",
+      "environments": ["production"],
+      "status": "pending",
+      "query": "release:2.3.0 AND url:*/billing*",
+      "countDeleted": 0
+    }
+  }
+  ```
+
+## Replay Delete Job [/projects/<organization_id_or_slug>/<project_id_or_slug>/replays/jobs/delete/<id>/]
+
+### Get Replay Delete Job [GET]
+
+Fetch a replay delete job instance.
+
+- Response 200
+
+  ```json
+  {
+    "data": {
+      "id": 23,
+      "dateCreated": "2025-06-06T14:05:57.909921",
+      "dateUpdated": "2025-06-06T14:05:57.909921",
+      "rangeStart": "2025-06-01T00:00:00.000000",
+      "rangeEnd": "2025-06-04T00:00:00.000000",
+      "environments": ["production"],
+      "status": "pending",
+      "query": "release:2.3.0 AND url:*/billing*",
+      "countDeleted": 1452667
+    }
+  }
+  ```

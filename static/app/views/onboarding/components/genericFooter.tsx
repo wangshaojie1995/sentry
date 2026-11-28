@@ -1,30 +1,44 @@
-import styled from '@emotion/styled';
 import {motion} from 'framer-motion';
 
-import testableTransition from 'sentry/utils/testableTransition';
+import {
+  Container,
+  type ContainerProps,
+  Grid,
+  type GridProps,
+} from '@sentry/scraps/layout';
 
-const GenericFooter = styled((props: React.ComponentProps<typeof motion.div>) => (
-  <motion.div
-    initial="initial"
-    animate="animate"
-    exit="exit"
-    variants={{animate: {}}}
-    transition={testableTransition({
-      staggerChildren: 0.2,
-    })}
-    {...props}
-  />
-))`
-  width: 100%;
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  height: 72px;
-  z-index: 100;
-  display: flex;
-  background-color: ${p => p.theme.background};
-  justify-content: space-between;
-  box-shadow: ${p => p.theme.dropShadowHeavyTop};
-`;
+import {ONBOARDING_STAGGER} from 'sentry/views/onboarding/animations';
 
-export default GenericFooter;
+export const FOOTER_HEIGHT = '72px';
+
+const footerChromeProps = {
+  position: 'fixed',
+  bottom: 0,
+  left: 0,
+  width: '100%',
+  height: FOOTER_HEIGHT,
+  background: 'primary',
+  borderTop: 'secondary',
+  style: {zIndex: 100},
+} as const satisfies ContainerProps;
+
+export function GridFooter(props: React.ComponentProps<typeof motion.div> & GridProps) {
+  return (
+    <Container {...footerChromeProps} containerType="inline-size">
+      <MotionGrid
+        height="100%"
+        align="center"
+        gap="md"
+        // Equal tracks center the status under the page content, but on narrow
+        // screens they squeeze the buttons, so sizing the side tracks to their
+        // content leaves the middle track whatever width is left.
+        columns={{zero: 'auto 1fr auto', xl: 'repeat(3, 1fr)'}}
+        padding={{zero: '0 md', md: '0 3xl'}}
+        {...ONBOARDING_STAGGER}
+        {...props}
+      />
+    </Container>
+  );
+}
+
+const MotionGrid = motion.create(Grid);

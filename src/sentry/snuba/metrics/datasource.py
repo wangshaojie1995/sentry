@@ -32,16 +32,15 @@ from sentry.sentry_metrics.utils import (
     bulk_reverse_resolve_tag_value,
     resolve_tag_key,
 )
-from sentry.sentry_metrics.visibility import get_metrics_blocking_state
-from sentry.snuba.dataset import Dataset, EntityKey
+from sentry.snuba.dataset import Dataset
 from sentry.snuba.metrics.fields import run_metrics_query
 from sentry.snuba.metrics.fields.base import (
-    SnubaDataType,
+    CompositeEntityDerivedMetric,
     get_derived_metrics,
     org_id_from_projects,
 )
 from sentry.snuba.metrics.naming_layer.mapping import get_mri
-from sentry.snuba.metrics.naming_layer.mri import is_custom_measurement, is_mri, parse_mri
+from sentry.snuba.metrics.naming_layer.mri import is_mri
 from sentry.snuba.metrics.query import DeprecatingMetricsQuery, Groupable, MetricField
 from sentry.snuba.metrics.query_builder import (
     SnubaQueryBuilder,
@@ -49,13 +48,11 @@ from sentry.snuba.metrics.query_builder import (
     translate_meta_results,
 )
 from sentry.snuba.metrics.utils import (
-    AVAILABLE_GENERIC_OPERATIONS,
-    CUSTOM_MEASUREMENT_DATASETS,
-    METRIC_TYPE_TO_ENTITY,
     UNALLOWED_TAGS,
     DerivedMetricParseException,
     MetricDoesNotExistInIndexer,
-    MetricMeta,
+    MetricEntity,
+    MetricOperationType,
     MetricType,
     NotSupportedOverCompositeEntityException,
     Tag,
@@ -77,31 +74,9 @@ __all__ = (
 logger = logging.getLogger(__name__)
 
 
-def _get_metrics_for_entity(
-    entity_key: EntityKey,
-    project_ids: Sequence[int],
-    org_id: int,
-    use_case_id: UseCaseID,
-    start: datetime | None = None,
-    end: datetime | None = None,
-) -> list[SnubaDataType]:
-    return run_metrics_query(
-        entity_key=entity_key,
-        select=[Column("metric_id")],
-        groupby=[Column("metric_id")],
-        where=[Condition(Column("use_case_id"), Op.EQ, use_case_id.value)],
-        referrer="snuba.metrics.get_metrics_names_for_entity",
-        project_ids=project_ids,
-        org_id=org_id,
-        use_case_id=use_case_id,
-        start=start,
-        end=end,
-    )
-
-
 def get_available_derived_metrics(
     projects: Sequence[Project],
-    supported_metric_ids_in_entities: dict[MetricType, Sequence[int]],
+    supported_metric_ids_in_entities: dict[MetricType, list[int]],
     use_case_id: UseCaseID,
 ) -> set[str]:
     """
@@ -140,76 +115,20 @@ def get_available_derived_metrics(
         # derived metric and check if they have already been found and if that is the case,
         # then we add that instance of composite metric to the found derived metric.
         composite_derived_metric_obj = all_derived_metrics[composite_derived_metric_mri]
+        assert isinstance(composite_derived_metric_obj, CompositeEntityDerivedMetric), (
+            composite_derived_metric_obj
+        )
         single_entity_constituents = (
             composite_derived_metric_obj.naively_generate_singular_entity_constituents(use_case_id)
         )
         if single_entity_constituents.issubset(found_derived_metrics):
             found_derived_metrics.add(composite_derived_metric_obj.metric_mri)
 
-    all_derived_metrics = set(get_derived_metrics().keys())
-    return found_derived_metrics.intersection(all_derived_metrics)
-
-
-def get_metrics_blocking_state_of_projects(
-    projects: Sequence[Project],
-) -> dict[str, Sequence[tuple[bool, Sequence[str], int]]]:
-    metrics_blocking_state_by_project = get_metrics_blocking_state(projects)
-    metrics_blocking_state_by_mri = {}
-
-    for project_id, metrics_blocking_state in metrics_blocking_state_by_project.items():
-        for metric_blocking in metrics_blocking_state.metrics.values():
-            metrics_blocking_state_by_mri.setdefault(metric_blocking.metric_mri, []).append(
-                (metric_blocking.is_blocked, list(metric_blocking.blocked_tags), project_id)
-            )
-
-    return metrics_blocking_state_by_mri
-
-
-def get_custom_measurements(
-    project_ids: Sequence[int],
-    organization_id: int,
-    start: datetime | None = None,
-    end: datetime | None = None,
-    use_case_id: UseCaseID = UseCaseID.TRANSACTIONS,
-) -> Sequence[MetricMeta]:
-    assert project_ids
-
-    metrics_meta = []
-    for metric_type in CUSTOM_MEASUREMENT_DATASETS:
-        rows = _get_metrics_for_entity(
-            entity_key=METRIC_TYPE_TO_ENTITY[metric_type],
-            project_ids=project_ids,
-            org_id=organization_id,
-            use_case_id=use_case_id,
-            start=start,
-            end=end,
-        )
-
-        mri_indexes = {row["metric_id"] for row in rows}
-        mris = bulk_reverse_resolve(use_case_id, organization_id, mri_indexes)
-
-        for row in rows:
-            mri_index = row.get("metric_id")
-            parsed_mri = parse_mri(mris.get(mri_index))
-            if parsed_mri is not None and is_custom_measurement(parsed_mri):
-                metrics_meta.append(
-                    MetricMeta(
-                        name=parsed_mri.name,
-                        type=metric_type,
-                        operations=AVAILABLE_GENERIC_OPERATIONS[
-                            METRIC_TYPE_TO_ENTITY[metric_type].value
-                        ],
-                        unit=parsed_mri.unit,
-                        metric_id=row["metric_id"],
-                        mri=parsed_mri.mri_string,
-                    )
-                )
-
-    return metrics_meta
+    return found_derived_metrics.intersection(get_derived_metrics())
 
 
 def _get_metrics_filter_ids(
-    projects: Sequence[Project], metric_mris: Sequence[str], use_case_id: UseCaseID
+    projects: Sequence[Project], metric_mris: Sequence[str] | None, use_case_id: UseCaseID
 ) -> set[int]:
     """
     Returns a set of metric_ids that map to input metric names and raises an exception if
@@ -239,13 +158,13 @@ def _get_metrics_filter_ids(
             _add_metric_ids(indexer.resolve(use_case_id, org_id, mri))
         else:
             derived_metric_obj = all_derived_metrics[mri]
-            try:
-                _add_metric_ids(*derived_metric_obj.generate_metric_ids(projects, use_case_id))
-            except NotSupportedOverCompositeEntityException:
+            if isinstance(derived_metric_obj, CompositeEntityDerivedMetric):
                 single_entity_constituents = (
                     derived_metric_obj.naively_generate_singular_entity_constituents(use_case_id)
                 )
                 metric_mris_deque.extend(single_entity_constituents)
+            else:
+                _add_metric_ids(*derived_metric_obj.generate_metric_ids(projects, use_case_id))
 
     return metric_ids
 
@@ -253,7 +172,7 @@ def _get_metrics_filter_ids(
 def _validate_requested_derived_metrics_in_input_metrics(
     projects: Sequence[Project],
     metric_mris: Sequence[str],
-    supported_metric_ids_in_entities: dict[MetricType, Sequence[int]],
+    supported_metric_ids_in_entities: dict[MetricType, list[int]],
     use_case_id: UseCaseID,
 ) -> None:
     """
@@ -286,7 +205,7 @@ def _fetch_tags_or_values_for_metrics(
     use_case_id: UseCaseID,
     start: datetime | None = None,
     end: datetime | None = None,
-) -> tuple[Sequence[Tag] | Sequence[TagValue], str | None]:
+) -> tuple[Sequence[Tag] | Sequence[TagValue], MetricType | None]:
     metric_mris = []
 
     # For now this function supports all MRIs but only the usage of public names for static MRIs. In case
@@ -311,7 +230,7 @@ def _fetch_tags_or_values_for_mri(
     use_case_id: UseCaseID,
     start: datetime | None = None,
     end: datetime | None = None,
-) -> tuple[Sequence[Tag] | Sequence[TagValue], str | None]:
+) -> tuple[Sequence[Tag] | Sequence[TagValue], MetricType | None]:
     """
     Function that takes as input projects, metric_mris, and a column, and based on the column
     selection, either returns tags or tag values for the combination of projects and metric_names
@@ -656,7 +575,7 @@ def _sort_results_by_group_filters(
     return sorted
 
 
-def _prune_extra_groups(results: dict, filters: GroupLimitFilters) -> None:
+def _prune_extra_groups(results: dict[str, Any], filters: GroupLimitFilters) -> None:
     valid_values = set(filters.values)
     for _entity, queries in results.items():
         for key, query_results in queries.items():
@@ -674,7 +593,7 @@ def get_series(
     use_case_id: UseCaseID,
     include_meta: bool = False,
     tenant_ids: dict[str, Any] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Get time series for the given query"""
 
     organization_id = projects[0].organization_id if projects else None
@@ -704,7 +623,7 @@ def get_series(
     )
     results: dict[str, dict[str, Any]] = {}
     meta = []
-    fields_in_entities = {}
+    fields_in_entities: dict[MetricEntity, list[tuple[MetricOperationType | None, str, str]]] = {}
 
     if not metrics_query.groupby:
         # When there is no groupBy columns specified, we don't want to go through running an

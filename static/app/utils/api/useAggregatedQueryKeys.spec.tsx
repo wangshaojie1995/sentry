@@ -1,12 +1,14 @@
 import type {ReactNode} from 'react';
+import {QueryClientProvider, type QueryClient} from '@tanstack/react-query';
 
 import {makeTestQueryClient} from 'sentry-test/queryClient';
 import {renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import type {ApiResult} from 'sentry/api';
-import useAggregatedQueryKeys from 'sentry/utils/api/useAggregatedQueryKeys';
-import type {ApiQueryKey, QueryClient} from 'sentry/utils/queryClient';
-import {QueryClientProvider} from 'sentry/utils/queryClient';
+import type {ApiResponse} from './apiFetch';
+import {apiOptions} from './apiOptions';
+import {useAggregatedQueryKeys} from './useAggregatedQueryKeys';
+
+type ApiTokenCounts = Record<string, number>;
 
 function makeWrapper(queryClient: QueryClient) {
   return function wrapper({children}: {children?: ReactNode}) {
@@ -14,34 +16,32 @@ function makeWrapper(queryClient: QueryClient) {
   };
 }
 
+function makeReducer() {
+  return jest.fn(
+    (
+      prevState: ApiTokenCounts | undefined,
+      response: ApiResponse<ApiTokenCounts>
+    ): ApiTokenCounts => ({...prevState, ...response.json})
+  );
+}
+
+const getQueryOptions = (ids: readonly string[]) =>
+  apiOptions.as<ApiTokenCounts>()('/api-tokens/', {query: {ids}, staleTime: 0});
+
 describe('useAggregatedQueryKeys', () => {
-  let responseReducer: any;
-  let initialProps: any;
+  let responseReducer: ReturnType<typeof makeReducer>;
+  let initialProps: Parameters<typeof useAggregatedQueryKeys<string, ApiTokenCounts>>[0];
 
   beforeEach(() => {
-    responseReducer = jest.fn((prevState: any, response: ApiResult) => {
-      return {
-        ...prevState,
-        ...response[0],
-      };
-    });
+    responseReducer = makeReducer();
 
-    initialProps = {
-      getQueryKey: (ids: readonly string[]): ApiQueryKey => ['/api/test/', {query: ids}],
-      onError: () => {},
-      responseReducer,
-      bufferLimit: 50,
-    };
+    initialProps = {getQueryOptions, onError: () => {}, responseReducer, bufferLimit: 50};
   });
 
   it('should convert multiple buffer calls into one fetch request after a timeout', async () => {
     const mockRequest = MockApiClient.addMockResponse({
-      url: `/api/test/`,
-      body: {
-        '1111': 5,
-        '2222': 7,
-        '3333': 11,
-      },
+      url: '/api-tokens/',
+      body: {'1111': 5, '2222': 7, '3333': 11},
     });
 
     const {result} = renderHook(useAggregatedQueryKeys, {
@@ -57,17 +57,17 @@ describe('useAggregatedQueryKeys', () => {
     });
 
     expect(mockRequest).toHaveBeenCalledWith(
-      `/api/test/`,
+      '/api-tokens/',
       expect.objectContaining({
-        query: expect.arrayContaining(['1111', '2222', '3333']),
+        query: expect.objectContaining({
+          ids: expect.arrayContaining(['1111', '2222', '3333']),
+        }),
       })
     );
   });
 
   it('should send a fetch request immediatly if the buffer is full', async () => {
-    const mockRequest = MockApiClient.addMockResponse({
-      url: `/api/test/`,
-    });
+    const mockRequest = MockApiClient.addMockResponse({url: '/api-tokens/'});
 
     const {result} = renderHook(useAggregatedQueryKeys, {
       wrapper: makeWrapper(makeTestQueryClient()),
@@ -88,12 +88,8 @@ describe('useAggregatedQueryKeys', () => {
   it('should return cached data right away, if it exists in the cache', async () => {
     const queryClient = makeTestQueryClient();
     MockApiClient.addMockResponse({
-      url: `/api/test/`,
-      body: {
-        '1111': 5,
-        '2222': 7,
-        '3333': 11,
-      },
+      url: '/api-tokens/',
+      body: {'1111': 5, '2222': 7, '3333': 11},
     });
 
     // Initial instance, nothing is cached yet
@@ -123,21 +119,12 @@ describe('useAggregatedQueryKeys', () => {
     });
 
     // The cache has data, no waiting!
-    expect(result2.current.data).toEqual({
-      '1111': 5,
-      '2222': 7,
-      '3333': 11,
-    });
+    expect(result2.current.data).toEqual({'1111': 5, '2222': 7, '3333': 11});
   });
 
   it('should pass in the list of all aggregates to the reducer function', async () => {
-    const mockResponse = {
-      '1111': 5,
-    };
-    MockApiClient.addMockResponse({
-      url: `/api/test/`,
-      body: mockResponse,
-    });
+    const mockResponse: ApiTokenCounts = {'1111': 5};
+    MockApiClient.addMockResponse({url: '/api-tokens/', body: mockResponse});
 
     const {result} = renderHook(useAggregatedQueryKeys, {
       wrapper: makeWrapper(makeTestQueryClient()),
@@ -150,31 +137,18 @@ describe('useAggregatedQueryKeys', () => {
       expect(responseReducer).toHaveBeenCalled();
     });
 
-    expect(responseReducer).toHaveBeenCalled();
     expect(responseReducer).toHaveBeenCalledWith(
       undefined,
-      expect.arrayContaining([mockResponse]),
+      expect.objectContaining({json: mockResponse}),
       ['1111', '2222', '3333']
     );
   });
 
   it('should separate callsites that have different cacheKeys', async () => {
     const wrapper = makeWrapper(makeTestQueryClient());
-    const mockRequest = MockApiClient.addMockResponse({
-      url: `/api/test/`,
-    });
-    const responseReducer1 = jest.fn((prevState: any, response: ApiResult) => {
-      return {
-        ...prevState,
-        ...response[0],
-      };
-    });
-    const responseReducer2 = jest.fn((prevState: any, response: ApiResult) => {
-      return {
-        ...prevState,
-        ...response[0],
-      };
-    });
+    const mockRequest = MockApiClient.addMockResponse({url: '/api-tokens/'});
+    const responseReducer1 = makeReducer();
+    const responseReducer2 = makeReducer();
 
     const {result: result1} = renderHook(useAggregatedQueryKeys, {
       wrapper,

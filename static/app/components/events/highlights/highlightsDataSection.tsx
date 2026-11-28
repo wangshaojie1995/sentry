@@ -1,99 +1,101 @@
-import {useCallback, useMemo, useRef} from 'react';
-import {css} from '@emotion/react';
+import {useMemo} from 'react';
+import {css, type Theme, useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconEdit} from '@sentry/icons/edit';
 
-import {openModal} from 'sentry/actionCreators/modal';
+import {Button} from '@sentry/scraps/button';
+import {Container, Flex} from '@sentry/scraps/layout';
+import {useModal} from '@sentry/scraps/modal';
+
 import {hasEveryAccess} from 'sentry/components/acl/access';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import ErrorBoundary from 'sentry/components/errorBoundary';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
 import {ContextCardContent} from 'sentry/components/events/contexts/contextCard';
-import {getContextMeta} from 'sentry/components/events/contexts/utils';
-import {
-  TreeColumn,
-  TreeContainer,
-} from 'sentry/components/events/eventTags/eventTagsTree';
-import EventTagsTreeRow from 'sentry/components/events/eventTags/eventTagsTreeRow';
-import {useIssueDetailsColumnCount} from 'sentry/components/events/eventTags/util';
-import EditHighlightsModal from 'sentry/components/events/highlights/editHighlightsModal';
+import {getContextMeta} from 'sentry/components/events/contexts/dataUtils';
+import {EventTagsTreeRow} from 'sentry/components/events/eventTags/eventTagsTreeRow';
+import {LoadingError} from 'sentry/components/loadingError';
+import {Placeholder} from 'sentry/components/placeholder';
+import {KeyValueColumns, KeyValueRow} from 'sentry/components/tables/keyValueTable';
+import {t} from 'sentry/locale';
+import type {Event} from 'sentry/types/event';
+import type {DetailedProject, Project} from 'sentry/types/project';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {splitIntoColumns} from 'sentry/utils/array/splitIntoColumns';
+import {useDetailedProject} from 'sentry/utils/project/useDetailedProject';
+import {useReplayData} from 'sentry/utils/replays/hooks/useReplayData';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
+
+import {EditHighlightsModal} from './editHighlightsModal';
 import {
   EMPTY_HIGHLIGHT_DEFAULT,
   getHighlightContextData,
   getHighlightTagData,
-  HIGHLIGHT_DOCS_LINK,
-} from 'sentry/components/events/highlights/util';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {IconEdit} from 'sentry/icons';
-import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Event} from 'sentry/types/event';
-import type {Project} from 'sentry/types/project';
-import {trackAnalytics} from 'sentry/utils/analytics';
-import useReplayData from 'sentry/utils/replays/hooks/useReplayData';
-import theme from 'sentry/utils/theme';
-import {useDetailedProject} from 'sentry/utils/useDetailedProject';
-import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
-import {useHasStreamlinedUI} from 'sentry/views/issueDetails/utils';
+} from './util';
 
 interface HighlightsDataSectionProps {
   event: Event;
   project: Project;
-  viewAllRef?: React.RefObject<HTMLElement>;
 }
 
 function useOpenEditHighlightsModal({
-  detailedProject,
+  highlightsProject,
   event,
 }: {
   event: Event;
-  detailedProject?: Project;
+  highlightsProject?: DetailedProject;
 }) {
+  const {openModal} = useModal();
+
+  const theme = useTheme();
   const organization = useOrganization();
   const isProjectAdmin = hasEveryAccess(['project:admin'], {
     organization,
-    project: detailedProject,
+    project: highlightsProject,
   });
 
   const editProps = useMemo(
     () => ({
       disabled: !isProjectAdmin,
-      title: !isProjectAdmin ? t('Only Project Admins can edit highlights.') : undefined,
+      title: isProjectAdmin ? undefined : t('Only Project Admins can edit highlights.'),
     }),
     [isProjectAdmin]
   );
 
-  const openEditHighlightsModal = useCallback(() => {
+  const openEditHighlightsModal = () => {
+    if (!highlightsProject) {
+      return;
+    }
+
     trackAnalytics('highlights.issue_details.edit_clicked', {organization});
     openModal(
       deps => (
         <EditHighlightsModal
           event={event}
-          highlightContext={detailedProject?.highlightContext ?? {}}
-          highlightTags={detailedProject?.highlightTags ?? []}
-          highlightPreset={detailedProject?.highlightPreset}
-          project={detailedProject!}
+          highlightContext={highlightsProject.highlightContext ?? {}}
+          highlightTags={highlightsProject.highlightTags ?? []}
+          highlightPreset={highlightsProject.highlightPreset}
+          project={highlightsProject}
           {...deps}
         />
       ),
-      {modalCss: highlightModalCss}
+      {modalCss: highlightModalCss(theme)}
     );
-  }, [organization, detailedProject, event]);
+  };
 
   return {openEditHighlightsModal, editProps};
 }
 
-function EditHighlightsButton({project, event}: {event: Event; project: Project}) {
-  const organization = useOrganization();
-  const {isPending, data: detailedProject} = useDetailedProject({
-    orgSlug: organization.slug,
-    projectSlug: project.slug,
-  });
+function EditHighlightsButton({
+  highlightsProject,
+  event,
+}: {
+  event: Event;
+  highlightsProject?: DetailedProject;
+}) {
   const {openEditHighlightsModal, editProps} = useOpenEditHighlightsModal({
-    detailedProject,
+    highlightsProject,
     event,
   });
   return (
@@ -101,38 +103,35 @@ function EditHighlightsButton({project, event}: {event: Event; project: Project}
       size="xs"
       icon={<IconEdit />}
       onClick={openEditHighlightsModal}
-      title={editProps.title}
-      disabled={isPending || editProps.disabled}
+      tooltipProps={{title: editProps.title}}
+      disabled={!highlightsProject || editProps.disabled}
     >
       {t('Edit')}
     </Button>
   );
 }
 
-function HighlightsData({
-  event,
-  project,
-}: Pick<HighlightsDataSectionProps, 'event' | 'project'>) {
+interface HighlightsDataProps {
+  event: Event;
+  highlightsProject: DetailedProject;
+  project: Project;
+}
+
+function HighlightsData({highlightsProject, event, project}: HighlightsDataProps) {
   const organization = useOrganization();
   const location = useLocation();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const columnCount = useIssueDetailsColumnCount(containerRef);
-  const {isPending, data: detailedProject} = useDetailedProject({
-    orgSlug: organization.slug,
-    projectSlug: project.slug,
-  });
   const {openEditHighlightsModal, editProps} = useOpenEditHighlightsModal({
-    detailedProject,
+    highlightsProject,
     event,
   });
 
   const highlightContext = useMemo(
-    () => detailedProject?.highlightContext ?? project?.highlightContext ?? {},
-    [detailedProject, project]
+    () => highlightsProject.highlightContext ?? {},
+    [highlightsProject]
   );
   const highlightTags = useMemo(
-    () => detailedProject?.highlightTags ?? project?.highlightTags ?? [],
-    [detailedProject, project]
+    () => highlightsProject.highlightTags ?? [],
+    [highlightsProject]
   );
 
   // The API will return default values for tags/context. The only way to have none is to set it to
@@ -155,16 +154,16 @@ function HighlightsData({
   );
   const contextReplayId = contextReplayItem?.value ?? EMPTY_HIGHLIGHT_DEFAULT;
 
-  const tagReplayItem = highlightTagItems.find(e => e.originalTag.key === 'replayId');
+  const tagReplayItem = highlightTagItems.find(e => e.original.key === 'replayId');
   const tagReplayId = tagReplayItem?.value ?? EMPTY_HIGHLIGHT_DEFAULT;
 
   // if the id doesn't exist for either tag or context, it's rendered as '--'
   const replayId: string | undefined =
-    contextReplayId !== EMPTY_HIGHLIGHT_DEFAULT
-      ? contextReplayId
-      : tagReplayId !== EMPTY_HIGHLIGHT_DEFAULT
-        ? tagReplayId
-        : undefined;
+    contextReplayId === EMPTY_HIGHLIGHT_DEFAULT
+      ? tagReplayId === EMPTY_HIGHLIGHT_DEFAULT
+        ? undefined
+        : tagReplayId
+      : contextReplayId;
 
   const {fetchError: replayFetchError} = useReplayData({
     orgSlug: organization.slug,
@@ -177,14 +176,14 @@ function HighlightsData({
   }
   if (tagReplayItem && replayFetchError) {
     tagReplayItem.value = EMPTY_HIGHLIGHT_DEFAULT;
-    tagReplayItem.originalTag.value = EMPTY_HIGHLIGHT_DEFAULT;
+    tagReplayItem.original.value = EMPTY_HIGHLIGHT_DEFAULT;
   }
 
   const highlightContextRows = highlightContextDataItems.reduce<React.ReactNode[]>(
     (rowList, {alias, data}, i) => {
       const meta = getContextMeta(event, alias);
       const newRows = data.map((item, j) => (
-        <HighlightContextContent
+        <ContextCardContent
           key={`highlight-ctx-${i}-${j}`}
           meta={meta}
           item={item}
@@ -203,8 +202,8 @@ function HighlightsData({
       key={`highlight-tag-${i}`}
       content={content}
       event={event}
-      tagKey={content.originalTag.key}
-      project={detailedProject ?? project}
+      tagKey={content.original.key}
+      project={highlightsProject}
       config={{
         disableActions: content.value === EMPTY_HIGHLIGHT_DEFAULT,
         disableRichValue: content.value === EMPTY_HIGHLIGHT_DEFAULT,
@@ -214,24 +213,11 @@ function HighlightsData({
   ));
 
   const rows = [...highlightTagRows, ...highlightContextRows];
-  const columns: React.ReactNode[] = [];
-  const columnSize = Math.ceil(rows.length / columnCount);
-  for (let i = 0; i < rows.length; i += columnSize) {
-    columns.push(
-      <HighlightColumn key={`highlight-column-${i}`}>
-        {rows.slice(i, i + columnSize)}
-      </HighlightColumn>
-    );
-  }
 
   return (
-    <HighlightContainer columnCount={columnCount} ref={containerRef}>
-      {isPending ? (
-        <EmptyHighlights>
-          <HighlightsLoadingIndicator hideMessage size={50} />
-        </EmptyHighlights>
-      ) : hasDisabledHighlights ? (
-        <EmptyHighlights>
+    <Container marginBottom="xl">
+      {hasDisabledHighlights ? (
+        <EmptyHighlights align="center" justify="center">
           <EmptyHighlightsContent>
             {t("There's nothing here...")}
             <AddHighlightsButton
@@ -244,108 +230,104 @@ function HighlightsData({
           </EmptyHighlightsContent>
         </EmptyHighlights>
       ) : (
-        columns
+        <KeyValueColumns>
+          {columnCount => splitIntoColumns(rows, columnCount)}
+        </KeyValueColumns>
       )}
-    </HighlightContainer>
+    </Container>
   );
 }
 
-export default function HighlightsDataSection({
-  viewAllRef,
-  event,
-  project,
-}: HighlightsDataSectionProps) {
+export function HighlightsDataSection({event, project}: HighlightsDataSectionProps) {
   const organization = useOrganization();
-  const hasStreamlinedUI = useHasStreamlinedUI();
-
-  const viewAllButton =
-    !hasStreamlinedUI && viewAllRef ? (
-      <Button
-        onClick={() => {
-          trackAnalytics('highlights.issue_details.view_all_clicked', {organization});
-          viewAllRef?.current?.scrollIntoView({behavior: 'smooth'});
-        }}
-        size="xs"
-      >
-        {t('View All')}
-      </Button>
-    ) : null;
+  const {
+    data: highlightsProject,
+    isError,
+    refetch,
+  } = useDetailedProject({orgSlug: organization.slug, projectSlug: project.slug});
 
   return (
-    <InterimSection
-      key="event-highlights"
-      type={SectionKey.HIGHLIGHTS}
-      title={hasStreamlinedUI ? t('Highlights') : t('Event Highlights')}
-      help={tct(
-        'Promoted tags and context items saved for this project. [link:Learn more]',
-        {
-          link: <ExternalLink openInNewTab href={HIGHLIGHT_DOCS_LINK} />,
-        }
-      )}
-      isHelpHoverable
-      data-test-id="event-highlights"
+    <FoldSection
+      sectionKey={SectionKey.HIGHLIGHTS}
+      title={t('Highlights')}
       actions={
         <ErrorBoundary mini>
-          <ButtonBar gap={1}>
-            {viewAllButton}
-            <EditHighlightsButton project={project} event={event} />
-          </ButtonBar>
+          <EditHighlightsButton highlightsProject={highlightsProject} event={event} />
         </ErrorBoundary>
       }
     >
       <ErrorBoundary mini message={t('There was an error loading event highlights')}>
-        <HighlightsData event={event} project={project} />
+        {isError ? (
+          <LoadingError onRetry={refetch} />
+        ) : highlightsProject ? (
+          <HighlightsData
+            event={event}
+            project={project}
+            highlightsProject={highlightsProject}
+          />
+        ) : (
+          <HighlightsDataLoading />
+        )}
       </ErrorBoundary>
-    </InterimSection>
+    </FoldSection>
   );
 }
 
-const HighlightContainer = styled(TreeContainer)<{columnCount: number}>`
-  margin-top: 0;
-  margin-bottom: ${space(2)};
-`;
+function HighlightsDataLoading() {
+  return (
+    <Container marginBottom="xl" data-test-id="highlights-loading">
+      <KeyValueColumns>
+        {columnCount =>
+          Array.from({length: columnCount}, () =>
+            Array.from({length: 4}, (_row, rowIndex) => (
+              <KeyValueRow key={rowIndex}>
+                <HighlightPlaceholder
+                  height="14px"
+                  width={rowIndex % 2 === 0 ? '64%' : '48%'}
+                />
+                <HighlightPlaceholder
+                  height="14px"
+                  width={rowIndex % 2 === 0 ? '82%' : '58%'}
+                />
+              </KeyValueRow>
+            ))
+          )
+        }
+      </KeyValueColumns>
+    </Container>
+  );
+}
 
-const EmptyHighlights = styled('div')`
-  padding: ${space(2)} ${space(1)};
-  border-radius: ${p => p.theme.borderRadius};
-  border: 1px dashed ${p => p.theme.translucentBorder};
-  background: ${p => p.theme.bodyBackground};
-  grid-column: 1 / -1;
-  display: flex;
+const EmptyHighlights = styled(Flex)`
+  padding: ${p => p.theme.space.xl} ${p => p.theme.space.md};
+  border-radius: ${p => p.theme.radius.md};
+  border: 1px dashed ${p => p.theme.tokens.border.transparent.neutral.muted};
+  background: ${p => p.theme.tokens.background.secondary};
   text-align: center;
-  justify-content: center;
-  align-items: center;
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const EmptyHighlightsContent = styled('div')`
   text-align: center;
 `;
 
-const HighlightsLoadingIndicator = styled(LoadingIndicator)`
-  margin: 0 auto;
-`;
-
 const AddHighlightsButton = styled(Button)`
   display: block;
-  margin: ${space(1)} auto 0;
+  margin: ${p => p.theme.space.md} auto 0;
 `;
 
-const HighlightColumn = styled(TreeColumn)`
-  grid-column: span 1;
+const HighlightPlaceholder = styled(Placeholder)`
+  align-self: center;
+  margin-block: ${p => p.theme.space['2xs']};
 `;
 
-const HighlightContextContent = styled(ContextCardContent)`
-  font-size: ${p => p.theme.fontSizeSmall};
-`;
-
-export const highlightModalCss = css`
+const highlightModalCss = (theme: Theme) => css`
   width: 850px;
-  padding: 0 ${space(2)};
-  margin: ${space(2)} 0;
+  padding: 0 ${theme.space.xl};
+  margin: ${theme.space.xl} 0;
   /* Disable overriding margins with breakpoint on default modal */
-  @media (min-width: ${theme.breakpoints.medium}) {
-    margin: ${space(2)} 0;
-    padding: 0 ${space(2)};
+  @media (min-width: ${theme.breakpoints.md}) {
+    margin: ${theme.space.xl} 0;
+    padding: 0 ${theme.space.xl};
   }
 `;

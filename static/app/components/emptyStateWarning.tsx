@@ -1,36 +1,52 @@
 import styled from '@emotion/styled';
+import {IconSearch} from '@sentry/icons/search';
+import type {IconVariant} from '@sentry/icons/svgIcon';
 
-import EmptyMessage from 'sentry/components/emptyMessage';
-import {IconSearch} from 'sentry/icons';
-import {space} from 'sentry/styles/space';
+import {EmptyMessage} from './emptyMessage';
 
+/**
+ * @deprecated Use `EmptyState` from `@sentry/scraps/emptyState` instead.
+ */
 type Props = {
   children?: React.ReactNode;
   className?: string;
   small?: boolean;
+  variant?: IconVariant;
   withIcon?: boolean;
 };
 
-function EmptyStateWarning({small = false, withIcon = true, children, className}: Props) {
+/**
+ * @deprecated Use `EmptyState` from `@sentry/scraps/emptyState` instead.
+ */
+export function EmptyStateWarning({
+  small = false,
+  variant = 'muted',
+  withIcon = true,
+  children,
+  className,
+}: Props) {
   return small ? (
     <EmptyMessage className={className}>
       <SmallMessage>
-        {withIcon && <StyledIconSearch color="gray300" size="lg" />}
+        {withIcon && <StyledIconSearch variant={variant} size="lg" />}
         {children}
       </SmallMessage>
     </EmptyMessage>
   ) : (
     <EmptyStreamWrapper data-test-id="empty-state" className={className}>
-      {withIcon && <IconSearch legacySize="54px" />}
+      {withIcon && <IconSearch variant={variant} legacySize="54px" />}
       {children}
     </EmptyStreamWrapper>
   );
 }
 
+/**
+ * @deprecated Use `EmptyState` from `@sentry/scraps/emptyState` instead.
+ */
 export const EmptyStreamWrapper = styled('div')`
   text-align: center;
   font-size: 22px;
-  padding: ${space(4)} ${space(2)};
+  padding: ${p => p.theme.space['3xl']} ${p => p.theme.space.xl};
 
   p {
     line-height: 1.2;
@@ -41,21 +57,18 @@ export const EmptyStreamWrapper = styled('div')`
   }
 
   > svg {
-    fill: ${p => p.theme.gray200};
-    margin-bottom: ${space(2)};
+    margin-bottom: ${p => p.theme.space.xl};
   }
 `;
 
 const SmallMessage = styled('div')`
   display: flex;
   align-items: center;
-  color: ${p => p.theme.gray300};
-  font-size: ${p => p.theme.fontSizeExtraLarge};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.xl};
   line-height: 1em;
 `;
 
 const StyledIconSearch = styled(IconSearch)`
-  margin-right: ${space(1)};
+  margin-right: ${p => p.theme.space.md};
 `;
-
-export default EmptyStateWarning;

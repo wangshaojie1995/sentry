@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 
-def remove_minutes(timestamp, floor=True):
+def remove_minutes(timestamp: datetime, floor: bool = True) -> datetime:
     if floor:
         return datetime(timestamp.year, timestamp.month, timestamp.day, timestamp.hour)
     else:
@@ -11,14 +11,14 @@ def remove_minutes(timestamp, floor=True):
         )
 
 
-def remove_hours(timestamp, floor=True):
+def remove_hours(timestamp: datetime, floor: bool = True) -> datetime:
     if floor:
         return datetime(timestamp.year, timestamp.month, timestamp.day)
     else:
         return datetime(timestamp.year, timestamp.month, timestamp.day) + timedelta(days=1)
 
 
-def adjust_datetime_to_granularity(timestamp: datetime, granularity_seconds: int):
+def adjust_datetime_to_granularity(timestamp: datetime, granularity_seconds: int) -> datetime:
     """
     Adjusts a datetime (down) to the boundary of a specified granularity.
 
@@ -55,12 +55,7 @@ def optimal_granularity_for_date_range(start: datetime, end: datetime) -> int:
 
     if (
         # precisely going hour to hour
-        start.minute
-        == end.minute
-        == start.second
-        == end.second
-        == duration % 3600
-        == 0
+        start.minute == end.minute == start.second == end.second == duration % 3600 == 0
     ):
         # we're going from midnight -> midnight which aligns with our daily buckets
         if start.hour == end.hour == duration % 86400 == 0:
@@ -70,14 +65,12 @@ def optimal_granularity_for_date_range(start: datetime, end: datetime) -> int:
             granularity = 3600
     elif (
         # Its over 30d, just use the daily granularity
-        duration
-        >= 86400 * 30
+        duration >= 86400 * 30
     ):
         granularity = 86400
     elif (
         # more than 3 days
-        duration
-        >= 86400 * 3
+        duration >= 86400 * 3
     ):
         # Allow 30 minutes for the daily buckets
         if near_midnight(start) and near_midnight(end):

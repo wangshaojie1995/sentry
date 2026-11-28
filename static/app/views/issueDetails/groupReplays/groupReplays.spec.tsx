@@ -1,18 +1,34 @@
+import {useMatches} from 'react-router';
 import {duration} from 'moment-timezone';
 import {GroupFixture} from 'sentry-fixture/group';
+import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RRWebInitFrameEventsFixture} from 'sentry-fixture/replay/rrweb';
+import {
+  RRWebFullSnapshotFrameEventFixture,
+  RRWebInitFrameEventsFixture,
+} from 'sentry-fixture/replay/rrweb';
 import {ReplayListFixture} from 'sentry-fixture/replayList';
 import {ReplayRecordFixture} from 'sentry-fixture/replayRecord';
+import {UserFixture} from 'sentry-fixture/user';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
+import {stubIframeScrollTo} from 'sentry-test/iframeScrollTo';
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 import {resetMockDate, setMockDate} from 'sentry-test/utils';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
-import useLoadReplayReader from 'sentry/utils/replays/hooks/useLoadReplayReader';
-import ReplayReader from 'sentry/utils/replays/replayReader';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {useLoadReplayReader} from 'sentry/utils/replays/hooks/useLoadReplayReader';
+import {ReplayReader} from 'sentry/utils/replays/replayReader';
+import {GroupIdProvider} from 'sentry/views/issueDetails/groupIdContext';
 import GroupReplays from 'sentry/views/issueDetails/groupReplays';
+
+function GroupReplaysWithProvider({groupId}: {groupId: string}) {
+  return (
+    <GroupIdProvider groupId={groupId}>
+      <GroupReplays />
+    </GroupIdProvider>
+  );
+}
 
 const mockReplayCountUrl = '/organizations/org-slug/replay-count/';
 const mockReplayUrl = '/organizations/org-slug/replays/';
@@ -23,6 +39,12 @@ const REPLAY_ID_2 = 'b05dae9b6be54d21a4d5ad9f8f02b780';
 jest.mock('sentry/utils/replays/hooks/useLoadReplayReader');
 const mockUseLoadReplayReader = jest.mocked(useLoadReplayReader);
 
+jest.mock('react-router', () => ({
+  ...jest.requireActual('react-router'),
+  useMatches: jest.fn(),
+}));
+const mockUseMatches = jest.mocked(useMatches);
+
 const mockEventTimestamp = new Date('2022-09-22T16:59:41Z');
 const mockEventTimestampMs = mockEventTimestamp.getTime();
 
@@ -30,19 +52,19 @@ const mockEventTimestampMs = mockEventTimestamp.getTime();
 const mockReplay = ReplayReader.factory({
   replayRecord: ReplayRecordFixture({
     id: REPLAY_ID_1,
-    browser: {
-      name: 'Chrome',
-      version: '110.0.0',
-    },
+    browser: {name: 'Chrome', version: '110.0.0'},
     started_at: new Date('Sep 22, 2022 4:58:39 PM UTC'),
     finished_at: new Date(mockEventTimestampMs + 5_000),
     duration: duration(10, 'seconds'),
   }),
   errors: [],
   fetching: false,
-  attachments: RRWebInitFrameEventsFixture({
-    timestamp: new Date('Sep 22, 2022 4:58:39 PM UTC'),
-  }),
+  attachments: [
+    ...RRWebInitFrameEventsFixture({timestamp: new Date('Sep 22, 2022 4:58:39 PM UTC')}),
+    RRWebFullSnapshotFrameEventFixture({
+      timestamp: new Date('Sep 22, 2022 4:58:39 PM UTC'),
+    }),
+  ],
   clipWindow: {
     startTimestampMs: mockEventTimestampMs - 5_000,
     endTimestampMs: mockEventTimestampMs + 5_000,
@@ -51,64 +73,65 @@ const mockReplay = ReplayReader.factory({
 
 mockUseLoadReplayReader.mockImplementation(() => {
   return {
+    attachmentError: undefined,
     attachments: [],
     errors: [],
     fetchError: undefined,
-    fetching: false,
+    isError: false,
+    isPending: false,
     onRetry: jest.fn(),
     projectSlug: ProjectFixture().slug,
     replay: mockReplay,
     replayId: REPLAY_ID_1,
     replayRecord: ReplayRecordFixture({id: REPLAY_ID_1}),
+    status: 'success' as const,
   };
 });
 
-type InitializeOrgProps = {
-  organizationProps?: {
-    features?: string[];
-  };
-};
+type InitializeOrgProps = {organizationProps?: Parameters<typeof OrganizationFixture>[0]};
 
 describe('GroupReplays', () => {
+  beforeAll(stubIframeScrollTo);
+
   const mockGroup = GroupFixture();
+  const user = UserFixture({id: '1'});
+
+  const initialRouterConfig = {
+    route: '/organizations/:orgId/issues/:groupId/replays/',
+    location: {
+      pathname: `/organizations/org-slug/issues/${mockGroup.id}/replays/`,
+      query: {},
+    },
+  };
 
   function init({
     organizationProps = {features: ['session-replay']},
   }: InitializeOrgProps) {
     const mockProject = ProjectFixture();
-    const {router, projects, organization} = initializeOrg({
-      organization: {
-        ...organizationProps,
-      },
-      projects: [mockProject],
-      router: {
-        routes: [
-          {path: '/'},
-          {path: '/organizations/:orgId/issues/:groupId/'},
-          {path: 'replays/'},
-        ],
-        location: {
-          pathname: '/organizations/org-slug/replays/',
-          query: {},
-        },
-        params: {
-          orgId: 'org-slug',
-          groupId: mockGroup.id,
-        },
-      },
-    });
+    const organization = OrganizationFixture({...organizationProps});
 
     ProjectsStore.init();
-    ProjectsStore.loadInitialData(projects);
+    ProjectsStore.loadInitialData([mockProject]);
 
-    return {router, organization};
+    return {organization};
   }
 
   beforeEach(() => {
+    ConfigStore.set('user', user);
     MockApiClient.addMockResponse({
       url: `/organizations/org-slug/issues/${mockGroup.id}/`,
       body: mockGroup,
     });
+    mockUseMatches.mockImplementation(() => [
+      {
+        id: '0',
+        pathname: `/organizations/org-slug/issues/${mockGroup.id}/replays/`,
+        params: {orgId: 'org-slug', groupId: mockGroup.id},
+        data: null,
+        loaderData: null,
+        handle: {path: '/organizations/:orgId/issues/:groupId/replays/'},
+      },
+    ]);
   });
   afterEach(() => {
     resetMockDate();
@@ -118,39 +141,98 @@ describe('GroupReplays', () => {
 
   describe('Replay Feature Disabled', () => {
     it("should show a message when the organization doesn't have access to the replay feature", () => {
-      const {router, organization} = init({organizationProps: {features: []}});
-      render(<GroupReplays />, {
-        router,
+      const {organization} = init({organizationProps: {features: []}});
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       expect(
         screen.getByText("You don't have access to this feature")
       ).toBeInTheDocument();
     });
+
+    it('should show access denied when user does not have granular replay permissions', async () => {
+      const {organization} = init({
+        organizationProps: {
+          features: ['session-replay'],
+          hasGranularReplayPermissions: true,
+          replayAccessMembers: [999], // User ID 1 is not in this list
+        },
+      });
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
+        organization,
+        initialRouterConfig,
+      });
+
+      expect(
+        await screen.findByText("You don't have access to this feature")
+      ).toBeInTheDocument();
+    });
   });
 
   describe('Replay Feature Enabled', () => {
+    it('retries a failed replay ID lookup without clearing the environment', async () => {
+      const {organization} = init({});
+      MockApiClient.addMockResponse({
+        url: mockReplayCountUrl,
+        match: [MockApiClient.matchQuery({returnIds: true})],
+        statusCode: 503,
+        body: {},
+      });
+      MockApiClient.addMockResponse({
+        url: mockReplayCountUrl,
+        match: [(_url, options) => !options.query?.returnIds],
+        body: {[mockGroup.id]: 0},
+      });
+      const {router} = render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
+        organization,
+        initialRouterConfig: {
+          ...initialRouterConfig,
+          location: {...initialRouterConfig.location, query: {environment: 'production'}},
+        },
+      });
+
+      expect(
+        await screen.findByText(
+          'The server is temporarily unavailable. Please try again in a few moments.'
+        )
+      ).toBeInTheDocument();
+      expect(screen.queryByText('No replay data available.')).not.toBeInTheDocument();
+      const retry = MockApiClient.addMockResponse({
+        url: mockReplayCountUrl,
+        match: [MockApiClient.matchQuery({returnIds: true})],
+        body: {[mockGroup.id]: []},
+      });
+      await userEvent.click(screen.getByRole('button', {name: 'Retry'}));
+
+      expect(await screen.findByText('No replay data available.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', {name: 'Retry'})).not.toBeInTheDocument();
+      expect(router.location.query.environment).toBe('production');
+      expect(retry).toHaveBeenCalledWith(
+        mockReplayCountUrl,
+        expect.objectContaining({
+          query: expect.objectContaining({environment: 'production', returnIds: true}),
+        })
+      );
+    });
+
     it('should query the replay-count endpoint with the fetched replayIds', async () => {
-      const {router, organization} = init({});
+      const {organization} = init({});
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
 
       const mockReplayApi = MockApiClient.addMockResponse({
         url: mockReplayUrl,
-        body: {
-          data: [],
-        },
+        body: {data: []},
       });
 
-      render(<GroupReplays />, {
-        router,
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       await waitFor(() => {
@@ -159,7 +241,7 @@ describe('GroupReplays', () => {
           expect.objectContaining({
             query: {
               returnIds: true,
-              data_source: 'discover',
+              data_source: 'errors',
               query: `issue.id:[${mockGroup.id}]`,
               statsPeriod: '90d',
               project: -1,
@@ -168,27 +250,46 @@ describe('GroupReplays', () => {
         );
       });
       // Expect api path to have the correct query params
+      await waitFor(() => expect(mockReplayApi).toHaveBeenCalled());
       expect(mockReplayApi).toHaveBeenCalledWith(
         mockReplayUrl,
         expect.objectContaining({
           query: expect.objectContaining({
+            cursor: undefined,
+            dataset: undefined,
             environment: [],
-            field: [
+            field: expect.arrayContaining([
               'activity',
               'browser',
               'count_dead_clicks',
               'count_errors',
+              'count_infos',
               'count_rage_clicks',
+              'count_segments',
+              'count_urls',
+              'count_warnings',
+              'device',
+              'dist',
               'duration',
+              'environment',
+              'error_ids',
               'finished_at',
               'has_viewed',
               'id',
+              'info_ids',
               'is_archived',
               'os',
+              'platform',
               'project_id',
+              'releases',
+              'sdk',
               'started_at',
+              'tags',
+              'trace_ids',
+              'urls',
               'user',
-            ],
+              'warning_ids',
+            ]),
             per_page: 50,
             project: -1,
             queryReferrer: 'issueReplays',
@@ -201,55 +302,45 @@ describe('GroupReplays', () => {
     });
 
     it('should show empty message when no replays are found', async () => {
-      const {router, organization} = init({});
+      const {organization} = init({});
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
 
       const mockReplayApi = MockApiClient.addMockResponse({
         url: mockReplayUrl,
-        body: {
-          data: [],
-        },
+        body: {data: []},
       });
 
-      render(<GroupReplays />, {
-        router,
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
-      expect(
-        await screen.findByText('There are no items to display')
-      ).toBeInTheDocument();
+      expect(await screen.findByText('No replays found')).toBeInTheDocument();
       expect(mockReplayCountApi).toHaveBeenCalled();
       expect(mockReplayApi).toHaveBeenCalledTimes(1);
     });
 
     it('should display error message when api call fails', async () => {
-      const {router, organization} = init({});
+      const {organization} = init({});
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
 
       const mockReplayApi = MockApiClient.addMockResponse({
         url: mockReplayUrl,
         statusCode: 500,
-        body: {
-          detail: 'Invalid number: asdf. Expected number.',
-        },
+        body: {detail: 'Invalid number: asdf. Expected number.'},
       });
 
-      render(<GroupReplays />, {
-        router,
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       expect(
@@ -265,13 +356,11 @@ describe('GroupReplays', () => {
     });
 
     it('should display default error message when api call fails without a body', async () => {
-      const {router, organization} = init({});
+      const {organization} = init({});
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
 
       const mockReplayApi = MockApiClient.addMockResponse({
@@ -280,9 +369,9 @@ describe('GroupReplays', () => {
         body: {},
       });
 
-      render(<GroupReplays />, {
-        router,
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       expect(
@@ -298,43 +387,37 @@ describe('GroupReplays', () => {
     });
 
     it('should show loading indicator when loading replays', async () => {
-      const {router, organization} = init({});
+      const {organization} = init({});
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
 
       const mockReplayApi = MockApiClient.addMockResponse({
         url: mockReplayUrl,
         statusCode: 200,
-        body: {
-          data: [],
-        },
+        body: {data: []},
       });
 
-      render(<GroupReplays />, {
-        router,
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
       await waitFor(() => {
         expect(mockReplayCountApi).toHaveBeenCalled();
       });
-      expect(mockReplayApi).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(mockReplayApi).toHaveBeenCalledTimes(1));
     });
 
     it('should show a list of replays and have the correct values', async () => {
-      const {router, organization} = init({});
+      const {organization} = init({});
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
 
       const mockReplayApi = MockApiClient.addMockResponse({
@@ -375,35 +458,52 @@ describe('GroupReplays', () => {
         },
       });
 
+      const mockReplayRecord = mockReplay?.getReplay();
+      const mockReplayViewedApi = MockApiClient.addMockResponse({
+        method: 'POST',
+        url: `/projects/${organization.slug}/${mockReplayRecord?.project_id}/replays/${mockReplayRecord?.id}/viewed-by/`,
+      });
+
       // Mock the system date to be 2022-09-28
       setMockDate(new Date('Sep 28, 2022 11:29:13 PM UTC'));
 
-      render(<GroupReplays />, {
-        router,
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       await waitFor(() => {
         expect(mockReplayCountApi).toHaveBeenCalled();
       });
-      expect(mockReplayApi).toHaveBeenCalledTimes(1);
 
       // Expect the table to have 2 rows
       expect(await screen.findAllByText('testDisplayName')).toHaveLength(2);
 
+      await waitFor(() => {
+        expect(mockReplayApi).toHaveBeenCalledTimes(1);
+      });
+
       const expectedQuery =
-        'query=&referrer=%2Forganizations%2F%3AorgId%2Fissues%2F%3AgroupId%2Freplays%2F&statsPeriod=14d&yAxis=count%28%29';
+        'playlistEnd=2022-09-28T23%3A29%3A13&playlistStart=2022-06-30T23%3A29%3A13&query=id%3A%5B346789a703f6454384f1de473b8b9fcc%2Cb05dae9b6be54d21a4d5ad9f8f02b780%5D&referrer=issueReplays';
 
       // Expect the first row to have the correct href
-      expect(screen.getAllByRole('link', {name: 'testDisplayName'})[0]).toHaveAttribute(
+      expect(
+        screen.getByRole('link', {
+          name: 'T testDisplayName project-slug 346789a7 14 days ago',
+        })
+      ).toHaveAttribute(
         'href',
-        `/organizations/org-slug/replays/${REPLAY_ID_1}/?${expectedQuery}`
+        `/organizations/org-slug/explore/replays/${REPLAY_ID_1}/?${expectedQuery}`
       );
 
       // Expect the second row to have the correct href
-      expect(screen.getAllByRole('link', {name: 'testDisplayName'})[1]).toHaveAttribute(
+      expect(
+        screen.getByRole('link', {
+          name: 'T testDisplayName project-slug b05dae9b 7 days ago',
+        })
+      ).toHaveAttribute(
         'href',
-        `/organizations/org-slug/replays/${REPLAY_ID_2}/?${expectedQuery}`
+        `/organizations/org-slug/explore/replays/${REPLAY_ID_2}/?${expectedQuery}`
       );
 
       // Expect the first row to have the correct duration
@@ -413,32 +513,30 @@ describe('GroupReplays', () => {
       expect(screen.getByText('06:40')).toBeInTheDocument();
 
       // Expect the first row to have the correct errors
-      expect(screen.getAllByTestId('replay-table-count-errors')[0]).toHaveTextContent(
-        '1'
-      );
+      expect(
+        screen.getAllByTestId('replay-table-column-count-errors')[0]
+      ).toHaveTextContent('1');
 
       // Expect the second row to have the correct errors
-      expect(screen.getAllByTestId('replay-table-count-errors')[1]).toHaveTextContent(
-        '4'
-      );
+      expect(
+        screen.getAllByTestId('replay-table-column-count-errors')[1]
+      ).toHaveTextContent('4');
 
       // Expect the first row to have the correct date
       expect(screen.getByText('14 days ago')).toBeInTheDocument();
 
       // Expect the second row to have the correct date
       expect(screen.getByText('7 days ago')).toBeInTheDocument();
+
+      await waitFor(() => expect(mockReplayViewedApi).toHaveBeenCalled());
     });
 
-    it('Should render the replay player when replay-play-from-replay-tab is enabled', async () => {
-      const {router, organization} = init({
-        organizationProps: {features: ['replay-play-from-replay-tab', 'session-replay']},
-      });
+    it('Should render the replay player', async () => {
+      const {organization} = init({organizationProps: {features: ['session-replay']}});
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
       MockApiClient.addMockResponse({
         url: mockReplayUrl,
@@ -478,18 +576,25 @@ describe('GroupReplays', () => {
         },
       });
 
-      render(<GroupReplays />, {
-        router,
+      const mockReplayRecord = mockReplay?.getReplay();
+      const mockReplayViewedApi = MockApiClient.addMockResponse({
+        method: 'POST',
+        url: `/projects/${organization.slug}/${mockReplayRecord?.project_id}/replays/${mockReplayRecord?.id}/viewed-by/`,
+      });
+
+      render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       expect(await screen.findByText('See Full Replay')).toBeInTheDocument();
+      await waitFor(() => expect(mockReplayViewedApi).toHaveBeenCalled());
       expect(mockReplayCountApi).toHaveBeenCalledWith(
         mockReplayCountUrl,
         expect.objectContaining({
           query: {
             returnIds: true,
-            data_source: 'discover',
+            data_source: 'errors',
             query: `issue.id:[${mockGroup.id}]`,
             statsPeriod: '90d',
             project: -1,
@@ -498,17 +603,13 @@ describe('GroupReplays', () => {
       );
     });
 
-    it('Should switch replays when clicking and replay-play-from-replay-tab is enabled', async () => {
-      const {router, organization} = init({
-        organizationProps: {features: ['session-replay']},
-      });
+    it('Should switch replays when clicking', async () => {
+      const {organization} = init({organizationProps: {features: ['session-replay']}});
       const mockReplayRecord = mockReplay?.getReplay();
 
       const mockReplayCountApi = MockApiClient.addMockResponse({
         url: mockReplayCountUrl,
-        body: {
-          [mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2],
-        },
+        body: {[mockGroup.id]: [REPLAY_ID_1, REPLAY_ID_2]},
       });
       MockApiClient.addMockResponse({
         url: mockReplayUrl,
@@ -552,9 +653,9 @@ describe('GroupReplays', () => {
         url: `/projects/${organization.slug}/${mockReplayRecord?.project_id}/replays/${mockReplayRecord?.id}/viewed-by/`,
       });
 
-      render(<GroupReplays />, {
-        router,
+      const {router} = render(<GroupReplaysWithProvider groupId={mockGroup.id} />, {
         organization,
+        initialRouterConfig,
       });
 
       await waitFor(() => {
@@ -563,7 +664,7 @@ describe('GroupReplays', () => {
           expect.objectContaining({
             query: {
               returnIds: true,
-              data_source: 'discover',
+              data_source: 'errors',
               query: `issue.id:[${mockGroup.id}]`,
               statsPeriod: '90d',
               project: -1,
@@ -578,12 +679,10 @@ describe('GroupReplays', () => {
       await userEvent.click(replayPlayPlause);
 
       await waitFor(() =>
-        expect(router.replace).toHaveBeenCalledWith(
+        expect(router.location).toEqual(
           expect.objectContaining({
-            pathname: '/organizations/org-slug/replays/',
-            query: {
-              selected_replay_index: 1,
-            },
+            pathname: `/organizations/${organization.slug}/issues/${mockGroup.id}/replays/`,
+            query: {selected_replay_index: '1'},
           })
         )
       );

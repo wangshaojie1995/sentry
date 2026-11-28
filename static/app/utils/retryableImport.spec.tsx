@@ -1,30 +1,18 @@
-import retryableImport from 'sentry/utils/retryableImport';
+import {retryableImport} from './retryableImport';
 
-describe('retryableImport', function () {
-  it('can dynamically import successfully on first try', async function () {
+describe('retryableImport', () => {
+  it('can dynamically import successfully on first try', async () => {
     const importMock = jest.fn();
 
-    importMock.mockReturnValue(
-      new Promise(resolve =>
-        resolve({
-          default: {
-            foo: 'bar',
-          },
-        })
-      )
-    );
+    importMock.mockReturnValue(new Promise(resolve => resolve({default: {foo: 'bar'}})));
 
     const result = await retryableImport(importMock);
 
-    expect(result).toEqual({
-      default: {
-        foo: 'bar',
-      },
-    });
+    expect(result).toEqual({default: {foo: 'bar'}});
     expect(importMock).toHaveBeenCalledTimes(1);
   });
 
-  it('does not retry if error was not a webpack chunk loading error', async function () {
+  it('does not retry if error was not a webpack chunk loading error', async () => {
     const importMock = jest.fn();
 
     importMock.mockReturnValueOnce(
@@ -39,7 +27,7 @@ describe('retryableImport', function () {
     expect(importMock).toHaveBeenCalledTimes(1);
   });
 
-  it('can fail 2 dynamic imports and succeed on 3rd try', async function () {
+  it('can fail 2 dynamic imports and succeed on 3rd try', async () => {
     const importMock = jest.fn();
 
     importMock
@@ -49,27 +37,15 @@ describe('retryableImport', function () {
       .mockReturnValueOnce(
         new Promise((_resolve, reject) => reject(new Error('Loading chunk 123 failed')))
       )
-      .mockReturnValue(
-        new Promise(resolve =>
-          resolve({
-            default: {
-              foo: 'bar',
-            },
-          })
-        )
-      );
+      .mockReturnValue(new Promise(resolve => resolve({default: {foo: 'bar'}})));
 
     const result = await retryableImport(importMock);
 
-    expect(result).toEqual({
-      default: {
-        foo: 'bar',
-      },
-    });
+    expect(result).toEqual({default: {foo: 'bar'}});
     expect(importMock).toHaveBeenCalledTimes(3);
   });
 
-  it('only retries 3 times', async function () {
+  it('only retries 3 times', async () => {
     const importMock = jest.fn(
       () =>
         new Promise<{default: unknown}>((_resolve, reject) =>

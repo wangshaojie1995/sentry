@@ -3,29 +3,23 @@ import {ProjectFixture} from 'sentry-fixture/project';
 
 import {render, screen, waitForElementToBeRemoved} from 'sentry-test/reactTestingLibrary';
 
-import ProjectsStore from 'sentry/stores/projectsStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Organization} from 'sentry/types/organization';
-import {useLocation} from 'sentry/utils/useLocation';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import SampleImages from 'sentry/views/insights/browser/resources/components/sampleImages';
-import {SpanIndexedField} from 'sentry/views/insights/types';
+import {SpanFields} from 'sentry/views/insights/types';
+
+import {SampleImages} from './sampleImages';
 
 const {SPAN_GROUP, HTTP_RESPONSE_CONTENT_LENGTH, RAW_DOMAIN, SPAN_DESCRIPTION} =
-  SpanIndexedField;
+  SpanFields;
 
-jest.mock('sentry/utils/useLocation');
-jest.mock('sentry/utils/usePageFilters');
-
-describe('SampleImages', function () {
-  const organization = OrganizationFixture({
-    features: ['insights-initial-modules'],
-  });
+describe('SampleImages', () => {
+  const organization = OrganizationFixture({features: ['insight-modules']});
 
   beforeEach(() => {
     setupMocks();
   });
 
-  afterEach(function () {
+  afterEach(() => {
     jest.resetAllMocks();
   });
 
@@ -61,33 +55,6 @@ describe('SampleImages', function () {
 const setupMocks = () => {
   const mockProjects = [ProjectFixture()];
   ProjectsStore.loadInitialData(mockProjects);
-
-  jest.mocked(usePageFilters).mockReturnValue({
-    isReady: true,
-    desyncedFilters: new Set(),
-    pinnedFilters: new Set(),
-    shouldPersist: true,
-    selection: {
-      datetime: {
-        period: '10d',
-        start: null,
-        end: null,
-        utc: false,
-      },
-      environments: [],
-      projects: [2],
-    },
-  });
-
-  jest.mocked(useLocation).mockReturnValue({
-    pathname: '',
-    search: '',
-    query: {statsPeriod: '10d'},
-    hash: '',
-    state: undefined,
-    action: 'PUSH',
-    key: '',
-  });
 };
 
 const setupMockRequests = (
@@ -99,9 +66,7 @@ const setupMockRequests = (
   MockApiClient.addMockResponse({
     url: `/organizations/${organization.slug}/events/`,
     method: 'GET',
-    match: [
-      MockApiClient.matchQuery({referrer: 'api.performance.resources.sample-images'}),
-    ],
+    match: [MockApiClient.matchQuery({referrer: 'api.insights.resources.sample-images'})],
     body: {
       data: [
         {
@@ -124,10 +89,8 @@ const setupMockRequests = (
     },
   });
   MockApiClient.addMockResponse({
-    url: `/projects/org-slug/project-slug/performance/configure/`,
+    url: '/projects/org-slug/project-slug/performance/configure/',
     method: 'GET',
-    body: {
-      enable_images: enableImages,
-    },
+    body: {enable_images: enableImages},
   });
 };

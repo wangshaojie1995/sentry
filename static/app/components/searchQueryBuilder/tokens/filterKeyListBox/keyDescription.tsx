@@ -1,91 +1,93 @@
 import styled from '@emotion/styled';
 
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import {getKeyLabel} from 'sentry/components/searchQueryBuilder/tokens/filterKeyListBox/utils';
+import {AttributeDetails} from 'sentry/components/attributes/attributeDetails';
+import {useSearchQueryBuilderConfig} from 'sentry/components/searchQueryBuilder/context';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Tag} from 'sentry/types/group';
-import {type FieldDefinition, FieldKind, FieldValueType} from 'sentry/utils/fields';
+import {
+  DEFAULT_ATTRIBUTE_DESCRIPTION,
+  DEFAULT_TAG_DESCRIPTION,
+  FieldKind,
+  FieldValueType,
+  type FieldDefinition,
+} from 'sentry/utils/fields';
 import {toTitleCase} from 'sentry/utils/string/toTitleCase';
 
-type KeyDescriptionProps = {
-  tag: Tag;
-  size?: 'sm' | 'md';
-};
+import {getKeyLabel} from './getKeyLabel';
 
-function ValueType({fieldDefinition}: {fieldDefinition: FieldDefinition | null}) {
+type KeyDescriptionProps = {tag: Tag; linksAsText?: boolean; size?: 'sm' | 'md'};
+
+export function ValueType({
+  fieldDefinition,
+  fieldKind,
+}: {
+  fieldDefinition: FieldDefinition | null;
+  fieldKind?: FieldKind;
+}) {
+  const defaultType =
+    fieldKind === FieldKind.FEATURE_FLAG ? FieldValueType.BOOLEAN : FieldValueType.STRING;
+
+  if (fieldKind === FieldKind.ARRAY) {
+    return toTitleCase(FieldValueType.ARRAY);
+  }
+
   if (!fieldDefinition) {
-    return toTitleCase(FieldValueType.STRING);
+    return toTitleCase(defaultType);
   }
 
   if (fieldDefinition.parameterDependentValueType) {
     return t('Dynamic');
   }
 
-  return toTitleCase(fieldDefinition?.valueType ?? FieldValueType.STRING);
+  return toTitleCase(fieldDefinition?.valueType ?? defaultType);
 }
 
-export function KeyDescription({size = 'sm', tag}: KeyDescriptionProps) {
-  const {getFieldDefinition} = useSearchQueryBuilder();
-
-  const fieldDefinition = getFieldDefinition(tag.key);
-
-  const description =
-    fieldDefinition?.desc ??
-    (tag.kind === FieldKind.TAG ? t('A tag sent with one or more events') : null);
-
+export function KeyDescription({linksAsText, size = 'sm', tag}: KeyDescriptionProps) {
   return (
     <DescriptionWrapper size={size}>
-      <DescriptionKeyLabel>
-        {getKeyLabel(tag, fieldDefinition, {includeAggregateArgs: true})}
-      </DescriptionKeyLabel>
-      {description ? <p>{description}</p> : null}
-      <Separator />
-      <DescriptionList>
-        <Term>{t('Type')}</Term>
-        <Details>
-          <ValueType fieldDefinition={fieldDefinition} />
-        </Details>
-      </DescriptionList>
+      <KeyDetails tag={tag} linksAsText={linksAsText} />
     </DescriptionWrapper>
   );
 }
 
+export function KeyDetails({tag, linksAsText}: {tag: Tag; linksAsText?: boolean}) {
+  const {getFieldDefinition} = useSearchQueryBuilderConfig();
+
+  const fieldDefinition = getFieldDefinition(tag.key);
+
+  const sentryDescription = fieldDefinition?.desc;
+
+  const description = sentryDescription ?? getFallbackDescription(tag);
+
+  const defaultValueType =
+    tag.kind === FieldKind.FEATURE_FLAG ? FieldValueType.BOOLEAN : FieldValueType.STRING;
+
+  return (
+    <AttributeDetails
+      description={description}
+      isAddedBySentry={Boolean(sentryDescription)}
+      kind={fieldDefinition?.kind ?? tag.kind}
+      linksAsText={linksAsText}
+      name={getKeyLabel(tag, fieldDefinition, {includeAggregateArgs: true})}
+      valueType={fieldDefinition?.valueType ?? defaultValueType}
+    />
+  );
+}
+
+function getFallbackDescription(tag: Tag) {
+  if (tag.kind === FieldKind.FEATURE_FLAG) {
+    return t('A feature flag evaluated before an error event');
+  }
+
+  // Sentry's own string attributes are typed as tags, but no user sent them.
+  if (tag.kind === FieldKind.TAG && tag.attributeSource !== 'sentry') {
+    return DEFAULT_TAG_DESCRIPTION;
+  }
+
+  return DEFAULT_ATTRIBUTE_DESCRIPTION;
+}
+
 const DescriptionWrapper = styled('div')<Pick<KeyDescriptionProps, 'size'>>`
-  padding: ${p =>
-    p.size === 'sm' ? `${space(0.75)} ${space(1)}` : `${space(1.5)} ${space(2)}`};
   max-width: ${p => (p.size === 'sm' ? '220px' : 'none')};
-  font-size: ${p => (p.size === 'sm' ? p.theme.fontSizeSmall : p.theme.fontSizeMedium)};
-
-  p {
-    margin: 0;
-  }
-
-  p + p {
-    margin-top: ${space(0.5)};
-  }
+  font-size: ${p => (p.size === 'sm' ? p.theme.font.size.sm : p.theme.font.size.md)};
 `;
-
-const DescriptionKeyLabel = styled('p')`
-  font-weight: ${p => p.theme.fontWeightBold};
-  word-break: break-all;
-`;
-
-const Separator = styled('hr')`
-  border-top: 1px solid ${p => p.theme.border};
-  margin: ${space(1)} 0;
-`;
-
-const DescriptionList = styled('dl')`
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: ${space(0.5)};
-  margin: 0;
-`;
-
-const Term = styled('dt')`
-  color: ${p => p.theme.subText};
-  font-weight: ${p => p.theme.fontWeightNormal};
-`;
-
-const Details = styled('dd')``;

@@ -2,30 +2,47 @@ import styled from '@emotion/styled';
 
 import onboardingSetup from 'sentry-images/spot/onboarding-setup.svg';
 
-import {LinkButton} from 'sentry/components/button';
-import {TAGS_DOCS_LINK} from 'sentry/components/events/eventTags/util';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {LinkButton} from '@sentry/scraps/button';
+import {Image} from '@sentry/scraps/image';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
 
-export default function EventTagCustomBanner() {
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {t} from 'sentry/locale';
+
+import {TAGS_DOCS_LINK} from './util';
+
+export function EventTagCustomBanner() {
   return (
     <Wrapper data-test-id="event-tags-custom-banner">
       <Body>
-        <div>
-          <Title>{t('Debug better with custom tags')}</Title>
-          <SubTitle>
+        <Stack gap="md">
+          <Text as="div" size="xl" bold>
+            {t('Debug better with custom tags')}
+          </Text>
+          <Text as="p">
             {t('Include relevant metadata for debugging on events you send to Sentry')}
-          </SubTitle>
-        </div>
-        <ContextArea>
-          <LinkButton size="sm" href={TAGS_DOCS_LINK} external>
-            {t('Learn More')}
-          </LinkButton>
-        </ContextArea>
+          </Text>
+          <Flex>
+            <LinkButton size="sm" href={TAGS_DOCS_LINK} external>
+              {t('Learn More')}
+            </LinkButton>
+          </Flex>
+        </Stack>
       </Body>
-      <SentaurIllustration src={onboardingSetup} />
+      <Container
+        padding="lg lg md md"
+        pointerEvents="none"
+        display={{zero: 'none', xl: 'block'}}
+      >
+        <Image
+          src={onboardingSetup}
+          alt={t('Set up custom tags to add debugging context to events')}
+          height="150px"
+          width="auto"
+        />
+      </Container>
     </Wrapper>
   );
 }
@@ -34,7 +51,7 @@ const Wrapper = styled(Panel)`
   margin-bottom: 0;
   background: linear-gradient(
     269.35deg,
-    ${p => p.theme.backgroundTertiary} 0.32%,
+    ${p => p.theme.tokens.background.tertiary} 0.32%,
     rgba(245, 243, 247, 0) 99.69%
   );
   display: flex;
@@ -43,33 +60,7 @@ const Wrapper = styled(Panel)`
 `;
 
 const Body = styled(PanelBody)`
-  padding: ${space(2)} ${space(3)};
+  padding: ${p => p.theme.space.xl} ${p => p.theme.space['2xl']};
   flex: 1;
   max-width: 350px;
-`;
-
-const Title = styled('div')`
-  font-size: ${p => p.theme.fontSizeExtraLarge};
-  font-weight: ${p => p.theme.fontWeightBold};
-  margin-bottom: ${space(1)};
-`;
-
-const SubTitle = styled('p')`
-  margin: ${space(1)} 0;
-`;
-
-const ContextArea = styled('div')`
-  display: flex;
-  gap: ${space(1)};
-  margin-top: ${space(1)};
-`;
-
-const SentaurIllustration = styled('img')`
-  height: 150px;
-  margin: 20px 20px 10px 10px;
-  pointer-events: none;
-  justify-self: end;
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: none;
-  }
 `;

@@ -1,8 +1,8 @@
-import ModalStore from 'sentry/stores/modalStore';
+import {openModal} from '@sentry/scraps/modal';
 
 export async function redirectToProject(newProjectSlug: string) {
-  const mod = await import('sentry/components/modals/redirectToProject');
-  const {default: Modal} = mod;
+  const {RedirectToProjectModal} =
+    await import('sentry/components/modals/redirectToProject');
 
-  ModalStore.openModal(deps => <Modal {...deps} slug={newProjectSlug} />, {});
+  openModal(deps => <RedirectToProjectModal {...deps} slug={newProjectSlug} />, {});
 }

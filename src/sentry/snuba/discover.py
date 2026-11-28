@@ -6,10 +6,11 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
-import sentry_sdk
 from sentry_relay.consts import SPAN_STATUS_CODE_TO_NAME
-from snuba_sdk import Column, Condition, Function, Op
+from sentry_sdk import traces
+from snuba_sdk import Column, Condition
 
+from sentry.api.endpoints.timeseries import GroupBy
 from sentry.discover.arithmetic import categorize_columns
 from sentry.exceptions import InvalidSearchQuery
 from sentry.models.group import Group
@@ -28,7 +29,6 @@ from sentry.search.events.types import (
     SnubaData,
     SnubaParams,
     SnubaRow,
-    Span,
 )
 from sentry.snuba.dataset import Dataset
 from sentry.snuba.metrics.extraction import MetricSpecType
@@ -45,7 +45,6 @@ from sentry.utils.snuba import (
     is_measurement,
     is_span_op_breakdown,
     naiveify_datetime,
-    resolve_column,
     to_naive_timestamp,
 )
 
@@ -61,6 +60,8 @@ __all__ = (
     "check_multihistogram_fields",
 )
 DEFAULT_DATASET_REASON = "unchanged"
+# What the frontend replaces Nulls with so that we can format top event arrays the same
+NO_VALUE = "(no value)"
 
 
 logger = logging.getLogger(__name__)
@@ -69,8 +70,6 @@ PaginationResult = namedtuple("PaginationResult", ["next", "previous", "oldest",
 FacetResult = namedtuple("FacetResult", ["key", "value", "count"])
 HistogramResults = dict[str, list[dict[str, Any]]]
 
-
-resolve_discover_column = resolve_column(Dataset.Discover)
 
 OTHER_KEY = "Other"
 TOP_KEYS_DEFAULT_LIMIT = 10
@@ -165,7 +164,6 @@ def query(
     orderby: list[str] | None = None,
     offset: int | None = None,
     limit: int = 50,
-    referrer: str | None = None,
     auto_fields: bool = False,
     auto_aggregations: bool = False,
     include_equation_fields: bool = False,
@@ -176,7 +174,6 @@ def query(
     transform_alias_to_input_format: bool = False,
     sample: float | None = None,
     has_metrics: bool = False,
-    use_metrics_layer: bool = False,
     skip_tag_resolution: bool = False,
     extra_columns: list[Column] | None = None,
     on_demand_metrics_enabled: bool = False,
@@ -184,6 +181,8 @@ def query(
     dataset: Dataset = Dataset.Discover,
     fallback_to_transactions: bool = False,
     query_source: QuerySource | None = None,
+    *,
+    referrer: str,
 ) -> EventsResponse:
     """
     High-level API for doing arbitrary user queries against events.
@@ -256,6 +255,8 @@ def query(
     result = builder.process_results(
         builder.run_query(referrer=referrer, query_source=query_source)
     )
+    if snuba_params.debug:
+        result["meta"]["debug_info"] = {"query": str(builder.get_snql_query().query)}
     result["meta"]["tips"] = transform_tips(builder.tips)
     return result
 
@@ -265,19 +266,19 @@ def timeseries_query(
     query: str,
     snuba_params: SnubaParams,
     rollup: int,
-    referrer: str | None = None,
     zerofill_results: bool = True,
     comparison_delta: timedelta | None = None,
     functions_acl: list[str] | None = None,
     allow_metric_aggregates: bool = False,
     has_metrics: bool = False,
-    use_metrics_layer: bool = False,
     on_demand_metrics_enabled: bool = False,
     on_demand_metrics_type: MetricSpecType | None = None,
     dataset: Dataset = Dataset.Discover,
     query_source: QuerySource | None = None,
     fallback_to_transactions: bool = False,
     transform_alias_to_input_format: bool = False,
+    *,
+    referrer: str,
 ) -> SnubaTSResult:
     """
     High-level API for doing arbitrary user timeseries queries against events.
@@ -311,7 +312,9 @@ def timeseries_query(
         Dataset.Transactions,
     ], "A dataset is required to query discover"
 
-    with sentry_sdk.start_span(op="discover.discover", name="timeseries.filter_transform"):
+    with traces.start_span(
+        name="timeseries.filter_transform", attributes={"sentry.op": "discover.discover"}
+    ):
         equations, columns = categorize_columns(selected_columns)
         base_builder = TimeseriesQueryBuilder(
             dataset,
@@ -351,7 +354,9 @@ def timeseries_query(
             [query.get_snql_query() for query in query_list], referrer, query_source=query_source
         )
 
-    with sentry_sdk.start_span(op="discover.discover", name="timeseries.transform_results"):
+    with traces.start_span(
+        name="timeseries.transform_results", attributes={"sentry.op": "discover.discover"}
+    ):
         results = []
         for snql_query, snuba_result in zip(query_list, query_results):
             results.append(
@@ -394,29 +399,49 @@ def create_result_key(
     result_row: SnubaRow, fields: list[str], issues: Mapping[int, str | None]
 ) -> str:
     """Create the string key to be used in the top events result dictionary"""
+    groupby = create_groupby_dict(result_row, fields, issues)
+    groupby_values: list[str] = []
+    for value in groupby:
+        groupby_values.append(str(value["value"]))
+    result = ",".join(groupby_values)
+    # If the result would be identical to the other key, include the field name
+    # only need the first field since this would only happen with a single field
+    if result == OTHER_KEY:
+        result = f"{result} ({fields[0]})"
+    return result
+
+
+def create_groupby_dict(
+    result_row: SnubaRow,
+    fields: list[str],
+    issues: Mapping[int, str | None],
+    stringify_none: bool = True,
+) -> list[GroupBy]:
     values = []
     for field in fields:
         if field == "issue.id":
             issue_id = issues.get(result_row["issue.id"], "unknown")
             if issue_id is None:
                 issue_id = "unknown"
-            values.append(issue_id)
+            values.append(GroupBy(key=field, value=issue_id))
         elif field == "transaction.status":
-            values.append(SPAN_STATUS_CODE_TO_NAME.get(result_row[field], "unknown"))
+            values.append(
+                GroupBy(key=field, value=SPAN_STATUS_CODE_TO_NAME.get(result_row[field], "unknown"))
+            )
         else:
             value = result_row.get(field)
             if isinstance(value, list):
                 if len(value) > 0:
-                    value = value[-1]
+                    # Even though frontend renders only the last element, this can cause key overlaps
+                    # For now lets just render this as a list to avoid that problem
+                    # TODO: timeseries can handle this correctly since this value isn't used as a dict key
+                    filtered_value = [str(val) if val is not None else NO_VALUE for val in value]
+                    value = f"[{','.join(filtered_value)}]"
                 else:
                     value = ""
-            values.append(str(value))
-    result = ",".join(values)
-    # If the result would be identical to the other key, include the field name
-    # only need the first field since this would only happen with a single field
-    if result == OTHER_KEY:
-        result = f"{result} ({fields[0]})"
-    return result
+            none_value = "None" if stringify_none else None
+            values.append(GroupBy(key=field, value=value if value is not None else none_value))
+    return values
 
 
 def top_events_timeseries(
@@ -429,7 +454,6 @@ def top_events_timeseries(
     limit: int,
     organization: Organization,
     equations: list[str] | None = None,
-    referrer: str | None = None,
     top_events: EventsResponse | None = None,
     allow_empty: bool = True,
     zerofill_results: bool = True,
@@ -441,6 +465,8 @@ def top_events_timeseries(
     query_source: QuerySource | None = None,
     fallback_to_transactions: bool = False,
     transform_alias_to_input_format: bool = False,
+    *,
+    referrer: str,
 ) -> dict[str, SnubaTSResult] | SnubaTSResult:
     """
     High-level API for doing arbitrary user timeseries queries for a limited number of top events
@@ -472,7 +498,9 @@ def top_events_timeseries(
     ], "A dataset is required to query discover"
 
     if top_events is None:
-        with sentry_sdk.start_span(op="discover.discover", name="top_events.fetch_events"):
+        with traces.start_span(
+            name="top_events.fetch_events", attributes={"sentry.op": "discover.discover"}
+        ):
             top_events = query(
                 selected_columns,
                 query=user_query,
@@ -518,6 +546,11 @@ def top_events_timeseries(
             selected_columns=selected_columns,
             timeseries_columns=timeseries_columns,
             equations=equations,
+            config=QueryBuilderConfig(
+                functions_acl=functions_acl,
+                skip_tag_resolution=True,
+                transform_alias_to_input_format=transform_alias_to_input_format,
+            ),
         )
         result, other_result = bulk_snuba_queries(
             [top_events_builder.get_snql_query(), other_events_builder.get_snql_query()],
@@ -539,37 +572,48 @@ def top_events_timeseries(
                     if zerofill_results
                     else []
                 ),
+                "meta": top_events_builder.process_results(result)["meta"],
             },
             snuba_params.start_date,
             snuba_params.end_date,
             rollup,
         )
-    with sentry_sdk.start_span(op="discover.discover", name="top_events.transform_results") as span:
-        span.set_data("result_count", len(result.get("data", [])))
+    with traces.start_span(
+        name="top_events.transform_results",
+        attributes={
+            "sentry.op": "discover.discover",
+            "result_count": len(result.get("data", [])),
+        },
+    ):
         result = top_events_builder.process_results(result)
+        if len(other_result.get("data", [])):
+            other_result = other_events_builder.process_results(other_result)
 
         issues: Mapping[int, str | None] = {}
         if "issue" in selected_columns and dataset in {Dataset.Discover, Dataset.Events}:
             issues = Group.objects.get_issues_mapping(
-                {cast(int, event["issue.id"]) for event in top_events["data"]},
+                {event["issue.id"] for event in top_events["data"]},
                 snuba_params.project_ids,
                 organization,
             )
         translated_groupby = top_events_builder.translated_groupby
 
         results = (
-            {OTHER_KEY: {"order": limit, "data": other_result["data"]}}
+            {OTHER_KEY: {"order": limit, "data": other_result["data"], "is_other": True}}
             if len(other_result.get("data", []))
             else {}
         )
         # Using the top events add the order to the results
         for index, item in enumerate(top_events["data"]):
             result_key = create_result_key(item, translated_groupby, issues)
-            results[result_key] = {"order": index, "data": []}
+            results[result_key] = {"order": index, "data": [], "is_other": False}
         for row in result["data"]:
             result_key = create_result_key(row, translated_groupby, issues)
             if result_key in results:
                 results[result_key]["data"].append(row)
+                results[result_key]["groupby"] = create_groupby_dict(
+                    row, translated_groupby, issues
+                )
             else:
                 logger.warning(
                     "discover.top-events.timeseries.key-mismatch",
@@ -591,8 +635,10 @@ def top_events_timeseries(
                         if zerofill_results
                         else item["data"]
                     ),
+                    "groupby": item.get("groupby", None),
                     "meta": result["meta"],
                     "order": item["order"],
+                    "is_other": item["is_other"],
                 },
                 snuba_params.start_date,
                 snuba_params.end_date,
@@ -633,7 +679,9 @@ def get_facets(
     sample = len(snuba_params.project_ids) > 2
     fetch_projects = len(snuba_params.project_ids) > 1
 
-    with sentry_sdk.start_span(op="discover.discover", name="facets.frequent_tags"):
+    with traces.start_span(
+        name="facets.frequent_tags", attributes={"sentry.op": "discover.discover"}
+    ):
         key_name_builder = DiscoverQueryBuilder(
             dataset,
             params={},
@@ -679,7 +727,9 @@ def get_facets(
     project_results = []
     # Inject project data on the first page if multiple projects are selected
     if fetch_projects and cursor == 0:
-        with sentry_sdk.start_span(op="discover.discover", name="facets.projects"):
+        with traces.start_span(
+            name="facets.projects", attributes={"sentry.op": "discover.discover"}
+        ):
             project_value_builder = DiscoverQueryBuilder(
                 dataset,
                 params={},
@@ -713,8 +763,13 @@ def get_facets(
         else:
             individual_tags.append(tag)
 
-    with sentry_sdk.start_span(op="discover.discover", name="facets.individual_tags") as span:
-        span.set_data("tag_count", len(individual_tags))
+    with traces.start_span(
+        name="facets.individual_tags",
+        attributes={
+            "sentry.op": "discover.discover",
+            "tag_count": len(individual_tags),
+        },
+    ):
         for tag_name in individual_tags:
             tag = f"tags[{tag_name}]"
             tag_value_builder = DiscoverQueryBuilder(
@@ -738,7 +793,9 @@ def get_facets(
             )
 
     if aggregate_tags:
-        with sentry_sdk.start_span(op="discover.discover", name="facets.aggregate_tags"):
+        with traces.start_span(
+            name="facets.aggregate_tags", attributes={"sentry.op": "discover.discover"}
+        ):
             aggregate_value_builder = DiscoverQueryBuilder(
                 dataset,
                 params={},
@@ -773,95 +830,6 @@ def get_facets(
     return [*project_results, *top_tag_results]
 
 
-def spans_histogram_query(
-    span: Span,
-    user_query: str,
-    snuba_params: SnubaParams,
-    num_buckets: int,
-    precision: int = 0,
-    min_value: float | None = None,
-    max_value: float | None = None,
-    data_filter: Literal["exclude_outliers"] | None = None,
-    referrer: str | None = None,
-    group_by: list[str] | None = None,
-    order_by: list[str] | None = None,
-    limit_by: list[str] | None = None,
-    extra_condition: list[Condition] | None = None,
-    normalize_results: bool = True,
-    use_metrics_layer: bool = False,
-    on_demand_metrics_enabled: bool = False,
-    on_demand_metrics_type: MetricSpecType | None = None,
-    query_source: QuerySource | None = None,
-) -> EventsResponse | SnubaData:
-    """
-    API for generating histograms for span exclusive time.
-
-    :param span: A span for which you want to generate histograms for.
-    :param user_query: Filter query string to create conditions from.
-    :param snuba_params: Filtering parameters with start, end, project_id, environment
-    :param num_buckets: The number of buckets the histogram should contain.
-    :param precision: The number of decimal places to preserve, default 0.
-    :param min_value: The minimum value allowed to be in the histogram.
-        If left unspecified, it is queried using `user_query` and `params`.
-    :param max_value: The maximum value allowed to be in the histogram.
-        If left unspecified, it is queried using `user_query` and `params`.
-    :param data_filter: Indicate the filter strategy to be applied to the data.
-    :param group_by: Allows additional grouping to serve multifacet histograms.
-    :param order_by: Allows additional ordering within each alias to serve multifacet histograms.
-    :param limit_by: Allows limiting within a group when serving multifacet histograms.
-    :param extra_condition: Adds any additional conditions to the histogram query
-    :param normalize_results: Indicate whether to normalize the results by column into bins.
-    """
-    multiplier = int(10**precision)
-    if max_value is not None:
-        # We want the specified max_value to be exclusive, and the queried max_value
-        # to be inclusive. So we adjust the specified max_value using the multiplier.
-        max_value -= 0.1 / multiplier
-
-    min_value, max_value = find_span_histogram_min_max(
-        span, min_value, max_value, user_query, snuba_params, data_filter
-    )
-
-    key_column = None
-    histogram_rows = None
-
-    histogram_params = find_histogram_params(num_buckets, min_value, max_value, multiplier)
-    histogram_column = get_span_histogram_column(span, histogram_params)
-
-    builder = HistogramQueryBuilder(
-        num_buckets,
-        histogram_column,
-        histogram_rows,
-        histogram_params,
-        key_column,
-        [],
-        group_by,
-        # Arguments for QueryBuilder
-        Dataset.Discover,
-        params={},
-        snuba_params=snuba_params,
-        query=user_query,
-        selected_columns=[""],
-        orderby=order_by,
-        limitby=limit_by,
-    )
-    if extra_condition is not None:
-        builder.add_conditions(extra_condition)
-
-    builder.add_conditions(
-        [
-            Condition(Function("has", [builder.column("spans_op"), span.op]), Op.EQ, 1),
-            Condition(Function("has", [builder.column("spans_group"), span.group]), Op.EQ, 1),
-        ]
-    )
-    results = builder.run_query(referrer, query_source=query_source)
-
-    if not normalize_results:
-        return results
-
-    return normalize_span_histogram_results(span, histogram_params, results)
-
-
 def histogram_query(
     fields: list[str],
     user_query: str,
@@ -871,18 +839,18 @@ def histogram_query(
     min_value: float | None = None,
     max_value: float | None = None,
     data_filter: Literal["exclude_outliers"] | None = None,
-    referrer: str | None = None,
     group_by: list[str] | None = None,
     order_by: list[str] | None = None,
     limit_by: list[str] | None = None,
     histogram_rows: int | None = None,
     extra_conditions: list[Condition] | None = None,
     normalize_results: bool = True,
-    use_metrics_layer: bool = False,
     on_demand_metrics_enabled: bool = False,
     on_demand_metrics_type: MetricSpecType | None = None,
     query_source: QuerySource | None = None,
-):
+    *,
+    referrer: str,
+) -> dict[str, Any] | EventsResponse:
     """
     API for generating histograms for numeric columns.
 
@@ -927,6 +895,7 @@ def histogram_query(
     key_column = None
     array_column = None
     field_names = None
+    histogram_function: Callable[[str], str | None]
     if len(fields) > 1:
         array_column = check_multihistogram_fields(fields)
         if array_column == "measurements":
@@ -977,18 +946,6 @@ def histogram_query(
         return results
 
     return normalize_histogram_results(fields, key_column, histogram_params, results, array_column)
-
-
-def get_span_histogram_column(span: Span, histogram_params: HistogramParams) -> str:
-    """
-    Generate the histogram column string for spans.
-
-    :param span: The span for which you want to generate the histograms for.
-    :param histogram_params: The histogram parameters used.
-    """
-    span_op = span.op
-    span_group = span.group
-    return f'spans_histogram("{span_op}", {span_group}, {histogram_params.bucket_size:d}, {histogram_params.start_offset:d}, {histogram_params.multiplier:d})'
 
 
 def get_histogram_column(
@@ -1055,113 +1012,6 @@ def find_histogram_params(
     return HistogramParams(num_buckets, bucket_size, start_offset, multiplier)
 
 
-def find_span_histogram_min_max(
-    span: Span,
-    min_value: float | None,
-    max_value: float | None,
-    user_query: str,
-    snuba_params: SnubaParams,
-    data_filter: Literal["exclude_outliers"] | None = None,
-) -> tuple[float | None, float | None]:
-    """
-    Find the min/max value of the specified span. If either min/max is already
-    specified, it will be used and not queried for.
-
-    :param span: A span for which you want to generate the histograms for.
-    :param min_value: The minimum value allowed to be in the histogram.
-        If left unspecified, it is queried using `user_query` and `params`.
-    :param max_value: The maximum value allowed to be in the histogram.
-        If left unspecified, it is queried using `user_query` and `params`.
-    :param user_query: Filter query string to create conditions from.
-    :param snuba_params: Filtering parameters with start, end, project_id, environment
-    :param data_filter: Indicate the filter strategy to be applied to the data.
-    """
-    if min_value is not None and max_value is not None:
-        return min_value, max_value
-
-    selected_columns = []
-    min_column = ""
-    max_column = ""
-    outlier_lower_fence = ""
-    outlier_upper_fence = ""
-    if min_value is None:
-        min_column = f'fn_span_exclusive_time("{span.op}", {span.group}, min)'
-        selected_columns.append(min_column)
-    if max_value is None:
-        max_column = f'fn_span_exclusive_time("{span.op}", {span.group}, max)'
-        selected_columns.append(max_column)
-    if data_filter == "exclude_outliers":
-        outlier_lower_fence = f'fn_span_exclusive_time("{span.op}", {span.group}, quantile(0.25))'
-        outlier_upper_fence = f'fn_span_exclusive_time("{span.op}", {span.group}, quantile(0.75))'
-        selected_columns.append(outlier_lower_fence)
-        selected_columns.append(outlier_upper_fence)
-
-    results = query(
-        selected_columns=selected_columns,
-        query=user_query,
-        snuba_params=snuba_params,
-        limit=1,
-        referrer="api.organization-spans-histogram-min-max",
-        functions_acl=["fn_span_exclusive_time"],
-    )
-
-    data = results.get("data")
-
-    # there should be exactly 1 row in the results, but if something went wrong here,
-    # we force the min/max to be None to coerce an empty histogram
-    if data is None or len(data) != 1:
-        return None, None
-
-    row = data[0]
-
-    if min_value is None:
-        calculated_min_value = row[get_function_alias(min_column)]
-        min_value = calculated_min_value if calculated_min_value else None
-        if max_value is not None and min_value is not None:
-            # max_value was provided by the user, and min_value was queried.
-            # If min_value > max_value, then we adjust min_value with respect to
-            # max_value. The rationale is that if the user provided max_value,
-            # then any and all data above max_value should be ignored since it is
-            # and upper bound.
-            min_value = min([max_value, min_value])
-
-    if max_value is None:
-        calculated_max_value = row[get_function_alias(max_column)]
-        max_value = calculated_max_value if calculated_max_value else None
-
-        max_fence_value = None
-        if data_filter == "exclude_outliers":
-            outlier_lower_fence_alias = get_function_alias(outlier_lower_fence)
-            outlier_upper_fence_alias = get_function_alias(outlier_upper_fence)
-
-            first_quartile = row[outlier_lower_fence_alias]
-            third_quartile = row[outlier_upper_fence_alias]
-
-            if (
-                first_quartile is not None
-                and third_quartile is not None
-                and not math.isnan(first_quartile)
-                and not math.isnan(third_quartile)
-            ):
-                interquartile_range = abs(third_quartile - first_quartile)
-                upper_outer_fence = third_quartile + 3 * interquartile_range
-                max_fence_value = upper_outer_fence
-
-        candidates: list[float] = []
-        for candidate_value in [max_fence_value, max_value]:
-            if isinstance(candidate_value, float):
-                candidates.append(candidate_value)
-        max_value = min(candidates) if candidates else None
-        if max_value is not None and min_value is not None:
-            # min_value may be either queried or provided by the user. max_value was queried.
-            # If min_value > max_value, then max_value should be adjusted with respect to
-            # min_value, since min_value is a lower bound, and any and all data below
-            # min_value should be ignored.
-            max_value = max([max_value, min_value])
-
-    return min_value, max_value
-
-
 def find_histogram_min_max(
     fields: list[str],
     min_value: float | None,
@@ -1169,7 +1019,7 @@ def find_histogram_min_max(
     user_query: str,
     snuba_params: SnubaParams,
     data_filter: Literal["exclude_outliers"] | None = None,
-    query_fn: Callable | None = None,
+    query_fn: Callable[..., Any] | None = None,
 ) -> tuple[float | None, float | None]:
     """
     Find the min/max value of the specified fields. If either min/max is already
@@ -1271,42 +1121,6 @@ def find_histogram_min_max(
             max_value = max([max_value, min_value])
 
     return min_value, max_value
-
-
-def normalize_span_histogram_results(
-    span: Span, histogram_params: HistogramParams, results: EventsResponse
-) -> SnubaData:
-    """
-    Normalizes the span histogram results by renaming the columns to key and bin
-    and make sure to zerofill any missing values.
-
-    :param span: The span for which you want to generate the
-        histograms for.
-    :param histogram_params: The histogram parameters used.
-    :param results: The results from the histogram query that may be missing
-        bins and needs to be normalized.
-    """
-
-    histogram_column = get_span_histogram_column(span, histogram_params)
-    bin_name = get_function_alias(histogram_column)
-
-    # zerofill and rename the columns while making sure to adjust for precision
-    bucket_map = {}
-    for row in results["data"]:
-        # we expect the bin the be an integer, this is because all floating
-        # point values are rounded during the calculation
-        bucket = int(row[bin_name])
-        bucket_map[bucket] = row["count"]
-
-    new_data = []
-    for i in range(histogram_params.num_buckets):
-        bucket = histogram_params.start_offset + histogram_params.bucket_size * i
-        row = {"bin": bucket, "count": bucket_map.get(bucket, 0)}
-        if histogram_params.multiplier > 1:
-            row["bin"] /= float(histogram_params.multiplier)
-        new_data.append(row)
-
-    return new_data
 
 
 def normalize_histogram_results(

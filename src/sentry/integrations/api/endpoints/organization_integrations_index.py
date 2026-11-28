@@ -13,8 +13,10 @@ from sentry.api.base import control_silo_endpoint
 from sentry.api.bases.organization import OrganizationIntegrationsPermission
 from sentry.api.paginator import OffsetPaginator
 from sentry.api.serializers import serialize
+from sentry.apidocs.constants import RESPONSE_BAD_REQUEST
 from sentry.apidocs.examples.integration_examples import IntegrationExamples
-from sentry.apidocs.parameters import GlobalParams, IntegrationParams
+from sentry.apidocs.parameters import CursorQueryParam, GlobalParams, IntegrationParams
+from sentry.apidocs.response_types import DetailResponse
 from sentry.apidocs.utils import inline_sentry_response_serializer
 from sentry.constants import ObjectStatus
 from sentry.integrations.api.bases.organization_integrations import (
@@ -58,24 +60,28 @@ def filter_by_features(
 @control_silo_endpoint
 @extend_schema(tags=["Integrations"])
 class OrganizationIntegrationsEndpoint(OrganizationIntegrationBaseEndpoint):
-    owner = ApiOwner.ENTERPRISE
+    owner = ApiOwner.INTEGRATION_PLATFORM
     publish_status = {
         "GET": ApiPublishStatus.PUBLIC,
     }
+    project_scope = {"GET": "org-metadata"}
     permission_classes = (OrganizationIntegrationsPermission,)
 
     @extend_schema(
-        operation_id="List an Organization's Available Integrations",
+        operation_id="listOrganizationIntegrations",
+        summary="List an Organization's Available Integrations",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             IntegrationParams.PROVIDER_KEY,
             IntegrationParams.FEATURES,
             IntegrationParams.INCLUDE_CONFIG,
+            CursorQueryParam,
         ],
         responses={
             200: inline_sentry_response_serializer(
                 "ListOrganizationIntegrationResponse", list[OrganizationIntegrationResponse]
             ),
+            400: RESPONSE_BAD_REQUEST,
         },
         examples=IntegrationExamples.LIST_INTEGRATIONS,
     )
@@ -84,7 +90,7 @@ class OrganizationIntegrationsEndpoint(OrganizationIntegrationBaseEndpoint):
         request: Request,
         organization_context: RpcUserOrganizationContext,
         organization: RpcOrganization,
-    ) -> Response:
+    ) -> Response[list[OrganizationIntegrationResponse]] | Response[DetailResponse]:
         """
         Lists all the available Integrations for an Organization.
         """
@@ -124,7 +130,11 @@ class OrganizationIntegrationsEndpoint(OrganizationIntegrationBaseEndpoint):
         def on_results(results: Sequence[OrganizationIntegration]) -> Sequence[Mapping[str, Any]]:
             if feature_filters:
                 results = filter_by_features(results, feature_filters)
-            return serialize(results, request.user, include_config=include_config)
+            return [
+                item
+                for item in serialize(results, request.user, include_config=include_config)
+                if item is not None
+            ]
 
         return self.paginate(
             queryset=queryset,

@@ -1,59 +1,52 @@
 import {Fragment} from 'react';
 import moment from 'moment-timezone';
 
-import {DateTime} from 'sentry/components/dateTime';
-import autoCompleteFilter from 'sentry/components/dropdownAutoComplete/autoCompleteFilter';
-import type {ItemsBeforeFilter} from 'sentry/components/dropdownAutoComplete/types';
+import {DateTime, useTimezone} from '@sentry/scraps/dateTime';
+
 import {DEFAULT_RELATIVE_PERIODS} from 'sentry/constants';
 import {t, tn} from 'sentry/locale';
 import type {DateString} from 'sentry/types/core';
-import {
-  DEFAULT_DAY_END_TIME,
-  DEFAULT_DAY_START_TIME,
-  getFormattedDate,
-} from 'sentry/utils/dates';
 
-import TimeRangeItemLabel from './timeRangeItemLabel';
+import {TimeRangeItemLabel} from './timeRangeItemLabel';
+import type {TimeRangeItem} from './types';
 
 type PeriodUnit = 's' | 'm' | 'h' | 'd' | 'w';
 type RelativePeriodUnit = Exclude<PeriodUnit, 's'>;
 
-export type RelativeUnitsMapping = {
-  [Unit: string]: {
-    convertToDaysMultiplier: number;
-    label: (num: number) => string;
-    momentUnit: moment.unitOfTime.DurationConstructor;
-    searchKey: string;
-  };
-};
+type RelativeUnitsMapping = Record<
+  string,
+  {convertToDaysMultiplier: number; label: (num: number) => string; searchKey: string}
+>;
 
 const DATE_TIME_FORMAT = 'YYYY-MM-DDTHH:mm:ss';
 
-const STATS_PERIOD_REGEX = /^(\d+)([mhdw]{1})$/;
+const STATS_PERIOD_REGEX = /^(\d+)([smhdw])$/;
+const RELATIVE_PERIOD_REGEX = /^(\d+)([mhdw])$/;
+
+const PERIOD_UNIT_TO_MOMENT_UNIT: Record<
+  PeriodUnit,
+  moment.unitOfTime.DurationConstructor
+> = {s: 'seconds', m: 'minutes', h: 'hours', d: 'days', w: 'weeks'};
 
 const SUPPORTED_RELATIVE_PERIOD_UNITS: RelativeUnitsMapping = {
   m: {
     label: (num: number) => tn('Last minute', 'Last %s minutes', num),
     searchKey: t('minutes'),
-    momentUnit: 'minutes',
     convertToDaysMultiplier: 1 / (60 * 24),
   },
   h: {
     label: (num: number) => tn('Last hour', 'Last %s hours', num),
     searchKey: t('hours'),
-    momentUnit: 'hours',
     convertToDaysMultiplier: 1 / 24,
   },
   d: {
     label: (num: number) => tn('Last day', 'Last %s days', num),
     searchKey: t('days'),
-    momentUnit: 'days',
     convertToDaysMultiplier: 1,
   },
   w: {
     label: (num: number) => tn('Last week', 'Last %s weeks', num),
     searchKey: t('weeks'),
-    momentUnit: 'weeks',
     convertToDaysMultiplier: 7,
   },
 };
@@ -70,12 +63,22 @@ const parseStatsPeriodString = (statsPeriodString: string) => {
   }
 
   const value = parseInt(result[1]!, 10);
+  const unit = result[2] as PeriodUnit;
+
+  return {unit, value};
+};
+
+const parseRelativePeriodString = (relativePeriodString: string) => {
+  const result = RELATIVE_PERIOD_REGEX.exec(relativePeriodString);
+
+  if (result === null) {
+    throw new Error('Invalid relative period');
+  }
+
+  const value = parseInt(result[1]!, 10);
   const unit = result[2] as RelativePeriodUnit;
 
-  return {
-    value,
-    unit,
-  };
+  return {value, unit};
 };
 
 /**
@@ -90,17 +93,20 @@ const parseStatsPeriodString = (statsPeriodString: string) => {
  */
 export function parseStatsPeriod(
   statsPeriod: string,
-  outputFormat: string | null = DATE_TIME_FORMAT
+  outputFormat: string | null = DATE_TIME_FORMAT,
+  utc = false
 ): {end: string; start: string} {
   const {value, unit} = parseStatsPeriodString(statsPeriod);
 
-  const momentUnit = SUPPORTED_RELATIVE_PERIOD_UNITS[unit]!.momentUnit;
+  const momentUnit = PERIOD_UNIT_TO_MOMENT_UNIT[unit];
 
   const format = outputFormat === null ? undefined : outputFormat;
 
+  const momentFn = utc ? moment.utc : moment;
+
   return {
-    start: moment().subtract(value, momentUnit).format(format),
-    end: moment().format(format),
+    start: momentFn().subtract(value, momentUnit).format(format),
+    end: momentFn().format(format),
   };
 }
 
@@ -112,20 +118,17 @@ export function parseStatsPeriod(
  * @param relative Relative stats period
  * @return either one of the default "Last x days" string, "Other" if period is valid on the backend, or "Invalid period" otherwise
  */
-export function getRelativeSummary(
-  relative: string,
-  relativeOptions?: Record<string, React.ReactNode>
-): string {
+export function getRelativeSummary(relative: string): string {
   try {
     const defaultRelativePeriodString =
       // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-      relativeOptions?.[relative] ?? DEFAULT_RELATIVE_PERIODS[relative];
+      DEFAULT_RELATIVE_PERIODS[relative];
 
     if (defaultRelativePeriodString) {
       return defaultRelativePeriodString;
     }
 
-    const {value, unit} = parseStatsPeriodString(relative);
+    const {value, unit} = parseRelativePeriodString(relative);
 
     return SUPPORTED_RELATIVE_PERIOD_UNITS[unit]!.label(value);
   } catch {
@@ -144,18 +147,48 @@ export function getAbsoluteSummary(
   end: DateString,
   utc?: boolean | null
 ) {
-  const startTimeFormatted = getFormattedDate(start, 'HH:mm:ss', {local: true});
-  const endTimeFormatted = getFormattedDate(end, 'HH:mm:ss', {local: true});
+  if (!start || !end) {
+    return null;
+  }
+  return <AbsoluteRangeSummary start={start} end={end} utc={Boolean(utc)} />;
+}
 
+function AbsoluteRangeSummary({
+  start,
+  end,
+  utc,
+}: {
+  end: Date | string;
+  start: Date | string;
+  utc: boolean;
+}) {
+  // Use the timezone that renders the labels, so a DateTimeProvider timezone
+  // override also decides whether the range covers full days.
+  const viewerTimezone = useTimezone();
+  const timezone = utc ? 'UTC' : viewerTimezone;
+  // Page filters serialize UTC without an offset. Convert at this boundary so
+  // the formatter receives instants, including when displaying the viewer's timezone.
+  const startDate = moment.utc(start).tz(timezone);
+  const endDate = moment.utc(end).tz(timezone);
   const showDateOnly =
-    startTimeFormatted === DEFAULT_DAY_START_TIME &&
-    endTimeFormatted === DEFAULT_DAY_END_TIME;
+    startDate.isSame(startDate.clone().startOf('day'), 'second') &&
+    endDate.isSame(endDate.clone().endOf('day'), 'second');
 
   return (
     <Fragment>
-      <DateTime date={start} dateOnly={showDateOnly} utc={!!utc} />
+      <DateTime
+        date={startDate.toDate()}
+        mode={showDateOnly ? 'date' : 'dateTime'}
+        timezone={timezone}
+        showTimezone={!showDateOnly && utc}
+      />
       {'–'}
-      <DateTime date={end} dateOnly={showDateOnly} utc={!!utc} />
+      <DateTime
+        date={endDate.toDate()}
+        mode={showDateOnly ? 'date' : 'dateTime'}
+        timezone={timezone}
+        showTimezone={!showDateOnly && utc}
+      />
     </Fragment>
   );
 }
@@ -163,15 +196,12 @@ export function getAbsoluteSummary(
 export function makeItem(
   amount: number,
   unit: string,
-  label: (num: number) => string,
-  index: number
-) {
+  label: (num: number) => string
+): TimeRangeItem {
   return {
     value: `${amount}${unit}`,
-    ['data-test-id']: `${amount}${unit}`,
     label: <TimeRangeItemLabel>{label(amount)}</TimeRangeItemLabel>,
-    searchKey: `${amount}${unit}`,
-    index,
+    textValue: `${amount}${unit}`,
   };
 }
 
@@ -196,6 +226,17 @@ function timePeriodIsWithinLimit<T extends RelativeUnitsMapping>({
   return numberOfDays <= maxDays;
 }
 
+function filterItems(items: TimeRangeItem[], inputValue: string): TimeRangeItem[] {
+  return items.filter(item =>
+    (typeof item.textValue === 'string' && item.textValue.length > 0
+      ? item.textValue
+      : item.value
+    )
+      .toLowerCase()
+      .includes(inputValue.toLowerCase())
+  );
+}
+
 /**
  * A custom autocomplete implementation for <TimeRangeSelector />
  * This function generates relative time ranges based on the user's input (not limited to those present in the initial set).
@@ -210,7 +251,7 @@ function timePeriodIsWithinLimit<T extends RelativeUnitsMapping>({
  * If the input does not begin with a number, we do a simple filter of the preset options.
  */
 export const _timeRangeAutoCompleteFilter = function <T extends RelativeUnitsMapping>(
-  items: ItemsBeforeFilter | null,
+  items: TimeRangeItem[] | null,
   filterValue: string,
   {
     supportedPeriods,
@@ -223,7 +264,7 @@ export const _timeRangeAutoCompleteFilter = function <T extends RelativeUnitsMap
     maxDateRange?: number;
     maxDays?: number;
   }
-): ReturnType<typeof autoCompleteFilter> {
+): TimeRangeItem[] {
   if (!items) {
     return [];
   }
@@ -246,9 +287,7 @@ export const _timeRangeAutoCompleteFilter = function <T extends RelativeUnitsMap
           supportedPeriods,
         })
       )
-      .map((unit, index) =>
-        makeItem(userSuppliedAmount, unit, supportedPeriods[unit]!.label, index)
-      );
+      .map(unit => makeItem(userSuppliedAmount, unit, supportedPeriods[unit]!.label));
   }
 
   // If there is a number followed by units, show the matching number/unit option
@@ -266,35 +305,25 @@ export const _timeRangeAutoCompleteFilter = function <T extends RelativeUnitsMap
       timePeriodIsWithinLimit({
         amount: userSuppliedAmount,
         unit: matchingUnit,
-        maxDays,
+        maxDays: maxDateRange ?? maxDays,
         supportedPeriods,
       })
     ) {
       return [
-        makeItem(
-          userSuppliedAmount,
-          matchingUnit,
-          supportedPeriods[matchingUnit]!.label,
-          0
-        ),
+        makeItem(userSuppliedAmount, matchingUnit, supportedPeriods[matchingUnit]!.label),
       ];
     }
   }
 
   // Otherwise, do a normal filter search
-  return autoCompleteFilter(items, filterValue);
+  return filterItems(items, filterValue);
 };
 
 export const timeRangeAutoCompleteFilter = function (
-  items: ItemsBeforeFilter | null,
+  items: TimeRangeItem[] | null,
   filterValue: string,
-  options: {
-    maxDateRange?: number;
-    maxDays?: number;
-    supportedPeriods?: RelativeUnitsMapping;
-    supportedUnits?: RelativePeriodUnit[];
-  }
-): ReturnType<typeof autoCompleteFilter> {
+  options: {maxDateRange?: number; maxDays?: number}
+): TimeRangeItem[] {
   return _timeRangeAutoCompleteFilter(items, filterValue, {
     supportedPeriods: SUPPORTED_RELATIVE_PERIOD_UNITS,
     supportedUnits: SUPPORTED_RELATIVE_UNITS_LIST,
@@ -308,12 +337,12 @@ export const timeRangeAutoCompleteFilter = function (
  */
 export function getArbitraryRelativePeriod(arbitraryPeriod?: string | null) {
   // If arbitraryPeriod is invalid
-  if (!arbitraryPeriod || !STATS_PERIOD_REGEX.exec(arbitraryPeriod)) {
+  if (!arbitraryPeriod || !RELATIVE_PERIOD_REGEX.exec(arbitraryPeriod)) {
     return {};
   }
 
   // Get the custom period label ("8D" --> "8 Days")
-  const {value, unit} = parseStatsPeriodString(arbitraryPeriod);
+  const {value, unit} = parseRelativePeriodString(arbitraryPeriod);
   return {[arbitraryPeriod]: SUPPORTED_RELATIVE_PERIOD_UNITS[unit]!.label(value)};
 }
 
@@ -326,8 +355,10 @@ export function getSortedRelativePeriods(
 ) {
   const entries = Object.entries(relativePeriods);
 
-  const validPeriods = entries.filter(([period]) => !!STATS_PERIOD_REGEX.exec(period));
-  const invalidPeriods = entries.filter(([period]) => !STATS_PERIOD_REGEX.exec(period));
+  const validPeriods = entries.filter(([period]) => !!RELATIVE_PERIOD_REGEX.exec(period));
+  const invalidPeriods = entries.filter(
+    ([period]) => !RELATIVE_PERIOD_REGEX.exec(period)
+  );
 
   const sortedValidPeriods = validPeriods.sort((a, b) => {
     const [periodA] = a;

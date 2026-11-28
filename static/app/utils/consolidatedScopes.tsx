@@ -2,19 +2,19 @@ import groupBy from 'lodash/groupBy';
 import invertBy from 'lodash/invertBy';
 import pick from 'lodash/pick';
 
+import {
+  SPECIAL_SENTRY_APP_PERMISSIONS,
+  type SpecialPermissionObj,
+} from 'sentry/constants';
 import type {Permissions} from 'sentry/types/integrations';
 
-const PERMISSION_LEVELS = {
-  'no-access': 0,
-  read: 1,
-  write: 2,
-  admin: 3,
-};
+const PERMISSION_LEVELS = {'no-access': 0, read: 1, write: 2, admin: 3};
 
 const HUMAN_RESOURCE_NAMES = {
   project: 'Project',
   team: 'Team',
   release: 'Release',
+  distribution: 'Distribution',
   event: 'Event',
   org: 'Organization',
   member: 'Member',
@@ -25,6 +25,7 @@ const DEFAULT_RESOURCE_PERMISSIONS: Permissions = {
   Project: 'no-access',
   Team: 'no-access',
   Release: 'no-access',
+  Distribution: 'no-access',
   Event: 'no-access',
   Organization: 'no-access',
   Member: 'no-access',
@@ -32,13 +33,13 @@ const DEFAULT_RESOURCE_PERMISSIONS: Permissions = {
 };
 
 const PROJECT_RELEASES = 'project:releases';
+const PROJECT_DISTRIBUTION = 'project:distribution';
 const ORG_INTEGRATIONS = 'org:integrations';
+const SPECIAL_PERMISSION_SCOPES = new Set<string>(
+  SPECIAL_SENTRY_APP_PERMISSIONS.map(permission => permission.scope)
+);
 
-type PermissionLevelResources = {
-  admin: string[];
-  read: string[];
-  write: string[];
-};
+type PermissionLevelResources = {admin: string[]; read: string[]; write: string[]};
 /**
  * Numerical value of the scope where Admin is higher than Write,
  * which is higher than Read. Used to sort scopes by access.
@@ -89,13 +90,23 @@ function topScopes(scopeList: string[]) {
  */
 function toResourcePermissions(scopes: string[]): Permissions {
   const permissions = {...DEFAULT_RESOURCE_PERMISSIONS};
-  let filteredScopes = [...scopes];
+  let filteredScopes = scopes.filter(scope => !SPECIAL_PERMISSION_SCOPES.has(scope));
   // The scope for releases is `project:releases`, but instead of displaying
   // it as a permission of Project, we want to separate it out into its own
   // row for Releases.
   if (scopes.includes(PROJECT_RELEASES)) {
     permissions.Release = 'admin';
-    filteredScopes = scopes.filter((scope: string) => scope !== PROJECT_RELEASES); // remove project:releases
+    filteredScopes = filteredScopes.filter((scope: string) => scope !== PROJECT_RELEASES); // remove project:releases
+  }
+
+  // The scope for distribution is `project:distribution`, but instead of displaying
+  // it as a permission of Project, we want to separate it out into its own
+  // row for Distribution.
+  if (scopes.includes(PROJECT_DISTRIBUTION)) {
+    permissions.Distribution = 'read';
+    filteredScopes = filteredScopes.filter(
+      (scope: string) => scope !== PROJECT_DISTRIBUTION
+    ); // remove project:distribution
   }
 
   // We have a special case with the org:integrations scope. This scope is
@@ -141,4 +152,15 @@ function toPermissions(scopes: string[]): PermissionLevelResources {
   return {...defaultPermissions, ...permissions};
 }
 
-export {comparePermissionLevels, toPermissions, toResourcePermissions};
+function getSpecialPermissions(scopes: string[]): SpecialPermissionObj[] {
+  return SPECIAL_SENTRY_APP_PERMISSIONS.filter(permission =>
+    scopes.includes(permission.scope)
+  );
+}
+
+export {
+  comparePermissionLevels,
+  getSpecialPermissions,
+  toPermissions,
+  toResourcePermissions,
+};

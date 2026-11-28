@@ -1,19 +1,20 @@
 import {useEffect} from 'react';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
 
 import * as Layout from 'sentry/components/layouts/thirds';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {setApiQueryData, useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
 import {useNavigate} from 'sentry/utils/useNavigate';
-import usePageFilters from 'sentry/utils/usePageFilters';
 import {useParams} from 'sentry/utils/useParams';
-import MonitorForm from 'sentry/views/monitors/components/monitorForm';
-import type {Monitor} from 'sentry/views/monitors/types';
-import {makeMonitorDetailsQueryKey} from 'sentry/views/monitors/utils';
+import {makeAlertsPathname} from 'sentry/views/alerts/pathnames';
+import {MonitorForm} from 'sentry/views/insights/crons/components/monitorForm';
+import type {Monitor} from 'sentry/views/insights/crons/types';
+import {monitorDetailsApiOptions} from 'sentry/views/insights/crons/utils';
 
 type Props = {
   onChangeTitle: (data: string) => void;
@@ -22,28 +23,24 @@ type Props = {
 };
 
 export function CronRulesEdit({onChangeTitle, project, organization}: Props) {
-  const {monitorSlug, projectId} = useParams<{
-    monitorSlug: string;
-    projectId: string;
-  }>();
+  const {monitorSlug, projectId} = useParams<{monitorSlug: string; projectId: string}>();
 
   const navigate = useNavigate();
   const {selection} = usePageFilters();
   const queryClient = useQueryClient();
 
-  const queryKey = makeMonitorDetailsQueryKey(organization, project.slug, monitorSlug, {
-    expand: ['alertRule'],
-  });
+  const monitorOptions = monitorDetailsApiOptions(
+    organization,
+    project.slug,
+    monitorSlug
+  );
 
   const {
     isPending,
     isError,
     data: monitor,
     refetch,
-  } = useApiQuery<Monitor>(queryKey, {
-    gcTime: 0,
-    staleTime: 0,
-  });
+  } = useQuery({...monitorOptions, gcTime: 0, staleTime: 0});
 
   useEffect(
     () => onChangeTitle(monitor?.name ?? t('Editing Monitor')),
@@ -51,14 +48,18 @@ export function CronRulesEdit({onChangeTitle, project, organization}: Props) {
   );
 
   function onSubmitSuccess(data: Monitor) {
-    setApiQueryData(queryClient, queryKey, data);
+    queryClient.setQueryData(monitorOptions.queryKey, previous => ({
+      ...previous,
+      json: data,
+      headers: previous?.headers ?? {},
+    }));
     navigate(
       normalizeUrl({
-        pathname: `/organizations/${organization.slug}/alerts/rules/crons/${data.project.slug}/${data.slug}/details/`,
-        query: {
-          environment: selection.environments,
-          project: selection.projects,
-        },
+        pathname: makeAlertsPathname({
+          path: `/rules/crons/${data.project.slug}/${data.slug}/details/`,
+          organization,
+        }),
+        query: {environment: selection.environments, project: selection.projects},
       })
     );
   }
@@ -72,7 +73,7 @@ export function CronRulesEdit({onChangeTitle, project, organization}: Props) {
   }
 
   return (
-    <Layout.Main fullWidth>
+    <Layout.Main width="full">
       <MonitorForm
         monitor={monitor}
         apiMethod="PUT"

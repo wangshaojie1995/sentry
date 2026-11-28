@@ -6,29 +6,24 @@ import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
 import {Request} from 'sentry/components/events/interfaces/request';
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {EntryRequest} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
 
 jest.unmock('prismjs');
 
-describe('Request entry', function () {
+describe('Request entry', () => {
   beforeEach(() => {
     ConfigStore.set('user', UserFixture());
   });
 
-  it('display redacted data', async function () {
+  it('display redacted data', async () => {
     const event = EventFixture({
       entries: [
         {
           type: 'request',
           data: {
-            env: {
-              DOCUMENT_ROOT: '',
-              REMOTE_ADDR: '',
-              SERVER_NAME: '',
-              SERVER_PORT: '',
-            },
+            env: {DOCUMENT_ROOT: '', REMOTE_ADDR: '', SERVER_NAME: '', SERVER_PORT: ''},
             method: 'POST',
             query: [],
             url: '/Home/PostIndex',
@@ -36,17 +31,7 @@ describe('Request entry', function () {
             fragment: null,
             headers: [],
             cookies: [],
-            data: [
-              {
-                a: '',
-                c: [
-                  {
-                    d: '',
-                    f: '',
-                  },
-                ],
-              },
-            ],
+            data: [{a: '', c: [{d: '', f: ''}]}],
           },
         },
       ],
@@ -197,8 +182,8 @@ describe('Request entry', function () {
     ).toBeInTheDocument(); // tooltip description
   });
 
-  describe('body section', function () {
-    it('should return plain-text when given unrecognized inferred Content-Type', function () {
+  describe('body section', () => {
+    it('should return plain-text when given unrecognized inferred Content-Type', () => {
       const data: EntryRequest['data'] = {
         apiTarget: null,
         query: [],
@@ -212,14 +197,7 @@ describe('Request entry', function () {
         fragment: null,
       };
 
-      const event = EventFixture({
-        entries: [
-          {
-            type: EntryType.REQUEST,
-            data,
-          },
-        ],
-      });
+      const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
 
       render(<Request event={event} data={event.entries[0]!.data} />, {
         organization: {
@@ -232,7 +210,7 @@ describe('Request entry', function () {
       ).toBeInTheDocument();
     });
 
-    it('should return a KeyValueList element when inferred Content-Type is x-www-form-urlencoded', function () {
+    it('renders form fields in a Body card when inferred Content-Type is x-www-form-urlencoded', () => {
       const data: EntryRequest['data'] = {
         apiTarget: null,
         query: [],
@@ -246,14 +224,7 @@ describe('Request entry', function () {
         fragment: null,
       };
 
-      const event = EventFixture({
-        entries: [
-          {
-            type: EntryType.REQUEST,
-            data,
-          },
-        ],
-      });
+      const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
 
       render(<Request event={event} data={event.entries[0]!.data} />, {
         organization: {
@@ -261,12 +232,12 @@ describe('Request entry', function () {
         },
       });
 
-      expect(
-        screen.getByTestId('rich-http-content-body-key-value-list')
-      ).toBeInTheDocument();
+      expect(screen.getByText('Body').parentElement).toHaveTextContent(
+        'Bodybar[1 item]foo[1 item]'
+      );
     });
 
-    it('should return a ContextData element when inferred Content-Type is application/json', function () {
+    it('should return a ContextData element when inferred Content-Type is application/json', () => {
       const data: EntryRequest['data'] = {
         apiTarget: null,
         query: [],
@@ -280,14 +251,7 @@ describe('Request entry', function () {
         fragment: null,
       };
 
-      const event = EventFixture({
-        entries: [
-          {
-            type: EntryType.REQUEST,
-            data,
-          },
-        ],
-      });
+      const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
 
       render(<Request event={event} data={event.entries[0]!.data} />, {
         organization: {
@@ -300,7 +264,7 @@ describe('Request entry', function () {
       ).toBeInTheDocument();
     });
 
-    it('should not blow up in a malformed uri', function () {
+    it('should not blow up in a malformed uri', () => {
       // > decodeURIComponent('a%AFc')
       // URIError: URI malformed
       const data: EntryRequest['data'] = {
@@ -315,14 +279,7 @@ describe('Request entry', function () {
         fragment: null,
       };
 
-      const event = EventFixture({
-        entries: [
-          {
-            type: EntryType.REQUEST,
-            data,
-          },
-        ],
-      });
+      const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
 
       expect(() =>
         render(<Request event={event} data={event.entries[0]!.data} />, {
@@ -333,9 +290,8 @@ describe('Request entry', function () {
       ).not.toThrow();
     });
 
-    it('should remove any non-tuple values from array', function () {
+    it('should remove any non-tuple values from array', () => {
       const user = UserFixture();
-      user.options.prefersIssueDetailsStreamlinedUI = true;
       ConfigStore.set('user', user);
 
       const data: EntryRequest['data'] = {
@@ -348,14 +304,7 @@ describe('Request entry', function () {
         method: 'POST',
         url: '/Home/PostIndex',
       };
-      const event = EventFixture({
-        entries: [
-          {
-            type: EntryType.REQUEST,
-            data,
-          },
-        ],
-      });
+      const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
       expect(() =>
         render(<Request event={event} data={event.entries[0]!.data} />, {
           organization: {
@@ -365,7 +314,7 @@ describe('Request entry', function () {
       ).not.toThrow();
     });
 
-    it("should not cause an invariant violation if data.data isn't a string", function () {
+    it("should not cause an invariant violation if data.data isn't a string", () => {
       const data: EntryRequest['data'] = {
         apiTarget: null,
         query: [],
@@ -378,14 +327,7 @@ describe('Request entry', function () {
         fragment: null,
       };
 
-      const event = EventFixture({
-        entries: [
-          {
-            type: EntryType.REQUEST,
-            data,
-          },
-        ],
-      });
+      const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
 
       expect(() =>
         render(<Request event={event} data={event.entries[0]!.data} />, {
@@ -396,8 +338,8 @@ describe('Request entry', function () {
       ).not.toThrow();
     });
 
-    describe('graphql', function () {
-      it('should render a graphql query and variables', function () {
+    describe('graphql', () => {
+      it('should render a graphql query and variables', () => {
         const data: EntryRequest['data'] = {
           apiTarget: 'graphql',
           method: 'POST',
@@ -409,25 +351,20 @@ describe('Request entry', function () {
           },
         };
 
-        const event = EventFixture({
-          entries: [
-            {
-              type: EntryType.REQUEST,
-              data,
-            },
-          ],
-        });
+        const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
 
         render(<Request event={event} data={event.entries[0]!.data} />);
 
         expect(screen.getByText('query Test { test }')).toBeInTheDocument();
-        expect(screen.getByRole('row', {name: 'operationName Test'})).toBeInTheDocument();
-        expect(
-          screen.getByRole('row', {name: 'variables { foo : bar }'})
-        ).toBeInTheDocument();
+        expect(screen.getByText('operationName').parentElement).toHaveTextContent(
+          'operationNameTest'
+        );
+        expect(screen.getByText('variables').parentElement).toHaveTextContent(
+          'variables{1 item}'
+        );
       });
 
-      it('highlights graphql query lines with errors', async function () {
+      it('highlights graphql query lines with errors', async () => {
         const data: EntryRequest['data'] = {
           apiTarget: 'graphql',
           method: 'POST',
@@ -440,12 +377,7 @@ describe('Request entry', function () {
         };
 
         const event = EventFixture({
-          entries: [
-            {
-              type: EntryType.REQUEST,
-              data,
-            },
-          ],
+          entries: [{type: EntryType.REQUEST, data}],
           contexts: {
             response: {
               data: {
@@ -473,6 +405,67 @@ describe('Request entry', function () {
 
         expect(screen.getByText('Line 1 Column 2: Very bad error')).toBeInTheDocument();
       });
+
+      it('skips null graphql errors', async () => {
+        const data: EntryRequest['data'] = {
+          apiTarget: 'graphql',
+          method: 'POST',
+          url: '/graphql/',
+          data: {
+            query: 'query Test { test }',
+            variables: {foo: 'bar'},
+            operationName: 'Test',
+          },
+        };
+
+        const event = EventFixture({
+          entries: [{type: EntryType.REQUEST, data}],
+          contexts: {
+            response: {
+              data: {
+                errors: [
+                  null,
+                  {message: 'Very bad error', locations: [{line: 1, column: 2}]},
+                ],
+              },
+            },
+          },
+        });
+
+        render(<Request event={event} data={event.entries[0]!.data} />);
+
+        await userEvent.click(
+          screen.getByText('There was 1 GraphQL error raised during this request.')
+        );
+
+        expect(screen.getByText('Line 1 Column 2: Very bad error')).toBeInTheDocument();
+      });
     });
+  });
+
+  it('should display url fragment', () => {
+    const user = UserFixture();
+    ConfigStore.set('user', user);
+
+    const data: EntryRequest['data'] = {
+      apiTarget: null,
+      method: null,
+      url: 'http://localhost:8000/',
+      query: [],
+      fragment: '/sentry',
+      data: null,
+      headers: [['User-Agent', 'Mozilla/5.0']],
+      cookies: [],
+      env: null,
+      inferredContentType: null,
+    };
+
+    const event = EventFixture({entries: [{type: EntryType.REQUEST, data}]});
+
+    render(<Request event={event} data={event.entries[0]!.data} />);
+
+    const fragmentSection = screen.getByText('Fragment');
+    expect(fragmentSection).toBeInTheDocument();
+    expect(fragmentSection?.parentElement).toHaveTextContent('/sentry');
   });
 });

@@ -1,19 +1,15 @@
 import {Fragment} from 'react';
 
+import type {MobileVital, WebVital} from 'sentry/utils/fields';
 import {
   MOBILE_VITAL_DETAILS,
   WEB_VITAL_DETAILS,
 } from 'sentry/utils/performance/vitals/constants';
 import type {Vital} from 'sentry/utils/performance/vitals/types';
 
-import type {MobileVital, WebVital} from '../fields';
+export type Measurement = {key: string; name: string};
 
-export type Measurement = {
-  key: string;
-  name: string;
-};
-
-export type MeasurementCollection = Record<string, Measurement>;
+type MeasurementCollection = Record<string, Measurement>;
 
 type VitalType = WebVital | MobileVital;
 
@@ -22,10 +18,7 @@ function measurementsFromDetails(
 ): MeasurementCollection {
   return Object.fromEntries(
     Object.entries(details).map(([key, value]) => {
-      const newValue: Measurement = {
-        name: value.name,
-        key,
-      };
+      const newValue: Measurement = {name: value.name, key};
       return [key, newValue];
     })
   );
@@ -38,17 +31,11 @@ export function getMeasurements() {
   return {...WEB_MEASUREMENTS, ...MOBILE_MEASUREMENTS};
 }
 
-type ChildrenProps = {
-  measurements: MeasurementCollection;
-};
+type ChildrenProps = {measurements: MeasurementCollection};
 
-type Props = {
-  children: (props: ChildrenProps) => React.ReactNode;
-};
+type Props = {children: (props: ChildrenProps) => React.ReactNode};
 
-function Measurements({children}: Props) {
+export function Measurements({children}: Props) {
   const measurements = getMeasurements();
   return <Fragment>{children({measurements})}</Fragment>;
 }
-
-export default Measurements;

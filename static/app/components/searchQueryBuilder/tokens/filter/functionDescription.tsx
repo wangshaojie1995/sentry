@@ -1,16 +1,12 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
+import {useSearchQueryBuilderConfig} from 'sentry/components/searchQueryBuilder/context';
 import type {AggregateFilter} from 'sentry/components/searchSyntax/parser';
 import {getKeyName} from 'sentry/components/searchSyntax/utils';
-import {space} from 'sentry/styles/space';
 import type {AggregateParameter} from 'sentry/utils/fields';
 
-type FunctionDescriptionProps = {
-  parameterIndex: number;
-  token: AggregateFilter;
-};
+type FunctionDescriptionProps = {parameterIndex: number; token: AggregateFilter};
 
 function getParameterType(param: AggregateParameter) {
   if (param.kind === 'value') {
@@ -25,7 +21,7 @@ function getParameterLabel(param: AggregateParameter) {
 }
 
 export function FunctionDescription({token, parameterIndex}: FunctionDescriptionProps) {
-  const {getFieldDefinition} = useSearchQueryBuilder();
+  const {getFieldDefinition} = useSearchQueryBuilderConfig();
   const fnName = getKeyName(token.key);
   const fieldDefinition = getFieldDefinition(fnName);
 
@@ -67,19 +63,19 @@ export function FunctionDescription({token, parameterIndex}: FunctionDescription
 }
 
 const Description = styled('div')`
-  font-size: ${p => p.theme.fontSizeSmall};
+  font-size: ${p => p.theme.font.size.sm};
   text-align: left;
 `;
 
 const Code = styled('div')`
-  font-size: ${p => p.theme.fontSizeMedium};
+  font-size: ${p => p.theme.font.size.md};
 `;
 
 const Separator = styled('hr')`
-  border-top: 1px solid ${p => p.theme.innerBorder};
-  margin: ${space(1)} 0;
+  border-top: 1px solid ${p => p.theme.tokens.border.secondary};
+  margin: ${p => p.theme.space.md} 0;
 `;
 
 const FunctionName = styled('span')`
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
 `;

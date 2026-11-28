@@ -10,20 +10,20 @@ import requests as requests_
 import sentry_sdk
 from django.urls import reverse
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 from rest_framework.response import Response
 from slack_sdk.errors import SlackApiError
 from slack_sdk.models.views import View
 from slack_sdk.webhook import WebhookClient
 
-from sentry import analytics
-from sentry.api import client
+from sentry import analytics, options
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import Endpoint, region_silo_endpoint
-from sentry.api.client import ApiClient
+from sentry.api.base import Endpoint, all_silo_endpoint
+from sentry.api.client import ApiClient, client
 from sentry.api.helpers.group_index import update_groups
-from sentry.auth.access import from_member
+from sentry.auth.access import from_member, from_user, has_member_scope
 from sentry.exceptions import UnableToAcceptMemberInvitationException
 from sentry.integrations.messaging.metrics import (
     MessageInteractionFailureReason,
@@ -31,28 +31,56 @@ from sentry.integrations.messaging.metrics import (
     MessagingInteractionType,
 )
 from sentry.integrations.services.integration import integration_service
-from sentry.integrations.slack.message_builder.issues import SlackIssuesMessageBuilder
-from sentry.integrations.slack.metrics import (
-    SLACK_WEBHOOK_GROUP_ACTIONS_FAILURE_DATADOG_METRIC,
-    SLACK_WEBHOOK_GROUP_ACTIONS_SUCCESS_DATADOG_METRIC,
+from sentry.integrations.slack.analytics import (
+    SlackIntegrationApproveMemberInvitation,
+    SlackIntegrationAssign,
+    SlackIntegrationChartUnfurlAction,
+    SlackIntegrationRejectMemberInvitation,
+    SlackIntegrationStatus,
 )
+from sentry.integrations.slack.message_builder.issues import SlackIssuesMessageBuilder
+from sentry.integrations.slack.message_builder.routing import decode_action_id
+from sentry.integrations.slack.message_builder.types import SlackAction
 from sentry.integrations.slack.requests.action import SlackActionRequest
 from sentry.integrations.slack.requests.base import SlackRequestError
 from sentry.integrations.slack.sdk_client import SlackSdkClient
 from sentry.integrations.slack.spec import SlackMessagingSpec
 from sentry.integrations.slack.utils.errors import MODAL_NOT_FOUND, unpack_slack_api_error
-from sentry.integrations.types import ExternalProviderEnum
+from sentry.integrations.slack.webhooks.actions.investigation import (
+    InvestigationUnavailableReason,
+    handle_seer_investigation_start,
+    record_investigation_unavailable,
+)
+from sentry.integrations.slack.webhooks.actions.seer_agent import (
+    SEER_AGENT_WRITE_APPROVAL_ACTIONS,
+    handle_seer_agent_write_approval,
+)
+from sentry.integrations.types import ExternalProviderEnum, IntegrationProviderSlug
 from sentry.integrations.utils.scope import bind_org_context_from_integration
+from sentry.issues.action_log import ActionSource, GroupActionActor, action_context_scope
+from sentry.locks import locks
 from sentry.models.activity import ActivityIntegration
 from sentry.models.group import Group
 from sentry.models.organizationmember import InviteStatus, OrganizationMember
-from sentry.models.rule import Rule
+from sentry.notifications.platform.registry import template_registry
+from sentry.notifications.platform.tracking import (
+    NotificationEngagementMechanism,
+    NotificationTrackingContext,
+    is_tracking_enabled,
+    record_engagement,
+)
 from sentry.notifications.services import notifications_service
+from sentry.notifications.types import NotificationOrigin
 from sentry.notifications.utils.actions import BlockKitMessageAction, MessageAction
+from sentry.notifications.utils.rules import get_notification_origins
+from sentry.seer.entrypoints.operator import SeerAutofixOperator
+from sentry.seer.entrypoints.slack.entrypoint import SlackAutofixEntrypoint
+from sentry.seer.entrypoints.slack.messaging import send_not_org_member_message
 from sentry.shared_integrations.exceptions import ApiError
 from sentry.users.models import User
 from sentry.users.services.user import RpcUser
 from sentry.utils import metrics
+from sentry.utils.locking import UnableToAcquireLock
 
 _logger = logging.getLogger(__name__)
 
@@ -70,6 +98,7 @@ UNLINK_IDENTITY_MESSAGE = (
 )
 
 NO_ACCESS_MESSAGE = "You do not have access to the organization for the invitation."
+NO_PROJECT_ACCESS_MESSAGE = "You do not have access to this project."
 NO_PERMISSION_MESSAGE = "You do not have permission to approve member invitations."
 NO_IDENTITY_MESSAGE = "Identity not linked for user."
 ENABLE_SLACK_SUCCESS_MESSAGE = "Slack notifications have been enabled."
@@ -104,26 +133,42 @@ def update_group(
         raise client.ApiError(
             status_code=403, body="The user does not have access to the organization."
         )
+    if not from_user(user, group.organization).has_project_access(group.project):
+        raise PermissionDenied(NO_PROJECT_ACCESS_MESSAGE)
 
-    return update_groups(request=request, groups=[group], user=user, data=data)
+    with action_context_scope(source=ActionSource.SLACK, actor=GroupActionActor.user(user.id)):
+        resp = update_groups(request=request, groups=[group], user=user, data=data)
+    if resp.status_code != 200:
+        _logger.warning(
+            "slack.action.update-group-error",
+            extra={
+                "group_id": group.id,
+                "user_id": user.id,
+                "data": data,
+                "response": str(resp),
+            },
+        )
+
+    return resp
 
 
-def get_rule(slack_request: SlackActionRequest) -> Rule | None:
-    """Get the rule that fired"""
-    rule_id = slack_request.callback_data.get("rule")
-    if not rule_id:
+def get_notification_origin(
+    rule_id: int | None, workflow_id: int | None, group: Group
+) -> NotificationOrigin | None:
+    if not rule_id and not workflow_id:
         return None
-    try:
-        rule = Rule.objects.get(id=rule_id)
-    except Rule.DoesNotExist:
-        return None
-    return rule
+    origins = get_notification_origins(
+        group.project,
+        workflow_ids=[workflow_id] if workflow_id else [],
+        legacy_rule_ids=[rule_id] if rule_id else [],
+    )
+    return origins[0] if origins else None
 
 
 def get_group(slack_request: SlackActionRequest) -> Group | None:
     """Determine the issue group on which an action is being taken."""
     group_id = slack_request.callback_data["issue"]
-    group = Group.objects.select_related("project__organization").filter(id=group_id).first()
+    group = Group.objects.select_related("project__organization").filter(id=group_id).get_or_none()
     if group:
         if not integration_service.get_organization_integration(
             organization_id=group.project.organization_id,
@@ -151,9 +196,9 @@ def _is_message(data: Mapping[str, Any]) -> bool:
     return data.get("original_message", {}).get("type") == "message"
 
 
-@region_silo_endpoint
+@all_silo_endpoint  # Only LINK_IDENTITY is handled at control
 class SlackActionEndpoint(Endpoint):
-    owner = ApiOwner.ECOSYSTEM
+    owner = ApiOwner.MESSAGING_INTEGRATIONS
     publish_status = {
         "POST": ApiPublishStatus.PRIVATE,
     }
@@ -280,7 +325,7 @@ class SlackActionEndpoint(Endpoint):
             },
             request,
         )
-        analytics.record("integrations.slack.assign", actor_id=user.id)
+        analytics.record(SlackIntegrationAssign(actor_id=user.id))
 
     def on_status(
         self,
@@ -313,12 +358,28 @@ class SlackActionEndpoint(Endpoint):
         update_group(group, user, status, request)
 
         analytics.record(
-            "integrations.slack.status",
-            organization_id=group.project.organization.id,
-            status=status["status"],
-            resolve_type=resolve_type,
-            user_id=user.id,
+            SlackIntegrationStatus(
+                organization_id=group.project.organization.id,
+                status=status["status"],
+                resolve_type=resolve_type,
+                user_id=user.id,
+            )
         )
+
+    def _respond_link_identity(self, slack_request: SlackActionRequest) -> Response:
+        from sentry.integrations.slack.views.link_identity import build_linking_url
+
+        # if we don't have user_id or channel_id, we can't link the identity
+        if not slack_request.user_id or not slack_request.channel_id:
+            return self.respond_ephemeral(NO_IDENTITY_MESSAGE)
+
+        associate_url = build_linking_url(
+            integration=slack_request.integration,
+            slack_id=slack_request.user_id,
+            channel_id=slack_request.channel_id,
+            response_url=slack_request.response_url,
+        )
+        return self.respond_ephemeral(LINK_IDENTITY_MESSAGE.format(associate_url=associate_url))
 
     def _handle_group_actions(
         self,
@@ -326,30 +387,28 @@ class SlackActionEndpoint(Endpoint):
         request: Request,
         action_list: Sequence[BlockKitMessageAction],
     ) -> Response:
-        from sentry.integrations.slack.views.link_identity import build_linking_url
-
         group = get_group(slack_request)
         if not group:
             return self.respond(status=403)
 
-        rule = get_rule(slack_request)
-
+        rule_id = slack_request.callback_data.get("rule")
+        workflow_id = slack_request.callback_data.get("workflow")
+        origin = get_notification_origin(rule_id, workflow_id, group)
+        metrics.incr(
+            "integrations.slack.action.rule_lookup",
+            tags={
+                "has_rule": bool(rule_id),
+                "has_workflow": bool(workflow_id),
+                "lookup_succeeded": origin is not None,
+            },
+            sample_rate=1.0,
+        )
         identity = slack_request.get_identity()
         # Determine the acting user by Slack identity.
         identity_user = slack_request.get_identity_user()
 
         if not identity or not identity_user:
-            # if we don't have user_id or channel_id, we can't link the identity
-            if not slack_request.user_id or not slack_request.channel_id:
-                return self.respond_ephemeral(NO_IDENTITY_MESSAGE)
-
-            associate_url = build_linking_url(
-                integration=slack_request.integration,
-                slack_id=slack_request.user_id,
-                channel_id=slack_request.channel_id,
-                response_url=slack_request.response_url,
-            )
-            return self.respond_ephemeral(LINK_IDENTITY_MESSAGE.format(associate_url=associate_url))
+            return self._respond_link_identity(slack_request)
 
         original_tags_from_request = slack_request.get_tags()
 
@@ -358,6 +417,12 @@ class SlackActionEndpoint(Endpoint):
             with self.record_event(
                 MessagingInteractionType.VIEW_SUBMISSION, group, request
             ).capture() as lifecycle:
+                lifecycle.add_extras(
+                    {
+                        "integration_id": slack_request.integration.id,
+                        "organization_id": group.project.organization_id,
+                    }
+                )
 
                 # Masquerade a status action
                 selection = None
@@ -377,15 +442,14 @@ class SlackActionEndpoint(Endpoint):
                     lifecycle.record_failure(MessageInteractionFailureReason.MISSING_ACTION)
                     return self.respond()
 
-                lifecycle.add_extra(
-                    "selection",
-                    selection,
-                )
-
+                lifecycle.add_extra("selection", selection)
                 status_action = MessageAction(name="status", value=selection)
 
                 try:
                     self.on_status(request, identity_user, group, status_action)
+                except PermissionDenied as error:
+                    lifecycle.record_halt(error)
+                    return self.respond_ephemeral(str(error.detail))
                 except client.ApiError as error:
                     lifecycle.record_failure(error)
                     return self.api_error(
@@ -402,7 +466,8 @@ class SlackActionEndpoint(Endpoint):
                     identity=identity,
                     actions=[status_action],
                     tags=original_tags_from_request,
-                    rules=[rule] if rule else None,
+                    rules=[origin] if origin else None,
+                    workflow_id=workflow_id,
                     issue_details=True,
                     skip_fallback=True,
                 ).build()
@@ -413,26 +478,8 @@ class SlackActionEndpoint(Endpoint):
                     webhook_client.send(
                         blocks=blocks.get("blocks"), delete_original=False, replace_original=True
                     )
-                    metrics.incr(
-                        SLACK_WEBHOOK_GROUP_ACTIONS_SUCCESS_DATADOG_METRIC,
-                        sample_rate=1.0,
-                        tags={"type": "submit_modal"},
-                    )
                 except SlackApiError as e:
                     lifecycle.record_failure(e)
-                    metrics.incr(
-                        SLACK_WEBHOOK_GROUP_ACTIONS_FAILURE_DATADOG_METRIC,
-                        sample_rate=1.0,
-                        tags={"type": "submit_modal"},
-                    )
-                    _logger.exception(
-                        "slack.webhook.view_submission.response-error",
-                        extra={
-                            "error": str(e),
-                            "integration_id": slack_request.integration.id,
-                            "organization_id": group.project.organization_id,
-                        },
-                    )
 
                 return self.respond()
 
@@ -469,6 +516,30 @@ class SlackActionEndpoint(Endpoint):
                     ).capture():
                         _ArchiveDialog().open_dialog(slack_request, group)
                     defer_attachment_update = True
+                elif action.name == SlackAction.SEER_AUTOFIX_START:
+                    with self.record_event(
+                        MessagingInteractionType.SEER_AUTOFIX_START, group, request
+                    ).capture():
+                        self.handle_seer_autofix_start(
+                            slack_request=slack_request,
+                            action=action,
+                            group=group,
+                            user=identity_user,
+                        )
+                    defer_attachment_update = True
+                elif action.name == SlackAction.SEER_AUTOFIX_HANDOFF:
+                    with self.record_event(
+                        MessagingInteractionType.SEER_AUTOFIX_HANDOFF, group, request
+                    ).capture():
+                        self.handle_seer_autofix_handoff(
+                            slack_request=slack_request,
+                            action=action,
+                            group=group,
+                            user=identity_user,
+                        )
+                    defer_attachment_update = True
+            except PermissionDenied as error:
+                return self.respond_ephemeral(str(error.detail))
             except client.ApiError as error:
                 return self.api_error(slack_request, group, identity_user, error, action.name)
             except serializers.ValidationError as error:
@@ -485,7 +556,8 @@ class SlackActionEndpoint(Endpoint):
             identity=identity,
             actions=action_list,
             tags=original_tags_from_request,
-            rules=[rule] if rule else None,
+            rules=[origin] if origin else None,
+            workflow_id=workflow_id,
         ).build()
         # XXX(isabella): for actions on link unfurls, we omit the fallback text from the
         # response so the unfurling endpoint understands the payload
@@ -509,72 +581,186 @@ class SlackActionEndpoint(Endpoint):
                 delete_original=False,
                 replace_original=True,
             )
+        except SlackApiError:
             _logger.info(
-                "slack.webhook.update_status.success",
+                "slack.webhook.update_status.response-error",
                 extra={
                     "integration_id": slack_request.integration.id,
                     "blocks": response.get("blocks"),
                 },
             )
-            metrics.incr(
-                SLACK_WEBHOOK_GROUP_ACTIONS_SUCCESS_DATADOG_METRIC,
-                sample_rate=1.0,
-                tags={"type": "update_message"},
-            )
-        except SlackApiError:
-            metrics.incr(
-                SLACK_WEBHOOK_GROUP_ACTIONS_FAILURE_DATADOG_METRIC,
-                sample_rate=1.0,
-                tags={"type": "update_message"},
-            )
-            _logger.exception("slack.webhook.update_status.response-error")
 
         return self.respond(response)
 
     def handle_unfurl(self, slack_request: SlackActionRequest, action: str) -> Response:
         organization_integrations = integration_service.get_organization_integrations(
-            integration_id=slack_request.integration.id, limit=1
+            integration_id=slack_request.integration.id,
+            limit=1,
+            using_replica=options.get("integration_service.get_integration.using_replica"),
         )
         if len(organization_integrations) > 0:
             analytics.record(
-                "integrations.slack.chart_unfurl_action",
-                organization_id=organization_integrations[0].id,
-                action=action,
+                SlackIntegrationChartUnfurlAction(
+                    organization_id=organization_integrations[0].id,
+                    action=action,
+                )
             )
         payload = {"delete_original": "true"}
         try:
             requests_.post(slack_request.response_url, json=payload)
         except ApiError:
-            _logger.exception("slack.action.response-error")
+            _logger.warning("slack.action.response-error")
             return self.respond(status=403)
 
         return self.respond()
 
+    def _notify_not_org_member(
+        self,
+        *,
+        slack_request: SlackActionRequest,
+        entrypoint: SlackAutofixEntrypoint,
+        group: Group,
+        user: RpcUser,
+    ) -> None:
+        """
+        Let the acting Slack user know they must be a member of the group's organization to use Seer
+        """
+        _logger.info(
+            "seer.slack.autofix.user_not_org_member",
+            extra={
+                "group_id": group.id,
+                "organization_id": group.project.organization_id,
+                "user_id": user.id,
+            },
+        )
+        if entrypoint.slack_user_id:
+            send_not_org_member_message(
+                integration_id=slack_request.integration.id,
+                slack_user_id=entrypoint.slack_user_id,
+                channel_id=entrypoint.channel_id,
+                thread_ts=entrypoint.thread_ts,
+                org_name=group.organization.name,
+            )
+
+    def handle_seer_autofix_start(
+        self,
+        *,
+        slack_request: SlackActionRequest,
+        action: BlockKitMessageAction,
+        group: Group,
+        user: RpcUser,
+    ) -> None:
+        entrypoint = SlackAutofixEntrypoint(
+            slack_request=slack_request,
+            action=action,
+            group=group,
+            organization_id=group.project.organization_id,
+        )
+        if not group.organization.has_access(user):
+            self._notify_not_org_member(
+                slack_request=slack_request, entrypoint=entrypoint, group=group, user=user
+            )
+            return
+
+        stopping_point = entrypoint.autofix_stopping_point
+        is_continuation = entrypoint.autofix_run_id is not None
+        logging_ctx = {
+            "group_id": group.id,
+            "organization_id": group.project.organization_id,
+            "stopping_point": str(stopping_point),
+            "is_continuation": is_continuation,
+            "user_id": user.id,
+        }
+        _logger.info("seer.slack.trigger_autofix.start", extra=logging_ctx)
+        lock_key = SlackAutofixEntrypoint.get_autofix_lock_key(
+            group_id=group.id,
+            stopping_point=stopping_point,
+        )
+        lock = locks.get(lock_key, duration=10, name="autofix_entrypoint_slack")
+        try:
+            with lock.acquire():
+                SeerAutofixOperator(entrypoint=entrypoint).trigger_autofix(
+                    group=group,
+                    user=user,
+                    stopping_point=stopping_point,
+                    run_id=entrypoint.autofix_run_id,
+                )
+        except UnableToAcquireLock:
+            # Might be a double click, or Seer is taking it's time confirming the run start.
+            # The entrypoint will handle removing the button once it starts the run anyway.
+            _logger.info("seer.slack.trigger_autofix.lock_contention", extra=logging_ctx)
+            return
+
+        _logger.info("seer.slack.trigger_autofix.complete", extra=logging_ctx)
+        metrics.incr(
+            "seer.slack.trigger_autofix",
+            tags={"stopping_point": str(stopping_point), "is_continuation": str(is_continuation)},
+        )
+
+    def handle_seer_autofix_handoff(
+        self,
+        *,
+        slack_request: SlackActionRequest,
+        action: BlockKitMessageAction,
+        group: Group,
+        user: RpcUser,
+    ) -> None:
+        entrypoint = SlackAutofixEntrypoint(
+            slack_request=slack_request,
+            action=action,
+            group=group,
+            organization_id=group.project.organization_id,
+        )
+        if not group.organization.has_access(user):
+            self._notify_not_org_member(
+                slack_request=slack_request, entrypoint=entrypoint, group=group, user=user
+            )
+            return
+
+        run_id = entrypoint.autofix_run_id
+        if run_id is None:
+            _logger.info(
+                "seer.slack.trigger_handoff.missing_run_id",
+                extra={
+                    "group_id": group.id,
+                    "organization_id": group.project.organization_id,
+                },
+            )
+            return
+        SeerAutofixOperator(entrypoint=entrypoint).trigger_handoff(group=group, run_id=int(run_id))
+
     @classmethod
-    def get_action_option(cls, slack_request: SlackActionRequest) -> str | None:
-        action_option = None
+    def get_action_option(cls, slack_request: SlackActionRequest) -> tuple[str | None, str | None]:
+        action_option, action_id = None, None
         for action_data in slack_request.data.get("actions", []):
             # Get the _first_ value in the action list.
             value = action_data.get("value")
-            if value and not action_option:
+
+            routing_data = decode_action_id(action_data.get("action_id", ""))
+            action_id = routing_data.action or None
+            if value:
                 action_option = value
-        return action_option
+                break
+
+        return action_option, action_id
 
     @classmethod
     def get_action_list(cls, slack_request: SlackActionRequest) -> list[BlockKitMessageAction]:
         action_data = slack_request.data.get("actions")
-        if (
-            not action_data
-            or not isinstance(action_data, list)
-            or not action_data[0].get("action_id")
-        ):
+        if not action_data or not isinstance(action_data, list):
             return []
 
         action_list = []
         for action_data in action_data:
+            routing_data = decode_action_id(action_data.get("action_id", ""))
+            action_name = routing_data.action
+
+            if not action_name:
+                continue
+
             if action_data.get("type") in ("static_select", "external_select"):
                 action = BlockKitMessageAction(
-                    name=action_data["action_id"],
+                    name=action_name,
                     label=action_data["selected_option"]["text"]["text"],
                     type=action_data["type"],
                     value=action_data["selected_option"]["value"],
@@ -587,16 +773,49 @@ class SlackActionEndpoint(Endpoint):
                 # TODO: selected_options is kinda ridiculous, I think this is built to handle multi-select?
             else:
                 action = BlockKitMessageAction(
-                    name=action_data["action_id"],
+                    name=action_name,
                     label=action_data["text"]["text"],
                     type=action_data["type"],
-                    value=action_data["value"],
+                    value=action_data.get("value", ""),
                     action_id=action_data["action_id"],
                     block_id=action_data["block_id"],
                 )
             action_list.append(action)
 
         return action_list
+
+    @classmethod
+    def record_tracked_clicks(cls, slack_request: SlackActionRequest) -> None:
+        """
+        Records a click on each button whose action ID names the notification it was sent in.
+        Never raises.
+        """
+        try:
+            for action_data in slack_request.data.get("actions", []):
+                routing_data = decode_action_id(action_data.get("action_id", ""))
+                tracking = routing_data.tracking
+                if (
+                    tracking is None
+                    or routing_data.organization_id is None
+                    or routing_data.action not in SlackAction
+                    or not is_tracking_enabled(tracking.source, slack_request.integration.provider)
+                ):
+                    continue
+                identity = slack_request.get_identity()
+                record_engagement(
+                    NotificationTrackingContext(
+                        source=tracking.source,
+                        provider=slack_request.integration.provider,
+                        category=template_registry.get(tracking.source).category,
+                        notification_uuid=tracking.notification_uuid,
+                        organization_id=routing_data.organization_id,
+                    ),
+                    mechanism=NotificationEngagementMechanism.PROVIDER_CALLBACK,
+                    link=routing_data.action,
+                    user_id=identity.user_id if identity else None,
+                )
+        except Exception:
+            _logger.exception("slack.action.record_tracked_clicks.failed")
 
     def post(self, request: Request) -> Response:
         try:
@@ -613,7 +832,6 @@ class SlackActionEndpoint(Endpoint):
             extra={
                 "trigger_id": slack_request.data.get("trigger_id"),
                 "integration_id": slack_request.integration.id,
-                "request_data": slack_request.data,
             },
         )
 
@@ -621,10 +839,45 @@ class SlackActionEndpoint(Endpoint):
 
         bind_org_context_from_integration(slack_request.integration.id)
         sentry_sdk.set_tag("integration_id", slack_request.integration.id)
+        sentry_sdk.set_attribute("integration_id", slack_request.integration.id)
+
+        self.record_tracked_clicks(slack_request)
 
         # Actions list may be empty when receiving a dialog response.
 
-        action_option = self.get_action_option(slack_request=slack_request)
+        action_option, action_id = self.get_action_option(slack_request=slack_request)
+
+        if action_id in SEER_AGENT_WRITE_APPROVAL_ACTIONS:
+            action_data = slack_request.data.get("actions")
+            encoded_action_id = (
+                action_data[0].get("action_id", "")
+                if isinstance(action_data, list)
+                and action_data
+                and isinstance(action_data[0], Mapping)
+                else ""
+            )
+            routing_data = decode_action_id(encoded_action_id)
+            return handle_seer_agent_write_approval(
+                slack_request=slack_request,
+                action=SlackAction(action_id),
+                organization_id=routing_data.organization_id,
+            )
+
+        if action_id == SlackAction.SEER_INVESTIGATION_START.value:
+            routing_data = decode_action_id(slack_request.data["actions"][0]["action_id"])
+            identity_user = slack_request.get_identity_user()
+            if not identity_user:
+                record_investigation_unavailable(
+                    InvestigationUnavailableReason.IDENTITY_NOT_LINKED,
+                    organization_id=routing_data.organization_id,
+                    integration_id=slack_request.integration.id,
+                )
+                return self._respond_link_identity(slack_request)
+            return handle_seer_investigation_start(
+                slack_request=slack_request,
+                organization_id=routing_data.organization_id,
+                identity_user=identity_user,
+            )
 
         # If a user is just clicking a button link we return a 200
         if action_option in (
@@ -635,6 +888,17 @@ class SlackActionEndpoint(Endpoint):
             "link_clicked",
         ):
             return self.respond()
+
+        if action_id in {
+            SlackAction.SEER_AUTOFIX_VIEW_IN_SENTRY.value,
+            SlackAction.SEER_AUTOFIX_VIEW_PR.value,
+            SlackAction.SEER_INVESTIGATION_START.value,
+            SlackAction.SEER_VIEW_BILLING.value,
+        }:
+            return self.respond()
+
+        if action_id == SlackAction.LINK_IDENTITY.value:
+            return self.handle_link_identity(slack_request)
 
         if action_option in UNFURL_ACTION_OPTIONS:
             return self.handle_unfurl(slack_request, action_option)
@@ -663,74 +927,115 @@ class SlackActionEndpoint(Endpoint):
     def handle_member_approval(self, slack_request: SlackActionRequest, action: str) -> Response:
         identity_user = slack_request.get_identity_user()
 
+        response_url = slack_request.data["response_url"]
+        webhook_client = WebhookClient(response_url)
+
         if not identity_user:
-            return self.respond_with_text(NO_IDENTITY_MESSAGE)
+            webhook_client.send(
+                text=NO_IDENTITY_MESSAGE, response_type="in_channel", replace_original=False
+            )
+            return self.respond()
 
         member_id = slack_request.callback_data["member_id"]
 
         try:
             member = OrganizationMember.objects.get_member_invite_query(member_id).get()
         except OrganizationMember.DoesNotExist:
-            # member request is gone, likely someone else rejected it
             member_email = slack_request.callback_data["member_email"]
-            return self.respond_with_text(f"Member invitation for {member_email} no longer exists.")
+            approved_member = (
+                OrganizationMember.objects.filter(
+                    id=member_id, invite_status=InviteStatus.APPROVED.value
+                )
+                .select_related("organization")
+                .get_or_none()
+            )
+            # Only reveal the request status to users who can see the organization.
+            if approved_member and approved_member.organization.has_access(identity_user):
+                text = f"Member invitation for {member_email} has already been approved."
+            else:
+                # Rejecting a request deletes the member row.
+                text = f"Member invitation for {member_email} no longer exists."
+            webhook_client.send(
+                text=text,
+                response_type="in_channel",
+                replace_original=False,
+            )
+            return self.respond()
 
         organization = member.organization
 
         if not organization.has_access(identity_user):
-            return self.respond_with_text(NO_ACCESS_MESSAGE)
+            webhook_client.send(
+                text=NO_ACCESS_MESSAGE,
+                response_type="in_channel",
+                replace_original=False,
+            )
+            return self.respond()
 
         # row should exist because we have access
         member_of_approver = OrganizationMember.objects.get(
             user_id=identity_user.id, organization=organization
         )
         access = from_member(member_of_approver)
-        if not access.has_scope("member:admin"):
-            return self.respond_with_text(NO_PERMISSION_MESSAGE)
+        if not has_member_scope(access, "member:admin"):
+            webhook_client.send(
+                text=NO_PERMISSION_MESSAGE, replace_original=False, response_type="in_channel"
+            )
+            return self.respond()
 
         # validate the org options and check against allowed_roles
         allowed_roles = member_of_approver.get_allowed_org_roles_to_invite()
         try:
             member.validate_invitation(identity_user, allowed_roles)
         except UnableToAcceptMemberInvitationException as err:
-            return self.respond_with_text(str(err))
+            webhook_client.send(text=str(err), replace_original=False, response_type="in_channel")
+            return self.respond()
 
         original_status = InviteStatus(member.invite_status)
         try:
             if action == "approve_member":
-                member.approve_member_invitation(identity_user, referrer="slack")
+                member.approve_member_invitation(
+                    identity_user, referrer=IntegrationProviderSlug.SLACK.value
+                )
             else:
                 member.reject_member_invitation(identity_user)
         except Exception:
             # shouldn't error but if it does, respond to the user
-            _logger.exception(
+            _logger.warning(
                 "slack.action.member-invitation-error",
                 extra={
                     "organization_id": organization.id,
                     "member_id": member.id,
                 },
             )
-            return self.respond_ephemeral(DEFAULT_ERROR_MESSAGE)
-
-        if action == "approve_member":
-            event_name = "integrations.slack.approve_member_invitation"
-            verb = "approved"
-        else:
-            event_name = "integrations.slack.reject_member_invitation"
-            verb = "rejected"
+            webhook_client.send(
+                text=DEFAULT_ERROR_MESSAGE, replace_original=False, response_type="in_channel"
+            )
+            return self.respond()
 
         if original_status == InviteStatus.REQUESTED_TO_BE_INVITED:
             invite_type = "Invite"
         else:
             invite_type = "Join"
 
-        analytics.record(
-            event_name,
-            actor_id=identity_user.id,
-            organization_id=member.organization_id,
-            invitation_type=invite_type.lower(),
-            invited_member_id=member_id,
-        )
+        if action == "approve_member":
+            event = SlackIntegrationApproveMemberInvitation(
+                actor_id=identity_user.id,
+                organization_id=member.organization_id,
+                invitation_type=invite_type.lower(),
+                invited_member_id=member.id,
+            )
+            verb = "approved"
+        else:
+            event = SlackIntegrationRejectMemberInvitation(
+                actor_id=identity_user.id,
+                organization_id=member.organization_id,
+                invitation_type=invite_type.lower(),
+                invited_member_id=member.id,
+            )
+            verb = "rejected"
+
+        analytics.record(event)
 
         manage_url = member.organization.absolute_url(
             reverse("sentry-organization-members", args=[member.organization.slug])
@@ -743,7 +1048,21 @@ class SlackActionEndpoint(Endpoint):
             verb=verb,
         )
 
-        return self.respond({"text": message})
+        webhook_client.send(text=message, replace_original=False, response_type="in_channel")
+        return self.respond()
+
+    def handle_link_identity(self, slack_request: SlackActionRequest) -> Response:
+        from sentry.integrations.slack.views.link_identity import (
+            stash_link_identity_response_url,
+        )
+
+        if slack_request.user_id and slack_request.response_url:
+            stash_link_identity_response_url(
+                integration_id=slack_request.integration.id,
+                slack_user_id=slack_request.user_id,
+                response_url=slack_request.response_url,
+            )
+        return self.respond()
 
 
 class _ModalDialog(ABC):
@@ -825,17 +1144,11 @@ class _ModalDialog(ABC):
             # If the external_id is not found, Slack we send `not_found` error
             # https://api.slack.com/methods/views.update
             if unpack_slack_api_error(e) == MODAL_NOT_FOUND:
-                metrics.incr(
-                    SLACK_WEBHOOK_GROUP_ACTIONS_FAILURE_DATADOG_METRIC,
-                    sample_rate=1.0,
-                    tags={"type": "update_modal"},
-                )
                 logging_data = slack_request.get_logging_data()
-                _logger.exception(
+                _logger.info(
                     "slack.action.update-modal-not-found",
                     extra={
                         **logging_data,
-                        "trigger_id": slack_request.data["trigger_id"],
                         "dialog": self.dialog_type,
                     },
                 )
@@ -860,12 +1173,12 @@ class _ModalDialog(ABC):
         #
         # [1]: https://stackoverflow.com/questions/46629852/update-a-bot-message-after-responding-to-a-slack-dialog#comment80795670_46629852
         org = group.project.organization
-
         callback_id_dict = {
             "issue": group.id,
             "orig_response_url": slack_request.data["response_url"],
             "is_message": _is_message(slack_request.data),
             "rule": slack_request.callback_data.get("rule"),
+            "workflow": slack_request.callback_data.get("workflow"),
         }
 
         if slack_request.data.get("channel"):
@@ -891,24 +1204,13 @@ class _ModalDialog(ABC):
             else:
                 self._update_modal(slack_client, external_id, modal_payload, slack_request)
 
-            metrics.incr(
-                SLACK_WEBHOOK_GROUP_ACTIONS_SUCCESS_DATADOG_METRIC,
-                sample_rate=1.0,
-                tags={"type": f"{self.dialog_type}_modal_open"},
-            )
-        except SlackApiError:
-            metrics.incr(
-                SLACK_WEBHOOK_GROUP_ACTIONS_FAILURE_DATADOG_METRIC,
-                sample_rate=1.0,
-                tags={"type": f"{self.dialog_type}_modal_open"},
-            )
-            _logger.exception(
+        except SlackApiError as e:
+            _logger.info(
                 "slack.action.response-error",
                 extra={
                     "organization_id": org.id,
                     "integration_id": slack_request.integration.id,
-                    "trigger_id": slack_request.data["trigger_id"],
-                    "dialog": self.dialog_type,
+                    "exec_summary": repr(e),
                 },
             )
 

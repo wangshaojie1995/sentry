@@ -3,6 +3,7 @@ from unittest import mock
 import orjson
 
 from sentry.models.activity import Activity
+from sentry.models.group import Group
 from sentry.notifications.notifications.activity.escalating import EscalatingActivityNotification
 from sentry.testutils.cases import PerformanceIssueTestCase, SlackActivityNotificationTest
 from sentry.testutils.helpers.notifications import TEST_ISSUE_OCCURRENCE, TEST_PERF_ISSUE_OCCURRENCE
@@ -13,7 +14,7 @@ pytestmark = [requires_snuba]
 
 
 class SlackRegressionNotificationTest(SlackActivityNotificationTest, PerformanceIssueTestCase):
-    def create_notification(self, group):
+    def create_notification(self, group: Group) -> EscalatingActivityNotification:
         return EscalatingActivityNotification(
             Activity(
                 project=self.project,
@@ -24,7 +25,7 @@ class SlackRegressionNotificationTest(SlackActivityNotificationTest, Performance
             )
         )
 
-    def test_escalating_block(self):
+    def test_escalating_block(self) -> None:
         """
         Test that a Slack message is sent with the expected payload when an issue escalates
         and block kit is enabled.
@@ -48,16 +49,17 @@ class SlackRegressionNotificationTest(SlackActivityNotificationTest, Performance
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_PERF_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_escalating_performance_issue_block(self, occurrence):
+    def test_escalating_performance_issue_block(self, occurrence: mock.MagicMock) -> None:
         """
         Test that a Slack message is sent with the expected payload when a performance issue escalates
         and block kit is enabled.
         """
         event = self.create_performance_issue()
+        assert event.group is not None
         with self.tasks():
             self.create_notification(event.group).send()
 
@@ -77,11 +79,11 @@ class SlackRegressionNotificationTest(SlackActivityNotificationTest, Performance
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_escalating_generic_issue_block(self, occurrence):
+    def test_escalating_generic_issue_block(self, occurrence: mock.MagicMock) -> None:
         """
         Test that a Slack message is sent with the expected payload when a generic issue type escalates
         and block kit is enabled.

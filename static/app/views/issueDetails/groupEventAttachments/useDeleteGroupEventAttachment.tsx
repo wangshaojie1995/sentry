@@ -1,30 +1,27 @@
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {useMutation, useQueryClient} from '@tanstack/react-query';
+
+import {toast} from '@sentry/scraps/toast';
+
 import {t} from 'sentry/locale';
 import type {IssueAttachment} from 'sentry/types/group';
+import type {ApiResponse} from 'sentry/utils/api/apiFetch';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import type {RequestError} from 'sentry/utils/requestError/requestError';
+
 import {
-  getApiQueryData,
-  setApiQueryData,
-  useMutation,
-  useQueryClient,
-} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useApi from 'sentry/utils/useApi';
+  fetchGroupEventAttachmentsApiOptions,
+  type FetchGroupEventAttachmentsApiOptionsParams,
+} from './useGroupEventAttachments';
 
-import {makeFetchGroupEventAttachmentsQueryKey} from './useGroupEventAttachments';
-
-type DeleteGroupEventAttachmentVariables = Parameters<
-  typeof makeFetchGroupEventAttachmentsQueryKey
->[0] & {
+type DeleteGroupEventAttachmentVariables = FetchGroupEventAttachmentsApiOptionsParams & {
   attachment: IssueAttachment;
   projectSlug: string;
 };
 
-type DeleteGroupEventAttachmentContext = {
-  previous?: IssueAttachment[];
-};
+type DeleteGroupEventAttachmentContext = {previous?: ApiResponse<IssueAttachment[]>};
 
 export function useDeleteGroupEventAttachment() {
-  const api = useApi({persistInFlight: true});
   const queryClient = useQueryClient();
 
   return useMutation<
@@ -34,54 +31,56 @@ export function useDeleteGroupEventAttachment() {
     DeleteGroupEventAttachmentContext
   >({
     mutationFn: variables =>
-      api.requestPromise(
-        `/projects/${variables.orgSlug}/${variables.projectSlug}/events/${variables.attachment.event_id}/attachments/${variables.attachment.id}/`,
-        {
-          method: 'DELETE',
-        }
-      ),
-    onMutate: async variables => {
-      await queryClient.cancelQueries({
-        queryKey: makeFetchGroupEventAttachmentsQueryKey(variables),
-      });
-
-      const previous = getApiQueryData<IssueAttachment[]>(
-        queryClient,
-        makeFetchGroupEventAttachmentsQueryKey(variables)
-      );
-
-      setApiQueryData<IssueAttachment[]>(
-        queryClient,
-        makeFetchGroupEventAttachmentsQueryKey(variables),
-        oldData => {
-          if (!Array.isArray(oldData)) {
-            return oldData;
+      fetchMutation({
+        url: getApiUrl(
+          '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/attachments/$attachmentId/',
+          {
+            path: {
+              organizationIdOrSlug: variables.orgSlug,
+              projectIdOrSlug: variables.projectSlug,
+              eventId: variables.attachment.event_id,
+              attachmentId: variables.attachment.id,
+            },
           }
+        ),
+        method: 'DELETE',
+      }),
+    onMutate: async variables => {
+      const {queryKey} = fetchGroupEventAttachmentsApiOptions(variables);
 
-          return oldData.filter(
-            oldAttachment => oldAttachment.id !== variables.attachment.id
-          );
+      await queryClient.cancelQueries({queryKey});
+
+      const previous = queryClient.getQueryData(queryKey);
+
+      queryClient.setQueryData(queryKey, oldData => {
+        if (!oldData) {
+          return oldData;
         }
-      );
+
+        return {
+          ...oldData,
+          json: oldData.json.filter(
+            oldAttachment => oldAttachment.id !== variables.attachment.id
+          ),
+        };
+      });
 
       return {previous};
     },
     onSuccess: () => {
-      addSuccessMessage(t('Attachment deleted'));
+      toast.success(t('Attachment deleted'));
     },
     onError: (error, variables, context) => {
-      addErrorMessage(
-        error?.responseJSON?.detail
-          ? (error.responseJSON.detail as string)
+      const detail = error?.responseJSON?.detail;
+      toast.error(
+        typeof detail === 'string'
+          ? detail
           : t('An error occurred while deleting the attachment')
       );
 
       if (context) {
-        setApiQueryData(
-          queryClient,
-          makeFetchGroupEventAttachmentsQueryKey(variables),
-          context.previous
-        );
+        const {queryKey} = fetchGroupEventAttachmentsApiOptions(variables);
+        queryClient.setQueryData(queryKey, context.previous);
       }
     },
   });

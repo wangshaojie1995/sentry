@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, Self, TypeGuard
 
+from django.contrib.postgres.fields.array import ArrayField
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import models
@@ -14,7 +15,7 @@ from sentry.backup.dependencies import PrimaryKeyMap, get_model_name
 from sentry.backup.helpers import ImportFlags
 from sentry.backup.scopes import ImportScope, RelocationScope
 from sentry.conf.server import SENTRY_SCOPES
-from sentry.db.models import ArrayField, FlexibleForeignKey, control_silo_model, sane_repr
+from sentry.db.models import FlexibleForeignKey, control_silo_model, sane_repr
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
 from sentry.db.models.manager.base import BaseManager
 from sentry.hybridcloud.outbox.base import ReplicatedControlModel
@@ -28,11 +29,23 @@ if TYPE_CHECKING:
 
 MAX_NAME_LENGTH = 255
 
+DEFAULT_ORG_AUTH_TOKEN_SCOPES: tuple[str, ...] = ("org:ci",)
 
-def validate_scope_list(value):
+# Scopes a newly minted org auth token may be granted. Org auth tokens are not bound to a
+# member and keep working after their creator leaves, so this stays limited to CI scopes.
+ORG_AUTH_TOKEN_ALLOWED_SCOPES = frozenset({"org:ci"})
+
+# org:tokens lets an OAuth token mint org auth tokens. Org auth tokens must never carry it,
+# otherwise a minted token could mint further tokens.
+ORG_AUTH_TOKEN_FORBIDDEN_SCOPES = frozenset({"org:tokens"})
+
+
+def validate_scope_list(value: list[str]) -> None:
     for choice in value:
         if choice not in SENTRY_SCOPES:
             raise ValidationError(f"{choice} is not a valid scope.")
+        if choice in ORG_AUTH_TOKEN_FORBIDDEN_SCOPES:
+            raise ValidationError(f"{choice} cannot be granted to an org auth token.")
 
 
 @control_silo_model
@@ -46,10 +59,7 @@ class OrgAuthToken(ReplicatedControlModel):
     # An optional representation of the last characters of the original token, to be shown to the user
     token_last_characters = models.CharField(max_length=4, null=True)
     name = models.CharField(max_length=MAX_NAME_LENGTH, null=False, blank=False)
-    scope_list = ArrayField(
-        models.TextField(),
-        validators=[validate_scope_list],
-    )
+    scope_list = ArrayField(models.TextField(), validators=[validate_scope_list], default=list)
 
     created_by = FlexibleForeignKey("sentry.User", null=True, blank=True, on_delete=models.SET_NULL)
     date_added = models.DateTimeField(default=timezone.now, null=False)
@@ -67,19 +77,19 @@ class OrgAuthToken(ReplicatedControlModel):
 
     __repr__ = sane_repr("organization_id", "token_hashed")
 
-    def __str__(self):
+    def __str__(self) -> str:
         return force_str(self.token_hashed)
 
-    def get_audit_log_data(self):
+    def get_audit_log_data(self) -> dict[str, object]:
         return {"name": self.name, "scopes": self.get_scopes()}
 
-    def get_allowed_origins(self):
+    def get_allowed_origins(self) -> list[str]:
         return []
 
-    def get_scopes(self):
+    def get_scopes(self) -> list[str]:
         return self.scope_list
 
-    def has_scope(self, scope):
+    def has_scope(self, scope: str) -> bool:
         return scope in self.get_scopes()
 
     def is_active(self) -> bool:
@@ -90,7 +100,7 @@ class OrgAuthToken(ReplicatedControlModel):
     ) -> int | None:
         # TODO(getsentry/team-ospo#190): Prevents a circular import; could probably split up the
         # source module in such a way that this is no longer an issue.
-        from sentry.api.utils import generate_region_url
+        from sentry.api.utils import generate_locality_url
         from sentry.utils.security.orgauthtoken_token import (
             SystemUrlPrefixMissingException,
             generate_token,
@@ -101,14 +111,14 @@ class OrgAuthToken(ReplicatedControlModel):
         # one.
         matching_token_hashed = self.__class__.objects.filter(
             token_hashed=self.token_hashed
-        ).first()
+        ).first()  # noqa: S035
         if (not self.token_hashed) or matching_token_hashed:
             org_slug = pk_map.get_slug(get_model_name(Organization), self.organization_id)
             if org_slug is None:
                 return None
 
             try:
-                token_str = generate_token(org_slug, generate_region_url())
+                token_str = generate_token(org_slug, generate_locality_url())
             except SystemUrlPrefixMissingException:
                 return None
             self.token_hashed = hash_token(token_str)
@@ -120,13 +130,13 @@ class OrgAuthToken(ReplicatedControlModel):
 
         return old_pk
 
-    def handle_async_replication(self, region_name: str, shard_identifier: int) -> None:
+    def handle_async_replication(self, cell_name: str, shard_identifier: int) -> None:
         from sentry.auth.services.orgauthtoken.serial import serialize_org_auth_token
-        from sentry.hybridcloud.services.replica import region_replica_service
+        from sentry.hybridcloud.services.replica import cell_replica_service
 
-        region_replica_service.upsert_replicated_org_auth_token(
+        cell_replica_service.upsert_replicated_org_auth_token(
             token=serialize_org_auth_token(self),
-            region_name=region_name,
+            cell_name=cell_name,
         )
 
 

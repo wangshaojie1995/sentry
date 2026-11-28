@@ -1,15 +1,15 @@
-import LogoSentry from 'sentry/components/logoSentry';
-import SizingWindow from 'sentry/components/stories/sizingWindow';
-import storyBook from 'sentry/stories/storyBook';
+import * as Storybook from 'sentry/stories';
 
-export default storyBook('LogoSentry', story => {
+import {LogoSentry} from './logoSentry';
+
+export default Storybook.story('LogoSentry', story => {
   story('Default', () => (
-    <SizingWindow>
+    <Storybook.SizingWindow>
       <LogoSentry />
-    </SizingWindow>
+    </Storybook.SizingWindow>
   ));
 
-  story('Wordmark', () => <LogoSentry showWordmark />);
+  story('Wordmark', () => <LogoSentry />);
 
   story('No wordmark', () => <LogoSentry showWordmark={false} />);
 });

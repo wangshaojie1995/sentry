@@ -1,52 +1,44 @@
-import {Fragment, useEffect, useMemo, useState} from 'react';
+import {Fragment, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconRefresh} from '@sentry/icons/refresh';
 import * as Sentry from '@sentry/react';
+import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
 import isEqual from 'lodash/isEqual';
 
-import {removeAuthenticator} from 'sentry/actionCreators/account';
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  addSuccessMessage,
-} from 'sentry/actionCreators/indicator';
-import {resendMemberInvite, updateMember} from 'sentry/actionCreators/members';
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import {DateTime} from 'sentry/components/dateTime';
-import NotFound from 'sentry/components/errors/notFound';
-import FieldGroup from 'sentry/components/forms/fieldGroup';
-import HookOrDefault from 'sentry/components/hookOrDefault';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import PanelItem from 'sentry/components/panels/panelItem';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconRefresh} from 'sentry/icons';
-import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Member} from 'sentry/types/organization';
-import isMemberDisabledFromLimit from 'sentry/utils/isMemberDisabledFromLimit';
-import {
-  type ApiQueryKey,
-  setApiQueryData,
-  useApiQuery,
-  useMutation,
-  useQueryClient,
-} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import Teams from 'sentry/utils/teams';
-import useApi from 'sentry/utils/useApi';
-import {useNavigate} from 'sentry/utils/useNavigate';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useParams} from 'sentry/utils/useParams';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import TeamSelectForMember from 'sentry/views/settings/components/teamSelect/teamSelectForMember';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {Flex, Grid, useResponsivePropValue} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {toast} from '@sentry/scraps/toast';
+import {Tooltip} from '@sentry/scraps/tooltip';
 
-import OrganizationRoleSelect from './inviteMember/orgRoleSelect';
+import {removeAuthenticator} from 'sentry/actionCreators/account';
+import {resendMemberInvite, updateMember} from 'sentry/actionCreators/members';
+import {NotFound} from 'sentry/components/errors/notFound';
+import {FieldGroup} from 'sentry/components/forms/fieldGroup';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
+import {PanelItem} from 'sentry/components/panels/panelItem';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {t, tct} from 'sentry/locale';
+import type {Member} from 'sentry/types/organization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {isMemberDisabledFromLimit} from 'sentry/utils/isMemberDisabledFromLimit';
+import type {RequestError} from 'sentry/utils/requestError/requestError';
+import {Teams} from 'sentry/utils/teams';
+import {useApi} from 'sentry/utils/useApi';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {TeamSelect as TeamSelectForMember} from 'sentry/views/settings/components/teamSelect/teamSelectForMember';
+
+import {OrganizationRoleSelect} from './inviteMember/orgRoleSelect';
 
 const MULTIPLE_ORGS = t('Cannot be reset since user is in more than one organization');
 const NOT_ENROLLED = t('Not enrolled in two-factor authentication');
@@ -55,8 +47,8 @@ const TWO_FACTOR_REQUIRED = t(
   'Cannot be reset since two-factor is required for this organization'
 );
 
-const DisabledMemberTooltip = HookOrDefault({
-  hookName: 'component:disabled-member-tooltip',
+const DisabledMemberTooltip = OverrideOrDefault({
+  overrideName: 'component:disabled-member-tooltip',
   defaultComponent: ({children}) => <Fragment>{children}</Fragment>,
 });
 
@@ -83,26 +75,21 @@ function MemberStatus({
   return t('Active');
 }
 
-const getMemberQueryKey = (orgSlug: string, memberId: string): ApiQueryKey => [
-  `/organizations/${orgSlug}/members/${memberId}/`,
-];
+const memberOptions = (orgSlug: string, memberId: string) =>
+  apiOptions.as<Member>()('/organizations/$organizationIdOrSlug/members/$memberId/', {
+    path: {organizationIdOrSlug: orgSlug, memberId},
+    staleTime: 0,
+  });
 
 function OrganizationMemberDetailContent({member}: {member: Member}) {
   const api = useApi();
   const queryClient = useQueryClient();
   const organization = useOrganization();
   const navigate = useNavigate();
-
-  const [orgRole, setOrgRole] = useState<Member['orgRole']>('');
-  const [teamRoles, setTeamRoles] = useState<Member['teamRoles']>([]);
+  const [orgRole, setOrgRole] = useState(member.orgRole);
+  const [teamRoles, setTeamRoles] = useState(member.teamRoles);
   const hasTeamRoles = organization.features.includes('team-roles');
-
-  useEffect(() => {
-    if (member) {
-      setOrgRole(member.orgRole);
-      setTeamRoles(member.teamRoles);
-    }
-  }, [member]);
+  const isLarge = useResponsivePropValue({zero: false, lg: true});
 
   const {mutate: updatedMember, isPending: isSaving} = useMutation<Member, RequestError>({
     mutationFn: () => {
@@ -113,20 +100,18 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
       });
     },
     onMutate: () => {
-      addLoadingMessage(t('Saving\u2026'));
+      toast.loading(t('Saving\u2026'));
     },
     onSuccess: data => {
-      addSuccessMessage(t('Saved'));
-      setApiQueryData<Member>(
-        queryClient,
-        getMemberQueryKey(organization.slug, member.id),
-        data
+      toast.success(t('Saved'));
+      queryClient.setQueryData(
+        memberOptions(organization.slug, member.id).queryKey,
+        oldData => ({...oldData, json: data, headers: oldData?.headers ?? {}})
       );
     },
     onError: error => {
-      addErrorMessage(
-        (error?.responseJSON?.detail as string) ?? t('Failed to update member')
-      );
+      const detail = error?.responseJSON?.detail;
+      toast.error(typeof detail === 'string' ? detail : t('Failed to update member'));
     },
   });
 
@@ -140,21 +125,20 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
         });
       },
       onSuccess: data => {
-        addSuccessMessage(t('Sent invite!'));
+        toast.success(t('Sent invite!'));
 
-        setApiQueryData<Member>(
-          queryClient,
-          getMemberQueryKey(organization.slug, member.id),
-          data
+        queryClient.setQueryData(
+          memberOptions(organization.slug, member.id).queryKey,
+          oldData => ({...oldData, json: data, headers: oldData?.headers ?? {}})
         );
       },
       onError: () => {
-        addErrorMessage(t('Could not send invite'));
+        toast.error(t('Could not send invite'));
       },
     }
   );
 
-  const {mutate: reset2fa, isPending: isResetting2fa} = useMutation<unknown>({
+  const {mutate: reset2fa, isPending: isResetting2fa} = useMutation({
     mutationFn: () => {
       const {user} = member;
       const promises =
@@ -163,11 +147,11 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
       return Promise.all(promises);
     },
     onSuccess: () => {
-      addSuccessMessage(t('All authenticators have been removed'));
+      toast.success(t('All authenticators have been removed'));
       navigate(`/settings/${organization.slug}/members/`);
     },
     onError: error => {
-      addErrorMessage(t('Error removing authenticators'));
+      toast.error(t('Error removing authenticators'));
       Sentry.captureException(error);
     },
   });
@@ -206,7 +190,7 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
   const showResetButton = useMemo(() => {
     const {user} = member;
 
-    if (!user || !user.authenticators || organization.require2FA) {
+    if (!user?.authenticators || organization.require2FA) {
       return false;
     }
     const hasAuth = user.authenticators.length >= 1;
@@ -250,7 +234,7 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
 
   const memberDeactivated = isMemberDisabledFromLimit(member);
   const canEdit = organization.access.includes('org:write') && !memberDeactivated;
-  const isPartnershipUser = member.flags['partnership:restricted'] === true;
+  const isPartnershipUser = member.flags['partnership:restricted'];
 
   const {email, expired, pending} = member;
   const canResend = !expired;
@@ -261,14 +245,7 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
   return (
     <Fragment>
       <SentryDocumentTitle title={t('%s Member Settings', member.name || member.email)} />
-      <SettingsPageHeader
-        title={
-          <Fragment>
-            <div>{member.name}</div>
-            <ExtraHeaderText>{t('Member Settings')}</ExtraHeaderText>
-          </Fragment>
-        }
-      />
+      <SettingsPageHeader title={member.name || t('Member Settings')} />
 
       <Panel>
         <PanelHeader hasButtons={showResendButton}>
@@ -278,9 +255,11 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
             <Button
               data-test-id="resend-invite"
               size="xs"
-              priority="primary"
+              variant="primary"
               icon={<IconRefresh />}
-              title={t('Generate a new invite link and send a new email.')}
+              tooltipProps={{
+                title: t('Generate a new invite link and send a new email.'),
+              }}
               busy={isInviting}
               onClick={() => inviteMember()}
             >
@@ -291,12 +270,10 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
 
         <PanelBody>
           <PanelItem>
-            <Details>
+            <Grid columns={{zero: '1fr', xl: '2fr 1fr 1fr'}} gap="xl" width="100%">
               <div>
                 <DetailLabel>{t('Email')}</DetailLabel>
-                <div>
-                  <ExternalLink href={`mailto:${email}`}>{email}</ExternalLink>
-                </div>
+                <ExternalLink href={`mailto:${email}`}>{email}</ExternalLink>
               </div>
               <div>
                 <DetailLabel>{t('Status')}</DetailLabel>
@@ -306,11 +283,9 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
               </div>
               <div>
                 <DetailLabel>{t('Added')}</DetailLabel>
-                <div>
-                  <DateTime dateOnly date={member.dateCreated} />
-                </div>
+                <DateTime date={member.dateCreated} mode="date" />
               </div>
-            </Details>
+            </Grid>
           </PanelItem>
         </PanelBody>
       </Panel>
@@ -320,8 +295,9 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
           <PanelHeader>{t('Authentication')}</PanelHeader>
           <PanelBody>
             <FieldGroup
-              alignRight
+              alignRight={isLarge}
               flexibleControlStateSize
+              inline={isLarge}
               label={t('Reset two-factor authentication')}
               help={t(
                 'Resetting two-factor authentication will remove all two-factor authentication methods for this member.'
@@ -336,7 +312,7 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
                   )}
                   onConfirm={() => reset2fa()}
                 >
-                  <Button priority="danger" busy={isResetting2fa}>
+                  <Button variant="danger" busy={isResetting2fa}>
                     {t('Reset two-factor authentication')}
                   </Button>
                 </Confirm>
@@ -378,16 +354,16 @@ function OrganizationMemberDetailContent({member}: {member: Member}) {
         )}
       </Teams>
 
-      <Footer>
+      <Flex justify="end" paddingTop="xl">
         <Button
-          priority="primary"
+          variant="primary"
           busy={isSaving}
           onClick={() => updatedMember()}
           disabled={!canEdit || !hasFormChanged()}
         >
           {t('Save Member')}
         </Button>
-      </Footer>
+      </Flex>
     </Fragment>
   );
 }
@@ -401,9 +377,7 @@ function OrganizationMemberDetail() {
     isPending,
     isError,
     refetch,
-  } = useApiQuery<Member>(getMemberQueryKey(organization.slug, params.memberId), {
-    staleTime: 0,
-  });
+  } = useQuery(memberOptions(organization.slug, params.memberId));
 
   if (isPending) {
     return <LoadingIndicator />;
@@ -417,37 +391,13 @@ function OrganizationMemberDetail() {
     return <NotFound />;
   }
 
-  return <OrganizationMemberDetailContent member={member} />;
+  return <OrganizationMemberDetailContent member={member} key={member.id} />;
 }
 
 export default OrganizationMemberDetail;
 
-const ExtraHeaderText = styled('div')`
-  color: ${p => p.theme.gray300};
-  font-weight: ${p => p.theme.fontWeightNormal};
-  font-size: ${p => p.theme.fontSizeLarge};
-`;
-
-const Details = styled('div')`
-  display: grid;
-  grid-auto-flow: column;
-  grid-template-columns: 2fr 1fr 1fr;
-  gap: ${space(2)};
-  width: 100%;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    grid-auto-flow: row;
-    grid-template-columns: auto;
-  }
-`;
-
 const DetailLabel = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
-  margin-bottom: ${space(0.5)};
-  color: ${p => p.theme.textColor};
-`;
-
-const Footer = styled('div')`
-  display: flex;
-  justify-content: flex-end;
+  font-weight: ${p => p.theme.font.weight.sans.medium};
+  margin-bottom: ${p => p.theme.space.xs};
+  color: ${p => p.theme.tokens.content.primary};
 `;

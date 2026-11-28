@@ -1,20 +1,20 @@
 import type {CSSProperties} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
-import queryString from 'query-string';
+import {IconChevron} from '@sentry/icons/chevron';
 
-import {Flex} from 'sentry/components/container/flex';
-import {DropdownMenu} from 'sentry/components/dropdownMenu';
-import useCurrentFeedbackProject from 'sentry/components/feedback/useCurrentFeedbackProject';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {Flex} from '@sentry/scraps/layout';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
-import TextOverflow from 'sentry/components/textOverflow';
-import {IconChevron} from 'sentry/icons';
+import {TextOverflow} from 'sentry/components/textOverflow';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {FeedbackIssue} from 'sentry/utils/feedback/types';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useCopyToClipboard from 'sentry/utils/useCopyToClipboard';
-import useOrganization from 'sentry/utils/useOrganization';
+import * as qs from 'sentry/utils/url/qs';
+import {useCopyToClipboard} from 'sentry/utils/useCopyToClipboard';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {makeFeedbackPathname} from 'sentry/views/feedback/pathnames';
 
 interface Props {
   feedbackItem: FeedbackIssue;
@@ -36,48 +36,29 @@ const hideDropdown = css`
   }
 `;
 
-export default function FeedbackShortId({className, feedbackItem, style}: Props) {
+export function FeedbackShortId({className, feedbackItem, style}: Props) {
   const organization = useOrganization();
-  const projectSlug = useCurrentFeedbackProject();
+  const projectSlug = feedbackItem.project?.slug ?? '';
 
   // we need the stringifyUrl part so that the whole item is a string
   // for the copy url button below. normalizeUrl can return an object if `query`
   // or other options are passed, which breaks the copy-paste.
   const feedbackUrl =
     window.location.origin +
-    normalizeUrl(`/organizations/${organization.slug}/feedback/`) +
-    queryString.stringifyUrl({
+    makeFeedbackPathname({path: '/', organization}) +
+    qs.stringifyUrl({
       url: '?',
       query: {
-        feedbackSlug: `${projectSlug}:${feedbackItem.id}`,
+        feedbackSlug: projectSlug ? `${projectSlug}:${feedbackItem.id}` : feedbackItem.id,
         project: feedbackItem.project?.id,
       },
     });
 
-  const {onClick: handleCopyUrl} = useCopyToClipboard({
-    successMessage: t('Copied Feedback URL to clipboard'),
-    text: feedbackUrl,
-  });
-
-  const {onClick: handleCopyShortId} = useCopyToClipboard({
-    successMessage: t('Copied Short-ID to clipboard'),
-    text: feedbackItem.shortId,
-  });
-
-  const {onClick: handleCopyMarkdown} = useCopyToClipboard({
-    text: `[${feedbackItem.shortId}](${feedbackUrl})`,
-    successMessage: t('Copied Markdown Feedback Link to clipboard'),
-  });
+  const {copy} = useCopyToClipboard();
 
   return (
-    <Flex
-      gap={space(1)}
-      align="center"
-      className={className}
-      style={style}
-      css={hideDropdown}
-    >
-      <Flex gap={space(0.75)} align="center">
+    <Flex gap="md" align="center" className={className} style={style} css={hideDropdown}>
+      <Flex gap="sm" align="center">
         {feedbackItem.project ? (
           <ProjectBadge
             project={feedbackItem.project}
@@ -89,30 +70,39 @@ export default function FeedbackShortId({className, feedbackItem, style}: Props)
         <ShortId>{feedbackItem.shortId}</ShortId>
       </Flex>
       <DropdownMenu
-        triggerProps={{
-          'aria-label': t('Short-ID copy actions'),
-          icon: <IconChevron direction="down" size="xs" />,
-          size: 'zero',
-          borderless: true,
-          showChevron: false,
-        }}
+        trigger={triggerProps => (
+          <OverlayTrigger.IconButton
+            {...triggerProps}
+            aria-label={t('Short-ID copy actions')}
+            icon={<IconChevron direction="down" size="xs" />}
+            size="zero"
+            variant="transparent"
+          />
+        )}
         position="bottom"
         size="xs"
         items={[
           {
             key: 'copy-url',
             label: t('Copy Feedback URL'),
-            onAction: handleCopyUrl,
+            onAction: () =>
+              copy(feedbackUrl, {successMessage: t('Copied Feedback URL to clipboard')}),
           },
           {
             key: 'copy-short-id',
             label: t('Copy Short-ID'),
-            onAction: handleCopyShortId,
+            onAction: () =>
+              copy(feedbackItem.shortId, {
+                successMessage: t('Copied Short-ID to clipboard'),
+              }),
           },
           {
             key: 'copy-markdown-link',
             label: t('Copy Markdown Link'),
-            onAction: handleCopyMarkdown,
+            onAction: () =>
+              copy(`[${feedbackItem.shortId}](${feedbackUrl})`, {
+                successMessage: t('Copied Markdown Feedback Link to clipboard'),
+              }),
           },
         ]}
       />
@@ -121,6 +111,6 @@ export default function FeedbackShortId({className, feedbackItem, style}: Props)
 }
 
 const ShortId = styled(TextOverflow)`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeRelativeSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;

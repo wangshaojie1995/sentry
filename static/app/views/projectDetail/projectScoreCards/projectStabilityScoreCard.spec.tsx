@@ -3,37 +3,27 @@ import {OrganizationFixture} from 'sentry-fixture/organization';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
 import {SessionFieldWithOperation} from 'sentry/types/organization';
-import ProjectStabilityScoreCard from 'sentry/views/projectDetail/projectScoreCards/projectStabilityScoreCard';
 
-describe('ProjectDetail > ProjectStability', function () {
+import {ProjectStabilityScoreCard} from './projectStabilityScoreCard';
+
+describe('ProjectDetail > ProjectStability', () => {
   const organization = OrganizationFixture();
 
   const selection = {
     projects: [1],
     environments: [],
-    datetime: {
-      start: null,
-      end: null,
-      period: '14d',
-      utc: null,
-    },
+    datetime: {start: null, end: null, period: '14d', utc: null},
   };
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('renders crash free users', async function () {
+  it('renders crash free users', async () => {
     const endpointMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/sessions/`,
       body: {
-        groups: [
-          {
-            totals: {
-              [SessionFieldWithOperation.CRASH_FREE_RATE_USERS]: 0.99,
-            },
-          },
-        ],
+        groups: [{totals: {[SessionFieldWithOperation.CRASH_FREE_RATE_USERS]: 0.99}}],
       },
       status: 200,
     });
@@ -67,17 +57,11 @@ describe('ProjectDetail > ProjectStability', function () {
     );
   });
 
-  it('renders crash free sessions', async function () {
+  it('renders crash free sessions', async () => {
     const endpointMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/sessions/`,
       body: {
-        groups: [
-          {
-            totals: {
-              [SessionFieldWithOperation.CRASH_FREE_RATE_SESSIONS]: 0.99,
-            },
-          },
-        ],
+        groups: [{totals: {[SessionFieldWithOperation.CRASH_FREE_RATE_SESSIONS]: 0.99}}],
       },
       status: 200,
     });
@@ -111,12 +95,10 @@ describe('ProjectDetail > ProjectStability', function () {
     );
   });
 
-  it('renders without sessions', async function () {
+  it('renders without sessions', async () => {
     const endpointMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/sessions/`,
-      body: {
-        detail: 'test error',
-      },
+      body: {detail: 'test error'},
       status: 404,
     });
 

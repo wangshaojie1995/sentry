@@ -2,15 +2,17 @@ import type {Location, Query} from 'history';
 
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
-import type {TableDataRow} from 'sentry/utils/discover/discoverQuery';
-import type EventView from 'sentry/utils/discover/eventView';
-import type {QueryFieldValue} from 'sentry/utils/discover/fields';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {isAggregateField} from 'sentry/utils/discover/fields';
+import {DiscoverDatasets} from 'sentry/utils/discover/types';
 import {decodeScalar} from 'sentry/utils/queryString';
+import {MutableSearch} from 'sentry/utils/tokenizeSearch';
 import type {DomainView} from 'sentry/views/insights/pages/useFilters';
-
-import type {SpanOperationBreakdownFilter} from '../filter';
-import {filterToField} from '../filter';
-import {getTransactionSummaryBaseUrl, TransactionFilterOptions} from '../utils';
+import {
+  filterToField,
+  SpanOperationBreakdownFilter,
+} from 'sentry/views/performance/transactionSummary/filter';
+import {getTransactionSummaryBaseUrl} from 'sentry/views/performance/transactionSummary/utils';
 
 export enum EventsDisplayFilterName {
   P50 = 'p50',
@@ -22,32 +24,21 @@ export enum EventsDisplayFilterName {
 
 export type PercentileValues = Record<EventsDisplayFilterName, number>;
 
-export type EventsDisplayFilter = {
+type EventsDisplayFilter = {
   label: string;
   name: EventsDisplayFilterName;
   query?: string[][];
   sort?: {field: string; kind: 'desc' | 'asc'};
 };
 
-export type EventsFilterOptions = {
-  [name in EventsDisplayFilterName]: EventsDisplayFilter;
-};
-
-export type EventsFilterPercentileValues = {
-  [name in Exclude<EventsDisplayFilterName, EventsDisplayFilterName.P100>]: number;
-};
+type EventsFilterOptions = Record<EventsDisplayFilterName, EventsDisplayFilter>;
 
 export function getEventsFilterOptions(
-  spanOperationBreakdownFilter: SpanOperationBreakdownFilter,
-  percentileValues?: EventsFilterPercentileValues
+  spanOperationBreakdownFilter: SpanOperationBreakdownFilter
 ): EventsFilterOptions {
-  const {p99, p95, p75, p50} = percentileValues
-    ? percentileValues
-    : {p99: 0, p95: 0, p75: 0, p50: 0};
   return {
     [EventsDisplayFilterName.P50]: {
       name: EventsDisplayFilterName.P50,
-      query: p50 ? [['transaction.duration', `<=${p50.toFixed(0)}`]] : undefined,
       sort: {
         kind: 'desc',
         field: filterToField(spanOperationBreakdownFilter) || 'transaction.duration',
@@ -56,7 +47,6 @@ export function getEventsFilterOptions(
     },
     [EventsDisplayFilterName.P75]: {
       name: EventsDisplayFilterName.P75,
-      query: p75 ? [['transaction.duration', `<=${p75.toFixed(0)}`]] : undefined,
       sort: {
         kind: 'desc',
         field: filterToField(spanOperationBreakdownFilter) || 'transaction.duration',
@@ -65,7 +55,6 @@ export function getEventsFilterOptions(
     },
     [EventsDisplayFilterName.P95]: {
       name: EventsDisplayFilterName.P95,
-      query: p95 ? [['transaction.duration', `<=${p95.toFixed(0)}`]] : undefined,
       sort: {
         kind: 'desc',
         field: filterToField(spanOperationBreakdownFilter) || 'transaction.duration',
@@ -74,7 +63,6 @@ export function getEventsFilterOptions(
     },
     [EventsDisplayFilterName.P99]: {
       name: EventsDisplayFilterName.P99,
-      query: p99 ? [['transaction.duration', `<=${p99.toFixed(0)}`]] : undefined,
       sort: {
         kind: 'desc',
         field: filterToField(spanOperationBreakdownFilter) || 'transaction.duration',
@@ -131,69 +119,41 @@ export function decodeEventsDisplayFilterFromLocation(location: Location) {
   );
 }
 
-export function filterEventsDisplayToLocationQuery(
-  option: EventsDisplayFilterName,
-  spanOperationBreakdownFilter: SpanOperationBreakdownFilter
-) {
-  const eventsFilterOptions = getEventsFilterOptions(spanOperationBreakdownFilter);
-  const kind = eventsFilterOptions[option].sort?.kind;
-  const field = eventsFilterOptions[option].sort?.field;
+export function generateTransactionEventsEventView({
+  location,
+  transactionName,
+}: {
+  location: Location;
+  transactionName: string;
+}): EventView {
+  const query = decodeScalar(location.query.query, '');
+  const conditions = new MutableSearch(query);
 
-  const query: {showTransactions: string; sort?: string} = {
-    showTransactions: option,
-  };
-  if (kind && field) {
-    query.sort = `${kind === 'desc' ? '-' : ''}${field}`;
-  }
-  return query;
-}
+  conditions.setFilterValues('is_transaction', ['true']);
+  conditions.setFilterValues('transaction', [transactionName]);
 
-export function mapShowTransactionToPercentile(
-  showTransaction: any
-): EventsDisplayFilterName | undefined {
-  switch (showTransaction) {
-    case TransactionFilterOptions.OUTLIER:
-      return EventsDisplayFilterName.P100;
-    case TransactionFilterOptions.SLOW:
-      return EventsDisplayFilterName.P95;
-    default:
-      return undefined;
-  }
-}
+  Object.keys(conditions.filters).forEach(field => {
+    if (isAggregateField(field)) {
+      conditions.removeFilter(field);
+    }
+  });
 
-export function mapPercentileValues(percentileData?: TableDataRow | null) {
-  return {
-    p100: percentileData?.['p100()'],
-    p99: percentileData?.['p99()'],
-    p95: percentileData?.['p95()'],
-    p75: percentileData?.['p75()'],
-    p50: percentileData?.['p50()'],
-  } as PercentileValues;
-}
+  const orderby = decodeScalar(location.query.sort, '-timestamp').replace(
+    'transaction.duration',
+    'span.duration'
+  );
 
-export function getPercentilesEventView(eventView: EventView): EventView {
-  const percentileColumns: QueryFieldValue[] = [
+  return EventView.fromNewQueryWithLocation(
     {
-      kind: 'function',
-      function: ['p100', '', undefined, undefined],
+      id: undefined,
+      version: 2,
+      name: transactionName,
+      fields: [],
+      query: conditions.formatString(),
+      projects: [],
+      orderby,
+      dataset: DiscoverDatasets.SPANS,
     },
-    {
-      kind: 'function',
-      function: ['p99', '', undefined, undefined],
-    },
-    {
-      kind: 'function',
-      function: ['p95', '', undefined, undefined],
-    },
-    {
-      kind: 'function',
-      function: ['p75', '', undefined, undefined],
-    },
-    {
-      kind: 'function',
-      function: ['p50', '', undefined, undefined],
-    },
-  ];
-
-  return eventView.withColumns(percentileColumns);
+    location
+  );
 }

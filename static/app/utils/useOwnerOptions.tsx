@@ -1,7 +1,9 @@
 import groupBy from 'lodash/groupBy';
 
-import Avatar from 'sentry/components/avatar';
-import type {BaseAvatarProps} from 'sentry/components/avatar/baseAvatar';
+import type {AvatarProps} from '@sentry/scraps/avatar';
+import {TeamAvatar, UserAvatar} from '@sentry/scraps/avatar';
+import type {SelectValue} from '@sentry/scraps/select';
+
 import {t} from 'sentry/locale';
 import type {DetailedTeam, Team} from 'sentry/types/organization';
 import type {User} from 'sentry/types/user';
@@ -10,7 +12,7 @@ interface Options {
   /**
    * Props to pass to the leading avatar component
    */
-  avatarProps?: BaseAvatarProps;
+  avatarProps?: AvatarProps;
   /**
    * Filter teams that are not part of a the provided set of project slugs
    */
@@ -39,31 +41,35 @@ export function useOwnerOptions({
   // frustratingly that is difficult likely because we're recreating this
   // object on every re-render.
   const memberOptions =
-    members?.map(member => ({
-      value: `user:${member.id}`,
-      label: member.name,
-      leadingItems: <Avatar user={member} {...avatarProps} />,
-    })) ?? [];
+    members?.map(
+      member =>
+        ({
+          value: `user:${member.id}`,
+          label: member.name,
+          leadingItems: <UserAvatar user={member} {...avatarProps} />,
+        }) satisfies SelectValue<string>
+    ) ?? [];
 
   const makeTeamOption = (team: Team) => ({
     value: `team:${team.id}`,
     label: `#${team.slug}`,
-    leadingItems: <Avatar team={team} {...avatarProps} />,
+    leadingItems: <TeamAvatar team={team} {...avatarProps} />,
   });
 
-  const makeDisabledTeamOption = (team: Team) => ({
-    ...makeTeamOption(team),
-    disabled: true,
-    tooltip: t('%s is not a member of the selected projects', `#${team.slug}`),
-    tooltipOptions: {position: 'left'},
-  });
+  const makeDisabledTeamOption = (team: Team) =>
+    ({
+      ...makeTeamOption(team),
+      disabled: true,
+      tooltip: t('%s is not a member of the selected projects', `#${team.slug}`),
+      tooltipOptions: {position: 'left'},
+    }) satisfies SelectValue<string>;
 
   const {disabledTeams, memberTeams, otherTeams} = groupBy(
     teams as DetailedTeam[],
     team => {
       if (
         memberOfProjectSlugs &&
-        !team.projects.some(({slug}) => memberOfProjectSlugs.includes(slug))
+        !(team.projects?.some(({slug}) => memberOfProjectSlugs.includes(slug)) ?? false)
       ) {
         return 'disabledTeams';
       }
@@ -76,22 +82,10 @@ export function useOwnerOptions({
   const disabledTeamOptions = disabledTeams?.map(makeDisabledTeamOption) ?? [];
 
   const options = [
-    {
-      label: t('My Teams'),
-      options: myTeamOptions,
-    },
-    {
-      label: t('Members'),
-      options: memberOptions,
-    },
-    {
-      label: t('Other Teams'),
-      options: otherTeamOptions,
-    },
-    {
-      label: t('Disabled Teams'),
-      options: disabledTeamOptions,
-    },
+    {label: t('My Teams'), options: myTeamOptions},
+    {label: t('Members'), options: memberOptions},
+    {label: t('Other Teams'), options: otherTeamOptions},
+    {label: t('Disabled Teams'), options: disabledTeamOptions},
   ];
 
   return options;

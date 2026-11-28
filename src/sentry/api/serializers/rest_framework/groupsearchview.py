@@ -1,10 +1,45 @@
-from typing import Any, NotRequired, TypedDict
+from typing import NotRequired, TypedDict
 
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from sentry.api.serializers.models.groupsearchview import GroupSearchViewTimeFilters
+from sentry.api.serializers.rest_framework import ValidationError
+from sentry.apidocs.omissions import sentry_schema_serializer
+from sentry.exceptions import InvalidSearchQuery
+from sentry.issues.issue_search import parse_search_query
+from sentry.models.project import Project
 from sentry.models.savedsearch import SORT_LITERALS, SortOptions
 
 MAX_VIEWS = 50
+
+
+class GroupSearchViewTimeFiltersSerializer(serializers.Serializer):
+    start = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text="The start of the time range in ISO-8601 format.",
+    )
+    end = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text="The end of the time range in ISO-8601 format.",
+    )
+    period = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text="The relative time period, such as `14d`.",
+    )
+    utc = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+        help_text="Whether to interpret the time range as UTC.",
+    )
+
+
+@extend_schema_field(GroupSearchViewTimeFiltersSerializer)
+class GroupSearchViewTimeFiltersField(serializers.DictField):
+    pass
 
 
 class GroupSearchViewValidatorResponse(TypedDict):
@@ -13,41 +48,99 @@ class GroupSearchViewValidatorResponse(TypedDict):
     query: str
     querySort: SORT_LITERALS
     position: int
-    projects: NotRequired[list[int]]
+    projects: list[int]
     isAllProjects: NotRequired[bool]
-    environments: NotRequired[list[str]]
-    timeFilters: NotRequired[dict[str, Any]]
+    environments: list[str]
+    timeFilters: GroupSearchViewTimeFilters
     dateCreated: str | None
     dateUpdated: str | None
 
 
 class ViewValidator(serializers.Serializer):
-    id = serializers.CharField(required=False)
-    name = serializers.CharField(required=True)
-    query = serializers.CharField(required=True, allow_blank=True)
+    id = serializers.CharField(required=False, help_text="The ID of the issue view.")
+    name = serializers.CharField(required=True, help_text="The name of the issue view.")
+    query = serializers.CharField(
+        required=True,
+        allow_blank=True,
+        help_text=(
+            "The issue search query. Issue search does not support the `AND`/`OR` boolean "
+            "operators or parenthesized boolean groups. To match any of several values, use "
+            "the list form instead: `issue:[PROJ-AB1, PROJ-CD2]`, `issue.priority:[high, medium]`."
+        ),
+    )
     querySort = serializers.ChoiceField(
-        choices=SortOptions.as_choices(), default=SortOptions.DATE, required=False
-    )
-    # TODO(msun): Once frontend is updated, make these fields required
-    projects = serializers.ListField(required=False, allow_empty=True)
-    environments = serializers.ListField(required=False, allow_empty=True)
-    timeFilters = serializers.DictField(
         required=False,
-        allow_empty=True,
+        choices=SortOptions.as_choices(),
+        default=SortOptions.DATE,
+        help_text="How to sort issues in the view.",
     )
-    isAllProjects = serializers.BooleanField(required=False)
 
-    def validate_timeFilters(self, value):
-        # Replace empty dict or None with default time filter
-        if not value:
-            return {"period": "14d"}
+    projects = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=True,
+        allow_empty=True,
+        help_text="The project IDs included in the view. Use `-1` to include all projects.",
+    )
+    environments = serializers.ListField(
+        child=serializers.CharField(),
+        required=True,
+        allow_empty=True,
+        help_text=(
+            "The environment names included in the view. An empty list includes all environments."
+        ),
+    )
+    timeFilters = GroupSearchViewTimeFiltersField(
+        required=True,
+        allow_empty=False,
+        help_text="The time range for the view.",
+    )
+
+    def validate_query(self, value: str) -> str:
+        # The view is stored verbatim and only parsed when someone opens it, so an
+        # unparseable query saves fine and then 400s at read time. Parse here so the
+        # write fails during validation instead.
+        try:
+            parse_search_query(value)
+        except InvalidSearchQuery as e:
+            # `InvalidSearchQuery` carries authored, user-facing copy built from the
+            # query itself, never a traceback, so it is safe to return -- same as
+            # `api/helpers/group_index/index.py` does on the issues endpoint.
+            raise ValidationError(detail=f"Invalid issue search query: {e}")
         return value
 
+    def validate_projects(self, value: list[int]) -> list[int]:
+        if value != [-1]:
+            project_ids = set(value)
+            existing_project_ids = set(
+                Project.objects.filter(
+                    id__in=project_ids,
+                    organization=self.context["organization"],
+                ).values_list("id", flat=True)
+            )
 
-class GroupSearchViewValidator(serializers.Serializer):
-    views = serializers.ListField(
-        child=ViewValidator(), required=True, min_length=1, max_length=MAX_VIEWS
+            if project_ids != existing_project_ids:
+                raise ValidationError(detail="One or more projects do not exist")
+
+        return value
+
+    def validate(self, data: GroupSearchViewValidatorResponse) -> GroupSearchViewValidatorResponse:
+        if data["projects"] == [-1]:
+            data["projects"] = []
+            data["isAllProjects"] = True
+        else:
+            data["isAllProjects"] = False
+        return data
+
+
+@sentry_schema_serializer(
+    omit_from_public_schema={
+        "id": "Inherited from ViewValidator for updates; the server assigns the id on create.",
+    }
+)
+class GroupSearchViewPostValidator(ViewValidator):
+    starred = serializers.BooleanField(
+        required=False, help_text="Whether to star the issue view for the current user."
     )
 
-    def validate(self, data):
-        return data
+    def validate(self, data: GroupSearchViewValidatorResponse) -> GroupSearchViewValidatorResponse:
+        return super().validate(data)

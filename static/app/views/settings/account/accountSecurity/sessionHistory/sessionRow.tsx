@@ -1,13 +1,11 @@
-import styled from '@emotion/styled';
+import {Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
 
-import PanelItem from 'sentry/components/panels/panelItem';
-import TimeSince from 'sentry/components/timeSince';
-import {space} from 'sentry/styles/space';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {TimeSince} from 'sentry/components/timeSince';
 import type {InternetProtocol} from 'sentry/types/user';
 
-import {tableLayout} from './utils';
-
-function SessionRow({
+export function SessionRow({
   ipAddress,
   lastSeen,
   firstSeen,
@@ -15,41 +13,27 @@ function SessionRow({
   regionCode,
 }: Omit<InternetProtocol, 'id'>) {
   return (
-    <SessionPanelItem>
-      <IpAndLocation>
-        <IpAddress>{ipAddress}</IpAddress>
-        {countryCode && regionCode && (
-          <CountryCode>{`${countryCode} (${regionCode})`}</CountryCode>
-        )}
-      </IpAndLocation>
-      <div>
-        <StyledTimeSince date={firstSeen} />
-      </div>
-      <div>
-        <StyledTimeSince date={lastSeen} />
-      </div>
-    </SessionPanelItem>
+    <SimpleTable.Row>
+      <SimpleTable.RowCell>
+        <Stack gap="xs">
+          <Text bold wordBreak="break-word">
+            {ipAddress}
+          </Text>
+          {countryCode && regionCode && (
+            <Text size="sm">{`${countryCode} (${regionCode})`}</Text>
+          )}
+        </Stack>
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell>
+        <Text size="sm">
+          <TimeSince date={firstSeen} />
+        </Text>
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell>
+        <Text size="sm">
+          <TimeSince date={lastSeen} />
+        </Text>
+      </SimpleTable.RowCell>
+    </SimpleTable.Row>
   );
 }
-
-export default SessionRow;
-
-const IpAddress = styled('div')`
-  margin-bottom: ${space(0.5)};
-  font-weight: ${p => p.theme.fontWeightBold};
-`;
-const CountryCode = styled('div')`
-  font-size: ${p => p.theme.fontSizeRelativeSmall};
-`;
-
-const StyledTimeSince = styled(TimeSince)`
-  font-size: ${p => p.theme.fontSizeRelativeSmall};
-`;
-
-const IpAndLocation = styled('div')`
-  flex: 1;
-`;
-
-const SessionPanelItem = styled(PanelItem)`
-  ${tableLayout};
-`;

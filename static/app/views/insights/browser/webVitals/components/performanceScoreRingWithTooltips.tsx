@@ -3,51 +3,47 @@ import {css, useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 import type {Location} from 'history';
 
-import Link from 'sentry/components/links/link';
+import {Flex} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {TableData} from 'sentry/utils/discover/discoverQuery';
 import {useLocation} from 'sentry/utils/useLocation';
-import useMouseTracking from 'sentry/utils/useMouseTracking';
-import useOrganization from 'sentry/utils/useOrganization';
-import {ORDER} from 'sentry/views/insights/browser/webVitals/components/charts/performanceScoreChart';
-import PerformanceScoreRing from 'sentry/views/insights/browser/webVitals/components/performanceScoreRing';
+import {useMouseTracking} from 'sentry/utils/useMouseTracking';
+import {ORDER, WEB_VITAL_TO_FIELD} from 'sentry/views/insights/browser/webVitals/types';
 import type {
   ProjectScore,
   WebVitals,
 } from 'sentry/views/insights/browser/webVitals/types';
 import {getWeights} from 'sentry/views/insights/browser/webVitals/utils/getWeights';
-import {PERFORMANCE_SCORE_WEIGHTS} from 'sentry/views/insights/browser/webVitals/utils/scoreThresholds';
 import {useModuleURL} from 'sentry/views/insights/common/utils/useModuleURL';
+import {SpanFields} from 'sentry/views/insights/types';
 
+import {PerformanceScoreRing} from './performanceScoreRing';
 import {getFormattedDuration} from './webVitalMeters';
 
-type Coordinates = {
-  x: number;
-  y: number;
-};
+type Coordinates = {x: number; y: number};
 
-type WebVitalsLabelCoordinates = {
-  [p in WebVitals]?: Coordinates;
+type ProjectData = {
+  'p75(browser.web_vital.cls.value)': number;
+  'p75(browser.web_vital.fcp.value)': number;
+  'p75(browser.web_vital.inp.value)': number;
+  'p75(browser.web_vital.lcp.value)': number;
+  'p75(browser.web_vital.ttfb.value)': number;
 };
 
 type Props = {
-  height: number;
   projectScore: ProjectScore;
   ringBackgroundColors: readonly string[];
   ringSegmentColors: readonly string[];
   text: React.ReactNode;
-  width: number;
-  barWidth?: number;
-  hideWebVitalLabels?: boolean;
+  autoSize?: boolean;
+  height?: number;
   inPerformanceWidget?: boolean;
   labelHeightPadding?: number;
-  labelWidthPadding?: number;
-  projectData?: TableData;
+  projectData?: ProjectData[];
   radiusPadding?: number;
   size?: number;
-  webVitalLabelCoordinates?: WebVitalsLabelCoordinates;
-  x?: number;
+  width?: number;
   y?: number;
 };
 
@@ -58,8 +54,7 @@ type WebVitalLabelProps = {
   onHover: (webVital: WebVitals) => void;
   onUnHover: () => void;
   webVital: WebVitals;
-  projectData?: TableData;
-  webVitalLabelCoordinates?: WebVitalsLabelCoordinates;
+  projectData?: ProjectData[];
 };
 
 function WebVitalLabel({
@@ -68,46 +63,31 @@ function WebVitalLabel({
   coordinates,
   onHover,
   onUnHover,
-  webVitalLabelCoordinates,
   inPerformanceWidget,
   projectData,
 }: WebVitalLabelProps) {
   const moduleURL = useModuleURL('vital');
-  const xOffset = webVitalLabelCoordinates?.[webVital]?.x ?? 0;
-  const yOffset = webVitalLabelCoordinates?.[webVital]?.y ?? 0;
   const webvitalInfo =
     webVital === 'cls'
-      ? Math.round((projectData?.data?.[0]?.['p75(measurements.cls)'] as number) * 100) /
-        100
+      ? Math.round(
+          projectData?.[0]?.[`p75(${SpanFields.BROWSER_WEB_VITAL_CLS_VALUE})`]! * 100
+        ) / 100
       : getFormattedDuration(
-          (projectData?.data?.[0]?.[`p75(measurements.${webVital})`] as number) / 1000
+          projectData?.[0]?.[`p75(${WEB_VITAL_TO_FIELD[webVital]})`]! / 1000
         );
 
   return (
     <Link
-      to={{
-        pathname: moduleURL,
-        query: {
-          ...location.query,
-          webVital,
-        },
-      }}
+      to={{pathname: moduleURL, query: {...location.query, webVital}}}
       onMouseEnter={() => onHover(webVital)}
       onMouseLeave={() => onUnHover()}
       disabled={!inPerformanceWidget}
     >
-      <ProgressRingText
-        isLink={inPerformanceWidget}
-        x={coordinates.x + xOffset}
-        y={coordinates.y + yOffset}
-      >
+      <ProgressRingText isLink={inPerformanceWidget} x={coordinates.x} y={coordinates.y}>
         {webVital}
       </ProgressRingText>
       {inPerformanceWidget && (
-        <ProgressRingSubText
-          x={coordinates.x + xOffset + (webVital === 'cls' ? 2 : 0)}
-          y={coordinates.y + yOffset + 15}
-        >
+        <ProgressRingSubText x={coordinates.x} y={coordinates.y + 15}>
           {webvitalInfo}
         </ProgressRingSubText>
       )}
@@ -115,27 +95,24 @@ function WebVitalLabel({
   );
 }
 
-function PerformanceScoreRingWithTooltips({
+export function PerformanceScoreRingWithTooltips({
   projectScore,
   projectData,
   ringBackgroundColors,
   ringSegmentColors,
-  width,
-  height,
   text,
-  webVitalLabelCoordinates,
-  barWidth = 16,
-  hideWebVitalLabels = false,
+  autoSize = false,
+  width = 220,
+  height = 200,
   inPerformanceWidget = false,
   size = 140,
-  x = 40,
-  y = 25,
-  labelWidthPadding = 28,
+  y: yProp,
   labelHeightPadding = 14,
   radiusPadding = 4,
 }: Props) {
+  const x = 40;
+  const y = yProp ?? (autoSize ? (height - size) / 2 : 25);
   const theme = useTheme();
-  const organization = useOrganization();
   const location = useLocation();
   const [mousePosition, setMousePosition] = useState({x: 0, y: 0});
   const elem = useRef<HTMLDivElement>(null);
@@ -156,24 +133,18 @@ function PerformanceScoreRingWithTooltips({
   if (labelHovered && inPerformanceWidget) {
     const index = ringSegmentOrder.indexOf(labelHovered);
     ringSegmentColors = ringSegmentColors.map((color, i) => {
-      return i === index ? color : theme.gray200;
+      return i === index ? color : theme.colors.gray200;
     });
     ringBackgroundColors = ringBackgroundColors.map((color, i) => {
-      return i === index ? color : `${theme.gray200}33`;
+      return i === index ? color : `${theme.colors.gray200}33`;
     });
   }
 
-  const weights = organization.features.includes(
-    'performance-vitals-handle-missing-webvitals'
-  )
-    ? getWeights(ORDER.filter(webVital => projectScore[`${webVital}Score`]))
-    : PERFORMANCE_SCORE_WEIGHTS;
+  const weights = getWeights(ORDER.filter(webVital => projectScore[`${webVital}Score`]));
 
   const commonWebVitalLabelProps = {
-    organization,
     location,
     inPerformanceWidget,
-    webVitalLabelCoordinates,
     projectData,
     onHover: (webVital: WebVitals) => setLabelHovered(webVital),
     onUnHover: () => setLabelHovered(null),
@@ -183,18 +154,21 @@ function PerformanceScoreRingWithTooltips({
     size,
     x,
     y,
-    barWidth,
+    16,
     weights,
-    labelWidthPadding,
     labelHeightPadding,
     radiusPadding
   );
 
   return (
-    <ProgressRingContainer ref={elem} {...mouseTrackingProps}>
+    <ProgressRingContainer
+      ref={elem}
+      {...mouseTrackingProps}
+      style={autoSize ? {width: '100%', height: '100%'} : undefined}
+    >
       {webVitalTooltip && (
         <PerformanceScoreRingTooltip x={mousePosition.x} y={mousePosition.y}>
-          <TooltipRow>
+          <Flex justify="between" align="center">
             <span>
               <Dot
                 color={ringBackgroundColors[ringSegmentOrder.indexOf(webVitalTooltip)]!}
@@ -204,8 +178,8 @@ function PerformanceScoreRingWithTooltips({
             <TooltipValue>
               {100 - (projectScore[`${webVitalTooltip}Score`] ?? 0)}
             </TooltipValue>
-          </TooltipRow>
-          <TooltipRow>
+          </Flex>
+          <Flex justify="between" align="center">
             <span>
               <Dot
                 color={ringSegmentColors[ringSegmentOrder.indexOf(webVitalTooltip)]!}
@@ -213,30 +187,32 @@ function PerformanceScoreRingWithTooltips({
               {webVitalTooltip.toUpperCase()} {t('Score')}
             </span>
             <TooltipValue>{projectScore[`${webVitalTooltip}Score`]}</TooltipValue>
-          </TooltipRow>
+          </Flex>
           <PerformanceScoreRingTooltipArrow />
         </PerformanceScoreRingTooltip>
       )}
-      <svg height={height} width={width}>
-        {!hideWebVitalLabels && (
-          <Fragment>
-            {Object.keys(weights).map((key, index) => {
-              const webVital = key as WebVitals;
-              // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-              if (weights[key] > 0 && coordinates[webVital] !== undefined) {
-                return (
-                  <WebVitalLabel
-                    {...commonWebVitalLabelProps}
-                    key={`webVitalLabel-${key}-${index}`}
-                    webVital={webVital}
-                    coordinates={coordinates[webVital] as Coordinates}
-                  />
-                );
-              }
-              return null;
-            })}
-          </Fragment>
-        )}
+      <svg
+        height={autoSize ? '100%' : height}
+        width={autoSize ? '100%' : width}
+        viewBox={`0 0 ${width} ${height}`}
+      >
+        <Fragment>
+          {Object.keys(weights).map((key, index) => {
+            const webVital = key as WebVitals;
+            // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+            if (weights[key] > 0 && coordinates[webVital] !== undefined) {
+              return (
+                <WebVitalLabel
+                  {...commonWebVitalLabelProps}
+                  key={`webVitalLabel-${key}-${index}`}
+                  webVital={webVital}
+                  coordinates={coordinates[webVital]}
+                />
+              );
+            }
+            return null;
+          })}
+        </Fragment>
         <PerformanceScoreRing
           values={[
             {
@@ -272,11 +248,11 @@ function PerformanceScoreRingWithTooltips({
           ]}
           text={text}
           size={size}
-          barWidth={barWidth}
+          barWidth={16}
           textCss={() => css`
             font-size: 32px;
-            font-weight: ${theme.fontWeightBold};
-            color: ${theme.textColor};
+            font-weight: ${theme.font.weight.sans.medium};
+            color: ${theme.tokens.content.primary};
           `}
           segmentColors={ringSegmentColors}
           backgroundColors={ringBackgroundColors}
@@ -294,18 +270,12 @@ function calculateLabelCoordinates(
   x: number,
   y: number,
   barWidth: number,
-  weights: {
-    [key in WebVitals]: number;
-  },
-  labelWidthPadding: number,
+  weights: Record<WebVitals, number>,
   labelHeightPadding: number,
   radiusPadding: number
 ) {
   const radius = size / 2 + barWidth + radiusPadding;
-  const center = {
-    x: x + size / 2 - labelWidthPadding / 2,
-    y: y + size / 2 + labelHeightPadding / 2,
-  };
+  const center = {x: x + size / 2, y: y + size / 2 + labelHeightPadding / 2};
   const sumMaxValues = Object.values(weights).reduce((acc, val) => acc + val, 0);
   const BASE_ANGLE = -90;
   const weightToAngle = (weight: number) => (weight / sumMaxValues) * 360;
@@ -321,14 +291,10 @@ function calculateLabelCoordinates(
     return {x: segmentX, y: segmentY};
   });
 
-  const results: {[key in WebVitals]?: {x: number; y: number}} = {};
+  const results: Partial<Record<WebVitals, {x: number; y: number}>> = {};
   Object.keys(weights).forEach((key, index) => {
     // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-    results[key] = {
-      // Padding hack for now since ttfb label is longer than the others
-      x: coordinates[index]!.x + (key === 'ttfb' ? -12 : 0),
-      y: coordinates[index]!.y,
-    };
+    results[key] = {x: coordinates[index]!.x, y: coordinates[index]!.y};
   });
   return results;
 }
@@ -336,25 +302,29 @@ function calculateLabelCoordinates(
 const ProgressRingContainer = styled('div')``;
 
 const ProgressRingText = styled('text')<{isLink?: boolean}>`
-  font-size: ${p => p.theme.fontSizeMedium};
-  fill: ${p => (p.isLink ? p.theme.blue300 : p.theme.textColor)};
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-size: ${p => p.theme.font.size.md};
+  fill: ${p =>
+    p.isLink ? p.theme.tokens.content.accent : p.theme.tokens.content.primary};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   text-transform: uppercase;
+  text-anchor: middle;
 `;
 
 const ProgressRingSubText = styled('text')`
-  font-size: ${p => p.theme.fontSizeSmall};
-  fill: ${p => p.theme.subText};
+  font-size: ${p => p.theme.font.size.sm};
+  fill: ${p => p.theme.tokens.content.secondary};
+  text-anchor: middle;
 `;
 
 // Hover element on mouse
 const PerformanceScoreRingTooltip = styled('div')<{x: number; y: number}>`
   position: absolute;
-  background: ${p => p.theme.backgroundElevated};
-  border-radius: ${p => p.theme.borderRadius};
-  border: 1px solid ${p => p.theme.gray200};
+  z-index: ${p => p.theme.zIndex.tooltip};
+  background: ${p => p.theme.tokens.background.primary};
+  border-radius: ${p => p.theme.radius.md};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
   transform: translate3d(${p => p.x - 100}px, ${p => p.y - 74}px, 0px);
-  padding: ${space(1)} ${space(2)};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space.xl};
   width: 200px;
   height: 60px;
   display: flex;
@@ -369,12 +339,13 @@ const PerformanceScoreRingTooltipArrow = styled('div')`
   pointer-events: none;
   border-left: 8px solid transparent;
   border-right: 8px solid transparent;
-  border-top: 8px solid ${p => p.theme.backgroundElevated};
+  /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+  border-top: 8px solid ${p => p.theme.tokens.background.primary};
   margin-left: -8px;
   &:before {
     border-left: 8px solid transparent;
     border-right: 8px solid transparent;
-    border-top: 8px solid ${p => p.theme.translucentBorder};
+    border-top: 8px solid ${p => p.theme.tokens.border.transparent.neutral.muted};
     content: '';
     display: block;
     position: absolute;
@@ -386,21 +357,13 @@ const PerformanceScoreRingTooltipArrow = styled('div')`
 
 const Dot = styled('span')<{color: string}>`
   display: inline-block;
-  margin-right: ${space(0.5)};
+  margin-right: ${p => p.theme.space.xs};
   border-radius: 10px;
   width: 10px;
   height: 10px;
   background-color: ${p => p.color};
 `;
 
-const TooltipRow = styled('div')`
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-`;
-
 const TooltipValue = styled('span')`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
-
-export default PerformanceScoreRingWithTooltips;

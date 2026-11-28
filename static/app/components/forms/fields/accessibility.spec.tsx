@@ -5,32 +5,30 @@ import {
   userEvent,
   within,
 } from 'sentry-test/reactTestingLibrary';
-import selectEvent from 'sentry-test/selectEvent';
+import {selectEvent} from 'sentry-test/selectEvent';
 
-import Form from 'sentry/components/forms/form';
+import {Form} from 'sentry/components/forms/form';
+import {FormModel} from 'sentry/components/forms/model';
 
-import FormModel from '../model';
+import {BooleanField} from './booleanField';
+import {CheckboxField} from './checkboxField';
+import {EmailField} from './emailField';
+import {HiddenField} from './hiddenField';
+import {NumberField} from './numberField';
+import {RadioField} from './radioField';
+import {RangeField} from './rangeField';
+import {SecretField} from './secretField';
+import {SelectField} from './selectField';
+import {SeparatorField} from './separatorField';
+import {TextareaField} from './textareaField';
+import {TextField} from './textField';
 
-import BooleanField from './booleanField';
-import CheckboxField from './checkboxField';
-import EmailField from './emailField';
-import HiddenField from './hiddenField';
-import NumberField from './numberField';
-import RadioField from './radioField';
-import RangeField from './rangeField';
-import SecretField from './secretField';
-import SelectField from './selectField';
-import SeparatorField from './separatorField';
-import TextareaField from './textareaField';
-import TextField from './textField';
-
-describe('Field accessibility', function () {
-  it('has appropriate aria attributes on all fields', async function () {
+describe('Field accessibility', () => {
+  it('has appropriate aria attributes on all fields', async () => {
     // TODO(epurkhiser): The following fields are sill missing accessibility
     // check tests:
     //
     // - ChoiceMapper
-    // - ProjectMapperField
     // - SentryProjectSelectorField
     // - TableField
     // - DatePickerField

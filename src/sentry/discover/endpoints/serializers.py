@@ -1,12 +1,11 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 import sentry_sdk
 from django.db.models import Count, Max, QuerySet
-from drf_spectacular.utils import extend_schema_serializer
 from rest_framework import serializers
 from rest_framework.serializers import ListField
 
-from sentry import features
 from sentry.constants import ALL_ACCESS_PROJECTS
 from sentry.discover.arithmetic import ArithmeticError, categorize_columns
 from sentry.discover.models import (
@@ -15,18 +14,14 @@ from sentry.discover.models import (
     TeamKeyTransaction,
 )
 from sentry.exceptions import InvalidSearchQuery
-from sentry.models.organization import Organization
 from sentry.models.team import Team
 from sentry.search.events.builder.discover import DiscoverQueryBuilder
 from sentry.search.events.types import QueryBuilderConfig
 from sentry.snuba.dataset import Dataset
-from sentry.users.models import User
+from sentry.snuba.errors import PARSER_CONFIG_OVERRIDES as ERROR_PARSER_CONFIG_OVERRIDES
 from sentry.utils.dates import parse_stats_period, validate_interval
 
 
-@extend_schema_serializer(
-    exclude_fields=["rollup", "aggregations", "groupby", "conditions", "limit", "version", "widths"]
-)
 class DiscoverSavedQuerySerializer(serializers.Serializer):
     name = serializers.CharField(
         required=True, max_length=255, help_text="The user-defined saved query name."
@@ -34,16 +29,13 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
     projects = ListField(
         child=serializers.IntegerField(),
         required=False,
-        default=[],
+        default=list,
         help_text="The saved projects filter for this query.",
     )
     queryDataset = serializers.ChoiceField(
         choices=DiscoverSavedQueryTypes.as_text_choices(),
         default=DiscoverSavedQueryTypes.get_type_name(DiscoverSavedQueryTypes.ERROR_EVENTS),
-        help_text="""The dataset you would like to query. Allowed values are:
-- error-events
-- transaction-like
-""",
+        help_text="The dataset you would like to query. Note: `discover` is a **deprecated** value. The allowed values are: `error-events`, `transaction-like`",
     )
     start = serializers.DateTimeField(
         required=False, allow_null=True, help_text="The saved start time for this saved query."
@@ -80,14 +72,45 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
 
     # This block of fields is only accepted by discover 1 which omits the version
     # attribute or has it set to 1
-    rollup = serializers.IntegerField(required=False, allow_null=True)
-    aggregations = ListField(child=ListField(), required=False, allow_null=True)
-    groupby = ListField(child=serializers.CharField(), required=False, allow_null=True)
-    conditions = ListField(child=ListField(), required=False, allow_null=True)
-    limit = serializers.IntegerField(min_value=0, max_value=1000, required=False, allow_null=True)
+    rollup = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        help_text="Time-bucket granularity in seconds for the saved query.",
+    )
+    aggregations = ListField(
+        child=ListField(),
+        required=False,
+        allow_null=True,
+        help_text="Aggregate functions to apply, each as a `[function, column, alias]` triple.",
+    )
+    groupby = ListField(
+        child=serializers.CharField(),
+        required=False,
+        allow_null=True,
+        help_text="Columns to group results by.",
+    )
+    conditions = ListField(
+        child=ListField(),
+        required=False,
+        allow_null=True,
+        help_text="Filter conditions, each as a `[column, operator, value]` triple.",
+    )
+    limit = serializers.IntegerField(
+        min_value=0,
+        max_value=1000,
+        required=False,
+        allow_null=True,
+        help_text="Maximum number of rows to return, from `0` to `1000`.",
+    )
 
     # There are multiple versions of saved queries supported.
-    version = serializers.IntegerField(min_value=1, max_value=2, required=False, allow_null=True)
+    version = serializers.IntegerField(
+        min_value=1,
+        max_value=2,
+        required=False,
+        allow_null=True,
+        help_text="Saved query schema version. `1` for the legacy shape, `2` for the current one.",
+    )
 
     # Attributes that are only accepted if version = 2
     environment = ListField(
@@ -101,7 +124,12 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
         allow_null=True,
         help_text="Filters results by using [query syntax](/product/sentry-basics/search/).",
     )
-    widths = ListField(child=serializers.CharField(), required=False, allow_null=True)
+    widths = ListField(
+        child=serializers.CharField(),
+        required=False,
+        allow_null=True,
+        help_text="Rendered column widths, in the same order as the query's fields.",
+    )
     yAxis = ListField(
         child=serializers.CharField(),
         required=False,
@@ -136,39 +164,12 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
         2: {"groupby", "rollup", "aggregations", "conditions", "limit"},
     }
 
-    def get_metrics_features(
-        self, organization: Organization | None, user: User | None
-    ) -> dict[str, bool | None]:
-        if organization is None or user is None:
-            return {}
-
-        feature_names = [
-            "organizations:mep-rollout-flag",
-            "organizations:dynamic-sampling",
-            "organizations:performance-use-metrics",
-            "organizations:dashboards-mep",
-        ]
-        batch_features = features.batch_has(
-            feature_names,
-            organization=organization,
-            actor=user,
-        )
-
-        return (
-            batch_features.get(f"organization:{organization.id}", {})
-            if batch_features is not None
-            else {
-                feature_name: features.has(feature_name, organization=organization, actor=user)
-                for feature_name in feature_names
-            }
-        )
-
-    def validate_projects(self, projects):
+    def validate_projects(self, projects: Iterable[int]) -> set[int]:
         from sentry.api.validators import validate_project_ids
 
         return validate_project_ids(projects, self.context["params"]["project_id"])
 
-    def validate_queryDataset(self, value):
+    def validate_queryDataset(self, value: str) -> int | None:
         dataset = DiscoverSavedQueryTypes.get_id_for_type_name(value)
         if dataset == DiscoverSavedQueryTypes.DISCOVER or dataset is None:
             sentry_sdk.set_context(
@@ -177,18 +178,23 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
                     "org_slug": self.context["organization"].slug,
                 },
             )
+            sentry_sdk.set_attribute("discover.org_slug", self.context["organization"].slug)
             sentry_sdk.capture_message("Created or updated saved query with discover dataset.")
-            if features.has(
-                "organizations:deprecate-discover-widget-type",
-                self.context["organization"],
-                actor=self.context["user"],
-            ):
-                raise serializers.ValidationError(
-                    "Attribute value `discover` is deprecated. Please use `error-events` or `transaction-like`"
-                )
+            raise serializers.ValidationError(
+                "Attribute value `discover` is deprecated. Please use `error-events` or `transaction-like`"
+            )
+
+        if dataset == DiscoverSavedQueryTypes.TRANSACTION_LIKE:
+            raise serializers.ValidationError(
+                f"The Transactions dataset is being deprecated. Please append the `is_transaction:true` filter in the Trace Explorer product in Sentry or use the `/organizations/{self.context['organization'].slug}/explore/saved/` endpoint with the filter to save new transaction queries."
+            )
+
         return dataset
 
-    def validate(self, data):
+    def validate(
+        self,
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
         query = {}
         query_keys = [
             "environment",
@@ -197,8 +203,6 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
             "conditions",
             "aggregations",
             "range",
-            "start",
-            "end",
             "orderby",
             "limit",
             "widths",
@@ -211,6 +215,9 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
         for key in query_keys:
             if data.get(key) is not None:
                 query[key] = data[key]
+        for key in ("start", "end"):
+            if data.get(key) is not None:
+                query[key] = data[key].isoformat()
 
         version = data.get("version", 1)
         self.validate_version_fields(version, query)
@@ -235,19 +242,14 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
                     0,
                 )
             try:
-                batch_features = self.get_metrics_features(
-                    self.context.get("organization"), self.context.get("user")
-                )
-                use_metrics = bool(
-                    (
-                        batch_features.get("organizations:mep-rollout-flag", False)
-                        and batch_features.get("organizations:dynamic-sampling", False)
-                    )
-                    or batch_features.get("organizations:performance-use-metrics", False)
-                    or batch_features.get("organizations:dashboards-mep", False)
-                )
-
                 equations, columns = categorize_columns(query["fields"])
+
+                config = QueryBuilderConfig()
+                if data.get("queryDataset") == DiscoverSavedQueryTypes.ERROR_EVENTS:
+                    config.parser_config_overrides = ERROR_PARSER_CONFIG_OVERRIDES
+                elif data.get("queryDataset") == DiscoverSavedQueryTypes.TRANSACTION_LIKE:
+                    config.has_metrics = True
+
                 builder = DiscoverQueryBuilder(
                     dataset=Dataset.Discover,
                     params=self.context["params"],
@@ -255,7 +257,7 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
                     selected_columns=columns,
                     equations=equations,
                     orderby=query.get("orderby"),
-                    config=QueryBuilderConfig(has_metrics=use_metrics),
+                    config=config,
                 )
                 builder.get_snql_query().validate()
             except (InvalidSearchQuery, ArithmeticError) as err:
@@ -269,7 +271,7 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
             "query_dataset": data["queryDataset"],
         }
 
-    def validate_version_fields(self, version, query):
+    def validate_version_fields(self, version: int, query: Mapping[str, object]) -> None:
         try:
             not_allowed = self.disallowed_fields[version]
         except KeyError:
@@ -282,16 +284,31 @@ class DiscoverSavedQuerySerializer(serializers.Serializer):
             )
 
 
+class DiscoverHomepageQuerySerializer(DiscoverSavedQuerySerializer):
+    def get_fields(self) -> dict[str, serializers.Field[Any, Any, Any, Any]]:
+        fields = super().get_fields()
+        # The homepage query has no name, so callers don't send one.
+        fields["name"] = serializers.HiddenField(default="")
+        return fields
+
+
 class TeamKeyTransactionSerializer(serializers.Serializer):
-    transaction = serializers.CharField(required=True, max_length=200)
-    team = serializers.ListField(child=serializers.IntegerField())
+    transaction = serializers.CharField(
+        required=True, max_length=200, help_text="The name of the transaction."
+    )
+    team = serializers.ListField(
+        child=serializers.IntegerField(),
+        help_text="The IDs of the teams to mark or unmark the transaction as key for.",
+    )
 
     def validate_team(self, team_ids: Sequence[int]) -> QuerySet[Team]:
         request = self.context["request"]
         organization = self.context["organization"]
         verified_teams = {team.id for team in Team.objects.get_for_user(organization, request.user)}
 
-        teams = Team.objects.filter(id__in=team_ids)
+        teams = Team.objects.filter(id__in=team_ids, organization_id=organization.id)
+        if len(teams) != len(set(team_ids)):
+            raise serializers.ValidationError("One or more teams do not exist.")
 
         for team in teams:
             if team.id in verified_teams:
@@ -304,7 +321,10 @@ class TeamKeyTransactionSerializer(serializers.Serializer):
 
         return teams
 
-    def validate(self, data):
+    def validate(
+        self,
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
         data = super().validate(data)
         if self.context.get("mode") == "create":
             team = data["team"]

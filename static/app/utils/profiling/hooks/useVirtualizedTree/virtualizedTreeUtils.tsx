@@ -1,15 +1,11 @@
 import type {Theme} from '@emotion/react';
 
-import type {
-  TreeLike,
-  UseVirtualizedTreeProps,
-} from 'sentry/utils/profiling/hooks/useVirtualizedTree/useVirtualizedTree';
-import type {VirtualizedTree} from 'sentry/utils/profiling/hooks/useVirtualizedTree/VirtualizedTree';
-import type {VirtualizedTreeNode} from 'sentry/utils/profiling/hooks/useVirtualizedTree/VirtualizedTreeNode';
-
+import type {TreeLike, UseVirtualizedTreeProps} from './useVirtualizedTree';
 import type {VirtualizedState} from './useVirtualizedTreeReducer';
+import type {VirtualizedTree} from './VirtualizedTree';
+import type {VirtualizedTreeNode} from './VirtualizedTreeNode';
 
-export function updateGhostRow({
+function updateGhostRow({
   element,
   selectedNodeIndex,
   rowHeight,
@@ -32,7 +28,9 @@ export function updateGhostRow({
   element.style.height = `${rowHeight}px`;
   element.style.position = 'absolute';
   element.style.backgroundColor =
-    interaction === 'clicked' ? theme.blue300 : theme.surface200;
+    interaction === 'clicked'
+      ? theme.tokens.background.accent.vibrant
+      : theme.tokens.background.secondary;
   element.style.pointerEvents = 'none';
   element.style.willChange = 'transform, opacity';
   element.style.transform = `translateY(${rowHeight * selectedNodeIndex - scrollTop}px)`;
@@ -55,7 +53,7 @@ export function markRowAsHovered(
   }
 ) {
   for (const row of renderedItems) {
-    if (row.ref && row.ref.dataset.hovered === 'true') {
+    if (row.ref?.dataset.hovered === 'true') {
       delete row.ref.dataset.hovered;
     }
   }
@@ -100,15 +98,18 @@ export function markRowAsClicked(
   if (clickedRowKey !== null) {
     const clickedRow = renderedItems.find(row => row.key === clickedRowKey);
     if (clickedRow) {
-      updateGhostRow({
-        element: ghostRowRef,
-        interaction: 'clicked',
-        rowHeight,
-        scrollTop,
-        selectedNodeIndex: clickedRow.key,
-        theme,
-      });
+      ghostRowRef?.style.setProperty('opacity', '0');
+      return;
     }
+
+    updateGhostRow({
+      element: ghostRowRef,
+      interaction: 'clicked',
+      rowHeight,
+      scrollTop,
+      selectedNodeIndex: clickedRowKey,
+      theme,
+    });
   }
 }
 
@@ -119,12 +120,10 @@ export function markRowAsClicked(
  *
  * Credit: Joe Lambert (https://gist.github.com/joelambert/1002116#file-requesttimeout-js)
  */
-type AnimationTimeoutId = {
-  id: number;
-};
+type AnimationTimeoutId = {id: number};
 
 export function requestAnimationTimeout(
-  callback: Function,
+  callback: () => void,
   delay: number
 ): AnimationTimeoutId {
   let start: any;
@@ -145,9 +144,7 @@ export function requestAnimationTimeout(
     }
   };
 
-  const frame: AnimationTimeoutId = {
-    id: window.requestAnimationFrame(timeout),
-  };
+  const frame: AnimationTimeoutId = {id: window.requestAnimationFrame(timeout)};
 
   return frame;
 }
@@ -156,7 +153,7 @@ export function cancelAnimationTimeout(frame: AnimationTimeoutId) {
   window.cancelAnimationFrame(frame.id);
 }
 
-export function findOptimisticStartIndex<T extends TreeLike>({
+function findOptimisticStartIndex<T extends TreeLike>({
   items,
   overscroll,
   rowHeight,
@@ -179,7 +176,19 @@ export interface VirtualizedTreeRenderedRow<T> {
   item: VirtualizedTreeNode<T>;
   key: number;
   ref: HTMLElement | null;
-  styles: React.CSSProperties;
+  styles: {position: 'absolute'; top: `${number}px`};
+}
+
+export interface VirtualizedTreeRenderedRowHandlers<T> {
+  handleExpandTreeNode: (
+    node: VirtualizedTreeNode<T>,
+    expand: boolean,
+    opts?: {expandChildren: boolean}
+  ) => void;
+  handleRowClick: (evt: React.MouseEvent<HTMLElement>) => void;
+  handleRowKeyDown: (event: React.KeyboardEvent) => void;
+  handleRowMouseEnter: (event: React.MouseEvent<HTMLElement>) => void;
+  selectedNodeIndex: number | null;
 }
 
 export function findRenderedItems<T extends TreeLike>({
@@ -236,7 +245,7 @@ export function findRenderedItems<T extends TreeLike>({
       renderedRows[visibleItemIndex] = {
         key: indexPointer,
         ref: null,
-        styles: {position: 'absolute', top: elementTop},
+        styles: {position: 'absolute', top: `${elementTop}px`},
         item: items[indexPointer]!,
       };
 

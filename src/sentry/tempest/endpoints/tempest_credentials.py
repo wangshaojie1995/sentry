@@ -6,10 +6,11 @@ from rest_framework.response import Response
 from sentry import audit_log
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases import ProjectEndpoint
 from sentry.api.paginator import OffsetPaginator
 from sentry.api.serializers.base import serialize
+from sentry.auth.principal import acting_user_id
 from sentry.models.project import Project
 from sentry.tempest.models import TempestCredentials
 from sentry.tempest.permissions import TempestCredentialsPermission
@@ -18,7 +19,7 @@ from sentry.tempest.tasks import fetch_latest_item_id
 from sentry.tempest.utils import has_tempest_access
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class TempestCredentialsEndpoint(ProjectEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
@@ -29,7 +30,7 @@ class TempestCredentialsEndpoint(ProjectEndpoint):
     permission_classes = (TempestCredentialsPermission,)
 
     def get(self, request: Request, project: Project) -> Response:
-        if not has_tempest_access(project.organization, request.user):
+        if not has_tempest_access(project.organization):
             raise NotFound
 
         tempest_credentials_qs = TempestCredentials.objects.filter(project=project)
@@ -41,13 +42,15 @@ class TempestCredentialsEndpoint(ProjectEndpoint):
         )
 
     def post(self, request: Request, project: Project) -> Response:
-        if not has_tempest_access(project.organization, request.user):
+        if not has_tempest_access(project.organization):
             raise NotFound
 
         serializer = DRFTempestCredentialsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            credentials = serializer.save(created_by_id=request.user.id, project=project)
+            credentials = serializer.save(
+                created_by_id=acting_user_id(request.user), project=project
+            )
             # Make initial call to determine the latest item ID
             fetch_latest_item_id.delay(credentials.id)
         except IntegrityError:

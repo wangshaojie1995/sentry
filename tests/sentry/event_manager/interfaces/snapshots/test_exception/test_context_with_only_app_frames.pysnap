@@ -1,5 +1,5 @@
 ---
-source: tests/sentry/event_manager/interfaces/test_exception.py
+source: tests/sentry/event_manager/interfaces/test_exception.py::test_context_with_only_app_frames
 ---
 errors: null
 get_api_context:
@@ -8,13 +8,17 @@ get_api_context:
   values:
   - mechanism: null
     module: foo.bar
+    rawModule: null
     rawStacktrace: null
+    rawType: null
+    rawValue: null
     stacktrace:
       frames:
       - absPath: foo/baz.py
         colNo: null
         context: []
         errors: null
+        fileRevision: null
         filename: foo/baz.py
         function: null
         inApp: true
@@ -23,8 +27,10 @@ get_api_context:
         lock: null
         module: null
         package: null
+        parentIndex: null
         platform: null
         rawFunction: null
+        sampleCount: null
         sourceLink: null
         symbol: null
         symbolAddr: null
@@ -38,13 +44,17 @@ get_api_context:
     value: hello world
   - mechanism: null
     module: foo.bar
+    rawModule: null
     rawStacktrace: null
+    rawType: null
+    rawValue: null
     stacktrace:
       frames:
       - absPath: foo/baz.py
         colNo: null
         context: []
         errors: null
+        fileRevision: null
         filename: foo/baz.py
         function: null
         inApp: true
@@ -53,8 +63,10 @@ get_api_context:
         lock: null
         module: null
         package: null
+        parentIndex: null
         platform: null
         rawFunction: null
+        sampleCount: null
         sourceLink: null
         symbol: null
         symbolAddr: null
@@ -72,6 +84,8 @@ to_json:
     stacktrace:
       frames:
       - abs_path: foo/baz.py
+        data:
+          client_in_app: true
         filename: foo/baz.py
         in_app: true
         lineno: 1
@@ -81,6 +95,8 @@ to_json:
     stacktrace:
       frames:
       - abs_path: foo/baz.py
+        data:
+          client_in_app: true
         filename: foo/baz.py
         in_app: true
         lineno: 1

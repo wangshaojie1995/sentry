@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, NotRequired, TypedDict, overload
 
 from dateutil.parser import parse as parse_date
 from django.conf import settings
@@ -24,6 +24,7 @@ logger = logging.getLogger("sentry.utils.sentry_apps")
 
 EXTENDED_VALID_EVENTS = VALID_EVENTS + (
     "event_alert.triggered",
+    "activity_alert.triggered",
     "external_issue.created",
     "external_issue.linked",
     "installation.created",
@@ -36,6 +37,31 @@ EXTENDED_VALID_EVENTS = VALID_EVENTS + (
     "alert_rule_action.requested",
     "alert_rule_action.error",
 )
+
+
+class SentryAppRequest(TypedDict):
+    date: str
+    response_code: int  # HTTP response code from the received response
+    webhook_url: str  # URL of the webhook destination
+    organization_id: int  # ID of the organization that triggered the webhook
+    event_type: str  # Type of event that triggered the webhook (e.g. issue.assigned, issue.unassigned, etc.)
+    error_id: NotRequired[str | None]  # ID for the error (if applicable)
+    project_id: NotRequired[int | None]  # ID for the project (if applicable)
+    request_body: NotRequired[str | None]  # Request body from the webhook (potentially truncated)
+    request_headers: NotRequired[Mapping[str, str] | None]  # Headers sent with the webhook
+    response_body: NotRequired[str | None]  # Response body from the webhook (potentially truncated)
+    request_id: NotRequired[str | None]  # Maps to requestId header on webhook
+    subject_id: NotRequired[str | None]  # ID for the resource denoted in subjectType
+    subject_type: NotRequired[str | None]  # Resource type (e.g. Group, Event, Seer Run)
+    duration_ms: NotRequired[int | None]  # Time taken to send the request
+
+
+def _decode_body(body: str | bytes) -> str:
+    # Decode before truncating so the limit applies to characters and a
+    # multi-byte sequence is never split.
+    if isinstance(body, bytes):
+        return body.decode("utf-8", errors="replace")
+    return body
 
 
 class SentryAppWebhookRequestsBuffer:
@@ -58,7 +84,7 @@ class SentryAppWebhookRequestsBuffer:
         else:
             return f"sentry-app-webhook-request:{{{sentry_app_id}}}:{event}"
 
-    def _convert_redis_request(self, redis_request: str, event: str) -> dict[str, Any]:
+    def _convert_redis_request(self, redis_request: str, event: str) -> SentryAppRequest:
         """
         Convert the request string stored in Redis to a python dict
         Add the event type to the dict so that the request can be identified correctly
@@ -100,35 +126,31 @@ class SentryAppWebhookRequestsBuffer:
         else:
             return self.client.lrange(buffer_key, 0, BUFFER_SIZE - 1)
 
-    def _get_requests(self, event: str | None = None, error: bool = False) -> list[dict[str, Any]]:
+    def _get_requests(
+        self, event: str | list[str] | None = None, error: bool = False
+    ) -> list[SentryAppRequest]:
+        if isinstance(event, str):
+            event = [event]
         # If no event is specified, return the latest requests/errors for all event types
-        if event is None:
-            pipe = self.client.pipeline()
+        event_types = event or EXTENDED_VALID_EVENTS
+        pipe = self.client.pipeline()
 
-            all_requests = []
-            for evt in EXTENDED_VALID_EVENTS:
-                self._get_all_from_buffer(self._get_redis_key(evt, error=error), pipeline=pipe)
+        all_requests: list[SentryAppRequest] = []
+        for evt in event_types:
+            self._get_all_from_buffer(self._get_redis_key(evt, error=error), pipeline=pipe)
 
-            values = pipe.execute()
+        values = pipe.execute()
 
-            for idx, evt in enumerate(EXTENDED_VALID_EVENTS):
-                event_requests = [
-                    self._convert_redis_request(request, evt) for request in values[idx]
-                ]
-                all_requests.extend(event_requests)
+        for idx, evt in enumerate(event_types):
+            event_requests = [self._convert_redis_request(request, evt) for request in values[idx]]
+            all_requests.extend(event_requests)
 
-            all_requests.sort(key=lambda x: parse_date(x["date"]), reverse=True)
-            return all_requests[0:BUFFER_SIZE]
-
-        else:
-            return [
-                self._convert_redis_request(request, event)
-                for request in self._get_all_from_buffer(self._get_redis_key(event, error=error))
-            ]
+        all_requests.sort(key=lambda x: parse_date(x["date"]), reverse=True)
+        return all_requests[0:BUFFER_SIZE]
 
     def get_requests(
-        self, event: str | None = None, errors_only: bool = False
-    ) -> list[dict[str, Any]]:
+        self, event: str | list[str] | None = None, errors_only: bool = False
+    ) -> list[SentryAppRequest]:
         return self._get_requests(event=event, error=errors_only)
 
     def add_request(
@@ -141,8 +163,12 @@ class SentryAppWebhookRequestsBuffer:
         project_id: int | None = None,
         response: Response | None = None,
         headers: Mapping[str, str] | None = None,
+        request_id: str | None = None,
+        subject_id: str | None = None,
+        subject_type: str | None = None,
+        duration_ms: int | None = None,
     ) -> None:
-        from sentry.utils.sentry_apps.webhooks import TIMEOUT_STATUS_CODE
+        from sentry.utils.sentry_apps.webhooks import NO_RESPONSE_STATUS_CODES
 
         if event not in EXTENDED_VALID_EVENTS:
             logger.warning("Event %s is not a valid event that can be stored.", event)
@@ -156,25 +182,26 @@ class SentryAppWebhookRequestsBuffer:
             "response_code": response_code,
             "webhook_url": url,
         }
+
+        if request_id is not None:
+            request_data["request_id"] = request_id
+        if subject_id is not None and subject_type is not None:
+            request_data["subject_id"] = subject_id
+            request_data["subject_type"] = subject_type
+        if duration_ms is not None:
+            request_data["duration_ms"] = duration_ms
         MAX_SIZE = 1024
-        if response_code >= 400 or response_code == TIMEOUT_STATUS_CODE:
+        if response_code >= 400 or response_code in NO_RESPONSE_STATUS_CODES:
             if headers:
                 request_data["request_headers"] = headers
 
             if response is not None:
                 if response.content is not None:
-                    try:
-                        json.loads(response.content)
-                        # if the type is jsonifiable, treat it as such
-                        prettified_response_body = json.dumps(response.content)
-                        request_data["response_body"] = prettified_response_body[:MAX_SIZE]
-                    except (json.JSONDecodeError, TypeError):
-                        request_data["response_body"] = response.content[:MAX_SIZE]
+                    request_data["response_body"] = _decode_body(response.content)[:MAX_SIZE]
                 if response.request is not None:
                     request_body = response.request.body
                     if request_body is not None:
-                        prettified_request_body = json.dumps(request_body)
-                        request_data["request_body"] = prettified_request_body[:MAX_SIZE]
+                        request_data["request_body"] = _decode_body(request_body)[:MAX_SIZE]
 
         # Don't store the org id for internal apps because it will always be the org that owns the app anyway
         if not self.sentry_app.is_internal:
@@ -190,7 +217,7 @@ class SentryAppWebhookRequestsBuffer:
         self._add_to_buffer_pipeline(request_key, request_data, pipe)
 
         # If it's an error add it to the error buffer
-        if 400 <= response_code <= 599 or response_code == TIMEOUT_STATUS_CODE:
+        if 400 <= response_code <= 599 or response_code in NO_RESPONSE_STATUS_CODES:
             error_key = self._get_redis_key(event, error=True)
             self._add_to_buffer_pipeline(error_key, request_data, pipe)
 

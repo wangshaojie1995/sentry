@@ -1,102 +1,57 @@
-import {useState} from 'react';
-
-import type {Client} from 'sentry/api';
 import type {PageFilters} from 'sentry/types/core';
-import type {
-  Confidence,
-  EventsStats,
-  GroupedMultiSeriesEventsStats,
-  MultiSeriesEventsStats,
-  Organization,
-} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
-import {dedupeArray} from 'sentry/utils/dedupeArray';
 import type {EventsTableData, TableData} from 'sentry/utils/discover/discoverQuery';
-import getDynamicText from 'sentry/utils/getDynamicText';
-import {determineSeriesConfidence} from 'sentry/views/alerts/rules/metric/utils/determineSeriesConfidence';
+import {getDynamicText} from 'sentry/utils/getDynamicText';
+import type {EventsTimeSeriesResponse} from 'sentry/utils/timeSeries/useFetchEventsTimeSeries';
 import {SpansConfig} from 'sentry/views/dashboards/datasetConfig/spans';
-import {combineConfidenceForSeries} from 'sentry/views/explore/utils';
-import {transformToSeriesMap} from 'sentry/views/insights/common/queries/useSortedTimeSeries';
-
-import type {DashboardFilters, Widget} from '../types';
-import {isEventsStats} from '../utils/isEventsStats';
+import type {DashboardFilters, Widget} from 'sentry/views/dashboards/types';
+import {SAMPLING_MODE} from 'sentry/views/explore/hooks/useProgressiveQuery';
 
 import type {
-  GenericWidgetQueriesChildrenProps,
+  GenericWidgetQueriesResult,
   OnDataFetchedProps,
 } from './genericWidgetQueries';
-import GenericWidgetQueries from './genericWidgetQueries';
+import {useGenericWidgetQueries} from './genericWidgetQueries';
 
-type SeriesResult = EventsStats | MultiSeriesEventsStats | GroupedMultiSeriesEventsStats;
+type SeriesResult = EventsTimeSeriesResponse;
 type TableResult = TableData | EventsTableData;
 
-type Props = {
-  api: Client;
-  children: (props: GenericWidgetQueriesChildrenProps) => JSX.Element;
-  organization: Organization;
-  selection: PageFilters;
+type SpansWidgetQueriesProps = {
+  children: (props: GenericWidgetQueriesResult) => React.JSX.Element;
   widget: Widget;
   cursor?: string;
   dashboardFilters?: DashboardFilters;
   limit?: number;
+  onBestEffortDataFetched?: () => void;
+  onDataFetchStart?: () => void;
   onDataFetched?: (results: OnDataFetchedProps) => void;
+  // Optional selection override for widget viewer modal zoom functionality
+  selection?: PageFilters;
+  widgetInterval?: string;
 };
 
-function SpansWidgetQueries({
+export function SpansWidgetQueries({
   children,
-  api,
-  organization,
-  selection,
   widget,
   cursor,
   limit,
   dashboardFilters,
   onDataFetched,
-}: Props) {
-  const config = SpansConfig;
-
-  const [confidence, setConfidence] = useState<Confidence | null>(null);
-
-  const afterFetchSeriesData = (result: SeriesResult) => {
-    let seriesConfidence;
-    if (isEventsStats(result)) {
-      seriesConfidence = determineSeriesConfidence(result);
-    } else {
-      const dedupedYAxes = dedupeArray(widget.queries[0]?.aggregates ?? []);
-      const seriesMap = transformToSeriesMap(result, dedupedYAxes);
-      const series = dedupedYAxes.flatMap(yAxis => seriesMap[yAxis]).filter(defined);
-      seriesConfidence = combineConfidenceForSeries(series);
-    }
-    setConfidence(seriesConfidence);
-    onDataFetched?.({
-      confidence: seriesConfidence,
-    });
-  };
-
-  return getDynamicText({
-    value: (
-      <GenericWidgetQueries<SeriesResult, TableResult>
-        config={config}
-        api={api}
-        organization={organization}
-        selection={selection}
-        widget={widget}
-        cursor={cursor}
-        limit={limit}
-        dashboardFilters={dashboardFilters}
-        onDataFetched={onDataFetched}
-        afterFetchSeriesData={afterFetchSeriesData}
-      >
-        {props =>
-          children({
-            ...props,
-            confidence,
-          })
-        }
-      </GenericWidgetQueries>
-    ),
-    fixed: <div />,
+  onDataFetchStart,
+  selection,
+  widgetInterval,
+}: SpansWidgetQueriesProps) {
+  const props = useGenericWidgetQueries<SeriesResult, TableResult>({
+    config: SpansConfig,
+    widget,
+    cursor,
+    limit,
+    dashboardFilters,
+    onDataFetched,
+    onDataFetchStart,
+    samplingMode: SAMPLING_MODE.NORMAL,
+    selection,
+    widgetInterval,
   });
-}
 
-export default SpansWidgetQueries;
+  return getDynamicText({value: children(props), fixed: <div />});
+}

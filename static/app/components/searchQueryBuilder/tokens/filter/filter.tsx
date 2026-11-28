@@ -1,36 +1,44 @@
-import {Fragment, useLayoutEffect, useRef, useState} from 'react';
+import {useLayoutEffect, useRef, useState} from 'react';
 import styled from '@emotion/styled';
 import {useFocusWithin} from '@react-aria/interactions';
 import {mergeProps} from '@react-aria/utils';
 import type {ListState} from '@react-stately/list';
 import type {Node} from '@react-types/shared';
+import {IconClose} from '@sentry/icons/close';
 
-import {DateTime} from 'sentry/components/dateTime';
-import InteractionStateLayer from 'sentry/components/interactionStateLayer';
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import {useQueryBuilderGridItem} from 'sentry/components/searchQueryBuilder/hooks/useQueryBuilderGridItem';
-import {AggregateKey} from 'sentry/components/searchQueryBuilder/tokens/filter/aggregateKey';
-import {FilterKey} from 'sentry/components/searchQueryBuilder/tokens/filter/filterKey';
-import {FilterOperator} from 'sentry/components/searchQueryBuilder/tokens/filter/filterOperator';
-import {UnstyledButton} from 'sentry/components/searchQueryBuilder/tokens/filter/unstyledButton';
-import {useFilterButtonProps} from 'sentry/components/searchQueryBuilder/tokens/filter/useFilterButtonProps';
+import {InteractionStateLayer} from 'sentry/components/interactionStateLayer';
 import {
-  formatFilterValue,
-  isAggregateFilterToken,
-} from 'sentry/components/searchQueryBuilder/tokens/filter/utils';
-import {SearchQueryBuilderValueCombobox} from 'sentry/components/searchQueryBuilder/tokens/filter/valueCombobox';
-import {InvalidTokenTooltip} from 'sentry/components/searchQueryBuilder/tokens/invalidTokenTooltip';
+  useSearchQueryBuilderConfig,
+  useSearchQueryBuilderLayout,
+  useSearchQueryBuilderState,
+} from 'sentry/components/searchQueryBuilder/context';
+import {useQueryBuilderGridItem} from 'sentry/components/searchQueryBuilder/hooks/useQueryBuilderGridItem';
+import {
+  BaseGridCell,
+  FilterWrapper,
+} from 'sentry/components/searchQueryBuilder/tokens/components';
+import {GridInvalidTokenTooltip} from 'sentry/components/searchQueryBuilder/tokens/invalidTokenTooltip';
+import {isInvalidFilterKey} from 'sentry/components/searchQueryBuilder/utils';
 import {
   FilterType,
-  type ParseResultToken,
+  InvalidReason,
   Token,
+  type ParseResultToken,
   type TokenResult,
 } from 'sentry/components/searchSyntax/parser';
 import {getKeyName} from 'sentry/components/searchSyntax/utils';
-import {IconClose} from 'sentry/icons';
+import {isQueryBuilderPanelChrome} from 'sentry/components/tokenizedInput/token/comboBoxLayout';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
+
+import {AggregateKey} from './aggregateKey';
+import {FilterKey} from './filterKey';
+import {FilterOperator} from './filterOperator';
+import {FilterValueText} from './filterValueText';
+import {UnstyledButton} from './unstyledButton';
+import {useFilterButtonProps} from './useFilterButtonProps';
+import {isAggregateFilterToken} from './utils';
+import {SearchQueryBuilderValueCombobox} from './valueCombobox';
 
 interface SearchQueryTokenProps {
   item: Node<ParseResultToken>;
@@ -39,103 +47,70 @@ interface SearchQueryTokenProps {
 }
 
 interface FilterValueProps extends SearchQueryTokenProps {
-  filterRef: React.RefObject<HTMLDivElement>;
+  filterRef: React.RefObject<HTMLDivElement | null>;
   onActiveChange: (active: boolean) => void;
-}
-
-export function FilterValueText({token}: {token: TokenResult<Token.FILTER>}) {
-  const {size} = useSearchQueryBuilder();
-
-  switch (token.value.type) {
-    case Token.VALUE_TEXT_LIST:
-    case Token.VALUE_NUMBER_LIST: {
-      const items = token.value.items;
-
-      if (items.length === 1 && items[0]!.value) {
-        return (
-          <FilterValueSingleTruncatedValue>
-            {formatFilterValue(items[0]!.value)}
-          </FilterValueSingleTruncatedValue>
-        );
-      }
-
-      const maxItems = size === 'small' ? 1 : 3;
-
-      return (
-        <FilterValueList>
-          {items.slice(0, maxItems).map((item, index) => (
-            <Fragment key={index}>
-              <FilterMultiValueTruncated>
-                {/* @ts-expect-error TS(2345): Argument of type '{ type: Token.VALUE_NUMBER; valu... Remove this comment to see the full error message */}
-                {formatFilterValue(item.value)}
-              </FilterMultiValueTruncated>
-              {index !== items.length - 1 && index < maxItems - 1 ? (
-                <FilterValueOr> or </FilterValueOr>
-              ) : null}
-            </Fragment>
-          ))}
-          {items.length > maxItems && <span>+{items.length - maxItems}</span>}
-        </FilterValueList>
-      );
-    }
-    case Token.VALUE_ISO_8601_DATE: {
-      const isUtc = token.value.tz?.toLowerCase() === 'z' || !token.value.tz;
-
-      return (
-        <DateTime date={token.value.value} dateOnly={!token.value.time} utc={isUtc} />
-      );
-    }
-    default:
-      return (
-        <FilterValueSingleTruncatedValue>
-          {formatFilterValue(token.value)}
-        </FilterValueSingleTruncatedValue>
-      );
-  }
 }
 
 function FilterValue({token, state, item, filterRef, onActiveChange}: FilterValueProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const {dispatch, focusOverride, disabled} = useSearchQueryBuilder();
+  const {dispatch, focusOverride} = useSearchQueryBuilderState();
+  const {disabled} = useSearchQueryBuilderConfig();
+  const {menuPresentation, panelRef, portalTarget} = useSearchQueryBuilderLayout();
 
-  const [isEditing, setIsEditing] = useState(false);
+  const [editSource, setEditSource] = useState<'click' | 'focusOverride' | false>(false);
 
   useLayoutEffect(() => {
     if (
-      !isEditing &&
+      !editSource &&
       focusOverride?.itemKey === item.key &&
       focusOverride.part === 'value'
     ) {
-      setIsEditing(true);
+      // oxlint-disable-next-line react/set-state-in-effect
+      setEditSource('focusOverride');
       onActiveChange(true);
       dispatch({type: 'RESET_FOCUS_OVERRIDE'});
     }
-  }, [dispatch, focusOverride, isEditing, item.key, onActiveChange]);
+  }, [dispatch, editSource, focusOverride, item.key, onActiveChange]);
 
   const {focusWithinProps} = useFocusWithin({
-    onBlurWithin: () => {
-      setIsEditing(false);
+    onBlurWithin: event => {
+      if (
+        menuPresentation === 'panel' &&
+        event.relatedTarget instanceof Node &&
+        isQueryBuilderPanelChrome(event.relatedTarget, panelRef.current, portalTarget)
+      ) {
+        return;
+      }
+      setEditSource(false);
     },
   });
 
   const filterButtonProps = useFilterButtonProps({state, item});
+  const {showAllFilterValues} = useSearchQueryBuilderLayout();
 
-  if (isEditing) {
+  if (editSource) {
     return (
       <ValueEditing ref={ref} {...mergeProps(focusWithinProps, filterButtonProps)}>
         <SearchQueryBuilderValueCombobox
           token={token}
           wrapperRef={ref}
+          editingCommittedValue={editSource === 'click'}
           onDelete={() => {
             filterRef.current?.focus();
             state.selectionManager.setFocusedKey(item.key);
-            setIsEditing(false);
+            setEditSource(false);
             onActiveChange(false);
           }}
           onCommit={() => {
-            setIsEditing(false);
+            setEditSource(false);
             onActiveChange(false);
-            if (state.collection.getKeyAfter(item.key)) {
+            dispatch({type: 'COMMIT_QUERY'});
+            // Committing on blur must not move focus back into a dismissed panel.
+            if (
+              state.collection.getKeyAfter(item.key) &&
+              (menuPresentation !== 'panel' ||
+                panelRef.current?.contains(document.activeElement))
+            ) {
               state.selectionManager.setFocusedKey(
                 state.collection.getKeyAfter(item.key)
               );
@@ -150,10 +125,11 @@ function FilterValue({token, state, item, filterRef, onActiveChange}: FilterValu
     <ValueButton
       aria-label={t('Edit value for filter: %s', getKeyName(token.key))}
       onClick={() => {
-        setIsEditing(true);
+        setEditSource('click');
         onActiveChange(true);
       }}
       disabled={disabled}
+      showAllValues={showAllFilterValues}
       {...filterButtonProps}
     >
       <InteractionStateLayer />
@@ -163,13 +139,16 @@ function FilterValue({token, state, item, filterRef, onActiveChange}: FilterValu
 }
 
 function FilterDelete({token, state, item}: SearchQueryTokenProps) {
-  const {dispatch, disabled} = useSearchQueryBuilder();
+  const {dispatch} = useSearchQueryBuilderState();
+  const {disabled} = useSearchQueryBuilderConfig();
   const filterButtonProps = useFilterButtonProps({state, item});
 
   return (
     <DeleteButton
       aria-label={t('Remove filter: %s', getKeyName(token.key))}
-      onClick={() => dispatch({type: 'DELETE_TOKEN', token})}
+      onClick={() => {
+        dispatch({type: 'DELETE_TOKEN', token});
+      }}
       disabled={disabled}
       {...filterButtonProps}
     >
@@ -185,7 +164,10 @@ export function SearchQueryBuilderFilter({item, state, token}: SearchQueryTokenP
 
   const isFocused = item.key === state.selectionManager.focusedKey;
 
-  const {dispatch} = useSearchQueryBuilder();
+  const {dispatch} = useSearchQueryBuilderState();
+  const {invalidFilterKeys, invalidFilterKeyMessage, filterKeyAliases} =
+    useSearchQueryBuilderConfig();
+  const {showAllFilterValues} = useSearchQueryBuilderLayout();
   const {rowProps, gridCellProps} = useQueryBuilderGridItem(item, state, ref);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -202,19 +184,28 @@ export function SearchQueryBuilderFilter({item, state, token}: SearchQueryTokenP
     }
   };
 
+  // oxlint-disable-next-line react/refs
   const modifiedRowProps = mergeProps(rowProps, {
     tabIndex: isFocused ? 0 : -1,
     onKeyDown,
   });
 
-  const tokenHasError = 'invalid' in token && defined(token.invalid);
+  const hasTokenInvalid =
+    'invalid' in token &&
+    defined(token.invalid) &&
+    !(filterMenuOpen && token.invalid.type === InvalidReason.FILTER_MUST_HAVE_VALUE);
   const tokenHasWarning = 'warning' in token && defined(token.warning);
+  const filterKeyName = getKeyName(token.key, {aggregateWithArgs: true});
+  const keyIsInvalid = isInvalidFilterKey(token.key, invalidFilterKeys, filterKeyAliases);
+  const tokenHasError = hasTokenInvalid || keyIsInvalid;
 
   return (
     <FilterWrapper
       aria-label={token.text}
       aria-invalid={tokenHasError}
-      state={tokenHasWarning ? 'warning' : tokenHasError ? 'invalid' : 'valid'}
+      state={tokenHasError ? 'invalid' : tokenHasWarning ? 'warning' : 'valid'}
+      height={showAllFilterValues ? 'auto' : '24px'}
+      minHeight={showAllFilterValues ? '24px' : undefined}
       ref={ref}
       {...modifiedRowProps}
     >
@@ -222,8 +213,17 @@ export function SearchQueryBuilderFilter({item, state, token}: SearchQueryTokenP
         token={token}
         state={state}
         item={item}
+        columnCount={4}
+        height={showAllFilterValues ? 'auto' : undefined}
+        minHeight={showAllFilterValues ? '22px' : undefined}
         containerDisplayMode="grid"
         forceVisible={filterMenuOpen ? false : undefined}
+        warning={
+          keyIsInvalid && !hasTokenInvalid
+            ? (invalidFilterKeyMessage ??
+              t('Invalid key. "%s" is not a supported search key.', filterKeyName))
+            : undefined
+        }
       >
         {token.filter === FilterType.IS || token.filter === FilterType.HAS ? null : (
           <BaseGridCell {...gridCellProps}>
@@ -270,116 +270,48 @@ export function SearchQueryBuilderFilter({item, state, token}: SearchQueryTokenP
   );
 }
 
-const FilterWrapper = styled('div')<{state: 'invalid' | 'warning' | 'valid'}>`
-  position: relative;
-  border: 1px solid ${p => p.theme.innerBorder};
-  border-radius: ${p => p.theme.borderRadius};
-  height: 24px;
-  /* Ensures that filters do not grow outside of the container */
-  min-width: 0;
-
-  :focus {
-    background-color: ${p => p.theme.gray100};
-    outline: none;
-  }
-
-  ${p =>
-    p.state === 'invalid'
-      ? `
-      border-color: ${p.theme.red200};
-      background-color: ${p.theme.red100};
-    `
-      : p.state === 'warning'
-        ? `
-      border-color: ${p.theme.gray300};
-      background-color: ${p.theme.gray100};
-    `
-        : ''}
-
-  &[aria-selected='true'] {
-    background-color: ${p => p.theme.gray100};
-  }
-`;
-
-const GridInvalidTokenTooltip = styled(InvalidTokenTooltip)`
-  display: grid;
-  grid-template-columns: auto auto auto auto;
-  align-items: stretch;
-  height: 22px;
-`;
-
-const BaseGridCell = styled('div')`
-  display: flex;
-  align-items: stretch;
-  position: relative;
-`;
-
 const FilterValueGridCell = styled(BaseGridCell)`
   /* When we run out of space, shrink the value */
   min-width: 0;
 `;
 
-const ValueButton = styled(UnstyledButton)`
-  padding: 0 ${space(0.25)};
-  color: ${p => p.theme.purple400};
+const ValueButton = styled(UnstyledButton)<{showAllValues: boolean}>`
+  padding: 0 ${p => p.theme.space['2xs']};
+  color: ${p => p.theme.tokens.content.accent};
   border-left: 1px solid transparent;
   border-right: 1px solid transparent;
   width: 100%;
-  max-width: 400px;
+  max-width: ${p => (p.showAllValues ? 'none' : '400px')};
 
   :focus {
-    background-color: ${p => p.theme.purple100};
-    border-left: 1px solid ${p => p.theme.innerBorder};
-    border-right: 1px solid ${p => p.theme.innerBorder};
+    background-color: ${p => p.theme.tokens.background.transparent.accent.muted};
+    border-left: 1px solid ${p => p.theme.tokens.border.secondary};
+    border-right: 1px solid ${p => p.theme.tokens.border.secondary};
   }
 `;
 
 const ValueEditing = styled('div')`
-  padding: 0 ${space(0.25)};
-  color: ${p => p.theme.purple400};
+  padding: 0 ${p => p.theme.space['2xs']};
+  color: ${p => p.theme.tokens.content.accent};
   border-left: 1px solid transparent;
   border-right: 1px solid transparent;
   max-width: 100%;
 
   :focus-within {
-    background-color: ${p => p.theme.purple100};
-    border-left: 1px solid ${p => p.theme.innerBorder};
-    border-right: 1px solid ${p => p.theme.innerBorder};
+    background-color: ${p => p.theme.tokens.background.transparent.accent.muted};
+    border-left: 1px solid ${p => p.theme.tokens.border.secondary};
+    border-right: 1px solid ${p => p.theme.tokens.border.secondary};
   }
 `;
 
 const DeleteButton = styled(UnstyledButton)`
-  padding: 0 ${space(0.75)} 0 ${space(0.5)};
+  padding: 0 ${p => p.theme.space.sm} 0 ${p => p.theme.space.xs};
   border-radius: 0 3px 3px 0;
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
   border-left: 1px solid transparent;
 
   :focus {
-    background-color: ${p => p.theme.translucentGray100};
-    border-left: 1px solid ${p => p.theme.innerBorder};
+    background-color: ${p => p.theme.colors.gray100};
+    border-left: 1px solid ${p => p.theme.tokens.border.secondary};
   }
-`;
-
-const FilterValueList = styled('div')`
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: ${space(0.5)};
-  max-width: 400px;
-`;
-
-const FilterValueOr = styled('span')`
-  color: ${p => p.theme.subText};
-`;
-
-const FilterMultiValueTruncated = styled('div')`
-  ${p => p.theme.overflowEllipsis};
-  max-width: 110px;
-  width: min-content;
-`;
-
-const FilterValueSingleTruncatedValue = styled('div')`
-  ${p => p.theme.overflowEllipsis};
-  max-width: 100%;
-  width: min-content;
 `;

@@ -1,32 +1,36 @@
 import styled from '@emotion/styled';
+import {IconCopyId} from '@sentry/icons/copyId';
+import {IconDelete} from '@sentry/icons/delete';
+import {IconEdit} from '@sentry/icons/edit';
 
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import ConfirmDelete from 'sentry/components/confirmDelete';
-import {DateTime} from 'sentry/components/dateTime';
-import QuestionTooltip from 'sentry/components/questionTooltip';
-import {IconCopy, IconDelete, IconEdit} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {InfoTip} from '@sentry/scraps/info';
+import {Flex, Grid, Stack} from '@sentry/scraps/layout';
+
+import {ConfirmDelete} from 'sentry/components/confirmDelete';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Relay} from 'sentry/types/relay';
-import useCopyToClipboard from 'sentry/utils/useCopyToClipboard';
+import {useCopyToClipboard} from 'sentry/utils/useCopyToClipboard';
 
 type Props = Relay & {
   disabled: boolean;
   onDelete: (publicKey: Relay['publicKey']) => () => void;
   onEdit: (publicKey: Relay['publicKey']) => () => void;
+  extraAction?: React.ReactNode;
 };
 
-function CardHeader({
+export function CardHeader({
   publicKey,
   name,
   description,
   created,
   disabled,
+  extraAction,
   onEdit,
   onDelete,
 }: Props) {
-  const {onClick} = useCopyToClipboard({text: publicKey});
+  const {copy} = useCopyToClipboard();
 
   const deleteButton = (
     <Button
@@ -34,20 +38,28 @@ function CardHeader({
       icon={<IconDelete />}
       aria-label={t('Delete Key')}
       disabled={disabled}
-      title={disabled ? t('You do not have permission to delete keys') : undefined}
+      tooltipProps={{
+        title: disabled ? t('You do not have permission to delete keys') : undefined,
+      }}
     />
   );
   return (
-    <Header>
-      <KeyName>
-        {name}
-        {description && <QuestionTooltip position="top" size="sm" title={description} />}
-      </KeyName>
-      <DateCreated>
-        {tct('Created on [date]', {date: <DateTime date={created} />})}
-      </DateCreated>
-      <StyledButtonBar gap={1}>
-        <Button size="sm" icon={<IconCopy />} onClick={onClick}>
+    <Grid columns={{zero: '1fr', md: '1fr max-content'}} align="center" gap="md">
+      <Stack gap="2xs">
+        <Flex align="center" gap="md">
+          {name}
+          {description && <InfoTip position="top" size="sm" title={description} />}
+        </Flex>
+        <DateCreated>
+          {created && tct('Created on [date]', {date: <DateTime date={created} />})}
+        </DateCreated>
+      </Stack>
+      <Flex align="center" gap="md" wrap="wrap" justify={{zero: 'start', md: 'end'}}>
+        <Button
+          size="sm"
+          icon={<IconCopyId />}
+          onClick={() => copy(publicKey, {successMessage: t('Copied key to clipboard')})}
+        >
           {t('Copy Key')}
         </Button>
         <Button
@@ -56,7 +68,9 @@ function CardHeader({
           icon={<IconEdit />}
           aria-label={t('Edit Key')}
           disabled={disabled}
-          title={disabled ? t('You do not have permission to edit keys') : undefined}
+          tooltipProps={{
+            title: disabled ? t('You do not have permission to edit keys') : undefined,
+          }}
         />
         {disabled ? (
           deleteButton
@@ -71,40 +85,13 @@ function CardHeader({
             {deleteButton}
           </ConfirmDelete>
         )}
-      </StyledButtonBar>
-    </Header>
+        {extraAction}
+      </Flex>
+    </Grid>
   );
 }
 
-export default CardHeader;
-
-const KeyName = styled('div')`
-  grid-row: 1/2;
-  grid-template-columns: repeat(2, max-content);
-  display: flex;
-  gap: ${space(1)};
-  align-items: center;
-`;
-
 const DateCreated = styled('div')`
-  grid-row: 2/3;
-  color: ${p => p.theme.gray300};
-  font-size: ${p => p.theme.fontSizeMedium};
-`;
-
-const StyledButtonBar = styled(ButtonBar)`
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    grid-row: 1/3;
-  }
-`;
-
-const Header = styled('div')`
-  display: grid;
-  grid-row-gap: ${space(0.25)};
-  margin-bottom: ${space(1)};
-
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    grid-template-columns: 1fr max-content;
-    grid-template-rows: repeat(2, max-content);
-  }
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.md};
 `;

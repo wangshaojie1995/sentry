@@ -1,16 +1,18 @@
 import {Fragment} from 'react';
-import {css} from '@emotion/react';
-import styled from '@emotion/styled';
+import {css, type Theme} from '@emotion/react';
+import {useQuery} from '@tanstack/react-query';
 import partition from 'lodash/partition';
 import sortBy from 'lodash/sortBy';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import LoadingError from 'sentry/components/loadingError';
+import {LinkButton} from '@sentry/scraps/button';
+import {Container, Grid} from '@sentry/scraps/layout';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {Heading, Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {getFileName} from 'sentry/components/events/interfaces/debugMeta/utils';
+import {LoadingError} from 'sentry/components/loadingError';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {DebugFile} from 'sentry/types/debugFiles';
 import {DebugFileFeature} from 'sentry/types/debugFiles';
 import type {ImageCandidate, ImageWithCombinedStatus} from 'sentry/types/debugImage';
@@ -18,18 +20,16 @@ import {CandidateDownloadStatus} from 'sentry/types/debugImage';
 import type {Event} from 'sentry/types/event';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
 import {displayReprocessEventAction} from 'sentry/utils/displayReprocessEventAction';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import theme from 'sentry/utils/theme';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useApi} from 'sentry/utils/useApi';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {getPrettyFileType} from 'sentry/views/settings/projectDebugFiles/utils';
 
-import {getFileName} from '../utils';
-
-import Candidates from './candidates';
-import GeneralInfo from './generalInfo';
-import ReprocessAlert from './reprocessAlert';
+import {Candidates} from './candidates';
+import {GeneralInfo} from './generalInfo';
+import {ReprocessAlert} from './reprocessAlert';
 import {INTERNAL_SOURCE, INTERNAL_SOURCE_LOCATION} from './utils';
 
 type ImageCandidates = ImageCandidate[];
@@ -219,11 +219,14 @@ export function DebugImageDetails({
     isPending,
     isError,
     refetch,
-  } = useApiQuery<DebugFile[]>(
-    [
-      `/projects/${organization.slug}/${projSlug}/files/dsyms/?debug_id=${image?.debug_id}`,
+  } = useQuery({
+    ...apiOptions.as<DebugFile[]>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/files/dsyms/',
       {
+        path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: projSlug},
         query: {
+          debug_id: image?.debug_id,
+          code_id: image?.code_id,
           // FIXME(swatinem): Ideally we should not filter here at all,
           // though Symbolicator does not currently report `bcsymbolmap` and `il2cpp`
           // candidates, and we would thus show bogus "unapplied" entries for those,
@@ -240,17 +243,14 @@ export function DebugImageDetails({
             'portablepdb',
           ],
         },
-      },
-    ],
-    {
-      enabled: hasUploadedDebugFiles,
-      staleTime: 0,
-    }
-  );
+        staleTime: 0,
+      }
+    ),
+    enabled: hasUploadedDebugFiles,
+  });
 
   const {code_file, status} = image ?? {};
   const candidates = getCandidates({debugFiles, image, isLoading: isPending});
-  const baseUrl = api.baseUrl;
   const fileName = getFileName(code_file);
   const haveCandidatesUnappliedDebugFile = candidates.some(
     candidate => candidate.download.status === CandidateDownloadStatus.UNAPPLIED
@@ -269,12 +269,14 @@ export function DebugImageDetails({
   const handleDelete = async (debugId: string) => {
     try {
       await api.requestPromise(
-        `/projects/${organization.slug}/${projSlug}/files/dsyms/?id=${debugId}`,
-        {method: 'DELETE'}
+        getApiUrl('/projects/$organizationIdOrSlug/$projectIdOrSlug/files/dsyms/', {
+          path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: projSlug},
+        }),
+        {method: 'DELETE', query: {id: debugId}}
       );
       refetch();
     } catch {
-      addErrorMessage(t('An error occurred while deleting the debug file.'));
+      toast.error(t('An error occurred while deleting the debug file.'));
     }
   };
 
@@ -286,38 +288,47 @@ export function DebugImageDetails({
   return (
     <Fragment>
       <Header closeButton>
-        <Title>
-          {t('Image')}
-          <FileName>{fileName ?? t('Unknown')}</FileName>
-        </Title>
+        <Container width="calc(100% - 40px)">
+          <Heading as="h2" size="xl" variant="inherit" wordBreak="break-all">
+            <Grid as="span" align="center" columns="max-content 1fr" gap="md">
+              {t('Image')}
+              <Text monospace size="xl">
+                {fileName ?? t('Unknown')}
+              </Text>
+            </Grid>
+          </Heading>
+        </Container>
       </Header>
       <Body>
-        <Content>
-          <GeneralInfo image={image} />
-          {hasReprocessWarning && (
-            <ReprocessAlert
-              api={api}
-              orgSlug={organization.slug}
-              projSlug={projSlug}
-              eventId={event.id}
-              onReprocessEvent={onReprocessEvent}
-            />
+        <Text size="md">
+          {textProps => (
+            <Grid {...textProps} gap="2xl">
+              <GeneralInfo image={image} />
+              {hasReprocessWarning && (
+                <ReprocessAlert
+                  api={api}
+                  orgSlug={organization.slug}
+                  projSlug={projSlug}
+                  eventId={event.id}
+                  onReprocessEvent={onReprocessEvent}
+                />
+              )}
+              <Candidates
+                imageStatus={status}
+                candidates={candidates}
+                organization={organization}
+                projSlug={projSlug}
+                isLoading={shouldShowLoadingIndicator}
+                eventDateReceived={event.dateReceived}
+                onDelete={handleDelete}
+                hasReprocessWarning={hasReprocessWarning}
+              />
+            </Grid>
           )}
-          <Candidates
-            imageStatus={status}
-            candidates={candidates}
-            organization={organization}
-            projSlug={projSlug}
-            baseUrl={baseUrl}
-            isLoading={shouldShowLoadingIndicator}
-            eventDateReceived={event.dateReceived}
-            onDelete={handleDelete}
-            hasReprocessWarning={hasReprocessWarning}
-          />
-        </Content>
+        </Text>
       </Body>
       <Footer>
-        <StyledButtonBar gap={1}>
+        <Grid align="center" flow="column" gap="md" whiteSpace="nowrap">
           <LinkButton
             href="https://docs.sentry.io/platforms/native/data-management/debug-files/"
             external
@@ -326,59 +337,37 @@ export function DebugImageDetails({
           </LinkButton>
           {debugFilesSettingsLink && (
             <LinkButton
-              title={t(
-                'Search for this debug file in all images for the %s project',
-                projSlug
-              )}
+              tooltipProps={{
+                title: t(
+                  'Search for this debug file in all images for the %s project',
+                  projSlug
+                ),
+              }}
               to={debugFilesSettingsLink}
             >
               {t('Open in Settings')}
             </LinkButton>
           )}
-        </StyledButtonBar>
+        </Grid>
       </Footer>
     </Fragment>
   );
 }
 
-const Content = styled('div')`
-  display: grid;
-  gap: ${space(3)};
-  font-size: ${p => p.theme.fontSizeMedium};
-`;
-
-const Title = styled('div')`
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: ${space(1)};
-  align-items: center;
-  font-size: ${p => p.theme.fontSizeExtraLarge};
-  max-width: calc(100% - 40px);
-  word-break: break-all;
-`;
-
-const FileName = styled('span')`
-  font-family: ${p => p.theme.text.familyMono};
-`;
-
-const StyledButtonBar = styled(ButtonBar)`
-  white-space: nowrap;
-`;
-
-export const modalCss = css`
+export const modalCss = (theme: Theme) => css`
   [role='document'] {
     overflow: initial;
   }
 
-  @media (min-width: ${theme.breakpoints.small}) {
+  @media (min-width: ${theme.breakpoints.sm}) {
     width: 90%;
   }
 
-  @media (min-width: ${theme.breakpoints.xlarge}) {
+  @media (min-width: ${theme.breakpoints.xl}) {
     width: 70%;
   }
 
-  @media (min-width: ${theme.breakpoints.xxlarge}) {
+  @media (min-width: ${theme.breakpoints['2xl']}) {
     width: 50%;
   }
 `;

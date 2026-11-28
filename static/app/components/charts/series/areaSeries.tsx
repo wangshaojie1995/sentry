@@ -1,9 +1,7 @@
 import type {LineSeriesOption} from 'echarts';
 
-import LineSeries from 'sentry/components/charts/series/lineSeries';
+import {createLineSeries} from './lineSeries';
 
-export default function AreaSeries(props: LineSeriesOption = {}): LineSeriesOption {
-  return LineSeries({
-    ...props,
-  });
+export function createAreaSeries(props: LineSeriesOption = {}): LineSeriesOption {
+  return createLineSeries({...props});
 }

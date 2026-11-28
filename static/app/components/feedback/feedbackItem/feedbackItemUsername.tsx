@@ -1,16 +1,18 @@
-import {type CSSProperties, Fragment, useCallback, useId} from 'react';
+import {type CSSProperties, Fragment, useId} from 'react';
 import styled from '@emotion/styled';
+import {IconMail} from '@sentry/icons/mail';
 
-import {LinkButton} from 'sentry/components/button';
-import {Flex} from 'sentry/components/container/flex';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconMail} from 'sentry/icons';
+import {LinkButton} from '@sentry/scraps/button';
+import {Flex} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {AiPrivacyTooltip} from 'sentry/components/aiPrivacyTooltip';
+import {useOrganizationSeerSetup} from 'sentry/components/events/autofix/useOrganizationSeerSetup';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {FeedbackIssue} from 'sentry/utils/feedback/types';
 import {selectText} from 'sentry/utils/selectText';
-import useCopyToClipboard from 'sentry/utils/useCopyToClipboard';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useCopyToClipboard} from 'sentry/utils/useCopyToClipboard';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 interface Props {
   feedbackIssue: FeedbackIssue;
@@ -18,36 +20,42 @@ interface Props {
   style?: CSSProperties;
 }
 
-export default function FeedbackItemUsername({className, feedbackIssue, style}: Props) {
+export function FeedbackItemUsername({className, feedbackIssue, style}: Props) {
   const name = feedbackIssue.metadata.name;
   const email = feedbackIssue.metadata.contact_email;
 
   const organization = useOrganization();
+  const {areAiFeaturesAllowed} = useOrganizationSeerSetup();
   const nameOrEmail = name || email;
   const isSameNameAndEmail = name === email;
 
   const user = name && email && !isSameNameAndEmail ? `${name} <${email}>` : nameOrEmail;
 
+  const summary = feedbackIssue.metadata.summary;
+
   const userNodeId = useId();
 
-  const handleSelectText = useCallback(() => {
+  const handleSelectText = () => {
     const node = document.getElementById(userNodeId);
     if (!node) {
       return;
     }
 
     selectText(node);
-  }, [userNodeId]);
+  };
 
-  const {onClick: handleCopyToClipboard} = useCopyToClipboard({
-    text: user ?? '',
-  });
+  const {copy} = useCopyToClipboard();
 
   if (!name && !email) {
     return <strong>{t('Anonymous User')}</strong>;
   }
 
-  const mailToHref = `mailto:${email}?subject=${encodeURIComponent(`Following up from ${organization.name}`)}&body=${encodeURIComponent(
+  const emailSubject =
+    areAiFeaturesAllowed && summary
+      ? `Following up from ${organization.name}: ${summary}`
+      : `Following up from ${organization.name}`;
+
+  const mailToHref = `mailto:${email}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(
     feedbackIssue.metadata.message
       .split('\n')
       .map(s => `> ${s}`)
@@ -55,37 +63,47 @@ export default function FeedbackItemUsername({className, feedbackIssue, style}: 
   )}`;
 
   return (
-    <Flex align="center" gap={space(1)} className={className} style={style}>
-      <Tooltip title={t('Click to copy')} containerDisplayMode="flex">
-        <Flex
-          id={userNodeId}
-          align="center"
-          wrap="wrap"
-          gap={space(0.5)}
-          onClick={() => {
-            handleSelectText();
-            handleCopyToClipboard();
-          }}
-        >
-          {isSameNameAndEmail ? (
-            <strong>{name ?? email}</strong>
-          ) : (
-            <Fragment>
-              <strong>{name ?? t('No Name')}</strong>
-              <Purple>•</Purple>
-              <strong>{email ?? t('No Email')}</strong>
-            </Fragment>
-          )}
-        </Flex>
-      </Tooltip>
+    <Flex align="center" gap="md" className={className} style={style}>
+      <Flex align="center" wrap="wrap" gap="xs">
+        {areAiFeaturesAllowed && summary && (
+          <Fragment>
+            <AiPrivacyTooltip>
+              <strong>{summary}</strong>
+            </AiPrivacyTooltip>
+            <Purple>•</Purple>
+          </Fragment>
+        )}
+        <Tooltip title={t('Click to copy')} containerDisplayMode="flex">
+          <Flex
+            id={userNodeId}
+            align="center"
+            wrap="wrap"
+            gap="xs"
+            onClick={() => {
+              handleSelectText();
+              copy(user ?? '');
+            }}
+          >
+            {isSameNameAndEmail ? (
+              <strong>{name ?? email}</strong>
+            ) : (
+              <Fragment>
+                <strong>{name ?? t('No Name')}</strong>
+                <Purple>•</Purple>
+                <strong>{email ?? t('No Email')}</strong>
+              </Fragment>
+            )}
+          </Flex>
+        </Tooltip>
+      </Flex>
       {email ? (
-        <Tooltip title={t(`Email %s`, user)} containerDisplayMode="flex">
+        <Tooltip title={t('Email %s', user)} containerDisplayMode="flex">
           <LinkButton
             href={mailToHref}
             external
-            icon={<IconMail color="gray300" />}
-            aria-label={t(`Email %s`, user)}
-            borderless
+            icon={<IconMail variant="muted" />}
+            aria-label={t('Email %s', user)}
+            variant="transparent"
             size="zero"
           />
         </Tooltip>
@@ -95,5 +113,5 @@ export default function FeedbackItemUsername({className, feedbackIssue, style}: 
 }
 
 const Purple = styled('span')`
-  color: ${p => p.theme.purple300};
+  color: ${p => p.theme.tokens.content.accent};
 `;

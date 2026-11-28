@@ -1,48 +1,21 @@
-import {
-  combineStatus,
-  getFileName,
-  getStatusWeight,
-} from 'sentry/components/events/interfaces/debugMeta/utils';
 import {ImageStatus} from 'sentry/types/debugImage';
 
-describe('DebugMeta  - utils', function () {
-  describe('getStatusWeight function', function () {
+import {combineStatus, getFileName, getStatusWeight} from './utils';
+
+describe('DebugMeta  - utils', () => {
+  describe('getStatusWeight function', () => {
     const data = [
-      {
-        parameter: ImageStatus.FOUND,
-        result: 1,
-      },
-      {
-        parameter: ImageStatus.UNUSED,
-        result: 0,
-      },
-      {
-        parameter: null,
-        result: 0,
-      },
-      {
-        parameter: ImageStatus.MISSING,
-        result: 2,
-      },
-      {
-        parameter: ImageStatus.MALFORMED,
-        result: 2,
-      },
-      {
-        parameter: ImageStatus.FETCHING_FAILED,
-        result: 2,
-      },
-      {
-        parameter: ImageStatus.TIMEOUT,
-        result: 2,
-      },
-      {
-        parameter: ImageStatus.OTHER,
-        result: 2,
-      },
+      {parameter: ImageStatus.FOUND, result: 1},
+      {parameter: ImageStatus.UNUSED, result: 0},
+      {parameter: null, result: 0},
+      {parameter: ImageStatus.MISSING, result: 2},
+      {parameter: ImageStatus.MALFORMED, result: 2},
+      {parameter: ImageStatus.FETCHING_FAILED, result: 2},
+      {parameter: ImageStatus.TIMEOUT, result: 2},
+      {parameter: ImageStatus.OTHER, result: 2},
     ];
 
-    it('should return a number according to the passed parameter', function () {
+    it('should return a number according to the passed parameter', () => {
       for (const {parameter, result} of data) {
         const statusWeight = getStatusWeight(parameter);
         expect(statusWeight).toEqual(result);
@@ -50,19 +23,13 @@ describe('DebugMeta  - utils', function () {
     });
   });
 
-  describe('getFileName function', function () {
+  describe('getFileName function', () => {
     const filePaths = [
-      {
-        fileName: 'libsystem_kernel.dylib',
-        directory: '/usr/lib/system/',
-      },
-      {
-        fileName: 'libsentry.dylib',
-        directory: '/Users/user/Coding/sentry-native/build/',
-      },
+      {fileName: 'libsystem_kernel.dylib', directory: '/usr/lib/system/'},
+      {fileName: 'libsentry.dylib', directory: '/Users/user/Coding/sentry-native/build/'},
     ];
 
-    it('should return the file name of a provided filepath', function () {
+    it('should return the file name of a provided filepath', () => {
       for (const {directory, fileName} of filePaths) {
         const result = getFileName(`${directory}${fileName}`);
         expect(result).toEqual(fileName);
@@ -70,7 +37,7 @@ describe('DebugMeta  - utils', function () {
     });
   });
 
-  describe('combineStatus function', function () {
+  describe('combineStatus function', () => {
     const status = [
       {
         debugStatus: ImageStatus.MISSING,
@@ -97,19 +64,11 @@ describe('DebugMeta  - utils', function () {
         unwindStatus: undefined,
         combinedStatus: ImageStatus.UNUSED,
       },
-      {
-        debugStatus: undefined,
-        unwindStatus: null,
-        combinedStatus: ImageStatus.UNUSED,
-      },
-      {
-        debugStatus: null,
-        unwindStatus: null,
-        combinedStatus: ImageStatus.UNUSED,
-      },
+      {debugStatus: undefined, unwindStatus: null, combinedStatus: ImageStatus.UNUSED},
+      {debugStatus: null, unwindStatus: null, combinedStatus: ImageStatus.UNUSED},
     ];
 
-    it('should return the status according to the passed parameters', function () {
+    it('should return the status according to the passed parameters', () => {
       for (const {debugStatus, unwindStatus, combinedStatus} of status) {
         const result = combineStatus(debugStatus, unwindStatus);
         expect(result).toEqual(combinedStatus);

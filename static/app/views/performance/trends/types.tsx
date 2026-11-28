@@ -1,10 +1,7 @@
 import type moment from 'moment-timezone';
 
 import type {EventQuery} from 'sentry/actionCreators/events';
-import type {EventsStatsData} from 'sentry/types/organization';
-import type {Project} from 'sentry/types/project';
-import type {LocationQuery} from 'sentry/utils/discover/eventView';
-import type EventView from 'sentry/utils/discover/eventView';
+import type {EventView, LocationQuery} from 'sentry/utils/discover/eventView';
 
 export type TrendView = EventView & {
   middle?: string;
@@ -29,10 +26,7 @@ export type TrendFunction = {
   legendLabel: string;
 };
 
-export type TrendParameter = {
-  column: TrendParameterColumn;
-  label: TrendParameterLabel;
-};
+export type TrendParameter = {column: TrendParameterColumn; label: TrendParameterLabel};
 
 export enum TrendChangeType {
   IMPROVED = 'improved',
@@ -72,16 +66,7 @@ export enum TrendParameterLabel {
   SPANS_RESOURCE = 'Spans (resource)',
 }
 
-export type TrendStat = {
-  data: EventsStatsData;
-  order: number;
-};
-
-export type TrendsStats = {
-  [transaction: string]: TrendStat;
-};
-
-export type TrendsTransaction = {
+type TrendsTransaction = {
   aggregate_range_1: number;
   aggregate_range_2: number;
   count: number;
@@ -99,16 +84,7 @@ export type TrendsTransaction = {
   count_range_2?: number;
 };
 
-export type TrendsDataEvents = {
-  data: TrendsTransaction[];
-  meta: any;
-};
-
-export type TrendsData = {
-  events: TrendsDataEvents;
-  projects: Project[];
-  stats: TrendsStats;
-};
+export type TrendsDataEvents = {data: TrendsTransaction[]; meta: any};
 
 export type NormalizedTrendsTransaction = TrendsTransaction & {
   received_at: Readonly<moment.Moment>;

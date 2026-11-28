@@ -7,32 +7,41 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases import OrganizationEndpoint
 from sentry.api.serializers import serialize
 from sentry.apidocs.constants import RESPONSE_BAD_REQUEST, RESPONSE_FORBIDDEN
 from sentry.apidocs.examples.integration_examples import IntegrationExamples
 from sentry.apidocs.parameters import GlobalParams
+from sentry.apidocs.response_types import ValidationErrorResponse, as_validation_errors
 from sentry.integrations.api.bases.external_actor import (
     ExternalActorEndpointMixin,
+    ExternalUserPermission,
     ExternalUserSerializer,
 )
-from sentry.integrations.api.serializers.models.external_actor import ExternalActorSerializer
+from sentry.integrations.api.serializers.models.external_actor import (
+    ExternalActorResponse,
+    ExternalActorSerializer,
+)
+from sentry.integrations.models.external_actor import ExternalActor
 from sentry.models.organization import Organization
 
 logger = logging.getLogger(__name__)
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Integrations"])
 class ExternalUserEndpoint(OrganizationEndpoint, ExternalActorEndpointMixin):
+    owner = ApiOwner.INTEGRATION_PLATFORM
+    permission_classes = (ExternalUserPermission,)
     publish_status = {
         "POST": ApiPublishStatus.PUBLIC,
     }
-    owner = ApiOwner.ENTERPRISE
+    idempotent_methods = frozenset()
 
     @extend_schema(
-        operation_id="Create an External User",
+        operation_id="createOrganizationExternalUser",
+        summary="Create an External User",
         parameters=[GlobalParams.ORG_ID_OR_SLUG],
         request=ExternalUserSerializer,
         responses={
@@ -43,7 +52,9 @@ class ExternalUserEndpoint(OrganizationEndpoint, ExternalActorEndpointMixin):
         },
         examples=IntegrationExamples.EXTERNAL_USER_CREATE,
     )
-    def post(self, request: Request, organization: Organization) -> Response:
+    def post(
+        self, request: Request, organization: Organization
+    ) -> Response[ExternalActorResponse] | Response[ValidationErrorResponse]:
         """
         Link a user from an external provider to a Sentry user.
         """
@@ -53,8 +64,15 @@ class ExternalUserEndpoint(OrganizationEndpoint, ExternalActorEndpointMixin):
             data=request.data, context={"organization": organization}
         )
         if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            return Response(as_validation_errors(serializer), status=status.HTTP_400_BAD_REQUEST)
 
+        external_user: ExternalActor
+        created: bool
         external_user, created = serializer.save()
         status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
-        return Response(serialize(external_user, request.user, key="user"), status=status_code)
+        return Response(
+            serialize(
+                external_user, request.user, key="user", serializer=ExternalActorSerializer()
+            ),
+            status=status_code,
+        )

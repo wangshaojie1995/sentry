@@ -1,10 +1,11 @@
 import {useCallback, useId} from 'react';
 import styled from '@emotion/styled';
 
-import {CopyToClipboardButton} from 'sentry/components/copyToClipboardButton';
-import type {InputProps} from 'sentry/components/inputGroup';
-import {InputGroup} from 'sentry/components/inputGroup';
-import {space} from 'sentry/styles/space';
+import {CopyToClipboardButton} from '@sentry/scraps/clipboard';
+import {InputGroup} from '@sentry/scraps/input';
+import type {InputProps} from '@sentry/scraps/input';
+
+import {t} from 'sentry/locale';
 import {selectText} from 'sentry/utils/selectText';
 
 interface Props extends Omit<InputProps, 'onCopy'> {
@@ -15,19 +16,14 @@ interface Props extends Omit<InputProps, 'onCopy'> {
   className?: string;
   disabled?: boolean;
   onCopy?: (value: string) => void;
-  /**
-   * Always show the ending of a long overflowing text in input
-   */
-  rtl?: boolean;
   style?: React.CSSProperties;
 }
 
-function TextCopyInput({
+export function TextCopyInput({
   className,
   disabled,
   style,
   onCopy,
-  rtl,
   size,
   children,
   ...inputProps
@@ -40,23 +36,8 @@ function TextCopyInput({
       return;
     }
 
-    if (rtl) {
-      // we don't want to select the first character - \u202A, nor the last - \u202C
-      node.setSelectionRange(1, node.value.length - 1);
-    } else {
-      selectText(node);
-    }
-  }, [rtl, textNodeId]);
-
-  /**
-   * We are using direction: rtl; to always show the ending of a long overflowing text in input.
-   *
-   * This however means that the trailing characters with BiDi class O.N. ('Other Neutrals') goes to the other side.
-   * Hello! becomes !Hello and vice versa. This is a problem for us when we want to show path in this component, because
-   * /user/local/bin becomes user/local/bin/. Wrapping in unicode characters for left-to-righ embedding solves this,
-   * however we need to be aware of them when selecting the text - we are solving that by offsetting the selectionRange.
-   */
-  const inputValue = rtl ? '\u202A' + children + '\u202C' : children;
+    selectText(node);
+  }, [textNodeId]);
 
   return (
     <InputGroup className={className}>
@@ -65,16 +46,14 @@ function TextCopyInput({
         readOnly
         disabled={disabled}
         style={style}
-        value={inputValue}
+        value={children}
         onClick={handleSelectText}
         size={size}
-        rtl={rtl}
         {...inputProps}
       />
       <InputGroup.TrailingItems>
-        <StyledCopyButton
-          borderless
-          iconSize={size === 'xs' ? 'xs' : 'sm'}
+        <InputCopyButton
+          size={size === 'xs' ? 'xs' : 'sm'}
           onCopy={onCopy}
           text={children}
         />
@@ -83,14 +62,32 @@ function TextCopyInput({
   );
 }
 
-export default TextCopyInput;
-
-const StyledInput = styled(InputGroup.Input)<{rtl?: boolean}>`
-  direction: ${p => (p.rtl ? 'rtl' : 'ltr')};
+const StyledInput = styled(InputGroup.Input)`
+  direction: ltr;
 `;
 
+export function InputCopyButton({
+  text,
+  onCopy,
+  size,
+}: {
+  text: string;
+  onCopy?: (value: string) => void;
+  size?: 'xs' | 'sm';
+}) {
+  return (
+    <StyledCopyButton
+      aria-label={t('Copy to clipboard')}
+      variant="transparent"
+      size={size}
+      onCopy={onCopy}
+      text={text}
+    />
+  );
+}
+
 const StyledCopyButton = styled(CopyToClipboardButton)`
-  padding: ${space(0.5)};
+  padding: ${p => p.theme.space.xs};
   min-height: 0;
   height: auto;
 `;

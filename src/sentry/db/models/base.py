@@ -33,7 +33,7 @@ __all__ = (
     "sane_repr",
     "get_model_if_available",
     "control_silo_model",
-    "region_silo_model",
+    "cell_silo_model",
 )
 
 
@@ -91,7 +91,9 @@ class BaseModel(models.Model):
     def __setstate__(self, state: Mapping[str, Any]) -> None:
         self.__dict__.update(state)
 
-    def _get_relational_field(self, field_name: str) -> models.ForeignKey:
+    def _get_relational_field(
+        self, field_name: str
+    ) -> models.ForeignKey[models.Model, models.Model]:
         ret = self._meta.get_field(field_name)
         if not isinstance(ret, models.ForeignKey):
             raise TypeError(f"expected {field_name=} to be ForeignKey")
@@ -137,7 +139,7 @@ class BaseModel(models.Model):
         return self.__relocation_scope__
 
     @classmethod
-    def get_relocation_ordinal_fields(self, _json_model: Any) -> list[str] | None:
+    def get_relocation_ordinal_fields(cls, _json_model: Any) -> list[str] | None:
         """
         Retrieves the custom ordinal fields for models that may be re-used at import time (that is,
         the `write_relocation_import()` method may return an `ImportKind` besides
@@ -146,10 +148,10 @@ class BaseModel(models.Model):
         correctly with respect to one another.
         """
 
-        if self.__relocation_custom_ordinal__ is None:
+        if cls.__relocation_custom_ordinal__ is None:
             return None
 
-        return self.__relocation_custom_ordinal__
+        return cls.__relocation_custom_ordinal__
 
     @classmethod
     def get_possible_relocation_scopes(cls) -> set[RelocationScope]:
@@ -294,6 +296,12 @@ class BaseModel(models.Model):
 
         return old_pk
 
+    def normalize_before_relocation_export(self) -> None:
+        """
+        Called during export and enables records to clean/prep their data for export.
+        """
+        pass
+
     def write_relocation_import(
         self, _s: ImportScope, _f: ImportFlags
     ) -> tuple[int, ImportKind] | None:
@@ -314,7 +322,7 @@ class BaseModel(models.Model):
 
 
 class Model(BaseModel):
-    id: models.Field[int, int] = BoundedBigAutoField(primary_key=True)
+    id = BoundedBigAutoField(primary_key=True)
 
     class Meta:
         abstract = True
@@ -392,12 +400,12 @@ def __model_class_prepared(sender: Any, **kwargs: Any) -> None:
             f"Please set `__relocation_scope__ = RelocationScope.Excluded` on the model definition."
         )
 
-    from sentry.hybridcloud.outbox.base import ReplicatedControlModel, ReplicatedRegionModel
+    from sentry.hybridcloud.outbox.base import ReplicatedCellModel, ReplicatedControlModel
 
     if issubclass(sender, ReplicatedControlModel):
         sender.category.connect_control_model_updates(sender)
-    elif issubclass(sender, ReplicatedRegionModel):
-        sender.category.connect_region_model_updates(sender)
+    elif issubclass(sender, ReplicatedCellModel):
+        sender.category.connect_cell_model_updates(sender)
 
 
 signals.pre_save.connect(__model_pre_save)
@@ -500,7 +508,7 @@ Apply to models that are shared by multiple organizations or
 require strong consistency with other Control silo resources.
 """
 
-region_silo_model = ModelSiloLimit(SiloMode.REGION)
+cell_silo_model = ModelSiloLimit(SiloMode.CELL)
 """
 Apply to models that belong to a single organization or
 require strong consistency with other Region silo resources.

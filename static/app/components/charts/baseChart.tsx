@@ -1,10 +1,6 @@
-import 'echarts/lib/component/grid';
-import 'echarts/lib/component/graphic';
-import 'echarts/lib/component/toolbox';
-import 'echarts/lib/component/brush';
-import 'zrender/lib/svg/svg';
+import 'echarts/theme/v5.js';
 
-import {forwardRef, useMemo} from 'react';
+import {useEffect, useId, useImperativeHandle, useMemo, useRef} from 'react';
 import type {Theme} from '@emotion/react';
 import {css, Global, useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
@@ -16,19 +12,42 @@ import type {
   LegendComponentOption,
   LineSeriesOption,
   SeriesOption,
-  TooltipComponentFormatterCallback,
   TooltipComponentFormatterCallbackParams,
   TooltipComponentOption,
   VisualMapComponentOption,
   XAXisComponentOption,
   YAXisComponentOption,
 } from 'echarts';
-import {AriaComponent} from 'echarts/components';
-import * as echarts from 'echarts/core';
 import ReactEchartsCore from 'echarts-for-react/lib/core';
+import {
+  BarChart,
+  CustomChart,
+  HeatmapChart,
+  LineChart,
+  PieChart,
+  ScatterChart,
+  TreemapChart,
+} from 'echarts/charts';
+import {
+  AriaComponent,
+  AxisPointerComponent,
+  BrushComponent,
+  DataZoomInsideComponent,
+  GraphicComponent,
+  GridComponent,
+  LegendComponent,
+  MarkAreaComponent,
+  MarkLineComponent,
+  MarkPointComponent,
+  ToolboxComponent,
+  TooltipComponent,
+  VisualMapComponent,
+} from 'echarts/components';
+import * as echarts from 'echarts/core';
+import {LegacyGridContainLabel} from 'echarts/features';
+import {CanvasRenderer, SVGRenderer} from 'echarts/renderers';
+import type {CallbackDataParams} from 'echarts/types/dist/shared';
 
-import MarkLine from 'sentry/components/charts/components/markLine';
-import {space} from 'sentry/styles/space';
 import type {
   EChartBrushEndHandler,
   EChartBrushSelectedHandler,
@@ -36,25 +55,29 @@ import type {
   EChartChartReadyHandler,
   EChartClickHandler,
   EChartDataZoomHandler,
-  EChartEventHandler,
+  EChartDownplayHandler,
   EChartFinishedHandler,
   EChartHighlightHandler,
+  EChartLegendSelectChangeHandler,
   EChartMouseOutHandler,
   EChartMouseOverHandler,
   EChartRenderedHandler,
   EChartRestoreHandler,
-  ReactEchartsRef,
   Series,
 } from 'sentry/types/echarts';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 
-import Grid from './components/grid';
-import Legend from './components/legend';
-import type {TooltipSubLabel} from './components/tooltip';
-import {CHART_TOOLTIP_VIEWPORT_OFFSET, computeChartTooltip} from './components/tooltip';
-import XAxis from './components/xAxis';
-import YAxis from './components/yAxis';
-import LineSeries from './series/lineSeries';
+import {createGridOptions} from './components/grid';
+import {legend as makeLegend} from './components/legend';
+import {markLine} from './components/markLine';
+import {
+  CHART_TOOLTIP_VIEWPORT_OFFSET,
+  computeChartTooltip,
+  type TooltipSubLabel,
+} from './components/tooltip';
+import {createXAxisOptions} from './components/xAxis';
+import {createYAxisOptions} from './components/yAxis';
+import {createLineSeries} from './series/lineSeries';
 import {
   computeEchartsAriaLabels,
   getDiffInMinutes,
@@ -77,7 +100,34 @@ const handleClick = (clickSeries: any, instance: ECharts) => {
   }
 };
 
-echarts.use(AriaComponent);
+// Keep registrations explicit so importing a small API such as `connect` never
+// pulls in ECharts' all-inclusive, side-effectful entry point. The legacy grid
+// layout preserves the containLabel behavior from the previous full import.
+echarts.use([
+  AriaComponent,
+  AxisPointerComponent,
+  BarChart,
+  BrushComponent,
+  CanvasRenderer,
+  CustomChart,
+  DataZoomInsideComponent,
+  GraphicComponent,
+  GridComponent,
+  HeatmapChart,
+  LegacyGridContainLabel,
+  LegendComponent,
+  LineChart,
+  MarkAreaComponent,
+  MarkLineComponent,
+  MarkPointComponent,
+  PieChart,
+  ScatterChart,
+  SVGRenderer,
+  ToolboxComponent,
+  TooltipComponent,
+  TreemapChart,
+  VisualMapComponent,
+]);
 
 type ReactEchartProps = React.ComponentProps<typeof ReactEchartsCore>;
 type ReactEChartOpts = NonNullable<ReactEchartProps['opts']>;
@@ -93,9 +143,8 @@ type Truncateable = {
   truncate?: number | boolean;
 };
 
-interface TooltipOption
-  extends Omit<TooltipComponentOption, 'valueFormatter'>,
-    Truncateable {
+export interface TooltipOption
+  extends Omit<TooltipComponentOption, 'valueFormatter'>, Truncateable {
   filter?: (value: number, seriesParam: TooltipComponentOption['formatter']) => boolean;
   formatAxisLabel?: (
     value: number,
@@ -106,11 +155,15 @@ interface TooltipOption
     bucketSize: number | undefined,
     seriesParamsOrParam: TooltipComponentFormatterCallbackParams
   ) => string;
+  formatter?: TooltipComponentOption['formatter'];
   markerFormatter?: (marker: string, label?: string) => string;
-  nameFormatter?: (
-    name: string,
-    seriesParams?: TooltipComponentFormatterCallback<any>
-  ) => string;
+  nameFormatter?: (name: string, seriesParams?: CallbackDataParams) => string;
+  /**
+   * Extra HTML appended to the series block, e.g. a legend for abbreviated series
+   * names. Receives the names of the series in the tooltip. Called on each tooltip
+   * render, so it can render a React tree to a string.
+   */
+  renderSeriesDetails?: (seriesNames: string[], timestamp: number) => string;
   /**
    * If true does not display sublabels with a value of 0.
    */
@@ -122,7 +175,7 @@ interface TooltipOption
   valueFormatter?: (
     value: number,
     label?: string,
-    seriesParams?: TooltipComponentFormatterCallback<any>
+    seriesParams?: CallbackDataParams
   ) => string;
 }
 
@@ -131,7 +184,11 @@ export interface BaseChartProps {
    * Additional Chart Series
    * This is to pass series to BaseChart bypassing the wrappers like LineChart, AreaChart etc.
    */
-  additionalSeries?: LineSeriesOption[];
+  additionalSeries?: SeriesOption[];
+  /**
+   * Whether animations are enabled for the entire chart. If animations are enabled overall, this will cause ZRender to occasionally attempt to run animations and call `requestAnimationFrame` which might cause UI stutter.
+   */
+  animation?: boolean;
   /**
    * If true, ignores height value and auto-scales chart to fit container height.
    */
@@ -152,7 +209,12 @@ export interface BaseChartProps {
    * Array of color codes to use in charts. May also take a function which is
    * provided with the current theme
    */
-  colors?: string[] | readonly string[] | ((theme: Theme) => string[]);
+  colors?:
+    | string[]
+    | readonly string[]
+    | ((
+        theme: Theme
+      ) => string[] | ReturnType<Theme['chart']['getColorPalette']> | undefined);
   'data-test-id'?: string;
   /**
    * DataZoom (allows for zooming of chart)
@@ -169,10 +231,6 @@ export interface BaseChartProps {
    */
   end?: Date;
   /**
-   * Forwarded Ref
-   */
-  forwardedRef?: React.Ref<ReactEchartsCore>;
-  /**
    * Graphic options
    */
   graphic?: EChartsOption['graphic'];
@@ -184,6 +242,7 @@ export interface BaseChartProps {
    * Chart height
    */
   height?: ReactEChartOpts['height'];
+
   /**
    * If data is grouped by date; then apply default date formatting to x-axis
    * and tooltips.
@@ -211,13 +270,10 @@ export interface BaseChartProps {
   onChartReady?: EChartChartReadyHandler;
   onClick?: EChartClickHandler;
   onDataZoom?: EChartDataZoomHandler;
+  onDownplay?: EChartDownplayHandler;
   onFinished?: EChartFinishedHandler;
   onHighlight?: EChartHighlightHandler;
-  onLegendSelectChanged?: EChartEventHandler<{
-    name: string;
-    selected: Record<string, boolean>;
-    type: 'legendselectchanged';
-  }>;
+  onLegendSelectChanged?: EChartLegendSelectChangeHandler;
   onMouseOut?: EChartMouseOutHandler;
   onMouseOver?: EChartMouseOverHandler;
   onRendered?: EChartRenderedHandler;
@@ -236,11 +292,13 @@ export interface BaseChartProps {
    * Display previous period as a LineSeries
    */
   previousPeriod?: Series[];
+  ref?: React.Ref<ReactEchartsCore>;
   /**
    * Use `canvas` when dealing with large datasets
    * See: https://ecomfe.github.io/echarts-doc/public/en/tutorial.html#Render%20by%20Canvas%20or%20SVG
    */
   renderer?: ReactEChartOpts['renderer'];
+  replaceMerge?: string[];
   /**
    * Chart Series
    * This is different than the interface to higher level charts, these need to
@@ -264,9 +322,9 @@ export interface BaseChartProps {
    */
   toolBox?: EChartsOption['toolbox'];
   /**
-   * Tooltip options
+   * Tooltip options. Pass `null` to disable tooltip.
    */
-  tooltip?: TooltipOption;
+  tooltip?: TooltipOption | null;
   /**
    * If true and there's only one datapoint in series.data, we show a bar chart to increase the visibility.
    * Especially useful with line / area charts, because you can't draw line with single data point and one alone point is hard to spot.
@@ -321,6 +379,14 @@ export interface BaseChartProps {
   yAxis?: YAXisComponentOption | null;
 }
 
+// Merged updates re-show the tooltip with the old series/axis indices, which throws if they're gone.
+function removesTooltipTargets(prev: EChartsOption, next: EChartsOption) {
+  const count = (value: unknown) => (Array.isArray(value) ? value.length : value ? 1 : 0);
+  return (['series', 'xAxis', 'yAxis'] as const).some(
+    key => count(next[key]) < count(prev[key])
+  );
+}
+
 const DEFAULT_CHART_READY = () => {};
 const DEFAULT_OPTIONS = {};
 const DEFAULT_SERIES: SeriesOption[] = [];
@@ -328,7 +394,8 @@ const DEFAULT_ADDITIONAL_SERIES: LineSeriesOption[] = [];
 const DEFAULT_Y_AXIS = {};
 const DEFAULT_X_AXIS = {};
 
-function BaseChartUnwrapped({
+export function BaseChart({
+  animation,
   brush,
   colors,
   grid,
@@ -337,6 +404,7 @@ function BaseChartUnwrapped({
   dataZoom,
   toolBox,
   graphic,
+  visualMap,
   axisPointer,
   previousPeriod,
   echartsTheme,
@@ -354,11 +422,12 @@ function BaseChartUnwrapped({
   xAxes,
 
   style,
-  forwardedRef,
+  ref,
 
   onClick,
   onLegendSelectChanged,
   onHighlight,
+  onDownplay,
   onMouseOut,
   onMouseOver,
   onDataZoom,
@@ -380,6 +449,7 @@ function BaseChartUnwrapped({
   width,
   renderer = 'svg',
   notMerge = true,
+  replaceMerge,
   lazyUpdate = false,
   isGroupedByDate = false,
   transformSinglePointToBar = false,
@@ -390,15 +460,17 @@ function BaseChartUnwrapped({
   const theme = useTheme();
 
   const resolveColors =
-    colors !== undefined ? (typeof colors === 'function' ? colors(theme) : colors) : null;
+    colors === undefined ? null : typeof colors === 'function' ? colors(theme) : colors;
 
   const color =
     resolveColors ||
-    (series.length ? theme.charts.getColorPalette(series.length) : theme.charts.colors);
+    (series.length
+      ? theme.chart.getColorPalette(series.length)
+      : theme.chart.getColorPalette('all'));
 
   const resolvedSeries = useMemo(() => {
     const previousPeriodColors =
-      (previousPeriod?.length ?? 0) > 1 ? lightenHexToRgb(color as string[]) : undefined;
+      (previousPeriod?.length ?? 0) > 1 ? lightenHexToRgb(color) : undefined;
 
     const hasSinglePoints = (series as LineSeriesOption[] | undefined)?.every(
       s => Array.isArray(s.data) && s.data.length <= 1
@@ -408,57 +480,52 @@ function BaseChartUnwrapped({
       (hasSinglePoints && transformSinglePointToBar
         ? (series as LineSeriesOption[] | undefined)?.map(s => ({
             ...s,
-            type: 'bar',
+            type: 'bar' as const,
             barWidth: 40,
             barGap: 0,
-            itemStyle: {...(s.areaStyle ?? {})},
+            itemStyle: {...s.areaStyle},
           }))
         : hasSinglePoints && transformSinglePointToLine
           ? (series as LineSeriesOption[] | undefined)?.map(s => ({
               ...s,
-              type: 'line',
-              itemStyle: {...(s.lineStyle ?? {})},
+              type: 'line' as const,
+              itemStyle: {...s.lineStyle},
               markLine:
-                (s?.data?.[0] as any)?.[1] !== undefined
-                  ? MarkLine({
+                (s?.data?.[0] as any)?.[1] === undefined
+                  ? undefined
+                  : markLine({
                       silent: true,
-                      lineStyle: {
-                        type: 'solid',
-                        width: 1.5,
-                      },
+                      lineStyle: {type: 'solid', width: 1.5},
                       data: [{yAxis: (s?.data?.[0] as any)?.[1]}],
-                      label: {
-                        show: false,
-                      },
-                    })
-                  : undefined,
+                      label: {show: false},
+                    }),
             }))
           : series) ?? [];
 
     const transformedPreviousPeriod =
       previousPeriod?.map((previous, seriesIndex) =>
-        LineSeries({
+        createLineSeries({
           name: previous.seriesName,
           data: previous.data.map(({name, value}) => [name, value]),
           lineStyle: {
             color: previousPeriodColors
               ? previousPeriodColors[seriesIndex]
-              : theme.gray200,
+              : theme.tokens.dataviz.semantic.neutral,
             type: 'dotted',
           },
           itemStyle: {
             color: previousPeriodColors
               ? previousPeriodColors[seriesIndex]
-              : theme.gray200,
+              : theme.tokens.dataviz.semantic.neutral,
           },
           stack: 'previous',
           animation: false,
         })
       ) ?? [];
 
-    return !previousPeriod
-      ? transformedSeries.concat(additionalSeries)
-      : transformedSeries.concat(transformedPreviousPeriod, additionalSeries);
+    return previousPeriod
+      ? transformedSeries.concat(transformedPreviousPeriod, additionalSeries)
+      : transformedSeries.concat(additionalSeries);
   }, [
     series,
     color,
@@ -466,7 +533,7 @@ function BaseChartUnwrapped({
     transformSinglePointToLine,
     previousPeriod,
     additionalSeries,
-    theme.gray200,
+    theme,
   ]);
 
   /**
@@ -478,6 +545,7 @@ function BaseChartUnwrapped({
       : false;
 
   const isTooltipPortalled = tooltip?.appendToBody;
+  const chartId = useId();
 
   const chartOption = useMemo(() => {
     const seriesData =
@@ -487,22 +555,23 @@ function BaseChartUnwrapped({
 
     const bucketSize = seriesData ? seriesData[1][0] - seriesData[0][0] : undefined;
     const tooltipOrNone =
-      tooltip !== null
-        ? computeChartTooltip(
+      tooltip === null
+        ? undefined
+        : computeChartTooltip(
             {
               showTimeInTooltip,
               isGroupedByDate,
               addSecondsToTimeFormat,
               utc,
               bucketSize,
+              chartId: isTooltipPortalled ? chartId : undefined,
               ...tooltip,
               className: isTooltipPortalled
                 ? `${tooltip?.className ?? ''} chart-tooltip-portal`
                 : tooltip?.className,
             },
             theme
-          )
-        : undefined;
+          );
 
     const aria = computeEchartsAriaLabels(
       {series: resolvedSeries, useUTC: utc},
@@ -510,32 +579,18 @@ function BaseChartUnwrapped({
     );
     const defaultAxesProps = {theme};
 
-    const yAxisOrCustom = !yAxes
-      ? yAxis !== null
-        ? YAxis({theme, ...yAxis})
-        : undefined
-      : Array.isArray(yAxes)
-        ? yAxes.map(axis => YAxis({...axis, theme}))
-        : [YAxis(defaultAxesProps), YAxis(defaultAxesProps)];
+    const yAxisOrCustom = yAxes
+      ? Array.isArray(yAxes)
+        ? yAxes.map(axis => createYAxisOptions({...axis, theme}))
+        : [createYAxisOptions(defaultAxesProps), createYAxisOptions(defaultAxesProps)]
+      : yAxis === null
+        ? undefined
+        : createYAxisOptions({theme, ...yAxis});
 
-    const xAxisOrCustom = !xAxes
-      ? xAxis !== null
-        ? XAxis({
-            ...xAxis,
-            theme,
-            useShortDate,
-            useMultilineDate,
-            start,
-            end,
-            period,
-            isGroupedByDate,
-            addSecondsToTimeFormat,
-            utc,
-          })
-        : undefined
-      : Array.isArray(xAxes)
+    const xAxisOrCustom = xAxes
+      ? Array.isArray(xAxes)
         ? xAxes.map(axis =>
-            XAxis({
+            createXAxisOptions({
               ...axis,
               theme,
               useShortDate,
@@ -548,15 +603,30 @@ function BaseChartUnwrapped({
               utc,
             })
           )
-        : [XAxis(defaultAxesProps), XAxis(defaultAxesProps)];
+        : [createXAxisOptions(defaultAxesProps), createXAxisOptions(defaultAxesProps)]
+      : xAxis === null
+        ? undefined
+        : createXAxisOptions({
+            ...xAxis,
+            theme,
+            useShortDate,
+            useMultilineDate,
+            start,
+            end,
+            period,
+            isGroupedByDate,
+            addSecondsToTimeFormat,
+            utc,
+          });
 
     return {
       ...options,
+      animation,
       useUTC: utc,
-      color,
-      grid: Array.isArray(grid) ? grid.map(Grid) : Grid(grid),
+      color: color as string[],
+      grid: Array.isArray(grid) ? grid.map(createGridOptions) : createGridOptions(grid),
       tooltip: tooltipOrNone,
-      legend: legend ? Legend({theme, ...legend}) : undefined,
+      legend: legend ? makeLegend({theme, ...legend}) : undefined,
       yAxis: yAxisOrCustom,
       xAxis: xAxisOrCustom,
       series: resolvedSeries,
@@ -564,10 +634,13 @@ function BaseChartUnwrapped({
       axisPointer,
       dataZoom,
       graphic,
+      visualMap,
       aria,
       brush,
     };
   }, [
+    animation,
+    chartId,
     color,
     resolvedSeries,
     isTooltipPortalled,
@@ -585,6 +658,7 @@ function BaseChartUnwrapped({
     axisPointer,
     dataZoom,
     graphic,
+    visualMap,
     isGroupedByDate,
     useShortDate,
     useMultilineDate,
@@ -604,29 +678,34 @@ function BaseChartUnwrapped({
   // We use React.useMemo to keep the value across renders
   //
   const eventsMap = useMemo(
-    () =>
-      ({
-        click: (props: any, instance: ECharts) => {
-          handleClick(props, instance);
-          onClick?.(props, instance);
-        },
-        highlight: (props: any, instance: ECharts) => onHighlight?.(props, instance),
-        mouseout: (props: any, instance: ECharts) => onMouseOut?.(props, instance),
-        mouseover: (props: any, instance: ECharts) => onMouseOver?.(props, instance),
-        datazoom: (props: any, instance: ECharts) => onDataZoom?.(props, instance),
-        restore: (props: any, instance: ECharts) => onRestore?.(props, instance),
-        finished: (props: any, instance: ECharts) => onFinished?.(props, instance),
-        rendered: (props: any, instance: ECharts) => onRendered?.(props, instance),
-        legendselectchanged: (props: any, instance: ECharts) =>
-          onLegendSelectChanged?.(props, instance),
-        brush: (props: any, instance: ECharts) => onBrushStart?.(props, instance),
-        brushend: (props: any, instance: ECharts) => onBrushEnd?.(props, instance),
-        brushselected: (props: any, instance: ECharts) =>
-          onBrushSelected?.(props, instance),
-      }) as ReactEchartProps['onEvents'],
+    () => ({
+      click: (props: any, instance: ECharts) => {
+        handleClick(props, instance);
+        onClick?.(props, instance);
+      },
+
+      highlight: (props: any, instance: ECharts) => onHighlight?.(props, instance),
+      downplay: (props: any, instance: ECharts) => onDownplay?.(props, instance),
+      mouseout: (props: any, instance: ECharts) => onMouseOut?.(props, instance),
+      mouseover: (props: any, instance: ECharts) => onMouseOver?.(props, instance),
+      datazoom: (props: any, instance: ECharts) => onDataZoom?.(props, instance),
+      restore: (props: any, instance: ECharts) => onRestore?.(props, instance),
+      finished: (props: any, instance: ECharts) => onFinished?.(props, instance),
+      rendered: (props: any, instance: ECharts) => onRendered?.(props, instance),
+
+      legendselectchanged: (props: any, instance: ECharts) =>
+        onLegendSelectChanged?.(props, instance),
+
+      brush: (props: any, instance: ECharts) => onBrushStart?.(props, instance),
+      brushend: (props: any, instance: ECharts) => onBrushEnd?.(props, instance),
+
+      brushselected: (props: any, instance: ECharts) =>
+        onBrushSelected?.(props, instance),
+    }),
     [
       onClick,
       onHighlight,
+      onDownplay,
       onLegendSelectChanged,
       onMouseOut,
       onMouseOver,
@@ -657,15 +736,109 @@ function BaseChartUnwrapped({
     };
   }, [style, autoHeightResize, height, width]);
 
+  const chartContainerRef = useRef<HTMLDivElement>(null);
+  const echartsInstanceRef = useRef<ReactEchartsCore | null>(null);
+  useImperativeHandle(ref, () => echartsInstanceRef.current!, []);
+
+  // Adds a resize observer to handle echarts instance resizing when container size changes.
+  // We use our own resize handler because echarts native autoResize has edge cases caused
+  // by debounce where chart instances can be mis-sized too big or too small.
+  useEffect(() => {
+    const container = chartContainerRef.current;
+    if (!container || window.ResizeObserver === undefined) {
+      return () => {};
+    }
+
+    let resizeFrame: number | null = null;
+    let lastResizedHeight = 0;
+    let lastResizedWidth = 0;
+
+    const handleResize = () => {
+      resizeFrame = null;
+
+      const instance = echartsInstanceRef.current?.getEchartsInstance();
+      if (!instance || instance.isDisposed()) {
+        return;
+      }
+
+      const dom = instance.getDom();
+      if (!dom) {
+        return;
+      }
+
+      const {clientWidth, clientHeight} = dom;
+      if (!clientWidth && !clientHeight) {
+        return;
+      }
+
+      // Only resize if the size has changed
+      if (clientWidth === lastResizedWidth && clientHeight === lastResizedHeight) {
+        return;
+      }
+
+      lastResizedHeight = clientHeight;
+      lastResizedWidth = clientWidth;
+      instance.resize({width: 'auto', height: 'auto'});
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      // Only schedule one resize frame at a time
+      if (resizeFrame === null) {
+        resizeFrame = window.requestAnimationFrame(handleResize);
+      }
+    });
+
+    resizeObserver.observe(container);
+
+    // Destroy observer and cancel pending resize on unmount
+    return () => {
+      if (resizeFrame !== null) {
+        window.cancelAnimationFrame(resizeFrame);
+      }
+      resizeObserver.disconnect();
+    };
+  }, []);
+
+  // echarts-for-react's `getEchartsInstance()` only looks up an existing instance
+  // (`echarts.getInstanceByDom`), and instances are created asynchronously and
+  // disposed on unmount/hide. If the option changes while no instance is attached,
+  // `updateEChartsOption` crashes calling `setOption` on `undefined`. Skipping the
+  // update is safe: once the instance is (re)created, echarts-for-react applies
+  // the current `option` prop. Called from `componentDidUpdate`, so reading the
+  // ref here happens outside of render.
+  const shouldSetOption = (prevProps: ReactEchartProps, nextProps: ReactEchartProps) => {
+    const instance = echartsInstanceRef.current?.getEchartsInstance();
+    if (!instance || instance.isDisposed()) {
+      return false;
+    }
+
+    if (
+      !nextProps.notMerge &&
+      removesTooltipTargets(prevProps.option, nextProps.option)
+    ) {
+      instance.dispatchAction({type: 'hideTip'}, {silent: true});
+    }
+
+    return true;
+  };
+
   return (
-    <ChartContainer autoHeightResize={autoHeightResize} data-test-id={dataTestId}>
+    <ChartContainer
+      ref={chartContainerRef}
+      id={isTooltipPortalled ? chartId : undefined}
+      autoHeightResize={autoHeightResize}
+      data-test-id={dataTestId}
+    >
       {isTooltipPortalled && <Global styles={getPortalledTooltipStyles({theme})} />}
       <ReactEchartsCore
-        ref={forwardedRef}
+        ref={echartsInstanceRef}
+        autoResize={false}
         echarts={echarts}
         notMerge={notMerge}
+        replaceMerge={replaceMerge}
         lazyUpdate={lazyUpdate}
-        theme={echartsTheme}
+        shouldSetOption={shouldSetOption}
+        theme={echartsTheme ?? 'v5'}
         onChartReady={onChartReady}
         onEvents={eventsMap}
         style={chartStyles}
@@ -681,29 +854,58 @@ const getTooltipStyles = (p: {theme: Theme}) => css`
   /* Tooltip styling */
   .tooltip-series,
   .tooltip-footer {
-    color: ${p.theme.subText};
-    font-family: ${p.theme.text.family};
+    color: ${p.theme.tokens.content.secondary};
+    font-family: ${p.theme.font.family.sans};
     font-variant-numeric: tabular-nums;
-    padding: ${space(1)} ${space(2)};
-    border-radius: ${p.theme.borderRadius} ${p.theme.borderRadius} 0 0;
+    padding: ${p.theme.space.md} ${p.theme.space.xl};
+    border-radius: ${p.theme.radius.md} ${p.theme.radius.md} 0 0;
+    cursor: pointer;
+    font-size: ${p.theme.font.size.sm};
+  }
+  .tooltip-release.tooltip-series > div,
+  .tooltip-release.tooltip-footer {
+    justify-content: center;
+  }
+  .tooltip-release.tooltip-series {
+    color: ${p.theme.tokens.content.primary};
+  }
+  .tooltip-release-timerange {
+    font-size: ${p.theme.font.size.xs};
+    color: ${p.theme.tokens.content.primary};
+  }
+  .tooltip-header {
+    /* The header is the only tooltip section with a background, so it has to
+       follow the ECharts container's corners */
+    border-top-left-radius: inherit;
+    border-top-right-radius: inherit;
+  }
+  /* A tooltip flipped below the cursor points its arrow out of the header,
+     so the arrow has to take the header's background */
+  .tooltip-header ~ .tooltip-arrow.arrow-top {
+    /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+    border-bottom-color: ${p.theme.tokens.background.secondary};
   }
   .tooltip-series {
     border-bottom: none;
     max-width: calc(100vw - 2 * ${CHART_TOOLTIP_VIEWPORT_OFFSET}px);
   }
   .tooltip-series-solo {
-    border-radius: ${p.theme.borderRadius};
+    border-radius: ${p.theme.radius.md};
   }
   .tooltip-label {
-    margin-right: ${space(1)};
-    ${p.theme.overflowEllipsis};
+    margin-right: ${p.theme.space.md};
+    display: block;
+    width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .tooltip-label strong {
-    font-weight: ${p.theme.fontWeightNormal};
-    color: ${p.theme.textColor};
+    font-weight: ${p.theme.font.weight.sans.regular};
+    color: ${p.theme.tokens.content.primary};
   }
   .tooltip-label-value {
-    color: ${p.theme.textColor};
+    color: ${p.theme.tokens.content.primary};
   }
   .tooltip-label-indent {
     margin-left: 18px;
@@ -718,20 +920,25 @@ const getTooltipStyles = (p: {theme: Theme}) => css`
     justify-content: flex-start;
     align-items: baseline;
   }
+  .tooltip-label-centered {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
   .tooltip-code-no-margin {
     padding-left: 0;
     margin-left: 0;
-    color: ${p.theme.subText};
+    color: ${p.theme.tokens.content.secondary};
   }
   .tooltip-footer {
-    border-top: solid 1px ${p.theme.innerBorder};
+    border-top: solid 1px ${p.theme.tokens.border.secondary};
     text-align: center;
     position: relative;
     width: auto;
-    border-radius: ${p.theme.borderRadiusBottom};
+    border-radius: 0 0 ${p.theme.radius.md} ${p.theme.radius.md};
     display: flex;
     justify-content: space-between;
-    gap: ${space(3)};
+    gap: ${p.theme.space['2xl']};
   }
 
   .tooltip-footer-centered {
@@ -740,18 +947,33 @@ const getTooltipStyles = (p: {theme: Theme}) => css`
   }
 
   .tooltip-arrow {
+    &.arrow-top {
+      bottom: 100%;
+      top: auto;
+      /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+      border-bottom: 8px solid ${p.theme.tokens.background.primary};
+      border-top: none;
+      &:before {
+        border-top: none;
+        border-bottom: 8px solid ${p.theme.tokens.border.transparent.neutral.muted};
+        bottom: -7px;
+        top: auto;
+      }
+    }
+
     top: 100%;
     left: 50%;
     position: absolute;
     pointer-events: none;
     border-left: 8px solid transparent;
     border-right: 8px solid transparent;
-    border-top: 8px solid ${p.theme.backgroundElevated};
+    /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+    border-top: 8px solid ${p.theme.tokens.background.primary};
     margin-left: -8px;
     &:before {
       border-left: 8px solid transparent;
       border-right: 8px solid transparent;
-      border-top: 8px solid ${p.theme.translucentBorder};
+      border-top: 8px solid ${p.theme.tokens.border.transparent.neutral.muted};
       content: '';
       display: block;
       position: absolute;
@@ -763,16 +985,16 @@ const getTooltipStyles = (p: {theme: Theme}) => css`
 
   /* Tooltip description styling */
   .tooltip-description {
-    color: ${p.theme.white};
-    border-radius: ${p.theme.borderRadius};
+    color: ${p.theme.colors.white};
+    border-radius: ${p.theme.radius.md};
     background: #000;
     opacity: 0.9;
     padding: 5px 10px;
     position: relative;
-    font-weight: ${p.theme.fontWeightBold};
-    font-size: ${p.theme.fontSizeSmall};
+    font-weight: ${p.theme.font.weight.sans.medium};
+    font-size: ${p.theme.font.size.sm};
     line-height: 1.4;
-    font-family: ${p.theme.text.family};
+    font-family: ${p.theme.font.family.sans};
     max-width: 230px;
     min-width: 230px;
     white-space: normal;
@@ -805,6 +1027,19 @@ const ChartContainer = styled('div')<{autoHeightResize: boolean}>`
     font-variant-numeric: tabular-nums !important;
   }
 
+  /*
+   * Desktop Safari runs heuristics to determine whether an incoming trackpad
+   action is going to be a drag or a select. An SVG that contains text like our
+   charts is _ambiguous_ so Safari will wait for 500ms before determining that a
+   pointer action is a drag, which stalls box selection on Heat Maps for half a
+   second, creating major jank. We need to turn off user selection manually.
+   ECharts already does this, but unprefixed, which is not supported in Safari.
+   */
+  .echarts-for-react svg {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
   ${p => getTooltipStyles(p)}
 `;
 
@@ -813,11 +1048,3 @@ const getPortalledTooltipStyles = (p: {theme: Theme}) => css`
     ${getTooltipStyles(p)};
   }
 `;
-
-const BaseChart = forwardRef<ReactEchartsRef, BaseChartProps>((props, ref) => (
-  <BaseChartUnwrapped forwardedRef={ref} {...props} />
-));
-
-BaseChart.displayName = 'forwardRef(BaseChart)';
-
-export default BaseChart;

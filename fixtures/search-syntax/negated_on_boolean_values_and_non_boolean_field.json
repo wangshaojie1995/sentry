@@ -9,7 +9,11 @@
         "negated": true,
         "key": {"type": "keySimple", "value": "user.id", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": "true", "quoted": false}
+        "value": {
+          "type": "valueText",
+          "value": "true",
+          "quoted": false
+        }
       },
       {"type": "spaces", "value": ""}
     ]
@@ -24,7 +28,11 @@
         "negated": true,
         "key": {"type": "keySimple", "value": "user.id", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": "1", "quoted": false}
+        "value": {
+          "type": "valueText",
+          "value": "1",
+          "quoted": false
+        }
       },
       {"type": "spaces", "value": ""}
     ]

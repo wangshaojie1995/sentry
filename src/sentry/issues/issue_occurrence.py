@@ -5,22 +5,30 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Annotated, Any, NotRequired, TypedDict, cast
 
 from django.utils.timezone import is_aware
 
 from sentry import nodestore
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.issues.grouptype import GroupType, get_group_type_by_type_id
 from sentry.types.actor import Actor
 from sentry.utils.dates import parse_timestamp
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LEVEL = "info"
 
 
 class IssueEvidenceData(TypedDict):
-    name: str
-    value: str
-    important: bool
+    name: Annotated[str, ApiDescription("Name of the evidence")]
+    value: Annotated[str, ApiDescription("Value of the evidence")]
+    important: Annotated[
+        bool,
+        ApiDescription(
+            "Whether to show the evidence first. At most one evidence of an occurrence is important"
+        ),
+    ]
 
 
 class IssueOccurrenceData(TypedDict):
@@ -37,12 +45,55 @@ class IssueOccurrenceData(TypedDict):
     detection_time: float
     level: str | None
     culprit: str | None
-    initial_issue_priority: NotRequired[int | None]
     assignee: NotRequired[str | None]
+    priority: NotRequired[int | None]
     """
     Who to assign the issue to when creating a new issue. Has no effect on existing issues.
     In the format of an Actor identifier, as defined in `Actor.from_identifier`
     """
+
+
+# Per-type responses narrow `type` and `evidenceData`, which a TypedDict subclass can't override.
+class BaseIssueOccurrenceResponse(TypedDict):
+    id: Annotated[str, ApiDescription("ID of the occurrence")]
+    projectId: Annotated[int, ApiDescription("ID of the project")]
+    eventId: Annotated[str, ApiDescription("ID of the event the occurrence belongs to")]
+    fingerprint: Annotated[
+        list[str], ApiDescription("Fingerprint that groups the occurrence into an issue")
+    ]
+    issueTitle: Annotated[str, ApiDescription("Title of the issue")]
+    subtitle: Annotated[str, ApiDescription("Subtitle of the issue")]
+    resourceId: Annotated[
+        str | None,
+        ApiDescription(
+            "ID of the resource the occurrence is about, such as a monitor. Null when not set"
+        ),
+    ]
+    evidenceDisplay: Annotated[
+        list[IssueEvidenceData], ApiDescription("Evidence to show on the issue")
+    ]
+    detectionTime: Annotated[
+        float, ApiDescription("When the problem was detected, as a Unix timestamp in seconds")
+    ]
+    level: Annotated[
+        str | None, ApiDescription("Level of the occurrence, such as error or warning")
+    ]
+    culprit: Annotated[str | None, ApiDescription("Culprit of the occurrence")]
+    assignee: Annotated[
+        str | None, ApiDescription("Actor the issue is assigned to, such as user:1 or team:1")
+    ]
+    priority: Annotated[
+        int | None, ApiDescription("Initial priority of the issue: 25 low, 50 medium or 75 high")
+    ]
+
+
+class IssueOccurrenceResponse(BaseIssueOccurrenceResponse):
+    """An issue occurrence of any type. `evidenceData` keys are camelCase."""
+
+    type: Annotated[int, ApiDescription("Group type ID of the occurrence")]
+    evidenceData: Annotated[
+        dict[str, Any], ApiDescription("Data of the occurrence. Its keys depend on the group type")
+    ]
 
 
 @dataclass(frozen=True)
@@ -93,9 +144,11 @@ class IssueOccurrence:
     type: type[GroupType]
     detection_time: datetime
     level: str
-    culprit: str
-    initial_issue_priority: int | None = None
+    culprit: str | None
+    priority: int | None = None
     assignee: Actor | None = None
+    # `initial_issue_priority` is deprecated, use `priority` instead
+    initial_issue_priority: int | None = None
 
     def __post_init__(self) -> None:
         if not is_aware(self.detection_time):
@@ -118,7 +171,7 @@ class IssueOccurrence:
             "detection_time": self.detection_time.timestamp(),
             "level": self.level,
             "culprit": self.culprit,
-            "initial_issue_priority": self.initial_issue_priority,
+            "priority": self.priority,
             "assignee": self.assignee.identifier if self.assignee else None,
         }
 
@@ -134,6 +187,10 @@ class IssueOccurrence:
         if not culprit:
             culprit = ""
 
+        # When getting the priority, we fallback to the deprecated initial_issue_priority if specified.
+        # This ensures we don't break existing uses of the `initial_issue_priority` field.
+        priority = cast(int | None, data.get("priority", data.get("initial_issue_priority", None)))
+
         assignee = None
         try:
             # Note that this can cause IO, but in practice this will happen only the first time that
@@ -141,10 +198,10 @@ class IssueOccurrence:
             # that, so subsequent fetches won't cause IO.
             assignee = Actor.from_identifier(data.get("assignee"))
         except ValidationError:
-            logging.exception("Failed to parse assignee actor identifier")
+            logger.exception("Failed to parse assignee actor identifier")
         except Exception:
             # We never want this to cause parsing an occurrence to fail
-            logging.exception("Unexpected error parsing assignee")
+            logger.exception("Unexpected error parsing assignee")
         return cls(
             data["id"],
             data["project_id"],
@@ -160,10 +217,10 @@ class IssueOccurrence:
                 for evidence in data["evidence_display"]
             ],
             get_group_type_by_type_id(data["type"]),
-            cast(datetime, parse_timestamp(data["detection_time"])),
+            parse_timestamp(data["detection_time"]),
             level,
             culprit,
-            data.get("initial_issue_priority"),
+            priority,
             assignee,
         )
 

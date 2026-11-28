@@ -1,104 +1,79 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import {ProductSolution} from 'sentry/components/onboarding/gettingStartedDoc/types';
+import {ConfigStore} from 'sentry/stores/configStore';
+
+import {ProductSolution} from './gettingStartedDoc/types';
 import {
+  getDisabledProducts,
   platformProductAvailability,
   ProductSelection,
-} from 'sentry/components/onboarding/productSelection';
-import ConfigStore from 'sentry/stores/configStore';
+} from './productSelection';
 
-describe('Onboarding Product Selection', function () {
+describe('Onboarding Product Selection', () => {
   const organization = OrganizationFixture({
-    features: ['session-replay', 'performance-view', 'profiling-view'],
+    features: ['session-replay', 'profiling-view'],
   });
 
-  beforeEach(function () {
+  beforeEach(() => {
     ConfigStore.init();
   });
 
-  it('renders default state', async function () {
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {
-            product: [
-              ProductSolution.PERFORMANCE_MONITORING,
-              ProductSolution.SESSION_REPLAY,
-            ],
-          },
-        },
-        params: {},
-      },
-    });
+  it('renders default state', async () => {
+    const initialQuery = {
+      product: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.SESSION_REPLAY],
+    };
 
-    render(<ProductSelection organization={organization} platform="javascript-react" />, {
-      router,
-    });
+    const {router} = render(
+      <ProductSelection organization={organization} platform="javascript-react" />,
+      {initialRouterConfig: {location: {pathname: '/', query: initialQuery}}}
+    );
 
     // Error monitoring shall be checked and disabled by default
-    expect(screen.getByRole('checkbox', {name: 'Error Monitoring'})).toBeChecked();
+    expect(screen.getByRole('presentation', {name: 'Error Monitoring'})).toBeChecked();
 
     // Tooltip with explanation shall be displayed on hover
-    await userEvent.hover(screen.getByRole('checkbox', {name: 'Error Monitoring'}));
+    await userEvent.hover(screen.getByRole('presentation', {name: 'Error Monitoring'}));
     expect(
       await screen.findByText(/Let's admit it, we all have errors/)
     ).toBeInTheDocument();
 
-    // Try to uncheck error monitoring
-    await userEvent.click(screen.getByRole('checkbox', {name: 'Error Monitoring'}));
-    await waitFor(() => expect(router.push).not.toHaveBeenCalled());
+    // Try to uncheck error monitoring - should not change URL since it's always required
+    await userEvent.click(screen.getByRole('presentation', {name: 'Error Monitoring'}));
+    expect(router.location.query).toEqual(initialQuery);
 
     // Tracing shall be checked and enabled by default
-    expect(screen.getByRole('checkbox', {name: 'Tracing'})).toBeChecked();
-    expect(screen.getByRole('checkbox', {name: 'Tracing'})).toBeEnabled();
+    expect(screen.getByRole('presentation', {name: 'Tracing'})).toBeChecked();
+    expect(screen.getByRole('presentation', {name: 'Tracing'})).toBeEnabled();
 
     // Tooltip with explanation shall be displayed on hover
-    await userEvent.hover(screen.getByRole('checkbox', {name: 'Tracing'}));
+    await userEvent.hover(screen.getByRole('presentation', {name: 'Tracing'}));
     expect(
       await screen.findByText(/Automatic performance issue detection/)
     ).toBeInTheDocument();
 
     // Uncheck tracing
-    await userEvent.click(screen.getByRole('checkbox', {name: 'Tracing'}));
-    await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith({
-        pathname: undefined,
-        query: {product: [ProductSolution.SESSION_REPLAY]},
-      })
-    );
+    await userEvent.click(screen.getByRole('presentation', {name: 'Tracing'}));
+    expect(router.location.query).toEqual({product: ProductSolution.SESSION_REPLAY});
 
     // Session replay shall be checked and enabled by default
-    expect(screen.getByRole('checkbox', {name: 'Session Replay'})).toBeChecked();
-    expect(screen.getByRole('checkbox', {name: 'Session Replay'})).toBeEnabled();
+    expect(screen.getByRole('presentation', {name: 'Session Replay'})).toBeChecked();
+    expect(screen.getByRole('presentation', {name: 'Session Replay'})).toBeEnabled();
 
-    // Uncheck sesseion replay
-    await userEvent.click(screen.getByRole('checkbox', {name: 'Session Replay'}));
-    await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith({
-        pathname: undefined,
-        query: {product: [ProductSolution.PERFORMANCE_MONITORING]},
-      })
-    );
+    // Uncheck session replay (after tracing was already unchecked, so now both are removed)
+    await userEvent.click(screen.getByRole('presentation', {name: 'Session Replay'}));
+    expect(router.location.query).toEqual({});
 
     // Tooltip with explanation shall be displayed on hover
-    await userEvent.hover(screen.getByRole('checkbox', {name: 'Session Replay'}));
+    await userEvent.hover(screen.getByRole('presentation', {name: 'Session Replay'}));
     expect(
       await screen.findByText(/Video-like reproductions of user sessions/)
     ).toBeInTheDocument();
   });
 
-  it('renders disabled product', async function () {
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {product: [ProductSolution.SESSION_REPLAY]},
-        },
-        params: {},
-      },
-    });
+  it('renders disabled product', async () => {
+    const initialQuery = {product: ProductSolution.SESSION_REPLAY};
 
     const disabledProducts = {
       [ProductSolution.PERFORMANCE_MONITORING]: {
@@ -106,21 +81,19 @@ describe('Onboarding Product Selection', function () {
       },
     };
 
-    render(
+    const {router} = render(
       <ProductSelection
         organization={organization}
         disabledProducts={disabledProducts}
         platform="javascript-react"
       />,
-      {
-        router,
-      }
+      {initialRouterConfig: {location: {pathname: '/', query: initialQuery}}}
     );
 
     // Tracing shall be unchecked and disabled by default
-    expect(screen.getByRole('checkbox', {name: 'Tracing'})).toBeDisabled();
-    expect(screen.getByRole('checkbox', {name: 'Tracing'})).not.toBeChecked();
-    await userEvent.hover(screen.getByRole('checkbox', {name: 'Tracing'}));
+    expect(screen.getByRole('presentation', {name: 'Tracing'})).toBeDisabled();
+    expect(screen.getByRole('presentation', {name: 'Tracing'})).not.toBeChecked();
+    await userEvent.hover(screen.getByRole('presentation', {name: 'Tracing'}));
 
     // A tooltip with explanation why the option is disabled shall be displayed on hover
     expect(
@@ -128,112 +101,126 @@ describe('Onboarding Product Selection', function () {
         disabledProducts[ProductSolution.PERFORMANCE_MONITORING].reason
       )
     ).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('checkbox', {name: 'Tracing'}));
+    await userEvent.click(screen.getByRole('presentation', {name: 'Tracing'}));
 
-    // Try to uncheck tracing
-    await waitFor(() => expect(router.push).not.toHaveBeenCalled());
+    // Clicking disabled tracing should not change the URL
+    await waitFor(() => expect(router.location.query).toEqual(initialQuery));
   });
 
-  it('does not render Session Replay', async function () {
+  it('explains disabled org features without self-hosted wording on SaaS', () => {
+    ConfigStore.set('isSelfHosted', false);
+
+    const disabledProducts = getDisabledProducts(OrganizationFixture({features: []}));
+
+    expect(disabledProducts[ProductSolution.LOGS]?.reason).toBe(
+      "This feature isn't enabled for your organization."
+    );
+  });
+
+  it('explains disabled org features as an installation setting on self-hosted', () => {
+    ConfigStore.set('isSelfHosted', true);
+
+    const disabledProducts = getDisabledProducts(OrganizationFixture({features: []}));
+
+    expect(disabledProducts[ProductSolution.LOGS]?.reason).toBe(
+      'This feature is not enabled on your Sentry installation.'
+    );
+  });
+
+  it('drops disabled products from the URL selection', async () => {
+    const handleLoad = jest.fn();
+    const initialQuery = {
+      product: [ProductSolution.METRICS, ProductSolution.PERFORMANCE_MONITORING],
+    };
+
+    const {router} = render(
+      <ProductSelection
+        organization={organization}
+        platform="python"
+        onLoad={handleLoad}
+      />,
+      {initialRouterConfig: {location: {pathname: '/', query: initialQuery}}}
+    );
+
+    expect(
+      screen.getByRole('presentation', {name: 'Application Metrics'})
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('presentation', {name: 'Application Metrics'})
+    ).not.toBeChecked();
+    expect(screen.getByRole('presentation', {name: 'Tracing'})).toBeChecked();
+    expect(handleLoad).toHaveBeenCalledWith([ProductSolution.PERFORMANCE_MONITORING]);
+    await waitFor(() =>
+      expect(router.location.query).toEqual({
+        product: ProductSolution.PERFORMANCE_MONITORING,
+      })
+    );
+  });
+
+  it('does not render Session Replay if not available for the platform', () => {
     platformProductAvailability['javascript-react'] = [
       ProductSolution.PERFORMANCE_MONITORING,
     ];
 
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {product: [ProductSolution.SESSION_REPLAY]},
-        },
-        params: {},
-      },
-    });
+    const initialQuery = {product: ProductSolution.SESSION_REPLAY};
 
-    render(<ProductSelection organization={organization} platform="javascript-react" />, {
-      router,
-    });
+    const {router} = render(
+      <ProductSelection organization={organization} platform="javascript-react" />,
+      {initialRouterConfig: {location: {pathname: '/', query: initialQuery}}}
+    );
 
     expect(
-      screen.queryByRole('checkbox', {name: 'Session Replay'})
+      screen.queryByRole('presentation', {name: 'Session Replay'})
     ).not.toBeInTheDocument();
 
-    // router.replace is called to remove session-replay from query
-    await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith(
-        expect.objectContaining({
-          query: expect.objectContaining({
-            product: [ProductSolution.PERFORMANCE_MONITORING],
-          }),
-        })
-      )
-    );
+    // URL should remain unchanged
+    expect(router.location.query).toEqual(initialQuery);
   });
 
-  it('render Profiling', async function () {
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {product: [ProductSolution.PERFORMANCE_MONITORING]},
-        },
-        params: {},
-      },
-    });
+  it('does render Profiling if available for the platform', () => {
+    const initialQuery = {product: ProductSolution.PERFORMANCE_MONITORING};
 
-    render(<ProductSelection organization={organization} platform="python-django" />, {
-      router,
-    });
-
-    expect(screen.getByRole('checkbox', {name: 'Profiling'})).toBeInTheDocument();
-
-    // router.replace is called to add profiling from query
-    await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith(
-        expect.objectContaining({
-          query: expect.objectContaining({
-            product: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-          }),
-        })
-      )
+    const {router} = render(
+      <ProductSelection organization={organization} platform="python-django" />,
+      {initialRouterConfig: {location: {pathname: '/', query: initialQuery}}}
     );
+
+    expect(screen.getByRole('presentation', {name: 'Profiling'})).toBeInTheDocument();
+
+    // URL should remain unchanged
+    expect(router.location.query).toEqual(initialQuery);
   });
 
-  it('renders with non-errors features disabled for errors only self-hosted', function () {
+  it('renders with non-errors features disabled for errors only self-hosted', () => {
     platformProductAvailability['javascript-react'] = [
       ProductSolution.PERFORMANCE_MONITORING,
       ProductSolution.SESSION_REPLAY,
     ];
 
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {product: [ProductSolution.SESSION_REPLAY]},
-        },
-        params: {},
-      },
-    });
-
     ConfigStore.set('isSelfHostedErrorsOnly', true);
 
     render(<ProductSelection organization={organization} platform="javascript-react" />, {
-      router,
-    });
-
-    expect(screen.getByRole('checkbox', {name: 'Error Monitoring'})).toBeEnabled();
-
-    expect(screen.getByRole('checkbox', {name: 'Tracing'})).toBeDisabled();
-
-    expect(screen.getByRole('checkbox', {name: 'Session Replay'})).toBeDisabled();
-  });
-
-  it('triggers onChange callback', async function () {
-    const {router} = initializeOrg({
-      router: {
-        location: {
-          query: {product: [ProductSolution.PERFORMANCE_MONITORING]},
-        },
-        params: {},
+      initialRouterConfig: {
+        location: {pathname: '/', query: {product: [ProductSolution.SESSION_REPLAY]}},
       },
     });
 
+    expect(screen.getByRole('presentation', {name: 'Error Monitoring'})).toBeDisabled();
+    expect(screen.getByRole('presentation', {name: 'Tracing'})).toBeDisabled();
+    expect(screen.getByRole('presentation', {name: 'Session Replay'})).toBeDisabled();
+  });
+
+  it('does not select any products by default', () => {
+    const {router} = render(
+      <ProductSelection organization={organization} platform="python" />,
+      {initialRouterConfig: {location: {pathname: '/', query: {}}}}
+    );
+
+    // URL should remain unchanged (no products auto-selected)
+    expect(router.location.query).toEqual({});
+  });
+
+  it('triggers onChange callback', async () => {
     const handleChange = jest.fn();
 
     render(
@@ -243,11 +230,35 @@ describe('Onboarding Product Selection', function () {
         onChange={handleChange}
       />,
       {
-        router,
+        initialRouterConfig: {
+          location: {
+            pathname: '/',
+            query: {product: [ProductSolution.PERFORMANCE_MONITORING]},
+          },
+        },
       }
     );
 
-    await userEvent.click(screen.getByRole('checkbox', {name: 'Profiling'}));
-    expect(handleChange).toHaveBeenCalledWith(['performance-monitoring', 'profiling']);
+    await userEvent.click(screen.getByRole('presentation', {name: 'Profiling'}));
+    expect(handleChange).toHaveBeenCalledWith({
+      previousProducts: ['performance-monitoring'],
+      products: ['performance-monitoring', 'profiling'],
+    });
+  });
+
+  it('does not overwrite URL products if others are present', () => {
+    const initialQuery = {
+      product: ['invalid-product', ProductSolution.PERFORMANCE_MONITORING],
+    };
+
+    const {router} = render(
+      <ProductSelection organization={organization} platform="javascript-react" />,
+      {initialRouterConfig: {location: {pathname: '/', query: initialQuery}}}
+    );
+
+    expect(screen.getByRole('presentation', {name: 'Tracing'})).toBeChecked();
+
+    // URL should remain unchanged
+    expect(router.location.query).toEqual(initialQuery);
   });
 });

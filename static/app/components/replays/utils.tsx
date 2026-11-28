@@ -1,4 +1,4 @@
-import type {ReplayFrame, SpanFrame, VideoEvent} from 'sentry/utils/replays/types';
+import type {ReplayFrame, VideoEvent} from 'sentry/utils/replays/types';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -17,7 +17,7 @@ const HOUR = 60 * MINUTE;
  * @param minWidth Minimum space for each column, pixels. Ex: So we can show formatted time like `1:00:00` between major ticks
  * @returns
  */
-export function countColumns(durationMs: number, width: number, minWidth: number = 50) {
+export function countColumns(durationMs: number, width: number, minWidth = 50) {
   let maxCols = Math.floor(width / minWidth);
   const remainder = durationMs - maxCols * width > 0 ? 1 : 0;
   maxCols -= remainder;
@@ -39,7 +39,7 @@ export function countColumns(durationMs: number, width: number, minWidth: number
     1 * SECOND,
   ];
 
-  const timeBasedCols = timeOptions.reduce<Map<number, number>>((map, time) => {
+  const timeBasedCols = timeOptions.reduce((map, time) => {
     map.set(time, Math.floor(durationMs / time));
     return map;
   }, new Map());
@@ -78,81 +78,16 @@ export function getFramesByColumn(
     return [column, frame] as [number, ReplayFrame];
   });
 
-  const framesByColumn = columnFramePairs.reduce<Map<number, ReplayFrame[]>>(
-    (map, [column, frame]) => {
-      if (map.has(column)) {
-        map.get(column)?.push(frame);
-      } else {
-        map.set(column, [frame]);
-      }
-      return map;
-    },
-    new Map()
-  );
+  const framesByColumn = columnFramePairs.reduce((map, [column, frame]) => {
+    if (map.has(column)) {
+      map.get(column)?.push(frame);
+    } else {
+      map.set(column, [frame]);
+    }
+    return map;
+  }, new Map());
 
   return framesByColumn;
-}
-
-type FlattenedSpanRange = {
-  /**
-   * Duration of this range
-   */
-  duration: number;
-  /**
-   * Absolute time in ms when the range ends
-   */
-  endTimestamp: number;
-  /**
-   * Number of spans that got flattened into this range
-   */
-  frameCount: number;
-  /**
-   * Absolute time in ms when the span starts
-   */
-  startTimestamp: number;
-};
-
-function doesOverlap(a: FlattenedSpanRange, b: FlattenedSpanRange) {
-  const bStartsWithinA =
-    a.startTimestamp <= b.startTimestamp && b.startTimestamp <= a.endTimestamp;
-  const bEndsWithinA =
-    a.startTimestamp <= b.endTimestamp && b.endTimestamp <= a.endTimestamp;
-  return bStartsWithinA || bEndsWithinA;
-}
-
-export function flattenFrames(frames: SpanFrame[]): FlattenedSpanRange[] {
-  if (!frames.length) {
-    return [];
-  }
-
-  const [first, ...rest] = frames.map((span): FlattenedSpanRange => {
-    return {
-      frameCount: 1,
-      startTimestamp: span.timestampMs,
-      endTimestamp: span.endTimestampMs,
-      duration: span.endTimestampMs - span.timestampMs,
-    };
-  });
-
-  const flattened = [first!];
-
-  for (const span of rest) {
-    let overlap = false;
-    for (const range of flattened) {
-      if (doesOverlap(range, span)) {
-        overlap = true;
-        range.frameCount += 1;
-        range.startTimestamp = Math.min(range.startTimestamp, span.startTimestamp);
-        range.endTimestamp = Math.max(range.endTimestamp, span.endTimestamp);
-        range.duration = range.endTimestamp - range.startTimestamp;
-        break;
-      }
-    }
-    if (!overlap) {
-      flattened.push(span);
-    }
-  }
-  return flattened;
 }
 
 /**

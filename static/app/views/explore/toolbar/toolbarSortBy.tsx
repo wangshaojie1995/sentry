@@ -1,159 +1,82 @@
-import {useCallback, useMemo} from 'react';
+import {useMemo} from 'react';
 import styled from '@emotion/styled';
 
-import type {SelectKey, SelectOption} from 'sentry/components/compactSelect';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import {Tooltip} from 'sentry/components/tooltip';
+import type {SelectKey, SelectOption} from '@sentry/scraps/compactSelect';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t} from 'sentry/locale';
 import type {Sort} from 'sentry/utils/discover/fields';
 import {
-  classifyTagKey,
-  parseFunction,
-  prettifyParsedFunction,
-  prettifyTagKey,
-} from 'sentry/utils/discover/fields';
-import {TypeBadge} from 'sentry/views/explore/components/typeBadge';
-import {useExploreMode} from 'sentry/views/explore/contexts/pageParamsContext';
+  ToolbarHeader,
+  ToolbarLabel,
+  ToolbarRow,
+  ToolbarSection,
+} from 'sentry/views/explore/components/toolbar/styles';
 import {Mode} from 'sentry/views/explore/contexts/pageParamsContext/mode';
-import type {Visualize} from 'sentry/views/explore/contexts/pageParamsContext/visualizes';
-import {useSpanTags} from 'sentry/views/explore/contexts/spanTagsContext';
+import {useSortByFields} from 'sentry/views/explore/hooks/useSortByFields';
 import {Tab, useTab} from 'sentry/views/explore/hooks/useTab';
+import {
+  useQueryParamsAggregateSortBys,
+  useQueryParamsFields,
+  useQueryParamsGroupBys,
+  useQueryParamsMode,
+  useQueryParamsSortBys,
+  useQueryParamsVisualizes,
+  useSetQueryParamsAggregateSortBys,
+  useSetQueryParamsSortBys,
+} from 'sentry/views/explore/queryParams/context';
+import {TraceItemDataset} from 'sentry/views/explore/types';
+import {isHeatMapAggregate} from 'sentry/views/explore/utils/heatMapAggregate';
 
-import {ToolbarHeader, ToolbarLabel, ToolbarRow, ToolbarSection} from './styles';
+export function ToolbarSortBy() {
+  const mode = useQueryParamsMode();
+  const fields = useQueryParamsFields();
+  const groupBys = useQueryParamsGroupBys();
+  const visualizes = useQueryParamsVisualizes();
 
-interface ToolbarSortByProps {
-  fields: string[];
-  groupBys: string[];
-  setSorts: (newSorts: Sort[]) => void;
-  sorts: Sort[];
-  visualizes: Visualize[];
-}
+  const sampleSortBys = useQueryParamsSortBys();
+  const setSampleSortBys = useSetQueryParamsSortBys();
+  const aggregateSortBys = useQueryParamsAggregateSortBys();
+  const setAggregateSortBys = useSetQueryParamsAggregateSortBys();
+  const [sorts, setSorts] =
+    mode === Mode.SAMPLES
+      ? [sampleSortBys, setSampleSortBys]
+      : [aggregateSortBys, setAggregateSortBys];
 
-export function ToolbarSortBy({
-  fields,
-  groupBys,
-  setSorts,
-  sorts,
-  visualizes,
-}: ToolbarSortByProps) {
-  const mode = useExploreMode();
   const [tab] = useTab();
 
   // traces table is only sorted by timestamp so disable the sort by
   const disabled = mode === Mode.SAMPLES && tab === Tab.TRACE;
 
-  const numberTags = useSpanTags('number');
-  const stringTags = useSpanTags('string');
+  const spansConfig = {traceItemType: TraceItemDataset.SPANS, enabled: true};
 
-  const fieldOptions: Array<SelectOption<string>> = useMemo(() => {
-    const uniqueOptions: string[] = [];
-    if (mode === Mode.SAMPLES) {
-      for (const field of fields) {
-        if (!uniqueOptions.includes(field)) {
-          uniqueOptions.push(field);
-        }
-      }
-    } else {
-      for (const visualize of visualizes) {
-        for (const yAxis of visualize.yAxes) {
-          if (!uniqueOptions.includes(yAxis)) {
-            uniqueOptions.push(yAxis);
-          }
-        }
-      }
-      for (const groupBy of groupBys) {
-        if (!uniqueOptions.includes(groupBy)) {
-          uniqueOptions.push(groupBy);
-        }
-      }
+  const fieldOptions = useSortByFields({
+    config: spansConfig,
+    fields,
+    yAxes: visualizes.map(v => v.yAxis).filter(yAxis => !isHeatMapAggregate(yAxis)),
+    groupBys,
+    mode,
+  });
+
+  const setSortField = (i: number, {value}: SelectOption<SelectKey>) => {
+    if (sorts[i] && typeof value === 'string') {
+      setSorts([{field: value, kind: sorts[i].kind}]);
     }
-
-    const options = uniqueOptions.filter(Boolean).map(field => {
-      const tag = stringTags[field] ?? numberTags[field] ?? null;
-      if (tag) {
-        return {
-          label: tag.name,
-          value: field,
-          textValue: tag.name,
-          trailingItems: <TypeBadge kind={tag?.kind} />,
-        };
-      }
-
-      const func = parseFunction(field);
-      if (func) {
-        const formatted = prettifyParsedFunction(func);
-        return {
-          label: formatted,
-          value: field,
-          textValue: formatted,
-          trailingItems: <TypeBadge func={func} />,
-        };
-      }
-      return {
-        label: prettifyTagKey(field),
-        value: field,
-        textValue: field,
-        trailingItems: <TypeBadge kind={classifyTagKey(field)} />,
-      };
-    });
-
-    options.sort((a, b) => {
-      if (a.label < b.label) {
-        return -1;
-      }
-
-      if (a.label > b.label) {
-        return 1;
-      }
-
-      return 0;
-    });
-
-    return options;
-  }, [fields, groupBys, mode, numberTags, stringTags, visualizes]);
-
-  const setSortField = useCallback(
-    (i: number, {value}: SelectOption<SelectKey>) => {
-      if (sorts[i] && typeof value === 'string') {
-        setSorts([
-          {
-            field: value,
-            kind: sorts[i].kind,
-          },
-        ]);
-      }
-    },
-    [setSorts, sorts]
-  );
+  };
 
   const kindOptions: Array<SelectOption<Sort['kind']>> = useMemo(() => {
     return [
-      {
-        label: 'Desc',
-        value: 'desc',
-        textValue: t('Descending'),
-      },
-      {
-        label: 'Asc',
-        value: 'asc',
-        textValue: t('Ascending'),
-      },
+      {label: 'Desc', value: 'desc', textValue: t('Descending')},
+      {label: 'Asc', value: 'asc', textValue: t('Ascending')},
     ];
   }, []);
 
-  const setSortKind = useCallback(
-    (i: number, {value}: SelectOption<SelectKey>) => {
-      if (sorts[i]) {
-        setSorts([
-          {
-            field: sorts[i].field,
-            kind: value as Sort['kind'],
-          },
-        ]);
-      }
-    },
-    [setSorts, sorts]
-  );
+  const setSortKind = (i: number, {value}: SelectOption<SelectKey>) => {
+    if (sorts[i]) {
+      setSorts([{field: sorts[i].field, kind: value as Sort['kind']}]);
+    }
+  };
 
   let toolbarRow = (
     <ToolbarRow>
@@ -202,7 +125,7 @@ const FullWidthTooltip = styled(Tooltip)`
   width: 100%;
 `;
 
-const ColumnCompactSelect = styled(CompactSelect)`
+export const ColumnCompactSelect = styled(CompactSelect)`
   flex: 1 1;
   min-width: 0;
 
@@ -211,7 +134,7 @@ const ColumnCompactSelect = styled(CompactSelect)`
   }
 `;
 
-const DirectionCompactSelect = styled(CompactSelect)`
+export const DirectionCompactSelect = styled(CompactSelect)`
   width: 90px;
 
   > button {

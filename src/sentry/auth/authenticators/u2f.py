@@ -1,10 +1,15 @@
+from __future__ import annotations
+
+import logging
 from base64 import urlsafe_b64encode
 from functools import cached_property
 from time import time
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import orjson
 from cryptography.exceptions import InvalidKey, InvalidSignature
+from django.conf import settings
 from django.http.request import HttpRequest
 from django.urls import reverse
 from django.utils.functional import classproperty
@@ -24,12 +29,18 @@ from sentry.utils.http import absolute_uri
 
 from .base import ActivationChallengeResult, AuthenticatorInterface
 
+logger = logging.getLogger(__name__)
 
-def decode_credential_id(device):
+if TYPE_CHECKING:
+    from sentry.users.models.authenticator import Authenticator
+    from sentry.users.models.user import User
+
+
+def decode_credential_id(device: dict[str, Any]) -> str:
     return urlsafe_b64encode(device["binding"].credential_data.credential_id).decode("ascii")
 
 
-def create_credential_object(registeredKey):
+def create_credential_object(registeredKey: dict[str, str]) -> base.AttestedCredentialData:
     return base.AttestedCredentialData.from_ctap1(
         websafe_decode(registeredKey["keyHandle"]),
         websafe_decode(registeredKey["publicKey"]),
@@ -37,20 +48,17 @@ def create_credential_object(registeredKey):
 
 
 def _get_url_prefix() -> str:
-    return options.get("system.url-prefix")
+    url_prefix = options.get("system.url-prefix")
+    return url_prefix
 
 
 class U2fInterface(AuthenticatorInterface):
     type = 3
     interface_id = "u2f"
     configure_button = _("Configure")
-    name = _("U2F (Universal 2nd Factor)")
+    name = _("Passkey / Biometric / Security Key")
     description = _(
-        "Authenticate with a U2F hardware device. This is a "
-        "device like a Yubikey or something similar which "
-        "supports FIDO's U2F specification. This also requires "
-        "a browser which supports this system (like Google "
-        "Chrome)."
+        "Authenticate using a Passkey, Biometrics, or a physical security key such as a YubiKey."
     )
     allow_multi_enrollment = True
 
@@ -68,7 +76,11 @@ class U2fInterface(AuthenticatorInterface):
     def webauthn_registration_server(self) -> Fido2Server:
         return Fido2Server(self.rp)
 
-    def __init__(self, authenticator=None, status=EnrollmentStatus.EXISTING):
+    def __init__(
+        self,
+        authenticator: Authenticator | None = None,
+        status: EnrollmentStatus = EnrollmentStatus.EXISTING,
+    ) -> None:
         super().__init__(authenticator, status)
 
         self.webauthn_authentication_server = U2FFido2Server(
@@ -76,24 +88,24 @@ class U2fInterface(AuthenticatorInterface):
         )
 
     @classproperty
-    def u2f_app_id(cls):
+    def u2f_app_id(cls) -> str:
         rv = options.get("u2f.app-id")
         return rv or absolute_uri(reverse("sentry-u2f-app-id"))
 
     @classproperty
-    def u2f_facets(cls):
-        facets = options.get("u2f.facets")
+    def u2f_facets(cls) -> list[str]:
+        facets = settings.SENTRY_U2F_FACETS
         if not facets:
             return [_get_url_prefix()]
         return [x.rstrip("/") for x in facets]
 
     @classproperty
-    def is_available(cls):
+    def is_available(cls) -> bool:
         url_prefix = _get_url_prefix()
-        return url_prefix and url_prefix.startswith("https://")
+        return bool(url_prefix) and url_prefix.startswith("https://")
 
-    def _get_kept_devices(self, key):
-        def _key_does_not_match(device):
+    def _get_kept_devices(self, key: str) -> list[dict[str, Any]]:
+        def _key_does_not_match(device: dict[str, Any]) -> bool:
             if isinstance(device["binding"], AuthenticatorData):
                 return decode_credential_id(device) != key
             else:
@@ -101,10 +113,10 @@ class U2fInterface(AuthenticatorInterface):
 
         return [device for device in self.config.get("devices", ()) if _key_does_not_match(device)]
 
-    def generate_new_config(self):
+    def generate_new_config(self) -> dict[str, Any]:
         return {}
 
-    def start_enrollment(self, user):
+    def start_enrollment(self, user: User) -> tuple[cbor, Fido2Server]:
         credentials = self.credentials()
         registration_data, state = self.webauthn_registration_server.register_begin(
             user={
@@ -119,7 +131,7 @@ class U2fInterface(AuthenticatorInterface):
         )
         return cbor.encode(registration_data), state
 
-    def get_u2f_devices(self):
+    def get_u2f_devices(self) -> list[AuthenticatorData | DeviceRegistration]:
         rv = []
         for data in self.config.get("devices", ()):
             # XXX: The previous version of python-u2flib-server didn't store
@@ -132,7 +144,7 @@ class U2fInterface(AuthenticatorInterface):
                 rv.append(DeviceRegistration(data["binding"]))
         return rv
 
-    def credentials(self):
+    def credentials(self) -> list[base.AttestedCredentialData]:
         credentials = []
         # there are 2 types of registered keys from the registered devices, those with type
         # AuthenticatorData are those from WebAuthn registered devices that we don't have to modify
@@ -144,7 +156,7 @@ class U2fInterface(AuthenticatorInterface):
                 credentials.append(create_credential_object(device))
         return credentials
 
-    def remove_u2f_device(self, key):
+    def remove_u2f_device(self, key: str) -> bool:
         """Removes a U2F device but never removes the last one.  This returns
         False if the last device would be removed.
         """
@@ -155,15 +167,18 @@ class U2fInterface(AuthenticatorInterface):
             return True
         return False
 
-    def get_device_name(self, key):
+    def get_device_name(self, key: str) -> str | None:
         for device in self.config.get("devices", ()):
             if isinstance(device["binding"], AuthenticatorData):
                 if decode_credential_id(device) == key:
-                    return device["name"]
+                    name = device["name"]
+                    return name
             elif device["binding"]["keyHandle"] == key:
-                return device["name"]
+                name = device["name"]
+                return name
+        return None
 
-    def get_registered_devices(self):
+    def get_registered_devices(self) -> list[dict[str, Any]]:
         rv = []
         for device in self.config.get("devices", ()):
             if isinstance(device["binding"], AuthenticatorData):
@@ -187,7 +202,13 @@ class U2fInterface(AuthenticatorInterface):
         rv.sort(key=lambda x: x["name"])
         return rv
 
-    def try_enroll(self, enrollment_data, response_data, device_name=None, state=None):
+    def try_enroll(
+        self,
+        enrollment_data: str,
+        response_data: str,
+        device_name: str | None = None,
+        state: dict[str, Any] | None = None,
+    ) -> None:
         data = orjson.loads(response_data)
         client_data = ClientData(websafe_decode(data["response"]["clientDataJSON"]))
         att_obj = base.AttestationObject(websafe_decode(data["response"]["attestationObject"]))
@@ -205,11 +226,21 @@ class U2fInterface(AuthenticatorInterface):
         request.session["webauthn_authentication_state"] = state
         return ActivationChallengeResult(challenge=cbor.encode(challenge["publicKey"]))
 
-    def validate_response(self, request: HttpRequest, challenge, response):
+    def validate_response(
+        self, request: HttpRequest, challenge: bytes | None, response: dict[str, Any]
+    ) -> bool:
+        state = request.session.get("webauthn_authentication_state")
+        if state is None:
+            logger.warning(
+                "u2f_authentication.missing_session_state",
+                extra={"user_id": getattr(request.user, "id", None)},
+            )
+            return False
+
         try:
             credentials = self.credentials()
             self.webauthn_authentication_server.authenticate_complete(
-                state=request.session.get("webauthn_authentication_state"),
+                state=state,
                 credentials=credentials,
                 credential_id=websafe_decode(response["keyHandle"]),
                 client_data=ClientData(websafe_decode(response["clientData"])),

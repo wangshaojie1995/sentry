@@ -3,29 +3,28 @@ import type {Location} from 'history';
 import {
   type ContextItem,
   getOrderedContextItems,
-} from 'sentry/components/events/contexts';
+} from 'sentry/components/events/contexts/contextItems';
 import {
   getContextTitle,
   getContextType,
   getFormattedContextData,
 } from 'sentry/components/events/contexts/utils';
 import type {TagTreeContent} from 'sentry/components/events/eventTags/eventTagsTree';
-import type {Event, EventTag} from 'sentry/types/event';
+import {t} from 'sentry/locale';
+import type {Event, EventTagWithMeta} from 'sentry/types/event';
 import type {KeyValueListData} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
-import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
+import type {DetailedProject, Project} from 'sentry/types/project';
+import {defined} from 'sentry/utils/defined';
 
-export type HighlightTags = Required<Project>['highlightTags'];
-export type HighlightContext = Required<Project>['highlightContext'];
+export type HighlightTags = Required<DetailedProject>['highlightTags'];
+export type HighlightContext = Required<DetailedProject>['highlightContext'];
 
 interface ContextData extends ContextItem {
   data: KeyValueListData;
 }
 
 export const EMPTY_HIGHLIGHT_DEFAULT = '--';
-export const HIGHLIGHT_DOCS_LINK =
-  'https://docs.sentry.io/product/issues/issue-details/#event-highlights';
 
 /**
  * Helper function to use try HighlightContext saved values on multiple fields improve match rate.
@@ -38,27 +37,21 @@ function getFuzzyHighlightContext(
   const highlightContextSets: Record<ContextData['type'], Set<string>> = Object.entries(
     highlightContext
   ).reduce(
-    (hcSets, [ctxType, contextKeys]) => ({
-      ...hcSets,
-      [ctxType]: new Set(contextKeys),
-    }),
+    (hcSets, [ctxType, contextKeys]) => ({...hcSets, [ctxType]: new Set(contextKeys)}),
     {}
   );
   const title = getContextTitle({alias, type: contextType, value});
-  let highlightKey: string | undefined = undefined;
-  if (highlightContextSets.hasOwnProperty(alias)) {
+  let highlightKey: string | undefined;
+  if (Object.hasOwn(highlightContextSets, alias)) {
     highlightKey = alias;
-  } else if (highlightContextSets.hasOwnProperty(contextType)) {
+  } else if (Object.hasOwn(highlightContextSets, contextType)) {
     highlightKey = contextType;
-  } else if (highlightContextSets.hasOwnProperty(title)) {
+  } else if (Object.hasOwn(highlightContextSets, title)) {
     highlightKey = title;
   }
 
   if (!defined(highlightKey)) {
-    return {
-      highlightKey,
-      highlightItems: [],
-    };
+    return {highlightKey, highlightItems: []};
   }
 
   const highlightContextKeys = highlightContextSets[highlightKey]!;
@@ -68,10 +61,7 @@ function getFuzzyHighlightContext(
       highlightContextKeys.has(key) || highlightContextKeys.has(subject)
   );
 
-  return {
-    highlightKey,
-    highlightItems,
-  };
+  return {highlightKey, highlightItems};
 }
 
 export function getHighlightContextData({
@@ -155,18 +145,55 @@ export function getHighlightTagData({
   event: Event;
   highlightTags: HighlightTags;
 }): Array<Required<TagTreeContent>> {
-  const tagMap: Record<string, {meta: Record<string, any>; tag: EventTag}> =
-    event.tags.reduce((tm, tag, i) => {
-      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-      tm[tag.key] = {tag, meta: event._meta?.tags?.[i]};
-      return tm;
-    }, {});
+  const tagMap = event.tags.reduce<Record<string, EventTagWithMeta>>((tm, tag, i) => {
+    tm[tag.key] = {...tag, meta: event._meta?.tags?.[i]};
+    return tm;
+  }, {});
   return highlightTags.map(tagKey => ({
-    subtree: {},
+    subtree: new Map<string, TagTreeContent>(),
     meta: tagMap[tagKey]?.meta ?? {},
-    value: tagMap[tagKey]?.tag?.hasOwnProperty('value')
-      ? tagMap[tagKey]?.tag.value
-      : EMPTY_HIGHLIGHT_DEFAULT,
-    originalTag: tagMap[tagKey]?.tag ?? {key: tagKey, value: EMPTY_HIGHLIGHT_DEFAULT},
+    value:
+      tagMap[tagKey] && Object.hasOwn(tagMap[tagKey], 'value')
+        ? tagMap[tagKey]?.value
+        : EMPTY_HIGHLIGHT_DEFAULT,
+    original: tagMap[tagKey] ?? {key: tagKey, value: EMPTY_HIGHLIGHT_DEFAULT},
   }));
+}
+
+/**
+ * Returns a label that can be used in the Event Highlight Summary.
+ * Currently only used for JavaScript-based error events.
+ */
+export function getRuntimeLabelAndTooltip(
+  event: Event
+): {label: string; tooltip: string} | null {
+  if (event.type !== 'error' || !event.sdk?.name?.includes('javascript')) {
+    return null;
+  }
+
+  switch (event.contexts.runtime?.name || '') {
+    case 'node':
+      return {label: t('Backend'), tooltip: t('Error from Node.js Server Runtime')};
+    case 'bun':
+      return {label: t('Backend'), tooltip: t('Error from Bun Server Runtime')};
+    case 'deno':
+      return {label: t('Backend'), tooltip: t('Error from Deno Server Runtime')};
+    case 'cloudflare':
+      return {label: t('Backend'), tooltip: t('Error from Cloudflare Workers')};
+    case 'vercel-edge':
+      return {label: t('Backend'), tooltip: t('Error from Vercel Edge Runtime')};
+  }
+
+  if (event.contexts.runtime?.name) {
+    // Browser events don't have a runtime context
+    return {label: t('Backend'), tooltip: t('Error from Server, Edge or Worker Runtime')};
+  }
+
+  if (event.contexts.browser) {
+    // Backend events might also have a browser context
+    const browserName = event.contexts.browser.name || 'browser';
+    return {label: t('Frontend'), tooltip: t('Error from %s browser', browserName)};
+  }
+
+  return null;
 }

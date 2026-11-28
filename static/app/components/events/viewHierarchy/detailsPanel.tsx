@@ -1,10 +1,8 @@
 import styled from '@emotion/styled';
 import omit from 'lodash/omit';
 
-import {space} from 'sentry/styles/space';
-import {defined} from 'sentry/utils';
-
-import KeyValueList from '../interfaces/keyValueList';
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
+import {defined} from 'sentry/utils/defined';
 
 import type {ViewHierarchyWindow} from '.';
 
@@ -14,16 +12,14 @@ type DetailsPanelProps = {
 };
 
 function DetailsPanel({data, getTitle}: DetailsPanelProps) {
-  const keyValueData = Object.entries(omit(data, 'children')).map(([key, value]) => ({
-    key,
-    value,
-    subject: key,
+  const contentItems = Object.entries(omit(data, 'children')).map(([key, value]) => ({
+    item: {key, value, subject: key},
   }));
 
   return (
     <Container>
       {defined(getTitle) && <Title>{getTitle(data)}</Title>}
-      <KeyValueList data={keyValueData} />
+      <KeyValueTableCard contentItems={contentItems} sortAlphabetically variant="label" />
     </Container>
   );
 }
@@ -31,11 +27,11 @@ function DetailsPanel({data, getTitle}: DetailsPanelProps) {
 export {DetailsPanel};
 
 const Title = styled('header')`
-  margin-bottom: ${space(1)};
-  font-weight: ${p => p.theme.fontWeightBold};
+  margin-bottom: ${p => p.theme.space.md};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
 `;
 
 const Container = styled('div')`
-  padding: ${space(1.5)};
+  padding: ${p => p.theme.space.lg};
   padding-bottom: 0;
 `;

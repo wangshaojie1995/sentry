@@ -2,25 +2,26 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
-from typing import Concatenate, ParamSpec, TypeVar
+from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
-import isodate
+import sentry_sdk
 from cronsim import CronSim, CronSimError
 from django.conf import settings
 from django.http.response import HttpResponseBase
 from django.utils import timezone
-from isodate.isoerror import ISO8601Error
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.status import HTTP_410_GONE as GONE
+from sentry_conventions.attributes import ATTRIBUTE_NAMES
 
 from sentry import options
+from sentry.auth.principal import acting_user_id, get_request_auth_kind
 from sentry.options import UnknownOption
+from sentry.utils import metrics
 from sentry.utils.settings import is_self_hosted
 
-BROWNOUT_LENGTH = timedelta(days=30)
 GONE_MESSAGE = {"message": "This API no longer exists."}
 DEPRECATION_HEADER = "X-Sentry-Deprecation-Date"
 SUGGESTED_API_HEADER = "X-Sentry-Replacement-Endpoint"
@@ -40,48 +41,59 @@ def _should_be_blocked(deprecation_date: datetime, now: datetime, key: str) -> b
 
     For example if the schedule blocks requests at noon for 1 minute, then a request coming in at
     11:59:59 would be allowed while one at 12:00:01 would not
+
+    You can provide a `key` to control the option names that are used.
+    By default `api.deprecation.brownout-cron` and `api.deprecation.brownout-duration`
+    are used.
+
+    The `-cron` key should contain a crontab compatible expression.
+    When the cron expression matches the current time, the endpoint will
+    return a `GONE` response.
+
+    The `-duration` option defines how long brownouts will last in seconds.
     """
+    if now < deprecation_date:
+        return False
+
     # Will need to check redis if the hour fits into the brownout period
-    if now >= deprecation_date:
-        key = "api.deprecation.brownout" if not key else key
+    key = "api.deprecation.brownout" if not key else key
 
-        # Retrieve any custom schedule saved
-        # Fall back on the default schedule if there's any issue getting a custom one
-        cron_key, duration_key = _serialize_key(key)
-        try:
-            brownout_cron = options.get(cron_key)
-        except UnknownOption:
-            logger.exception("Unrecognized deprecation key %s", key)
-            brownout_cron = options.get("api.deprecation.brownout-cron")
+    # Retrieve any custom schedule saved
+    # Fall back on the default schedule if there's any issue getting a custom one
+    cron_key, duration_key = _serialize_key(key)
+    try:
+        brownout_cron = options.get(cron_key)
+    except UnknownOption:
+        logger.exception("Unrecognized deprecation key %s", key)
+        brownout_cron = options.get("api.deprecation.brownout-cron")
 
-        try:
-            brownout_duration = options.get(duration_key)
-        except UnknownOption:
-            logger.exception("Unrecognized deprecation duration %s", key)
-            brownout_duration = options.get("api.deprecation.brownout-duration")
+    try:
+        brownout_duration = options.get(duration_key)
+    except UnknownOption:
+        logger.exception("Unrecognized deprecation duration %s", key)
+        brownout_duration = options.get("api.deprecation.brownout-duration")
 
-        # Validate the formats, allow requests to pass through if validation failed
-        try:
-            brownout_duration = isodate.parse_duration(brownout_duration)
-        except ISO8601Error:
-            logger.exception("Invalid ISO8601 format for blackout duration")
-            return False
+    # Validate the formats, allow requests to pass through if validation failed
+    try:
+        brownout_duration = timedelta(seconds=brownout_duration)
+    except TypeError:
+        logger.exception("Invalid brownout duration")
+        return False
 
-        try:
-            # Move back one minute so we can iterate once and determine if now
-            # matches the cron schedule.
-            iter = CronSim(brownout_cron, now - timedelta(minutes=1))
-        except CronSimError:
-            logger.exception("Invalid crontab for blackout schedule")
-            return False
+    try:
+        # Move back one minute so we can iterate once and determine if now
+        # matches the cron schedule.
+        iter = CronSim(brownout_cron, now - timedelta(minutes=1))
+    except CronSimError:
+        logger.exception("Invalid crontab for blackout schedule")
+        return False
 
-        if next(iter) == now.replace(second=0, microsecond=0):
-            return True
+    if next(iter) == now.replace(second=0, microsecond=0):
+        return True
 
-        # If not, check if now is within `brownout_duration` of the last brownout time
-        brownout_start = next(CronSim(brownout_cron, now, reverse=True))
-        return brownout_start <= now < brownout_start + brownout_duration
-    return False
+    # If not, check if now is within `brownout_duration` of the last brownout time
+    brownout_start = next(CronSim(brownout_cron, now, reverse=True))
+    return brownout_start <= now < brownout_start + brownout_duration
 
 
 def _add_deprecation_headers(
@@ -90,6 +102,87 @@ def _add_deprecation_headers(
     response[DEPRECATION_HEADER] = deprecation_date.isoformat()
     if suggested_api is not None:
         response[SUGGESTED_API_HEADER] = suggested_api
+
+
+def _resolve_route_name(route_name: str, request: Request) -> str | None:
+    """Resolve a Django route name into a URL path for the deprecation header.
+
+    Uses the URL resolver's reverse_dict to get the URL template and substitutes
+    parameters from the current request where available. Missing parameters are
+    replaced with :param_name placeholders.
+    """
+    from django.urls import get_resolver
+
+    try:
+        resolver = get_resolver()
+        entries = resolver.reverse_dict.getlist(route_name)
+        if not entries:
+            logger.warning("deprecation.unknown_route_name", extra={"route_name": route_name})
+            return None
+
+        bits, _pattern, _defaults, _converters = entries[0]
+        template, params = bits[0]
+
+        if not template:
+            logger.warning("deprecation.empty_route_template", extra={"route_name": route_name})
+            return None
+
+        request_kwargs: dict[str, str] = {}
+        if request.resolver_match is not None:
+            request_kwargs = request.resolver_match.kwargs
+
+        subs = {}
+        for param in params:
+            if param in request_kwargs:
+                subs[param] = str(request_kwargs[param])
+            else:
+                subs[param] = f":{param}"
+
+        resolved = "/" + (template % subs)
+        return resolved
+    except Exception:
+        logger.exception("deprecation.route_resolution_failed", extra={"route_name": route_name})
+        return None
+
+
+def _resolve_suggested_api(suggested_api: str | None, request: Request) -> str | None:
+    if suggested_api is None:
+        return None
+    return _resolve_route_name(suggested_api, request)
+
+
+MetricAttributes = Mapping[str, str | int]
+
+
+def _record_caller_in_sentry(
+    request: Request,
+    endpoint_kwargs: Mapping[str, Any],
+    attributes: MetricAttributes,
+) -> None:
+    """
+    Count the request in Sentry with enough attributes to identify who is still calling a
+    deprecated API.
+    """
+    auth = request.auth
+    organization = endpoint_kwargs.get("organization")
+    optional: dict[str, str | int | None] = {
+        "referrer": request.GET.get("referrer"),
+        ATTRIBUTE_NAMES.USER_AGENT_ORIGINAL: request.META.get("HTTP_USER_AGENT"),
+        ATTRIBUTE_NAMES.USER_ID: acting_user_id(request.user),
+        "api.deprecated.auth_kind": get_request_auth_kind(request),
+        "api.deprecated.token_id": getattr(auth, "entity_id", None) or getattr(auth, "id", None),
+        "api.deprecated.application_id": getattr(auth, "application_id", None),
+        "api.deprecated.organization_id": getattr(organization, "id", None),
+    }
+    sentry_sdk.metrics.count(
+        "api.deprecated.request",
+        1,
+        attributes={
+            **{name: value for name, value in optional.items() if value is not None},
+            **attributes,
+            ATTRIBUTE_NAMES.HTTP_REQUEST_METHOD: request.method,
+        },
+    )
 
 
 SelfT = TypeVar("SelfT")
@@ -101,6 +194,10 @@ def deprecated(
     deprecation_date: datetime,
     suggested_api: str | None = None,
     key: str = "",
+    url_names: list[str] | None = None,
+    applies_to: Callable[..., bool] | None = None,
+    gone_message: str | None = None,
+    metric_attributes: Callable[..., MetricAttributes] | None = None,
 ) -> Callable[[EndpointT[SelfT, P]], EndpointT[SelfT, P]]:
     """
     Deprecation decorator that handles all the overhead related to deprecated endpoints
@@ -118,10 +215,24 @@ def deprecated(
     This decorator will do nothing if the environment is self-hosted and not set to 'development'.
 
     :param deprecation_date: The date at which the endpoint is starts brownouts;
-    :param suggested_api: The suggested API to use instead of the deprecated one;
+    :param suggested_api: A Django route name for the replacement endpoint
+                          (e.g. "sentry-api-0-organization-projects"). Resolved at request time,
+                          interpolating URL parameters from the current request and using
+                          :param_name placeholders for the rest.
     :param key: The key prefix for an option use for the brownout schedule and duration
                 If not set 'api.deprecation.brownout' will be used, which currently
                 is using schedule of a 1 minute blackout at noon UTC.
+    :param url_names: A list of URL names that are deprecated if an endpoint has multiple URLs
+                      and you need to deprecate one of the URLs.
+    :param applies_to: A predicate that limits the deprecation to matching requests, such as
+                       requests that pass a deprecated parameter value. It is called with the
+                       same arguments as the endpoint method. Other requests get no headers
+                       and no brownouts.
+    :param gone_message: The message returned during a brownout. Overrides the default
+                         `GONE_MESSAGE`.
+    :param metric_attributes: Returns extra attributes for the Sentry metric that records each
+                              caller, such as the deprecated parameter value. It is called with
+                              the same arguments as the endpoint method.
     """
 
     def decorator(func: EndpointT[SelfT, P]) -> EndpointT[SelfT, P]:
@@ -134,17 +245,46 @@ def deprecated(
             if is_self_hosted() and not settings.ENVIRONMENT == "development":
                 return func(self, request, *args, **kwargs)
 
+            url_name = request.resolver_match.url_name if request.resolver_match else "unknown"
+            matches = (not url_names or url_name in url_names) and (
+                applies_to is None or applies_to(request, *args, **kwargs)
+            )
+            if not matches:
+                return func(self, request, *args, **kwargs)
+
             now = timezone.now()
 
-            if now > deprecation_date and _should_be_blocked(deprecation_date, now, key):
-                response: HttpResponseBase = Response(GONE_MESSAGE, status=GONE)
+            blocked = now > deprecation_date and _should_be_blocked(deprecation_date, now, key)
+            metric_action = "gone" if blocked else "header"
+            _record_caller_in_sentry(
+                request,
+                kwargs,
+                {
+                    **(metric_attributes(request, *args, **kwargs) if metric_attributes else {}),
+                    "api.deprecated.url_name": url_name or "unknown",
+                    "api.deprecated.action": metric_action,
+                    "api.deprecated.deprecation_date": deprecation_date.isoformat(),
+                    "api.deprecated.brownout_key": key or "api.deprecation.brownout",
+                },
+            )
+            if blocked:
+                body = {"message": gone_message} if gone_message else GONE_MESSAGE
+                response: HttpResponseBase = Response(body, status=GONE)
             else:
                 response = func(self, request, *args, **kwargs)
 
-            _add_deprecation_headers(response, deprecation_date, suggested_api)
+            metrics.incr(
+                "api.deprecated.request",
+                tags={
+                    "url_name": url_name,
+                    "action": metric_action,
+                },
+            )
+            resolved_api = _resolve_suggested_api(suggested_api, request)
+            _add_deprecation_headers(response, deprecation_date, resolved_api)
 
             return response
 
-        return endpoint_method
+        return cast("EndpointT[SelfT, P]", endpoint_method)
 
     return decorator

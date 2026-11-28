@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
+from django.conf import settings
 from django.http import HttpRequest
 
-from sentry import options
 from sentry.auth.provider import MigratingIdentityId
 from sentry.auth.providers.oauth2 import OAuth2Callback, OAuth2Login, OAuth2Provider
 from sentry.auth.services.auth.model import RpcAuthProvider
+from sentry.auth.view import AuthView
+from sentry.identity.google.provider import normalize_email_verified
 from sentry.organizations.services.organization.model import RpcOrganization
 from sentry.plugins.base.response import DeferredResponse
 
@@ -19,11 +22,11 @@ class GoogleOAuth2Login(OAuth2Login):
     authorize_url = AUTHORIZE_URL
     scope = SCOPE
 
-    def __init__(self, client_id, domains=None):
+    def __init__(self, client_id: str, domains: list[str] | None = None) -> None:
         self.domains = domains
         super().__init__(client_id=client_id)
 
-    def get_authorize_params(self, state, redirect_uri):
+    def get_authorize_params(self, state: str, redirect_uri: str) -> dict[str, str | None]:
         params = super().get_authorize_params(state, redirect_uri)
         # TODO(dcramer): ideally we could look at the current resulting state
         # when an existing auth happens, and if they're missing a refresh_token
@@ -35,8 +38,15 @@ class GoogleOAuth2Login(OAuth2Login):
 
 class GoogleOAuth2Provider(OAuth2Provider):
     name = "Google"
+    key = "google"
 
-    def __init__(self, domain=None, domains=None, version=None, **config):
+    def __init__(
+        self,
+        domain: str | None = None,
+        domains: list[str] | None = None,
+        version: str | None = None,
+        **config: Any,
+    ) -> None:
         if domain:
             if domains:
                 domains.append(domain)
@@ -54,18 +64,20 @@ class GoogleOAuth2Provider(OAuth2Provider):
         self.version = version
         super().__init__(**config)
 
-    def get_client_id(self):
-        return options.get("auth-google.client-id")
+    def get_client_id(self) -> str:
+        client_id = settings.SENTRY_AUTH_GOOGLE_CLIENT_ID
+        return client_id
 
-    def get_client_secret(self):
-        return options.get("auth-google.client-secret")
+    def get_client_secret(self) -> str:
+        client_secret = settings.SENTRY_AUTH_GOOGLE_CLIENT_SECRET
+        return client_secret
 
     def get_configure_view(
         self,
     ) -> Callable[[HttpRequest, RpcOrganization, RpcAuthProvider], DeferredResponse]:
         return google_configure_view
 
-    def get_auth_pipeline(self):
+    def get_auth_pipeline(self) -> list[AuthView]:
         return [
             GoogleOAuth2Login(domains=self.domains, client_id=self.get_client_id()),
             OAuth2Callback(
@@ -76,13 +88,13 @@ class GoogleOAuth2Provider(OAuth2Provider):
             FetchUser(domains=self.domains, version=self.version),
         ]
 
-    def get_refresh_token_url(self):
+    def get_refresh_token_url(self) -> str:
         return ACCESS_TOKEN_URL
 
-    def build_config(self, state):
+    def build_config(self, state: Mapping[str, Any]) -> dict[str, Any]:
         return {"domains": [state["domain"]], "version": DATA_VERSION}
 
-    def build_identity(self, state):
+    def build_identity(self, state: Mapping[str, Any]) -> Mapping[str, Any]:
         # https://developers.google.com/identity/protocols/OpenIDConnect#server-flow
         # data.user => {
         #      "iss":"accounts.google.com",
@@ -109,5 +121,5 @@ class GoogleOAuth2Provider(OAuth2Provider):
             "email": user_data["email"],
             "name": user_data["email"],
             "data": self.get_oauth_data(data),
-            "email_verified": user_data["email_verified"],
+            "email_verified": normalize_email_verified(user_data["email_verified"]),
         }

@@ -1,8 +1,12 @@
 import hashlib
 import logging
+from typing import Any
 
 import sentry_sdk
+from django.conf import settings
 from django.http import HttpResponse
+from django.http.request import HttpRequest
+from django.http.response import HttpResponseBase
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
@@ -14,6 +18,7 @@ from sentry.models.apitoken import ApiToken
 from sentry.models.orgauthtoken import OrgAuthToken
 from sentry.organizations.absolute_url import generate_organization_url
 from sentry.organizations.services.organization import organization_service
+from sentry.service_accounts.models import ServiceAccountToken
 from sentry.types.token import AuthTokenType
 from sentry.users.models.user import User
 from sentry.utils import json, metrics
@@ -25,8 +30,9 @@ from sentry.web.frontend.base import control_silo_view
 logger = logging.getLogger(__name__)
 
 TOKEN_TYPE_HUMAN_READABLE = {
-    AuthTokenType.USER: "User Auth Token",
-    AuthTokenType.ORG: "Organization Auth Token",
+    AuthTokenType.USER: "Personal Token",
+    AuthTokenType.ORG: "Organization Token",
+    AuthTokenType.SERVICE_ACCOUNT: "Service Account Token",
 }
 
 REVOKE_URLS = {
@@ -38,7 +44,7 @@ REVOKE_URLS = {
 @control_silo_view
 class SecretScanningGitHubEndpoint(View):
     @method_decorator(csrf_exempt)
-    def dispatch(self, request, *args, **kwargs):
+    def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponseBase:
         if request.method != "POST":
             return HttpResponse(status=405)
 
@@ -51,27 +57,26 @@ class SecretScanningGitHubEndpoint(View):
         )
         return response
 
-    def post(self, request):
+    def post(self, request: HttpRequest) -> HttpResponseBase:
         if request.headers.get("Content-Type") != "application/json":
             return HttpResponse(
                 json.dumps({"details": "invalid content type specified"}), status=400
             )
 
-        payload = request.body.decode("utf-8")
-        signature = request.headers.get("Github-Public-Key-Signature")
-        key_id = request.headers.get("Github-Public-Key-Identifier")
-
-        try:
-            if options.get("secret-scanning.github.enable-signature-verification"):
+        payload = request.body
+        if options.get("secret-scanning.github.enable-signature-verification"):
+            try:
+                signature = request.headers["Github-Public-Key-Signature"]
+                key_id = request.headers["Github-Public-Key-Identifier"]
                 verify_signature(
                     payload,
                     signature,
                     key_id,
                     "secret_scanning",
                 )
-        except ValueError as e:
-            sentry_sdk.capture_exception(e)
-            return HttpResponse(json.dumps({"details": "invalid signature"}), status=400)
+            except (KeyError, ValueError) as e:
+                sentry_sdk.capture_exception(e)
+                return HttpResponse(json.dumps({"details": "invalid signature"}), status=400)
 
         secret_alerts = json.loads(payload)
         response = []
@@ -83,6 +88,8 @@ class SecretScanningGitHubEndpoint(View):
             token_type = AuthTokenType.USER
             if alerted_token_str.startswith(AuthTokenType.ORG):
                 token_type = AuthTokenType.ORG
+            elif alerted_token_str.startswith(AuthTokenType.SERVICE_ACCOUNT):
+                token_type = AuthTokenType.SERVICE_ACCOUNT
             elif alerted_token_str.startswith((AuthTokenType.USER_APP, AuthTokenType.INTEGRATION)):
                 # TODO: add support for other token types
                 return HttpResponse(
@@ -90,13 +97,18 @@ class SecretScanningGitHubEndpoint(View):
                 )
 
             try:
-                token: ApiToken | OrgAuthToken
+                token: ApiToken | OrgAuthToken | ServiceAccountToken
 
                 if token_type == AuthTokenType.USER:
                     token = ApiToken.objects.get(hashed_token=hashed_alerted_token)
 
                 if token_type == AuthTokenType.ORG:
                     token = OrgAuthToken.objects.get(
+                        token_hashed=hashed_alerted_token, date_deactivated=None
+                    )
+
+                if token_type == AuthTokenType.SERVICE_ACCOUNT:
+                    token = ServiceAccountToken.objects.get(
                         token_hashed=hashed_alerted_token, date_deactivated=None
                     )
 
@@ -116,13 +128,13 @@ class SecretScanningGitHubEndpoint(View):
                     # TODO: revoke token
                     pass
 
-                # Send an email
+                # Send an email notification
                 url_prefix = options.get("system.url-prefix")
                 if isinstance(token, ApiToken):
-                    # for user token, send an alert to the token owner
+                    # for personal token, send an alert to the token owner
                     users = User.objects.filter(id=token.user_id)
-                elif isinstance(token, OrgAuthToken):
-                    # for org token, send an alert to all organization owners
+                elif isinstance(token, (OrgAuthToken, ServiceAccountToken)):
+                    # for org and service account tokens, alert all organization owners
                     organization = organization_service.get(id=token.organization_id)
                     if organization is None:
                         continue
@@ -152,18 +164,28 @@ class SecretScanningGitHubEndpoint(View):
 
                 subject = f"Action Required: {token_type_human_readable} Exposed"
                 msg = MessageBuilder(
-                    subject="{}{}".format(options.get("mail.subject-prefix"), subject),
+                    subject=f"{settings.EMAIL_SUBJECT_PREFIX}{subject}",
                     template="sentry/emails/secret-scanning/body.txt",
                     html_template="sentry/emails/secret-scanning/body.html",
                     type="user.secret-scanning-alert",
                     context=context,
                 )
-                msg.send_async([u.username for u in users])
+
+                msg.send_async([u.email for u in users])
+
+                response.append(
+                    {
+                        "token_hash": hashed_alerted_token,
+                        "token_type": secret_alert["type"],
+                        "label": "true_positive",
+                    }
+                )
             except (
                 ApiToken.DoesNotExist,
                 ApiTokenReplica.DoesNotExist,
                 OrgAuthToken.DoesNotExist,
                 OrgAuthTokenReplica.DoesNotExist,
+                ServiceAccountToken.DoesNotExist,
             ):
                 response.append(
                     {

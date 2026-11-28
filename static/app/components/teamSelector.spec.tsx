@@ -1,85 +1,112 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 import {TeamFixture} from 'sentry-fixture/team';
+import type {DistributedOmit} from 'type-fest';
 
 import {act, render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
-import selectEvent from 'sentry-test/selectEvent';
+import {selectEvent} from 'sentry-test/selectEvent';
 
 import {openCreateTeamModal} from 'sentry/actionCreators/modal';
 import {addTeamToProject} from 'sentry/actionCreators/projects';
-import {TeamSelector} from 'sentry/components/teamSelector';
-import OrganizationStore from 'sentry/stores/organizationStore';
-import TeamStore from 'sentry/stores/teamStore';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+import {TeamStore} from 'sentry/stores/teamStore';
+import type {Organization} from 'sentry/types/organization';
 
-jest.mock('sentry/actionCreators/projects', () => ({
-  addTeamToProject: jest.fn(),
-}));
-jest.mock('sentry/actionCreators/modal', () => ({
-  openCreateTeamModal: jest.fn(),
-}));
+import {TeamSelector} from './teamSelector';
+
+jest.mock('sentry/actionCreators/projects', () => ({addTeamToProject: jest.fn()}));
+jest.mock('sentry/actionCreators/modal', () => ({openCreateTeamModal: jest.fn()}));
 
 const teamData = [
-  {
-    id: '1',
-    slug: 'team1',
-    name: 'Team 1',
-    isMember: true,
-  },
-  {
-    id: '2',
-    slug: 'team2',
-    name: 'Team 2',
-    isMember: false,
-  },
-  {
-    id: '3',
-    slug: 'team3',
-    name: 'Team 3',
-    isMember: false,
-  },
+  {id: '1', slug: 'team1', name: 'Team 1', isMember: true},
+  {id: '2', slug: 'team2', name: 'Team 2', isMember: false},
+  {id: '3', slug: 'team3', name: 'Team 3', isMember: false},
 ];
 const teams = teamData.map(data => TeamFixture(data));
 const project = ProjectFixture({teams: [teams[0]!]});
 const organization = OrganizationFixture({access: ['project:write']});
 act(() => OrganizationStore.onUpdate(organization, {replace: true}));
 
-function createWrapper(props: Partial<React.ComponentProps<typeof TeamSelector>> = {}) {
+function createWrapper(
+  props: DistributedOmit<
+    React.ComponentProps<typeof TeamSelector>,
+    'onChange' | 'value'
+  > & {
+    onChange?: React.ComponentProps<typeof TeamSelector>['onChange'];
+    value?: React.ComponentProps<typeof TeamSelector>['value'];
+  } = {},
+  org?: Organization
+) {
   return render(
     <TeamSelector
-      organization={organization}
       name="teamSelector"
       aria-label="Select a team"
       onChange={() => {}}
       {...props}
-    />
+      {...(props.multiple
+        ? {multiple: true, value: Array.isArray(props.value) ? props.value : []}
+        : {multiple: false, value: typeof props.value === 'string' ? props.value : null})}
+    />,
+    {organization: org ?? organization}
   );
 }
 
-describe('Team Selector', function () {
-  beforeEach(function () {
+describe('Team Selector', () => {
+  beforeEach(() => {
+    TeamStore.reset();
     TeamStore.loadInitialData(teams);
   });
 
-  it('renders options', async function () {
-    createWrapper();
+  it('renders teams and selects an option', async () => {
+    const onChangeMock = jest.fn();
+    createWrapper({onChange: onChangeMock});
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
 
     expect(screen.getByText('#team1')).toBeInTheDocument();
     expect(screen.getByText('#team2')).toBeInTheDocument();
     expect(screen.getByText('#team3')).toBeInTheDocument();
-  });
-
-  it('selects an option', async function () {
-    const onChangeMock = jest.fn();
-    createWrapper({onChange: onChangeMock});
-    await userEvent.type(screen.getByText('Select...'), '{keyDown}');
-
-    const option = screen.getByText('#team1');
-    await userEvent.click(option);
+    await userEvent.click(screen.getByText('#team1'));
     expect(onChangeMock).toHaveBeenCalledWith(expect.objectContaining({value: 'team1'}));
   });
 
-  it('respects the team filter', async function () {
+  it('displays a saved team that is not in the loaded page', async () => {
+    const savedTeam = TeamFixture({id: '4', slug: 'saved-team'});
+    const onChange = jest.fn();
+    TeamStore.setTeams([teams[0]!], true, 'next-page');
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/teams/`,
+      match: [MockApiClient.matchQuery({query: `id:${savedTeam.id}`})],
+      body: [savedTeam],
+    });
+
+    createWrapper({
+      useId: true,
+      value: savedTeam.id,
+      onChange,
+      useTeamDefaultIfOnlyOne: true,
+    });
+
+    expect(await screen.findByText('#saved-team')).toBeInTheDocument();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('loads missing saved teams by slug in a multiple selection', async () => {
+    const savedTeam = TeamFixture({id: '4', slug: 'saved-team'});
+    const onChange = jest.fn();
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/teams/`,
+      match: [MockApiClient.matchQuery({query: `slug:${savedTeam.slug}`})],
+      body: [savedTeam],
+    });
+
+    createWrapper({multiple: true, value: ['team1', savedTeam.slug], onChange});
+
+    expect(await screen.findByText('#saved-team')).toBeInTheDocument();
+    expect(screen.getByText('#team1')).toBeInTheDocument();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('respects the team filter', async () => {
     createWrapper({teamFilter: team => team.slug === 'team1'});
 
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
@@ -91,7 +118,7 @@ describe('Team Selector', function () {
     expect(screen.queryByText('#team3')).not.toBeInTheDocument();
   });
 
-  it('respects the project filter', async function () {
+  it('respects the project filter', async () => {
     createWrapper({project});
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
 
@@ -101,7 +128,7 @@ describe('Team Selector', function () {
     expect(screen.getAllByRole('button')).toHaveLength(2);
   });
 
-  it('respects the team and project filter', async function () {
+  it('respects the team and project filter', async () => {
     createWrapper({
       teamFilter: team => team.slug === 'team1' || team.slug === 'team2',
       project,
@@ -117,7 +144,7 @@ describe('Team Selector', function () {
     expect(screen.getAllByRole('button')).toHaveLength(1);
   });
 
-  it('allows you to add teams outside of project', async function () {
+  it('allows you to add teams outside of project', async () => {
     createWrapper({project});
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
 
@@ -131,14 +158,12 @@ describe('Team Selector', function () {
     expect(addTeamToProject).toHaveBeenCalled();
   });
 
-  it('allows searching by slug with useId', async function () {
+  it('allows searching by slug with useId', async () => {
     const onChangeMock = jest.fn();
     createWrapper({useId: true, onChange: onChangeMock});
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
 
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/teams/`,
-    });
+    MockApiClient.addMockResponse({url: `/organizations/${organization.slug}/teams/`});
 
     await userEvent.type(screen.getByLabelText('Select a team'), 'team2');
 
@@ -150,18 +175,12 @@ describe('Team Selector', function () {
     await act(tick);
   });
 
-  it('allows to create a new team if org admin', async function () {
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/teams/`,
-    });
+  it('allows to create a new team if org admin', async () => {
+    MockApiClient.addMockResponse({url: `/organizations/${organization.slug}/teams/`});
     const onChangeMock = jest.fn();
     const orgWithAccess = OrganizationFixture({access: ['project:admin']});
 
-    createWrapper({
-      allowCreate: true,
-      onChange: onChangeMock,
-      organization: orgWithAccess,
-    });
+    createWrapper({allowCreate: true, onChange: onChangeMock}, orgWithAccess);
 
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
     await userEvent.click(screen.getByText('Create team'));
@@ -169,40 +188,35 @@ describe('Team Selector', function () {
     expect(openCreateTeamModal).toHaveBeenCalled();
   });
 
-  it('allows to create a new team if org admin (multiple select)', async function () {
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/teams/`,
-    });
+  it('allows to create a new team if org admin (multiple select)', async () => {
+    MockApiClient.addMockResponse({url: `/organizations/${organization.slug}/teams/`});
     const onChangeMock = jest.fn();
     const orgWithAccess = OrganizationFixture({access: ['project:admin']});
 
-    createWrapper({
-      allowCreate: true,
-      onChange: onChangeMock,
-      organization: orgWithAccess,
-    });
+    const {rerender} = createWrapper(
+      {allowCreate: true, multiple: true, onChange: onChangeMock},
+      orgWithAccess
+    );
 
     await selectEvent.select(screen.getByText('Select...'), '#team1');
     // it does no open the create team modal yet
     expect(openCreateTeamModal).not.toHaveBeenCalled();
 
-    await selectEvent.select(screen.getByText('#team1'), ['#team2', 'Create team']);
+    rerender(
+      <TeamSelector allowCreate multiple value={['team1']} onChange={onChangeMock} />
+    );
+
+    await selectEvent.select(screen.getByRole('textbox'), ['#team2', 'Create team']);
     // it opens the create team modal since the create team option is selected
     expect(openCreateTeamModal).toHaveBeenCalled();
   });
 
-  it('does not allow to create a new team if not org owner', async function () {
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/teams/`,
-    });
+  it('does not allow to create a new team if not org owner', async () => {
+    MockApiClient.addMockResponse({url: `/organizations/${organization.slug}/teams/`});
     const onChangeMock = jest.fn();
     const orgWithoutAccess = OrganizationFixture({access: ['project:write']});
 
-    createWrapper({
-      allowCreate: true,
-      onChange: onChangeMock,
-      organization: orgWithoutAccess,
-    });
+    createWrapper({allowCreate: true, onChange: onChangeMock}, orgWithoutAccess);
 
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
     await userEvent.click(screen.getByText('Create team'));
@@ -210,7 +224,7 @@ describe('Team Selector', function () {
     expect(openCreateTeamModal).not.toHaveBeenCalled();
   });
 
-  it('shows all teams to members if filterByUserMembership is false', async function () {
+  it('shows all teams to members if filterByUserMembership is false', async () => {
     createWrapper({filterByUserMembership: false});
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
 
@@ -219,7 +233,7 @@ describe('Team Selector', function () {
     expect(screen.getByText('#team3')).toBeInTheDocument();
   });
 
-  it('only shows member teams if filterByUserMembership is true', async function () {
+  it('only shows member teams if filterByUserMembership is true', async () => {
     createWrapper({filterByUserMembership: true});
     await userEvent.type(screen.getByText('Select...'), '{keyDown}');
 

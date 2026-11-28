@@ -1,8 +1,9 @@
-import type {Mirror} from '@sentry-internal/rrweb-snapshot';
+import type {Mirror} from '@sentry/rrweb-snapshot';
 
-import type {ReplayFrame} from 'sentry/utils/replays/types';
-import {getNodeIds} from 'sentry/utils/replays/types';
-import constructSelector from 'sentry/views/replays/deadRageClick/constructSelector';
+import {constructSelector} from 'sentry/views/explore/replays/selectors/constructSelector';
+
+import type {ReplayFrame} from './types';
+import {getNodeIds} from './types';
 
 export type Extraction = {
   frame: ReplayFrame;
@@ -11,10 +12,10 @@ export type Extraction = {
   timestamp: number;
 };
 
-const extractDomNodes = {
+export const extractDomNodes = {
   shouldVisitFrame: (frame: any) => {
     const nodeIds = getNodeIds(frame);
-    return nodeIds.filter((nodeId: any) => nodeId !== -1).length > 0;
+    return nodeIds.some((nodeId: any) => nodeId !== -1);
   },
   onVisitFrame: (frame: any, collection: any, replayer: any) => {
     const mirror = replayer.getMirror();
@@ -28,8 +29,6 @@ const extractDomNodes = {
     });
   },
 };
-
-export default extractDomNodes;
 
 function extractHtmlAndSelector(
   nodeIds: number[],
@@ -90,18 +89,19 @@ function extractSelector(node: Node): string | null {
   return null;
 }
 
-function removeChildLevel(max: number, collection: HTMLCollection, current: number = 0) {
-  for (let i = 0; i < collection.length; i++) {
-    const child = collection[i]!;
+function removeChildLevel(max: number, collection: HTMLCollection, current = 0) {
+  for (const child of collection) {
     if (child.nodeName === 'STYLE') {
       child.textContent = '/* Inline CSS */';
     }
     if (child.nodeName === 'svg') {
-      child.innerHTML = '<!-- SVG -->';
+      child.replaceChildren(document.createComment(' SVG '));
     }
     if (max <= current) {
       if (child.childElementCount > 0) {
-        child.innerHTML = `<!-- ${child.childElementCount} descendents -->`;
+        child.replaceChildren(
+          document.createComment(` ${child.childElementCount} descendents `)
+        );
       }
     } else {
       removeChildLevel(max, child.children, current + 1);

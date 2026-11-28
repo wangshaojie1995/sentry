@@ -1,21 +1,29 @@
-import {IndexRoute, Route} from 'sentry/components/route';
-import {makeLazyloadComponent as make} from 'sentry/routes';
+import {makeLazyloadComponent as make} from 'sentry/makeLazyloadComponent';
+import type {SentryRouteObject} from 'sentry/router/types';
 
-export const detectorRoutes = (
-  <Route path="/monitors/">
-    <IndexRoute component={make(() => import('sentry/views/detectors/list'))} />
-    <Route path="new/" component={make(() => import('sentry/views/detectors/new'))} />
-    <Route
-      path="new/settings/"
-      component={make(() => import('sentry/views/detectors/new-settings'))}
-    />
-    <Route
-      path=":monitorId/"
-      component={make(() => import('sentry/views/detectors/detail'))}
-    />
-    <Route
-      path=":monitorId/edit/"
-      component={make(() => import('sentry/views/detectors/edit'))}
-    />
-  </Route>
-);
+export const detectorRoutes: SentryRouteObject = {
+  path: 'monitors/',
+  children: [
+    {
+      index: true,
+      component: make(() => import('sentry/views/detectors/list/allMonitors')),
+    },
+    {
+      path: 'new',
+      children: [
+        {index: true, component: make(() => import('sentry/views/detectors/new'))},
+        {
+          path: 'settings/',
+          component: make(() => import('sentry/views/detectors/detectorNewSettings')),
+        },
+      ],
+    },
+    {
+      path: ':detectorId/',
+      children: [
+        {index: true, component: make(() => import('sentry/views/detectors/detail'))},
+        {path: 'edit/', component: make(() => import('sentry/views/detectors/edit'))},
+      ],
+    },
+  ],
+};

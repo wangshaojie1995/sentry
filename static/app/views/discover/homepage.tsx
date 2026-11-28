@@ -1,59 +1,84 @@
-import type {Location} from 'history';
+import {useEffect} from 'react';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+import type {Query} from 'history';
 
-import type {Client} from 'sentry/api';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import PageFiltersContainer from 'sentry/components/organizations/pageFilters/container';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {PageFiltersContainer} from 'sentry/components/pageFilters/container';
 import {
   getDatetimeFromState,
   normalizeDateTimeString,
-} from 'sentry/components/organizations/pageFilters/parse';
-import {getPageFilterStorage} from 'sentry/components/organizations/pageFilters/persistence';
-import type {PageFilters} from 'sentry/types/core';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
-import type {Organization, SavedQuery} from 'sentry/types/organization';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import EventView from 'sentry/utils/discover/eventView';
-import withApi from 'sentry/utils/withApi';
-import withOrganization from 'sentry/utils/withOrganization';
-import withPageFilters from 'sentry/utils/withPageFilters';
-import {getSavedQueryWithDataset} from 'sentry/views/discover/savedQuery/utils';
+} from 'sentry/components/pageFilters/parse';
+import {getPageFilterStorage} from 'sentry/components/pageFilters/persistence';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {
+  AiQueryProvider,
+  useAiQueryContext,
+} from 'sentry/components/searchQueryBuilder/askSeerCombobox/aiQueryContext';
+import {DataCategory} from 'sentry/types/dataCategory';
+import type {SavedQuery} from 'sentry/types/organization';
+import {EventView} from 'sentry/utils/discover/eventView';
+import {DiscoverDatasets, SavedQueryDatasets} from 'sentry/utils/discover/types';
+import {useApi} from 'sentry/utils/useApi';
+import {useDatePageFilterProps} from 'sentry/utils/useDatePageFilterProps';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useMaxPickableDays} from 'sentry/utils/useMaxPickableDays';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {usePrevious} from 'sentry/utils/usePrevious';
+import {useGlobalAlerts} from 'sentry/views/app/globalAlerts';
 
-import {Results} from './results';
+import {DEFAULT_EVENT_VIEW_MAP} from './results/data';
+import {getSavedQueryWithDataset} from './savedQuery/utils';
+import {Results, makeDiscoverHomepageOptions} from './results';
 
-type Props = {
-  api: Client;
-  loading: boolean;
-  location: Location;
-  organization: Organization;
-  router: InjectedRouter;
-  selection: PageFilters;
-  setSavedQuery: (savedQuery: SavedQuery) => void;
-};
+function Homepage() {
+  const {addAlert} = useGlobalAlerts();
+  const organization = useOrganization();
+  const api = useApi();
+  const queryClient = useQueryClient();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const {selection} = usePageFilters();
+  const {getRunIdForAnalytics} = useAiQueryContext();
+  const {data, isLoading, isError, refetch} = useQuery({
+    ...makeDiscoverHomepageOptions(organization),
+    enabled: organization.features.includes('discover-query'),
+  });
 
-type HomepageQueryState = DeprecatedAsyncComponent['state'] & {
-  savedQuery?: SavedQuery | null;
-  starfishResult?: null;
-};
+  const savedQuery = getSavedQueryWithDataset(data);
 
-class HomepageQueryAPI extends DeprecatedAsyncComponent<Props, HomepageQueryState> {
-  shouldReload = true;
+  const previousSavedQuery = usePrevious(savedQuery);
 
-  componentDidUpdate(_: any, prevState: any) {
-    const hasFetchedSavedQuery = !prevState.savedQuery && this.state.savedQuery;
-    const hasInitiallyLoaded = prevState.loading && !this.state.loading;
-    const sidebarClicked = this.state.savedQuery && this.props.location.search === '';
-    const hasValidEventViewInURL = EventView.fromLocation(this.props.location).isValid();
+  const shouldHideThisTransactionsQuery =
+    savedQuery?.queryDataset === SavedQueryDatasets.TRANSACTIONS ||
+    savedQuery?.dataset === DiscoverDatasets.TRANSACTIONS;
+
+  useEffect(() => {
+    const hasFetchedSavedQuery = !previousSavedQuery && savedQuery;
+    const sidebarClicked = savedQuery && location.search === '';
+    const hasValidEventViewInURL = EventView.fromLocation(location).isValid();
 
     if (
-      this.state.savedQuery &&
-      ((hasInitiallyLoaded && hasFetchedSavedQuery && !hasValidEventViewInURL) ||
-        sidebarClicked)
+      savedQuery &&
+      ((hasFetchedSavedQuery && !hasValidEventViewInURL) || sidebarClicked)
     ) {
-      const eventView = EventView.fromSavedQuery(this.state.savedQuery);
-      const pageFilterState = getPageFilterStorage(this.props.organization.slug);
-      let query = {
-        ...eventView.generateQueryStringObject(),
-      };
+      let query: Query = {};
+      const pageFilterState = getPageFilterStorage(organization.slug);
+      let dataset = savedQuery?.queryDataset;
+
+      if (shouldHideThisTransactionsQuery) {
+        // use default error view instead of homepage
+        const defaultEventView = EventView.fromNewQueryWithLocation(
+          DEFAULT_EVENT_VIEW_MAP[SavedQueryDatasets.ERRORS],
+          location
+        );
+        query = {...defaultEventView.generateQueryStringObject()};
+        dataset = SavedQueryDatasets.ERRORS;
+      } else {
+        const eventView = EventView.fromSavedQuery(savedQuery);
+        query = {...eventView.generateQueryStringObject()};
+      }
 
       // Handle locked filters explicitly because we can't expect
       // PageFilterContainer to properly overwrite stored filters
@@ -79,77 +104,60 @@ class HomepageQueryAPI extends DeprecatedAsyncComponent<Props, HomepageQueryStat
         });
       }
 
-      browserHistory.replace({
-        ...this.props.location,
-        query: {
-          ...query,
-          queryDataset: this.state.savedQuery?.queryDataset,
-        },
-      });
+      navigate({...location, query: {...query, queryDataset: dataset}}, {replace: true});
     }
+  }, [
+    savedQuery,
+    location,
+    previousSavedQuery,
+    navigate,
+    organization.slug,
+    shouldHideThisTransactionsQuery,
+  ]);
+
+  if (isLoading) {
+    return <LoadingIndicator />;
   }
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization} = this.props;
-
-    const endpoints: ReturnType<DeprecatedAsyncComponent['getEndpoints']> = [];
-    if (organization.features.includes('discover-query')) {
-      endpoints.push([
-        'savedQuery',
-        `/organizations/${organization.slug}/discover/homepage/`,
-      ]);
-    }
-    return endpoints;
+  if (isError) {
+    return <LoadingError onRetry={refetch} />;
   }
 
-  onRequestSuccess({stateKey, data}: any) {
-    const {organization} = this.props;
-    // No homepage query results in a 204, returning an empty string
-    if (stateKey === 'savedQuery' && data === '') {
-      this.setState({savedQuery: null});
-      return;
-    }
-    if (stateKey === 'savedQuery') {
-      this.setState({
-        savedQuery: organization.features.includes(
-          'performance-discover-dataset-selector'
-        )
-          ? getSavedQueryWithDataset(data)
-          : data,
-      });
-    }
-  }
-
-  setSavedQuery = (newSavedQuery?: SavedQuery) => {
-    const {organization} = this.props;
-    this.setState({
-      savedQuery: organization.features.includes('performance-discover-dataset-selector')
-        ? (getSavedQueryWithDataset(newSavedQuery) as SavedQuery)
-        : newSavedQuery,
-    });
+  const setSavedQuery = (newSavedQuery?: SavedQuery) => {
+    queryClient.setQueryData(
+      makeDiscoverHomepageOptions(organization).queryKey,
+      previous =>
+        newSavedQuery === undefined
+          ? previous
+          : {...previous, headers: previous?.headers ?? {}, json: newSavedQuery}
+    );
   };
 
-  renderBody(): React.ReactNode {
-    const {savedQuery, loading} = this.state;
-
-    return (
-      <Results
-        {...this.props}
-        savedQuery={savedQuery ?? undefined}
-        loading={loading}
-        setSavedQuery={this.setSavedQuery}
-        isHomepage
-      />
-    );
-  }
-}
-
-function HomepageContainer(props: Props) {
   return (
-    <PageFiltersContainer skipInitializeUrlParams>
-      <HomepageQueryAPI {...props} />
-    </PageFiltersContainer>
+    <Results
+      addAlert={addAlert}
+      getAiQueryRunId={getRunIdForAnalytics}
+      api={api}
+      loading={isLoading}
+      location={location}
+      navigate={navigate}
+      organization={organization}
+      selection={selection}
+      setSavedQuery={setSavedQuery}
+      isHomepage
+      savedQuery={savedQuery}
+    />
   );
 }
 
-export default withApi(withOrganization(withPageFilters(HomepageContainer)));
+export default function HomepageContainer() {
+  const maxPickableDays = useMaxPickableDays({dataCategories: [DataCategory.ERRORS]});
+  const datePageFilterProps = useDatePageFilterProps(maxPickableDays);
+  return (
+    <PageFiltersContainer skipInitializeUrlParams {...datePageFilterProps}>
+      <AiQueryProvider strategy="Errors">
+        <Homepage />
+      </AiQueryProvider>
+    </PageFiltersContainer>
+  );
+}

@@ -10,29 +10,20 @@ import {
 } from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import * as indicators from 'sentry/actionCreators/indicator';
-import OrganizationsStore from 'sentry/stores/organizationsStore';
-import type {OrgAuthToken} from 'sentry/types/user';
-import {OrganizationAuthTokensIndex} from 'sentry/views/settings/organizationAuthTokens';
+import {toast} from '@sentry/scraps/toast';
 
-describe('OrganizationAuthTokensIndex', function () {
+import {OrganizationsStore} from 'sentry/stores/organizationsStore';
+import type {OrgAuthToken} from 'sentry/types/user';
+import OrganizationAuthTokensIndex from 'sentry/views/settings/organizationAuthTokens';
+
+describe('OrganizationAuthTokensIndex', () => {
   const ENDPOINT = '/organizations/org-slug/org-auth-tokens/';
   const PROJECTS_ENDPOINT = '/organizations/org-slug/projects/';
-  const {organization, project, router} = initializeOrg();
+  const {organization, project} = initializeOrg();
 
-  const defaultProps = {
-    organization,
-    router,
-    location: router.location,
-    params: {orgId: organization.slug},
-    routes: router.routes,
-    route: {},
-    routeParams: router.params,
-  };
+  let projectsMock: jest.Mock;
 
-  let projectsMock: jest.Mock<any>;
-
-  beforeEach(function () {
+  beforeEach(() => {
     OrganizationsStore.addOrReplace(organization);
 
     projectsMock = MockApiClient.addMockResponse({
@@ -42,11 +33,11 @@ describe('OrganizationAuthTokensIndex', function () {
     });
   });
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('shows tokens', async function () {
+  it('shows tokens', async () => {
     const tokens: OrgAuthToken[] = [
       {
         id: '1',
@@ -72,7 +63,7 @@ describe('OrganizationAuthTokensIndex', function () {
       body: tokens,
     });
 
-    render(<OrganizationAuthTokensIndex {...defaultProps} />);
+    render(<OrganizationAuthTokensIndex />, {organization});
 
     await waitForElementToBeRemoved(() => screen.queryByTestId('loading-indicator'));
 
@@ -88,18 +79,23 @@ describe('OrganizationAuthTokensIndex', function () {
 
     expect(screen.queryByTestId('loading-error')).not.toBeInTheDocument();
     expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('empty-state')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("You haven't created any authentication tokens yet.")
+    ).not.toBeInTheDocument();
 
     expect(mock).toHaveBeenCalledTimes(1);
     expect(mock).toHaveBeenCalledWith(ENDPOINT, expect.objectContaining({method: 'GET'}));
     expect(projectsMock).toHaveBeenCalledTimes(1);
     expect(projectsMock).toHaveBeenCalledWith(
       PROJECTS_ENDPOINT,
-      expect.objectContaining({method: 'GET', query: {query: `id:${project.id}`}})
+      expect.objectContaining({
+        method: 'GET',
+        query: {collapse: ['latestDeploys', 'unusedFeatures'], query: `id:${project.id}`},
+      })
     );
   });
 
-  it('shows unused tokens', async function () {
+  it('shows unused tokens', async () => {
     const tokens: OrgAuthToken[] = [
       {
         id: '1',
@@ -117,13 +113,9 @@ describe('OrganizationAuthTokensIndex', function () {
       },
     ];
 
-    MockApiClient.addMockResponse({
-      url: ENDPOINT,
-      method: 'GET',
-      body: tokens,
-    });
+    MockApiClient.addMockResponse({url: ENDPOINT, method: 'GET', body: tokens});
 
-    render(<OrganizationAuthTokensIndex {...defaultProps} />);
+    render(<OrganizationAuthTokensIndex />, {organization});
 
     await waitForElementToBeRemoved(() => screen.queryByTestId('loading-indicator'));
 
@@ -133,45 +125,45 @@ describe('OrganizationAuthTokensIndex', function () {
     expect(screen.getAllByText('never used')).toHaveLength(2);
   });
 
-  it('handle error when loading tokens', async function () {
+  it('handle error when loading tokens', async () => {
     const mock = MockApiClient.addMockResponse({
       url: ENDPOINT,
       method: 'GET',
       statusCode: 400,
     });
 
-    render(<OrganizationAuthTokensIndex {...defaultProps} />);
+    render(<OrganizationAuthTokensIndex />, {organization});
 
     expect(await screen.findByTestId('loading-error')).toHaveTextContent(
-      'Failed to load auth tokens for the organization.'
+      'Failed to load organization tokens.'
     );
     expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('empty-state')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("You haven't created any authentication tokens yet.")
+    ).not.toBeInTheDocument();
 
     expect(mock).toHaveBeenCalledTimes(1);
   });
 
-  it('shows empty state', async function () {
+  it('shows empty state', async () => {
     const tokens: OrgAuthToken[] = [];
 
-    MockApiClient.addMockResponse({
-      url: ENDPOINT,
-      method: 'GET',
-      body: tokens,
-    });
+    MockApiClient.addMockResponse({url: ENDPOINT, method: 'GET', body: tokens});
 
-    render(<OrganizationAuthTokensIndex {...defaultProps} />);
+    render(<OrganizationAuthTokensIndex />, {organization});
 
     await waitForElementToBeRemoved(() => screen.queryByTestId('loading-indicator'));
 
-    expect(screen.getByTestId('empty-state')).toBeInTheDocument();
+    expect(
+      screen.getByText("You haven't created any authentication tokens yet.")
+    ).toBeInTheDocument();
     expect(screen.queryByTestId('loading-error')).not.toBeInTheDocument();
     expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
   });
 
-  describe('revoking', function () {
-    it('allows to revoke tokens', async function () {
-      jest.spyOn(indicators, 'addSuccessMessage');
+  describe('revoking', () => {
+    it('allows to revoke tokens', async () => {
+      jest.spyOn(toast, 'success');
 
       const tokens: OrgAuthToken[] = [
         {
@@ -197,18 +189,14 @@ describe('OrganizationAuthTokensIndex', function () {
         },
       ];
 
-      MockApiClient.addMockResponse({
-        url: ENDPOINT,
-        method: 'GET',
-        body: tokens,
-      });
+      MockApiClient.addMockResponse({url: ENDPOINT, method: 'GET', body: tokens});
 
       const deleteMock = MockApiClient.addMockResponse({
         url: `${ENDPOINT}2/`,
         method: 'DELETE',
       });
 
-      render(<OrganizationAuthTokensIndex {...defaultProps} />);
+      render(<OrganizationAuthTokensIndex />, {organization});
       renderGlobalModal();
 
       expect(await screen.findByText('My Token 1')).toBeInTheDocument();
@@ -225,15 +213,15 @@ describe('OrganizationAuthTokensIndex', function () {
       expect(screen.queryByText('My Token 2')).not.toBeInTheDocument();
       expect(screen.getByText('My Token 3')).toBeInTheDocument();
 
-      expect(indicators.addSuccessMessage).toHaveBeenCalledWith(
+      expect(toast.success).toHaveBeenCalledWith(
         'Revoked auth token for the organization.'
       );
 
       expect(deleteMock).toHaveBeenCalledTimes(1);
     });
 
-    it('handles API error when revoking token', async function () {
-      jest.spyOn(indicators, 'addErrorMessage');
+    it('handles API error when revoking token', async () => {
+      jest.spyOn(toast, 'error');
 
       const tokens: OrgAuthToken[] = [
         {
@@ -245,11 +233,7 @@ describe('OrganizationAuthTokensIndex', function () {
         },
       ];
 
-      MockApiClient.addMockResponse({
-        url: ENDPOINT,
-        method: 'GET',
-        body: tokens,
-      });
+      MockApiClient.addMockResponse({url: ENDPOINT, method: 'GET', body: tokens});
 
       const deleteMock = MockApiClient.addMockResponse({
         url: `${ENDPOINT}1/`,
@@ -257,7 +241,7 @@ describe('OrganizationAuthTokensIndex', function () {
         statusCode: 400,
       });
 
-      render(<OrganizationAuthTokensIndex {...defaultProps} />);
+      render(<OrganizationAuthTokensIndex />, {organization});
       renderGlobalModal();
 
       expect(await screen.findByText('My Token 1')).toBeInTheDocument();
@@ -270,17 +254,15 @@ describe('OrganizationAuthTokensIndex', function () {
 
       expect(screen.getByText('My Token 1')).toBeInTheDocument();
 
-      expect(indicators.addErrorMessage).toHaveBeenCalledWith(
+      expect(toast.error).toHaveBeenCalledWith(
         'Failed to revoke the auth token for the organization.'
       );
 
       expect(deleteMock).toHaveBeenCalledTimes(1);
     });
 
-    it('does not allow to revoke without permission', async function () {
-      const org = OrganizationFixture({
-        access: ['org:read'],
-      });
+    it('does not allow to revoke without permission', async () => {
+      const org = OrganizationFixture({access: ['org:read']});
 
       const tokens: OrgAuthToken[] = [
         {
@@ -292,18 +274,9 @@ describe('OrganizationAuthTokensIndex', function () {
         },
       ];
 
-      const props = {
-        ...defaultProps,
-        organization: org,
-      };
+      MockApiClient.addMockResponse({url: ENDPOINT, method: 'GET', body: tokens});
 
-      MockApiClient.addMockResponse({
-        url: ENDPOINT,
-        method: 'GET',
-        body: tokens,
-      });
-
-      render(<OrganizationAuthTokensIndex {...props} />, {organization: org});
+      render(<OrganizationAuthTokensIndex />, {organization: org});
 
       expect(await screen.findByText('My Token 1')).toBeInTheDocument();
 

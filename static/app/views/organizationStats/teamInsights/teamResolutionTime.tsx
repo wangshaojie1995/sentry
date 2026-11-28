@@ -1,15 +1,16 @@
 import styled from '@emotion/styled';
+import {useQuery} from '@tanstack/react-query';
+
+import {getDuration} from '@sentry/scraps/duration';
 
 import {BarChart} from 'sentry/components/charts/barChart';
 import type {DateTimeObject} from 'sentry/components/charts/utils';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
-import getDuration from 'sentry/utils/duration/getDuration';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 
 import {barAxisLabel, sortSeriesByDay} from './utils';
 
@@ -21,7 +22,7 @@ interface TeamResolutionTimeProps extends DateTimeObject {
   environment?: string;
 }
 
-function TeamResolutionTime({
+export function TeamResolutionTime({
   organization,
   teamSlug,
   environment,
@@ -37,17 +38,15 @@ function TeamResolutionTime({
     isPending,
     isError,
     refetch,
-  } = useApiQuery<TimeToResolution>(
-    [
-      `/teams/${organization.slug}/${teamSlug}/time-to-resolution/`,
+  } = useQuery(
+    apiOptions.as<TimeToResolution>()(
+      '/teams/$organizationIdOrSlug/$teamIdOrSlug/time-to-resolution/',
       {
-        query: {
-          ...normalizeDateTimeParams(datetime),
-          environment,
-        },
-      },
-    ],
-    {staleTime: 5000}
+        path: {organizationIdOrSlug: organization.slug, teamIdOrSlug: teamSlug},
+        query: {...normalizeDateTimeParams(datetime), environment},
+        staleTime: 5000,
+      }
+    )
   );
 
   if (isPending) {
@@ -76,9 +75,7 @@ function TeamResolutionTime({
         isGroupedByDate
         useShortDate
         period="7d"
-        tooltip={{
-          valueFormatter: (value: number) => getDuration(value, 1),
-        }}
+        tooltip={{valueFormatter: (value: number) => getDuration(value, {precision: 1})}}
         yAxis={{
           // Each yAxis marker will increase by 1 day
           minInterval: 86400,
@@ -88,7 +85,7 @@ function TeamResolutionTime({
                 return '';
               }
 
-              return getDuration(value, 0, true, true);
+              return getDuration(value, {style: 'narrow'});
             },
           },
         }}
@@ -107,8 +104,6 @@ function TeamResolutionTime({
   );
 }
 
-export default TeamResolutionTime;
-
 const ChartWrapper = styled('div')`
-  padding: ${space(2)} ${space(2)} 0 ${space(2)};
+  padding: ${p => p.theme.space.xl} ${p => p.theme.space.xl} 0 ${p => p.theme.space.xl};
 `;

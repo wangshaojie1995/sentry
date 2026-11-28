@@ -5,7 +5,7 @@ from unittest.mock import patch
 from rest_framework.exceptions import ErrorDetail
 
 from sentry import tsdb
-from sentry.issues.forecasts import generate_and_save_forecasts
+from sentry.issues.escalating.forecasts import generate_and_save_forecasts
 from sentry.issues.grouptype import PerformanceSlowDBQueryGroupType
 from sentry.models.activity import Activity
 from sentry.models.environment import Environment
@@ -14,21 +14,20 @@ from sentry.models.groupinbox import GroupInboxReason, add_group_to_inbox, remov
 from sentry.models.groupowner import GROUP_OWNER_TYPE, GroupOwner, GroupOwnerType
 from sentry.models.release import Release
 from sentry.testutils.cases import APITestCase, SnubaTestCase
-from sentry.testutils.helpers import Feature
 from sentry.testutils.helpers.datetime import before_now
 from sentry.types.activity import ActivityType
 from sentry.types.group import PriorityLevel
 
 
 class GroupDetailsTest(APITestCase, SnubaTestCase):
-    def test_multiple_environments(self):
+    def test_multiple_environments(self) -> None:
         group = self.create_group()
         self.login_as(user=self.user)
 
         environment = Environment.get_or_create(group.project, "production")
         environment2 = Environment.get_or_create(group.project, "staging")
 
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
 
         with mock.patch(
             "sentry.issues.endpoints.group_details.tsdb.backend.get_range",
@@ -45,7 +44,7 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         response = self.client.get(f"{url}?environment=invalid", format="json")
         assert response.status_code == 404
 
-    def test_with_first_last_release(self):
+    def test_with_first_last_release(self) -> None:
         self.login_as(user=self.user)
         first_release = {
             "firstEvent": before_now(minutes=3),
@@ -73,22 +72,23 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
             for timestamp in last_release.values()
         ][-1]
         group = event.group
+        assert group is not None
 
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
         response = self.client.get(url, format="json")
 
         assert response.status_code == 200, response.content
         assert response.data["id"] == str(group.id)
         release = response.data["firstRelease"]
         assert release["version"] == "1.0"
-        for event, timestamp in first_release.items():
-            assert release[event].ctime() == timestamp.ctime()
+        for release_version, timestamp in first_release.items():
+            assert release[release_version].ctime() == timestamp.ctime()
         release = response.data["lastRelease"]
         assert release["version"] == "1.0a"
-        for event, timestamp in last_release.items():
-            assert release[event].ctime() == timestamp.ctime()
+        for release_version, timestamp in last_release.items():
+            assert release[release_version].ctime() == timestamp.ctime()
 
-    def test_first_last_only_one_tagstore(self):
+    def test_first_last_only_one_tagstore(self) -> None:
         self.login_as(user=self.user)
 
         event = self.store_event(
@@ -101,15 +101,16 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         )
 
         group = event.group
+        assert group is not None
 
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
 
         with mock.patch("sentry.tagstore.backend.get_release_tags") as get_release_tags:
             response = self.client.get(url, format="json")
             assert response.status_code == 200
             assert get_release_tags.call_count == 1
 
-    def test_first_release_only(self):
+    def test_first_release_only(self) -> None:
         self.login_as(user=self.user)
 
         first_event = before_now(days=3)
@@ -126,8 +127,9 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         Release.objects.get(version="1.1").delete()
 
         group = event.group
+        assert group is not None
 
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
 
         response = self.client.get(url, format="json")
         assert response.status_code == 200, response.content
@@ -140,7 +142,7 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         assert response.data["firstRelease"]["firstEvent"].ctime() == first_event.ctime()
         assert response.data["lastRelease"] is None
 
-    def test_group_expand_inbox(self):
+    def test_group_expand_inbox(self) -> None:
         self.login_as(user=self.user)
 
         event = self.store_event(
@@ -148,28 +150,31 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
             project_id=self.project.id,
         )
         group = event.group
+        assert group is not None
         add_group_to_inbox(group, GroupInboxReason.NEW)
 
-        url = f"/api/0/issues/{group.id}/?expand=inbox"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/?expand=inbox"
 
         response = self.client.get(url, format="json")
         assert response.status_code == 200, response.content
         assert response.data["inbox"] is not None
         assert response.data["inbox"]["reason"] == GroupInboxReason.NEW.value
         assert response.data["inbox"]["reason_details"] is None
+        assert event.group is not None
         remove_group_from_inbox(event.group)
         response = self.client.get(url, format="json")
         assert response.status_code == 200, response.content
         assert response.data["inbox"] is None
 
-    def test_group_expand_owners(self):
+    def test_group_expand_owners(self) -> None:
         self.login_as(user=self.user)
         event = self.store_event(
             data={"timestamp": before_now(seconds=500).isoformat(), "fingerprint": ["group-1"]},
             project_id=self.project.id,
         )
         group = event.group
-        url = f"/api/0/issues/{group.id}/?expand=owners"
+        assert group is not None
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/?expand=owners"
 
         self.login_as(user=self.user)
         # Test with no owner
@@ -178,6 +183,7 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         assert response.data["owners"] is None
 
         # Test with owners
+        assert event.group is not None
         GroupOwner.objects.create(
             group=event.group,
             project=event.project,
@@ -192,16 +198,17 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         assert response.data["owners"][0]["owner"] == f"user:{self.user.id}"
         assert response.data["owners"][0]["type"] == GROUP_OWNER_TYPE[GroupOwnerType.SUSPECT_COMMIT]
 
-    def test_group_expand_forecasts(self):
+    def test_group_expand_forecasts(self) -> None:
         self.login_as(user=self.user)
         event = self.store_event(
             data={"timestamp": before_now(seconds=500).isoformat(), "fingerprint": ["group-1"]},
             project_id=self.project.id,
         )
         group = event.group
+        assert group is not None
         generate_and_save_forecasts([group])
 
-        url = f"/api/0/issues/{group.id}/?expand=forecast"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/?expand=forecast"
 
         response = self.client.get(url, format="json")
         assert response.status_code == 200, response.content
@@ -209,7 +216,7 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         assert response.data["forecast"]["data"] is not None
         assert response.data["forecast"]["date_added"] is not None
 
-    def test_group_get_priority(self):
+    def test_group_get_priority(self) -> None:
         self.login_as(user=self.user)
         group = self.create_group(
             project=self.project,
@@ -217,20 +224,20 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
             priority=PriorityLevel.LOW,
         )
 
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
         response = self.client.get(url, format="json")
         assert response.status_code == 200, response.content
         assert response.data["priority"] == "low"
         assert response.data["priorityLockedAt"] is None
 
-    def test_group_post_priority(self):
+    def test_group_post_priority(self) -> None:
         self.login_as(user=self.user)
         group = self.create_group(
             project=self.project,
             status=GroupStatus.IGNORED,
             priority=PriorityLevel.LOW,
         )
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
 
         get_response_before = self.client.get(url, format="json")
         assert get_response_before.status_code == 200, get_response_before.content
@@ -252,14 +259,15 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         assert get_response_after.data["priority"] == "high"
         assert get_response_after.data["priorityLockedAt"] is not None
 
-    def test_assigned_to_unknown(self):
+    def test_assigned_to_unknown(self) -> None:
         self.login_as(user=self.user)
         event = self.store_event(
             data={"timestamp": before_now(minutes=3).isoformat()},
             project_id=self.project.id,
         )
         group = event.group
-        url = f"/api/0/issues/{group.id}/"
+        assert group is not None
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
         response = self.client.put(
             url, {"assignedTo": "admin@localhost", "status": "unresolved"}, format="json"
         )
@@ -277,33 +285,23 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
             ]
         }
 
-    def test_collapse_stats_does_not_work(self):
-        """
-        'collapse' param should hide the stats data and not return anything in the response, but the impl
-        doesn't seem to respect this param.
-
-        include this test here in-case the endpoint behavior changes in the future.
-        """
+    def test_collapse_stats(self) -> None:
         self.login_as(user=self.user)
-
         event = self.store_event(
             data={"timestamp": before_now(minutes=3).isoformat()},
             project_id=self.project.id,
         )
-        group = event.group
-
-        url = f"/api/0/issues/{group.id}/"
+        assert event.group is not None
+        url = f"/api/0/organizations/{event.group.organization.slug}/issues/{event.group.id}/"
 
         response = self.client.get(url, {"collapse": ["stats"]}, format="json")
         assert response.status_code == 200
-        assert int(response.data["id"]) == event.group.id
-        assert response.data["stats"]  # key shouldn't be present
-        assert response.data["count"] is not None  # key shouldn't be present
-        assert response.data["userCount"] is not None  # key shouldn't be present
-        assert response.data["firstSeen"] is not None  # key shouldn't be present
-        assert response.data["lastSeen"] is not None  # key shouldn't be present
+        assert "stats" not in response.data
+        # Seen stats from the serializer should still be present
+        assert response.data["firstSeen"] is not None
+        assert response.data["lastSeen"] is not None
 
-    def test_issue_type_category(self):
+    def test_issue_type_category(self) -> None:
         """Test that the issue's type and category is returned in the results"""
 
         self.login_as(user=self.user)
@@ -313,7 +311,8 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
             project_id=self.project.id,
         )
 
-        url = f"/api/0/issues/{event.group.id}/"
+        assert event.group is not None
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{event.group.id}/"
         response = self.client.get(url, format="json")
         assert response.status_code == 200
         assert int(response.data["id"]) == event.group.id
@@ -324,15 +323,13 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
         """Test that a user cannot delete a error issue"""
         self.login_as(user=self.user)
         group = self.create_group(status=GroupStatus.RESOLVED, project=self.project)
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
 
         with patch(
-            "sentry.api.helpers.group_index.delete.delete_groups_task.apply_async"
+            "sentry.api.helpers.group_index.delete.delete_groups_for_project.apply_async"
         ) as mock_apply_async:
             response = self.client.delete(url, format="json")
             mock_apply_async.assert_called_once()
-            kwargs = mock_apply_async.call_args[1]
-            assert kwargs["countdown"] == 3600
             assert response.status_code == 202
             # Since the task has not executed yet the group is pending deletion
             assert Group.objects.get(id=group.id).status == GroupStatus.PENDING_DELETION
@@ -353,29 +350,20 @@ class GroupDetailsTest(APITestCase, SnubaTestCase):
             project=self.project,
             type=PerformanceSlowDBQueryGroupType.type_id,
         )
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
 
-        url = f"/api/0/issues/{group.id}/"
-        response = self.client.delete(url, format="json")
-        assert response.status_code == 400
-        assert response.json() == ["Only error issues can be deleted."]
-
-        # We are allowed to delete the groups with the feature flag enabled
-        with Feature({"organizations:issue-platform-deletion": True}):
-            with patch(
-                "sentry.api.helpers.group_index.delete.delete_groups_task.apply_async"
-            ) as mock_apply_async:
-                response = self.client.delete(url, format="json")
-                assert response.status_code == 202
-                # Since the task has not executed yet the group is pending deletion
-                assert Group.objects.get(id=group.id).status == GroupStatus.PENDING_DELETION
-                mock_apply_async.assert_called_once()
-                kwargs = mock_apply_async.call_args[1]
-                # We don't wait to schedule the deletion of non-error issues
-                assert kwargs["countdown"] == 0
+        with patch(
+            "sentry.api.helpers.group_index.delete.delete_groups_for_project.apply_async"
+        ) as mock_apply_async:
+            response = self.client.delete(url, format="json")
+            assert response.status_code == 202
+            # Since the task has not executed yet the group is pending deletion
+            assert Group.objects.get(id=group.id).status == GroupStatus.PENDING_DELETION
+            mock_apply_async.assert_called_once()
 
         # Undo some of what the previous endpoint call did
         group.update(status=GroupStatus.RESOLVED)
-        with Feature({"organizations:issue-platform-deletion": True}), self.tasks():
+        with self.tasks():
             response = self.client.delete(url, format="json")
             assert response.status_code == 202
             # Now check that the group doesn't exist

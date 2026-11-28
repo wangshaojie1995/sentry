@@ -1,19 +1,17 @@
 import {useCallback, useEffect, useState} from 'react';
 import type {Location} from 'history';
 
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import type {Organization} from 'sentry/types/organization';
-import type EventView from 'sentry/utils/discover/eventView';
-import fetchReplayList from 'sentry/utils/replays/fetchReplayList';
-import useApi from 'sentry/utils/useApi';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import type {
-  ReplayListLocationQuery,
-  ReplayListQueryReferrer,
-} from 'sentry/views/replays/types';
+import type {EventView} from 'sentry/utils/discover/eventView';
+import {fetchReplayList} from 'sentry/utils/replays/fetchReplayList';
+import {useApi} from 'sentry/utils/useApi';
+import type {ReplayListQueryReferrer} from 'sentry/views/explore/replays/types';
 
 type Options = {
+  enabled: boolean;
   eventView: EventView;
-  location: Location<ReplayListLocationQuery>;
+  location: Location;
   organization: Organization;
   perPage?: number;
   queryReferrer?: ReplayListQueryReferrer;
@@ -23,7 +21,12 @@ type State = Awaited<ReturnType<typeof fetchReplayList>> & {isFetching: boolean}
 
 type Result = State;
 
-function useReplayList({
+/**
+ * @deprecated due to its reliance on EventView which is unpleasant to work with
+ * Use apiOptions with useQuery instead
+ */
+export function useReplayList({
+  enabled,
   eventView,
   location,
   organization,
@@ -42,10 +45,11 @@ function useReplayList({
 
   const loadReplays = useCallback(async () => {
     api.clear();
-    setData(prev => ({
-      ...prev,
-      isFetching: true,
-    }));
+    setData(prev => ({...prev, isFetching: true}));
+    if (!enabled) {
+      setData(prev => ({...prev, isFetching: false}));
+      return;
+    }
     const response = await fetchReplayList({
       api,
       organization,
@@ -57,13 +61,21 @@ function useReplayList({
     });
 
     setData({...response, isFetching: false});
-  }, [api, organization, location, eventView, queryReferrer, perPage, selection]);
+  }, [
+    api,
+    organization,
+    location,
+    eventView,
+    queryReferrer,
+    perPage,
+    selection,
+    enabled,
+  ]);
 
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect
     loadReplays();
   }, [loadReplays]);
 
   return data;
 }
-
-export default useReplayList;

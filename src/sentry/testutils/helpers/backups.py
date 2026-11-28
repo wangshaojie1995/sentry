@@ -3,11 +3,10 @@ from __future__ import annotations
 import io
 import tempfile
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import cached_property, cmp_to_key
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 from uuid import uuid4
 
 from cryptography.hazmat.backends import default_backend
@@ -15,15 +14,14 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django.apps import apps
 from django.db import connections, router
+from django.db.models import Model
 from django.utils import timezone
+from fido2.ctap2 import AuthenticatorData
+from fido2.utils import sha256
 from sentry_relay.auth import generate_key_pair
 
-from sentry.backup.crypto import (
-    KeyManagementServiceClient,
-    LocalFileDecryptor,
-    LocalFileEncryptor,
-    decrypt_encrypted_tarball,
-)
+from sentry.auth.authenticators.u2f import create_credential_object
+from sentry.backup.crypto import LocalFileDecryptor, LocalFileEncryptor, decrypt_encrypted_tarball
 from sentry.backup.dependencies import (
     NormalizedModelName,
     get_model,
@@ -42,68 +40,107 @@ from sentry.backup.helpers import Printer
 from sentry.backup.imports import import_in_global_scope
 from sentry.backup.scopes import ExportScope
 from sentry.backup.validate import validate
-from sentry.data_secrecy.models import DataSecrecyWaiver
 from sentry.db.models.paranoia import ParanoidModel
-from sentry.incidents.models.incident import (
-    IncidentActivity,
-    IncidentSnapshot,
-    IncidentTrigger,
-    PendingIncidentSnapshot,
-    TimeSeriesSnapshot,
+from sentry.explore.models import (
+    ExploreSavedFormula,
+    ExploreSavedQuery,
+    ExploreSavedQueryLastVisited,
+    ExploreSavedQueryProject,
+    ExploreSavedQueryStarred,
+    ExploreSavedVariable,
+    KindItemTypes,
+    ParamItemTypes,
+    TraceItemAttributeContext,
+    TraceItemAttributeTypes,
+    TraceItemAttributeValueContext,
+    TraceItemTypes,
+    TraceMetricTypes,
 )
+from sentry.incidents.grouptype import MetricIssue
+from sentry.insights.models import InsightsStarredSegment
+from sentry.integrations.models.data_forwarder import DataForwarder
+from sentry.integrations.models.data_forwarder_project import DataForwarderProject
 from sentry.integrations.models.integration import Integration
 from sentry.integrations.models.organization_integration import OrganizationIntegration
-from sentry.integrations.models.project_integration import ProjectIntegration
 from sentry.models.activity import Activity
 from sentry.models.apiauthorization import ApiAuthorization
+from sentry.models.apidevicecode import ApiDeviceCode
 from sentry.models.apigrant import ApiGrant
 from sentry.models.apikey import ApiKey
 from sentry.models.apitoken import ApiToken
 from sentry.models.authidentity import AuthIdentity
 from sentry.models.authprovider import AuthProvider
+from sentry.models.code_review_event import CodeReviewEvent, CodeReviewEventStatus
 from sentry.models.counter import Counter
-from sentry.models.dashboard import Dashboard, DashboardFavoriteUser, DashboardTombstone
+from sentry.models.custominboundfilter import (
+    CustomInboundFilter,
+    DataType,
+    LegacyFilter,
+)
+from sentry.models.dashboard import (
+    Dashboard,
+    DashboardFavoriteUser,
+    DashboardLastVisited,
+    DashboardRevision,
+)
 from sentry.models.dashboard_permissions import DashboardPermissions
 from sentry.models.dashboard_widget import (
+    DashboardFieldLink,
     DashboardWidget,
     DashboardWidgetQuery,
     DashboardWidgetQueryOnDemand,
     DashboardWidgetTypes,
 )
-from sentry.models.dynamicsampling import CustomDynamicSamplingRule
 from sentry.models.groupassignee import GroupAssignee
 from sentry.models.groupbookmark import GroupBookmark
 from sentry.models.groupsearchview import GroupSearchView, GroupSearchViewProject
+from sentry.models.groupsearchviewlastvisited import GroupSearchViewLastVisited
+from sentry.models.groupsearchviewstarred import GroupSearchViewStarred
 from sentry.models.groupseen import GroupSeen
 from sentry.models.groupshare import GroupShare
 from sentry.models.groupsubscription import GroupSubscription
 from sentry.models.options.option import ControlOption, Option
 from sentry.models.options.organization_option import OrganizationOption
-from sentry.models.options.project_template_option import ProjectTemplateOption
 from sentry.models.organization import Organization
 from sentry.models.organizationaccessrequest import OrganizationAccessRequest
 from sentry.models.organizationmember import InviteStatus, OrganizationMember
+from sentry.models.organizationmemberinvite import OrganizationMemberInvite
 from sentry.models.orgauthtoken import OrgAuthToken
 from sentry.models.project import Project
 from sentry.models.projectownership import ProjectOwnership
 from sentry.models.projectredirect import ProjectRedirect
-from sentry.models.projecttemplate import ProjectTemplate
+from sentry.models.projectrepository import ProjectRepository, ProjectRepositorySource
+from sentry.models.projectsdk import EventType, ProjectSDK
 from sentry.models.recentsearch import RecentSearch
 from sentry.models.relay import Relay, RelayUsage
-from sentry.models.rule import NeglectedRule, RuleActivity, RuleActivityType
-from sentry.models.savedsearch import SavedSearch, Visibility
+from sentry.models.repositorysettings import CodeReviewTrigger
 from sentry.models.search_common import SearchType
-from sentry.monitors.models import Monitor, MonitorType, ScheduleType
-from sentry.nodestore.django.models import Node
+from sentry.monitors.models import Monitor, ScheduleType
+from sentry.replays.models import OrganizationMemberReplayAccess
+from sentry.seer.models.project_repository import (
+    SeerProjectRepository,
+    SeerProjectRepositoryBranchOverride,
+)
+from sentry.seer.models.workflow import SeerWorkflowStrategy
 from sentry.sentry_apps.logic import SentryAppUpdater
 from sentry.sentry_apps.models.sentry_app import SentryApp
+from sentry.service_accounts.models import ServiceAccount
+from sentry.services.nodestore.django.models import Node
 from sentry.silo.base import SiloMode
 from sentry.silo.safety import unguarded_write
+from sentry.snuba.models import QuerySubscriptionDataSourceHandler
+from sentry.telemetry_classifiers.models import TelemetryClassifier
+from sentry.telemetry_classifiers.types import (
+    Dataset,
+    TelemetryClassifierOutputType,
+    TelemetryClassifierStatus,
+)
 from sentry.tempest.models import TempestCredentials
 from sentry.testutils.cases import TestCase, TransactionTestCase
-from sentry.testutils.factories import get_fixture_path
+from sentry.testutils.factories import Factories, get_fixture_path
 from sentry.testutils.fixtures import Fixtures
 from sentry.testutils.silo import assume_test_silo_mode
+from sentry.timeseries_annotations.models import AnnotationType, TimeseriesAnnotation
 from sentry.types.token import AuthTokenType
 from sentry.users.models.authenticator import Authenticator
 from sentry.users.models.user import User
@@ -111,13 +148,9 @@ from sentry.users.models.user_option import UserOption
 from sentry.users.models.userip import UserIP
 from sentry.users.models.userrole import UserRole, UserRoleUser
 from sentry.utils import json
-from sentry.workflow_engine.models import (
-    Action,
-    AlertRuleDetector,
-    AlertRuleWorkflow,
-    DataConditionGroup,
-)
-from sentry.workflow_engine.models.action_group_status import ActionGroupStatus
+from sentry.workflow_engine.models import Action, DataConditionAlertRuleTrigger, DataConditionGroup
+from sentry.workflow_engine.models.workflow_action_group_status import WorkflowActionGroupStatus
+from sentry.workflow_engine.registry import data_source_type_registry
 
 __all__ = [
     "export_to_file",
@@ -125,21 +158,6 @@ __all__ = [
 ]
 
 NOOP_PRINTER = Printer()
-
-
-class FakeKeyManagementServiceClient:
-    """
-    Fake version of `KeyManagementServiceClient` that removes the two network calls we rely on: the
-    `Transport` setup on class construction, and the call to the hosted `asymmetric_decrypt`
-    endpoint.
-    """
-
-    asymmetric_decrypt = MagicMock()
-    get_public_key = MagicMock()
-
-    @staticmethod
-    def crypto_key_version_path(**kwargs) -> str:
-        return KeyManagementServiceClient.crypto_key_version_path(**kwargs)
 
 
 class ValidationError(Exception):
@@ -277,12 +295,12 @@ def export_to_encrypted_tarball(
         )
 
 
-def is_control_model(model):
+def is_control_model(model: type[Model]) -> bool:
     meta = model._meta
     return not hasattr(meta, "silo_limit") or SiloMode.CONTROL in meta.silo_limit.modes
 
 
-def clear_model(model, *, reset_pks: bool):
+def clear_model(model: type[Model], *, reset_pks: bool) -> None:
     using = router.db_for_write(model)
     with unguarded_write(using=using):
         manager = model.with_deleted if issubclass(model, ParanoidModel) else model.objects
@@ -297,8 +315,8 @@ def clear_model(model, *, reset_pks: bool):
                 cursor.execute("SELECT setval(%s, 1, false)", [seq])
 
 
-@assume_test_silo_mode(SiloMode.REGION)
-def clear_database(*, reset_pks: bool = False):
+@assume_test_silo_mode(SiloMode.CELL)
+def clear_database(*, reset_pks: bool = False) -> None:
     """
     Deletes all models we care about from the database, in a sequence that ensures we get no
     foreign key errors.
@@ -394,7 +412,38 @@ class ExhaustiveFixtures(Fixtures):
             first_seen=datetime(2012, 4, 5, 3, 29, 45, tzinfo=UTC),
             last_seen=datetime(2012, 4, 5, 3, 29, 45, tzinfo=UTC),
         )
-        Authenticator.objects.create(user=user, type=1)
+        Authenticator.objects.create(
+            user=user,
+            type=1,
+            config={
+                "devices": [
+                    {
+                        "binding": {
+                            "publicKey": "publickey",
+                            "keyHandle": "aowerkoweraowerkkro",
+                            "appId": "https://dev.getsentry.net:8000/auth/2fa/u2fappid.json",
+                        },
+                        "name": "Sentry",
+                        "ts": 1512505334,
+                    },
+                    {
+                        "name": "Alert Escargot",
+                        "ts": 1512505334,
+                        "binding": AuthenticatorData.create(
+                            sha256(b"test"),
+                            0x41,
+                            1,
+                            create_credential_object(
+                                {
+                                    "publicKey": "webauthn",
+                                    "keyHandle": "webauthn",
+                                }
+                            ),
+                        ),
+                    },
+                ]
+            },
+        )
 
         if is_admin:
             self.add_user_permission(user, "users.admin")
@@ -403,7 +452,7 @@ class ExhaustiveFixtures(Fixtures):
 
         return user
 
-    @assume_test_silo_mode(SiloMode.REGION)
+    @assume_test_silo_mode(SiloMode.CELL)
     def create_exhaustive_organization(
         self,
         slug: str,
@@ -429,6 +478,16 @@ class ExhaustiveFixtures(Fixtures):
                     inviter_id=inviter.id,
                     invite_status=InviteStatus.REQUESTED_TO_BE_INVITED.value,
                 )
+                # OrganizationMemberInvite + placeholder OrganizationMember
+                om = OrganizationMember.objects.create(organization_id=org.id)
+                OrganizationMemberInvite.objects.create(
+                    organization_id=org.id,
+                    organization_member_id=om.id,
+                    role="member",
+                    email=email,
+                    inviter_id=inviter.id,
+                    invite_status=InviteStatus.REQUESTED_TO_BE_INVITED.value,
+                )
         if accepted_invites:
             for inviter, users in accepted_invites.items():
                 for user in users:
@@ -437,8 +496,10 @@ class ExhaustiveFixtures(Fixtures):
                     )
 
         OrganizationOption.objects.create(
-            organization=org, key="sentry:account-rate-limit", value=0
+            organization=org, key="sentry:scrape_javascript", value=True
         )
+        owner_member = OrganizationMember.objects.get(organization=org, user_id=owner_id)
+        OrganizationMemberReplayAccess.objects.create(organizationmember=owner_member)
 
         # Team
         team = self.create_team(name=f"test_team_in_{slug}", organization=org)
@@ -446,12 +507,6 @@ class ExhaustiveFixtures(Fixtures):
         OrganizationAccessRequest.objects.create(member=invited, team=team, requester_id=owner_id)
 
         # Project*
-        project_template = ProjectTemplate.objects.create(name=f"template-{slug}", organization=org)
-        ProjectTemplateOption.objects.create(
-            project_template=project_template, key="mail:subject_prefix", value=f"[{slug}]"
-        )
-
-        # TODO (@saponifi3d): Add project template to project
         project = self.create_project(name=f"project-{slug}", teams=[team], organization=org)
         self.create_project_key(project)
         self.create_project_bookmark(project=project, user=owner)
@@ -459,44 +514,55 @@ class ExhaustiveFixtures(Fixtures):
             project=project, raw='{"hello":"hello"}', schema={"hello": "hello"}
         )
         ProjectRedirect.record(project, f"project_slug_in_{slug}")
+        ProjectSDK.objects.create(
+            project=project,
+            event_type=EventType.PROFILE_CHUNK.value,
+            sdk_name="sentry.python",
+            sdk_version="2.41.0",
+        )
         self.create_notification_action(organization=org, projects=[project])
+        CustomInboundFilter.objects.create(
+            project=project,
+            name=f"custom-inbound-filter-{slug}",
+            data_type=DataType.ALL,
+            conditions=[{"type": "release", "value": ["1.0.0"]}],
+        )
+        CustomInboundFilter.objects.create(
+            project=project,
+            name=f"legacy-releases-{slug}",
+            data_type=DataType.ALL,
+            conditions=[{"type": "release", "value": ["2.0.0"]}],
+            legacy_filter=LegacyFilter.RELEASE_VERSION,
+        )
+        TelemetryClassifier.objects.create(
+            project=project,
+            name=f"conversation-classifier-{slug}",
+            result_attribute="result",
+            dataset=Dataset.CONVERSATION,
+            filter_query="",
+            status=TelemetryClassifierStatus.ENABLED,
+            natural_language_prompt="Is this conversation useful?",
+            compiled_prompt="Return yes when this conversation is useful.",
+            output_type=TelemetryClassifierOutputType.BINARY,
+            created_by_id=owner_id,
+        )
+        TimeseriesAnnotation.objects.create(
+            organization=org,
+            project=project,
+            start_timestamp=timezone.now(),
+            annotation_type=AnnotationType.INBOUND_FILTER_CHANGE,
+            description=f"inbound filter changed in {slug}",
+            created_by_id=owner_id,
+        )
 
         # Auth*
-        self.create_exhaustive_organization_auth(owner, org, project)
+        service_account = self.create_exhaustive_organization_auth(owner, org, project)
 
         # Integration*
         org_integration = self.create_exhaustive_organization_integration(org)
         integration_id = org_integration.integration.id
-        # Note: this model is deprecated, and can safely be removed from this test when it is
-        # finally removed. Until then, it is included for completeness.
-        ProjectIntegration.objects.create(
-            project=project, integration_id=integration_id, config='{"hello":"hello"}'
-        )
-
         # Rule*
-        rule = self.create_project_rule(project=project, owner_user_id=owner_id)
-        RuleActivity.objects.create(
-            rule=rule, type=RuleActivityType.CREATED.value, user_id=owner_id
-        )
-        self.snooze_rule(user_id=owner_id, owner_id=owner_id, rule=rule)
-        NeglectedRule.objects.create(
-            rule=rule,
-            organization=org,
-            disable_date=timezone.now(),
-            sent_initial_email_date=timezone.now(),
-            sent_final_email_date=timezone.now(),
-        )
-        CustomDynamicSamplingRule.update_or_create(
-            created_by_id=owner_id,
-            condition={"op": "equals", "name": "environment", "value": "prod"},
-            start=timezone.now(),
-            end=timezone.now() + timedelta(hours=1),
-            project_ids=[project.id],
-            organization_id=org.id,
-            num_samples=100,
-            sample_rate=0.5,
-            query="environment:prod event.type:transaction",
-        )
+        self.create_project_rule(project=project, owner_user_id=owner_id)
 
         # Environment*
         self.create_environment(project=project)
@@ -505,9 +571,9 @@ class ExhaustiveFixtures(Fixtures):
         Monitor.objects.create(
             organization_id=project.organization.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={"schedule": "* * * * *", "schedule_type": ScheduleType.CRONTAB},
             owner_user_id=owner_id,
+            created_by_service_account_id=service_account.id,
         )
 
         # AlertRule*
@@ -518,38 +584,6 @@ class ExhaustiveFixtures(Fixtures):
         )
         alert.user_id = owner_id
         alert.save()
-        trigger = self.create_alert_rule_trigger(alert_rule=alert)
-        self.create_alert_rule_trigger_action(alert_rule_trigger=trigger)
-
-        # Incident*
-        incident = self.create_incident(org, [project])
-        IncidentActivity.objects.create(
-            incident=incident,
-            type=1,
-            comment=f"hello {slug}",
-            user_id=owner_id,
-        )
-        IncidentSnapshot.objects.create(
-            incident=incident,
-            event_stats_snapshot=TimeSeriesSnapshot.objects.create(
-                start=timezone.now() - timedelta(hours=24),
-                end=timezone.now(),
-                values=[[1.0, 2.0, 3.0], [1.5, 2.5, 3.5]],
-                period=1,
-            ),
-            unique_users=1,
-            total_events=1,
-        )
-        IncidentTrigger.objects.create(
-            incident=incident,
-            alert_rule_trigger=trigger,
-            status=1,
-        )
-
-        # *Snapshot
-        PendingIncidentSnapshot.objects.create(
-            incident=incident, target_run_date=timezone.now() + timedelta(hours=4)
-        )
 
         # Dashboard
         dashboard = Dashboard.objects.create(
@@ -557,9 +591,20 @@ class ExhaustiveFixtures(Fixtures):
             created_by_id=owner_id,
             organization=org,
         )
+        linked_dashboard = Dashboard.objects.create(
+            title=f"Linked Dashboard 1 for {slug}",
+            created_by_service_account_id=service_account.id,
+            organization=org,
+        )
         DashboardFavoriteUser.objects.create(
             dashboard=dashboard,
-            user_id=owner.id,
+            user_id=owner_id,
+            organization=org,
+        )
+        DashboardLastVisited.objects.create(
+            user_id=owner_id,
+            dashboard=dashboard,
+            last_visited=timezone.now(),
         )
         permissions = DashboardPermissions.objects.create(
             is_editable_by_everyone=True, dashboard=dashboard
@@ -567,20 +612,33 @@ class ExhaustiveFixtures(Fixtures):
         permissions.teams_with_edit_access.set([team])
         widget = DashboardWidget.objects.create(
             dashboard=dashboard,
-            order=1,
             title=f"Test Widget for {slug}",
             display_type=0,
             widget_type=DashboardWidgetTypes.DISCOVER,
         )
         widget_query = DashboardWidgetQuery.objects.create(
-            widget=widget, order=1, name=f"Test Query for {slug}"
+            widget=widget,
+            order=1,
+            name=f"Test Query for {slug}",
+            aggregates=["count()"],
+            transformations={"0": ["fill(locf)", "smooth(sma,3)"]},
         )
         DashboardWidgetQueryOnDemand.objects.create(
             dashboard_widget_query=widget_query,
             extraction_state=DashboardWidgetQueryOnDemand.OnDemandExtractionState.DISABLED_NOT_APPLICABLE,
             spec_hashes=[],
         )
-        DashboardTombstone.objects.create(organization=org, slug=f"test-tombstone-in-{slug}")
+        DashboardFieldLink.objects.create(
+            dashboard_widget_query=widget_query,
+            field="count()",
+            dashboard=linked_dashboard,
+        )
+        DashboardRevision.objects.create(
+            dashboard=dashboard,
+            created_by_id=owner_id,
+            title=dashboard.title,
+            snapshot_schema_version=1,
+        )
 
         # *Search
         RecentSearch.objects.create(
@@ -588,13 +646,6 @@ class ExhaustiveFixtures(Fixtures):
             user_id=owner_id,
             type=SearchType.ISSUE.value,
             query=f"some query for {slug}",
-        )
-        SavedSearch.objects.create(
-            organization=org,
-            name=f"Saved query for {slug}",
-            query=f"saved query for {slug}",
-            visibility=Visibility.ORGANIZATION,
-            owner_id=owner_id,
         )
 
         # misc
@@ -609,6 +660,53 @@ class ExhaustiveFixtures(Fixtures):
         repo.external_id = "https://git.example.com:1234"
         repo.save()
 
+        self.create_repository_settings(
+            repository=repo,
+            enabled_code_review=True,
+            code_review_triggers=[
+                CodeReviewTrigger.ON_NEW_COMMIT,
+                CodeReviewTrigger.ON_READY_FOR_REVIEW,
+            ],
+        )
+        project_repo, _ = ProjectRepository.objects.get_or_create(
+            project=project,
+            repository=repo,
+            defaults={"source": ProjectRepositorySource.MANUAL},
+        )
+        seer_project_repo = SeerProjectRepository.objects.create(project_repository=project_repo)
+        SeerProjectRepositoryBranchOverride.objects.create(
+            seer_project_repository=seer_project_repo,
+            tag_name="environment",
+            tag_value="production",
+            branch_name="release",
+        )
+        seer_workflow_config = Factories.create_seer_workflow_config(
+            org,
+            service_account_id=service_account.id,
+            strategy=SeerWorkflowStrategy.SCHEDULED_INVESTIGATION,
+            filters={"environments": ["production"]},
+        )
+        Factories.create_seer_workflow_config_project(seer_workflow_config, project)
+
+        CodeReviewEvent.objects.create(
+            organization=org,
+            repository=repo,
+            raw_event_type="pull_request",
+            raw_event_action="opened",
+            trigger_id=f"trigger-{slug}",
+            pr_number=1,
+            pr_title=f"Test PR for {slug}",
+            pr_author="test-author",
+            pr_url="https://github.com/getsentry/getsentry/pull/1",
+            pr_state="open",
+            trigger="on_new_commit",
+            trigger_user="test-user",
+            target_commit_sha="abc123",
+            status=CodeReviewEventStatus.REVIEW_COMPLETED,
+            seer_run_id=f"seer-run-{slug}",
+            comments_posted=2,
+        )
+
         # Group*
         group = self.create_group(project=project)
         group_search_view = GroupSearchView.objects.create(
@@ -617,11 +715,29 @@ class ExhaustiveFixtures(Fixtures):
             organization=org,
             query=f"some query for {slug}",
             query_sort="date",
-            position=0,
         )
         GroupSearchViewProject.objects.create(
             group_search_view=group_search_view,
             project=project,
+        )
+        GroupSearchView.objects.create(
+            name=f"View 2 for {slug}",
+            created_by_service_account_id=service_account.id,
+            organization=org,
+            query=f"some other query for {slug}",
+            query_sort="date",
+        )
+        GroupSearchViewLastVisited.objects.create(
+            organization=org,
+            user_id=owner_id,
+            group_search_view=group_search_view,
+            last_visited=timezone.now(),
+        )
+        GroupSearchViewStarred.objects.create(
+            organization=org,
+            user_id=owner_id,
+            group_search_view=group_search_view,
+            position=0,
         )
 
         Activity.objects.create(
@@ -637,16 +753,12 @@ class ExhaustiveFixtures(Fixtures):
                 user_id=owner_id,
             )
 
-        # DataSecrecyWaiver
-        DataSecrecyWaiver.objects.create(
-            organization=org,
-            access_start=timezone.now(),
-            access_end=timezone.now() + timedelta(days=1),
-        )
-
         # Setup a test 'Issue Rule' and 'Automation'
-        workflow = self.create_workflow(organization=org)
-        detector = self.create_detector(project=project)
+        workflow = self.create_workflow(
+            organization=org, created_by_service_account_id=service_account.id
+        )
+        seer_workflow_config.update(backing_workflow=workflow)
+        detector = self.create_detector(project=project, type=MetricIssue.slug)
         self.create_detector_workflow(detector=detector, workflow=workflow)
         self.create_detector_state(detector=detector)
 
@@ -655,7 +767,7 @@ class ExhaustiveFixtures(Fixtures):
             organization=org,
         )
 
-        send_notification_action = self.create_action(type=Action.Type.SLACK, data="")
+        send_notification_action = self.create_action()
         self.create_data_condition_group_action(
             action=send_notification_action,
             condition_group=notification_condition_group,
@@ -665,7 +777,14 @@ class ExhaustiveFixtures(Fixtures):
             workflow=workflow, condition_group=notification_condition_group
         )
 
-        data_source = self.create_data_source(organization=org)
+        # Use the alert_rule's QuerySubscription for the DataSource
+        query_subscription = alert.snuba_query.subscriptions.first()
+        assert query_subscription is not None
+        data_source = self.create_data_source(
+            organization=org,
+            source_id=str(query_subscription.id),
+            type=data_source_type_registry.get_key(QuerySubscriptionDataSourceHandler),
+        )
 
         self.create_data_source_detector(data_source, detector)
         detector_conditions = self.create_data_condition_group(
@@ -677,16 +796,22 @@ class ExhaustiveFixtures(Fixtures):
         self.create_data_condition_group_action(
             action=trigger_workflows_action, condition_group=detector_conditions
         )
-        self.create_data_condition(
+        data_condition = self.create_data_condition(
             comparison=75,
             condition_result=True,
             condition_group=detector_conditions,
         )
         detector.workflow_condition_group = detector_conditions
 
-        AlertRuleDetector.objects.create(detector=detector, alert_rule=alert)
-        AlertRuleWorkflow.objects.create(workflow=workflow, alert_rule=alert)
-        ActionGroupStatus.objects.create(action=send_notification_action, group=group)
+        self.create_alert_rule_detector(detector=detector, alert_rule_id=alert.id)
+        self.create_alert_rule_workflow(workflow=workflow, alert_rule_id=alert.id)
+        WorkflowActionGroupStatus.objects.create(
+            action=send_notification_action, group=group, workflow=workflow
+        )
+        # A synthetic historical ID exercises mapping backup without native trigger rows.
+        DataConditionAlertRuleTrigger.objects.create(
+            data_condition=data_condition, alert_rule_trigger_id=alert.id
+        )
 
         TempestCredentials.objects.create(
             project=project,
@@ -697,10 +822,99 @@ class ExhaustiveFixtures(Fixtures):
             latest_fetched_item_id="test_latest_fetched_item_id",
         )
 
+        explore_saved_query = ExploreSavedQuery.objects.create(
+            organization=org,
+            created_by_service_account_id=service_account.id,
+            name="saved query",
+            query={"query": "test_query"},
+        )
+
+        ExploreSavedQueryProject.objects.create(
+            project=project,
+            explore_saved_query=explore_saved_query,
+        )
+
+        ExploreSavedQueryStarred.objects.create(
+            organization=org,
+            user_id=owner_id,
+            explore_saved_query=explore_saved_query,
+            position=0,
+        )
+
+        ExploreSavedQueryLastVisited.objects.create(
+            organization=org,
+            user_id=owner_id,
+            explore_saved_query=explore_saved_query,
+            last_visited=timezone.now(),
+        )
+
+        explore_saved_formula = ExploreSavedFormula.objects.create(
+            organization=org,
+            created_by_service_account_id=service_account.id,
+            updated_by_id=owner_id,
+            name="formula.apdex",
+            formula="count()",
+        )
+        ExploreSavedVariable.objects.create(
+            organization=org,
+            explore_saved_formula=explore_saved_formula,
+            name="duration",
+            value="",
+            kind=KindItemTypes.PARAM,
+            param_type=ParamItemTypes.COLUMN,
+            order=0,
+        )
+
+        TraceItemAttributeContext.objects.create(
+            organization=org,
+            project=project,
+            attribute_key="http.method",
+            item_type=TraceItemTypes.SPANS,
+            attribute_type=TraceItemAttributeTypes.STRING,
+            brief="The HTTP method of the request",
+            examples=["GET", "POST"],
+            created_by_id=owner_id,
+            updated_by_id=owner_id,
+        )
+
+        TraceItemAttributeValueContext.objects.create(
+            organization=org,
+            attribute_name="metric.name",
+            attribute_value="my.custom.counter",
+            attribute_type=TraceMetricTypes.COUNTER,
+            item_type=TraceItemTypes.TRACEMETRICS,
+            brief="Total number of widgets processed",
+            created_by_id=owner_id,
+            updated_by_id=owner_id,
+        )
+
+        InsightsStarredSegment.objects.create(
+            organization=org,
+            user_id=owner_id,
+            project=project,
+            segment_name="test_transaction",
+        )
+
+        data_forwarder = DataForwarder.objects.create(
+            organization=org,
+            is_enabled=True,
+            enroll_new_projects=True,
+            provider="segment",
+            config={"write_key": "test_write_key"},
+        )
+        DataForwarderProject.objects.create(
+            is_enabled=True,
+            data_forwarder=data_forwarder,
+            project=project,
+            overrides={"write_key": "test_override_write_key"},
+        )
+
         return org
 
     @assume_test_silo_mode(SiloMode.CONTROL)
-    def create_exhaustive_organization_auth(self, owner: User, org: Organization, project: Project):
+    def create_exhaustive_organization_auth(
+        self, owner: User, org: Organization, project: Project
+    ) -> ServiceAccount:
         ApiKey.objects.create(key=uuid4().hex, organization_id=org.id)
         auth_provider = AuthProvider.objects.create(organization_id=org.id, provider="sentry")
         AuthIdentity.objects.create(
@@ -724,14 +938,23 @@ class ExhaustiveFixtures(Fixtures):
             date_last_used=None,
             project_last_used_id=project.id,
         )
+        return Factories.create_service_account(
+            org,
+            name=f"service account for {org.slug}",
+            scope_list=["org:read", "project:read"],
+            created_by=owner,
+            project_ids=[project.id],
+        )
 
     @assume_test_silo_mode(SiloMode.CONTROL)
-    def create_exhaustive_organization_integration(self, org: Organization):
+    def create_exhaustive_organization_integration(
+        self, org: Organization
+    ) -> OrganizationIntegration:
         integration = Integration.objects.create(
             provider="slack", name=f"Slack for {org.slug}", external_id=f"slack:{org.slug}"
         )
         return OrganizationIntegration.objects.create(
-            organization_id=org.id, integration=integration, config='{"hello":"hello"}'
+            organization_id=org.id, integration=integration, config={"hello": "hello"}
         )
 
     @assume_test_silo_mode(SiloMode.CONTROL)
@@ -746,6 +969,8 @@ class ExhaustiveFixtures(Fixtures):
         )
 
         install = self.create_sentry_app_installation(slug=app.slug, organization=org, user=owner)
+        assert app.application is not None
+        assert app.proxy_user is not None
         updater = SentryAppUpdater(sentry_app=app)
         updater.schema = {"elements": [self.create_alert_rule_action_schema()]}
         updater.run(owner)
@@ -765,6 +990,11 @@ class ExhaustiveFixtures(Fixtures):
             redirect_uri="https://example.com",
             scope_list=["openid", "profile", "email"],
         )
+        ApiDeviceCode.objects.create(
+            application=app.application,
+            scope_list=["openid", "profile"],
+            login_hint=owner.email,
+        )
 
         # ServiceHook
         self.create_service_hook(
@@ -779,26 +1009,27 @@ class ExhaustiveFixtures(Fixtures):
 
         return app
 
-    @assume_test_silo_mode(SiloMode.REGION)
-    def create_exhaustive_sentry_app_notification(self, app: SentryApp, org: Organization):
+    @assume_test_silo_mode(SiloMode.CELL)
+    def create_exhaustive_sentry_app_notification(self, app: SentryApp, org: Organization) -> None:
         project = Project.objects.filter(organization=org).first()
+        assert project is not None
         self.create_notification_action(organization=org, sentry_app_id=app.id, projects=[project])
 
     @assume_test_silo_mode(SiloMode.CONTROL)
-    def create_exhaustive_global_configs(self, owner: User):
+    def create_exhaustive_global_configs(self, owner: User) -> None:
         self.create_exhaustive_api_keys_for_user(owner)
         self.create_exhaustive_global_configs_regional()
         ControlOption.objects.create(key="bar", value="b")
 
-    @assume_test_silo_mode(SiloMode.REGION)
-    def create_exhaustive_global_configs_regional(self):
+    @assume_test_silo_mode(SiloMode.CELL)
+    def create_exhaustive_global_configs_regional(self) -> None:
         _, public_key = generate_key_pair()
         relay = str(uuid4())
         Relay.objects.create(relay_id=relay, public_key=str(public_key), is_internal=True)
-        RelayUsage.objects.create(relay_id=relay, version="0.0.1", public_key=public_key)
+        RelayUsage.objects.create(relay_id=relay, version="0.0.1", public_key=str(public_key))
         Option.objects.create(key="foo", value="a")
 
-    def create_exhaustive_instance(self, *, is_superadmin: bool = False):
+    def create_exhaustive_instance(self, *, is_superadmin: bool = False) -> None:
         """
         Takes an empty Sentry instance's database, and populates it with an "exhaustive" version of
         every model. The end result is two users, in one organization, with one full set of
@@ -829,7 +1060,7 @@ class ExhaustiveFixtures(Fixtures):
         self.create_exhaustive_global_configs(owner)
 
     @assume_test_silo_mode(SiloMode.CONTROL)
-    def create_exhaustive_api_keys_for_user(self, user: User):
+    def create_exhaustive_api_keys_for_user(self, user: User) -> None:
         ApiAuthorization.objects.create(user=user)
         ApiToken.objects.create(
             user=user,
@@ -838,8 +1069,12 @@ class ExhaustiveFixtures(Fixtures):
             token_type=AuthTokenType.USER,
         )
 
-    def import_export_then_validate(self, out_name, *, reset_pks: bool = True) -> Any:
+    def import_export_then_validate(self, out_name: str, *, reset_pks: bool = True) -> Any:
         return import_export_then_validate(out_name, reset_pks=reset_pks)
+
+    def json_of_org_and_project(self) -> Any:
+        with open(get_fixture_path("backup", "org-and-project.json")) as backup_file:
+            return json.load(backup_file)
 
     @cached_property
     def _json_of_exhaustive_user_with_maximum_privileges(self) -> Any:
@@ -888,7 +1123,7 @@ class ExhaustiveFixtures(Fixtures):
             if model_diff != 0:
                 return model_diff
 
-            return a["pk"] - b["pk"]
+            return int(a["pk"]) - int(b["pk"])
 
         return sorted(
             json_data,

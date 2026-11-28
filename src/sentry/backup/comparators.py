@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -22,17 +23,9 @@ from sentry.backup.helpers import Side
 
 UNIX_EPOCH = unix_zero_date = datetime.fromtimestamp(0, timezone.utc).isoformat()
 
-
-class ScrubbedData:
-    """A singleton class used to indicate data has been scrubbed, without indicating what that data
-    is. A unit type indicating "scrubbing was successful" only."""
-
-    instance: ScrubbedData
-
-    def __new__(cls):
-        if getattr(cls, "instance", None) is None:
-            cls.instance = super().__new__(cls)
-        return cls.instance
+# A singleton class used to indicate data has been scrubbed, without indicating what that data
+# is. A unit type indicating "scrubbing was successful" only.
+ScrubbedData = enum.Enum("ScrubbedData", "SCRUBBED_DATA")
 
 
 class JSONScrubbingComparator(ABC):
@@ -106,7 +99,7 @@ class JSONScrubbingComparator(ABC):
         right: Any,
         f: (
             Callable[[list[str]], list[str]] | Callable[[list[str]], ScrubbedData]
-        ) = lambda _: ScrubbedData(),
+        ) = lambda _: ScrubbedData.SCRUBBED_DATA,
     ) -> None:
         """Removes all of the fields compared by this comparator from the `fields` dict, so that the
         remaining fields may be compared for equality. Public callers should use the inheritance-safe wrapper, `scrub`, rather than using this internal method directly.
@@ -257,7 +250,7 @@ class ForeignKeyComparator(JSONScrubbingComparator):
         super().__init__(*(foreign_fields.keys()))
         self.foreign_fields = foreign_fields
 
-    def set_primary_key_maps(self, left_pk_map: PrimaryKeyMap, right_pk_map: PrimaryKeyMap):
+    def set_primary_key_maps(self, left_pk_map: PrimaryKeyMap, right_pk_map: PrimaryKeyMap) -> None:
         """Call this function before running the comparator, to ensure that it has access to the latest mapping information for both sides of the comparison."""
 
         self.left_pk_map = left_pk_map
@@ -400,7 +393,7 @@ class UserPasswordObfuscatingComparator(ObfuscatingComparator):
     - If the right side is `is_unclaimed = False`, make sure that the password stays the same.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__("password")
 
     def compare(self, on: InstanceID, left: Any, right: Any) -> list[ComparatorFinding]:
@@ -510,7 +503,7 @@ class IgnoredComparator(JSONScrubbingComparator):
 class RegexComparator(JSONScrubbingComparator, ABC):
     """Comparator that ensures that both sides match a certain regex."""
 
-    def __init__(self, regex: re.Pattern, *fields: str):
+    def __init__(self, regex: re.Pattern[str], *fields: str) -> None:
         self.regex = regex
         super().__init__(*fields)
 
@@ -594,6 +587,42 @@ class EqualOrRemovedComparator(JSONScrubbingComparator):
                         left_pk=left["pk"],
                         right_pk=right["pk"],
                         reason=f"the left `{f}` value was missing",
+                    )
+                )
+        return findings
+
+
+class OptionValueComparator(JSONScrubbingComparator):
+    """
+    Some exports from earlier sentry versions encode simple option values
+    as string integers, while newer versions of sentry encode those values as string.
+
+    If either side is a string, cast both to strings and compare.
+    """
+
+    def compare(self, on: InstanceID, left: Any, right: Any) -> list[ComparatorFinding]:
+        findings = []
+        fields = sorted(self.fields)
+        for f in fields:
+            left_field = left["fields"].get(f)
+            right_field = right["fields"].get(f)
+
+            if left_field == right_field:
+                continue
+
+            if isinstance(left_field, str):
+                right_field = str(right_field)
+            elif isinstance(right_field, str):
+                left_field = str(left_field)
+
+            if left_field != right_field:
+                findings.append(
+                    ComparatorFinding(
+                        kind=self.get_kind(),
+                        on=on,
+                        left_pk=left["pk"],
+                        right_pk=right["pk"],
+                        reason=f"""the left value ({left_field}) of `{f}` was not equal to the right value ({right_field})""",
                     )
                 )
         return findings
@@ -707,6 +736,17 @@ class UUID4Comparator(RegexComparator):
         return findings
 
 
+class DataSourceComparator(IgnoredComparator):
+    """
+    DataSource.source_id is a dynamic foreign key that gets remapped during import via the
+    normalize_before_relocation_import method. Since the remapping is handled there, we just
+    need to verify that both sides have a valid source_id value, without comparing the actual values.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("source_id")
+
+
 def auto_assign_datetime_equality_comparators(comps: ComparatorMap) -> None:
     """Automatically assigns the DateAddedComparator to any `DateTimeField` that is not already
     claimed by the `DateUpdatedComparator`."""
@@ -749,19 +789,27 @@ def auto_assign_email_obfuscating_comparators(comps: ComparatorMap) -> None:
         name = str(get_model_name(e))
         fields = e._meta.get_fields()
         assign = set()
-        for f in fields:
-            if isinstance(f, models.EmailField):
-                assign.add(f.name)
 
-        if len(assign):
-            found = next(
-                filter(lambda e: isinstance(e, EmailObfuscatingComparator), comps[name]),
-                None,
-            )
-            if found:
-                found.fields.update(assign)
-            else:
-                comps[name].append(EmailObfuscatingComparator(*assign))
+        # Check each email field individually against existing comparators
+        for f in fields:
+            if isinstance(f, models.EmailField) and name in comps:
+                # Only add this field if it's not already handled by any existing comparator
+                field_already_handled = any(f.name in comp.fields for comp in comps[name])
+                if not field_already_handled:
+                    assign.add(f.name)
+
+        if not assign:
+            continue
+
+        # Find existing EmailObfuscatingComparator for this model
+        found = next(
+            filter(lambda e: isinstance(e, EmailObfuscatingComparator), comps[name]),
+            None,
+        )
+        if found:
+            found.fields.update(assign)
+        else:
+            comps[name].append(EmailObfuscatingComparator(*assign))
 
 
 def auto_assign_foreign_key_comparators(comps: ComparatorMap) -> None:
@@ -802,34 +850,51 @@ def get_default_comparators() -> dict[str, list[JSONScrubbingComparator]]:
             "sentry.alertrule": [
                 DateUpdatedComparator("date_modified"),
             ],
+            "sentry.codereviewevent": [
+                DateUpdatedComparator("date_added", "date_updated"),
+            ],
             "sentry.dashboardfavoriteuser": [
                 DateUpdatedComparator("date_added", "date_updated"),
             ],
+            "sentry.dashboardlastvisited": [
+                DateUpdatedComparator("last_visited", "date_added", "date_updated"),
+            ],
+            "sentry.dashboardrevision": [
+                DateUpdatedComparator("date_added", "date_updated"),
+            ],
+            "sentry.custominboundfilter": [DateUpdatedComparator("date_updated", "date_added")],
+            "sentry.dataforwarder": [DateUpdatedComparator("date_updated", "date_added")],
+            "sentry.dataforwarderproject": [DateUpdatedComparator("date_updated", "date_added")],
             "sentry.groupsearchview": [DateUpdatedComparator("date_updated")],
+            "sentry.groupsearchviewlastvisited": [
+                DateUpdatedComparator("last_visited", "date_added", "date_updated")
+            ],
+            "sentry.groupsearchviewstarred": [DateUpdatedComparator("date_updated", "date_added")],
             "sentry.groupsearchviewproject": [
                 DateUpdatedComparator("date_updated"),
                 DateUpdatedComparator("date_added"),
             ],
-            "sentry.incident": [UUID4Comparator("detection_uuid")],
-            "sentry.incidentactivity": [UUID4Comparator("notification_uuid")],
-            "sentry.incidenttrigger": [DateUpdatedComparator("date_modified")],
             "sentry.integration": [DateUpdatedComparator("date_updated")],
-            "sentry.monitor": [UUID4Comparator("guid")],
             "sentry.orgauthtoken": [
                 HashObfuscatingComparator("token_hashed", "token_last_characters")
             ],
             "sentry.dashboardwidgetqueryondemand": [DateUpdatedComparator("date_modified")],
             "sentry.dashboardwidgetquery": [DateUpdatedComparator("date_modified")],
-            "sentry.email": [DateUpdatedComparator("date_added")],
+            "sentry.dashboardfieldlink": [DateUpdatedComparator("date_added", "date_updated")],
             "sentry.organization": [AutoSuffixComparator("slug")],
             "sentry.organizationintegration": [DateUpdatedComparator("date_updated")],
             "sentry.organizationmember": [
+                HashObfuscatingComparator("token"),
+            ],
+            "sentry.organizationmemberinvite": [
+                DateUpdatedComparator("date_updated", "date_added"),
                 HashObfuscatingComparator("token"),
             ],
             "sentry.projectkey": [
                 HashObfuscatingComparator("public_key", "secret_key"),
                 SecretHexComparator(16, "public_key", "secret_key"),
             ],
+            "sentry.projectsdk": [DateUpdatedComparator("date_added", "date_updated")],
             "sentry.projecttemplate": [DateUpdatedComparator("date_updated")],
             "sentry.querysubscription": [
                 DateUpdatedComparator("date_updated"),
@@ -839,6 +904,9 @@ def get_default_comparators() -> dict[str, list[JSONScrubbingComparator]]:
             ],
             "sentry.relay": [HashObfuscatingComparator("relay_id", "public_key")],
             "sentry.relayusage": [HashObfuscatingComparator("relay_id", "public_key")],
+            "sentry.repositorysettings": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
             "sentry.rollbackorganization": [DateUpdatedComparator("date_updated")],
             "sentry.rollbackuser": [
                 UUID4Comparator("uuid", "share_uuid"),
@@ -849,6 +917,10 @@ def get_default_comparators() -> dict[str, list[JSONScrubbingComparator]]:
                 EmailObfuscatingComparator("creator_label"),
             ],
             "sentry.sentryappinstallation": [DateUpdatedComparator("date_updated")],
+            "service_accounts.serviceaccount": [DateUpdatedComparator("date_updated")],
+            "service_accounts.serviceaccountproject": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
             "sentry.servicehook": [HashObfuscatingComparator("secret")],
             "sentry.team": [
                 # TODO(getsentry/sentry#66247): Remove once self-hosted 24.4.0 is released.
@@ -863,6 +935,8 @@ def get_default_comparators() -> dict[str, list[JSONScrubbingComparator]]:
                 # fields otherwise and scrub them from the comparison.
                 IgnoredComparator("last_password_change", "is_unclaimed", "is_password_expired"),
                 UserPasswordObfuscatingComparator(),
+                # `email_unique` can be set to None for relocated users when there are duplicate emails
+                EqualOrRemovedComparator("email_unique"),
             ],
             "sentry.useremail": [
                 DateUpdatedComparator("date_hash_added"),
@@ -875,12 +949,10 @@ def get_default_comparators() -> dict[str, list[JSONScrubbingComparator]]:
                 # we only really want to compare the IP address itself.
                 IgnoredComparator("country_code", "region_code"),
             ],
+            "sentry.useroption": [OptionValueComparator("value")],
             "sentry.userrole": [DateUpdatedComparator("date_updated")],
             "sentry.userroleuser": [DateUpdatedComparator("date_updated")],
             "workflow_engine.action": [DateUpdatedComparator("date_updated", "date_added")],
-            "workflow_engine.actiongroupstatus": [
-                DateUpdatedComparator("date_updated", "date_added")
-            ],
             "workflow_engine.datacondition": [DateUpdatedComparator("date_updated", "date_added")],
             "workflow_engine.dataconditiongroup": [
                 DateUpdatedComparator("date_updated", "date_added")
@@ -888,7 +960,10 @@ def get_default_comparators() -> dict[str, list[JSONScrubbingComparator]]:
             "workflow_engine.dataconditiongroupaction": [
                 DateUpdatedComparator("date_updated", "date_added")
             ],
-            "workflow_engine.datasource": [DateUpdatedComparator("date_updated", "date_added")],
+            "workflow_engine.datasource": [
+                DateUpdatedComparator("date_updated", "date_added"),
+                DataSourceComparator(),
+            ],
             "workflow_engine.datasourcedetector": [
                 DateUpdatedComparator("date_updated", "date_added")
             ],
@@ -907,7 +982,56 @@ def get_default_comparators() -> dict[str, list[JSONScrubbingComparator]]:
             "workflow_engine.alertruleworkflow": [
                 DateUpdatedComparator("date_updated", "date_added")
             ],
+            "workflow_engine.dataconditionalertruletrigger": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "workflow_engine.incidentgroupopenperiod": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "telemetry_classifiers.telemetryclassifier": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
+            "timeseries_annotations.timeseriesannotation": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
             "tempest.tempestcredentials": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
+            "explore.exploresavedformula": [DateUpdatedComparator("date_updated", "date_added")],
+            "explore.exploresavedquery": [DateUpdatedComparator("date_updated", "date_added")],
+            "explore.exploresavedvariable": [DateUpdatedComparator("date_updated", "date_added")],
+            "explore.exploresavedquerystarred": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "explore.exploresavedquerylastvisited": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "explore.traceitemattributecontext": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "explore.traceitemattributevaluecontext": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "insights.insightsstarredsegment": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "monitors.monitor": [UUID4Comparator("guid")],
+            "replays.organizationmemberreplayaccess": [
+                DateUpdatedComparator("date_updated", "date_added")
+            ],
+            "sentry.projectrepository": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
+            "seer.seerprojectrepository": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
+            "seer.seerprojectrepositorybranchoverride": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
+            "seer.seerworkflowconfig": [
+                DateUpdatedComparator("date_updated", "date_added"),
+            ],
+            "seer.seerworkflowconfigproject": [
                 DateUpdatedComparator("date_updated", "date_added"),
             ],
         },

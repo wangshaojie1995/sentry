@@ -2,18 +2,18 @@ import type {Span} from '@sentry/core';
 import * as Sentry from '@sentry/react';
 
 import type {Image} from 'sentry/types/debugImage';
-import {defined} from 'sentry/utils';
-
-import type {Frame} from '../frame';
+import {defined} from 'sentry/utils/defined';
+import type {Frame} from 'sentry/utils/profiling/frame';
 import {
   isEventedProfile,
   isJSProfile,
   isSampledProfile,
   isSchema,
+  isSentryAndroidContinuousProfileChunk,
   isSentryContinuousProfile,
   isSentryContinuousProfileChunk,
   isSentrySampledProfile,
-} from '../guards/profile';
+} from 'sentry/utils/profiling/guards/profile';
 
 import {ContinuousProfile, minTimestampInChunk} from './continuousProfile';
 import {EventedProfile} from './eventedProfile';
@@ -22,21 +22,21 @@ import type {Profile} from './profile';
 import {SampledProfile} from './sampledProfile';
 import {SentrySampledProfile} from './sentrySampledProfile';
 import {
+  createAndroidContinuousProfileFrameIndex,
   createContinuousProfileFrameIndex,
   createFrameIndex,
   createSentrySampleProfileFrameIndex,
   wrapWithSpan,
+  type FrameIndex,
 } from './utils';
 
-export interface ImportOptions {
+interface ImportOptions {
   span: Span | undefined;
   type: 'flamegraph' | 'flamechart';
   activeThreadId?: string | null;
   continuous?: boolean;
   frameFilter?: (frame: Frame) => boolean;
-  profileIds?:
-    | Profiling.Schema['shared']['profiles']
-    | Profiling.Schema['shared']['profile_ids'];
+  profiles?: Profiling.Schema['shared']['profiles'];
 }
 
 export interface ProfileGroup {
@@ -59,14 +59,21 @@ export function importProfile(
   frameFilter?: (frame: Frame) => boolean
 ): ProfileGroup {
   return Sentry.withScope(scope => {
-    const span = Sentry.startInactiveSpan({
-      op: 'import',
-      name: 'profiles.import',
-    });
+    const span = Sentry.startInactiveSpan({op: 'import', name: 'profiles.import'});
 
     try {
       if (isSentryContinuousProfileChunk(input)) {
         scope.setTag('profile.type', 'sentry-continuous');
+        scope.setAttribute('profile.type', 'sentry-continuous');
+        if (isSentryAndroidContinuousProfileChunk(input)) {
+          return importAndroidContinuousProfileChunk(input, traceID, {
+            span,
+            type,
+            frameFilter,
+            activeThreadId,
+            continuous: true,
+          });
+        }
         return importSentryContinuousProfileChunk(input, traceID, {
           span,
           type,
@@ -77,16 +84,19 @@ export function importProfile(
       }
       if (isJSProfile(input)) {
         scope.setTag('profile.type', 'js-self-profile');
+        scope.setAttribute('profile.type', 'js-self-profile');
         return importJSSelfProfile(input, traceID, {span, type});
       }
 
       if (isSentrySampledProfile(input)) {
         scope.setTag('profile.type', 'sentry-sampled');
+        scope.setAttribute('profile.type', 'sentry-sampled');
         return importSentrySampledProfile(input, {span, type, frameFilter});
       }
 
       if (isSchema(input)) {
         scope.setTag('profile.type', 'schema');
+        scope.setAttribute('profile.type', 'schema');
         return importSchema(input, traceID, {span, type, frameFilter});
       }
 
@@ -105,7 +115,7 @@ function importJSSelfProfile(
   traceID: string,
   options: ImportOptions
 ): ProfileGroup {
-  const frameIndex = createFrameIndex('javascript', input.frames);
+  const frameIndex = createFrameIndex('javascript', input.frames, input);
   const profile = importSingleProfile(input, frameIndex, options);
 
   return {
@@ -116,9 +126,7 @@ function importJSSelfProfile(
     activeProfileIndex: 0,
     profiles: [profile],
     measurements: {},
-    metadata: {
-      platform: 'javascript',
-    },
+    metadata: {platform: 'javascript'},
   };
 }
 
@@ -135,8 +143,7 @@ function importSentrySampledProfile(
     Profiling.SentrySampledProfile['profile']['samples']
   > = {};
 
-  for (let i = 0; i < input.profile.samples.length; i++) {
-    const sample = input.profile.samples[i]!;
+  for (const sample of input.profile.samples) {
     if (!samplesByThread[sample.thread_id]) {
       samplesByThread[sample.thread_id] = [];
     }
@@ -155,10 +162,7 @@ function importSentrySampledProfile(
   for (const key in samplesByThread) {
     const profile: Profiling.SentrySampledProfile = {
       ...input,
-      profile: {
-        ...input.profile,
-        samples: samplesByThread[key]!,
-      },
+      profile: {...input.profile, samples: samplesByThread[key]!},
     };
 
     if (key === String(input.transaction.active_thread_id)) {
@@ -173,10 +177,7 @@ function importSentrySampledProfile(
             type: options.type,
             frameFilter: options.frameFilter,
           }),
-        {
-          op: 'profile.import',
-          description: 'sampled',
-        }
+        {op: 'profile.import', description: 'sampled'}
       )
     );
   }
@@ -211,7 +212,7 @@ function importSentrySampledProfile(
   };
 }
 
-export function importSchema(
+function importSchema(
   input: Readonly<Profiling.Schema>,
   traceID: string,
   options: ImportOptions
@@ -222,7 +223,10 @@ export function importSchema(
       : input.metadata.platform === 'javascript'
         ? 'javascript'
         : 'mobile',
-    input.shared.frames
+    input.shared.frames.map((frame, i) => {
+      const frameInfo = input.shared.frame_infos?.[i];
+      return {...frame, count: frameInfo?.count, weight: frameInfo?.sumDuration};
+    })
   );
 
   return {
@@ -236,13 +240,190 @@ export function importSchema(
     profiles: input.profiles.map(profile =>
       importSingleProfile(profile, frameIndex, {
         ...options,
-        profileIds: input.shared.profile_ids ?? input.shared.profiles,
+        profiles: input.shared.profiles,
       })
     ),
   };
 }
 
-export function importSentryContinuousProfileChunk(
+export function eventedProfileToSampledProfile(
+  profileTimestamp: number,
+  input: ReadonlyArray<Readonly<Profiling.EventedProfile>>
+): Pick<
+  Readonly<Profiling.SentryContinousProfileChunk>['profile'],
+  'samples' | 'stacks' | 'thread_metadata'
+> {
+  const stacks: Profiling.SentrySampledProfile['profile']['stacks'] = [];
+  const samples: Profiling.SentrySampledProfileChunkSample[] = [];
+  const thread_metadata: Profiling.SentrySampledProfile['profile']['thread_metadata'] =
+    {};
+
+  for (const profile of input) {
+    let stackId = 0;
+    const stack: number[] = [];
+
+    thread_metadata[profile.threadID] = {name: profile.name};
+
+    stack.push(profile.events[0]!.frame);
+    samples.push({
+      stack_id: stackId,
+      thread_id: String(profile.threadID),
+      timestamp: profileTimestamp + profile.events[0]!.at * 1e-9,
+    });
+    stacks[stackId] = stack.toReversed();
+    stackId++;
+
+    for (let i = 1; i < profile.events.length; i++) {
+      const current = profile.events[i]!;
+      const previous = profile.events[i - 1] ?? current;
+
+      if (current.type === 'O') {
+        stack.push(current.frame);
+      } else if (current.type === 'C') {
+        const poppedFrame = stack.pop();
+
+        if (poppedFrame === undefined) {
+          throw new Error('Stack underflow');
+        }
+        if (poppedFrame !== current.frame) {
+          throw new Error('Stack mismatch');
+        }
+      } else {
+        throw new TypeError('Unknown event type, expected O or C, got ' + current.type);
+      }
+
+      if (current.at !== previous.at) {
+        samples.push({
+          stack_id: stackId,
+          thread_id: String(profile.threadID),
+          timestamp: profileTimestamp + current.at * 1e-9,
+        });
+
+        stacks[stackId] = stack.toReversed();
+        stackId++;
+      }
+    }
+
+    if (stack.length > 0) {
+      samples.push({
+        stack_id: stackId,
+        thread_id: String(profile.threadID),
+        timestamp:
+          profileTimestamp + profile.events[profile.events.length - 1]!.at * 1e-9,
+      });
+      stacks[stackId] = stack.toReversed();
+      stackId++;
+    }
+  }
+
+  return {samples, stacks, thread_metadata};
+}
+
+export function importAndroidContinuousProfileChunk(
+  input: Profiling.SentryAndroidContinuousProfileChunk,
+  traceID: string,
+  options: ImportOptions
+): ProfileGroup {
+  const frameIndex = createAndroidContinuousProfileFrameIndex(
+    input.shared.frames,
+    input.metadata.platform
+  );
+
+  const frames: Profiling.SentrySampledProfileFrame[] = [];
+  for (const frame of input.shared.frames) {
+    frames.push({
+      in_app: frame.is_application ?? false,
+      filename: frame.file,
+      abs_path: frame.path,
+      module: frame.module,
+      package: frame.package,
+      column: frame.columnNumber ?? frame?.col ?? frame?.column,
+      symbol: frame.symbol,
+      lineno: frame.lineNumber,
+      colno: frame.columnNumber,
+      function: frame.name,
+    });
+  }
+
+  const samplesByThread: Record<
+    string,
+    Profiling.SentryContinousProfileChunk['profile']['samples']
+  > = {};
+
+  if (!input.metadata.timestamp) {
+    throw new TypeError(
+      'No timestamp found in metadata, typestamp is required to render continuous profiles'
+    );
+  }
+  const profileTimestampInSeconds = new Date(input.metadata.timestamp).getTime() * 1e-3;
+
+  const convertedProfile = eventedProfileToSampledProfile(
+    profileTimestampInSeconds,
+    input.profiles
+  );
+
+  const minTimestamp = minTimestampInChunk(
+    {...convertedProfile, frames},
+    input.measurements ?? {}
+  );
+
+  for (const sample of convertedProfile.samples) {
+    if (!samplesByThread[sample.thread_id]) {
+      samplesByThread[sample.thread_id] = [];
+    }
+    samplesByThread[sample.thread_id]!.push(sample);
+  }
+
+  const profiles: ContinuousProfile[] = [];
+  let activeProfileIndex = input.activeProfileIndex ?? 0;
+
+  if (options.activeThreadId === undefined) {
+    options.activeThreadId = String(input.profiles[activeProfileIndex]?.threadID);
+  }
+
+  for (const key in samplesByThread) {
+    samplesByThread[key]!.sort((a, b) => a.timestamp - b.timestamp);
+
+    const profile: Profiling.ContinuousProfile = {
+      ...convertedProfile,
+      frames,
+      samples: samplesByThread[key]!,
+    };
+
+    if (options.activeThreadId && key === options.activeThreadId) {
+      activeProfileIndex = profiles.length;
+    }
+
+    profiles.push(
+      wrapWithSpan(
+        options.span,
+        () =>
+          ContinuousProfile.FromProfile(profile, frameIndex, {
+            minTimestamp,
+            type: options.type,
+            frameFilter: options.frameFilter,
+          }),
+        {op: 'profile.import', description: 'continuous'}
+      )
+    );
+  }
+
+  return {
+    traceID,
+    name: '',
+    type: 'continuous',
+    transactionID: null,
+    activeProfileIndex,
+    profiles,
+    measurements: measurementsFromContinuousMeasurements(
+      input.measurements ?? {},
+      minTimestamp
+    ),
+    metadata: {platform: input.metadata.platform, projectID: input.metadata.projectID},
+  };
+}
+
+function importSentryContinuousProfileChunk(
   input: Readonly<Profiling.SentryContinousProfileChunk>,
   traceID: string,
   options: ImportOptions
@@ -259,23 +440,18 @@ export function importSentryContinuousProfileChunk(
 
   const minTimestamp = minTimestampInChunk(input.profile, input.measurements);
 
-  for (let i = 0; i < input.profile.samples.length; i++) {
-    const sample = input.profile.samples[i]!;
-
+  for (const sample of input.profile.samples) {
     if (!samplesByThread[sample.thread_id]) {
       samplesByThread[sample.thread_id] = [];
     }
     samplesByThread[sample.thread_id]!.push(sample);
   }
 
-  for (const key in samplesByThread) {
-    samplesByThread[key]!.sort((a, b) => a.timestamp - b.timestamp);
-  }
-
   const profiles: ContinuousProfile[] = [];
   let activeProfileIndex = 0;
 
   for (const key in samplesByThread) {
+    samplesByThread[key]!.sort((a, b) => a.timestamp - b.timestamp);
     const profile: Profiling.ContinuousProfile = {
       ...input,
       ...input.profile,
@@ -295,10 +471,7 @@ export function importSentryContinuousProfileChunk(
             type: options.type,
             frameFilter: options.frameFilter,
           }),
-        {
-          op: 'profile.import',
-          description: 'continuous',
-        }
+        {op: 'profile.import', description: 'continuous'}
       )
     );
   }
@@ -314,10 +487,7 @@ export function importSentryContinuousProfileChunk(
       input.measurements ?? {},
       minTimestamp
     ),
-    metadata: {
-      platform: input.platform,
-      projectID: input.project_id,
-    },
+    metadata: {platform: input.platform, projectID: input.project_id},
   };
 }
 
@@ -364,11 +534,8 @@ function importSingleProfile(
     | Profiling.EventedProfile
     | Profiling.SampledProfile
     | JSSelfProfiling.Trace,
-  frameIndex:
-    | ReturnType<typeof createFrameIndex>
-    | ReturnType<typeof createContinuousProfileFrameIndex>
-    | ReturnType<typeof createSentrySampleProfileFrameIndex>,
-  {span, type, frameFilter, profileIds}: ImportOptions
+  frameIndex: FrameIndex,
+  {span, type, frameFilter, profiles}: ImportOptions
 ): Profile {
   if (isSentryContinuousProfile(profile)) {
     const minTimestamp = minTimestampInChunk(profile);
@@ -390,10 +557,7 @@ function importSingleProfile(
           type,
           frameFilter,
         }),
-      {
-        op: 'profile.import',
-        description: 'continuous-profile',
-      }
+      {op: 'profile.import', description: 'continuous-profile'}
     );
   }
   if (isEventedProfile(profile)) {
@@ -405,10 +569,7 @@ function importSingleProfile(
     return wrapWithSpan(
       span,
       () => EventedProfile.FromProfile(profile, frameIndex, {type, frameFilter}),
-      {
-        op: 'profile.import',
-        description: 'evented',
-      }
+      {op: 'profile.import', description: 'evented'}
     );
   }
   if (isSampledProfile(profile)) {
@@ -417,18 +578,15 @@ function importSingleProfile(
       return SampledProfile.FromProfile(profile, frameIndex, {
         type,
         frameFilter,
-        profileIds,
+        profiles,
       });
     }
 
     return wrapWithSpan(
       span,
       () =>
-        SampledProfile.FromProfile(profile, frameIndex, {type, frameFilter, profileIds}),
-      {
-        op: 'profile.import',
-        description: 'sampled',
-      }
+        SampledProfile.FromProfile(profile, frameIndex, {type, frameFilter, profiles}),
+      {op: 'profile.import', description: 'sampled'}
     );
   }
   if (isJSProfile(profile)) {
@@ -437,9 +595,7 @@ function importSingleProfile(
       return JSSelfProfile.FromProfile(
         profile,
         createFrameIndex('javascript', profile.frames),
-        {
-          type,
-        }
+        {type}
       );
     }
 
@@ -449,73 +605,10 @@ function importSingleProfile(
         JSSelfProfile.FromProfile(
           profile,
           createFrameIndex('javascript', profile.frames),
-          {
-            type,
-          }
+          {type}
         ),
-      {
-        op: 'profile.import',
-        description: 'js-self-profile',
-      }
+      {op: 'profile.import', description: 'js-self-profile'}
     );
   }
   throw new Error('Unrecognized trace format');
-}
-
-const tryParseInputString: JSONParser = input => {
-  try {
-    return [JSON.parse(input), null];
-  } catch (e) {
-    return [null, e];
-  }
-};
-
-type JSONParser = (input: string) => [any, null] | [null, Error];
-
-// @ts-expect-error TS(7051): Parameter has a name but no type. Did you mean 'ar... Remove this comment to see the full error message
-const TRACE_JSON_PARSERS: Array<(string) => ReturnType<JSONParser>> = [
-  (input: string) => tryParseInputString(input),
-  (input: string) => tryParseInputString(input + ']'),
-];
-
-function readFileAsString(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-
-    reader.addEventListener('load', (e: ProgressEvent<FileReader>) => {
-      if (typeof e.target?.result === 'string') {
-        resolve(e.target.result);
-        return;
-      }
-
-      reject('Failed to read string contents of input file');
-    });
-
-    reader.addEventListener('error', () => {
-      reject('Failed to read string contents of input file');
-    });
-
-    reader.readAsText(file);
-  });
-}
-
-export async function parseDroppedProfile(
-  file: File,
-  parsers: JSONParser[] = TRACE_JSON_PARSERS
-): Promise<Profiling.ProfileInput> {
-  const fileContents = await readFileAsString(file);
-
-  for (const parser of parsers) {
-    const [json] = parser(fileContents);
-
-    if (json) {
-      if (typeof json !== 'object' || json === null) {
-        throw new TypeError('Input JSON is not an object');
-      }
-
-      return json;
-    }
-  }
-
-  throw new Error('Failed to parse input JSON');
 }

@@ -1,10 +1,11 @@
-import {useLayoutEffect, useState} from 'react';
-import type Fuse from 'fuse.js';
+import {useLayoutEffect} from 'react';
+import type {RangeTuple} from 'fuse.js/basic';
 import {mat3, vec2} from 'gl-matrix';
 
 import type {CanvasPoolManager} from 'sentry/utils/profiling/canvasScheduler';
 import type {CanvasView} from 'sentry/utils/profiling/canvasView';
-import {clamp, colorComponentsToRGBA} from 'sentry/utils/profiling/colors/utils';
+import {clamp} from 'sentry/utils/profiling/colors/clamp';
+import {colorComponentsToRGBA} from 'sentry/utils/profiling/colors/utils';
 import type {ColorChannels} from 'sentry/utils/profiling/flamegraph/flamegraphTheme';
 import type {FlamegraphCanvas} from 'sentry/utils/profiling/flamegraphCanvas';
 import type {FlamegraphFrame} from 'sentry/utils/profiling/flamegraphFrame';
@@ -19,6 +20,7 @@ import type {
 } from 'sentry/utils/profiling/renderers/UIFramesRenderer';
 import type {SpanChartNode} from 'sentry/utils/profiling/spanChart';
 import {Rect} from 'sentry/utils/profiling/speedscope';
+import type {TrimTextCenter} from 'sentry/utils/string/trimTextCenter';
 
 export function initializeFlamegraphRenderer(
   renderers: FlamegraphRendererConstructor[],
@@ -314,10 +316,9 @@ export function safeGetContext(
   return ctx;
 }
 
-export const ELLIPSIS = '\u2026';
 export function measureText(string: string, ctx?: CanvasRenderingContext2D): Rect {
   if (!string) {
-    return Rect.Empty();
+    return Rect.empty();
   }
 
   const context = ctx || getContext(document.createElement('canvas'), '2d');
@@ -330,113 +331,6 @@ export function measureText(string: string, ctx?: CanvasRenderingContext2D): Rec
     // https://stackoverflow.com/questions/1134586/how-can-you-find-the-height-of-text-on-an-html-canvas
     measures.actualBoundingBoxAscent + measures.actualBoundingBoxDescent
   );
-}
-
-/**
- * Returns first index of value in array where value.start < target
- * Example: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], target = 5, returns 4 which points to value 3
- * @param target {number}
- * @param values {Array<T> | ReadonlyArray<T>}
- * @returns number
- */
-export function upperBound<T extends {end: number; start: number}>(
-  target: number,
-  values: T[] | readonly T[]
-): number;
-export function upperBound<T>(
-  target: number,
-  values: T[] | readonly T[],
-  getValue: (value: T) => number
-): number;
-export function upperBound<T extends {end: number; start: number} | {x: number}>(
-  target: number,
-  values: T[] | readonly T[] | Record<any, any>,
-  getValue?: (value: T) => number
-) {
-  let low = 0;
-  let high = values.length;
-
-  if (high === 0) {
-    return 0;
-  }
-
-  if (high === 1) {
-    return getValue
-      ? // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-        getValue(values[0]) < target
-        ? 1
-        : 0
-      : // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-        values[0].start < target
-        ? 1
-        : 0;
-  }
-
-  while (low !== high) {
-    const mid = low + Math.floor((high - low) / 2);
-    // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-    const value = getValue ? getValue(values[mid]) : values[mid].start;
-
-    if (value < target) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-
-  return low;
-}
-
-/**
- * Returns first index of value in array where value.end < target
- * Example: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], target = 5, returns 3 which points to value 4
- * @param target {number}
- * @param values {Array<T> | ReadonlyArray<T>}
- * @returns number
- */
-export function lowerBound<T extends {end: number; start: number}>(
-  target: number,
-  values: T[] | readonly T[]
-): number;
-export function lowerBound<T>(
-  target: number,
-  values: T[] | readonly T[],
-  getValue: (value: T) => number
-): number;
-export function lowerBound<T extends {end: number; start: number}>(
-  target: number,
-  values: T[] | readonly T[],
-  getValue?: (value: T) => number
-): number {
-  let low = 0;
-  let high = values.length;
-
-  if (high === 0) {
-    return 0;
-  }
-
-  if (high === 1) {
-    return getValue
-      ? getValue(values[0]!) < target
-        ? 1
-        : 0
-      : values[0]!.end < target
-        ? 1
-        : 0;
-  }
-
-  while (low !== high) {
-    const mid = low + Math.floor((high - low) / 2);
-    const value = getValue ? getValue(values[mid]!) : values[mid]!.end;
-
-    if (value < target) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-
-  return low;
 }
 
 export function formatColorForSpan(
@@ -474,13 +368,6 @@ export function formatColorForFrame(
   return `rgba(${color.map(n => n * 255).join(',')}, 1.0)`;
 }
 
-export interface TrimTextCenter {
-  end: number;
-  length: number;
-  start: number;
-  text: string;
-}
-
 export function hexToColorChannels(color: string, alpha: number): ColorChannels {
   return [
     parseInt(color.slice(1, 3), 16) / 255,
@@ -516,9 +403,9 @@ export function computeClampedConfigView(
  * or shifted based on the results of a trim operation
  */
 export function computeHighlightedBounds(
-  bounds: Fuse.RangeTuple,
+  bounds: RangeTuple,
   trim: TrimTextCenter
-): Fuse.RangeTuple {
+): RangeTuple {
   if (!trim.length) {
     return bounds;
   }
@@ -568,7 +455,7 @@ export function computeHighlightedBounds(
     return [bounds[0] - trim.length + 1, bounds[1] - trim.length + 1];
   }
 
-  throw new Error(`Unhandled case: ${JSON.stringify(bounds)} ${trim}`);
+  throw new Error(`Unhandled case: ${JSON.stringify(bounds)} ${JSON.stringify(trim)}`);
 }
 
 // Utility function to allow zooming into frames using a specific strategy. Supports
@@ -694,15 +581,16 @@ export function getTranslationMatrixFromPhysicalSpace(
   deltaX: number,
   deltaY: number,
   view: CanvasView<any>,
-  canvas: FlamegraphCanvas,
-  multiplierX: number = 0.8,
-  multiplierY: number = 1
+  canvas: FlamegraphCanvas
 ) {
-  const physicalDelta = vec2.fromValues(deltaX * multiplierX, deltaY * multiplierY);
+  const physicalDelta = vec2.fromValues(deltaX * 0.8, deltaY * 1);
   const physicalToConfig = mat3.invert(
     mat3.create(),
     view.fromConfigView(canvas.physicalSpace)
   );
+  if (!physicalToConfig) {
+    return getTranslationMatrixFromConfigSpace(0, 0);
+  }
   const [m00, m01, m02, m10, m11, m12] = physicalToConfig;
 
   const configDelta = vec2.transformMat3(vec2.create(), physicalDelta, [
@@ -725,13 +613,10 @@ export function getConfigViewTranslationBetweenVectors(
   offsetY: number,
   start: vec2,
   view: CanvasView<any>,
-  canvas: FlamegraphCanvas,
-  invert?: boolean
+  canvas: FlamegraphCanvas
 ): mat3 | null {
   const physicalMousePos = getPhysicalSpacePositionFromOffset(offsetX, offsetY);
-  const physicalDelta = invert
-    ? vec2.subtract(vec2.create(), physicalMousePos, start)
-    : vec2.subtract(vec2.create(), start, physicalMousePos);
+  const physicalDelta = vec2.subtract(vec2.create(), start, physicalMousePos);
 
   if (physicalDelta[0] === 0 && physicalDelta[1] === 0) {
     return null;
@@ -741,6 +626,9 @@ export function getConfigViewTranslationBetweenVectors(
     mat3.create(),
     view.fromConfigView(canvas.physicalSpace)
   );
+  if (!physicalToConfig) {
+    return null;
+  }
   const [m00, m01, m02, m10, m11, m12] = physicalToConfig;
 
   const configDelta = vec2.transformMat3(vec2.create(), physicalDelta, [
@@ -779,6 +667,9 @@ export function getConfigSpaceTranslationBetweenVectors(
     mat3.create(),
     view.fromConfigSpace(canvas.physicalSpace)
   );
+  if (!physicalToConfig) {
+    return null;
+  }
   const [m00, m01, m02, m10, m11, m12] = physicalToConfig;
   const configDelta = vec2.transformMat3(vec2.create(), physicalDelta, [
     m00!,
@@ -825,24 +716,17 @@ export function useResizeCanvasObserver(
   canvasPoolManager: CanvasPoolManager,
   canvas: FlamegraphCanvas | null,
   view: CanvasView<any> | null
-): Rect {
-  const [bounds, setCanvasBounds] = useState<Rect>(Rect.Empty());
-
+) {
   useLayoutEffect(() => {
     if (!canvas || !canvases.length) {
-      return undefined;
+      return;
     }
 
-    if (canvases.some(c => c === null)) {
-      return undefined;
+    if (canvases.includes(null)) {
+      return;
     }
 
-    const observer = watchForResize(canvases as HTMLCanvasElement[], entries => {
-      // We cannot use the resize observer's reported rect because it does not report x
-      // coordinate that is required to do edge detection.
-      const rect = entries[0]!.target.getBoundingClientRect();
-      setCanvasBounds(new Rect(rect.x, rect.y, rect.width, rect.height));
-
+    const observer = watchForResize(canvases as HTMLCanvasElement[], () => {
       canvas.initPhysicalSpace();
       if (view) {
         view.resizeConfigSpace(canvas);
@@ -854,6 +738,4 @@ export function useResizeCanvasObserver(
       observer.disconnect();
     };
   }, [canvases, canvas, view, canvasPoolManager]);
-
-  return bounds;
 }

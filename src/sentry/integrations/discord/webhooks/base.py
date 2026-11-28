@@ -11,9 +11,14 @@ from sentry import analytics
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import Endpoint, all_silo_endpoint
+from sentry.integrations.discord.analytics import (
+    DiscordIntegrationCommandInteractionReceived,
+    DiscordIntegrationMessageInteractionReceived,
+)
 from sentry.integrations.discord.requests.base import DiscordRequest, DiscordRequestError
 from sentry.integrations.discord.webhooks.command import DiscordCommandHandler
 from sentry.integrations.discord.webhooks.message_component import DiscordMessageComponentHandler
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.silo.base import SiloMode
 
 from .types import DiscordResponseTypes
@@ -23,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 @all_silo_endpoint
 class DiscordInteractionsEndpoint(Endpoint):
-    owner = ApiOwner.INTEGRATIONS
+    owner = ApiOwner.MESSAGING_INTEGRATIONS
     publish_status = {
         "POST": ApiPublishStatus.PRIVATE,
     }
@@ -36,7 +41,7 @@ class DiscordInteractionsEndpoint(Endpoint):
     authentication_classes = ()
     permission_classes = ()
     discord_request_class = DiscordRequest
-    provider = "discord"
+    provider = IntegrationProviderSlug.DISCORD.value
 
     def __init__(self) -> None:
         super().__init__()
@@ -57,22 +62,24 @@ class DiscordInteractionsEndpoint(Endpoint):
 
             elif discord_request.is_command():
                 analytics.record(
-                    "integrations.discord.command_interaction",
-                    command_name=discord_request.get_command_name(),
+                    DiscordIntegrationCommandInteractionReceived(
+                        command_name=discord_request.get_command_name(),
+                    )
                 )
                 return DiscordCommandHandler(discord_request).handle()
 
             elif discord_request.is_message_component():
                 analytics.record(
-                    "integrations.discord.message_interaction",
-                    custom_id=discord_request.get_component_custom_id(),
+                    DiscordIntegrationMessageInteractionReceived(
+                        custom_id=discord_request.get_component_custom_id(),
+                    )
                 )
                 return DiscordMessageComponentHandler(discord_request).handle()
 
         except DiscordRequestError as e:
             if SiloMode.get_current_mode() != SiloMode.MONOLITH:
                 sentry_sdk.capture_exception(e)
-            logger.exception(
+            logger.warning(
                 "discord.request.error",
                 extra={
                     "error": str(e),
@@ -81,7 +88,7 @@ class DiscordInteractionsEndpoint(Endpoint):
             )
             return self.respond(status=e.status)
         except Exception as e:
-            logger.exception(
+            logger.warning(
                 "discord.request.unexpected_error",
                 extra={
                     "error": str(e),

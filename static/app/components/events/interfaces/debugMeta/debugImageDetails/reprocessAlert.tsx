@@ -1,13 +1,13 @@
 import {useCallback, useEffect, useState} from 'react';
-import styled from '@emotion/styled';
+
+import {Alert, AlertLink} from '@sentry/scraps/alert';
 
 import type {Client} from 'sentry/api';
-import {Alert} from 'sentry/components/alert';
-import AlertLink from 'sentry/components/alertLink';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
 
 enum ReprocessableEventReason {
   // It can have many reasons. The event is too old to be reprocessed (very unlikely!)
@@ -19,10 +19,7 @@ enum ReprocessableEventReason {
   ATTACHMENT_NOT_FOUND = 'attachment.not_found',
 }
 
-type ReprocessableEvent = {
-  reprocessable: boolean;
-  reason?: ReprocessableEventReason;
-};
+type ReprocessableEvent = {reprocessable: boolean; reason?: ReprocessableEventReason};
 
 type Props = {
   api: Client;
@@ -32,7 +29,13 @@ type Props = {
   projSlug: Project['slug'];
 };
 
-function ReprocessAlert({onReprocessEvent, api, orgSlug, projSlug, eventId}: Props) {
+export function ReprocessAlert({
+  onReprocessEvent,
+  api,
+  orgSlug,
+  projSlug,
+  eventId,
+}: Props) {
   const [reprocessableEvent, setReprocessableEvent] = useState<
     undefined | ReprocessableEvent
   >();
@@ -40,7 +43,10 @@ function ReprocessAlert({onReprocessEvent, api, orgSlug, projSlug, eventId}: Pro
   const checkEventReprocessable = useCallback(async () => {
     try {
       const response = await api.requestPromise(
-        `/projects/${orgSlug}/${projSlug}/events/${eventId}/reprocessable/`
+        getApiUrl(
+          '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/reprocessable/',
+          {path: {organizationIdOrSlug: orgSlug, projectIdOrSlug: projSlug, eventId}}
+        )
       );
       setReprocessableEvent(response);
     } catch {
@@ -49,6 +55,7 @@ function ReprocessAlert({onReprocessEvent, api, orgSlug, projSlug, eventId}: Pro
   }, [api, eventId, orgSlug, projSlug]);
 
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect
     checkEventReprocessable();
   }, [checkEventReprocessable]);
 
@@ -60,12 +67,7 @@ function ReprocessAlert({onReprocessEvent, api, orgSlug, projSlug, eventId}: Pro
 
   if (reprocessable) {
     return (
-      <AlertLink
-        priority="warning"
-        size="small"
-        onClick={onReprocessEvent}
-        withoutMarginBottom
-      >
+      <AlertLink variant="warning" onClick={onReprocessEvent}>
         {t(
           'You’ve uploaded new debug files. Reprocess events in this issue to view a better stack trace'
         )}
@@ -87,11 +89,9 @@ function ReprocessAlert({onReprocessEvent, api, orgSlug, projSlug, eventId}: Pro
     }
   }
 
-  return <StyledAlert type="info">{getAlertInfoMessage()}</StyledAlert>;
+  return (
+    <Alert variant="info" showIcon={false}>
+      {getAlertInfoMessage()}
+    </Alert>
+  );
 }
-
-export default ReprocessAlert;
-
-const StyledAlert = styled(Alert)`
-  margin-bottom: 0;
-`;

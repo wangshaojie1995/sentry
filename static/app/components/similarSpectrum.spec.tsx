@@ -1,20 +1,11 @@
 import {render} from 'sentry-test/reactTestingLibrary';
 
-import SimilarSpectrum from 'sentry/components/similarSpectrum';
+import {SimilarSpectrum} from './similarSpectrum';
 
-import {t} from '../locale';
-
-describe('SimilarSpectrum', function () {
-  beforeEach(function () {});
-
-  afterEach(function () {});
-
-  it('renders', function () {
+describe('SimilarSpectrum', () => {
+  it('renders', () => {
     render(
-      <SimilarSpectrum
-        highSpectrumLabel={t('Similar')}
-        lowSpectrumLabel={t('Not Similar')}
-      />
+      <SimilarSpectrum highSpectrumLabel="Similar" lowSpectrumLabel="Not Similar" />
     );
   });
 });

@@ -1,14 +1,15 @@
-import {type RefObject, useCallback} from 'react';
+import {useCallback, type RefObject} from 'react';
 import {focusSafely, getFocusableTreeWalker} from '@react-aria/focus';
 import {useGridListItem} from '@react-aria/gridlist';
 import {isMac} from '@react-aria/utils';
 import type {ListState} from '@react-stately/list';
 import type {FocusableElement, Node} from '@react-types/shared';
 
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import {useKeyboardSelection} from 'sentry/components/searchQueryBuilder/hooks/useKeyboardSelection';
+import {useSearchQueryBuilderLayout} from 'sentry/components/searchQueryBuilder/context';
 import {findNearestFreeTextKey} from 'sentry/components/searchQueryBuilder/utils';
 import type {ParseResultToken} from 'sentry/components/searchSyntax/parser';
+
+import {useKeyboardSelection} from './useKeyboardSelection';
 
 function isInputElement(target: EventTarget): target is HTMLInputElement {
   return target instanceof HTMLInputElement;
@@ -25,7 +26,7 @@ function focusNextGridCell({
   item: Node<ParseResultToken>;
   state: ListState<ParseResultToken>;
   walker: TreeWalker;
-  wrapperRef: RefObject<HTMLElement>;
+  wrapperRef: RefObject<HTMLElement | null>;
 }) {
   const nextFocusableChild = walker.nextSibling();
   if (nextFocusableChild) {
@@ -56,7 +57,7 @@ function focusPreviousGridCell({
   item: Node<ParseResultToken>;
   state: ListState<ParseResultToken>;
   walker: TreeWalker;
-  wrapperRef: RefObject<HTMLElement>;
+  wrapperRef: RefObject<HTMLElement | null>;
 }) {
   const previousFocusableChild = walker.previousSibling();
 
@@ -92,9 +93,9 @@ function focusPreviousGridCell({
 export function useQueryBuilderGridItem(
   item: Node<ParseResultToken>,
   state: ListState<ParseResultToken>,
-  ref: RefObject<FocusableElement>
+  ref: RefObject<FocusableElement | null>
 ) {
-  const {wrapperRef} = useSearchQueryBuilder();
+  const {wrapperRef} = useSearchQueryBuilderLayout();
   const {rowProps, gridCellProps} = useGridListItem({node: item}, state, ref);
   const {selectInDirection} = useKeyboardSelection();
 
@@ -140,6 +141,10 @@ export function useQueryBuilderGridItem(
       }
 
       if (!document.activeElement || !e.currentTarget.contains(e.target as Element)) {
+        return;
+      }
+
+      if ((e.target as Element).closest('[data-menu-item-details]')) {
         return;
       }
 

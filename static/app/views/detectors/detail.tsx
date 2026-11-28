@@ -1,42 +1,83 @@
-/* eslint-disable no-alert */
-import {Fragment} from 'react';
-
-import {Button, LinkButton} from 'sentry/components/button';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {ActionsProvider} from 'sentry/components/workflowEngine/layout/actions';
-import {BreadcrumbsProvider} from 'sentry/components/workflowEngine/layout/breadcrumbs';
-import DetailLayout from 'sentry/components/workflowEngine/layout/detail';
-import {useWorkflowEngineFeatureGate} from 'sentry/components/workflowEngine/useWorkflowEngineFeatureGate';
-import {IconEdit} from 'sentry/icons';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
+import type {Project} from 'sentry/types/project';
+import {defined} from 'sentry/utils/defined';
+import {VisuallyCompleteWithData} from 'sentry/utils/performanceForSentry';
+import {RequestError} from 'sentry/utils/requestError/requestError';
+import {useParams} from 'sentry/utils/useParams';
+import {useProjects} from 'sentry/utils/useProjects';
 
-export default function DetectorDetail() {
-  useWorkflowEngineFeatureGate({redirect: true});
+import {DetectorDetailsContent} from './components/details';
+import {useDetectorQuery} from './hooks';
+
+function DetectorDetailsLoadingStates({
+  detectorId,
+  project,
+  isFetchingProjects,
+}: {
+  detectorId: string;
+  isFetchingProjects: boolean;
+  project: Project | undefined;
+}) {
+  const {
+    data: detector,
+    isPending,
+    isError,
+    error,
+    refetch,
+  } = useDetectorQuery(detectorId);
+
+  if (isPending || isFetchingProjects) {
+    return <LoadingIndicator />;
+  }
+
+  if (isError) {
+    return (
+      <LoadingError
+        message={
+          error instanceof RequestError && error.status === 404
+            ? t('The monitor could not be found.')
+            : undefined
+        }
+        onRetry={refetch}
+      />
+    );
+  }
+
+  if (!project) {
+    return <LoadingError message={t('Project not found')} />;
+  }
 
   return (
-    <SentryDocumentTitle title={t('Edit Monitor')} noSuffix>
-      <BreadcrumbsProvider crumb={{label: t('Monitors'), to: '/monitors'}}>
-        <ActionsProvider actions={<Actions />}>
-          <DetailLayout>
-            <DetailLayout.Main>main</DetailLayout.Main>
-            <DetailLayout.Sidebar>sidebar</DetailLayout.Sidebar>
-          </DetailLayout>
-        </ActionsProvider>
-      </BreadcrumbsProvider>
+    <SentryDocumentTitle title={detector.name}>
+      <DetectorDetailsContent detector={detector} project={project} />
     </SentryDocumentTitle>
   );
 }
 
-function Actions() {
-  const disable = () => {
-    window.alert('disable');
-  };
+export default function DetectorDetails() {
+  const params = useParams<{detectorId: string}>();
+  const {projects, fetching: isFetchingProjects} = useProjects();
+
+  const {data: detector, isPending} = useDetectorQuery(params.detectorId);
+
+  const project = projects.find(p => p.id === detector?.projectId);
+
+  const isLoading = isPending || isFetchingProjects;
+
   return (
-    <Fragment>
-      <Button onClick={disable}>{t('Disable')}</Button>
-      <LinkButton to="/monitors/edit" priority="primary" icon={<IconEdit />}>
-        {t('Edit')}
-      </LinkButton>
-    </Fragment>
+    <VisuallyCompleteWithData
+      hasData={defined(detector)}
+      id="DetectorDetails-Body"
+      isLoading={isLoading}
+    >
+      <DetectorDetailsLoadingStates
+        detectorId={params.detectorId}
+        project={project}
+        isFetchingProjects={isFetchingProjects}
+      />
+    </VisuallyCompleteWithData>
   );
 }

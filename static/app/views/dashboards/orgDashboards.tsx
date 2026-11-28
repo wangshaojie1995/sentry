@@ -1,22 +1,28 @@
-import type {Location} from 'history';
+import {useEffect, useMemo, useRef, useState} from 'react';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
 import isEqual from 'lodash/isEqual';
+import {useQueryStates} from 'nuqs';
 
-import type {Client} from 'sentry/api';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import NotFound from 'sentry/components/errors/notFound';
-import * as Layout from 'sentry/components/layouts/thirds';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {Stack} from '@sentry/scraps/layout';
+
+import {NotFound} from 'sentry/components/errors/notFound';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import type {Organization} from 'sentry/types/organization';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import type {WithRouteAnalyticsProps} from 'sentry/utils/routeAnalytics/withRouteAnalytics';
-import withRouteAnalytics from 'sentry/utils/routeAnalytics/withRouteAnalytics';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {dashboardsApiOptions} from 'sentry/utils/dashboards/dashboardsApiOptions';
+import {RequestError} from 'sentry/utils/requestError/requestError';
+import {pageFilterParsers} from 'sentry/utils/url/pageFilterParsers';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
 
+import {mergeGlobalFilters} from './globalFilter/utils';
+import {useGetPrebuiltDashboard} from './utils/usePopulateLinkedDashboards';
 import {assignTempId} from './layoutUtils';
 import type {DashboardDetails, DashboardListItem} from './types';
-import {hasSavedPageFilters} from './utils';
+import {getCurrentPageFilters, hasSavedPageFilters} from './utils';
 
 type OrgDashboardsChildrenProps = {
   dashboard: DashboardDetails | null;
@@ -25,196 +31,186 @@ type OrgDashboardsChildrenProps = {
   onDashboardUpdate: (updatedDashboard: DashboardDetails) => void;
 };
 
-type Props = WithRouteAnalyticsProps & {
-  api: Client;
+interface OrgDashboardsProps {
   children: (props: OrgDashboardsChildrenProps) => React.ReactNode;
-  location: Location;
-  organization: Organization;
-  params: {orgId: string; dashboardId?: string};
-};
-
-type State = {
-  // endpoint response
-  dashboards: DashboardListItem[] | null;
   /**
-   * The currently selected dashboard.
+   * Initial dashboard state to use for optimistic updates.
+   * This is used when navigating from widget builder to show the new widget immediately
+   * since there are scenarios where the component fully remounts and loses its modified state.
    */
-  selectedDashboard: DashboardDetails | null;
-} & DeprecatedAsyncComponent['state'];
+  initialDashboard?: DashboardDetails;
+}
 
-class OrgDashboards extends DeprecatedAsyncComponent<Props, State> {
-  state: State = {
-    // AsyncComponent state
-    loading: true,
-    reloading: false,
-    error: false,
-    errors: {},
+export function OrgDashboards({children, initialDashboard}: OrgDashboardsProps) {
+  const location = useLocation();
+  const organization = useOrganization();
+  const [, setPageFilterParams] = useQueryStates(pageFilterParsers, {history: 'replace'});
+  const {dashboardId} = useParams<{dashboardId: string}>();
+  const dashboardRedirectRef = useRef<string | null>(null);
+  const queryClient = useQueryClient();
 
-    dashboards: [],
-    selectedDashboard: null,
-  };
+  // The currently selected dashboard. Use initialDashboard for optimistic updates
+  // when navigating from widget builder (passed via location.state).
+  const [selectedDashboardState, setSelectedDashboardState] = useState(
+    initialDashboard ?? null
+  );
 
-  componentDidUpdate(prevProps: Props) {
-    if (!isEqual(prevProps.params.dashboardId, this.props.params.dashboardId)) {
-      this.remountComponent();
+  const {
+    data: dashboards,
+    isPending: isDashboardsPending,
+    isError: isDashboardsError,
+    error: dashboardsError,
+  } = useQuery({...dashboardsApiOptions(organization), retry: false});
+
+  const {
+    data: fetchedSelectedDashboard,
+    isLoading: isSelectedDashboardLoading,
+    isError: isSelectedDashboardError,
+    error: selectedDashboardError,
+  } = useQuery({
+    ...apiOptions.as<DashboardDetails>()(
+      '/organizations/$organizationIdOrSlug/dashboards/$dashboardId/',
+      {path: {organizationIdOrSlug: organization.slug, dashboardId}, staleTime: 0}
+    ),
+    enabled: !!dashboardId,
+    retry: false,
+  });
+
+  let selectedDashboard = selectedDashboardState ?? fetchedSelectedDashboard;
+
+  const {dashboard: prebuiltDashboard, isLoading: isPrebuiltDashboardLoading} =
+    useGetPrebuiltDashboard(selectedDashboard?.prebuiltId);
+
+  // If the dashboard is a prebuilt dashboard, merge the prebuilt dashboard data into the selected dashboard.
+  // Preserve user-saved state (filters and page filters) from the DB record so changes persist.
+  if (selectedDashboard?.prebuiltId) {
+    const prebuiltGlobalFilters = prebuiltDashboard?.filters?.globalFilter ?? [];
+    const savedGlobalFilters = selectedDashboard.filters?.globalFilter ?? [];
+    const globalFilter = mergeGlobalFilters(prebuiltGlobalFilters, savedGlobalFilters);
+
+    selectedDashboard = {
+      ...selectedDashboard,
+      ...prebuiltDashboard,
+      id: selectedDashboard.id,
+      filters: {...selectedDashboard.filters, globalFilter},
+      projects: selectedDashboard.projects,
+      environment: selectedDashboard.environment,
+      period: selectedDashboard.period,
+      start: selectedDashboard.start,
+      end: selectedDashboard.end,
+      utc: selectedDashboard.utc,
+      queryPriority: selectedDashboard.queryPriority,
+    };
+  }
+
+  // Clear optimistic dashboard state when the URL changes
+  useEffect(() => {
+    if (dashboardId && !isEqual(dashboardId, selectedDashboard?.id)) {
+      // oxlint-disable-next-line react/set-state-in-effect, react-you-might-not-need-an-effect/no-derived-state
+      setSelectedDashboardState(null);
     }
-  }
+  }, [dashboardId, selectedDashboard?.id]);
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization, params} = this.props;
-    const url = `/organizations/${organization.slug}/dashboards/`;
-    const endpoints: ReturnType<DeprecatedAsyncComponent['getEndpoints']> = [
-      ['dashboards', url],
-    ];
+  useEffect(() => {
+    // Only redirect if there are saved filters and none of the filters
+    // appear in the query params
 
-    if (params.dashboardId) {
-      endpoints.push(['selectedDashboard', `${url}${params.dashboardId}/`]);
-    }
+    // current filters based on location
+    const locationFilters = getCurrentPageFilters(location);
 
-    return endpoints;
-  }
-
-  onDashboardUpdate(updatedDashboard: DashboardDetails) {
-    this.setState({selectedDashboard: updatedDashboard});
-  }
-
-  getDashboards(): DashboardListItem[] {
-    const {dashboards} = this.state;
-
-    return Array.isArray(dashboards) ? dashboards : [];
-  }
-
-  onRequestSuccess({stateKey, data}: any) {
-    const {params, organization, location} = this.props;
-
-    if (params.dashboardId || stateKey === 'selectedDashboard') {
-      const queryParamFilters = new Set([
-        'project',
-        'environment',
-        'statsPeriod',
-        'start',
-        'end',
-        'utc',
-        'release',
-      ]);
-      if (
-        stateKey === 'selectedDashboard' &&
-        // Only redirect if there are saved filters and none of the filters
-        // appear in the query params
-        hasSavedPageFilters(data) &&
-        Object.keys(location.query).filter(unsavedQueryParam =>
-          queryParamFilters.has(unsavedQueryParam)
-        ).length === 0
-      ) {
-        browserHistory.replace({
-          ...location,
-          query: {
-            ...location.query,
-            project: data.projects,
-            environment: data.environment,
-            statsPeriod: data.period,
-            start: data.start,
-            end: data.end,
-            utc: data.utc,
-          },
-        });
-      }
+    if (!selectedDashboard) {
+      // Still loading.
       return;
     }
 
-    // If we don't have a selected dashboard, and one isn't going to arrive
-    // we can redirect to the first dashboard in the list.
-    const dashboardId = data.length ? data[0].id : 'default-overview';
-    browserHistory.replace(
-      normalizeUrl({
-        pathname: `/organizations/${organization.slug}/dashboard/${dashboardId}/`,
-        query: {
-          ...location.query,
-        },
-      })
-    );
-  }
+    if (
+      !hasSavedPageFilters(selectedDashboard) ||
+      // Apply redirect once for each dashboard id
+      dashboardRedirectRef.current === selectedDashboard.id ||
+      hasSavedPageFilters(locationFilters)
+    ) {
+      // Mark the redirect check complete even though we didn't redirect (so
+      // that switching to another dashboard reruns the check.)
+      dashboardRedirectRef.current = selectedDashboard.id;
+      return;
+    }
 
-  renderLoading() {
-    return (
-      <Layout.Page withPadding>
-        <LoadingIndicator />
-      </Layout.Page>
-    );
-  }
-
-  renderBody() {
-    const {children} = this.props;
-    const {selectedDashboard, error} = this.state;
-    let dashboard = selectedDashboard;
-
-    // Ensure there are always tempIds for grid layout
-    // This is needed because there are cases where the dashboard
-    // renders before the onRequestSuccess setState is processed
-    // and will caused stacked widgets because of missing tempIds
-    dashboard = selectedDashboard
-      ? {
-          ...selectedDashboard,
-          widgets: selectedDashboard.widgets.map(assignTempId),
-        }
-      : null;
-
-    return children({
-      error,
-      dashboard,
-      dashboards: this.getDashboards(),
-      onDashboardUpdate: (updatedDashboard: DashboardDetails) =>
-        this.onDashboardUpdate(updatedDashboard),
+    dashboardRedirectRef.current = selectedDashboard.id;
+    setPageFilterParams({
+      project: selectedDashboard.projects?.map(String) ?? null,
+      environment: selectedDashboard.environment ?? null,
+      statsPeriod: selectedDashboard.period ?? null,
+      start: selectedDashboard.start ?? null,
+      end: selectedDashboard.end ?? null,
+      utc: selectedDashboard.utc?.toString() ?? null,
     });
+  }, [location, setPageFilterParams, selectedDashboard]);
+
+  useEffect(() => {
+    // Clean up the query cache when the dashboard unmounts to prevent
+    // a flicker from stale data on refetch
+    return () => {
+      queryClient.removeQueries(
+        apiOptions.queryFilter(
+          '/organizations/$organizationIdOrSlug/dashboards/$dashboardId/',
+          {path: {organizationIdOrSlug: organization.slug, dashboardId}}
+        )
+      );
+    };
+  }, [dashboardId, organization.slug, queryClient]);
+
+  const childrenProps = useMemo(
+    () => ({
+      error: Boolean(dashboardsError || selectedDashboardError),
+      dashboard: selectedDashboard
+        ? {...selectedDashboard, widgets: selectedDashboard.widgets.map(assignTempId)}
+        : null,
+      dashboards: Array.isArray(dashboards) ? dashboards : [],
+      onDashboardUpdate: setSelectedDashboardState,
+    }),
+    [dashboardsError, selectedDashboardError, selectedDashboard, dashboards]
+  );
+
+  if (isDashboardsPending || isSelectedDashboardLoading || isPrebuiltDashboardLoading) {
+    return (
+      <Stack flex={1} padding="2xl 3xl">
+        <LoadingIndicator />
+      </Stack>
+    );
   }
 
-  renderError(error: Error) {
-    const notFound = Object.values(this.state.errors).find(
-      resp => resp && resp.status === 404
+  if (
+    (isDashboardsPending || isSelectedDashboardLoading) &&
+    selectedDashboard &&
+    hasSavedPageFilters(selectedDashboard) &&
+    Object.keys(location.query).length === 0
+  ) {
+    // Block dashboard from rendering if the dashboard has filters and
+    // the URL does not contain filters yet. The filters can either match the
+    // saved filters, or can be different (i.e. sharing an unsaved state)
+    return (
+      <Stack flex={1} padding="2xl 3xl">
+        <LoadingIndicator />
+      </Stack>
     );
+  }
+
+  if (isDashboardsError || isSelectedDashboardError) {
+    const notFound =
+      (dashboardsError instanceof RequestError && dashboardsError.status === 404) ||
+      (selectedDashboardError instanceof RequestError &&
+        selectedDashboardError.status === 404);
 
     if (notFound) {
       return <NotFound />;
     }
 
-    return super.renderError(error, true);
+    return <LoadingError />;
   }
 
-  renderComponent() {
-    const {organization, location} = this.props;
-    const {loading, selectedDashboard} = this.state;
-
-    if (!organization.features.includes('dashboards-basic')) {
-      // Redirect to Dashboards v1
-      browserHistory.replace(
-        normalizeUrl({
-          pathname: `/organizations/${organization.slug}/dashboards/`,
-          query: {
-            ...location.query,
-          },
-        })
-      );
-      return null;
-    }
-
-    if (
-      loading &&
-      selectedDashboard &&
-      hasSavedPageFilters(selectedDashboard) &&
-      Object.keys(location.query).length === 0
-    ) {
-      // Block dashboard from rendering if the dashboard has filters and
-      // the URL does not contain filters yet. The filters can either match the
-      // saved filters, or can be different (i.e. sharing an unsaved state)
-      return this.renderLoading();
-    }
-
-    return (
-      <SentryDocumentTitle title={t('Dashboards')} orgSlug={organization.slug}>
-        {super.renderComponent() as React.ReactChild}
-      </SentryDocumentTitle>
-    );
-  }
+  return (
+    <SentryDocumentTitle title={t('Dashboards')} orgSlug={organization.slug}>
+      {children(childrenProps)}
+    </SentryDocumentTitle>
+  );
 }
-
-export default withRouteAnalytics(OrgDashboards);

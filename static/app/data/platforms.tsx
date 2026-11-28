@@ -104,7 +104,7 @@ export const platforms: PlatformIntegration[] = [
   },
   {
     id: 'dotnet-maui',
-    name: 'Multi-platform App UI (MAUI)',
+    name: '.NET MAUI',
     type: 'framework',
     language: 'dotnet',
     link: 'https://docs.sentry.io/platforms/dotnet/guides/maui/',
@@ -115,6 +115,7 @@ export const platforms: PlatformIntegration[] = [
     type: 'framework',
     language: 'dotnet',
     link: 'https://docs.sentry.io/platforms/dotnet/guides/uwp/',
+    deprecated: true,
   },
   {
     id: 'dotnet-winforms',
@@ -150,6 +151,13 @@ export const platforms: PlatformIntegration[] = [
     type: 'language',
     language: 'elixir',
     link: 'https://docs.sentry.io/platforms/elixir/',
+  },
+  {
+    id: 'expo',
+    name: 'Expo',
+    type: 'framework',
+    language: 'react-native',
+    link: 'https://docs.sentry.io/platforms/react-native/guides/expo/',
   },
   {
     id: 'flutter',
@@ -213,6 +221,7 @@ export const platforms: PlatformIntegration[] = [
     id: 'go-martini',
     name: 'Martini',
     language: 'go',
+    deprecated: true,
   },
   {
     link: 'https://docs.sentry.io/platforms/go/guides/negroni/',
@@ -220,6 +229,13 @@ export const platforms: PlatformIntegration[] = [
     id: 'go-negroni',
     name: 'Negroni',
     language: 'go',
+  },
+  {
+    link: 'https://docs.sentry.io/platforms/godot/',
+    type: 'framework',
+    id: 'godot',
+    name: 'Godot',
+    language: 'godot',
   },
   {
     id: 'ionic',
@@ -313,6 +329,13 @@ export const platforms: PlatformIntegration[] = [
     link: 'https://docs.sentry.io/platforms/javascript/guides/react/',
   },
   {
+    id: 'javascript-react-router',
+    name: 'React Router Framework',
+    type: 'framework',
+    language: 'javascript',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/react-router/',
+  },
+  {
     id: 'javascript-remix',
     name: 'Remix',
     type: 'framework',
@@ -346,6 +369,13 @@ export const platforms: PlatformIntegration[] = [
     type: 'framework',
     language: 'javascript',
     link: 'https://docs.sentry.io/platforms/javascript/guides/sveltekit/',
+  },
+  {
+    id: 'javascript-tanstackstart-react',
+    name: 'TanStack Start React',
+    type: 'framework',
+    language: 'javascript',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/tanstackstart-react/',
   },
   {
     id: 'javascript-vue',
@@ -392,9 +422,10 @@ export const platforms: PlatformIntegration[] = [
   {
     id: 'nintendo-switch',
     name: 'Nintendo Switch',
-    type: 'framework',
-    language: 'native',
+    type: 'console',
+    language: 'console',
     link: 'https://docs.sentry.io/platforms/nintendo-switch/',
+    iconConfig: {withLanguageIcon: false},
   },
   {
     id: 'node',
@@ -419,14 +450,16 @@ export const platforms: PlatformIntegration[] = [
   },
   {
     id: 'node-cloudflare-pages',
-    name: 'Cloudflare Pages',
+    name: 'Cloudflare (Node)',
     type: 'framework',
     language: 'node',
     link: 'https://docs.sentry.io/platforms/javascript/guides/cloudflare/',
+    // Merged into `node-cloudflare-workers`, which is the Cloudflare platform.
+    hidden: true,
   },
   {
     id: 'node-cloudflare-workers',
-    name: 'Cloudflare Workers',
+    name: 'Cloudflare (Node)',
     type: 'framework',
     language: 'node',
     link: 'https://docs.sentry.io/platforms/javascript/guides/cloudflare/',
@@ -437,6 +470,15 @@ export const platforms: PlatformIntegration[] = [
     type: 'framework',
     language: 'node',
     link: 'https://docs.sentry.io/platforms/javascript/guides/connect/',
+    // Version 11 of the SDK removed the Connect instrumentation.
+    hidden: true,
+  },
+  {
+    id: 'node-eve',
+    name: 'Eve',
+    type: 'framework',
+    language: 'node',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/node/agent-tracing/eve/',
   },
   {
     id: 'node-express',
@@ -453,11 +495,25 @@ export const platforms: PlatformIntegration[] = [
     link: 'https://docs.sentry.io/platforms/javascript/guides/fastify/',
   },
   {
+    id: 'node-flue',
+    name: 'Flue',
+    type: 'framework',
+    language: 'node',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/node/agent-tracing/flue/',
+  },
+  {
     id: 'node-hapi',
     name: 'Hapi',
     type: 'framework',
     language: 'node',
     link: 'https://docs.sentry.io/platforms/javascript/guides/hapi/',
+  },
+  {
+    id: 'node-hono',
+    name: 'Hono',
+    type: 'framework',
+    language: 'node',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/hono/',
   },
   {
     id: 'node-gcpfunctions',
@@ -474,11 +530,25 @@ export const platforms: PlatformIntegration[] = [
     link: 'https://docs.sentry.io/platforms/javascript/guides/koa/',
   },
   {
+    id: 'node-mastra',
+    name: 'Mastra',
+    type: 'framework',
+    language: 'node',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/node/agent-tracing/mastra/',
+  },
+  {
     id: 'node-nestjs',
     name: 'Nest.js',
     type: 'framework',
     language: 'node',
     link: 'https://docs.sentry.io/platforms/javascript/guides/nestjs/',
+  },
+  {
+    id: 'node-pi-durable',
+    name: 'Pi Durable',
+    type: 'framework',
+    language: 'node',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/pi-durable/',
   },
   {
     id: 'php',
@@ -500,6 +570,13 @@ export const platforms: PlatformIntegration[] = [
     type: 'framework',
     language: 'php',
     link: 'https://docs.sentry.io/platforms/php/guides/symfony/',
+  },
+  {
+    id: 'playstation',
+    name: 'PlayStation',
+    type: 'console',
+    language: 'console',
+    link: 'https://docs.sentry.io/platforms/playstation/',
   },
   {
     id: 'powershell',
@@ -586,6 +663,13 @@ export const platforms: PlatformIntegration[] = [
     link: 'https://docs.sentry.io/platforms/python/guides/flask/',
   },
   {
+    id: 'python-litestar',
+    name: 'Litestar',
+    type: 'framework',
+    language: 'python',
+    link: 'https://docs.sentry.io/platforms/python/integrations/litestar/',
+  },
+  {
     id: 'python-gcpfunctions',
     name: 'Google Cloud Functions (Python)',
     type: 'framework',
@@ -598,6 +682,7 @@ export const platforms: PlatformIntegration[] = [
     type: 'framework',
     language: 'python',
     link: 'https://docs.sentry.io/platforms/python/legacy-sdk/integrations/pylons/',
+    deprecated: true,
   },
   {
     id: 'python-pymongo',
@@ -605,6 +690,7 @@ export const platforms: PlatformIntegration[] = [
     type: 'library',
     language: 'python',
     link: 'https://docs.sentry.io/platforms/python/guides/pymongo/',
+    deprecated: true,
   },
   {
     id: 'python-pyramid',
@@ -718,6 +804,13 @@ export const platforms: PlatformIntegration[] = [
     language: 'unreal',
     link: 'https://docs.sentry.io/platforms/unreal/',
   },
+  {
+    id: 'xbox',
+    name: 'Xbox',
+    type: 'console',
+    language: 'console',
+    link: 'https://docs.sentry.io/platforms/xbox/',
+  },
 ];
 
 export const otherPlatform: PlatformIntegration = {
@@ -731,6 +824,4 @@ export const otherPlatform: PlatformIntegration = {
 /**
  * Array of all platforms that are displayed in the project creation flow.
  */
-const allPlatforms = [...platforms, otherPlatform];
-
-export default allPlatforms;
+export const allPlatforms = [...platforms, otherPlatform];

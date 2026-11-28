@@ -1,18 +1,20 @@
-import {forwardRef, useCallback, useImperativeHandle, useMemo, useRef} from 'react';
+import {Fragment, useCallback, useImperativeHandle, useMemo, useRef} from 'react';
 import isPropValid from '@emotion/is-prop-valid';
+import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 import {useNumberFormatter} from '@react-aria/i18n';
 import type {AriaSliderProps, AriaSliderThumbOptions} from '@react-aria/slider';
 import {useSlider} from '@react-aria/slider';
 import {useSliderState} from '@react-stately/slider';
 
-import {Tooltip} from 'sentry/components/tooltip';
-import {space} from 'sentry/styles/space';
+import {Flex} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
 
 import {SliderThumb} from './thumb';
 
 export interface SliderProps
-  extends Omit<AriaSliderProps, 'minValue' | 'maxValue' | 'isDisabled'>,
+  extends
+    Omit<AriaSliderProps, 'minValue' | 'maxValue' | 'isDisabled'>,
     Pick<AriaSliderThumbOptions, 'autoFocus' | 'onFocus' | 'onBlur' | 'onFocusChange'> {
   /**
    * (This prop is now deprecated - slider ranges need to have consistent, evenly
@@ -35,6 +37,7 @@ export interface SliderProps
   formatOptions?: Intl.NumberFormatOptions;
   max?: AriaSliderProps['maxValue'];
   min?: AriaSliderProps['minValue'];
+  ref?: React.Ref<HTMLInputElement | HTMLInputElement[]>;
   required?: boolean;
   /**
    * Whether to show value labels above the slider's thumbs. Note: if `label` is defined,
@@ -69,36 +72,33 @@ export interface SliderProps
   ticksInterval?: number;
 }
 
-function BaseSlider(
-  {
-    // Slider/track props
-    min = 0,
-    max = 100,
-    step = 1,
-    disabled = false,
-    disabledReason,
-    error = false,
-    required = false,
-    ticks,
-    ticksInterval,
-    tickValues,
-    showTickLabels = false,
-    showThumbLabels = false,
-    formatLabel,
-    formatOptions,
-    allowedValues,
-    className,
+export function Slider({
+  // Slider/track props
+  min = 0,
+  max = 100,
+  step = 1,
+  disabled = false,
+  disabledReason,
+  error = false,
+  required = false,
+  ticks,
+  ticksInterval,
+  tickValues,
+  showTickLabels = false,
+  showThumbLabels = false,
+  formatLabel,
+  formatOptions,
+  allowedValues,
+  className,
 
-    // Thumb props
-    autoFocus,
-    onFocus,
-    onBlur,
-    onFocusChange,
-
-    ...props
-  }: SliderProps,
-  forwardedRef: React.ForwardedRef<HTMLInputElement | HTMLInputElement[]>
-) {
+  // Thumb props
+  autoFocus,
+  onFocus,
+  onBlur,
+  onFocusChange,
+  ref,
+  ...props
+}: SliderProps) {
   const {label, value, defaultValue, onChange, onChangeEnd} = props;
   const ariaProps: AriaSliderProps = {
     ...props,
@@ -164,7 +164,7 @@ function BaseSlider(
 
     if (ticks) {
       const range = max - min;
-      return [...new Array(ticks)].map((_, i) => min + i * (range / (ticks - 1)));
+      return Array.from({length: ticks}, (_, i) => min + i * (range / (ticks - 1)));
     }
 
     return [];
@@ -172,7 +172,7 @@ function BaseSlider(
 
   const nThumbs = state.values.length;
   const refs = useRef<HTMLInputElement[]>([]);
-  useImperativeHandle(forwardedRef, () => {
+  useImperativeHandle(ref, () => {
     if (nThumbs > 1) {
       return refs.current;
     }
@@ -186,7 +186,7 @@ function BaseSlider(
       if (allowedValues) {
         return formatLabel
           ? formatLabel(allowedValues[val]!)
-          : state.getFormattedValue(allowedValues[val]!);
+          : state.getFormattedValue(allowedValues[val]);
       }
 
       return formatLabel ? formatLabel(val) : state.getFormattedValue(val);
@@ -204,22 +204,25 @@ function BaseSlider(
       title={disabledReason}
       disabled={!disabled}
       skipWrapper
-      isHoverable
       position="bottom"
       offset={-15}
     >
       <SliderGroup {...groupProps} className={className}>
         {label && (
-          <SliderLabelWrapper className="label-container">
+          <Flex justify="between" marginBottom="lg" className="label-container">
             <SliderLabel {...labelProps}>{label}</SliderLabel>
             <SliderLabelOutput {...outputProps}>
-              {nThumbs > 1
-                ? `${getFormattedValue(selectedRange[0]!)}–${getFormattedValue(
-                    selectedRange[1]!
-                  )}`
-                : getFormattedValue(selectedRange[1]!)}
+              {nThumbs > 1 ? (
+                <Fragment>
+                  {getFormattedValue(selectedRange[0]!)}
+                  {'-'}
+                  {getFormattedValue(selectedRange[1]!)}
+                </Fragment>
+              ) : (
+                getFormattedValue(selectedRange[1]!)
+              )}
             </SliderLabelOutput>
-          </SliderLabelWrapper>
+          </Flex>
         )}
 
         <SliderTrack
@@ -263,7 +266,7 @@ function BaseSlider(
             </SliderTick>
           ))}
 
-          {[...new Array(nThumbs)].map((_, index) => (
+          {Array.from(Array.from({length: nThumbs}), (_, index) => (
             <SliderThumb
               ref={node => {
                 if (!node) {
@@ -297,10 +300,6 @@ function BaseSlider(
   );
 }
 
-const Slider = forwardRef(BaseSlider);
-
-export {Slider};
-
 const SliderGroup = styled('div')`
   width: 100%;
   display: flex;
@@ -309,43 +308,34 @@ const SliderGroup = styled('div')`
   white-space: nowrap;
 `;
 
-const SliderLabelWrapper = styled('div')`
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: ${space(1.5)};
-`;
-
 const SliderLabel = styled('label')`
-  font-weight: ${p => p.theme.fontWeightNormal};
-  color: ${p => p.theme.textColor};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
+  color: ${p => p.theme.tokens.content.primary};
 `;
 
 const SliderLabelOutput = styled('output')`
   margin: 0;
   padding: 0;
   font-variant-numeric: tabular-nums;
-  color: ${p => p.theme.subText};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const SliderTrack = styled('div', {
   shouldForwardProp: prop =>
     prop !== 'disabled' && typeof prop === 'string' && isPropValid(prop),
-})<{
-  disabled: boolean;
-  hasThumbLabels: boolean;
-  hasTickLabels: boolean;
-}>`
+})<{disabled: boolean; hasThumbLabels: boolean; hasTickLabels: boolean}>`
   position: relative;
   width: calc(100% - 2px);
   height: 3px;
   border-radius: 3px;
-  background: ${p => p.theme.border};
+  /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+  background: ${p => p.theme.tokens.border.primary};
   margin-left: 1px; /* to better align track with label */
 
   margin-bottom: ${p => (p.hasTickLabels ? '2em' : '0.5rem')};
   margin-top: ${p => (p.hasThumbLabels ? '2em' : '0.5rem')};
 
-  ${p => p.disabled && `pointer-events: none;`}
+  ${p => p.disabled && 'pointer-events: none;'}
 
   /* Users can click on the track to quickly jump to a value. We should extend the click
   area to make the action easier. */
@@ -365,11 +355,19 @@ const SliderLowerTrack = styled('div')<{disabled: boolean; error: boolean}>`
   position: absolute;
   height: inherit;
   border-radius: inherit;
-  background: ${p => p.theme.active};
+  background: ${p => p.theme.tokens.background.accent.vibrant};
   pointer-events: none;
 
-  ${p => p.error && `background: ${p.theme.error};`}
-  ${p => p.disabled && `background: ${p.theme.subText};`}
+  ${p =>
+    p.error &&
+    css`
+      background: ${p.theme.tokens.background.danger.vibrant};
+    `}
+  ${p =>
+    p.disabled &&
+    css`
+      background: ${p.theme.tokens.background.secondary};
+    `}
 `;
 
 const SliderTick = styled('div')<{
@@ -386,21 +384,29 @@ const SliderTick = styled('div')<{
   width: 2px;
   height: 6px;
   border-radius: 2px;
-  background: ${p => p.theme.translucentBorder};
+  /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+  background: ${p => p.theme.tokens.border.transparent.neutral.muted};
 
   ${p =>
     p.inSelection &&
-    `background: ${
-      p.disabled ? p.theme.subText : p.error ? p.theme.error : p.theme.active
-    };`}
+    css`
+      /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+      background: ${
+        p.disabled
+          ? p.theme.tokens.content.disabled
+          : p.error
+            ? p.theme.tokens.content.danger
+            : p.theme.tokens.interactive.link.accent.active
+      };
+    `}
 `;
 
 const SliderTickLabel = styled('small')`
   display: inline-block;
   position: absolute;
-  top: calc(100% + ${space(1)});
+  top: calc(100% + ${p => p.theme.space.md});
   margin: 0 -1px;
 
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;

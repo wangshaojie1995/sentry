@@ -1,22 +1,42 @@
-import type {UseApiQueryOptions} from 'sentry/utils/queryClient';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import type {GroupSearchView} from 'sentry/views/issueList/types';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import type {
+  GroupSearchView,
+  GroupSearchViewCreatedBy,
+} from 'sentry/views/issueList/types';
+
+export type GroupSearchViewBackendSortOption =
+  | 'visited'
+  | '-visited'
+  | 'popularity'
+  | '-popularity'
+  | 'name'
+  | '-name'
+  | 'created'
+  | '-created';
 
 type FetchGroupSearchViewsParameters = {
   orgSlug: string;
+  createdBy?: GroupSearchViewCreatedBy;
+  cursor?: string;
+  limit?: number;
+  query?: string;
+  sort?: GroupSearchViewBackendSortOption[];
 };
 
-export const makeFetchGroupSearchViewsKey = ({
+export function groupSearchViewsApiOptions({
   orgSlug,
-}: FetchGroupSearchViewsParameters) =>
-  [`/organizations/${orgSlug}/group-search-views/`] as const;
-
-export const useFetchGroupSearchViews = (
-  {orgSlug}: FetchGroupSearchViewsParameters,
-  options: Partial<UseApiQueryOptions<GroupSearchView[]>> = {}
-) => {
-  return useApiQuery<GroupSearchView[]>(makeFetchGroupSearchViewsKey({orgSlug}), {
-    staleTime: Infinity,
-    ...options,
-  });
-};
+  createdBy,
+  limit,
+  cursor,
+  sort,
+  query,
+}: FetchGroupSearchViewsParameters) {
+  return apiOptions.as<GroupSearchView[]>()(
+    '/organizations/$organizationIdOrSlug/group-search-views/',
+    {
+      path: {organizationIdOrSlug: orgSlug},
+      query: {per_page: limit, createdBy, cursor, sort, query},
+      staleTime: Infinity,
+    }
+  );
+}

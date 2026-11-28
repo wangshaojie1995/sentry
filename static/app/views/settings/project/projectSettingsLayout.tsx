@@ -1,72 +1,119 @@
-import {cloneElement, Fragment, isValidElement} from 'react';
+import {useContext, useEffect, useEffectEvent} from 'react';
+import {Outlet, useOutletContext} from 'react-router';
+import {IconProject} from '@sentry/icons/project';
 
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
+import {Button} from '@sentry/scraps/button';
+import {Flex} from '@sentry/scraps/layout';
+
+import {navigateTo} from 'sentry/actionCreators/navigation';
+import {AnalyticsArea} from 'sentry/components/analyticsArea';
+import {EmptyMessage} from 'sentry/components/emptyMessage';
+import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
-import type {Project} from 'sentry/types/project';
-import useRouteAnalyticsParams from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
-import withOrganization from 'sentry/utils/withOrganization';
-import ProjectContext from 'sentry/views/projects/projectContext';
-import SettingsLayout from 'sentry/views/settings/components/settingsLayout';
-import ProjectSettingsNavigation from 'sentry/views/settings/project/projectSettingsNavigation';
+import type {DetailedProject} from 'sentry/types/project';
+import {useRouteAnalyticsParams} from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {
+  ProjectRouteContext,
+  ProjectRouteProvider,
+} from 'sentry/views/projects/projectRouteContext';
+import {SettingsLayout} from 'sentry/views/settings/components/settingsLayout';
 
-type Props = {
-  children: React.ReactNode;
+import {ProjectSettingsCommandPaletteActions} from './projectSettingsCommandPaletteActions';
+
+interface ProjectSettingsOutletContext {
+  project: DetailedProject;
+}
+
+interface InnerProjectSettingsLayoutProps {
   organization: Organization;
-} & RouteComponentProps<{projectId: string}, {}>;
+}
 
-type InnerProps = Props & {project: Project};
+interface ProjectSettingsLayoutContentProps extends InnerProjectSettingsLayoutProps {
+  project: DetailedProject;
+}
 
-function InnerProjectSettingsLayout({
-  params,
-  routes,
-  project,
+function ProjectSettingsOutlet(props: ProjectSettingsOutletContext) {
+  return <Outlet context={props} />;
+}
+
+export function useProjectSettingsOutlet() {
+  return useOutletContext<ProjectSettingsOutletContext>();
+}
+
+function ProjectSettingsLayoutContent({
   organization,
-  children,
-  ...props
-}: InnerProps) {
+  project,
+}: ProjectSettingsLayoutContentProps) {
   // set analytics params for route based analytics
-  useRouteAnalyticsParams({
-    project_id: project.id,
-    project_platform: project.platform,
-  });
-
-  const hasNavigationV2 = organization?.features.includes('navigation-sidebar-v2');
-
-  if (hasNavigationV2) {
-    return (
-      <Fragment>
-        <ProjectSettingsNavigation organization={organization} />
-        <SettingsLayout params={params} routes={routes} {...props}>
-          {children && isValidElement(children)
-            ? cloneElement<any>(children, {organization, project})
-            : children}
-        </SettingsLayout>
-      </Fragment>
-    );
-  }
+  useRouteAnalyticsParams({project_id: project.id, project_platform: project.platform});
 
   return (
-    <SettingsLayout
-      params={params}
-      routes={routes}
-      {...props}
-      renderNavigation={() => <ProjectSettingsNavigation organization={organization} />}
-    >
-      {children && isValidElement(children)
-        ? cloneElement<any>(children, {organization, project})
-        : children}
+    <SettingsLayout>
+      <ProjectSettingsCommandPaletteActions
+        organization={organization}
+        project={project}
+      />
+      <ProjectSettingsOutlet project={project} />
     </SettingsLayout>
   );
 }
 
-function ProjectSettingsLayout({organization, params, ...props}: Props) {
-  return (
-    <ProjectContext projectSlug={params.projectId}>
-      {({project}) => (
-        <InnerProjectSettingsLayout {...{params, project, organization, ...props}} />
-      )}
-    </ProjectContext>
-  );
+function InnerProjectSettingsLayout({organization}: InnerProjectSettingsLayoutProps) {
+  const project = useContext(ProjectRouteContext);
+
+  return project ? (
+    <ProjectSettingsLayoutContent organization={organization} project={project} />
+  ) : null;
 }
 
-export default withOrganization(ProjectSettingsLayout);
+export default function ProjectSettingsLayout() {
+  const organization = useOrganization();
+  const params = useParams<{projectId: string}>();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const onMissingProject = useEffectEvent(() => {
+    navigateTo(location.pathname, navigate, location);
+  });
+
+  useEffect(() => {
+    if (params.projectId === ':projectId') {
+      onMissingProject();
+    }
+  }, [params.projectId]);
+
+  if (params.projectId === ':projectId') {
+    return (
+      <AnalyticsArea name="project">
+        <Flex justify="center" align="center" flex="1">
+          <EmptyMessage
+            icon={<IconProject size="xl" />}
+            title={t('Choose a Project')}
+            action={
+              <Button
+                variant="primary"
+                onClick={() => navigateTo(location.pathname, navigate, location)}
+              >
+                {t('Choose Project')}
+              </Button>
+            }
+          >
+            {t('Select a project to continue.')}
+          </EmptyMessage>
+        </Flex>
+      </AnalyticsArea>
+    );
+  }
+
+  return (
+    <AnalyticsArea name="project">
+      <ProjectRouteProvider projectSlug={params.projectId}>
+        <InnerProjectSettingsLayout organization={organization} />
+      </ProjectRouteProvider>
+    </AnalyticsArea>
+  );
+}

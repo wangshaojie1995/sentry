@@ -10,7 +10,11 @@
         "negated": false,
         "key": {"type": "keySimple", "value": "random_field", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": ">500", "quoted": false}
+        "value": {
+          "type": "valueText",
+          "value": ">500",
+          "quoted": false
+        }
       },
       {"type": "spaces", "value": ""}
     ]
@@ -26,7 +30,11 @@
         "negated": true,
         "key": {"type": "keySimple", "value": "random_field", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": ">500", "quoted": false}
+        "value": {
+          "type": "valueText",
+          "value": ">500",
+          "quoted": false
+        }
       },
       {"type": "spaces", "value": ""}
     ]
@@ -41,7 +49,11 @@
         "negated": true,
         "key": {"type": "keySimple", "value": "random_field", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": "500", "quoted": false}
+        "value": {
+          "type": "valueText",
+          "value": "500",
+          "quoted": false
+        }
       },
       {"type": "spaces", "value": ""}
     ]

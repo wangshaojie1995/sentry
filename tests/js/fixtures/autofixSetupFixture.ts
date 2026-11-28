@@ -1,0 +1,12 @@
+import type {AutofixSetupResponse} from 'sentry/components/events/autofix/useAutofixSetup';
+
+export function AutofixSetupFixture(
+  params: Partial<AutofixSetupResponse>
+): AutofixSetupResponse {
+  return {
+    integration: {ok: true, reason: null},
+    seerReposLinked: true,
+    billing: {hasAutofixQuota: true},
+    ...params,
+  };
+}

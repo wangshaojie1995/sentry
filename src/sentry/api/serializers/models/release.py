@@ -2,59 +2,89 @@ from __future__ import annotations
 
 import datetime
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from typing import Any, NotRequired, TypedDict, Union
+from collections.abc import Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
-from django.db.models import Sum
+from django.db.models import QuerySet, Sum
 
 from sentry import release_health, tagstore
 from sentry.api.serializers import Serializer, register, serialize
-from sentry.api.serializers.release_details_types import VersionInfo
+from sentry.api.serializers.release_details_types import (
+    Author,
+    HealthData,
+    LastDeploy,
+    NonMappableUser,
+    VersionInfo,
+    VersionInfoVersion,
+)
+from sentry.api.serializers.release_details_types import Project as SerializedProject
 from sentry.api.serializers.types import (
     GroupEventReleaseSerializerResponse,
+    ReleaseCurrentProjectMetaResponse,
     ReleaseSerializerResponse,
 )
+from sentry.auth.principal import RequestPrincipal
+from sentry.integrations.models.external_actor import ExternalActor
+from sentry.integrations.types import EXTERNAL_PROVIDERS_REVERSE_VALUES
 from sentry.models.commit import Commit
 from sentry.models.commitauthor import CommitAuthor
 from sentry.models.deploy import Deploy
+from sentry.models.environment import Environment
+from sentry.models.project import Project
 from sentry.models.projectplatform import ProjectPlatform
 from sentry.models.release import Release, ReleaseStatus
-from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
+from sentry.models.releaseprojectenvironment import AdoptionStage, ReleaseProjectEnvironment
 from sentry.models.releases.release_project import ReleaseProject
-from sentry.release_health.base import ReleaseHealthOverview
+from sentry.release_health.base import ReleaseHealthOverview, StatsPeriod
 from sentry.users.api.serializers.user import UserSerializerResponse
+from sentry.users.models.user import User
+from sentry.users.services.user.model import RpcUser
 from sentry.users.services.user.serial import serialize_generic_user
 from sentry.users.services.user.service import user_service
 from sentry.utils import metrics
 from sentry.utils.hashlib import md5_text
 
+if TYPE_CHECKING:
+    from sentry.api.serializers.models.commit import CommitSerializerResponse
+    from sentry.tagstore.types import TagValue
 
-def expose_version_info(info) -> VersionInfo | None:
+
+class _ParsedVersion(TypedDict):
+    major: int
+    minor: int
+    patch: int
+    pre: str | None
+    build_code: str | None
+    components: int
+
+
+def expose_version_info(info: Mapping[str, object] | None) -> VersionInfo | None:
     if info is None:
         return None
-    version = {"raw": info["version_raw"]}
-    if info["version_parsed"]:
+    version_parsed = cast("_ParsedVersion | None", info["version_parsed"])
+    version: VersionInfoVersion = {"raw": cast(str, info["version_raw"])}
+    if version_parsed:
         version.update(
             {
-                "major": info["version_parsed"]["major"],
-                "minor": info["version_parsed"]["minor"],
-                "patch": info["version_parsed"]["patch"],
-                "pre": info["version_parsed"]["pre"],
-                "buildCode": info["version_parsed"]["build_code"],
-                "components": info["version_parsed"]["components"],
+                "major": version_parsed["major"],
+                "minor": version_parsed["minor"],
+                "patch": version_parsed["patch"],
+                "pre": version_parsed["pre"],
+                "buildCode": version_parsed["build_code"],
+                "components": version_parsed["components"],
             }
         )
     return {
-        "package": info["package"],
+        "package": cast("str | None", info["package"]),
         "version": version,
-        "description": info["description"],
-        "buildHash": info["build_hash"],
+        "description": cast(str, info["description"]),
+        "buildHash": cast("str | None", info["build_hash"]),
     }
 
 
-def _expose_health_data(data):
+def _expose_health_data(data: ReleaseHealthOverview | None) -> HealthData | None:
     if not data:
         return None
     return {
@@ -72,18 +102,18 @@ def _expose_health_data(data):
         "totalProjectSessions24h": data["total_project_sessions_24h"],
         "adoption": data["adoption"],
         "sessionsAdoption": data["sessions_adoption"],
-        "stats": data.get("stats"),
+        "stats": cast("dict[str, Any]", data.get("stats")),
         # XXX: legacy key, should be removed later.
         "hasHealthData": data["has_health_data"],
     }
 
 
-def _expose_project(project):
-    rv = {
+def _expose_project(project: _ProjectDict) -> SerializedProject:
+    rv: SerializedProject = {
         "id": project["id"],
         "slug": project["slug"],
         "name": project["name"],
-        "newGroups": project["new_groups"],
+        "newGroups": cast(int, project["new_groups"]),
         "platform": project["platform"],
         "platforms": project["platforms"],
         # XXX: Legacy should be removed
@@ -94,8 +124,10 @@ def _expose_project(project):
     return rv
 
 
-def _expose_current_project_meta(current_project_meta):
-    rv = {}
+def _expose_current_project_meta(
+    current_project_meta: Mapping[str, Any],
+) -> ReleaseCurrentProjectMetaResponse:
+    rv: ReleaseCurrentProjectMetaResponse = {}
     if "sessions_lower_bound" in current_project_meta:
         rv["sessionsLowerBound"] = current_project_meta["sessions_lower_bound"]
     if "sessions_upper_bound" in current_project_meta:
@@ -111,7 +143,13 @@ def _expose_current_project_meta(current_project_meta):
     return rv
 
 
-def _get_authors_metadata(item_list, user):
+class _AuthorList(TypedDict):
+    authors: list[Author]
+
+
+def _get_authors_metadata(
+    item_list: Sequence[Release], user: User | RpcUser | AnonymousUser
+) -> dict[Release, _AuthorList]:
     """
     Returns a dictionary of release_id => authors metadata,
     where each commit metadata dict contains an array of
@@ -126,7 +164,8 @@ def _get_authors_metadata(item_list, user):
     """
     author_ids = set()
     for obj in item_list:
-        author_ids.update(obj.authors)
+        if obj.authors is not None:
+            author_ids.update(obj.authors)
 
     if author_ids:
         authors = list(CommitAuthor.objects.filter(id__in=author_ids))
@@ -144,22 +183,23 @@ def _get_authors_metadata(item_list, user):
     else:
         users_by_author = {}
 
-    result = {}
+    result: dict[Release, _AuthorList] = {}
     for item in item_list:
         item_authors = []
         seen_authors = set()
-        for user in (users_by_author.get(a) for a in item.authors):
-            if user and user["email"] not in seen_authors:
-                seen_authors.add(user["email"])
-                item_authors.append(user)
+        if item.authors is not None:
+            for user_resp in (users_by_author.get(a) for a in item.authors):
+                if user_resp and user_resp["email"] not in seen_authors:
+                    seen_authors.add(user_resp["email"])
+                    item_authors.append(user_resp)
 
-        result[item] = {
-            "authors": item_authors,
-        }
+        result[item] = {"authors": item_authors}
     return result
 
 
-def _get_last_commit_metadata(item_list, user):
+def _get_last_commit_metadata(
+    item_list: Sequence[Release], user: User | RpcUser | AnonymousUser
+) -> dict[Release, dict[str, object]]:
     """
     Returns a dictionary of release_id => commit metadata,
     where each commit metadata dict contains last_commit.
@@ -178,15 +218,19 @@ def _get_last_commit_metadata(item_list, user):
     else:
         commits = {}
 
-    result = {}
+    result: dict[Release, dict[str, object]] = {}
     for item in item_list:
         result[item] = {
-            "last_commit": commits.get(item.last_commit_id),
+            "last_commit": (
+                commits.get(item.last_commit_id) if item.last_commit_id is not None else None
+            ),
         }
     return result
 
 
-def _get_last_deploy_metadata(item_list, user):
+def _get_last_deploy_metadata(
+    item_list: Sequence[Release], user: User | RpcUser | AnonymousUser
+) -> dict[Release, dict[str, object]]:
     """
     Returns a dictionary of release_id => deploy metadata,
     where each commit metadata dict contains last_deploy
@@ -206,99 +250,224 @@ def _get_last_deploy_metadata(item_list, user):
     else:
         deploys = {}
 
-    result = {}
+    result: dict[Release, dict[str, object]] = {}
     for item in item_list:
-        result[item] = {"last_deploy": deploys.get(item.last_deploy_id)}
+        result[item] = {
+            "last_deploy": (
+                deploys.get(item.last_deploy_id) if item.last_deploy_id is not None else None
+            )
+        }
     return result
 
 
-def _user_to_author_cache_key(organization_id, author):
+def _user_to_author_cache_key(organization_id: int, author: CommitAuthor) -> str:
     author_hash = md5_text(author.email.lower()).hexdigest()
     return f"get_users_for_authors:{organization_id}:{author_hash}"
 
 
-class NonMappableUser(TypedDict):
-    name: str
-    email: str
+def get_author_users_by_external_actors(
+    authors: list[CommitAuthor], organization_id: int
+) -> tuple[dict[CommitAuthor, str], list[CommitAuthor]]:
+    found: dict[CommitAuthor, str] = {}
+
+    # An ExternalActor's "@login" is only unique within its provider, and a CommitAuthor's
+    # external_id is "<provider>:<login>", so a mapping only counts for the same provider.
+    authors_by_mapping: dict[tuple[int, str], CommitAuthor] = {}
+    for author in authors:
+        provider_slug = author.get_provider_from_external_id()
+        username = author.get_username_from_external_id()
+        if provider_slug is None or not username:
+            continue
+        provider = EXTERNAL_PROVIDERS_REVERSE_VALUES.get(provider_slug)
+        if provider is not None:
+            authors_by_mapping[(provider.value, f"@{username}")] = author
+
+    if not authors_by_mapping:
+        return found, authors
+
+    # Filtering providers and names independently can also return a mapping whose name
+    # belongs to another provider's author; the (provider, name) lookup below drops those.
+    external_actors = (
+        ExternalActor.objects.filter(
+            provider__in={provider for provider, _ in authors_by_mapping},
+            external_name__in={name for _, name in authors_by_mapping},
+            organization_id=organization_id,
+            user_id__isnull=False,  # excludes team mappings
+        )
+        .order_by("id")
+        .values_list("user_id", "external_name", "provider")
+    )
+
+    if not external_actors:
+        return found, authors
+
+    missed: dict[int, CommitAuthor] = {a.id: a for a in authors}
+
+    for user_id, external_name, provider_value in external_actors:
+        found_author = authors_by_mapping.get((provider_value, external_name))
+        if found_author is not None:
+            found[found_author] = str(user_id)
+            missed.pop(found_author.id, None)
+
+    return found, list(missed.values())
 
 
-Author = Union[UserSerializerResponse, NonMappableUser]
+def get_author_users_by_email(
+    authors: list[CommitAuthor], organization_id: int
+) -> tuple[dict[CommitAuthor, str], list[CommitAuthor]]:
+    author_email_map: dict[str, CommitAuthor] = {a.email.lower(): a for a in authors}
+
+    users: list[RpcUser] = user_service.get_many(
+        filter={
+            "emails": list(author_email_map.keys()),
+            "organization_id": organization_id,
+            "is_active": True,
+        }
+    )
+
+    if not users:
+        return {}, authors
+
+    missed: dict[int, CommitAuthor] = {a.id: a for a in authors}
+    primary_match: dict[CommitAuthor, str] = {}
+    secondary_match: dict[CommitAuthor, str] = {}
+
+    for user in users:
+        primary_email = user.email.lower()
+        if primary_email in author_email_map:
+            found_author = author_email_map[primary_email]
+            primary_match[found_author] = str(user.id)
+            missed.pop(found_author.id, None)
+
+        for email in user.emails:
+            secondary_email = email.lower()
+            if secondary_email in author_email_map:
+                found_author = author_email_map[secondary_email]
+                if found_author not in primary_match:
+                    secondary_match[found_author] = str(user.id)
+                    missed.pop(found_author.id, None)
+
+    # merge matches, primary_match is kept if collision
+    found: dict[CommitAuthor, str] = secondary_match | primary_match
+
+    return found, list(missed.values())
 
 
-def get_users_for_authors(organization_id, authors, user=None) -> Mapping[str, Author]:
-    """
-    Returns a dictionary of author_id => user, if a Sentry
-    user object exists for that email. If there is no matching
-    Sentry user, a {user, email} dict representation of that
-    author is returned.
-    e.g.
-    {
-        '<author-id-1>': serialized(<User id=1, ...>),
-        '<author-id-2>': {'email': 'not-a-user@example.com', 'name': 'dunno'},
-        '<author-id-3>': serialized(<User id=3, ...>),
-        ...
-    }
-    """
-    results = {}
-
+def get_cached_results(
+    authors: list[CommitAuthor], organization_id: int
+) -> tuple[dict[str, Author], list[CommitAuthor]]:
+    cached_results: dict[str, Author] = {}
     fetched = cache.get_many(
         [_user_to_author_cache_key(organization_id, author) for author in authors]
     )
-    if fetched:
-        missed = []
-        for author in authors:
-            fetched_user = fetched.get(_user_to_author_cache_key(organization_id, author))
-            if fetched_user is None:
-                missed.append(author)
-            else:
-                results[str(author.id)] = fetched_user
-    else:
-        missed = authors
 
-    if missed:
-        if isinstance(user, AnonymousUser):
-            user = None
+    if not fetched:
+        return cached_results, authors
 
-        # Filter users based on the emails provided in the commits
-        # and that belong to the organization associated with the release
-        users: Sequence[UserSerializerResponse] = user_service.serialize_many(
-            filter={
-                "emails": [a.email for a in missed],
-                "organization_id": organization_id,
-                "is_active": True,
-            },
-            as_user=serialize_generic_user(user),
+    missed = []
+    for author in authors:
+        fetched_user = fetched.get(_user_to_author_cache_key(organization_id, author))
+        if fetched_user is None:
+            missed.append(author)
+        else:
+            cached_results[str(author.id)] = fetched_user
+
+    return cached_results, missed
+
+
+def get_users_for_authors(
+    organization_id: int,
+    authors: list[CommitAuthor],
+    user: RequestPrincipal | None = None,
+) -> Mapping[str, Author]:
+    """
+    Returns a dictionary of commit_author_id => user, if a Sentry
+    user object exists for that email. If there is no matching
+    Sentry user, a {user, email} dict representation of that
+    commit author is returned.
+    e.g.
+    {
+        '<commit-author-id-1>': serialized(<User id=1, ...>),
+        '<commit-author-id-2>': {'email': 'not-a-user@example.com', 'name': 'dunno'},
+        '<commit-author-id-3>': serialized(<User id=3, ...>),
+        ...
+    }
+    """
+    cached_results, missed = get_cached_results(authors, organization_id)
+
+    if not missed:
+        metrics.incr("sentry.release.get_users_for_authors.missed", amount=0)
+        metrics.incr("sentry.release.get_users_for_authors.total", amount=len(cached_results))
+        return cached_results
+
+    # User Mappings take precedence over email lookup (higher signal)
+    external_actor_results, remaining_missed_authors = get_author_users_by_external_actors(
+        missed, organization_id
+    )
+
+    if remaining_missed_authors:
+        email_results, remaining_missed_authors = get_author_users_by_email(
+            remaining_missed_authors, organization_id
         )
-        # Figure out which email address matches to a user
-        users_by_email = {}
-        for email in [a.email for a in missed]:
-            # force emails to lower case so we can do case insensitive matching
-            lower_email = email.lower()
-            if lower_email not in users_by_email:
-                for u in users:
-                    for match in u["emails"]:
-                        if (
-                            match["email"].lower() == lower_email
-                            and lower_email not in users_by_email
-                        ):
-                            users_by_email[lower_email] = u
+    else:
+        email_results = {}
 
-        to_cache = {}
-        for author in missed:
-            results[str(author.id)] = users_by_email.get(
-                author.email.lower(), {"name": author.name, "email": author.email}
-            )
-            to_cache[_user_to_author_cache_key(organization_id, author)] = results[str(author.id)]
-        cache.set_many(to_cache)
+    unserialized_results: Mapping[CommitAuthor, str] = {
+        **external_actor_results,
+        **email_results,
+    }
+
+    serialized_users: Sequence[UserSerializerResponse] = user_service.serialize_many(
+        filter={"user_ids": list(unserialized_results.values())},
+        as_user=serialize_generic_user(user),
+    )
+
+    user_id_to_serialized_user_map: dict[str, UserSerializerResponse] = {
+        u["id"]: u for u in serialized_users
+    }
+
+    serialized_results: dict[str, UserSerializerResponse] = {}
+    for commit_author, user_id in unserialized_results.items():
+        # edge case: a user from unserialized_results could not come back in serialized_users
+        if user_id in user_id_to_serialized_user_map:
+            serialized_results[str(commit_author.id)] = user_id_to_serialized_user_map[user_id]
+        else:
+            remaining_missed_authors.append(commit_author)
+
+    authors_with_no_matches: dict[str, NonMappableUser] = {}
+    for author in remaining_missed_authors:
+        authors_with_no_matches[str(author.id)] = {
+            "name": author.name,
+            "email": author.email,
+        }
+
+    final_results = {**cached_results, **serialized_results, **authors_with_no_matches}
+
+    to_cache = {}
+    for author in missed:
+        to_cache[_user_to_author_cache_key(organization_id, author)] = final_results[str(author.id)]
+    cache.set_many(to_cache)
 
     metrics.incr("sentry.release.get_users_for_authors.missed", amount=len(missed))
-    metrics.incr("sentry.release.get_users_for_authors.total", amount=len(results))
-    return results
+    metrics.incr("sentry.release.get_users_for_authors.total", amount=len(final_results))
+    return final_results
+
+
+class _ReleaseAttrs(TypedDict):
+    owner: UserSerializerResponse | None
+    new_groups: int
+    projects: list[_ProjectDict]
+    first_seen: datetime.datetime | None
+    last_seen: datetime.datetime | None
+    adoption_stages: NotRequired[dict[str, AdoptionStage] | None]
+    authors: NotRequired[list[Author]]
+    last_commit: NotRequired[CommitSerializerResponse | None]
+    last_deploy: NotRequired[LastDeploy | None]
 
 
 class _ProjectDict(TypedDict):
     id: int
-    slug: str | None
+    slug: str
     name: str
     new_groups: int | None
     platform: str | None
@@ -309,7 +478,7 @@ class _ProjectDict(TypedDict):
 
 @register(Release)
 class ReleaseSerializer(Serializer):
-    def __get_project_id_list(self, item_list) -> list[int]:
+    def __get_project_id_list(self, item_list: Sequence[Release]) -> list[int]:
         project_ids = set()
         need_fallback = False
 
@@ -328,7 +497,14 @@ class ReleaseSerializer(Serializer):
             .distinct()
         )
 
-    def __get_release_data_no_environment(self, project, item_list, no_snuba_for_release_creation):
+    def __get_release_data_no_environment(
+        self,
+        project: Project | None,
+        item_list: Sequence[Release],
+        skip_snuba: bool,
+    ) -> tuple[
+        dict[str, datetime.datetime], dict[str, datetime.datetime], dict[int, dict[int, int]]
+    ]:
         if project is not None:
             project_ids = [project.id]
             organization_id = project.organization_id
@@ -338,7 +514,8 @@ class ReleaseSerializer(Serializer):
 
         first_seen: dict[str, datetime.datetime] = {}
         last_seen: dict[str, datetime.datetime] = {}
-        if no_snuba_for_release_creation:
+        tag_values: Collection[TagValue]
+        if skip_snuba:
             tag_values = []
         else:
             tag_values = tagstore.backend.get_release_tags(
@@ -349,27 +526,34 @@ class ReleaseSerializer(Serializer):
             )
 
         for tv in tag_values:
+            assert tv.value is not None
+            assert tv.first_seen is not None
+            assert tv.last_seen is not None
             first_val = first_seen.get(tv.value)
             last_val = last_seen.get(tv.value)
             first_seen[tv.value] = min(tv.first_seen, first_val) if first_val else tv.first_seen
             last_seen[tv.value] = max(tv.last_seen, last_val) if last_val else tv.last_seen
 
-        group_counts_by_release = {}
+        group_counts_by_release: dict[int, dict[int, int]] = {}
         if project is not None:
             for release_id, new_groups in ReleaseProject.objects.filter(
-                project=project, release__in=item_list
+                project=project, release__in=item_list, new_groups__isnull=False
             ).values_list("release_id", "new_groups"):
-                group_counts_by_release[release_id] = {project.id: new_groups}
+                group_counts_by_release[release_id] = {project.id: cast(int, new_groups)}
         else:
             for project_id, release_id, new_groups in ReleaseProject.objects.filter(
                 release__in=item_list, new_groups__isnull=False
             ).values_list("project_id", "release_id", "new_groups"):
-                group_counts_by_release.setdefault(release_id, {})[project_id] = new_groups
+                group_counts_by_release.setdefault(release_id, {})[project_id] = cast(
+                    int, new_groups
+                )
 
         return first_seen, last_seen, group_counts_by_release
 
-    def _get_release_adoption_stages(self, release_project_envs):
-        adoption_stages: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    def _get_release_adoption_stages(
+        self, release_project_envs: QuerySet[ReleaseProjectEnvironment]
+    ) -> dict[str, dict[str, AdoptionStage]]:
+        adoption_stages: dict[str, dict[str, AdoptionStage]] = defaultdict(dict)
 
         for release_project_env in release_project_envs:
             adoption_stages[release_project_env.release.version].setdefault(
@@ -378,7 +562,11 @@ class ReleaseSerializer(Serializer):
 
         return adoption_stages
 
-    def __get_release_data_with_environments(self, release_project_envs):
+    def __get_release_data_with_environments(
+        self, release_project_envs: QuerySet[ReleaseProjectEnvironment]
+    ) -> tuple[
+        dict[str, datetime.datetime], dict[str, datetime.datetime], dict[int, dict[int, int]]
+    ]:
         first_seen: dict[str, datetime.datetime] = {}
         last_seen: dict[str, datetime.datetime] = {}
 
@@ -395,14 +583,21 @@ class ReleaseSerializer(Serializer):
                 last_seen[release_project_env.release.version] = release_project_env.last_seen
 
         group_counts_by_release: dict[int, dict[int, int]] = {}
-        for project_id, release_id, new_groups in release_project_envs.annotate(
-            aggregated_new_issues_count=Sum("new_issues_count")
-        ).values_list("project_id", "release_id", "aggregated_new_issues_count"):
+        for project_id, release_id, new_groups in (
+            release_project_envs.values("project_id", "release_id")
+            .annotate(aggregated_new_issues_count=Sum("new_issues_count"))
+            .values_list("project_id", "release_id", "aggregated_new_issues_count")
+        ):
             group_counts_by_release.setdefault(release_id, {})[project_id] = new_groups
 
         return first_seen, last_seen, group_counts_by_release
 
-    def _get_release_project_envs(self, item_list, environments, project):
+    def _get_release_project_envs(
+        self,
+        item_list: Sequence[Release],
+        environments: Sequence[str] | None,
+        project: Project | None,
+    ) -> QuerySet[ReleaseProjectEnvironment]:
         release_project_envs = (
             ReleaseProjectEnvironment.objects.filter(release__in=item_list)
             .select_related("release", "project")
@@ -415,50 +610,70 @@ class ReleaseSerializer(Serializer):
 
         return release_project_envs
 
-    def get_attrs(self, item_list, user, **kwargs):
-        project = kwargs.get("project")
+    def _get_release_project_envs_unordered(
+        self,
+        item_list: Sequence[Release],
+        environments: Sequence[str] | None,
+        project: Project | None,
+    ) -> QuerySet[ReleaseProjectEnvironment]:
+        release_project_envs = ReleaseProjectEnvironment.objects.filter(
+            release__in=item_list
+        ).select_related("release")
+
+        if environments is not None:
+            release_project_envs = release_project_envs.filter(environment__name__in=environments)
+        if project is not None:
+            release_project_envs = release_project_envs.filter(project=project)
+
+        return release_project_envs
+
+    def get_attrs(
+        self,
+        item_list: Sequence[Release],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: object,
+    ) -> dict[Release, dict[str, object]]:
+        project = cast(Project | None, kwargs.get("project"))
 
         # Some code paths pass an environment object, other pass a list of
         # environment names.
-        environment = kwargs.get("environment")
-        environments = kwargs.get("environments")
+        environment = cast(Environment | None, kwargs.get("environment"))
+        environments = cast(Sequence[str] | None, kwargs.get("environments"))
         if not environments:
             if environment:
                 environments = [environment.name]
             else:
                 environments = None
 
-        self.with_adoption_stages = kwargs.get("with_adoption_stages", False)
-        with_health_data = kwargs.get("with_health_data", False)
-        health_stat = kwargs.get("health_stat", None)
-        health_stats_period = kwargs.get("health_stats_period")
-        summary_stats_period = kwargs.get("summary_stats_period")
-        no_snuba_for_release_creation = kwargs.get("no_snuba_for_release_creation")
-        if with_health_data and no_snuba_for_release_creation:
+        self.with_adoption_stages = cast(bool, kwargs.get("with_adoption_stages", False))
+        with_health_data = cast(bool, kwargs.get("with_health_data", False))
+        health_stat = cast(Literal["users", "sessions"] | None, kwargs.get("health_stat", None))
+        health_stats_period = cast(StatsPeriod | None, kwargs.get("health_stats_period"))
+        summary_stats_period = cast(StatsPeriod | None, kwargs.get("summary_stats_period"))
+        skip_snuba = cast(bool, kwargs.get("skip_snuba"))
+        if with_health_data and skip_snuba:
             raise TypeError("health data requires snuba")
 
-        adoption_stages = {}
-        release_project_envs = None
+        adoption_stages: dict[str, dict[str, AdoptionStage]] = {}
         if self.with_adoption_stages:
             release_project_envs = self._get_release_project_envs(item_list, environments, project)
             adoption_stages = self._get_release_adoption_stages(release_project_envs)
 
         if environments is None:
             first_seen, last_seen, issue_counts_by_release = self.__get_release_data_no_environment(
-                project, item_list, no_snuba_for_release_creation
+                project, item_list, skip_snuba
             )
         else:
-            if release_project_envs is None:
-                release_project_envs = self._get_release_project_envs(
-                    item_list, environments, project
-                )
+            release_project_envs = self._get_release_project_envs_unordered(
+                item_list, environments, project
+            )
             (
                 first_seen,
                 last_seen,
                 issue_counts_by_release,
             ) = self.__get_release_data_with_environments(release_project_envs)
 
-        owners = {}
+        owners: dict[str, UserSerializerResponse] = {}
         owner_ids = [i.owner_id for i in item_list if i.owner_id]
         if owner_ids:
             owners = {
@@ -492,6 +707,7 @@ class ReleaseSerializer(Serializer):
             platforms_by_project[project_id].append(platform)
 
         # XXX: Legacy should be removed later
+        has_health_data: dict[tuple[int, str], bool] = {}
         if with_health_data:
             health_data = release_health.backend.get_release_health_data_overview(
                 [(pr["project__id"], pr["release__version"]) for pr in project_releases],
@@ -500,17 +716,25 @@ class ReleaseSerializer(Serializer):
                 environments=environments,
                 stat=health_stat,
             )
-            has_health_data = None
         else:
             health_data = None
-            has_health_data = {}
 
         for pr in project_releases:
+            # Use environment-filtered new groups count if available, otherwise fall back to ReleaseProject data
+            new_groups_count_env_filtered = issue_counts_by_release.get(pr["release_id"], {}).get(
+                pr["project__id"]
+            )
+            new_groups_count = (
+                new_groups_count_env_filtered
+                if new_groups_count_env_filtered is not None
+                else pr["new_groups"]
+            )
+
             pr_rv: _ProjectDict = {
                 "id": pr["project__id"],
                 "slug": pr["project__slug"],
                 "name": pr["project__name"],
-                "new_groups": pr["new_groups"],
+                "new_groups": new_groups_count,
                 "platform": pr["project__platform"],
                 "platforms": platforms_by_project.get(pr["project__id"]) or [],
             }
@@ -527,7 +751,7 @@ class ReleaseSerializer(Serializer):
                 ) in has_health_data
             release_projects[pr["release_id"]].append(pr_rv)
 
-        result = {}
+        result: dict[Release, dict[str, object]] = {}
         for item in item_list:
             single_release_projects = release_projects.get(item.id, [])
 
@@ -541,7 +765,7 @@ class ReleaseSerializer(Serializer):
             else:
                 release_new_groups = sum((issue_counts_by_release.get(item.id) or {}).values())
 
-            p = {
+            p: dict[str, object] = {
                 "owner": owners[str(item.owner_id)] if item.owner_id else None,
                 "new_groups": release_new_groups,
                 "projects": single_release_projects,
@@ -562,7 +786,14 @@ class ReleaseSerializer(Serializer):
             result[item] = p
         return result
 
-    def serialize(self, obj, attrs, user, **kwargs) -> ReleaseSerializerResponse:
+    def serialize(
+        self,
+        obj: Release,
+        attrs: Mapping[str, object],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: object,
+    ) -> ReleaseSerializerResponse:
+        typed_attrs = cast(_ReleaseAttrs, attrs)
         d: ReleaseSerializerResponse = {
             "id": obj.id,
             "version": obj.version,
@@ -574,25 +805,25 @@ class ReleaseSerializer(Serializer):
             "dateReleased": obj.date_released,
             "dateCreated": obj.date_added,
             "data": obj.data,
-            "newGroups": attrs["new_groups"],
-            "owner": attrs["owner"],
-            "commitCount": obj.commit_count,
-            "lastCommit": attrs.get("last_commit"),
-            "deployCount": obj.total_deploys,
-            "lastDeploy": attrs.get("last_deploy"),
-            "authors": attrs.get("authors", []),
-            "projects": [_expose_project(p) for p in attrs.get("projects", [])],
-            "firstEvent": attrs.get("first_seen"),
-            "lastEvent": attrs.get("last_seen"),
+            "newGroups": typed_attrs["new_groups"],
+            "owner": typed_attrs["owner"],
+            "commitCount": cast(int, obj.commit_count),
+            "lastCommit": typed_attrs.get("last_commit"),
+            "deployCount": cast(int, obj.total_deploys),
+            "lastDeploy": typed_attrs.get("last_deploy"),
+            "authors": typed_attrs.get("authors", []),
+            "projects": [_expose_project(p) for p in typed_attrs["projects"]],
+            "firstEvent": typed_attrs["first_seen"],
+            "lastEvent": typed_attrs["last_seen"],
             "currentProjectMeta": _expose_current_project_meta(
-                kwargs.get("current_project_meta", {})
+                cast(Mapping[str, Any], kwargs.get("current_project_meta", {}))
             ),
             "userAgent": obj.user_agent,
         }
         if self.with_adoption_stages:
             d.update(
                 {
-                    "adoptionStages": attrs.get("adoption_stages"),
+                    "adoptionStages": typed_attrs.get("adoption_stages"),
                 }
             )
         return d
@@ -603,30 +834,41 @@ class GroupEventReleaseSerializer(Serializer):
     The minimal representation of a release necessary for group events
     """
 
-    def get_attrs(self, item_list, user, **kwargs):
+    def get_attrs(
+        self,
+        item_list: Sequence[Release],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: object,
+    ) -> dict[Release, dict[str, object]]:
         last_commit_metadata_attrs = _get_last_commit_metadata(item_list, user)
         deploy_metadata_attrs = _get_last_deploy_metadata(item_list, user)
 
-        result = {}
+        result: dict[Release, dict[str, object]] = {}
         for item in item_list:
-            p = {}
+            p: dict[str, object] = {}
             p.update(last_commit_metadata_attrs[item])
             p.update(deploy_metadata_attrs[item])
 
             result[item] = p
         return result
 
-    def serialize(self, obj, attrs, user, **kwargs) -> GroupEventReleaseSerializerResponse:
+    def serialize(
+        self,
+        obj: Release,
+        attrs: Mapping[str, object],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: object,
+    ) -> GroupEventReleaseSerializerResponse:
         return {
             "id": obj.id,
-            "commitCount": obj.commit_count,
+            "commitCount": cast(int, obj.commit_count),
             "data": obj.data,
             "dateCreated": obj.date_added,
             "dateReleased": obj.date_released,
-            "deployCount": obj.total_deploys,
+            "deployCount": cast(int, obj.total_deploys),
             "ref": obj.ref,
-            "lastCommit": attrs.get("last_commit"),
-            "lastDeploy": attrs.get("last_deploy"),
+            "lastCommit": cast("CommitSerializerResponse | None", attrs.get("last_commit")),
+            "lastDeploy": cast(LastDeploy | None, attrs.get("last_deploy")),
             "status": ReleaseStatus.to_string(obj.status),
             "url": obj.url,
             "userAgent": obj.user_agent,

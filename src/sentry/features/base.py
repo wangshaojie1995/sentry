@@ -7,9 +7,7 @@ __all__ = [
     "FeatureHandlerStrategy",
     "OrganizationFeature",
     "ProjectFeature",
-    "ProjectPluginFeature",
     "SystemFeature",
-    "UserFeature",
 ]
 
 import abc
@@ -65,25 +63,6 @@ class ProjectFeature(Feature):
         return self.project.organization
 
 
-class ProjectPluginFeature(Feature):
-    def __init__(self, name: str, project: Project, plugin: Any) -> None:
-        super().__init__(name)
-        self.project = project
-        self.plugin = plugin
-
-    def get_subject(self) -> Organization:
-        return self.project.organization
-
-
-class UserFeature(Feature):
-    def __init__(self, name: str, user: User) -> None:
-        super().__init__(name)
-        self.user = user
-
-    def get_subject(self) -> User:
-        return self.user
-
-
 class FeatureHandlerStrategy(Enum):
     """
     This controls whether the feature flag is evaluated statically,
@@ -92,12 +71,10 @@ class FeatureHandlerStrategy(Enum):
     """
 
     INTERNAL = 1
-    """Handle the feature using a logic within a FeatureHandler subclass"""
-    FLAGPOLE = 2
-    """Handle the feature using Flagpole and option backed rules based features.
-    Features will automatically have options registered for them.
     """
-    OPTIONS = 3
-    """Handle the feature using options. see https://develop.sentry.dev/feature-flags/#building-your-options-based-feature
-    for more information.
+    Handle the feature using a logic within a FeatureHandler subclass
+    """
+    FLAGPOLE = 2
+    """
+    Handle the feature using Flagpole rules configured in sentry-options.
     """

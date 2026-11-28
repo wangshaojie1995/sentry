@@ -1,19 +1,22 @@
-import {LocationFixture} from 'sentry-fixture/locationFixture';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  userEvent,
+  waitFor,
+} from 'sentry-test/reactTestingLibrary';
 
-import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+import {toast} from '@sentry/scraps/toast';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import {useNavigate} from 'sentry/utils/useNavigate';
-import WidgetTemplatesList from 'sentry/views/dashboards/widgetBuilder/components/widgetTemplatesList';
 import {WidgetBuilderProvider} from 'sentry/views/dashboards/widgetBuilder/contexts/widgetBuilderContext';
+import {getDefaultWidgets} from 'sentry/views/dashboards/widgetLibrary/data';
+import type {WidgetTemplate} from 'sentry/views/dashboards/widgetLibrary/types';
 
-jest.mock('sentry/utils/useNavigate', () => ({
-  useNavigate: jest.fn(),
-}));
+import {WidgetTemplatesList} from './widgetTemplatesList';
 
 jest.mock('sentry/views/dashboards/widgetLibrary/data', () => ({
-  getTopNConvertedDefaultWidgets: jest.fn(() => [
+  getDefaultWidgets: jest.fn(() => [
     {
       id: 'duration-distribution',
       title: 'Duration Distribution',
@@ -21,25 +24,19 @@ jest.mock('sentry/views/dashboards/widgetLibrary/data', () => ({
       displayType: 'line',
       widgetType: 'transactions-like',
       queries: [],
+      isCustomizable: true,
     },
   ]),
 }));
 
-const mockUseNavigate = jest.mocked(useNavigate);
-
-const router = RouterFixture({
-  location: LocationFixture({query: {}}),
-});
-
-jest.mock('sentry/actionCreators/indicator');
+const mockGetDefaultWidgets = jest.mocked(getDefaultWidgets);
 
 describe('WidgetTemplatesList', () => {
   const onSave = jest.fn();
 
   beforeEach(() => {
-    const mockNavigate = jest.fn();
-    mockUseNavigate.mockReturnValue(mockNavigate);
-
+    jest.spyOn(toast, 'error').mockClear();
+    jest.useFakeTimers();
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/dashboards/widgets/',
       method: 'POST',
@@ -49,7 +46,13 @@ describe('WidgetTemplatesList', () => {
   });
 
   afterEach(() => {
-    jest.clearAllMocks();
+    try {
+      cleanup();
+      act(() => jest.runOnlyPendingTimers());
+    } finally {
+      jest.useRealTimers();
+      jest.clearAllMocks();
+    }
   });
 
   it('should render the widget templates list', async () => {
@@ -59,6 +62,7 @@ describe('WidgetTemplatesList', () => {
           onSave={onSave}
           setOpenWidgetTemplates={jest.fn()}
           setIsPreviewDraggable={jest.fn()}
+          setCustomizeFromLibrary={jest.fn()}
         />
       </WidgetBuilderProvider>
     );
@@ -68,76 +72,135 @@ describe('WidgetTemplatesList', () => {
   });
 
   it('should render buttons when the user clicks on a widget template', async () => {
+    const user = userEvent.setup({advanceTimers: jest.advanceTimersByTime});
+
     render(
       <WidgetBuilderProvider>
         <WidgetTemplatesList
           onSave={onSave}
           setOpenWidgetTemplates={jest.fn()}
           setIsPreviewDraggable={jest.fn()}
+          setCustomizeFromLibrary={jest.fn()}
         />
       </WidgetBuilderProvider>
     );
 
     const widgetTemplate = await screen.findByText('Duration Distribution');
-    await userEvent.click(widgetTemplate);
+    await user.click(widgetTemplate);
+
+    act(() => jest.runAllTimers());
 
     expect(await screen.findByText('Customize')).toBeInTheDocument();
     expect(await screen.findByText('Add to dashboard')).toBeInTheDocument();
   });
 
   it('should put widget in url when clicking a template', async () => {
-    const mockNavigate = jest.fn();
-    mockUseNavigate.mockReturnValue(mockNavigate);
+    const user = userEvent.setup({advanceTimers: jest.advanceTimersByTime});
 
-    render(
+    const {router} = render(
       <WidgetBuilderProvider>
         <WidgetTemplatesList
           onSave={onSave}
           setOpenWidgetTemplates={jest.fn()}
           setIsPreviewDraggable={jest.fn()}
+          setCustomizeFromLibrary={jest.fn()}
         />
-      </WidgetBuilderProvider>,
-      {router}
+      </WidgetBuilderProvider>
     );
 
-    const widgetTemplate = await screen.findByText('Duration Distribution');
-    await userEvent.click(widgetTemplate);
+    const widgetTemplate = screen.getByText('Duration Distribution');
+    await user.click(widgetTemplate);
 
-    expect(mockNavigate).toHaveBeenLastCalledWith(
+    act(() => jest.runAllTimers());
+
+    expect(router.location).toEqual(
       expect.objectContaining({
-        ...router.location,
         query: expect.objectContaining({
           description: 'some description',
           title: 'Duration Distribution',
           displayType: 'line',
           dataset: 'transactions-like',
         }),
-      }),
-      {replace: true}
+      })
     );
   });
 
   it('should show error message when the widget fails to save', async () => {
+    const user = userEvent.setup({advanceTimers: jest.advanceTimersByTime});
+
     render(
       <WidgetBuilderProvider>
         <WidgetTemplatesList
           onSave={onSave}
           setOpenWidgetTemplates={jest.fn()}
           setIsPreviewDraggable={jest.fn()}
+          setCustomizeFromLibrary={jest.fn()}
         />
       </WidgetBuilderProvider>
     );
 
     const widgetTemplate = await screen.findByText('Duration Distribution');
-    await userEvent.click(widgetTemplate);
+    await user.click(widgetTemplate);
 
-    await userEvent.click(await screen.findByText('Add to dashboard'));
+    await user.click(await screen.findByText('Add to dashboard'));
+
+    act(() => jest.runAllTimers());
 
     await waitFor(() => {
-      expect(addErrorMessage).toHaveBeenCalledWith('Unable to add widget');
+      expect(toast.error).toHaveBeenCalledWith('Unable to add widget');
     });
 
     // show we're still on the widget templates list
     expect(await screen.findByText('Add to dashboard')).toBeInTheDocument();
+  });
+
+  it('should pre-select widget based on widgetTemplateId query parameter', async () => {
+    mockGetDefaultWidgets.mockReturnValue([
+      {
+        id: 'duration-distribution',
+        title: 'Duration Distribution',
+        description: 'First widget',
+        displayType: 'line',
+        widgetType: 'transactions-like',
+        queries: [],
+        isCustomizable: true,
+      },
+      {
+        id: 'high-throughput-transactions',
+        title: 'High Throughput Transactions',
+        description: 'Second widget',
+        displayType: 'area',
+        widgetType: 'transactions-like',
+        queries: [],
+        isCustomizable: true,
+      },
+    ] as unknown as WidgetTemplate[]);
+
+    render(
+      <WidgetBuilderProvider>
+        <WidgetTemplatesList
+          onSave={onSave}
+          setOpenWidgetTemplates={jest.fn()}
+          setIsPreviewDraggable={jest.fn()}
+          setCustomizeFromLibrary={jest.fn()}
+        />
+      </WidgetBuilderProvider>,
+      {
+        initialRouterConfig: {
+          location: {
+            pathname: '/organizations/org-slug/dashboards/new/widget/0/',
+            query: {widgetTemplateId: 'high-throughput-transactions'},
+          },
+        },
+      }
+    );
+
+    // Wait for the component to render
+    expect(await screen.findByText('Duration Distribution')).toBeInTheDocument();
+    expect(await screen.findByText('High Throughput Transactions')).toBeInTheDocument();
+
+    // The second widget should be pre-selected and show action buttons
+    expect(screen.getByText('Customize')).toBeInTheDocument();
+    expect(screen.getByText('Add to dashboard')).toBeInTheDocument();
   });
 });

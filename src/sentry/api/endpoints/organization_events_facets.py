@@ -1,21 +1,25 @@
 from collections import defaultdict
 from typing import TypedDict
 
-import sentry_sdk
+from drf_spectacular.utils import extend_schema
 from rest_framework.request import Request
 from rest_framework.response import Response
+from sentry_sdk import traces
 
 from sentry import tagstore
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
-from sentry.api.bases import NoProjects, OrganizationEventsV2EndpointBase
+from sentry.api.base import cell_silo_endpoint
+from sentry.api.bases import NoProjects, OrganizationEventsEndpointBase
 from sentry.api.paginator import GenericOffsetPaginator
 from sentry.api.utils import handle_query_errors, update_snuba_params_with_timestamp
+from sentry.apidocs.constants import RESPONSE_NOT_FOUND
+from sentry.apidocs.utils import inline_sentry_response_serializer
+from sentry.models.organization import Organization
 from sentry.search.utils import DEVICE_CLASS
 
 
 class _TopValue(TypedDict):
-    name: str
+    name: str | None
     value: int | str
     count: int
 
@@ -25,27 +29,37 @@ class _KeyTopValues(TypedDict):
     topValues: list[_TopValue]
 
 
-@region_silo_endpoint
-class OrganizationEventsFacetsEndpoint(OrganizationEventsV2EndpointBase):
+@cell_silo_endpoint
+class OrganizationEventsFacetsEndpoint(OrganizationEventsEndpointBase):
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
     }
 
-    def get(self, request: Request, organization) -> Response:
-        if not self.has_feature(organization, request):
-            return Response(status=404)
-
+    @extend_schema(
+        responses={
+            200: inline_sentry_response_serializer(
+                "OrganizationEventsFacetsResponse", list[_KeyTopValues]
+            ),
+            404: RESPONSE_NOT_FOUND,
+        },
+    )
+    def get(self, request: Request, organization: Organization) -> Response:
         try:
             snuba_params = self.get_snuba_params(request, organization)
         except NoProjects:
             return Response([])
 
-        update_snuba_params_with_timestamp(request, snuba_params, timestamp_key="traceTimestamp")
+        with handle_query_errors():
+            update_snuba_params_with_timestamp(
+                request, snuba_params, timestamp_key="traceTimestamp"
+            )
 
-        dataset = self.get_dataset(request)
+        dataset = self.get_dataset(request, organization)
 
-        def data_fn(offset, limit):
-            with sentry_sdk.start_span(op="discover.endpoint", name="discover_query"):
+        def data_fn(offset: int, limit: int) -> list[_KeyTopValues]:
+            with traces.start_span(
+                name="discover_query", attributes={"sentry.op": "discover.endpoint"}
+            ):
                 with handle_query_errors():
                     facets = dataset.get_facets(
                         query=request.GET.get("query"),
@@ -55,8 +69,13 @@ class OrganizationEventsFacetsEndpoint(OrganizationEventsV2EndpointBase):
                         cursor=offset,
                     )
 
-            with sentry_sdk.start_span(op="discover.endpoint", name="populate_results") as span:
-                span.set_data("facet_count", len(facets or []))
+            with traces.start_span(
+                name="populate_results",
+                attributes={
+                    "sentry.op": "discover.endpoint",
+                    "facet_count": len(facets or []),
+                },
+            ):
                 resp: dict[str, _KeyTopValues]
                 resp = defaultdict(lambda: {"key": "", "topValues": []})
                 for row in facets:

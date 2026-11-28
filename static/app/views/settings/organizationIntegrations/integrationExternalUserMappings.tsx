@@ -1,8 +1,12 @@
 import {Fragment} from 'react';
+import {useQuery, useMutation} from '@tanstack/react-query';
+import {parseAsString, useQueryState} from 'nuqs';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {openModal} from 'sentry/actionCreators/modal';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
+import {useModal} from '@sentry/scraps/modal';
+import {toast} from '@sentry/scraps/toast';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
 import type {
   ExternalActorMapping,
@@ -10,69 +14,108 @@ import type {
   ExternalUser,
   Integration,
 } from 'sentry/types/integrations';
-import type {WithRouterProps} from 'sentry/types/legacyReactRouter';
-import type {Member, Organization} from 'sentry/types/organization';
-import {sentryNameToOption} from 'sentry/utils/integrationUtil';
-import withOrganization from 'sentry/utils/withOrganization';
-// eslint-disable-next-line no-restricted-imports
-import withSentryRouter from 'sentry/utils/withSentryRouter';
+import type {Member} from 'sentry/types/organization';
+import {apiOptions, selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import IntegrationExternalMappingForm from './integrationExternalMappingForm';
-import IntegrationExternalMappings from './integrationExternalMappings';
+import {IntegrationExternalMappingForm} from './integrationExternalMappingForm';
+import {IntegrationExternalMappings} from './integrationExternalMappings';
 
-type Props = DeprecatedAsyncComponent['props'] &
-  WithRouterProps & {
-    integration: Integration;
-    organization: Organization;
+type Props = {integration: Integration};
+
+export function IntegrationExternalUserMappings(props: Props) {
+  const {openModal} = useModal();
+
+  const {integration} = props;
+  const organization = useOrganization();
+  const [cursor] = useQueryState('cursor', parseAsString);
+
+  // An existing mapping is updated in place, so the id belongs in the path.
+  const getBaseFormEndpoint = (mapping?: ExternalActorMappingOrSuggestion) => {
+    const externalUserId = mapping && 'id' in mapping ? mapping.id : null;
+    return externalUserId
+      ? getApiUrl(
+          '/organizations/$organizationIdOrSlug/external-users/$externalUserId/',
+          {path: {organizationIdOrSlug: organization.slug, externalUserId}}
+        )
+      : getApiUrl('/organizations/$organizationIdOrSlug/external-users/', {
+          path: {organizationIdOrSlug: organization.slug},
+        });
+  };
+  // We paginate on this query, since we're filtering by hasExternalTeams:true
+  const {
+    data,
+    refetch: refetchMembers,
+    isPending: isMembersPending,
+    isError: isMembersError,
+  } = useQuery({
+    ...apiOptions.as<Array<Member & {externalUsers: ExternalUser[]}>>()(
+      '/organizations/$organizationIdOrSlug/members/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: {
+          cursor: cursor || undefined,
+          query: 'hasExternalUsers:true',
+          expand: 'externalUsers',
+        },
+        staleTime: 0,
+      }
+    ),
+    select: selectJsonWithHeaders,
+  });
+  const members = data?.json ?? [];
+  const membersPageLinks = data?.headers.Link ?? '';
+  // We use this query as defaultOptions to reduce identical API calls
+  const {
+    data: initialResults = [],
+    refetch: refetchInitialResults,
+    isPending: isInitialResultsPending,
+    isError: isInitialResultsError,
+  } = useQuery(
+    apiOptions.as<Member[]>()('/organizations/$organizationIdOrSlug/members/', {
+      path: {organizationIdOrSlug: organization.slug},
+      staleTime: 0,
+    })
+  );
+
+  const fetchData = () => {
+    return Promise.all([refetchMembers(), refetchInitialResults()]);
   };
 
-type State = DeprecatedAsyncComponent['state'] & {
-  initialResults: Member[];
-  members: Array<Member & {externalUsers: ExternalUser[]}>;
-};
+  const deleteMutation = useMutation({
+    mutationFn: (mapping: ExternalActorMapping) =>
+      fetchMutation({
+        url: getApiUrl(
+          '/organizations/$organizationIdOrSlug/external-users/$externalUserId/',
+          {path: {organizationIdOrSlug: organization.slug, externalUserId: mapping.id}}
+        ),
+        method: 'DELETE',
+      }),
+    onSuccess: () => {
+      toast.success(t('Deletion successful'));
+      fetchData();
+    },
+    onError: () => {
+      toast.error(t('An error occurred'));
+    },
+  });
 
-class IntegrationExternalUserMappings extends DeprecatedAsyncComponent<Props, State> {
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization} = this.props;
-    return [
-      // We paginate on this query, since we're filtering by hasExternalUsers:true
-      [
-        'members',
-        `/organizations/${organization.slug}/members/`,
-        {query: {query: 'hasExternalUsers:true', expand: 'externalUsers'}},
-      ],
-      // We use this query as defaultOptions to reduce identical API calls
-      ['initialResults', `/organizations/${organization.slug}/members/`],
-    ];
+  if (isMembersPending || isInitialResultsPending) {
+    return <LoadingIndicator />;
+  }
+  if (isMembersError || isInitialResultsError) {
+    return <LoadingError onRetry={() => fetchData()} />;
   }
 
-  handleDelete = async (mapping: ExternalActorMapping) => {
-    const {organization} = this.props;
-    try {
-      await this.api.requestPromise(
-        `/organizations/${organization.slug}/external-users/${mapping.id}/`,
-        {
-          method: 'DELETE',
-        }
-      );
-      // remove config and update state
-      addSuccessMessage(t('Deletion successful'));
-      this.fetchData();
-    } catch {
-      // no 4xx errors should happen on delete
-      addErrorMessage(t('An error occurred'));
-    }
-  };
-
-  handleSubmitSuccess = () => {
+  const handleSubmitSuccess = () => {
     // Don't bother updating state. The info is in array of objects for each object in another array of objects.
     // Easier and less error-prone to re-fetch the data and re-calculate state.
-    this.fetchData();
+    fetchData();
   };
 
-  get mappings() {
-    const {integration} = this.props;
-    const {members} = this.state;
+  const mappings = () => {
     const externalUserMappings = members.reduce<ExternalActorMapping[]>((acc, member) => {
       const {externalUsers, user} = member;
 
@@ -84,77 +127,43 @@ class IntegrationExternalUserMappings extends DeprecatedAsyncComponent<Props, St
       return acc;
     }, []);
     return externalUserMappings.sort((a, b) => parseInt(a.id, 10) - parseInt(b.id, 10));
-  }
+  };
 
-  get dataEndpoint() {
-    const {organization} = this.props;
-    return `/organizations/${organization.slug}/members/`;
-  }
+  const defaultUserOptions = initialResults
+    .filter(member => member.user)
+    .map(({user, email, name}) => {
+      const label = email === name ? email : `${name} - ${email}`;
+      return {value: {id: user?.id!, name: label}, label};
+    });
 
-  get baseFormEndpoint() {
-    const {organization} = this.props;
-    return `/organizations/${organization.slug}/external-users/`;
-  }
-
-  get defaultUserOptions() {
-    const {initialResults} = this.state;
-    return this.sentryNamesMapper(initialResults).map(sentryNameToOption);
-  }
-
-  sentryNamesMapper(members: Member[]) {
-    return members
-      .filter(member => member.user)
-      .map(({user, email, name}) => {
-        const label = email !== name ? `${name} - ${email}` : `${email}`;
-        return {id: user?.id!, name: label};
-      });
-  }
-
-  openModal = (mapping?: ExternalActorMappingOrSuggestion) => {
-    const {integration} = this.props;
-    openModal(({Body, Header, closeModal}) => (
-      <Fragment>
-        <Header closeButton>{t('Configure External User Mapping')}</Header>
-        <Body>
-          <IntegrationExternalMappingForm
-            type="user"
-            integration={integration}
-            dataEndpoint={this.dataEndpoint}
-            getBaseFormEndpoint={() => this.baseFormEndpoint}
-            defaultOptions={this.defaultUserOptions}
-            mapping={mapping}
-            sentryNamesMapper={this.sentryNamesMapper}
-            onCancel={closeModal}
-            onSubmitSuccess={() => {
-              this.handleSubmitSuccess();
-              closeModal();
-            }}
-          />
-        </Body>
-      </Fragment>
+  const openMembersModal = () => {
+    openModal(modalProps => (
+      <IntegrationExternalMappingForm
+        {...modalProps}
+        type="user"
+        integration={integration}
+        getBaseFormEndpoint={getBaseFormEndpoint}
+        defaultOptions={defaultUserOptions}
+        onSubmitSuccess={handleSubmitSuccess}
+      />
     ));
   };
 
-  renderBody() {
-    const {integration} = this.props;
-    const {membersPageLinks} = this.state;
-    return (
-      <Fragment>
-        <IntegrationExternalMappings
-          type="user"
-          integration={integration}
-          mappings={this.mappings}
-          dataEndpoint={this.dataEndpoint}
-          getBaseFormEndpoint={() => this.baseFormEndpoint}
-          defaultOptions={this.defaultUserOptions}
-          sentryNamesMapper={this.sentryNamesMapper}
-          onCreate={this.openModal}
-          onDelete={this.handleDelete}
-          pageLinks={membersPageLinks}
-        />
-      </Fragment>
-    );
-  }
+  return (
+    <Fragment>
+      <IntegrationExternalMappings
+        type="user"
+        integration={integration}
+        mappings={mappings()}
+        getBaseFormEndpoint={getBaseFormEndpoint}
+        defaultOptions={defaultUserOptions}
+        onCreate={openMembersModal}
+        onDelete={deleteMutation.mutate}
+        onSubmitSuccess={async () => {
+          await fetchData();
+        }}
+        pageLinks={membersPageLinks}
+      />
+    </Fragment>
+  );
 }
-
-export default withSentryRouter(withOrganization(IntegrationExternalUserMappings));

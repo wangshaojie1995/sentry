@@ -1,53 +1,43 @@
-import {
-  generateReleaseWidgetFieldOptions,
-  SESSIONS_FIELDS,
-} from 'sentry/views/dashboards/widgetBuilder/releaseWidget/fields';
+import {generateReleaseWidgetFieldOptions, SESSIONS_FIELDS} from './fields';
 
-describe('generateReleaseWidgetFieldOptions', function () {
+describe('generateReleaseWidgetFieldOptions', () => {
   const fields = Object.values(SESSIONS_FIELDS);
   const tagKeys = ['release', 'environment'];
 
-  it('generates correct field options', function () {
+  it('generates correct field options', () => {
     expect(generateReleaseWidgetFieldOptions(fields, tagKeys)).toEqual({
       'field:session': {
         label: 'session',
-        value: {
-          kind: 'metric',
-          meta: {
-            dataType: 'integer',
-            name: 'session',
-          },
-        },
+        value: {kind: 'metric', meta: {dataType: 'integer', name: 'session'}},
       },
       'field:session.duration': {
         label: 'session.duration',
-        value: {
-          kind: 'metric',
-          meta: {
-            dataType: 'duration',
-            name: 'session.duration',
-          },
-        },
+        value: {kind: 'metric', meta: {dataType: 'duration', name: 'session.duration'}},
       },
       'field:user': {
         label: 'user',
+        value: {kind: 'metric', meta: {dataType: 'string', name: 'user'}},
+      },
+      'function:abnormal_rate': {
+        label: 'abnormal_rate(…)',
         value: {
-          kind: 'metric',
+          kind: 'function',
           meta: {
-            dataType: 'string',
-            name: 'user',
+            name: 'abnormal_rate',
+            parameters: [
+              {
+                columnTypes: ['integer', 'string'],
+                defaultValue: 'session',
+                kind: 'column',
+                required: true,
+              },
+            ],
           },
         },
       },
       'function:anr_rate': {
         label: 'anr_rate(…)',
-        value: {
-          kind: 'function',
-          meta: {
-            name: 'anr_rate',
-            parameters: [],
-          },
-        },
+        value: {kind: 'function', meta: {name: 'anr_rate', parameters: []}},
       },
       'function:count_abnormal': {
         label: 'count_abnormal(…)',
@@ -117,6 +107,23 @@ describe('generateReleaseWidgetFieldOptions', function () {
           },
         },
       },
+      'function:count_unhandled': {
+        label: 'count_unhandled(…)',
+        value: {
+          kind: 'function',
+          meta: {
+            name: 'count_unhandled',
+            parameters: [
+              {
+                columnTypes: ['integer', 'string'],
+                defaultValue: 'session',
+                kind: 'column',
+                required: true,
+              },
+            ],
+          },
+        },
+      },
       'function:count_unique': {
         label: 'count_unique(…)',
         value: {
@@ -168,15 +175,26 @@ describe('generateReleaseWidgetFieldOptions', function () {
           },
         },
       },
-      'function:foreground_anr_rate': {
-        label: 'foreground_anr_rate(…)',
+      'function:errored_rate': {
+        label: 'errored_rate(…)',
         value: {
           kind: 'function',
           meta: {
-            name: 'foreground_anr_rate',
-            parameters: [],
+            name: 'errored_rate',
+            parameters: [
+              {
+                columnTypes: ['integer', 'string'],
+                defaultValue: 'session',
+                kind: 'column',
+                required: true,
+              },
+            ],
           },
         },
+      },
+      'function:foreground_anr_rate': {
+        label: 'foreground_anr_rate(…)',
+        value: {kind: 'function', meta: {name: 'foreground_anr_rate', parameters: []}},
       },
       'function:sum': {
         label: 'sum(…)',
@@ -195,25 +213,47 @@ describe('generateReleaseWidgetFieldOptions', function () {
           },
         },
       },
-      'field:environment': {
-        label: 'environment',
+      'function:unhandled_rate': {
+        label: 'unhandled_rate(…)',
         value: {
-          kind: 'field',
+          kind: 'function',
           meta: {
-            dataType: 'string',
-            name: 'environment',
+            name: 'unhandled_rate',
+            parameters: [
+              {
+                columnTypes: ['integer', 'string'],
+                defaultValue: 'session',
+                kind: 'column',
+                required: true,
+              },
+            ],
           },
         },
       },
-      'field:release': {
-        label: 'release',
+      'function:unhealthy_rate': {
+        label: 'unhealthy_rate(…)',
         value: {
-          kind: 'field',
+          kind: 'function',
           meta: {
-            dataType: 'string',
-            name: 'release',
+            name: 'unhealthy_rate',
+            parameters: [
+              {
+                columnTypes: ['integer'],
+                defaultValue: 'session',
+                kind: 'column',
+                required: true,
+              },
+            ],
           },
         },
+      },
+      'field:environment': {
+        label: 'environment',
+        value: {kind: 'field', meta: {dataType: 'string', name: 'environment'}},
+      },
+      'field:release': {
+        label: 'release',
+        value: {kind: 'field', meta: {dataType: 'string', name: 'release'}},
       },
     });
   });

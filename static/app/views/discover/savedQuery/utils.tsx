@@ -1,5 +1,8 @@
 import type {Location} from 'history';
 
+import {Link} from '@sentry/scraps/link';
+import {toast} from '@sentry/scraps/toast';
+
 import {
   deleteHomepageQuery,
   updateHomepageQuery,
@@ -9,22 +12,21 @@ import {
   deleteSavedQuery,
   updateSavedQuery,
 } from 'sentry/actionCreators/discoverSavedQueries';
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
 import type {Client} from 'sentry/api';
-import {t} from 'sentry/locale';
+import {t, tct} from 'sentry/locale';
 import type {NewQuery, Organization, SavedQuery} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import type {SaveQueryEventParameters} from 'sentry/utils/analytics/discoverAnalyticsEvents';
-import type EventView from 'sentry/utils/discover/eventView';
-import {
-  DiscoverDatasets,
-  DisplayModes,
-  SavedQueryDatasets,
-} from 'sentry/utils/discover/types';
+import type {EventView} from 'sentry/utils/discover/eventView';
+import {DisplayModes, SavedQueryDatasets} from 'sentry/utils/discover/types';
 import {decodeScalar} from 'sentry/utils/queryString';
+import type {RequestError} from 'sentry/utils/requestError/requestError';
 import {DisplayType} from 'sentry/views/dashboards/types';
 import {hasDatasetSelector} from 'sentry/views/dashboards/utils';
-import {DATASET_PARAM} from 'sentry/views/discover/savedQuery/datasetSelectorTabs';
+
+import {getDatasetFromLocationOrSavedQueryDataset} from './datasets';
+
+const DATASET_PARAM = 'queryDataset';
 
 export function handleCreateQuery(
   api: Client,
@@ -33,7 +35,7 @@ export function handleCreateQuery(
   yAxis: string[],
   // True if this is a brand new query being saved
   // False if this is a modification from a saved query
-  isNewQuery: boolean = true
+  isNewQuery = true
 ): Promise<SavedQuery> {
   const payload = eventView.toNewQuery();
   payload.yAxis = yAxis;
@@ -46,7 +48,7 @@ export function handleCreateQuery(
 
   promise
     .then((savedQuery: SavedQuery) => {
-      addSuccessMessage(t('Query saved'));
+      toast.success(t('Query saved'));
       trackAnalytics(getAnalyticsCreateEventKeyName(isNewQuery, 'success'), {
         organization,
         ...extractAnalyticsQueryFields(payload),
@@ -55,7 +57,7 @@ export function handleCreateQuery(
       return savedQuery;
     })
     .catch((err: Error) => {
-      addErrorMessage(t('Query not saved'));
+      toast.error(t('Query not saved'));
       trackAnalytics(getAnalyticsCreateEventKeyName(isNewQuery, 'failed'), {
         organization,
         ...extractAnalyticsQueryFields(payload),
@@ -77,8 +79,8 @@ export function handleUpdateQuery(
   payload.yAxis = yAxis;
 
   if (!eventView.name) {
-    addErrorMessage(t('Please name your query'));
-    return Promise.reject();
+    toast.error(t('Please name your query'));
+    return Promise.reject(new Error('Query name is required'));
   }
 
   trackAnalytics('discover_v2.update_query_request', {
@@ -90,7 +92,7 @@ export function handleUpdateQuery(
 
   promise
     .then((savedQuery: SavedQuery) => {
-      addSuccessMessage(t('Query updated'));
+      toast.success(t('Query updated'));
 
       trackAnalytics('discover_v2.update_query_success', {
         organization,
@@ -103,7 +105,7 @@ export function handleUpdateQuery(
       return savedQuery;
     })
     .catch((err: Error) => {
-      addErrorMessage(t('Query not updated'));
+      toast.error(t('Query not updated'));
 
       trackAnalytics('discover_v2.update_query_failed', {
         organization,
@@ -134,7 +136,7 @@ export function handleUpdateQueryName(
 
   promise
     .then(_saved => {
-      addSuccessMessage(t('Query name saved'));
+      toast.success(t('Query name saved'));
 
       trackAnalytics('discover_v2.update_query_name_successs', {
         organization,
@@ -142,7 +144,7 @@ export function handleUpdateQueryName(
       });
     })
     .catch((err: Error) => {
-      addErrorMessage(t('Query name not saved'));
+      toast.error(t('Query name not saved'));
 
       trackAnalytics('discover_v2.update_query_failed', {
         organization,
@@ -168,14 +170,14 @@ export function handleDeleteQuery(
 
   promise
     .then(() => {
-      addSuccessMessage(t('Query deleted'));
+      toast.success(t('Query deleted'));
       trackAnalytics('discover_v2.delete_query_success', {
         organization,
         ...extractAnalyticsQueryFields(eventView.toNewQuery()),
       });
     })
     .catch((err: Error) => {
-      addErrorMessage(t('Query not deleted'));
+      toast.error(t('Query not deleted'));
       trackAnalytics('discover_v2.delete_query_failed', {
         organization,
         ...extractAnalyticsQueryFields(eventView.toNewQuery()),
@@ -195,11 +197,19 @@ export function handleUpdateHomepageQuery(
 
   return promise
     .then(savedQuery => {
-      addSuccessMessage(t('Saved as Discover default'));
+      toast.success(t('Saved as Errors default'));
       return savedQuery;
     })
-    .catch(() => {
-      addErrorMessage(t('Unable to set query as Discover default'));
+    .catch((e: RequestError) => {
+      let errorMessage = t('Unable to set query as Errors default');
+
+      if ('responseJSON' in e) {
+        const response = e.responseJSON;
+        if (response?.non_field_errors && Array.isArray(response.non_field_errors)) {
+          errorMessage = response.non_field_errors[0];
+        }
+      }
+      toast.error(errorMessage);
     });
 }
 
@@ -208,14 +218,14 @@ export function handleResetHomepageQuery(api: Client, organization: Organization
 
   return promise
     .then(() => {
-      addSuccessMessage(t('Successfully removed Discover default'));
+      toast.success(t('Successfully removed Errors default'));
     })
     .catch(() => {
-      addErrorMessage(t('Unable to remove Discover default'));
+      toast.error(t('Unable to remove Errors default'));
     });
 }
 
-export function getAnalyticsCreateEventKeyName(
+function getAnalyticsCreateEventKeyName(
   // True if this is a brand new query being saved
   // False if this is a modification from a saved query
   isNewQuery: boolean,
@@ -232,16 +242,12 @@ export function getAnalyticsCreateEventKeyName(
  * Takes in a DiscoverV2 NewQuery object and returns a Partial containing
  * the desired fields to populate into reload analytics
  */
-export function extractAnalyticsQueryFields(payload: NewQuery): Partial<NewQuery> {
+function extractAnalyticsQueryFields(payload: NewQuery): Partial<NewQuery> {
   const {projects, fields, query} = payload;
-  return {
-    projects,
-    fields,
-    query,
-  };
+  return {projects, fields, query};
 }
 
-export function displayModeToDisplayType(displayMode: DisplayModes): DisplayType {
+export function displayModeToDisplayType(displayMode: DisplayModes | undefined) {
   switch (displayMode) {
     case DisplayModes.DAILYTOP5:
     case DisplayModes.DAILY:
@@ -282,9 +288,9 @@ export function getSavedQueryDataset(
   return SavedQueryDatasets.DISCOVER;
 }
 
-export function getSavedQueryWithDataset(
-  savedQuery?: SavedQuery | NewQuery
-): SavedQuery | NewQuery | undefined {
+export function getSavedQueryWithDataset<T extends SavedQuery | NewQuery>(
+  savedQuery?: T
+): T | undefined {
   if (!savedQuery) {
     return undefined;
   }
@@ -297,44 +303,9 @@ export function getSavedQueryWithDataset(
   };
 }
 
-export function getDatasetFromLocationOrSavedQueryDataset(
-  location: Location | undefined,
-  queryDataset: SavedQueryDatasets | undefined
-): DiscoverDatasets | undefined {
-  const dataset = decodeScalar(location?.query?.dataset);
-  if (dataset) {
-    return dataset as DiscoverDatasets;
-  }
-  const savedQueryDataset = decodeScalar(location?.query?.queryDataset) ?? queryDataset;
-  switch (savedQueryDataset) {
-    case SavedQueryDatasets.ERRORS:
-      return DiscoverDatasets.ERRORS;
-    case SavedQueryDatasets.TRANSACTIONS:
-      return DiscoverDatasets.TRANSACTIONS;
-    case SavedQueryDatasets.DISCOVER:
-      return DiscoverDatasets.DISCOVER;
-    default:
-      return undefined;
-  }
-}
-
-export function getSavedQueryDatasetFromLocationOrDataset(
-  location: Location | undefined,
-  dataset: DiscoverDatasets | undefined
-): SavedQueryDatasets | undefined {
-  const savedQueryDataset = decodeScalar(location?.query?.queryDataset);
-  if (savedQueryDataset) {
-    return savedQueryDataset as SavedQueryDatasets;
-  }
-  const discoverDataset = decodeScalar(location?.query?.dataset) ?? dataset;
-  switch (discoverDataset) {
-    case DiscoverDatasets.ERRORS:
-      return SavedQueryDatasets.ERRORS;
-    case DiscoverDatasets.TRANSACTIONS:
-      return SavedQueryDatasets.TRANSACTIONS;
-    case DiscoverDatasets.DISCOVER:
-      return SavedQueryDatasets.DISCOVER;
-    default:
-      return undefined;
-  }
+export function getTransactionDeprecationMessage(tracesUrl: string) {
+  return tct(
+    'Discover\u2192Transactions is going to be merged into Explore\u2192Traces soon. Please save any transaction related queries from [traces:Explore\u2192Traces]',
+    {traces: <Link to={tracesUrl} />}
+  );
 }

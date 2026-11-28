@@ -23,15 +23,21 @@ class ActivationResult:
     type: str
 
 
+class ActivationRateLimited(Exception):
+    pass
+
+
 class ActivationMessageResult(ActivationResult):
     def __init__(
         self,
         message: str | _StrPromise,
         type: Literal["error", "warning", "info"] = "info",
+        expires_in: int | None = None,
     ) -> None:
         assert type in ("error", "warning", "info")
         self.type = type
         self.message = message
+        self.expires_in = expires_in
 
     def __str__(self) -> str:
         return str(self.message)
@@ -59,24 +65,26 @@ class NewEnrollmentDisallowed(Exception):
 
 
 class AuthenticatorInterface:
-    type = -1
+    type: int = -1
     interface_id: str
     name: str | _StrPromise
     description: str | _StrPromise
     rotation_warning: str | _StrPromise | None = None
-    is_backup_interface = False
-    enroll_button = _("Enroll")
-    configure_button = _("Info")
-    remove_button: str | _StrPromise | None = _("Remove")
-    is_available = True
-    allow_multi_enrollment = False
-    allow_rotation_in_place = False
+    is_backup_interface: bool = False
+    enroll_button: str | _StrPromise = _("Enroll")
+    configure_button: str | _StrPromise = _("Info")
+    remove_button: str | _StrPromise | None = _("Remove 2FA method")
+    is_available: bool = True
+    allow_multi_enrollment: bool = False
+    allow_rotation_in_place: bool = False
     authenticator: Authenticator | None
     status: EnrollmentStatus
     _unbound_config: dict[Any, Any]
 
     def __init__(
-        self, authenticator=None, status: EnrollmentStatus = EnrollmentStatus.EXISTING
+        self,
+        authenticator: Authenticator | None = None,
+        status: EnrollmentStatus = EnrollmentStatus.EXISTING,
     ) -> None:
         self.authenticator = authenticator
         self.status = status
@@ -113,7 +121,7 @@ class AuthenticatorInterface:
         return type(self).activate is not AuthenticatorInterface.activate
 
     @property
-    def can_validate_otp(self):
+    def can_validate_otp(self) -> bool:
         """If the interface is able to validate OTP codes then this returns
         `True`.
         """
@@ -127,7 +135,8 @@ class AuthenticatorInterface:
         a new config is used on first access.
         """
         if self.authenticator is not None:
-            return self.authenticator.config
+            config = self.authenticator.config
+            return config
         rv = getattr(self, "_unbound_config", None)
         if rv is None:
             # Prevent bad recursion if stuff wants to access the default
@@ -188,7 +197,9 @@ class AuthenticatorInterface:
         """
         return False
 
-    def validate_response(self, request: Request, challenge, response):
+    def validate_response(
+        self, request: Request, challenge: bytes | None, response: dict[str, Any]
+    ) -> bool:
         """If the activation generates a challenge that needs to be
         responded to this validates the response for that challenge.  This
         is only ever called for challenges emitted by the activation of this
@@ -207,7 +218,8 @@ class OtpMixin(AuthenticatorInterface):
 
     @property
     def secret(self) -> str:
-        return self.config["secret"]
+        secret = self.config["secret"]
+        return secret
 
     @secret.setter
     def secret(self, secret: str) -> None:

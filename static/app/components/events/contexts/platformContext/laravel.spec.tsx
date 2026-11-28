@@ -2,11 +2,9 @@ import {EventFixture} from 'sentry-fixture/event';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ContextCard from 'sentry/components/events/contexts/contextCard';
-import {
-  getLaravelContextData,
-  type LaravelContext,
-} from 'sentry/components/events/contexts/platformContext/laravel';
+import {ContextCard} from 'sentry/components/events/contexts/contextCard';
+
+import {getLaravelContextData, type LaravelContext} from './laravel';
 
 const MOCK_LARAVEL_CONTEXT: LaravelContext = {
   type: 'default',
@@ -15,43 +13,24 @@ const MOCK_LARAVEL_CONTEXT: LaravelContext = {
   unknown_key: 123,
 };
 
-const MOCK_REDACTION = {
-  extra_data: {
-    '': {
-      rem: [['organization:0', 's', 0, 0]],
-      len: 5,
-    },
-  },
-};
+const MOCK_REDACTION = {extra_data: {'': {rem: [['organization:0', 's', 0, 0]], len: 5}}};
 
-describe('LaravelContext', function () {
-  it('returns values and according to the parameters', function () {
+describe('LaravelContext', () => {
+  it('returns values and according to the parameters', () => {
     expect(getLaravelContextData({data: MOCK_LARAVEL_CONTEXT})).toEqual([
-      {
-        key: 'extra_data',
-        subject: 'extra_data',
-        value: 'something',
-        meta: undefined,
-      },
-      {
-        key: 'unknown_key',
-        subject: 'unknown_key',
-        value: 123,
-        meta: undefined,
-      },
+      {key: 'extra_data', subject: 'extra_data', value: 'something', meta: undefined},
+      {key: 'unknown_key', subject: 'unknown_key', value: 123, meta: undefined},
     ]);
   });
 
-  it('renders with meta annotations correctly', function () {
-    const event = EventFixture({
-      _meta: {contexts: {laravel: MOCK_REDACTION}},
-    });
+  it('renders with meta annotations correctly', () => {
+    const event = EventFixture({_meta: {contexts: {laravel: MOCK_REDACTION}}});
 
     render(
       <ContextCard
         event={event}
-        type={'default'}
-        alias={'laravel'}
+        type="default"
+        alias="laravel"
         value={{...MOCK_LARAVEL_CONTEXT, extra_data: ''}}
       />
     );

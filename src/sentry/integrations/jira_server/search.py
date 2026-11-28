@@ -10,6 +10,7 @@ from sentry.api.base import control_silo_endpoint
 from sentry.integrations.api.bases.integration import IntegrationEndpoint
 from sentry.integrations.jira_server.integration import JiraServerIntegration
 from sentry.integrations.models.integration import Integration
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.organizations.services.organization import RpcOrganization
 from sentry.shared_integrations.exceptions import ApiError, ApiUnauthorized, IntegrationError
 
@@ -18,13 +19,13 @@ from .utils import build_user_choice
 
 @control_silo_endpoint
 class JiraServerSearchEndpoint(IntegrationEndpoint):
-    owner = ApiOwner.INTEGRATIONS
+    owner = ApiOwner.PROJECT_MANAGEMENT_INTEGRATIONS
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
     }
-    provider = "jira_server"
+    provider = IntegrationProviderSlug.JIRA_SERVER.value
 
-    def _get_integration(self, organization, integration_id) -> Integration:
+    def _get_integration(self, organization: RpcOrganization, integration_id: int) -> Integration:
         return Integration.objects.get(
             organizationintegration__organization_id=organization.id,
             id=integration_id,
@@ -80,7 +81,7 @@ class JiraServerSearchEndpoint(IntegrationEndpoint):
             return Response(users)
 
         try:
-            response = jira_client.get_field_autocomplete(name=field, value=query)
+            autocomplete = jira_client.get_field_autocomplete(name=field, value=query)
         except (ApiUnauthorized, ApiError):
             return Response(
                 {"detail": f"Unable to fetch autocomplete for {field} from Jira"},
@@ -92,6 +93,6 @@ class JiraServerSearchEndpoint(IntegrationEndpoint):
                 # Jira's response will highlight the matching substring in the name using HTML formatting.
                 "label": BeautifulSoup(result["displayName"], "html.parser").get_text(),
             }
-            for result in response["results"]
+            for result in autocomplete["results"]
         ]
         return Response(choices)

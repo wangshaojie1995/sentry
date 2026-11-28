@@ -2,32 +2,35 @@ import type {Location} from 'history';
 import {EventFixture} from 'sentry-fixture/event';
 import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
+import {ProjectFixture} from 'sentry-fixture/project';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 
+import {COL_WIDTH_UNDEFINED} from '@sentry/scraps/table';
+
 import {openAddToDashboardModal} from 'sentry/actionCreators/modal';
-import {COL_WIDTH_UNDEFINED} from 'sentry/components/gridEditable';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
 import type {Organization} from 'sentry/types/organization';
+import {decodeColumnOrder} from 'sentry/utils/discover/decodeColumnOrder';
 import type {EventViewOptions} from 'sentry/utils/discover/eventView';
-import EventView from 'sentry/utils/discover/eventView';
+import {EventView} from 'sentry/utils/discover/eventView';
 import {DisplayModes} from 'sentry/utils/discover/types';
 import {
   DashboardWidgetSource,
   DisplayType,
   WidgetType,
 } from 'sentry/views/dashboards/types';
+
+import {DEFAULT_EVENT_VIEW} from './results/data';
 import {
+  canCreateAlerts,
   constructAddQueryToDashboardLink,
-  decodeColumnOrder,
   downloadAsCsv,
   eventViewToWidgetQuery,
   generateFieldOptions,
+  getCreateAlertFromViewUrl,
   getExpandedResults,
   handleAddQueryToDashboard,
-  pushEventViewToLocation,
-} from 'sentry/views/discover/utils';
+} from './utils';
 
 jest.mock('sentry/actionCreators/modal');
 
@@ -48,15 +51,15 @@ const baseView: EventViewOptions = {
   topEvents: undefined,
 };
 
-describe('decodeColumnOrder', function () {
-  it('can decode 0 elements', function () {
+describe('decodeColumnOrder', () => {
+  it('can decode 0 elements', () => {
     const results = decodeColumnOrder([]);
 
     expect(Array.isArray(results)).toBeTruthy();
     expect(results).toHaveLength(0);
   });
 
-  it('can decode fields', function () {
+  it('can decode fields', () => {
     const results = decodeColumnOrder([{field: 'title', width: 123}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -64,17 +67,14 @@ describe('decodeColumnOrder', function () {
     expect(results[0]).toEqual({
       key: 'title',
       name: 'title',
-      column: {
-        kind: 'field',
-        field: 'title',
-      },
+      column: {kind: 'field', field: 'title'},
       width: 123,
       isSortable: false,
       type: 'string',
     });
   });
 
-  it('can decode measurement fields', function () {
+  it('can decode measurement fields', () => {
     const results = decodeColumnOrder([{field: 'measurements.foo', width: 123}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -82,17 +82,14 @@ describe('decodeColumnOrder', function () {
     expect(results[0]).toEqual({
       key: 'measurements.foo',
       name: 'measurements.foo',
-      column: {
-        kind: 'field',
-        field: 'measurements.foo',
-      },
+      column: {kind: 'field', field: 'measurements.foo'},
       width: 123,
       isSortable: false,
       type: 'number',
     });
   });
 
-  it('can decode span op breakdown fields', function () {
+  it('can decode span op breakdown fields', () => {
     const results = decodeColumnOrder([{field: 'spans.foo', width: 123}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -100,27 +97,21 @@ describe('decodeColumnOrder', function () {
     expect(results[0]).toEqual({
       key: 'spans.foo',
       name: 'spans.foo',
-      column: {
-        kind: 'field',
-        field: 'spans.foo',
-      },
+      column: {kind: 'field', field: 'spans.foo'},
       width: 123,
       isSortable: false,
       type: 'duration',
     });
   });
 
-  it('can decode aggregate functions with no arguments', function () {
+  it('can decode aggregate functions with no arguments', () => {
     let results = decodeColumnOrder([{field: 'count()', width: 123}]);
 
     expect(Array.isArray(results)).toBeTruthy();
     expect(results[0]).toEqual({
       key: 'count()',
       name: 'count()',
-      column: {
-        kind: 'function',
-        function: ['count', '', undefined, undefined],
-      },
+      column: {kind: 'function', function: ['count', '', undefined, undefined]},
       width: 123,
       isSortable: true,
       type: 'number',
@@ -133,7 +124,7 @@ describe('decodeColumnOrder', function () {
     expect(results[0]!.type).toBe('duration');
   });
 
-  it('can decode elements with aggregate functions with arguments', function () {
+  it('can decode elements with aggregate functions with arguments', () => {
     const results = decodeColumnOrder([{field: 'avg(transaction.duration)'}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -151,7 +142,7 @@ describe('decodeColumnOrder', function () {
     });
   });
 
-  it('can decode elements with aggregate functions with multiple arguments', function () {
+  it('can decode elements with aggregate functions with multiple arguments', () => {
     const results = decodeColumnOrder([
       {field: 'percentile(transaction.duration, 0.65)'},
     ]);
@@ -171,7 +162,7 @@ describe('decodeColumnOrder', function () {
     });
   });
 
-  it('can decode elements with aggregate functions using measurements', function () {
+  it('can decode elements with aggregate functions using measurements', () => {
     const results = decodeColumnOrder([{field: 'avg(measurements.foo)'}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -189,7 +180,7 @@ describe('decodeColumnOrder', function () {
     });
   });
 
-  it('can decode elements with aggregate functions with multiple arguments using measurements', function () {
+  it('can decode elements with aggregate functions with multiple arguments using measurements', () => {
     const results = decodeColumnOrder([{field: 'percentile(measurements.lcp, 0.65)'}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -207,7 +198,7 @@ describe('decodeColumnOrder', function () {
     });
   });
 
-  it('can decode elements with aggregate functions using span op breakdowns', function () {
+  it('can decode elements with aggregate functions using span op breakdowns', () => {
     const results = decodeColumnOrder([{field: 'avg(spans.foo)'}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -215,17 +206,14 @@ describe('decodeColumnOrder', function () {
     expect(results[0]).toEqual({
       key: 'avg(spans.foo)',
       name: 'avg(spans.foo)',
-      column: {
-        kind: 'function',
-        function: ['avg', 'spans.foo', undefined, undefined],
-      },
+      column: {kind: 'function', function: ['avg', 'spans.foo', undefined, undefined]},
       width: COL_WIDTH_UNDEFINED,
       isSortable: true,
       type: 'duration',
     });
   });
 
-  it('can decode elements with aggregate functions with multiple arguments using span op breakdowns', function () {
+  it('can decode elements with aggregate functions with multiple arguments using span op breakdowns', () => {
     const results = decodeColumnOrder([{field: 'percentile(spans.lcp, 0.65)'}]);
 
     expect(Array.isArray(results)).toBeTruthy();
@@ -244,93 +232,7 @@ describe('decodeColumnOrder', function () {
   });
 });
 
-describe('pushEventViewToLocation', function () {
-  const state: EventViewOptions = {
-    ...baseView,
-    id: '1234',
-    name: 'best query',
-    fields: [{field: 'count()', width: 420}, {field: 'project.id'}],
-    sorts: [{field: 'count', kind: 'desc'}],
-    query: 'event.type:error',
-    project: [42],
-    start: '2019-10-01T00:00:00',
-    end: '2019-10-02T00:00:00',
-    statsPeriod: '14d',
-    environment: ['staging'],
-  };
-
-  const location = LocationFixture({
-    query: {
-      bestCountry: 'canada',
-    },
-  });
-
-  it('correct query string object pushed to history', function () {
-    const navigate = jest.fn();
-    const eventView = new EventView({...baseView, ...state});
-
-    pushEventViewToLocation({
-      navigate,
-      location,
-      nextEventView: eventView,
-    });
-
-    expect(navigate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        query: expect.objectContaining({
-          id: '1234',
-          name: 'best query',
-          field: ['count()', 'project.id'],
-          widths: '420',
-          sort: '-count',
-          query: 'event.type:error',
-          project: '42',
-          start: '2019-10-01T00:00:00',
-          end: '2019-10-02T00:00:00',
-          statsPeriod: '14d',
-          environment: 'staging',
-          yAxis: 'count()',
-        }),
-      })
-    );
-  });
-
-  it('extra query params', function () {
-    const navigate = jest.fn();
-    const eventView = new EventView({...baseView, ...state});
-
-    pushEventViewToLocation({
-      navigate,
-      location,
-      nextEventView: eventView,
-      extraQuery: {
-        cursor: 'some cursor',
-      },
-    });
-
-    expect(navigate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        query: expect.objectContaining({
-          id: '1234',
-          name: 'best query',
-          field: ['count()', 'project.id'],
-          widths: '420',
-          sort: '-count',
-          query: 'event.type:error',
-          project: '42',
-          start: '2019-10-01T00:00:00',
-          end: '2019-10-02T00:00:00',
-          statsPeriod: '14d',
-          environment: 'staging',
-          cursor: 'some cursor',
-          yAxis: 'count()',
-        }),
-      })
-    );
-  });
-});
-
-describe('getExpandedResults()', function () {
+describe('getExpandedResults()', () => {
   const state: EventViewOptions = {
     ...baseView,
     id: '1234',
@@ -545,12 +447,7 @@ describe('getExpandedResults()', function () {
       ],
     });
     const result = getExpandedResults(view, {});
-    expect(result.fields).toEqual([
-      {
-        field: 'id',
-        width: -1,
-      },
-    ]);
+    expect(result.fields).toEqual([{field: 'id', width: -1}]);
   });
 
   it('keeps equations without aggregates', () => {
@@ -561,10 +458,7 @@ describe('getExpandedResults()', function () {
     });
     const result = getExpandedResults(view, {});
     expect(result.fields).toEqual([
-      {
-        field: 'equation|transaction.duration / 2',
-        width: -1,
-      },
+      {field: 'equation|transaction.duration / 2', width: -1},
     ]);
   });
 
@@ -625,7 +519,7 @@ describe('getExpandedResults()', function () {
     expect(result.environment).toEqual(['staging']);
   });
 
-  it('applies the normalized user tag', function () {
+  it('applies the normalized user tag', () => {
     const view = new EventView({
       ...baseView,
       ...state,
@@ -634,32 +528,20 @@ describe('getExpandedResults()', function () {
     let event = EventFixture({
       title: 'something bad',
       // user context should be ignored.
-      user: {
-        id: 1234,
-        username: 'uhoh',
-      },
+      user: {id: 1234, username: 'uhoh'},
       tags: [{key: 'user', value: 'id:1234'}],
     });
     let result = getExpandedResults(view, {}, event);
     expect(result.query).toBe('event.type:error user:id:1234 title:"something bad"');
 
-    event = EventFixture({
-      title: 'something bad',
-      tags: [{key: 'user', value: '1234'}],
-    });
+    event = EventFixture({title: 'something bad', tags: [{key: 'user', value: '1234'}]});
     result = getExpandedResults(view, {}, event);
     expect(result.query).toBe('event.type:error user:1234 title:"something bad"');
   });
 
-  it('applies the user field in a table row', function () {
-    const view = new EventView({
-      ...state,
-      fields: [{field: 'user'}, {field: 'title'}],
-    });
-    const event = EventFixture({
-      title: 'something bad',
-      user: 'id:1234',
-    });
+  it('applies the user field in a table row', () => {
+    const view = new EventView({...state, fields: [{field: 'user'}, {field: 'title'}]});
+    const event = EventFixture({title: 'something bad', user: 'id:1234'});
     const result = getExpandedResults(view, {}, event);
     expect(result.query).toBe('event.type:error user:id:1234 title:"something bad"');
   });
@@ -670,10 +552,7 @@ describe('getExpandedResults()', function () {
       fields: [{field: 'timestamp'}],
       sorts: [{field: 'timestamp', kind: 'desc'}],
     });
-    const event = EventFixture({
-      type: 'error',
-      timestamp: '2020-02-13T17:05:46+00:00',
-    });
+    const event = EventFixture({type: 'error', timestamp: '2020-02-13T17:05:46+00:00'});
     const result = getExpandedResults(view, {}, event);
     expect(result.query).toBe('event.type:error timestamp:2020-02-13T17:05:46');
   });
@@ -684,9 +563,7 @@ describe('getExpandedResults()', function () {
       ...state,
       query: 'event.type:error title:bogus',
     });
-    const event = EventFixture({
-      title: 'bogus',
-    });
+    const event = EventFixture({title: 'bogus'});
     const result = getExpandedResults(view, {trace: 'abc123'}, event);
     expect(result.query).toBe('event.type:error trace:abc123 title:bogus');
   });
@@ -756,13 +633,13 @@ describe('getExpandedResults()', function () {
   });
 });
 
-describe('downloadAsCsv', function () {
+describe('downloadAsCsv', () => {
   const messageColumn = {key: 'message', name: 'message'};
   const environmentColumn = {key: 'environment', name: 'environment'};
   const countColumn = {key: 'count', name: 'count'};
   const userColumn = {key: 'user', name: 'user'};
   const equationColumn = {key: 'equation| count() + count()', name: 'count() + count()'};
-  it('handles raw data', function () {
+  it('handles raw data', () => {
     const result = {
       data: [
         {message: 'test 1', environment: 'prod'},
@@ -773,23 +650,33 @@ describe('downloadAsCsv', function () {
       downloadAsCsv(result, [messageColumn, environmentColumn], 'filename.csv')
     ).toContain(encodeURIComponent('message,environment\r\ntest 1,prod\r\ntest 2,test'));
   });
-  it('handles aggregations', function () {
-    const result = {
-      data: [{count: 3}],
-    };
+  it('handles aggregations', () => {
+    const result = {data: [{count: 3}]};
     expect(downloadAsCsv(result, [countColumn], 'filename.csv')).toContain(
       encodeURI('count\r\n3')
     );
   });
-  it('quotes unsafe strings', function () {
-    const result = {
-      data: [{message: '=HYPERLINK(http://some-bad-website#)'}],
-    };
+  it('quotes unsafe strings', () => {
+    const result = {data: [{message: '=HYPERLINK(http://some-bad-website#)'}]};
     expect(downloadAsCsv(result, [messageColumn], 'filename.csv')).toContain(
-      encodeURIComponent("message\r\n'=HYPERLINK(http://some-bad-website#)")
+      encodeURIComponent('message\r\n"\'=HYPERLINK(http://some-bad-website#)"')
     );
   });
-  it('handles the user column', function () {
+  it('quotes unsafe strings after leading whitespace and newlines', () => {
+    const result = {
+      data: [{message: '\t=1+1'}, {message: ' @SUM(A1)'}, {message: '-1+1\nfoo'}],
+    };
+    expect(downloadAsCsv(result, [messageColumn], 'filename.csv')).toContain(
+      encodeURIComponent('message\r\n"\'\t=1+1"\r\n"\' @SUM(A1)"\r\n"\'-1+1\nfoo"')
+    );
+  });
+  it('does not quote numbers', () => {
+    const result = {data: [{count: -3}]};
+    expect(downloadAsCsv(result, [countColumn], 'filename.csv')).toContain(
+      encodeURIComponent('count\r\n-3')
+    );
+  });
+  it('handles the user column', () => {
     const result = {
       data: [
         {message: 'test 0', user: 'name:baz'},
@@ -804,17 +691,15 @@ describe('downloadAsCsv', function () {
       )
     );
   });
-  it('handles equations', function () {
-    const result = {
-      data: [{'equation| count() + count()': 3}],
-    };
+  it('handles equations', () => {
+    const result = {data: [{'equation| count() + count()': 3}]};
     expect(downloadAsCsv(result, [equationColumn], 'filename.csv')).toContain(
       encodeURIComponent('count() + count()\r\n3')
     );
   });
 });
 
-describe('eventViewToWidgetQuery', function () {
+describe('eventViewToWidgetQuery', () => {
   const state: EventViewOptions = {
     ...baseView,
     id: '1234',
@@ -829,7 +714,7 @@ describe('eventViewToWidgetQuery', function () {
     environment: ['staging'],
   };
 
-  it('updates orderby to function format for top N query', function () {
+  it('updates orderby to function format for top N query', () => {
     const view = new EventView({...baseView, ...state});
     const widgetQuery = eventViewToWidgetQuery({
       eventView: view,
@@ -839,7 +724,7 @@ describe('eventViewToWidgetQuery', function () {
     expect(widgetQuery.orderby).toBe('-count()');
   });
 
-  it('updates orderby to function format for complex function', function () {
+  it('updates orderby to function format for complex function', () => {
     const view = new EventView({
       ...baseView,
       ...state,
@@ -853,7 +738,7 @@ describe('eventViewToWidgetQuery', function () {
     expect(widgetQuery.orderby).toBe('-count_unique(device.locale)');
   });
 
-  it('updates orderby to field', function () {
+  it('updates orderby to field', () => {
     const view = new EventView({
       ...baseView,
       ...state,
@@ -867,8 +752,8 @@ describe('eventViewToWidgetQuery', function () {
   });
 });
 
-describe('generateFieldOptions', function () {
-  it('generates custom measurement field options', function () {
+describe('generateFieldOptions', () => {
+  it('generates custom measurement field options', () => {
     expect(
       generateFieldOptions({
         organization: initializeOrg().organization,
@@ -889,7 +774,7 @@ describe('generateFieldOptions', function () {
     });
   });
 
-  it('disambiguates tags that are also fields', function () {
+  it('disambiguates tags that are also fields', () => {
     expect(
       generateFieldOptions({
         organization: initializeOrg().organization,
@@ -900,40 +785,26 @@ describe('generateFieldOptions', function () {
     ).toEqual({
       'field:environment': {
         label: 'environment',
-        value: {
-          kind: 'field',
-          meta: {
-            dataType: 'string',
-            name: 'environment',
-          },
-        },
+        value: {kind: 'field', meta: {dataType: 'string', name: 'environment'}},
       },
       'tag:environment': {
         label: 'environment',
-        value: {
-          kind: 'tag',
-          meta: {
-            dataType: 'string',
-            name: 'tags[environment]',
-          },
-        },
+        value: {kind: 'tag', meta: {dataType: 'string', name: 'tags[environment]'}},
       },
     });
   });
 });
 
-describe('constructAddQueryToDashboardLink', function () {
+describe('constructAddQueryToDashboardLink', () => {
   let organization: Organization;
   let location: Location;
-  describe('new widget builder', function () {
+  describe('new widget builder', () => {
     beforeEach(() => {
-      organization = OrganizationFixture({
-        features: ['dashboards-widget-builder-redesign'],
-      });
+      organization = OrganizationFixture({features: []});
       location = LocationFixture();
     });
 
-    it('should construct a link with the correct params - total period', function () {
+    it('should construct a link with the correct params - total period', () => {
       const eventView = new EventView({
         ...baseView,
         display: DisplayModes.DEFAULT,
@@ -961,9 +832,10 @@ describe('constructAddQueryToDashboardLink', function () {
         displayType: DisplayType.AREA,
         yAxis: ['count()', 'count_unique(user)'],
         source: DashboardWidgetSource.DISCOVERV2,
+        axisRange: 'auto',
       });
     });
-    it('should construct a link with the correct params - topN', function () {
+    it('should construct a link with the correct params - topN', () => {
       // This test assigns a grouping through the fields array in the event view
       const eventView = new EventView({
         ...baseView,
@@ -993,9 +865,10 @@ describe('constructAddQueryToDashboardLink', function () {
         yAxis: ['count()'],
         limit: 5,
         source: DashboardWidgetSource.DISCOVERV2,
+        axisRange: 'auto',
       });
     });
-    it('should construct a link with the correct params - daily top N', function () {
+    it('should construct a link with the correct params - daily top N', () => {
       // This test assigns a grouping through the fields array in the event view
       const eventView = new EventView({
         ...baseView,
@@ -1025,24 +898,59 @@ describe('constructAddQueryToDashboardLink', function () {
         yAxis: ['count()'],
         limit: 5,
         source: DashboardWidgetSource.DISCOVERV2,
+        axisRange: 'auto',
+      });
+    });
+    it('should preserve group by columns and display type for logs widgets', () => {
+      const eventView = new EventView({
+        ...baseView,
+        display: DisplayType.AREA,
+        name: 'logs query',
+        fields: [
+          {field: 'sentry.severity_text'},
+          {field: 'sentry.service'},
+          {field: 'count()'},
+        ],
+      });
+      const {query} = constructAddQueryToDashboardLink({
+        eventView,
+        organization,
+        location,
+        source: DashboardWidgetSource.LOGS,
+        yAxis: ['count()'],
+        widgetType: WidgetType.LOGS,
+      });
+      expect(query).toEqual({
+        start: undefined,
+        end: undefined,
+        description: '',
+        query: [''],
+        sort: [''],
+        legendAlias: [''],
+        field: ['sentry.severity_text', 'sentry.service'],
+        title: 'logs query',
+        dataset: WidgetType.LOGS,
+        displayType: DisplayType.AREA,
+        yAxis: ['count()'],
+        limit: undefined,
+        source: DashboardWidgetSource.LOGS,
+        axisRange: 'auto',
       });
     });
   });
 });
 
-describe('handleAddQueryToDashboard', function () {
+describe('handleAddQueryToDashboard', () => {
   let organization: Organization;
   let location: Location;
-  let router: InjectedRouter;
   let mockedOpenAddToDashboardModal: jest.Mock;
   beforeEach(() => {
-    organization = OrganizationFixture({});
+    organization = OrganizationFixture();
     location = LocationFixture();
-    router = RouterFixture();
     mockedOpenAddToDashboardModal = jest.mocked(openAddToDashboardModal);
   });
 
-  it('constructs the correct widget queries for the modal with single yAxis', function () {
+  it('constructs the correct widget queries for the modal with single yAxis', () => {
     const eventView = new EventView({
       ...baseView,
       display: DisplayModes.DEFAULT,
@@ -1052,35 +960,36 @@ describe('handleAddQueryToDashboard', function () {
       eventView,
       organization,
       location,
-      router,
       widgetType: WidgetType.TRANSACTIONS,
       yAxis: ['count()'],
       source: DashboardWidgetSource.DISCOVERV2,
     });
     expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
       expect.objectContaining({
-        widget: {
-          title: 'best query',
-          displayType: DisplayType.AREA,
-          queries: [
-            {
-              name: '',
-              fields: ['count()'],
-              aggregates: ['count()'],
-              columns: [],
-              orderby: '',
-              conditions: '',
-            },
-          ],
-          interval: undefined,
-          limit: undefined,
-          widgetType: WidgetType.TRANSACTIONS,
-        },
+        widgets: [
+          {
+            title: 'best query',
+            displayType: DisplayType.AREA,
+            queries: [
+              {
+                name: '',
+                fields: [],
+                aggregates: ['count()'],
+                columns: [],
+                orderby: '',
+                conditions: '',
+              },
+            ],
+            interval: undefined,
+            limit: undefined,
+            widgetType: WidgetType.TRANSACTIONS,
+          },
+        ],
       })
     );
   });
 
-  it('constructs the correct widget queries for the modal with single yAxis top N', function () {
+  it('constructs the correct widget queries for the modal with single yAxis top N', () => {
     const eventView = new EventView({
       ...baseView,
       display: DisplayModes.TOP5,
@@ -1091,139 +1000,14 @@ describe('handleAddQueryToDashboard', function () {
       eventView,
       organization,
       location,
-      router,
       source: DashboardWidgetSource.DISCOVERV2,
       widgetType: WidgetType.TRANSACTIONS,
       yAxis: ['count()'],
     });
     expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
       expect.objectContaining({
-        widget: {
-          title: 'best query',
-          displayType: DisplayType.AREA,
-          queries: [
-            {
-              name: '',
-              aggregates: ['count()'],
-              columns: ['transaction'],
-              fields: ['transaction', 'count()'],
-              orderby: '',
-              conditions: '',
-            },
-          ],
-          interval: undefined,
-          limit: 5,
-          widgetType: WidgetType.TRANSACTIONS,
-        },
-      })
-    );
-  });
-
-  it('constructs the correct widget queries for the modal with multiple yAxes', function () {
-    const eventView = new EventView({
-      ...baseView,
-      display: DisplayModes.DEFAULT,
-      name: 'best query',
-    });
-    handleAddQueryToDashboard({
-      eventView,
-      organization,
-      location,
-      router,
-      source: DashboardWidgetSource.DISCOVERV2,
-      widgetType: WidgetType.TRANSACTIONS,
-      yAxis: ['count()', 'count_unique(user)'],
-    });
-    expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
-      expect.objectContaining({
-        widget: {
-          title: 'best query',
-          displayType: DisplayType.AREA,
-          queries: [
-            {
-              name: '',
-              aggregates: ['count()', 'count_unique(user)'],
-              columns: [],
-              fields: ['count()', 'count_unique(user)'],
-              orderby: '',
-              conditions: '',
-            },
-          ],
-          interval: undefined,
-          limit: undefined,
-          widgetType: WidgetType.TRANSACTIONS,
-        },
-      })
-    );
-  });
-
-  describe('new widget builder', function () {
-    beforeEach(() => {
-      organization = OrganizationFixture({
-        features: ['dashboards-widget-builder-redesign'],
-      });
-    });
-
-    it('constructs the correct widget queries for the modal with single yAxis', function () {
-      const eventView = new EventView({
-        ...baseView,
-        display: DisplayModes.DEFAULT,
-        name: 'best query',
-      });
-      handleAddQueryToDashboard({
-        eventView,
-        organization,
-        location,
-        router,
-        source: DashboardWidgetSource.DISCOVERV2,
-        widgetType: WidgetType.TRANSACTIONS,
-        yAxis: ['count()'],
-      });
-      expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
-        expect.objectContaining({
-          widget: {
-            title: 'best query',
-            displayType: DisplayType.AREA,
-            queries: [
-              {
-                name: '',
-                aggregates: ['count()'],
-                columns: [],
-                fields: [],
-                orderby: '',
-                conditions: '',
-              },
-            ],
-            interval: undefined,
-            limit: undefined,
-            widgetType: WidgetType.TRANSACTIONS,
-          },
-          widgetAsQueryParams: expect.objectContaining({
-            source: DashboardWidgetSource.DISCOVERV2,
-          }),
-        })
-      );
-    });
-
-    it('constructs the correct widget queries for the modal with single yAxis top N', function () {
-      const eventView = new EventView({
-        ...baseView,
-        display: DisplayModes.TOP5,
-        name: 'best query',
-        fields: [{field: 'transaction'}],
-      });
-      handleAddQueryToDashboard({
-        eventView,
-        organization,
-        location,
-        router,
-        source: DashboardWidgetSource.DISCOVERV2,
-        widgetType: WidgetType.TRANSACTIONS,
-        yAxis: ['count()'],
-      });
-      expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
-        expect.objectContaining({
-          widget: {
+        widgets: [
+          {
             title: 'best query',
             displayType: DisplayType.AREA,
             queries: [
@@ -1240,31 +1024,29 @@ describe('handleAddQueryToDashboard', function () {
             limit: 5,
             widgetType: WidgetType.TRANSACTIONS,
           },
-          widgetAsQueryParams: expect.objectContaining({
-            source: DashboardWidgetSource.DISCOVERV2,
-          }),
-        })
-      );
-    });
+        ],
+      })
+    );
+  });
 
-    it('constructs the correct widget queries for the modal with multiple yAxes', function () {
-      const eventView = new EventView({
-        ...baseView,
-        display: DisplayModes.DEFAULT,
-        name: 'best query',
-      });
-      handleAddQueryToDashboard({
-        eventView,
-        organization,
-        location,
-        router,
-        source: DashboardWidgetSource.DISCOVERV2,
-        widgetType: WidgetType.TRANSACTIONS,
-        yAxis: ['count()', 'count_unique(user)'],
-      });
-      expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
-        expect.objectContaining({
-          widget: {
+  it('constructs the correct widget queries for the modal with multiple yAxes', () => {
+    const eventView = new EventView({
+      ...baseView,
+      display: DisplayModes.DEFAULT,
+      name: 'best query',
+    });
+    handleAddQueryToDashboard({
+      eventView,
+      organization,
+      location,
+      source: DashboardWidgetSource.DISCOVERV2,
+      widgetType: WidgetType.TRANSACTIONS,
+      yAxis: ['count()', 'count_unique(user)'],
+    });
+    expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        widgets: [
+          {
             title: 'best query',
             displayType: DisplayType.AREA,
             queries: [
@@ -1281,11 +1063,169 @@ describe('handleAddQueryToDashboard', function () {
             limit: undefined,
             widgetType: WidgetType.TRANSACTIONS,
           },
-          widgetAsQueryParams: expect.objectContaining({
-            source: DashboardWidgetSource.DISCOVERV2,
-          }),
+        ],
+      })
+    );
+  });
+
+  describe('new widget builder', () => {
+    beforeEach(() => {
+      organization = OrganizationFixture({features: []});
+    });
+
+    it('constructs the correct widget queries for the modal with single yAxis', () => {
+      const eventView = new EventView({
+        ...baseView,
+        display: DisplayModes.DEFAULT,
+        name: 'best query',
+      });
+      handleAddQueryToDashboard({
+        eventView,
+        organization,
+        location,
+        source: DashboardWidgetSource.DISCOVERV2,
+        widgetType: WidgetType.TRANSACTIONS,
+        yAxis: ['count()'],
+      });
+      expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          widgets: [
+            {
+              title: 'best query',
+              displayType: DisplayType.AREA,
+              queries: [
+                {
+                  name: '',
+                  aggregates: ['count()'],
+                  columns: [],
+                  fields: [],
+                  orderby: '',
+                  conditions: '',
+                },
+              ],
+              interval: undefined,
+              limit: undefined,
+              widgetType: WidgetType.TRANSACTIONS,
+            },
+          ],
+          source: DashboardWidgetSource.DISCOVERV2,
         })
       );
     });
+
+    it('constructs the correct widget queries for the modal with single yAxis top N', () => {
+      const eventView = new EventView({
+        ...baseView,
+        display: DisplayModes.TOP5,
+        name: 'best query',
+        fields: [{field: 'transaction'}],
+      });
+      handleAddQueryToDashboard({
+        eventView,
+        organization,
+        location,
+        source: DashboardWidgetSource.DISCOVERV2,
+        widgetType: WidgetType.TRANSACTIONS,
+        yAxis: ['count()'],
+      });
+      expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          widgets: [
+            {
+              title: 'best query',
+              displayType: DisplayType.AREA,
+              queries: [
+                {
+                  name: '',
+                  aggregates: ['count()'],
+                  columns: ['transaction'],
+                  fields: ['transaction'],
+                  orderby: '',
+                  conditions: '',
+                },
+              ],
+              interval: undefined,
+              limit: 5,
+              widgetType: WidgetType.TRANSACTIONS,
+            },
+          ],
+          source: DashboardWidgetSource.DISCOVERV2,
+        })
+      );
+    });
+
+    it('constructs the correct widget queries for the modal with multiple yAxes', () => {
+      const eventView = new EventView({
+        ...baseView,
+        display: DisplayModes.DEFAULT,
+        name: 'best query',
+      });
+      handleAddQueryToDashboard({
+        eventView,
+        organization,
+        location,
+        source: DashboardWidgetSource.DISCOVERV2,
+        widgetType: WidgetType.TRANSACTIONS,
+        yAxis: ['count()', 'count_unique(user)'],
+      });
+      expect(mockedOpenAddToDashboardModal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          widgets: [
+            {
+              title: 'best query',
+              displayType: DisplayType.AREA,
+              queries: [
+                {
+                  name: '',
+                  aggregates: ['count()', 'count_unique(user)'],
+                  columns: [],
+                  fields: [],
+                  orderby: '',
+                  conditions: '',
+                },
+              ],
+              interval: undefined,
+              limit: undefined,
+              widgetType: WidgetType.TRANSACTIONS,
+            },
+          ],
+          source: DashboardWidgetSource.DISCOVERV2,
+        })
+      );
+    });
+  });
+});
+
+describe('getCreateAlertFromViewUrl', () => {
+  it('builds the monitor url and removes a duplicate project filter', () => {
+    const organization = OrganizationFixture();
+    const projects = [ProjectFixture()];
+    const eventView = EventView.fromSavedQuery({
+      ...DEFAULT_EVENT_VIEW,
+      query: 'event.type:error project:project-slug',
+      projects: [2],
+    });
+
+    expect(getCreateAlertFromViewUrl({organization, projects, eventView})).toEqual(
+      expect.objectContaining({
+        pathname: '/organizations/org-slug/monitors/new/settings',
+        query: expect.objectContaining({
+          detectorType: 'metric_issue',
+          query: 'event.type:error ',
+          project: '2',
+        }),
+      })
+    );
+  });
+});
+
+describe('canCreateAlerts', () => {
+  it('requires alerts:write on the organization or a project', () => {
+    const projects = [{...ProjectFixture(), access: []}];
+
+    expect(canCreateAlerts(OrganizationFixture({access: []}), projects)).toBe(false);
+    expect(
+      canCreateAlerts(OrganizationFixture({access: ['alerts:write']}), projects)
+    ).toBe(true);
   });
 });

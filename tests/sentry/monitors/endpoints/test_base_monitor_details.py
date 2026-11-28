@@ -1,46 +1,48 @@
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, call, patch
 from uuid import UUID
 
 import pytest
 
 from sentry.constants import ObjectStatus
-from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
-from sentry.models.environment import Environment
-from sentry.models.rule import Rule, RuleActivity, RuleActivityType
+from sentry.deletions.models.scheduleddeletion import CellScheduledDeletion
+from sentry.models.rule import Rule
 from sentry.monitors.constants import TIMEOUT
 from sentry.monitors.logic.mark_ok import mark_ok
 from sentry.monitors.models import (
     CheckInStatus,
     Monitor,
-    MonitorCheckIn,
     MonitorEnvBrokenDetection,
     MonitorEnvironment,
     MonitorIncident,
     ScheduleType,
+    is_monitor_muted,
 )
-from sentry.monitors.utils import get_timeout_at
+from sentry.monitors.types import DATA_SOURCE_CRON_MONITOR
+from sentry.monitors.utils import ensure_cron_detector, get_timeout_at
 from sentry.quotas.base import SeatAssignmentResult
-from sentry.slug.errors import DEFAULT_SLUG_ERROR_MESSAGE
 from sentry.testutils.cases import MonitorTestCase
 from sentry.testutils.helpers.datetime import freeze_time
 from sentry.utils.outcomes import Outcome
+from sentry.utils.slug import DEFAULT_SLUG_ERROR_MESSAGE
+from sentry.workflow_engine.models import DataSource, Detector
 
 
 class BaseMonitorDetailsTest(MonitorTestCase):
     __test__ = False
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_success_response(self.organization.slug, monitor.slug)
         assert resp.data["slug"] == monitor.slug
 
-    def test_simple_with_id(self):
+    def test_simple_with_id(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_success_response(self.organization.slug, monitor.slug)
@@ -54,7 +56,7 @@ class BaseMonitorDetailsTest(MonitorTestCase):
         uuid = UUID("00000000-0000-0000-0000-000000000000")
         self.get_error_response(self.organization.slug, uuid, status_code=404)
 
-    def test_simple_with_uuid_like_slug(self):
+    def test_simple_with_uuid_like_slug(self) -> None:
         """
         When the slug looks like a UUID we still want to make sure we're
         prioritizing slug lookup
@@ -69,11 +71,11 @@ class BaseMonitorDetailsTest(MonitorTestCase):
         resp = self.get_success_response(self.organization.slug, monitor.guid)
         assert resp.data["slug"] == monitor.slug
 
-    def test_mismatched_org_slugs(self):
+    def test_mismatched_org_slugs(self) -> None:
         monitor = self._create_monitor()
         self.get_error_response("asdf", monitor.slug, status_code=404)
 
-    def test_monitor_environment(self):
+    def test_monitor_environment(self) -> None:
         monitor = self._create_monitor()
         self._create_monitor_environment(monitor)
 
@@ -82,7 +84,7 @@ class BaseMonitorDetailsTest(MonitorTestCase):
             self.organization.slug, monitor.slug, environment="jungle", status_code=404
         )
 
-    def test_filtering_monitor_environment(self):
+    def test_filtering_monitor_environment(self) -> None:
         monitor = self._create_monitor()
         prod_env = "production"
         prod = self._create_monitor_environment(monitor, name=prod_env)
@@ -131,19 +133,50 @@ class BaseMonitorDetailsTest(MonitorTestCase):
             }
         ]
 
-    def test_expand_issue_alert_rule(self):
+    def test_expand_issue_alert_rule_disabled(self) -> None:
+        monitor = self._create_monitor()
+        self._create_issue_alert_rule(monitor)
+
+        resp = self.get_success_response(self.organization.slug, monitor.slug, expand=["alertRule"])
+
+        assert "alertRule" not in resp.data
+
+    @patch("sentry.monitors.endpoints.base_monitor_details.logger")
+    @patch("sentry.utils.metrics.incr")
+    def test_expand_issue_alert_rule_metric(
+        self, mock_incr: MagicMock, mock_logger: MagicMock
+    ) -> None:
         monitor = self._create_monitor()
 
-        resp = self.get_success_response(self.organization.slug, monitor.slug, expand=["alertRule"])
-        assert resp.data["alertRule"] is None
+        def expand_alert_rule_calls() -> list[Any]:
+            return [
+                c
+                for c in mock_incr.call_args_list
+                if c.args and c.args[0] == "monitors.serializer.expand_alert_rule"
+            ]
 
-        self._create_issue_alert_rule(monitor)
-        resp = self.get_success_response(self.organization.slug, monitor.slug, expand=["alertRule"])
-        issue_alert_rule = resp.data["alertRule"]
-        assert issue_alert_rule is not None
-        assert issue_alert_rule["environment"] is not None
+        self.get_success_response(self.organization.slug, monitor.slug)
+        assert expand_alert_rule_calls() == []
+        mock_logger.info.assert_not_called()
 
-    def test_with_active_incident_and_detection(self):
+        self.get_success_response(self.organization.slug, monitor.slug, expand=["alertRule"])
+        assert expand_alert_rule_calls() == [
+            call(
+                "monitors.serializer.expand_alert_rule",
+                tags={"endpoint": self.endpoint, "ui_request": True},
+                sample_rate=1.0,
+            )
+        ]
+        mock_logger.info.assert_called_once_with(
+            "monitors.serializer.expand_alert_rule",
+            extra={
+                "organization_id": self.organization.id,
+                "endpoint": self.endpoint,
+                "ui_request": True,
+            },
+        )
+
+    def test_with_active_incident_and_detection(self) -> None:
         monitor = self._create_monitor()
         monitor_env = self._create_monitor_environment(monitor)
 
@@ -169,7 +202,7 @@ class BaseMonitorDetailsTest(MonitorTestCase):
             },
         }
 
-    def test_with_active_incident_no_detection(self):
+    def test_with_active_incident_no_detection(self) -> None:
         monitor = self._create_monitor()
         monitor_env = self._create_monitor_environment(monitor)
 
@@ -188,7 +221,7 @@ class BaseMonitorDetailsTest(MonitorTestCase):
             "brokenNotice": None,
         }
 
-    def test_owner_user(self):
+    def test_owner_user(self) -> None:
         monitor = self._create_monitor()
         resp = self.get_success_response(self.organization.slug, monitor.slug)
 
@@ -199,7 +232,7 @@ class BaseMonitorDetailsTest(MonitorTestCase):
             "name": self.user.email,
         }
 
-    def test_owner_team(self):
+    def test_owner_team(self) -> None:
         monitor = self._create_monitor(
             owner_user_id=None,
             owner_team_id=self.team.id,
@@ -217,11 +250,11 @@ class BaseMonitorDetailsTest(MonitorTestCase):
 class BaseUpdateMonitorTest(MonitorTestCase):
     __test__ = False
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
 
-    def test_name(self):
+    def test_name(self) -> None:
         monitor = self._create_monitor()
         resp = self.get_success_response(
             self.organization.slug, monitor.slug, method="PUT", **{"name": "Monitor Name"}
@@ -231,7 +264,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         monitor = Monitor.objects.get(id=monitor.id)
         assert monitor.name == "Monitor Name"
 
-    def test_slug(self):
+    def test_slug(self) -> None:
         monitor = self._create_monitor()
         resp = self.get_success_response(
             self.organization.slug, monitor.slug, method="PUT", **{"slug": "my-monitor"}
@@ -249,7 +282,19 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             self.organization.slug, monitor.slug, method="PUT", status_code=400, **{"slug": None}
         )
 
-    def test_owner(self):
+    def test_sluggification(self) -> None:
+        monitor = self._create_monitor()
+        resp = self.get_success_response(
+            self.organization.slug, monitor.slug, method="PUT", **{"slug": "a_b_c_"}
+        )
+        assert resp.data["slug"] == "a_b_c"
+
+        resp = self.get_success_response(
+            self.organization.slug, "a_b_c", method="PUT", **{"slug": "-a_--b--_c_-"}
+        )
+        assert resp.data["slug"] == "a_-b-_c"
+
+    def test_owner(self) -> None:
         monitor = self._create_monitor()
         assert monitor.owner_user_id == self.user.id
         assert monitor.owner_team_id is None
@@ -297,7 +342,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         )
         assert resp.data["owner"][0] == "User is not a member of this organization"
 
-    def test_invalid_numeric_slug(self):
+    def test_invalid_numeric_slug(self) -> None:
         monitor = self._create_monitor()
         resp = self.get_error_response(
             self.organization.slug,
@@ -308,7 +353,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         )
         assert resp.data["slug"][0] == DEFAULT_SLUG_ERROR_MESSAGE
 
-    def test_slug_exists(self):
+    def test_slug_exists(self) -> None:
         self._create_monitor(slug="my-test-monitor")
         other_monitor = self._create_monitor(slug="another-monitor")
 
@@ -322,27 +367,48 @@ class BaseUpdateMonitorTest(MonitorTestCase):
 
         assert resp.data["slug"][0] == 'The slug "my-test-monitor" is already in use.', resp.content
 
-    def test_slug_same(self):
+    def test_slug_same(self) -> None:
         monitor = self._create_monitor(slug="my-test-monitor")
 
         self.get_success_response(
             self.organization.slug, monitor.slug, method="PUT", **{"slug": "my-test-monitor"}
         )
 
-    def test_can_mute(self):
+    def test_config_edit_resets_is_upserting(self) -> None:
+        monitor = self._create_monitor(is_upserting=True)
+
+        self.get_success_response(
+            self.organization.slug, monitor.slug, method="PUT", **{"name": "Monitor Name"}
+        )
+        monitor.refresh_from_db()
+        assert monitor.is_upserting
+
+        self.get_success_response(
+            self.organization.slug,
+            monitor.slug,
+            method="PUT",
+            **{"config": {"checkin_margin": 10}},
+        )
+        monitor.refresh_from_db()
+        assert not monitor.is_upserting
+
+    def test_can_mute(self) -> None:
         monitor = self._create_monitor()
+        # Create an environment so the monitor has an environment to mute
+        self._create_monitor_environment(monitor)
+
         resp = self.get_success_response(
             self.organization.slug, monitor.slug, method="PUT", **{"isMuted": True}
         )
         assert resp.data["slug"] == monitor.slug
 
         monitor = Monitor.objects.get(id=monitor.id)
-        assert monitor.is_muted
+        assert is_monitor_muted(monitor)
 
-    def test_can_unmute(self):
+    def test_can_unmute(self) -> None:
         monitor = self._create_monitor()
-
-        monitor.update(is_muted=True)
+        # Create a muted environment so the monitor is muted
+        self._create_monitor_environment(monitor, is_muted=True)
 
         resp = self.get_success_response(
             self.organization.slug, monitor.slug, method="PUT", **{"isMuted": False}
@@ -350,9 +416,9 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         assert resp.data["slug"] == monitor.slug
 
         monitor = Monitor.objects.get(id=monitor.id)
-        assert not monitor.is_muted
+        assert not is_monitor_muted(monitor)
 
-    def test_timezone(self):
+    def test_timezone(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_success_response(
@@ -366,24 +432,21 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         monitor = Monitor.objects.get(id=monitor.id)
         assert monitor.config["timezone"] == "America/Los_Angeles"
 
-    def test_checkin_margin(self):
+    def test_checkin_margin(self) -> None:
         monitor = self._create_monitor()
         monitor_environment = self._create_monitor_environment(monitor=monitor)
 
-        check_in = MonitorCheckIn.objects.create(
-            monitor=monitor,
+        check_in = self.create_monitor_checkin(
             monitor_environment=monitor_environment,
-            project_id=self.project.id,
             date_added=monitor.date_added,
             status=CheckInStatus.OK,
         )
         mark_ok(check_in, check_in.date_added)
 
         monitor_environment.refresh_from_db()
-        assert (
-            monitor_environment.next_checkin + timedelta(minutes=1)
-            == monitor_environment.next_checkin_latest
-        )
+        next_checkin = monitor_environment.next_checkin
+        assert next_checkin is not None
+        assert next_checkin + timedelta(minutes=1) == monitor_environment.next_checkin_latest
 
         resp = self.get_error_response(
             self.organization.slug,
@@ -406,10 +469,9 @@ class BaseUpdateMonitorTest(MonitorTestCase):
 
         # check that next_checkin_latest was updated appropriately
         monitor_environment.refresh_from_db()
-        assert (
-            monitor_environment.next_checkin + timedelta(minutes=30)
-            == monitor_environment.next_checkin_latest
-        )
+        next_checkin = monitor_environment.next_checkin
+        assert next_checkin is not None
+        assert next_checkin + timedelta(minutes=30) == monitor_environment.next_checkin_latest
 
         # check that unsetting the parameter works
         resp = self.get_success_response(
@@ -424,21 +486,18 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         assert monitor.config["checkin_margin"] is None
 
         monitor_environment.refresh_from_db()
-        assert (
-            monitor_environment.next_checkin + timedelta(minutes=1)
-            == monitor_environment.next_checkin_latest
-        )
+        next_checkin = monitor_environment.next_checkin
+        assert next_checkin is not None
+        assert next_checkin + timedelta(minutes=1) == monitor_environment.next_checkin_latest
 
-    def test_max_runtime(self):
+    def test_max_runtime(self) -> None:
         monitor = self._create_monitor()
         monitor_environment = self._create_monitor_environment(monitor=monitor)
 
         status = getattr(CheckInStatus, "IN_PROGRESS")
 
-        check_in = MonitorCheckIn.objects.create(
-            monitor=monitor,
+        check_in = self.create_monitor_checkin(
             monitor_environment=monitor_environment,
-            project_id=self.project.id,
             date_added=monitor.date_added,
             status=status,
             timeout_at=get_timeout_at(monitor.get_validated_config(), status, monitor.date_added),
@@ -484,114 +543,38 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             second=0, microsecond=0
         ) + timedelta(minutes=TIMEOUT)
 
-    def test_existing_issue_alert_rule(self):
+    @patch("sentry.monitors.validators.logger")
+    def test_issue_alert_rule_disabled(self, mock_logger: MagicMock) -> None:
         monitor = self._create_monitor()
-        rule = self._create_issue_alert_rule(monitor)
-        new_environment = self.create_environment(name="jungle")
-        new_user = self.create_user()
-        self.create_team_membership(user=new_user, team=self.team)
 
-        resp = self.get_success_response(
+        resp = self.get_error_response(
             self.organization.slug,
             monitor.slug,
             method="PUT",
+            status_code=400,
             **{
-                "name": "new-name",
-                "slug": "new-slug",
-                "alert_rule": {
-                    "targets": [{"targetIdentifier": new_user.id, "targetType": "Member"}],
-                    "environment": new_environment.name,
-                },
-            },
-        )
-        assert resp.data["slug"] == "new-slug"
-
-        monitor = Monitor.objects.get(id=monitor.id)
-        monitor_rule = monitor.get_issue_alert_rule()
-        assert monitor_rule.id == rule.id
-        assert monitor_rule.label == "Monitor Alert: new-name"
-
-        monitor_rule_actions = monitor_rule.data["actions"].copy()
-        assert len(monitor_rule_actions) == 1
-        monitor_rule_actions[0].pop("uuid")
-
-        assert monitor_rule_actions == [
-            {
-                "id": "sentry.mail.actions.NotifyEmailAction",
-                "targetIdentifier": new_user.id,
-                "targetType": "Member",
-            }
-        ]
-        # Verify the conditions haven't changed
-        assert monitor_rule.data["conditions"] == [
-            {"id": "sentry.rules.conditions.first_seen_event.FirstSeenEventCondition"},
-            {"id": "sentry.rules.conditions.regression_event.RegressionEventCondition"},
-            {
-                "id": "sentry.rules.filters.tagged_event.TaggedEventFilter",
-                "key": "monitor.slug",
-                "match": "eq",
-                "value": "new-slug",
-            },
-        ]
-        rule_environment = Environment.objects.get(id=monitor_rule.environment_id)
-        assert rule_environment.name == new_environment.name
-
-    def test_existing_issue_alert_rule_add_slug_condition(self):
-        monitor = self._create_monitor()
-        rule = self._create_issue_alert_rule(monitor, exclude_slug_filter=True)
-        new_environment = self.create_environment(name="jungle")
-        new_user = self.create_user()
-        self.create_team_membership(user=new_user, team=self.team)
-
-        resp = self.get_success_response(
-            self.organization.slug,
-            monitor.slug,
-            method="PUT",
-            **{
-                "name": "new-name",
-                "slug": "new-slug",
-                "alert_rule": {
-                    "targets": [{"targetIdentifier": new_user.id, "targetType": "Member"}],
-                    "environment": new_environment.name,
-                },
-            },
-        )
-        assert resp.data["slug"] == "new-slug"
-        monitor = Monitor.objects.get(id=monitor.id)
-        monitor_rule = monitor.get_issue_alert_rule()
-        assert monitor_rule.id == rule.id
-
-        # Verify we added the slug filter
-        assert monitor_rule.data["conditions"] == [
-            {"id": "sentry.rules.conditions.first_seen_event.FirstSeenEventCondition"},
-            {"id": "sentry.rules.conditions.regression_event.RegressionEventCondition"},
-            {
-                "id": "sentry.rules.filters.tagged_event.TaggedEventFilter",
-                "key": "monitor.slug",
-                "match": "eq",
-                "value": "new-slug",
-            },
-        ]
-
-    def test_without_existing_issue_alert_rule(self):
-        monitor = self._create_monitor()
-        resp = self.get_success_response(
-            self.organization.slug,
-            monitor.slug,
-            method="PUT",
-            **{
-                "alert_rule": {
+                "alertRule": {
                     "targets": [{"targetIdentifier": self.user.id, "targetType": "Member"}]
                 }
             },
         )
-        assert resp.data["slug"] == monitor.slug
 
-        monitor = Monitor.objects.get(id=monitor.id)
-        rule = monitor.get_issue_alert_rule()
-        assert rule is not None
+        assert resp.data["alertRule"] == [
+            "Cron monitor alert rules are disabled for this organization."
+        ]
+        mock_logger.info.assert_called_once_with(
+            "monitors.validator.alert_rule_rejected",
+            extra={
+                "organization_id": self.organization.id,
+                "operation": "update",
+                "endpoint": self.endpoint,
+                "ui_request": True,
+            },
+        )
+        monitor.refresh_from_db()
+        assert "alert_rule_id" not in monitor.config
 
-    def test_invalid_config_param(self):
+    def test_invalid_config_param(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_success_response(
@@ -602,7 +585,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         monitor = Monitor.objects.get(id=monitor.id)
         assert "invalid" not in monitor.config
 
-    def test_cronjob_crontab(self):
+    def test_cronjob_crontab(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_success_response(
@@ -627,7 +610,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
     #     ['@daily', '0 0 * * *'],
     #     ['@hourly', '0 * * * *'],
     # ))
-    def test_cronjob_nonstandard(self):
+    def test_cronjob_nonstandard(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_success_response(
@@ -642,7 +625,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         assert monitor.config["schedule_type"] == ScheduleType.CRONTAB
         assert monitor.config["schedule"] == "0 0 1 * *"
 
-    def test_cronjob_crontab_invalid(self):
+    def test_cronjob_crontab_invalid(self) -> None:
         monitor = self._create_monitor()
 
         self.get_error_response(
@@ -667,7 +650,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             **{"config": {"schedule": "* * 31 9 *"}},
         )
 
-    def test_crontab_unsupported(self):
+    def test_crontab_unsupported(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_error_response(
@@ -677,9 +660,9 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             status_code=400,
             **{"config": {"schedule": "0 0 0 * * *"}},
         )
-        assert (
-            resp.data["config"]["schedule"][0] == "Only 5 field crontab syntax is supported"
-        ), resp.content
+        assert resp.data["config"]["schedule"][0] == "Only 5 field crontab syntax is supported", (
+            resp.content
+        )
 
         resp = self.get_error_response(
             self.organization.slug,
@@ -689,11 +672,11 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             # Using a \u3000 ideographic space
             **{"config": {"schedule": "0 0 0 * *　*"}},
         )
-        assert (
-            resp.data["config"]["schedule"][0] == "Only 5 field crontab syntax is supported"
-        ), resp.content
+        assert resp.data["config"]["schedule"][0] == "Only 5 field crontab syntax is supported", (
+            resp.content
+        )
 
-    def test_cronjob_interval(self):
+    def test_cronjob_interval(self) -> None:
         monitor = self._create_monitor()
 
         resp = self.get_success_response(
@@ -709,7 +692,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         assert monitor.config["schedule_type"] == ScheduleType.INTERVAL
         assert monitor.config["schedule"] == [1, "month"]
 
-    def test_cronjob_interval_invalid_inteval(self):
+    def test_cronjob_interval_invalid_inteval(self) -> None:
         monitor = self._create_monitor()
 
         self.get_error_response(
@@ -744,7 +727,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             **{"config": {"schedule_type": "interval", "schedule": "bar"}},
         )
 
-    def test_mismatched_org_slugs(self):
+    def test_mismatched_org_slugs(self) -> None:
         monitor = self._create_monitor()
 
         self.get_error_response(
@@ -755,7 +738,7 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             **{"config": {"schedule_type": "interval", "schedule": [1, "month"]}},
         )
 
-    def test_cannot_change_project(self):
+    def test_cannot_change_project(self) -> None:
         monitor = self._create_monitor()
 
         project2 = self.create_project()
@@ -771,11 +754,11 @@ class BaseUpdateMonitorTest(MonitorTestCase):
             resp.data["detail"]["message"] == "existing monitors may not be moved between projects"
         ), resp.content
 
-    @patch("sentry.quotas.backend.check_assign_monitor_seat")
-    @patch("sentry.quotas.backend.assign_monitor_seat")
-    def test_activate_monitor_success(self, assign_monitor_seat, check_assign_monitor_seat):
-        check_assign_monitor_seat.return_value = SeatAssignmentResult(assignable=True)
-        assign_monitor_seat.return_value = Outcome.ACCEPTED
+    @patch("sentry.quotas.backend.check_assign_seat")
+    @patch("sentry.quotas.backend.assign_seat")
+    def test_activate_monitor_success(self, assign_seat: MagicMock, check_seat: MagicMock) -> None:
+        check_seat.return_value = SeatAssignmentResult(assignable=True)
+        assign_seat.return_value = Outcome.ACCEPTED
 
         monitor = self._create_monitor()
         monitor.update(status=ObjectStatus.DISABLED)
@@ -786,13 +769,15 @@ class BaseUpdateMonitorTest(MonitorTestCase):
 
         monitor = Monitor.objects.get(id=monitor.id)
         assert monitor.status == ObjectStatus.ACTIVE
-        assert assign_monitor_seat.called
+        assert assign_seat.called
 
-    @patch("sentry.quotas.backend.check_assign_monitor_seat")
-    @patch("sentry.quotas.backend.assign_monitor_seat")
-    def test_no_activate_if_already_activated(self, assign_monitor_seat, check_assign_monitor_seat):
-        check_assign_monitor_seat.return_value = SeatAssignmentResult(assignable=True)
-        assign_monitor_seat.return_value = Outcome.ACCEPTED
+    @patch("sentry.quotas.backend.check_assign_seat")
+    @patch("sentry.quotas.backend.assign_seat")
+    def test_no_activate_if_already_activated(
+        self, assign_seat: MagicMock, check_seat: MagicMock
+    ) -> None:
+        check_seat.return_value = SeatAssignmentResult(assignable=True)
+        assign_seat.return_value = Outcome.ACCEPTED
 
         monitor = self._create_monitor()
 
@@ -802,10 +787,10 @@ class BaseUpdateMonitorTest(MonitorTestCase):
 
         monitor = Monitor.objects.get(id=monitor.id)
         assert monitor.status == ObjectStatus.ACTIVE
-        assert not assign_monitor_seat.called
+        assert not assign_seat.called
 
-    @patch("sentry.quotas.backend.disable_monitor_seat")
-    def test_no_disable_if_already_disabled(self, disable_monitor_seat):
+    @patch("sentry.quotas.backend.disable_seat")
+    def test_no_disable_if_already_disabled(self, disable_seat: MagicMock) -> None:
         monitor = self._create_monitor()
 
         self.get_success_response(
@@ -814,21 +799,24 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         monitor.update(status=ObjectStatus.DISABLED)
         monitor = Monitor.objects.get(id=monitor.id)
         assert monitor.status == ObjectStatus.DISABLED
-        assert not disable_monitor_seat.called
+        assert not disable_seat.called
 
     @patch("sentry.quotas.backend.update_monitor_slug")
-    @patch("sentry.quotas.backend.check_assign_monitor_seat")
-    @patch("sentry.quotas.backend.assign_monitor_seat")
+    @patch("sentry.quotas.backend.check_assign_seat")
+    @patch("sentry.quotas.backend.assign_seat")
     def test_update_slug_sends_right_slug_to_assign(
-        self, assign_monitor_seat, check_assign_monitor_seat, update_monitor_slug
-    ):
-        check_assign_monitor_seat.return_value = SeatAssignmentResult(assignable=True)
+        self,
+        assign_seat: MagicMock,
+        check_seat: MagicMock,
+        update_monitor_slug: MagicMock,
+    ) -> None:
+        check_seat.return_value = SeatAssignmentResult(assignable=True)
 
-        def dummy_assign(monitor):
-            assert monitor.slug == old_slug
+        def dummy_assign(data_category: Any = None, seat_object: Any = None) -> Outcome:
+            assert seat_object.slug == old_slug
             return Outcome.ACCEPTED
 
-        assign_monitor_seat.side_effect = dummy_assign
+        assign_seat.side_effect = dummy_assign
 
         monitor = self._create_monitor()
         monitor.update(status=ObjectStatus.DISABLED)
@@ -846,14 +834,14 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         update_call_args = update_monitor_slug.call_args
         assert update_call_args[0] == (old_slug, new_slug, monitor.project_id)
 
-    @patch("sentry.quotas.backend.check_assign_monitor_seat")
-    @patch("sentry.quotas.backend.assign_monitor_seat")
-    def test_activate_monitor_invalid(self, assign_monitor_seat, check_assign_monitor_seat):
+    @patch("sentry.quotas.backend.check_assign_seat")
+    @patch("sentry.quotas.backend.assign_seat")
+    def test_activate_monitor_invalid(self, assign_seat: MagicMock, check_seat: MagicMock) -> None:
         result = SeatAssignmentResult(
             assignable=False,
             reason="Over quota",
         )
-        check_assign_monitor_seat.return_value = result
+        check_seat.return_value = result
 
         monitor = self._create_monitor()
         monitor.update(status=ObjectStatus.DISABLED)
@@ -867,29 +855,31 @@ class BaseUpdateMonitorTest(MonitorTestCase):
         )
 
         assert resp.data["status"][0] == result.reason
-        assert not assign_monitor_seat.called
+        assert not assign_seat.called
 
-    @patch("sentry.quotas.backend.disable_monitor_seat")
-    def test_deactivate_monitor(self, disable_monitor_seat):
+    @patch("sentry.quotas.backend.disable_seat")
+    def test_deactivate_monitor(self, disable_seat: MagicMock) -> None:
         monitor = self._create_monitor()
 
         self.get_success_response(
             self.organization.slug, monitor.slug, method="PUT", **{"status": "disabled"}
         )
 
-        assert disable_monitor_seat.called
+        assert disable_seat.called
 
 
 class BaseDeleteMonitorTest(MonitorTestCase):
     __test__ = False
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.login_as(user=self.user)
         super().setUp()
 
-    @patch("sentry.quotas.backend.disable_monitor_seat")
+    @patch("sentry.quotas.backend.disable_seat")
     @patch("sentry.quotas.backend.update_monitor_slug")
-    def test_simple(self, mock_update_monitor_slug, mock_disable_monitor_seat):
+    def test_simple(
+        self, mock_update_monitor_slug: MagicMock, mock_disable_seat: MagicMock
+    ) -> None:
         monitor = self._create_monitor()
         old_slug = monitor.slug
 
@@ -901,17 +891,17 @@ class BaseDeleteMonitorTest(MonitorTestCase):
         assert monitor.status == ObjectStatus.PENDING_DELETION
         # Slug should update on deletion
         assert monitor.slug != old_slug
-        assert RegionScheduledDeletion.objects.filter(
+        assert CellScheduledDeletion.objects.filter(
             object_id=monitor.id, model_name="Monitor"
         ).exists()
         mock_update_monitor_slug.assert_called_once()
-        mock_disable_monitor_seat.assert_called_once_with(monitor=monitor)
+        mock_disable_seat.assert_called_once_with(seat_object=monitor)
 
-    def test_mismatched_org_slugs(self):
+    def test_mismatched_org_slugs(self) -> None:
         monitor = self._create_monitor()
         self.get_error_response("asdf", monitor.slug, status_code=404)
 
-    def test_environment(self):
+    def test_environment(self) -> None:
         monitor = self._create_monitor()
         monitor_environment = self._create_monitor_environment(monitor)
 
@@ -928,11 +918,11 @@ class BaseDeleteMonitorTest(MonitorTestCase):
 
         monitor_environment = MonitorEnvironment.objects.get(id=monitor_environment.id)
         assert monitor_environment.status == ObjectStatus.PENDING_DELETION
-        assert RegionScheduledDeletion.objects.filter(
+        assert CellScheduledDeletion.objects.filter(
             object_id=monitor_environment.id, model_name="MonitorEnvironment"
         ).exists()
 
-    def test_multiple_environments(self):
+    def test_multiple_environments(self) -> None:
         monitor = self._create_monitor()
         monitor_environment_a = self._create_monitor_environment(monitor, name="alpha")
         monitor_environment_b = self._create_monitor_environment(monitor, name="beta")
@@ -950,17 +940,17 @@ class BaseDeleteMonitorTest(MonitorTestCase):
 
         monitor_environment_a = MonitorEnvironment.objects.get(id=monitor_environment_a.id)
         assert monitor_environment_a.status == ObjectStatus.PENDING_DELETION
-        assert RegionScheduledDeletion.objects.filter(
+        assert CellScheduledDeletion.objects.filter(
             object_id=monitor_environment_a.id, model_name="MonitorEnvironment"
         ).exists()
 
         monitor_environment_b = MonitorEnvironment.objects.get(id=monitor_environment_b.id)
         assert monitor_environment_b.status == ObjectStatus.PENDING_DELETION
-        assert RegionScheduledDeletion.objects.filter(
+        assert CellScheduledDeletion.objects.filter(
             object_id=monitor_environment_b.id, model_name="MonitorEnvironment"
         ).exists()
 
-    def test_bad_environment(self):
+    def test_bad_environment(self) -> None:
         monitor = self._create_monitor()
         self._create_monitor_environment(monitor)
 
@@ -971,7 +961,7 @@ class BaseDeleteMonitorTest(MonitorTestCase):
             qs_params={"environment": "jungle"},
         )
 
-    def test_simple_with_issue_alert_rule(self):
+    def test_simple_with_issue_alert_rule(self) -> None:
         monitor = self._create_monitor()
         self._create_issue_alert_rule(monitor)
 
@@ -981,9 +971,11 @@ class BaseDeleteMonitorTest(MonitorTestCase):
 
         rule = Rule.objects.get(project_id=monitor.project_id, id=monitor.config["alert_rule_id"])
         assert rule.status == ObjectStatus.PENDING_DELETION
-        assert RuleActivity.objects.filter(rule=rule, type=RuleActivityType.DELETED.value).exists()
+        assert CellScheduledDeletion.objects.filter(
+            object_id=rule.id, model_name="Rule", actor_id=self.user.id
+        ).exists()
 
-    def test_simple_with_issue_alert_rule_deleted(self):
+    def test_simple_with_issue_alert_rule_deleted(self) -> None:
         monitor = self._create_monitor()
         rule = self._create_issue_alert_rule(monitor)
         rule.delete()
@@ -994,3 +986,97 @@ class BaseDeleteMonitorTest(MonitorTestCase):
 
         with pytest.raises(Rule.DoesNotExist):
             Rule.objects.get(project_id=monitor.project_id, id=monitor.config["alert_rule_id"])
+
+    def test_deletes_detector_and_datasource(self) -> None:
+        monitor = self._create_monitor()
+        ensure_cron_detector(monitor)
+
+        data_source = DataSource.objects.get(
+            type=DATA_SOURCE_CRON_MONITOR,
+            organization_id=monitor.organization_id,
+            source_id=str(monitor.id),
+        )
+        detector = Detector.objects.get(data_sources=data_source)
+        data_source_id = data_source.id
+        detector_id = detector.id
+
+        self.get_success_response(
+            self.organization.slug, monitor.slug, method="DELETE", status_code=202
+        )
+
+        monitor = Monitor.objects.get(id=monitor.id)
+        assert monitor.status == ObjectStatus.PENDING_DELETION
+
+        assert not DataSource.objects.filter(id=data_source_id).exists()
+        assert not Detector.objects.filter(id=detector_id).exists()
+
+    def test_delete_without_detector_succeeds(self) -> None:
+        monitor = self._create_monitor()
+        self.get_success_response(
+            self.organization.slug, monitor.slug, method="DELETE", status_code=202
+        )
+        monitor = Monitor.objects.get(id=monitor.id)
+        assert monitor.status == ObjectStatus.PENDING_DELETION
+
+    def test_delete_with_multiple_monitors_only_deletes_correct_detector(self) -> None:
+        monitor1 = self._create_monitor(name="Monitor 1")
+        monitor2 = self._create_monitor(name="Monitor 2")
+
+        ensure_cron_detector(monitor1)
+        ensure_cron_detector(monitor2)
+
+        data_source1 = DataSource.objects.get(
+            type=DATA_SOURCE_CRON_MONITOR,
+            organization_id=monitor1.organization_id,
+            source_id=str(monitor1.id),
+        )
+        detector1 = Detector.objects.get(data_sources=data_source1)
+        data_source2 = DataSource.objects.get(
+            type=DATA_SOURCE_CRON_MONITOR,
+            organization_id=monitor2.organization_id,
+            source_id=str(monitor2.id),
+        )
+        detector2 = Detector.objects.get(data_sources=data_source2)
+
+        data_source1_id = data_source1.id
+        detector1_id = detector1.id
+        data_source2_id = data_source2.id
+        detector2_id = detector2.id
+
+        self.get_success_response(
+            self.organization.slug, monitor1.slug, method="DELETE", status_code=202
+        )
+
+        assert not DataSource.objects.filter(id=data_source1_id).exists()
+        assert not Detector.objects.filter(id=detector1_id).exists()
+        assert DataSource.objects.filter(id=data_source2_id).exists()
+        assert Detector.objects.filter(id=detector2_id).exists()
+
+    def test_delete_environment_does_not_delete_detector(self) -> None:
+        monitor = self._create_monitor()
+        monitor_environment = self._create_monitor_environment(monitor)
+        ensure_cron_detector(monitor)
+
+        data_source = DataSource.objects.get(
+            type=DATA_SOURCE_CRON_MONITOR,
+            organization_id=monitor.organization_id,
+            source_id=str(monitor.id),
+        )
+        detector = Detector.objects.get(data_sources=data_source)
+
+        self.get_success_response(
+            self.organization.slug,
+            monitor.slug,
+            method="DELETE",
+            status_code=202,
+            qs_params={"environment": "production"},
+        )
+
+        monitor = Monitor.objects.get(id=monitor.id)
+        assert monitor.status == ObjectStatus.ACTIVE
+
+        monitor_environment = MonitorEnvironment.objects.get(id=monitor_environment.id)
+        assert monitor_environment.status == ObjectStatus.PENDING_DELETION
+
+        assert DataSource.objects.filter(id=data_source.id).exists()
+        assert Detector.objects.filter(id=detector.id).exists()

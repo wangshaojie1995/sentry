@@ -2,43 +2,46 @@ import {EventFixture} from 'sentry-fixture/event';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {render, screen, userEvent, within} from 'sentry-test/reactTestingLibrary';
+import {
+  render,
+  renderGlobalModal,
+  screen,
+  userEvent,
+  waitFor,
+  within,
+} from 'sentry-test/reactTestingLibrary';
 
-import * as modal from 'sentry/actionCreators/modal';
-import HighlightsDataSection from 'sentry/components/events/highlights/highlightsDataSection';
-import {EMPTY_HIGHLIGHT_DEFAULT} from 'sentry/components/events/highlights/util';
-import ProjectsStore from 'sentry/stores/projectsStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import * as analytics from 'sentry/utils/analytics';
 
+import {HighlightsDataSection} from './highlightsDataSection';
 import {TEST_EVENT_CONTEXTS, TEST_EVENT_TAGS} from './testUtils';
+import {EMPTY_HIGHLIGHT_DEFAULT} from './util';
 
-describe('HighlightsDataSection', function () {
+describe('HighlightsDataSection', () => {
   const organization = OrganizationFixture();
   const project = ProjectFixture();
-  const event = EventFixture({
-    contexts: TEST_EVENT_CONTEXTS,
-    tags: TEST_EVENT_TAGS,
-  });
+  const event = EventFixture({contexts: TEST_EVENT_CONTEXTS, tags: TEST_EVENT_TAGS});
   const eventTagMap = TEST_EVENT_TAGS.reduce<Record<string, string>>(
     (tagMap, tag) => ({...tagMap, [tag.key]: tag.value}),
     {}
   );
   const highlightTags = ['environment', 'handled', 'transaction', 'url'];
-  const highlightContext = {
-    user: ['email'],
-    browser: ['name', 'version'],
-  };
+  const highlightContext = {user: ['email'], browser: ['name', 'version']};
   const highlightContextTitles = ['User: email', 'Browser: name', 'Browser: version'];
   const analyticsSpy = jest.spyOn(analytics, 'trackAnalytics');
-  const modalSpy = jest.spyOn(modal, 'openModal');
 
   beforeEach(() => {
     MockApiClient.clearMockResponses();
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/projects/`,
+      body: [project],
+    });
     ProjectsStore.loadInitialData([project]);
     jest.clearAllMocks();
   });
 
-  it('renders an empty state', async function () {
+  it('renders an empty state', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${organization.slug}/${project.slug}/`,
       body: {...project, highlightTags: [], highlightContext: {}},
@@ -48,34 +51,22 @@ describe('HighlightsDataSection', function () {
       url: `/organizations/${organization.slug}/replays/${replayId}/`,
       body: {},
     });
-    render(
-      <HighlightsDataSection
-        event={event}
-        project={project}
-        viewAllRef={{current: null}}
-      />,
-      {organization}
-    );
-    expect(screen.getByText('Event Highlights')).toBeInTheDocument();
-    expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
+    render(<HighlightsDataSection event={event} project={project} />, {organization});
+    renderGlobalModal();
+    expect(screen.getByText('Highlights')).toBeInTheDocument();
+    expect(screen.getByTestId('highlights-loading')).toBeInTheDocument();
     expect(await screen.findByText("There's nothing here...")).toBeInTheDocument();
     expect(screen.getByRole('button', {name: 'Add Highlights'})).toBeInTheDocument();
-    const viewAllButton = screen.getByRole('button', {name: 'View All'});
-    await userEvent.click(viewAllButton);
-    expect(analyticsSpy).toHaveBeenCalledWith(
-      'highlights.issue_details.view_all_clicked',
-      expect.anything()
-    );
     const editButton = screen.getByRole('button', {name: 'Edit'});
     await userEvent.click(editButton);
     expect(analyticsSpy).toHaveBeenCalledWith(
       'highlights.issue_details.edit_clicked',
       expect.anything()
     );
-    expect(modalSpy).toHaveBeenCalled();
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
   });
 
-  it('renders highlights from the detailed project API response', async function () {
+  it('renders highlights from the detailed project API response', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${organization.slug}/${project.slug}/`,
       body: {...project, highlightTags, highlightContext},
@@ -87,24 +78,27 @@ describe('HighlightsDataSection', function () {
       body: {},
     });
 
-    render(<HighlightsDataSection event={event} project={project} />, {
-      organization,
-    });
-    expect(screen.getByText('Event Highlights')).toBeInTheDocument();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
+    render(<HighlightsDataSection event={event} project={project} />, {organization});
+    expect(await screen.findByText('Highlights')).toBeInTheDocument();
+    // Wait for the project detail API data to load and render tags
+    expect(await screen.findByText('environment', {selector: 'div'})).toBeInTheDocument();
     for (const tagKey of highlightTags) {
+      // https://github.com/typescript-eslint/typescript-eslint/issues/10722
+      // eslint-disable-next-line @typescript-eslint/non-nullable-type-assertion-style
       const row = screen
         .getByText(tagKey, {selector: 'div'})
         .closest('div[data-test-id=highlight-tag-row]') as HTMLElement;
       // If highlight is present on the event...
-      if (eventTagMap.hasOwnProperty(tagKey)) {
+      if (Object.hasOwn(eventTagMap, tagKey)) {
         expect(within(row).getByText(eventTagMap[tagKey]!)).toBeInTheDocument();
         const highlightTagDropdown = within(row).getByLabelText('Tag Actions Menu');
         expect(highlightTagDropdown).toBeInTheDocument();
         await userEvent.click(highlightTagDropdown);
-        expect(
-          await screen.findByLabelText('Search issues with this tag value')
-        ).toBeInTheDocument();
+        await waitFor(() => {
+          expect(
+            screen.getByLabelText('Search issues with this tag value')
+          ).toBeInTheDocument();
+        });
         expect(
           screen.queryByLabelText('Add to event highlights')
         ).not.toBeInTheDocument();

@@ -13,6 +13,7 @@ class IntegrationExamples:
                     "domainName": "alphabet-soup.slack.com",
                     "accountType": None,
                     "scopes": [
+                        "app_mentions:read",
                         "channels:read",
                         "chat:write",
                         "chat:write.customize",
@@ -26,6 +27,8 @@ class IntegrationExamples:
                         "team:read",
                         "users:read",
                     ],
+                    "outOfDate": False,
+                    "missingFeatures": [],
                     "status": "active",
                     "provider": {
                         "key": "slack",
@@ -34,14 +37,7 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["alert-rule", "chat-unfurl"],
-                        "aspects": {
-                            "alerts": [
-                                {
-                                    "type": "info",
-                                    "text": "The Slack integration adds a new Alert Rule action to all projects. To enable automatic notifications sent to Slack you must create a rule using the slack workspace action in your project settings.",
-                                }
-                            ]
-                        },
+                        "aspects": {},
                     },
                     "configOrganization": [],
                     "configData": {"installationType": "born_as_bot"},
@@ -66,6 +62,7 @@ class IntegrationExamples:
                 "domainName": "alphabet-soup.slack.com",
                 "accountType": None,
                 "scopes": [
+                    "app_mentions:read",
                     "channels:read",
                     "chat:write",
                     "chat:write.customize",
@@ -79,6 +76,8 @@ class IntegrationExamples:
                     "team:read",
                     "users:read",
                 ],
+                "outOfDate": False,
+                "missingFeatures": [],
                 "status": "active",
                 "provider": {
                     "key": "slack",
@@ -87,14 +86,7 @@ class IntegrationExamples:
                     "canAdd": True,
                     "canDisable": False,
                     "features": ["alert-rule", "chat-unfurl"],
-                    "aspects": {
-                        "alerts": [
-                            {
-                                "type": "info",
-                                "text": "The Slack integration adds a new Alert Rule action to all projects. To enable automatic notifications sent to Slack you must create a rule using the slack workspace action in your project settings.",
-                            }
-                        ]
-                    },
+                    "aspects": {},
                 },
                 "configOrganization": [],
                 "configData": {"installationType": "born_as_bot"},
@@ -165,11 +157,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["serverless"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/aws_lambda/setup/",
-                            "width": 600,
-                            "height": 600,
-                        },
                     },
                     {
                         "key": "bitbucket",
@@ -208,11 +195,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["issue-basic", "commits", "stacktrace-link"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/bitbucket/setup/",
-                            "width": 600,
-                            "height": 600,
-                        },
                     },
                     {
                         "key": "bitbucket_server",
@@ -239,11 +221,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["commits"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/bitbucket_server/setup/",
-                            "width": 1030,
-                            "height": 1000,
-                        },
                     },
                     {
                         "key": "discord",
@@ -270,11 +247,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["chat-unfurl", "alert-rule"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/discord/setup/",
-                            "width": 600,
-                            "height": 900,
-                        },
                     },
                     {
                         "key": "github",
@@ -288,7 +260,7 @@ class IntegrationExamples:
                                     "featureGate": "integrations-commits",
                                 },
                                 {
-                                    "description": "Create and link Sentry issue groups directly to a GitHub issue or pull\n        request in any of your repositories, providing a quick way to jump from\n        Sentry bug to tracked issue or PR!",
+                                    "description": "Create and link Sentry issue groups directly to a GitHub issue or pull\n        request in any of your repositories, providing a quick way to jump from\n        Sentry bug to tracked issue or PR.",
                                     "featureGate": "integrations-issue-basic",
                                 },
                                 {
@@ -313,11 +285,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["issue-basic", "commits", "codeowners", "stacktrace-link"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/github/setup/",
-                            "width": 1030,
-                            "height": 1000,
-                        },
                     },
                     {
                         "key": "github_enterprise",
@@ -331,7 +298,7 @@ class IntegrationExamples:
                                     "featureGate": "integrations-commits",
                                 },
                                 {
-                                    "description": "Create and link Sentry issue groups directly to a GitHub issue or pull\n        request in any of your repositories, providing a quick way to jump from\n        Sentry bug to tracked issue or PR!",
+                                    "description": "Create and link Sentry issue groups directly to a GitHub issue or pull\n        request in any of your repositories, providing a quick way to jump from\n        Sentry bug to tracked issue or PR.",
                                     "featureGate": "integrations-issue-basic",
                                 },
                                 {
@@ -372,11 +339,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["issue-basic", "commits", "codeowners", "stacktrace-link"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/github_enterprise/setup/",
-                            "width": 1030,
-                            "height": 1000,
-                        },
                     },
                     {
                         "key": "gitlab",
@@ -419,11 +381,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["issue-basic", "commits", "codeowners", "stacktrace-link"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/gitlab/setup/",
-                            "width": 1030,
-                            "height": 1000,
-                        },
                     },
                     {
                         "key": "jira",
@@ -433,7 +390,7 @@ class IntegrationExamples:
                             "description": "Connect your Sentry organization into one or more of your Jira cloud instances.\nGet started streamlining your bug squashing workflow by unifying your Sentry and\nJira instances together.",
                             "features": [
                                 {
-                                    "description": "Create and link Sentry issue groups directly to a Jira ticket in any of your\n        projects, providing a quick way to jump from a Sentry bug to tracked ticket!",
+                                    "description": "Create and link Sentry issue groups directly to a Jira ticket in any of your\n        projects, providing a quick way to jump from a Sentry bug to tracked ticket.",
                                     "featureGate": "integrations-issue-basic",
                                 },
                                 {
@@ -464,11 +421,6 @@ class IntegrationExamples:
                         "canAdd": False,
                         "canDisable": False,
                         "features": ["issue-basic", "ticket-rules", "issue-sync"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/jira/setup/",
-                            "width": 600,
-                            "height": 600,
-                        },
                     },
                     {
                         "key": "jira_server",
@@ -478,7 +430,7 @@ class IntegrationExamples:
                             "description": "Connect your Sentry organization into one or more of your Jira Server instances.\nGet started streamlining your bug squashing workflow by unifying your Sentry and\nJira instances together.",
                             "features": [
                                 {
-                                    "description": "Create and link Sentry issue groups directly to a Jira ticket in any of your\n        projects, providing a quick way to jump from Sentry bug to tracked ticket!",
+                                    "description": "Create and link Sentry issue groups directly to a Jira ticket in any of your\n        projects, providing a quick way to jump from Sentry bug to tracked ticket.",
                                     "featureGate": "integrations-issue-basic",
                                 },
                                 {
@@ -511,11 +463,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["issue-basic", "issue-sync"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/jira_server/setup/",
-                            "width": 1030,
-                            "height": 1000,
-                        },
                     },
                     {
                         "key": "msteams",
@@ -548,11 +495,6 @@ class IntegrationExamples:
                         "canAdd": False,
                         "canDisable": False,
                         "features": ["chat-unfurl", "alert-rule"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/msteams/setup/",
-                            "width": 600,
-                            "height": 600,
-                        },
                     },
                     {
                         "key": "opsgenie",
@@ -579,11 +521,6 @@ class IntegrationExamples:
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["incident-management", "alert-rule"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/opsgenie/setup/",
-                            "width": 600,
-                            "height": 600,
-                        },
                     },
                     {
                         "key": "pagerduty",
@@ -605,23 +542,11 @@ class IntegrationExamples:
                             "noun": "Installation",
                             "issue_url": "https://github.com/getsentry/sentry/issues/new?assignees=&labels=Component:%20Integrations&template=bug.yml&title=PagerDuty%20Integration%20Problem",
                             "source_url": "https://github.com/getsentry/sentry/tree/master/src/sentry/integrations/pagerduty",
-                            "aspects": {
-                                "alerts": [
-                                    {
-                                        "type": "info",
-                                        "text": "The PagerDuty integration adds a new Alert Rule action to all projects. To enable automatic notifications sent to PagerDuty you must create a rule using the PagerDuty action in your project settings.",
-                                    }
-                                ]
-                            },
+                            "aspects": {},
                         },
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["incident-management", "alert-rule"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/pagerduty/setup/",
-                            "width": 600,
-                            "height": 900,
-                        },
                     },
                     {
                         "key": "slack",
@@ -643,23 +568,11 @@ class IntegrationExamples:
                             "noun": "Workspace",
                             "issue_url": "https://github.com/getsentry/sentry/issues/new?assignees=&labels=Component:%20Integrations&template=bug.yml&title=Slack%20Integration%20Problem",
                             "source_url": "https://github.com/getsentry/sentry/tree/master/src/sentry/integrations/slack",
-                            "aspects": {
-                                "alerts": [
-                                    {
-                                        "type": "info",
-                                        "text": "The Slack integration adds a new Alert Rule action to all projects. To enable automatic notifications sent to Slack you must create a rule using the slack workspace action in your project settings.",
-                                    }
-                                ]
-                            },
+                            "aspects": {},
                         },
                         "canAdd": True,
                         "canDisable": False,
                         "features": ["chat-unfurl", "alert-rule"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/slack/setup/",
-                            "width": 600,
-                            "height": 900,
-                        },
                     },
                     {
                         "key": "vercel",
@@ -676,7 +589,7 @@ class IntegrationExamples:
                             "author": "The Sentry Team",
                             "noun": "Installation",
                             "issue_url": "https://github.com/getsentry/sentry/issues/new?assignees=&labels=Component:%20Integrations&template=bug.yml&title=Vercel%20Integration%20Problem",
-                            "source_url": "https://github.com/getsentry/sentry/tree/master/src/sentry/integrations/vercel",
+                            "source_url": "https://docs.sentry.io/integrations/deployment/vercel/",
                             "aspects": {
                                 "externalInstall": {
                                     "url": "https://vercel.com/integrations/sentry/add",
@@ -689,11 +602,6 @@ class IntegrationExamples:
                         "canAdd": False,
                         "canDisable": False,
                         "features": ["deployment"],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/vercel/setup/",
-                            "width": 600,
-                            "height": 600,
-                        },
                     },
                     {
                         "key": "vsts",
@@ -707,7 +615,7 @@ class IntegrationExamples:
                                     "featureGate": "integrations-commits",
                                 },
                                 {
-                                    "description": "Create and link Sentry issue groups directly to a Azure DevOps work item in any of\n        your projects, providing a quick way to jump from Sentry bug to tracked\n        work item!",
+                                    "description": "Create and link Sentry issue groups directly to a Azure DevOps work item in any of\n        your projects, providing a quick way to jump from Sentry bug to tracked\n        work item.",
                                     "featureGate": "integrations-issue-basic",
                                 },
                                 {
@@ -742,13 +650,237 @@ class IntegrationExamples:
                             "commits",
                             "issue-basic",
                         ],
-                        "setupDialog": {
-                            "url": "/organizations/devsentry-ecosystem/integrations/vsts/setup/",
-                            "width": 600,
-                            "height": 800,
-                        },
                     },
                 ]
+            },
+            status_codes=["200"],
+            response_only=True,
+        )
+    ]
+
+    LIST_DATA_FORWARDERS = [
+        OpenApiExample(
+            "List all data forwarders for an organization",
+            value=[
+                {
+                    "id": "1",
+                    "organizationId": "1",
+                    "isEnabled": True,
+                    "enrollNewProjects": True,
+                    "enrolledProjects": [],
+                    "provider": "sqs",
+                    "config": {
+                        "region": "us-east-1",
+                        "queue_url": "https://sqs.us-east-1.amazonaws.com/01234567890/sentry-errors.fifo",
+                        "s3_bucket": "sentry-errors-bucket",
+                        "access_key": "AKIAIOSFODNN7EXAMPLE",
+                        "secret_key": "wJalrXUtnFEMI1K7MDENGSbPxRfiCYEXAMPLEKEY",
+                        "message_group_id": "sentry-errors",
+                    },
+                    "projectConfigs": [],
+                    "dateAdded": "2025-11-01T00:00:00.000000Z",
+                    "dateUpdated": "2025-11-01T00:00:00.000000Z",
+                },
+                {
+                    "id": "2",
+                    "organizationId": "1",
+                    "isEnabled": True,
+                    "enrollNewProjects": False,
+                    "enrolledProjects": [
+                        {"id": "1", "slug": "proj-1", "platform": "javascript-react"},
+                        {"id": "2", "slug": "proj-2", "platform": "python-flask"},
+                    ],
+                    "provider": "segment",
+                    "config": {"write_key": "itA5bLOPNxccvZ9ON1NYg9EXAMPLEKEY"},
+                    "projectConfigs": [
+                        {
+                            "id": "1",
+                            "isEnabled": True,
+                            "dataForwarderId": "2",
+                            "project": {
+                                "id": "1",
+                                "slug": "proj-1",
+                                "platform": "javascript-react",
+                            },
+                            "overrides": {},
+                            "effectiveConfig": {"write_key": "itA5bLOPNxccvZ9ON1NYg9EXAMPLEKEY"},
+                            "dateAdded": "2025-11-01T00:00:00.000000Z",
+                            "dateUpdated": "2025-11-01T00:00:00.000000Z",
+                        },
+                        {
+                            "id": "2",
+                            "isEnabled": True,
+                            "dataForwarderId": "2",
+                            "project": {
+                                "id": "2",
+                                "slug": "proj-2",
+                                "platform": "python-flask",
+                            },
+                            "overrides": {},
+                            "effectiveConfig": {"write_key": "itA5bLOPNxccvZ9ON1NYg9EXAMPLEKEY"},
+                            "dateAdded": "2025-11-01T00:00:00.000000Z",
+                            "dateUpdated": "2025-11-01T00:00:00.000000Z",
+                        },
+                    ],
+                    "dateAdded": "2025-11-01T00:00:00.000000Z",
+                    "dateUpdated": "2025-11-01T00:00:00.000000Z",
+                },
+                {
+                    "id": "3",
+                    "organizationId": "1",
+                    "isEnabled": True,
+                    "enrollNewProjects": True,
+                    "enrolledProjects": [
+                        {"id": "1", "slug": "proj-1", "platform": "javascript-react"},
+                    ],
+                    "provider": "splunk",
+                    "config": {
+                        "index": "main",
+                        "token": "ab13cdef-45aa-1bcd-a123-bcEXAMPLEKEY",
+                        "source": "sentry",
+                        "instance_url": "https://prd-a-abcde.splunkcloud.com:8088",
+                    },
+                    "projectConfigs": [
+                        {
+                            "id": "3",
+                            "isEnabled": True,
+                            "dataForwarderId": "3",
+                            "project": {
+                                "id": "1",
+                                "slug": "proj-1",
+                                "platform": "javascript-react",
+                            },
+                            "overrides": {
+                                "source": "sentry-custom",
+                            },
+                            "effectiveConfig": {
+                                "index": "main",
+                                "token": "ab13cdef-45aa-1bcd-a123-bcEXAMPLEKEY",
+                                "source": "sentry-custom",
+                                "instance_url": "https://prd-a-abcde.splunkcloud.com:8088",
+                            },
+                            "dateAdded": "2025-11-01T00:00:00.000000Z",
+                            "dateUpdated": "2025-11-01T00:00:00.000000Z",
+                        }
+                    ],
+                    "dateAdded": "2025-11-01T00:00:00.000000Z",
+                    "dateUpdated": "2025-11-01T00:00:00.000000Z",
+                },
+            ],
+            status_codes=["200"],
+            response_only=True,
+        )
+    ]
+
+    GROUP_INTEGRATION_ISSUE_CONFIG = [
+        OpenApiExample(
+            "Config for creating a new external issue",
+            value={
+                "id": "123456",
+                "name": "Example Jira",
+                "icon": "https://example.atlassian.net/icon.png",
+                "domainName": "example.atlassian.net",
+                "accountType": None,
+                "scopes": None,
+                "outOfDate": None,
+                "missingFeatures": None,
+                "status": "active",
+                "provider": {
+                    "key": "jira",
+                    "slug": "jira",
+                    "name": "Jira",
+                    "canAdd": False,
+                    "canDisable": False,
+                    "features": ["issue-basic", "issue-sync", "ticket-rules"],
+                    "aspects": {},
+                },
+                "createIssueConfig": [
+                    {
+                        "name": "title",
+                        "label": "Title",
+                        "default": 'TypeError: Cannot read property "foo" of undefined',
+                        "type": "string",
+                        "required": True,
+                    },
+                    {
+                        "name": "description",
+                        "label": "Description",
+                        "default": "Sentry Issue: PROJECT-1\nhttps://example.sentry.io/issues/1/",
+                        "type": "textarea",
+                        "autosize": True,
+                        "maxRows": 10,
+                    },
+                ],
+            },
+            status_codes=["200"],
+            response_only=True,
+        ),
+        OpenApiExample(
+            "Config for linking an existing external issue",
+            value={
+                "id": "123456",
+                "name": "Example Jira",
+                "icon": "https://example.atlassian.net/icon.png",
+                "domainName": "example.atlassian.net",
+                "accountType": None,
+                "scopes": None,
+                "outOfDate": None,
+                "missingFeatures": None,
+                "status": "active",
+                "provider": {
+                    "key": "jira",
+                    "slug": "jira",
+                    "name": "Jira",
+                    "canAdd": False,
+                    "canDisable": False,
+                    "features": ["issue-basic", "issue-sync", "ticket-rules"],
+                    "aspects": {},
+                },
+                "linkIssueConfig": [
+                    {"name": "externalIssue", "label": "Issue", "default": "", "type": "string"}
+                ],
+            },
+            status_codes=["200"],
+            response_only=True,
+        ),
+    ]
+
+    EXTERNAL_ISSUE_LINK = [
+        OpenApiExample(
+            "Create or link an external issue",
+            value={
+                "id": 5,
+                "key": "PROJECT-123",
+                "url": "https://example.atlassian.net/browse/PROJECT-123",
+                "integrationId": 123456,
+                "displayName": "PROJECT-123",
+            },
+            status_codes=["201"],
+            response_only=True,
+        )
+    ]
+
+    SINGLE_DATA_FORWARDER = [
+        OpenApiExample(
+            "A data forwarder for an organization",
+            value={
+                "id": "1",
+                "organizationId": "1",
+                "isEnabled": True,
+                "enrollNewProjects": True,
+                "enrolledProjects": [],
+                "provider": "sqs",
+                "config": {
+                    "region": "us-east-1",
+                    "queue_url": "https://sqs.us-east-1.amazonaws.com/01234567890/sentry-errors.fifo",
+                    "s3_bucket": "sentry-errors-bucket",
+                    "access_key": "AKIAIOSFODNN7EXAMPLE",
+                    "secret_key": "wJalrXUtnFEMI1K7MDENGSbPxRfiCYEXAMPLEKEY",
+                    "message_group_id": "sentry-errors",
+                },
+                "projectConfigs": [],
+                "dateAdded": "2025-11-01T00:00:00.000000Z",
+                "dateUpdated": "2025-11-01T00:00:00.000000Z",
             },
             status_codes=["200"],
             response_only=True,

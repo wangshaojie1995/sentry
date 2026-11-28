@@ -1,33 +1,19 @@
-import styled from '@emotion/styled';
+import {Tag} from '@sentry/scraps/badge';
 
-import {space} from 'sentry/styles/space';
-import {PERFORMANCE_SCORE_COLORS} from 'sentry/views/insights/browser/webVitals/utils/performanceScoreColors';
 import {
   scoreToStatus,
   STATUS_TEXT,
 } from 'sentry/views/insights/browser/webVitals/utils/scoreToStatus';
 
-type Props = {
-  score: number;
-};
+type Props = {score: number};
 
 export function PerformanceBadge({score}: Props) {
   const status = scoreToStatus(score);
   return (
-    <Badge status={status}>
+    <Tag
+      variant={status === 'good' ? 'success' : status === 'bad' ? 'danger' : 'warning'}
+    >
       {STATUS_TEXT[status]} {score}
-    </Badge>
+    </Tag>
   );
 }
-
-export const Badge = styled('div')<{status: keyof typeof PERFORMANCE_SCORE_COLORS}>`
-  white-space: nowrap;
-  border-radius: 12px;
-  color: ${p => p.theme[PERFORMANCE_SCORE_COLORS[p.status].normal]};
-  background-color: ${p => p.theme[PERFORMANCE_SCORE_COLORS[p.status].light]};
-  border: solid 1px ${p => p.theme[PERFORMANCE_SCORE_COLORS[p.status].light]};
-  font-size: ${p => p.theme.fontSizeExtraSmall};
-  padding: 0 ${space(1)};
-  display: inline-block;
-  height: 17px;
-`;

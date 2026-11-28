@@ -11,7 +11,7 @@ from sentry.silo.base import SiloMode
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.silo import assume_test_silo_mode, control_silo_test
 from sentry.utils.http import absolute_uri
-from tests.sentry.utils.test_jwt import RS256_KEY, RS256_PUB_KEY
+from tests.sentry.utils.test_jwt import FUTURE_EXPIRATION, RS256_KEY, RS256_PUB_KEY
 
 
 @control_silo_test
@@ -21,26 +21,28 @@ class JiraUninstalledTest(APITestCase):
     shared_secret = "garden"
     path = "/extensions/jira/uninstalled/"
 
-    def jwt_token_secret(self):
+    def jwt_token_secret(self) -> str:
         jira_signing_algorithm = "HS256"
         return jwt.encode(
             {
                 "iss": self.external_id,
                 "aud": absolute_uri(),
                 "qsh": get_query_hash(self.path, method="POST", query_params={}),
+                "exp": FUTURE_EXPIRATION,
             },
             self.shared_secret,
             algorithm=jira_signing_algorithm,
             headers={"alg": jira_signing_algorithm},
         )
 
-    def jwt_token_cdn(self):
+    def jwt_token_cdn(self) -> str:
         jira_signing_algorithm = "RS256"
         return jwt.encode(
             {
                 "iss": self.external_id,
                 "aud": absolute_uri(),
                 "qsh": get_query_hash(self.path, method="POST", query_params={}),
+                "exp": FUTURE_EXPIRATION,
             },
             RS256_KEY,
             algorithm=jira_signing_algorithm,
@@ -49,7 +51,9 @@ class JiraUninstalledTest(APITestCase):
 
     @patch("sentry_sdk.set_tag")
     @patch("sentry.integrations.utils.scope.bind_organization_context")
-    def test_with_shared_secret(self, mock_bind_org_context: MagicMock, mock_set_tag: MagicMock):
+    def test_with_shared_secret(
+        self, mock_bind_org_context: MagicMock, mock_set_tag: MagicMock
+    ) -> None:
         org = self.organization
 
         integration = self.create_provider_integration(
@@ -67,7 +71,7 @@ class JiraUninstalledTest(APITestCase):
         integration = Integration.objects.get(id=integration.id)
 
         mock_set_tag.assert_any_call("integration_id", integration.id)
-        with assume_test_silo_mode(SiloMode.REGION):
+        with assume_test_silo_mode(SiloMode.CELL):
             mock_bind_org_context.assert_called_with(serialize_rpc_organization(org))
         assert integration.status == ObjectStatus.DISABLED
         assert resp.status_code == 200
@@ -75,7 +79,7 @@ class JiraUninstalledTest(APITestCase):
     @patch("sentry_sdk.set_tag")
     @patch("sentry.integrations.utils.scope.bind_organization_context")
     @responses.activate
-    def test_with_key_id(self, mock_bind_org_context: MagicMock, mock_set_tag: MagicMock):
+    def test_with_key_id(self, mock_bind_org_context: MagicMock, mock_set_tag: MagicMock) -> None:
         org = self.organization
 
         integration = self.create_provider_integration(
@@ -96,7 +100,7 @@ class JiraUninstalledTest(APITestCase):
         integration = Integration.objects.get(id=integration.id)
 
         mock_set_tag.assert_any_call("integration_id", integration.id)
-        with assume_test_silo_mode(SiloMode.REGION):
+        with assume_test_silo_mode(SiloMode.CELL):
             mock_bind_org_context.assert_called_with(serialize_rpc_organization(org))
         assert integration.status == ObjectStatus.DISABLED
         assert resp.status_code == 200

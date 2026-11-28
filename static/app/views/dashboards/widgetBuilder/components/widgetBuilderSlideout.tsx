@@ -1,87 +1,159 @@
-import {Fragment, useEffect, useRef, useState} from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type RefCallback,
+} from 'react';
 import {useTheme} from '@emotion/react';
-import styled from '@emotion/styled';
+import {IconArrow} from '@sentry/icons/arrow';
+import {IconClose} from '@sentry/icons/close';
 import isEqual from 'lodash/isEqual';
+import {createSerializer, useQueryStates} from 'nuqs';
 
-import {Button} from 'sentry/components/button';
-import {openConfirmModal} from 'sentry/components/confirm';
-import SlideOverPanel from 'sentry/components/slideOverPanel';
-import {IconClose} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {openConfirmModal} from '@sentry/scraps/confirm';
+import {useHotkeys} from '@sentry/scraps/hotkey';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {ExternalLink, Link} from '@sentry/scraps/link';
+import {useModal} from '@sentry/scraps/modal';
+import {SlideOverPanel} from '@sentry/scraps/slideOverPanel';
+import {Heading} from '@sentry/scraps/text';
+import {useMedia} from '@sentry/scraps/useMedia';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {Placeholder} from 'sentry/components/placeholder';
+import {t, tct} from 'sentry/locale';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {WidgetBuilderVersion} from 'sentry/utils/analytics/dashboardsAnalyticsEvents';
-import type {TableDataWithTitle} from 'sentry/utils/discover/discoverQuery';
-import useMedia from 'sentry/utils/useMedia';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useValidateWidgetQuery} from 'sentry/views/dashboards/hooks/useValidateWidget';
+import {generateFieldAsString} from 'sentry/utils/discover/fields';
+import {pageFilterParsers} from 'sentry/utils/url/pageFilterParsers';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {
+  DisplayType,
+  WidgetType,
   type DashboardDetails,
   type DashboardFilters,
-  DisplayType,
   type Widget,
 } from 'sentry/views/dashboards/types';
-import {animationTransitionSettings} from 'sentry/views/dashboards/widgetBuilder/components/common/animationSettings';
-import WidgetBuilderDatasetSelector from 'sentry/views/dashboards/widgetBuilder/components/datasetSelector';
-import WidgetBuilderFilterBar from 'sentry/views/dashboards/widgetBuilder/components/filtersBar';
-import WidgetBuilderGroupBySelector from 'sentry/views/dashboards/widgetBuilder/components/groupBySelector';
-import WidgetBuilderNameAndDescription from 'sentry/views/dashboards/widgetBuilder/components/nameAndDescFields';
 import {
-  type ThresholdMetaState,
-  WidgetPreviewContainer,
-} from 'sentry/views/dashboards/widgetBuilder/components/newWidgetBuilder';
-import WidgetBuilderQueryFilterBuilder from 'sentry/views/dashboards/widgetBuilder/components/queryFilterBuilder';
-import SaveButton from 'sentry/views/dashboards/widgetBuilder/components/saveButton';
-import WidgetBuilderSortBySelector from 'sentry/views/dashboards/widgetBuilder/components/sortBySelector';
-import ThresholdsSection from 'sentry/views/dashboards/widgetBuilder/components/thresholds';
-import WidgetBuilderTypeSelector from 'sentry/views/dashboards/widgetBuilder/components/typeSelector';
-import Visualize from 'sentry/views/dashboards/widgetBuilder/components/visualize';
-import WidgetTemplatesList from 'sentry/views/dashboards/widgetBuilder/components/widgetTemplatesList';
-import {useWidgetBuilderContext} from 'sentry/views/dashboards/widgetBuilder/contexts/widgetBuilderContext';
-import useDashboardWidgetSource from 'sentry/views/dashboards/widgetBuilder/hooks/useDashboardWidgetSource';
-import useIsEditingWidget from 'sentry/views/dashboards/widgetBuilder/hooks/useIsEditingWidget';
-import {convertBuilderStateToWidget} from 'sentry/views/dashboards/widgetBuilder/utils/convertBuilderStateToWidget';
+  doesDisplayTypeSupportThresholds,
+  usesTimeSeriesData,
+} from 'sentry/views/dashboards/utils';
+import {useWidgetBuilderContext} from 'sentry/views/dashboards/widgetBuilder/contexts/useWidgetBuilderContext';
+import {useCacheBuilderState} from 'sentry/views/dashboards/widgetBuilder/hooks/useCacheBuilderState';
+import {useDashboardWidgetSource} from 'sentry/views/dashboards/widgetBuilder/hooks/useDashboardWidgetSource';
+import {useDisableTransactionWidget} from 'sentry/views/dashboards/widgetBuilder/hooks/useDisableTransactionWidget';
+import {useIsEditingWidget} from 'sentry/views/dashboards/widgetBuilder/hooks/useIsEditingWidget';
+import {useSegmentSpanWidgetState} from 'sentry/views/dashboards/widgetBuilder/hooks/useSegmentSpanWidgetState';
+import {useTraceMetricsVisualizeModeState} from 'sentry/views/dashboards/widgetBuilder/hooks/useTraceMetricsVisualizeModeState';
+import {convertWidgetToBuilderState} from 'sentry/views/dashboards/widgetBuilder/utils/convertWidgetToBuilderStateParams';
+import {hasUnifiedTraceMetricsVisualize} from 'sentry/views/dashboards/widgetBuilder/utils/hasUnifiedTraceMetricsVisualize';
+import type {OnDataFetchedParams} from 'sentry/views/dashboards/widgetCard';
+import {readableConditions} from 'sentry/views/dashboards/widgetCard/widgetLLMContext';
+import {getDefaultWidgets} from 'sentry/views/dashboards/widgetLibrary/data';
+import {useLLMContext} from 'sentry/views/seerExplorer/contexts/llmContext';
+import {registerLLMContext} from 'sentry/views/seerExplorer/contexts/registerLLMContext';
+
+import {AxisRangeSection} from './axisRangeSection';
+import {WidgetBuilderDatasetSelector} from './datasetSelector';
+import {WidgetBuilderDescriptionField} from './descriptionField';
+import {WidgetBuilderFilterBar} from './filtersBar';
+import {WidgetBuilderGroupBySelector} from './groupBySelector';
+import {LegendTypeSelector} from './legendTypeSelector';
+import {WidgetBuilderNameAndDescription} from './nameAndDescFields';
+import {type ThresholdMetaState} from './newWidgetBuilder';
+import {WidgetBuilderQueryFilterBuilder} from './queryFilterBuilder';
+import {SaveButtonGroup} from './saveButtonGroup';
+import {WidgetBuilderSortBySelector} from './sortBySelector';
+import {ThresholdsSection} from './thresholds';
+import {WidgetBuilderTypeSelector} from './typeSelector';
+import {Visualize} from './visualize';
+import {WidgetPreviewContainer} from './widgetPreviewContainer';
+import {WidgetTemplatesList} from './widgetTemplatesList';
+import {WidgetBuilderXAxisSelector} from './xAxisSelector';
 
 type WidgetBuilderSlideoutProps = {
   dashboard: DashboardDetails;
   dashboardFilters: DashboardFilters;
-  isOpen: boolean;
-  isWidgetInvalid: boolean;
   onClose: () => void;
   onQueryConditionChange: (valid: boolean) => void;
-  onSave: ({index, widget}: {index: number; widget: Widget}) => void;
+  onSave: ({index, widget}: {index: number | undefined; widget: Widget}) => void;
   openWidgetTemplates: boolean;
   setIsPreviewDraggable: (draggable: boolean) => void;
   setOpenWidgetTemplates: (openWidgetTemplates: boolean) => void;
-  onDataFetched?: (tableData: TableDataWithTitle[]) => void;
+  isQueryConditionInvalid?: boolean;
+  onDataFetched?: (results: OnDataFetchedParams) => void;
   thresholdMetaState?: ThresholdMetaState;
+  widgetInterval?: string;
 };
 
-function WidgetBuilderSlideout({
-  isOpen,
+const serializePageFilters = createSerializer(pageFilterParsers);
+
+function WidgetBuilderSlideoutInner({
   onClose,
   onSave,
   onQueryConditionChange,
   dashboard,
   dashboardFilters,
   setIsPreviewDraggable,
-  isWidgetInvalid,
+  isQueryConditionInvalid,
   openWidgetTemplates,
   setOpenWidgetTemplates,
   onDataFetched,
   thresholdMetaState,
+  widgetInterval,
 }: WidgetBuilderSlideoutProps) {
   const organization = useOrganization();
-  const {state} = useWidgetBuilderContext();
+  const location = useLocation();
+  const [pageFilterQuery] = useQueryStates(pageFilterParsers);
+  const {visible: isModalVisible} = useModal();
+  const {state, dispatch} = useWidgetBuilderContext();
   const [initialState] = useState(state);
+  const [customizeFromLibrary, setCustomizeFromLibrary] = useState(false);
   const [error, setError] = useState<Record<string, any>>({});
   const theme = useTheme();
   const isEditing = useIsEditingWidget();
-  const source = useDashboardWidgetSource();
 
-  const validatedWidgetResponse = useValidateWidgetQuery(
-    convertBuilderStateToWidget(state)
-  );
+  // Push widget builder state into the LLM context tree for Seer Explorer.
+  useLLMContext({
+    priority: 1,
+    contextHint:
+      'Sentry widget builder. The user is configuring a dashboard widget. visualize is the y-axis metrics (timeseries) or the aggregate (big number/table). fields are group-by columns (timeseries) or visible columns (table). query filters the data and sort controls ordering.',
+    dashboardTitle: dashboard.title,
+    dashboardWidgetCount: dashboard.widgets.length,
+    dashboardFilters: dashboard.filters,
+    mode: isEditing ? 'editing' : 'creating',
+    title: state.title,
+    description: state.description,
+    dataset: state.dataset,
+    displayType: state.displayType,
+    visualize: state.yAxis?.map(generateFieldAsString),
+    fields: state.fields?.map(generateFieldAsString),
+    query: state.query?.map(readableConditions),
+    sort: state.sort?.map(s => (s.kind === 'desc' ? `-${s.field}` : s.field)),
+    thresholds: state.thresholds,
+    legendAlias: state.legendAlias,
+  });
+  const source = useDashboardWidgetSource();
+  const {cacheBuilderState} = useCacheBuilderState();
+  const {setSegmentSpanBuilderState} = useSegmentSpanWidgetState();
+  const disableTransactionWidget = useDisableTransactionWidget();
+  const isTransactionsWidget = state.dataset === WidgetType.TRANSACTIONS;
+  const [showTransactionsDeprecationAlert, setShowTransactionsDeprecationAlert] =
+    useState(
+      organization.features.includes('performance-transaction-deprecation-banner')
+    );
+  const traceMetricsVisualizeMode = useTraceMetricsVisualizeModeState({
+    disabled: hasUnifiedTraceMetricsVisualize(organization),
+  });
+
+  // Tracks whether the user has entered the metrics equation mode since we
+  // do not render the filter bar. The metrics equations UI has filters built in.
+  const isInEquationMode = traceMetricsVisualizeMode.isEquationMode;
 
   useEffect(() => {
     if (!openWidgetTemplates) {
@@ -99,185 +171,404 @@ function WidgetBuilderSlideout({
   }, [openWidgetTemplates, organization]);
 
   const title = openWidgetTemplates
-    ? t('Add from Widget Library')
+    ? t('Widget Library')
     : isEditing
       ? t('Edit Widget')
-      : t('Create Custom Widget');
-  const isChartWidget =
-    state.displayType !== DisplayType.BIG_NUMBER &&
-    state.displayType !== DisplayType.TABLE;
+      : t('Custom Widget Builder');
+  const isTimeSeriesWidget = usesTimeSeriesData(state.displayType);
+  const isCategoricalBarWidget = state.displayType === DisplayType.CATEGORICAL_BAR;
+  const isTextWidget = state.displayType === DisplayType.TEXT;
 
-  const customPreviewRef = useRef<HTMLDivElement>(null);
-  const templatesPreviewRef = useRef<HTMLDivElement>(null);
+  const showVisualizeSection = state.displayType !== DisplayType.DETAILS && !isTextWidget;
+  const showQueryFilterBuilder =
+    !isTextWidget &&
+    !(state.dataset === WidgetType.TRACEMETRICS && isInEquationMode) &&
+    !(state.dataset === WidgetType.ISSUE && usesTimeSeriesData(state.displayType));
 
-  const isSmallScreen = useMedia(`(max-width: ${theme.breakpoints.small})`);
-
-  const showSortByStep =
-    (isChartWidget && state.fields && state.fields.length > 0) ||
+  // Group By is used by time-series chart widgets and Trace Metrics equations
+  // to break down data by a field.
+  // - Time-series widgets: show Group By to allow breaking down by fields
+  // - Issue widgets: don't support Group By (issues have their own grouping)
+  // - Categorical Bar widgets: group by is not supported yet, but may be in the future
+  // - Text widgets: don't support Group By (no data visualization)
+  // - Trace Metrics equations with tables: no other way for selecting columns to group by
+  const isTraceMetricsEquationTable =
+    state.dataset === WidgetType.TRACEMETRICS &&
+    isInEquationMode &&
     state.displayType === DisplayType.TABLE;
+  const showGroupBySelector =
+    (isTimeSeriesWidget && !(state.dataset === WidgetType.ISSUE) && !isTextWidget) ||
+    isTraceMetricsEquationTable;
 
-  useEffect(() => {
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        setIsPreviewDraggable(!entry!.isIntersecting);
+  // X-Axis selector is only for Categorical Bar widgets, other chart widgets
+  // always use time as the X-axis
+  const showXAxisSelector = isCategoricalBarWidget;
+
+  // The slideout's mobile controls follow the viewport.
+  // oxlint-disable-next-line @sentry/scraps/prefer-container-responsive-props
+  const isSmallScreen = useMedia(`(max-width: ${theme.breakpoints.sm})`);
+
+  // Sort By controls the ordering of results.
+  // - Table: Always show to control row ordering
+  // - Line, Area, Bar (Time Series): Show to control which top N groups are displayed
+  // - Bar (Categorical): Show to control category ordering (like tables)
+  // - Text: don't need Sort By (no data)
+  const showSortByStep =
+    (isCategoricalBarWidget ||
+      (isTimeSeriesWidget && state.fields && state.fields.length > 0) ||
+      state.displayType === DisplayType.TABLE) &&
+    !isTextWidget;
+
+  // Dataset Selector is used by widgets to know which dataset to query.
+  // - Text: doesn't need a dataset because it does not query any data
+  // - Other widgets: need to select a dataset to query the appropriate data
+  const showDatasetSelector = !isTextWidget;
+
+  const observer = useMemo(
+    () =>
+      new IntersectionObserver(
+        ([entry]) => {
+          const isIntersecting = entry!.isIntersecting;
+          setIsPreviewDraggable(!isIntersecting);
+        },
+        {threshold: 0}
+      ),
+    [setIsPreviewDraggable]
+  );
+
+  const observeForDraggablePreview = useCallback<RefCallback<HTMLDivElement>>(
+    elem => {
+      if (elem) {
+        observer.observe(elem);
+      } else if (!elem) {
+        // According to React documentation and my observations of reality, this
+        // will never happen. According to TypeScript, it might. Better safe
+        // than sorry!
+        observer.disconnect();
+      }
+
+      return () => {
+        observer.disconnect();
+      };
+    },
+    [observer]
+  );
+
+  const onCloseWithModal = useCallback(() => {
+    openConfirmModal({
+      bypass: isEqual(initialState, state),
+      message: t('You have unsaved changes. Are you sure you want to leave?'),
+      priority: 'danger',
+      onConfirm: onClose,
+    });
+  }, [initialState, onClose, state]);
+
+  useHotkeys([
+    {
+      hotkey: 'Escape',
+      options: {preventDefault: false},
+      callback: (evt: KeyboardEvent) => {
+        if (!isModalVisible) {
+          evt.preventDefault();
+          onCloseWithModal();
+        }
       },
-      {threshold: 0}
-    );
+    },
+  ]);
 
-    // need two different refs to account for preview when customizing templates
-    if (customPreviewRef.current) {
-      observer.observe(customPreviewRef.current);
-    }
+  const returnToWidgetLibrary = () => {
+    setCustomizeFromLibrary(false);
+    setOpenWidgetTemplates(true);
+    // clears the widget to start fresh on the library page
+    dispatch({
+      type: 'SET_STATE',
+      payload: convertWidgetToBuilderState(
+        getDefaultWidgets(organization)[0] ?? ({} as Widget)
+      ),
+    });
+  };
 
-    if (templatesPreviewRef.current) {
-      observer.observe(templatesPreviewRef.current);
-    }
-
-    return () => observer.disconnect();
-  }, [setIsPreviewDraggable, openWidgetTemplates]);
+  const header = (
+    <Flex
+      align="center"
+      justify="between"
+      gap="md"
+      borderBottom="primary"
+      height="44px"
+      padding="0 lg"
+    >
+      <Flex align="center" minWidth="0">
+        {customizeFromLibrary && (
+          <Button
+            variant="transparent"
+            size="sm"
+            icon={<IconArrow direction="left" />}
+            aria-label={t('Back to Widget Library')}
+            tooltipProps={{title: t('Back to Widget Library')}}
+            onClick={returnToWidgetLibrary}
+          />
+        )}
+        <Flex padding="0 lg">
+          <Heading as="h2" size="md" ellipsis>
+            {title}
+          </Heading>
+        </Flex>
+      </Flex>
+      <Button
+        variant="transparent"
+        size="sm"
+        aria-label={t('Close Widget Builder')}
+        icon={<IconClose size="sm" />}
+        onClick={onCloseWithModal}
+      >
+        {t('Close')}
+      </Button>
+    </Flex>
+  );
 
   return (
-    <SlideOverPanel
-      collapsed={!isOpen}
-      slidePosition="left"
-      data-test-id="widget-slideout"
-      transitionProps={animationTransitionSettings}
-    >
-      <SlideoutHeaderWrapper>
-        <SlideoutTitle>{title}</SlideoutTitle>
-        <CloseButton
-          priority="link"
-          size="zero"
-          borderless
-          aria-label={t('Close Widget Builder')}
-          icon={<IconClose size="sm" />}
-          onClick={() => {
-            openConfirmModal({
-              bypass: isEqual(initialState, state),
-              message: t('You have unsaved changes. Are you sure you want to leave?'),
-              priority: 'danger',
-              onConfirm: onClose,
-            });
-          }}
-        >
-          {t('Close')}
-        </CloseButton>
-      </SlideoutHeaderWrapper>
-      <SlideoutBodyWrapper>
-        {!openWidgetTemplates ? (
+    <SlideOverPanel position="left" ariaLabel={title} data-test-id="widget-slideout">
+      {({isOpening}) => {
+        if (isOpening) {
+          return (
+            <Fragment>
+              {header}
+              <Stack gap="2xl" padding="2xl">
+                <Placeholder height="50px" />
+                <Placeholder height="50px" />
+                <Placeholder height="50px" />
+                <Placeholder height="200px" />
+              </Stack>
+            </Fragment>
+          );
+        }
+
+        return (
           <Fragment>
-            <Section>
-              <WidgetBuilderFilterBar />
-            </Section>
-            <Section>
-              <WidgetBuilderDatasetSelector />
-            </Section>
-            <Section>
-              <WidgetBuilderTypeSelector error={error} setError={setError} />
-            </Section>
-            <div ref={customPreviewRef}>
-              {isSmallScreen && (
+            {header}
+            <Container padding="2xl">
+              {isTransactionsWidget && showTransactionsDeprecationAlert && (
                 <Section>
-                  <WidgetPreviewContainer
-                    dashboard={dashboard}
-                    dashboardFilters={dashboardFilters}
-                    isWidgetInvalid={isWidgetInvalid}
-                    onDataFetched={onDataFetched}
-                    openWidgetTemplates={openWidgetTemplates}
-                  />
+                  <Alert
+                    variant="warning"
+                    trailingItems={
+                      <Button
+                        icon={<IconClose size="sm" />}
+                        aria-label={t('Close')}
+                        onClick={() => {
+                          setShowTransactionsDeprecationAlert(false);
+                        }}
+                        size="zero"
+                        variant="transparent"
+                      />
+                    }
+                  >
+                    {disableTransactionWidget && isEditing
+                      ? tct(
+                          'Editing of transaction-based widgets is disabled, as we migrate to the span dataset. To expedite and re-enable edit functionality, switch to the [spans] dataset below with the [code:is_transaction:true] filter. Please read these [FAQLink:FAQs] for more information.',
+                          {
+                            code: <code />,
+                            spans: (
+                              <Link
+                                // We need to do this otherwise the dashboard filters will change
+                                to={serializePageFilters(
+                                  location.pathname,
+                                  pageFilterQuery
+                                )}
+                                onClick={() => {
+                                  cacheBuilderState(state.dataset ?? WidgetType.ERRORS);
+                                  setSegmentSpanBuilderState();
+                                }}
+                              >
+                                {t('spans')}
+                              </Link>
+                            ),
+                            FAQLink: (
+                              <ExternalLink href="https://www.sentry.help/en/articles/13964151-faq-transactions-spans-migration" />
+                            ),
+                          }
+                        )
+                      : tct(
+                          'The transactions dataset is being deprecated. Please use the Spans dataset with the [code:is_transaction:true] filter instead. Please read these [FAQLink:FAQs] for more information.',
+                          {
+                            code: <code />,
+                            FAQLink: (
+                              <ExternalLink href="https://www.sentry.help/en/articles/13964151-faq-transactions-spans-migration" />
+                            ),
+                          }
+                        )}
+                  </Alert>
                 </Section>
               )}
-            </div>
-            <Section>
-              <Visualize error={error} setError={setError} />
-            </Section>
-            <Section>
-              <WidgetBuilderQueryFilterBuilder
-                onQueryConditionChange={onQueryConditionChange}
-                validatedWidgetResponse={validatedWidgetResponse}
-              />
-            </Section>
-            {state.displayType === DisplayType.BIG_NUMBER && (
-              <Section>
-                <ThresholdsSection
-                  dataType={thresholdMetaState?.dataType}
-                  dataUnit={thresholdMetaState?.dataUnit}
-                  error={error}
-                  setError={setError}
-                />
-              </Section>
-            )}
-            {isChartWidget && (
-              <Section>
-                <WidgetBuilderGroupBySelector
-                  validatedWidgetResponse={validatedWidgetResponse}
-                />
-              </Section>
-            )}
-            {showSortByStep && (
-              <Section>
-                <WidgetBuilderSortBySelector />
-              </Section>
-            )}
-            <Section>
-              <WidgetBuilderNameAndDescription error={error} setError={setError} />
-            </Section>
-            <SaveButton isEditing={isEditing} onSave={onSave} setError={setError} />
-          </Fragment>
-        ) : (
-          <Fragment>
-            <div ref={templatesPreviewRef}>
-              {isSmallScreen && (
-                <Section>
-                  <WidgetPreviewContainer
-                    dashboard={dashboard}
-                    dashboardFilters={dashboardFilters}
-                    isWidgetInvalid={isWidgetInvalid}
-                    onDataFetched={onDataFetched}
-                    openWidgetTemplates={openWidgetTemplates}
+              {openWidgetTemplates ? (
+                <Fragment>
+                  <div ref={observeForDraggablePreview}>
+                    {isSmallScreen && (
+                      <Section>
+                        <WidgetPreviewContainer
+                          dashboard={dashboard}
+                          dashboardFilters={dashboardFilters}
+                          widgetInterval={widgetInterval}
+                          isQueryConditionInvalid={isQueryConditionInvalid}
+                          onDataFetched={onDataFetched}
+                          openWidgetTemplates={openWidgetTemplates}
+                        />
+                      </Section>
+                    )}
+                  </div>
+                  {isSmallScreen && (
+                    <Section>
+                      <WidgetBuilderFilterBar
+                        releases={dashboard.filters?.release ?? []}
+                      />
+                    </Section>
+                  )}
+                  <WidgetTemplatesList
+                    onSave={onSave}
+                    setOpenWidgetTemplates={setOpenWidgetTemplates}
+                    setIsPreviewDraggable={setIsPreviewDraggable}
+                    setCustomizeFromLibrary={setCustomizeFromLibrary}
                   />
-                </Section>
+                </Fragment>
+              ) : (
+                <Fragment>
+                  <DisableTransactionWidget>
+                    <Section>
+                      <WidgetBuilderNameAndDescription
+                        error={error}
+                        setError={setError}
+                      />
+                    </Section>
+                  </DisableTransactionWidget>
+                  {showDatasetSelector && (
+                    <Section>
+                      <WidgetBuilderDatasetSelector />
+                    </Section>
+                  )}
+                  <DisableTransactionWidget>
+                    <Section>
+                      <WidgetBuilderTypeSelector error={error} setError={setError} />
+                      {isTimeSeriesWidget && <AxisRangeSection />}
+                      {isTimeSeriesWidget && <LegendTypeSelector />}
+                    </Section>
+                    {isTextWidget && (
+                      <Section>
+                        <WidgetBuilderDescriptionField
+                          rows={12}
+                          placeholder={t('Write your markdown here...')}
+                          autosize={false}
+                        />
+                      </Section>
+                    )}
+                    <div ref={observeForDraggablePreview}>
+                      {isSmallScreen && (
+                        <Section>
+                          <WidgetPreviewContainer
+                            dashboard={dashboard}
+                            dashboardFilters={dashboardFilters}
+                            widgetInterval={widgetInterval}
+                            isQueryConditionInvalid={isQueryConditionInvalid}
+                            onDataFetched={onDataFetched}
+                            openWidgetTemplates={openWidgetTemplates}
+                          />
+                        </Section>
+                      )}
+                    </div>
+                    {isSmallScreen && (
+                      <Section>
+                        <WidgetBuilderFilterBar
+                          releases={dashboard.filters?.release ?? []}
+                        />
+                      </Section>
+                    )}
+                    {showXAxisSelector && (
+                      <Section>
+                        <WidgetBuilderXAxisSelector />
+                      </Section>
+                    )}
+                    {showVisualizeSection && (
+                      <Section>
+                        <Visualize
+                          error={error}
+                          setError={setError}
+                          traceMetricsVisualizeMode={traceMetricsVisualizeMode}
+                        />
+                      </Section>
+                    )}
+                    {showQueryFilterBuilder && (
+                      <Section>
+                        <WidgetBuilderQueryFilterBuilder
+                          onQueryConditionChange={onQueryConditionChange}
+                        />
+                      </Section>
+                    )}
+                    {doesDisplayTypeSupportThresholds(state.displayType) && (
+                      <Section>
+                        <ThresholdsSection
+                          dataType={thresholdMetaState?.dataType}
+                          dataUnit={thresholdMetaState?.dataUnit}
+                          error={error}
+                          setError={setError}
+                        />
+                      </Section>
+                    )}
+                    {showGroupBySelector && (
+                      <Section>
+                        <WidgetBuilderGroupBySelector
+                          preserveAggregateFields={isTraceMetricsEquationTable}
+                        />
+                      </Section>
+                    )}
+                    {showSortByStep && (
+                      <Section>
+                        <WidgetBuilderSortBySelector />
+                      </Section>
+                    )}
+                  </DisableTransactionWidget>
+                  <SaveButtonGroup
+                    isEditing={isEditing}
+                    onSave={onSave}
+                    setError={setError}
+                    onClose={onCloseWithModal}
+                  />
+                </Fragment>
               )}
-            </div>
-            <WidgetTemplatesList
-              onSave={onSave}
-              setOpenWidgetTemplates={setOpenWidgetTemplates}
-              setIsPreviewDraggable={setIsPreviewDraggable}
-            />
+            </Container>
           </Fragment>
-        )}
-      </SlideoutBodyWrapper>
+        );
+      }}
     </SlideOverPanel>
   );
 }
 
-export default WidgetBuilderSlideout;
+export const WidgetBuilderSlideout = registerLLMContext(
+  'widget-builder',
+  WidgetBuilderSlideoutInner
+);
 
-const CloseButton = styled(Button)`
-  color: ${p => p.theme.gray300};
-  height: fit-content;
-  &:hover {
-    color: ${p => p.theme.gray400};
+function Section({children}: {children: React.ReactNode}) {
+  return (
+    <Container marginBottom="2xl">
+      <ErrorBoundary mini>{children}</ErrorBoundary>
+    </Container>
+  );
+}
+
+type DisableModeProps = {children: React.ReactNode};
+
+function DisableTransactionWidget({children}: DisableModeProps) {
+  const disableTransactionWidget = useDisableTransactionWidget();
+
+  if (!disableTransactionWidget) {
+    return children;
   }
-  z-index: 100;
-`;
 
-const SlideoutTitle = styled('h5')`
-  margin: 0;
-`;
-
-const SlideoutHeaderWrapper = styled('div')`
-  padding: ${space(3)} ${space(4)};
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid ${p => p.theme.border};
-`;
-
-const SlideoutBodyWrapper = styled('div')`
-  padding: ${space(4)};
-`;
-
-const Section = styled('div')`
-  margin-bottom: 24px;
-`;
+  return (
+    <div
+      data-test-id="transaction-widget-disabled-wrapper"
+      style={{opacity: 0.6, cursor: 'not-allowed'}}
+    >
+      <div style={{pointerEvents: 'none'}}>{children}</div>
+    </div>
+  );
+}

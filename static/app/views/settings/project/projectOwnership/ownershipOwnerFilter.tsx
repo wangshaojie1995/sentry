@@ -1,10 +1,12 @@
 import {Fragment, useMemo} from 'react';
 import styled from '@emotion/styled';
+import {IconUser} from '@sentry/icons/user';
 
-import ActorAvatar from 'sentry/components/avatar/actorAvatar';
-import Badge from 'sentry/components/badge/badge';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import {IconUser} from 'sentry/icons';
+import {ActorAvatar} from '@sentry/scraps/avatar';
+import {Badge} from '@sentry/scraps/badge';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
 import {t} from 'sentry/locale';
 import type {Actor} from 'sentry/types/core';
 
@@ -52,7 +54,7 @@ export function OwnershipOwnerFilter({
     <CompactSelect
       multiple
       clearable
-      searchable
+      search
       menuTitle={t('Filter owners')}
       options={actorOptions}
       value={selectedTeams}
@@ -63,15 +65,18 @@ export function OwnershipOwnerFilter({
         }
         return handleChangeFilter(opts.map(opt => opt.value));
       }}
-      triggerLabel={
-        <Fragment>
-          {label}
-          {!isMyTeams && selectedTeams.length > 1 && (
-            <StyledBadge text={`+${selectedTeams.length - 1}`} />
-          )}
-        </Fragment>
-      }
-      triggerProps={{icon: <IconUser />}}
+      trigger={triggerProps => (
+        <OverlayTrigger.Button {...triggerProps} icon={<IconUser />}>
+          {
+            <Fragment>
+              {label}
+              {!isMyTeams && selectedTeams.length > 1 && (
+                <StyledBadge variant="muted">{`+${selectedTeams.length - 1}`}</StyledBadge>
+              )}
+            </Fragment>
+          }
+        </OverlayTrigger.Button>
+      )}
     />
   );
 }

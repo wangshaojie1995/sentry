@@ -1,0 +1,181 @@
+import styled from '@emotion/styled';
+import {IconClock} from '@sentry/icons/clock';
+import {IconFile} from '@sentry/icons/file';
+import {IconJson} from '@sentry/icons/json';
+import {IconMobile} from '@sentry/icons/mobile';
+import type {UseQueryResult} from '@tanstack/react-query';
+import {PlatformIcon} from 'platformicons';
+
+import {CodeBlock} from '@sentry/scraps/codeBlock';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {Flex} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import * as Layout from 'sentry/components/layouts/thirds';
+import {Placeholder} from 'sentry/components/placeholder';
+import {PreprodBuildsDisplay} from 'sentry/components/preprod/preprodBuildsDisplay';
+import {t} from 'sentry/locale';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {TopBar} from 'sentry/views/navigation/topBar';
+import {AppIcon} from 'sentry/views/preprod/components/appIcon';
+import {
+  getBuildNumber,
+  type BuildDetailsApiResponse,
+} from 'sentry/views/preprod/types/buildDetailsTypes';
+import {
+  getLabels,
+  getReadableArtifactTypeLabel,
+  getReadableArtifactTypeTooltip,
+  getReadablePlatformLabel,
+} from 'sentry/views/preprod/utils/labelUtils';
+import {makeReleasesUrl} from 'sentry/views/preprod/utils/releasesUrl';
+
+interface BuildInstallHeaderProps {
+  buildDetailsQuery: UseQueryResult<BuildDetailsApiResponse>;
+  projectId?: string;
+}
+
+export function BuildInstallHeader(props: BuildInstallHeaderProps) {
+  const organization = useOrganization();
+  const {buildDetailsQuery, projectId} = props;
+  const {
+    data: buildDetailsData,
+    isPending: isBuildDetailsPending,
+    isError: isBuildDetailsError,
+  } = buildDetailsQuery;
+
+  const releasesCrumb = {
+    type: 'link' as const,
+    to: makeReleasesUrl(organization.slug, projectId, {
+      display: PreprodBuildsDisplay.DISTRIBUTION,
+      query: 'installable:true',
+    }),
+    label: t('Releases'),
+  };
+
+  if (isBuildDetailsPending) {
+    return (
+      <Layout.HeaderContent>
+        <TopBar.Slot
+          name="breadcrumbs"
+          title={{type: 'page-title', label: t('Releases')}}
+        />
+        <Flex gap="lg" wrap="wrap" align="center">
+          <Placeholder width="120px" height="16px" />
+          <Placeholder width="160px" height="16px" />
+          <Placeholder width="180px" height="16px" />
+        </Flex>
+      </Layout.HeaderContent>
+    );
+  }
+
+  if (isBuildDetailsError || !buildDetailsData) {
+    return (
+      <Layout.HeaderContent>
+        <TopBar.Slot
+          name="breadcrumbs"
+          title={{type: 'page-title', label: t('Releases')}}
+        />
+      </Layout.HeaderContent>
+    );
+  }
+
+  const appInfo = buildDetailsData.app_info;
+  const buildDate = appInfo.date_built || appInfo.date_added;
+  const labels = getLabels(appInfo.platform ?? undefined);
+  const version = appInfo.version;
+  const buildNumber = getBuildNumber(appInfo);
+  const versionTitle = version
+    ? `v${version}${buildNumber ? ` (${buildNumber})` : ''}`
+    : undefined;
+
+  return (
+    <Layout.HeaderContent>
+      <TopBar.Slot
+        name="breadcrumbs"
+        title={{
+          type: 'page-title',
+          label: [appInfo.name, versionTitle].filter(Boolean).join(' - ') || t('Install'),
+          leadingGraphic: appInfo.name && (
+            <AppIcon
+              appName={appInfo.name}
+              appIconId={appInfo.app_icon_id}
+              projectId={projectId}
+              size={16}
+            />
+          ),
+        }}
+        items={[releasesCrumb]}
+      />
+      <Flex gap="lg" wrap="wrap" align="center">
+        {appInfo.platform ? (
+          <Tooltip title={t('Platform')}>
+            <Flex gap="2xs" align="center">
+              <Flex align="center" justify="center" width="24px" height="24px">
+                <PlatformIcon platform={appInfo.platform} alt="" />
+              </Flex>
+              <Text size="sm" variant="muted">
+                {getReadablePlatformLabel(appInfo.platform)}
+              </Text>
+            </Flex>
+          </Tooltip>
+        ) : null}
+        {appInfo.app_id ? (
+          <Tooltip title={labels.appId}>
+            <Flex gap="2xs" align="center">
+              <Flex align="center" justify="center" width="24px" height="24px">
+                <IconJson />
+              </Flex>
+              <Text size="sm" variant="muted">
+                {appInfo.app_id}
+              </Text>
+            </Flex>
+          </Tooltip>
+        ) : null}
+        {buildDate && (
+          <Tooltip
+            title={appInfo.date_built ? t('App build time') : t('App upload time')}
+          >
+            <Flex gap="2xs" align="center">
+              <Flex align="center" justify="center" width="24px" height="24px">
+                <IconClock />
+              </Flex>
+              <Text size="sm" variant="muted">
+                <DateTime date={buildDate} precision="second" showTimezone />
+              </Text>
+            </Flex>
+          </Tooltip>
+        )}
+        {appInfo.build_configuration ? (
+          <Tooltip title={labels.buildConfiguration}>
+            <Flex gap="2xs" align="center">
+              <Flex align="center" justify="center" width="24px" height="24px">
+                <IconMobile />
+              </Flex>
+              <InlineCodeSnippet data-render-inline hideCopyButton>
+                {appInfo.build_configuration}
+              </InlineCodeSnippet>
+            </Flex>
+          </Tooltip>
+        ) : null}
+        {appInfo.artifact_type !== null && appInfo.artifact_type !== undefined ? (
+          <Tooltip title={getReadableArtifactTypeTooltip(appInfo.artifact_type)}>
+            <Flex gap="2xs" align="center">
+              <Flex align="center" justify="center" width="24px" height="24px">
+                <IconFile />
+              </Flex>
+              <Text size="sm" variant="muted">
+                {getReadableArtifactTypeLabel(appInfo.artifact_type)}
+              </Text>
+            </Flex>
+          </Tooltip>
+        ) : null}
+      </Flex>
+    </Layout.HeaderContent>
+  );
+}
+
+const InlineCodeSnippet = styled(CodeBlock)`
+  padding: ${p => p.theme.space['2xs']} ${p => p.theme.space.xs};
+`;

@@ -9,6 +9,7 @@ import {formatColorForSpan} from 'sentry/utils/profiling/gl/utils';
 import type {SpanChartRenderer2D} from 'sentry/utils/profiling/renderers/spansRenderer';
 import type {SpanChart, SpanChartNode} from 'sentry/utils/profiling/spanChart';
 import {Rect} from 'sentry/utils/profiling/speedscope';
+import {SpanFields} from 'sentry/views/insights/types';
 
 import {
   FlamegraphTooltipColorIndicator,
@@ -16,15 +17,11 @@ import {
   FlamegraphTooltipTimelineInfo,
 } from './flamegraphTooltip';
 
-export function formatWeightToTransactionDuration(
-  span: SpanChartNode,
-  spanChart: SpanChart
-) {
+function formatWeightToTransactionDuration(span: SpanChartNode, spanChart: SpanChart) {
   return `(${Math.round((span.duration / spanChart.root.duration) * 100)}%)`;
 }
 
-export interface FlamegraphSpanTooltipProps {
-  canvasBounds: Rect;
+interface FlamegraphSpanTooltipProps {
   configSpaceCursor: vec2;
   hoveredNode: SpanChartNode;
   spanChart: SpanChart;
@@ -34,7 +31,6 @@ export interface FlamegraphSpanTooltipProps {
 }
 
 export function FlamegraphSpanTooltip({
-  canvasBounds,
   configSpaceCursor,
   spansCanvas,
   spanChart,
@@ -52,16 +48,11 @@ export function FlamegraphSpanTooltip({
   }, [spansView, hoveredNode]);
 
   return (
-    <BoundTooltip
-      cursor={configSpaceCursor}
-      canvas={spansCanvas}
-      canvasBounds={canvasBounds}
-      canvasView={spansView}
-    >
+    <BoundTooltip cursor={configSpaceCursor} canvas={spansCanvas} canvasView={spansView}>
       <FlamegraphTooltipFrameMainInfo>
         <FlamegraphTooltipColorIndicator
           backgroundImage={
-            hoveredNode.node.span.op === 'missing span instrumentation'
+            hoveredNode.node.span[SpanFields.SPAN_OP] === 'missing span instrumentation'
               ? `url(${spansRenderer.patternDataUrl})`
               : 'none'
           }
@@ -71,9 +62,11 @@ export function FlamegraphSpanTooltip({
         {formatWeightToTransactionDuration(hoveredNode, spanChart)} {hoveredNode.text}
       </FlamegraphTooltipFrameMainInfo>
       <FlamegraphTooltipTimelineInfo>
-        {hoveredNode.node.span.op ? `${t('op')}:${hoveredNode.node.span.op} ` : null}
-        {hoveredNode.node.span.status
-          ? `${t('status')}:${hoveredNode.node.span.status}`
+        {hoveredNode.node.span[SpanFields.SPAN_OP]
+          ? `${t('op')}:${hoveredNode.node.span[SpanFields.SPAN_OP]} `
+          : null}
+        {hoveredNode.node.span[SpanFields.TRACE_STATUS]
+          ? `${t('status')}:${hoveredNode.node.span[SpanFields.TRACE_STATUS]}`
           : null}
       </FlamegraphTooltipTimelineInfo>
       <FlamegraphTooltipTimelineInfo>

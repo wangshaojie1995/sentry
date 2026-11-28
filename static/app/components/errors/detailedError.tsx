@@ -1,12 +1,13 @@
 import styled from '@emotion/styled';
+import {IconFlag} from '@sentry/icons/flag';
+import {SvgIcon} from '@sentry/icons/svgIcon';
 import * as Sentry from '@sentry/react';
 
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Grid} from '@sentry/scraps/layout';
+
 import {getLastEventId} from 'sentry/bootstrap/initializeSdk';
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import {IconFlag} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 
 type Props = {
   /**
@@ -28,14 +29,20 @@ type Props = {
   onRetry?: (e: React.MouseEvent) => void;
 };
 
-function DetailedError({className, heading, message, onRetry, hideSupportLinks}: Props) {
+export function DetailedError({
+  className,
+  heading,
+  message,
+  onRetry,
+  hideSupportLinks,
+}: Props) {
   const showFooter = !!onRetry || !hideSupportLinks;
   const lastEventId = getLastEventId();
 
   return (
     <Wrapper className={className}>
       <ErrorHeading>
-        <IconFlag size="md" color="errorText" />
+        <IconFlag size="md" variant="danger" />
         {heading}
       </ErrorHeading>
 
@@ -46,10 +53,10 @@ function DetailedError({className, heading, message, onRetry, hideSupportLinks}:
           <div>{onRetry && <Button onClick={onRetry}>{t('Retry')}</Button>}</div>
 
           {!hideSupportLinks && (
-            <ButtonBar gap={1.5}>
+            <Grid flow="column" align="center" gap="lg">
               {lastEventId && (
                 <Button
-                  priority="link"
+                  variant="link"
                   onClick={e => {
                     e.preventDefault();
                     Sentry.showReportDialog({eventId: lastEventId});
@@ -58,13 +65,13 @@ function DetailedError({className, heading, message, onRetry, hideSupportLinks}:
                   {t('Fill out a report')}
                 </Button>
               )}
-              <LinkButton priority="link" external href="https://status.sentry.io/">
+              <LinkButton variant="link" external href="https://status.sentry.io/">
                 {t('Service status')}
               </LinkButton>
-              <LinkButton priority="link" external href="https://sentry.io/support/">
+              <LinkButton variant="link" external href="https://sentry.io/support/">
                 {t('Contact support')}
               </LinkButton>
-            </ButtonBar>
+            </Grid>
           )}
         </ErrorFooter>
       )}
@@ -73,25 +80,23 @@ function DetailedError({className, heading, message, onRetry, hideSupportLinks}:
 }
 
 const Wrapper = styled('div')`
-  margin: ${space(2)} auto 0 auto;
-  padding: ${space(2)};
-  width: max-content;
+  margin: ${p => p.theme.space.xl} auto 0 auto;
+  padding: ${p => p.theme.space.xl};
+  width: fit-content;
 `;
 
 const ErrorHeading = styled('h4')`
   display: flex;
-  gap: ${space(1.5)};
+  gap: ${p => p.theme.space.lg};
   align-items: center;
-  margin-left: calc(-1 * (${p => p.theme.iconSizes.md} + ${space(1.5)}));
+  margin-left: calc(-1 * (${() => SvgIcon.ICON_SIZES.md} + ${p => p.theme.space.lg}));
 `;
 
 const ErrorFooter = styled('div')`
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-top: ${space(2)};
-  border-top: 1px solid ${p => p.theme.innerBorder};
-  padding-top: ${space(2)};
+  margin-top: ${p => p.theme.space.xl};
+  border-top: 1px solid ${p => p.theme.tokens.border.secondary};
+  padding-top: ${p => p.theme.space.xl};
 `;
-
-export default DetailedError;

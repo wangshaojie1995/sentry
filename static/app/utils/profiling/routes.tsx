@@ -4,155 +4,70 @@ import type {Location, LocationDescriptor, Path} from 'history';
 import type {Organization} from 'sentry/types/organization';
 import type {Trace} from 'sentry/types/profiling/core';
 import type {Project} from 'sentry/types/project';
+
 import {
   isContinuousProfileReference,
   isTransactionProfileReference,
-} from 'sentry/utils/profiling/guards/profile';
+} from './guards/profile';
 
-export function generateProfilingRoute({orgSlug}: {orgSlug: Organization['slug']}): Path {
-  return `/organizations/${orgSlug}/profiling/`;
-}
+const PROFILING_BASE_PATHNAME = 'explore/profiles';
 
-export function generateProfileSummaryRoute({
-  orgSlug,
-  projectSlug,
-}: {
-  orgSlug: Organization['slug'];
-  projectSlug: Project['slug'];
-}): Path {
-  return `/organizations/${orgSlug}/profiling/summary/${projectSlug}/`;
+export const PROFILE_CONTEXT_WINDOW_MS = 100;
+
+function generateProfilingRoute({organization}: {organization: Organization}): Path {
+  return `/organizations/${organization.slug}/${PROFILING_BASE_PATHNAME}/`;
 }
 
 export function generateProfileFlamechartRoute({
-  orgSlug,
+  organization,
   projectSlug,
   profileId,
 }: {
-  orgSlug: Organization['slug'];
+  organization: Organization;
   profileId: Trace['id'];
   projectSlug: Project['slug'];
 }): string {
-  return `/organizations/${orgSlug}/profiling/profile/${projectSlug}/${profileId}/flamegraph/`;
+  return `/organizations/${organization.slug}/${PROFILING_BASE_PATHNAME}/profile/${projectSlug}/${profileId}/flamegraph/`;
 }
 
-export function generateContinuousProfileFlamechartRoute({
-  orgSlug,
+function generateContinuousProfileFlamechartRoute({
+  organization,
   projectSlug,
 }: {
-  orgSlug: Organization['slug'];
+  organization: Organization;
   projectSlug: Project['slug'];
 }): string {
-  return `/organizations/${orgSlug}/profiling/profile/${projectSlug}/flamegraph/`;
-}
-
-export function generateProfileDifferentialFlamegraphRoute({
-  orgSlug,
-  projectSlug,
-}: {
-  orgSlug: Organization['slug'];
-  projectSlug: Project['slug'];
-}): string {
-  return `/organizations/${orgSlug}/profiling/profile/${projectSlug}/differential-flamegraph/`;
-}
-
-export function generateProfileDifferentialFlamegraphRouteWithQuery({
-  orgSlug,
-  projectSlug,
-  query,
-  fingerprint,
-  transaction,
-  breakpoint,
-}: {
-  breakpoint: number;
-  fingerprint: number;
-  orgSlug: Organization['slug'];
-  projectSlug: Project['slug'];
-  transaction: string;
-  query?: Location['query'];
-}): LocationDescriptor {
-  const pathname = generateProfileDifferentialFlamegraphRoute({orgSlug, projectSlug});
-  return {
-    pathname,
-    query: {
-      ...query,
-      transaction,
-      fingerprint,
-      breakpoint,
-    },
-  };
-}
-
-export function generateProfileDetailsRoute({
-  orgSlug,
-  projectSlug,
-  profileId,
-}: {
-  orgSlug: Organization['slug'];
-  profileId: Trace['id'];
-  projectSlug: Project['slug'];
-}): string {
-  return `/organizations/${orgSlug}/profiling/profile/${projectSlug}/${profileId}/details/`;
+  return `/organizations/${organization.slug}/${PROFILING_BASE_PATHNAME}/profile/${projectSlug}/flamegraph/`;
 }
 
 export function generateProfilingRouteWithQuery({
-  orgSlug,
+  organization,
   query,
 }: {
-  orgSlug: Organization['slug'];
+  organization: Organization;
   query?: Location['query'];
 }): LocationDescriptor {
-  const pathname = generateProfilingRoute({orgSlug});
-  return {
-    pathname,
-    query,
-  };
-}
-
-export function generateProfileSummaryRouteWithQuery({
-  orgSlug,
-  projectSlug,
-  transaction,
-  query,
-}: {
-  orgSlug: Organization['slug'];
-  projectSlug: Project['slug'];
-  transaction: string;
-  query?: Location['query'];
-}): LocationDescriptor {
-  const pathname = generateProfileSummaryRoute({orgSlug, projectSlug});
-  return {
-    pathname,
-    query: {
-      ...query,
-      transaction,
-    },
-  };
+  const pathname = generateProfilingRoute({organization});
+  return {pathname, query};
 }
 
 export function generateProfileFlamechartRouteWithQuery({
-  orgSlug,
+  organization,
   projectSlug,
   profileId,
   query,
 }: {
-  orgSlug: Organization['slug'];
+  organization: Organization;
   profileId: Trace['id'];
   projectSlug: Project['slug'];
   query?: Location['query'];
 }): LocationDescriptor {
-  const pathname = generateProfileFlamechartRoute({
-    orgSlug,
-    projectSlug,
-    profileId,
-  });
-  return {
-    pathname,
-    query,
-  };
+  const pathname = generateProfileFlamechartRoute({organization, projectSlug, profileId});
+  return {pathname, query};
 }
 
 export function generateContinuousProfileFlamechartRouteWithQuery({
-  orgSlug,
+  organization,
   projectSlug,
   profilerId,
   start,
@@ -162,7 +77,7 @@ export function generateContinuousProfileFlamechartRouteWithQuery({
   framePackage,
 }: {
   end: string;
-  orgSlug: Organization['slug'];
+  organization: Organization;
   profilerId: string;
   projectSlug: Project['slug'];
   start: string;
@@ -170,26 +85,16 @@ export function generateContinuousProfileFlamechartRouteWithQuery({
   framePackage?: string | undefined;
   query?: Location['query'];
 }): LocationDescriptor {
-  const pathname = generateContinuousProfileFlamechartRoute({
-    orgSlug,
-    projectSlug,
-  });
+  const pathname = generateContinuousProfileFlamechartRoute({organization, projectSlug});
 
   return {
     pathname,
-    query: dropUndefinedKeys({
-      profilerId,
-      start,
-      end,
-      frameName,
-      framePackage,
-      ...query,
-    }),
+    query: dropUndefinedKeys({profilerId, start, end, frameName, framePackage, ...query}),
   };
 }
 
 export function generateProfileFlamechartRouteWithHighlightFrame({
-  orgSlug,
+  organization,
   projectSlug,
   profileId,
   frameName,
@@ -198,46 +103,38 @@ export function generateProfileFlamechartRouteWithHighlightFrame({
 }: {
   frameName: string;
   framePackage: string | undefined;
-  orgSlug: Organization['slug'];
+  organization: Organization;
   profileId: Trace['id'];
   projectSlug: Project['slug'];
   query?: Location['query'];
 }): LocationDescriptor {
   return generateProfileFlamechartRouteWithQuery({
-    orgSlug,
+    organization,
     projectSlug,
     profileId,
-    query: {
-      ...query,
-      frameName,
-      framePackage,
-    },
+    query: {...query, frameName, framePackage},
   });
 }
 
 export function generateProfileRouteFromProfileReference({
-  orgSlug,
+  organization,
   projectSlug,
   frameName,
   framePackage,
   reference,
-  query,
 }: {
-  frameName: string;
-  framePackage: string | undefined;
-  orgSlug: Organization['slug'];
+  organization: Organization;
   projectSlug: Project['slug'];
   reference: Profiling.BaseProfileReference | Profiling.ProfileReference;
-  query?: Location['query'];
+  frameName?: string;
+  framePackage?: string;
 }): LocationDescriptor {
   if (typeof reference === 'string') {
-    return generateProfileFlamechartRouteWithHighlightFrame({
-      orgSlug,
+    return generateProfileFlamechartRouteWithQuery({
+      organization,
       projectSlug,
       profileId: reference,
-      frameName,
-      framePackage,
-      query,
+      query: {frameName, framePackage},
     });
   }
 
@@ -245,29 +142,30 @@ export function generateProfileRouteFromProfileReference({
     const eventId = 'transaction_id' in reference ? reference.transaction_id : undefined;
 
     return generateContinuousProfileFlamechartRouteWithQuery({
-      orgSlug,
+      organization,
       projectSlug,
       profilerId: reference.profiler_id,
       frameName,
       framePackage,
-      start: new Date(reference.start * 1e3).toISOString(),
-      end: new Date(reference.end * 1e3).toISOString(),
+      // when converting to a timestamp, we round the start timestamp down and round
+      // the end timestamp up to the millisecond to ensure we capture the full profile
+      start: new Date(Math.floor(reference.start * 1e3)).toISOString(),
+      end: new Date(Math.ceil(reference.end * 1e3)).toISOString(),
       query: dropUndefinedKeys({
-        ...query,
         frameName,
         framePackage,
         eventId,
-        tid: reference.thread_id as unknown as string,
+        tid: reference.thread_id,
       }),
     });
   }
 
   if (isTransactionProfileReference(reference)) {
     return generateProfileFlamechartRouteWithQuery({
-      orgSlug,
+      organization,
       projectSlug,
       profileId: reference.profile_id,
-      query: dropUndefinedKeys({...query, frameName, framePackage}),
+      query: dropUndefinedKeys({frameName, framePackage}),
     });
   }
 

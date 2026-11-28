@@ -1,39 +1,46 @@
 import styled from '@emotion/styled';
 
-import FeatureBadge from 'sentry/components/badge/featureBadge';
-import Checkbox from 'sentry/components/checkbox';
-import {Tooltip} from 'sentry/components/tooltip';
+import {FeatureBadge} from '@sentry/scraps/badge';
+import {Checkbox} from '@sentry/scraps/checkbox';
+import {Flex, Grid} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Organization} from 'sentry/types/organization';
-import withOrganization from 'sentry/utils/withOrganization';
-import type {EVENT_CHOICES} from 'sentry/views/settings/organizationDeveloperSettings/constants';
-import {PERMISSIONS_MAP} from 'sentry/views/settings/organizationDeveloperSettings/constants';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import type {EVENT_CHOICES, WebhookSubscription} from './constants';
+import {
+  PERMISSIONS_MAP,
+  RESOURCE_EVENTS,
+  webhookEventLabel,
+  webhookResourceLabel,
+} from './constants';
 
 type Resource = (typeof EVENT_CHOICES)[number];
 
 type Props = {
-  checked: boolean;
+  checked: boolean | 'indeterminate';
   disabledFromPermissions: boolean;
   isNew: boolean;
   onChange: (resource: Resource, checked: boolean) => void;
-  organization: Organization;
+  onEventChange: (event: WebhookSubscription, checked: boolean) => void;
   resource: Resource;
-  webhookDisabled?: boolean;
+  selectedEvents: WebhookSubscription[];
 };
 
-function SubscriptionBox({
+export function SubscriptionBox({
   checked,
   disabledFromPermissions,
   isNew,
   onChange,
-  organization,
+  onEventChange,
   resource,
-  webhookDisabled = false,
+  selectedEvents,
 }: Props) {
-  const {features} = organization;
+  const {features} = useOrganization();
 
-  let disabled = disabledFromPermissions || webhookDisabled;
+  let disabled = disabledFromPermissions;
   let message = t(
     "Must have at least 'Read' permissions enabled for %s",
     PERMISSIONS_MAP[resource]
@@ -46,72 +53,58 @@ function SubscriptionBox({
     );
   }
 
-  if (webhookDisabled) {
-    message = t('Cannot enable webhook subscription without specifying a webhook url');
-  }
-
-  const DESCRIPTIONS: Record<(typeof EVENT_CHOICES)[number], string> = {
-    // Swap ignored for archived if the feature is enabled
-    issue: organization.features.includes('webhooks-unresolved')
-      ? `created, resolved, assigned, archived, unresolved`
-      : `created, resolved, assigned, archived`,
-    error: 'created',
-    comment: 'created, edited, deleted',
-  };
-
   return (
-    <Tooltip disabled={!disabled} title={message} key={resource}>
-      <SubscriptionGridItem disabled={disabled}>
-        <SubscriptionInfo>
-          <SubscriptionTitle>
-            {resource}
+    <SubscriptionRow
+      align="start"
+      gap="2xl"
+      padding="lg md"
+      direction={{zero: 'column', '2xl': 'row'}}
+      data-disabled={disabled || undefined}
+    >
+      <Tooltip disabled={!disabled} title={message}>
+        <Flex
+          as="label"
+          align="center"
+          gap="md"
+          flex="none"
+          width={{zero: '100%', '2xl': '180px'}}
+        >
+          <Checkbox
+            aria-label={resource}
+            disabled={disabled}
+            checked={checked}
+            onChange={evt => onChange(resource, evt.target.checked)}
+          />
+          <Text size="md" bold>
+            {webhookResourceLabel(resource)}
             {isNew && <FeatureBadge type="new" />}
-          </SubscriptionTitle>
-          <SubscriptionDescription>{DESCRIPTIONS[resource]}</SubscriptionDescription>
-        </SubscriptionInfo>
-        <Checkbox
-          key={`${resource}${checked}`}
-          aria-label={resource}
-          disabled={disabled}
-          id={resource}
-          value={resource}
-          checked={checked}
-          onChange={evt => onChange(resource, evt.target.checked)}
-        />
-      </SubscriptionGridItem>
-    </Tooltip>
+          </Text>
+        </Flex>
+      </Tooltip>
+      <Grid flex="1" columns="repeat(auto-fill, 220px)" gap="md lg">
+        {RESOURCE_EVENTS[resource].map(event => (
+          <Tooltip key={event} disabled={!disabled} title={message}>
+            <Flex as="label" align="center" gap="sm">
+              <Checkbox
+                aria-label={event}
+                disabled={disabled}
+                checked={selectedEvents.includes(event)}
+                onChange={evt => onEventChange(event, evt.target.checked)}
+              />
+              <Text size="md" variant="muted">
+                {webhookEventLabel(event)}
+              </Text>
+            </Flex>
+          </Tooltip>
+        ))}
+      </Grid>
+    </SubscriptionRow>
   );
 }
 
-export default withOrganization(SubscriptionBox);
-
-const SubscriptionGridItem = styled('div')<{disabled: boolean}>`
-  display: flex;
-  justify-content: space-between;
-  background: ${p => p.theme.backgroundSecondary};
-  opacity: ${p => (p.disabled ? 0.3 : 1)};
-  border-radius: ${p => p.theme.borderRadius};
-  margin: ${space(1.5)};
-  padding: ${space(1.5)};
-  box-sizing: border-box;
-`;
-
-const SubscriptionInfo = styled('div')`
-  display: flex;
-  flex-direction: column;
-  align-self: center;
-`;
-
-const SubscriptionDescription = styled('div')`
-  font-size: ${p => p.theme.fontSizeMedium};
-  line-height: 1;
-  color: ${p => p.theme.gray300};
-`;
-
-const SubscriptionTitle = styled('div')`
-  font-size: ${p => p.theme.fontSizeLarge};
-  line-height: 1;
-  color: ${p => p.theme.textColor};
-  white-space: nowrap;
-  margin-bottom: ${space(0.75)};
+const SubscriptionRow = styled(Flex)`
+  &[data-disabled] {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
 `;

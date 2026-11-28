@@ -1,61 +1,82 @@
+from typing import Any
+
 from django.db import router, transaction
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
-from sentry import audit_log
 from sentry.api.fields.empty_integer import EmptyIntegerField
-from sentry.grouping.fingerprinting import FingerprintingRules, InvalidFingerprintingConfig
-from sentry.models.project import Project
-from sentry.utils.audit import create_audit_entry
-from sentry.workflow_engine.endpoints.validators.base import BaseGroupTypeDetectorValidator
+from sentry.grouping.fingerprinting import FingerprintingConfig
+from sentry.grouping.fingerprinting.exceptions import InvalidFingerprintingConfig
+from sentry.workflow_engine.endpoints.validators.base import BaseDetectorTypeValidator
 from sentry.workflow_engine.models.detector import Detector
+from sentry.workflow_engine.types import DetectorType
 
 
-class ErrorDetectorValidator(BaseGroupTypeDetectorValidator):
+class ErrorDetectorValidator(BaseDetectorTypeValidator):
+    data_source_required = False
+
+    # TODO - Update the Error Detector to store grouping rules in the DataCondition
+    condition_group = serializers.DictField(
+        required=False,
+        allow_null=True,
+    )  # type: ignore[assignment]  # Intentionally overrides nested serializer to accept empty dicts
+
     fingerprinting_rules = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
     resolve_age = EmptyIntegerField(
         required=False,
         allow_null=True,
         help_text="Automatically resolve an issue if it hasn't been seen for this many hours. Set to `0` to disable auto-resolve.",
     )
 
-    def validate_group_type(self, value: str):
-        detector_type = super().validate_group_type(value)
-        if detector_type.slug != "error":
-            raise serializers.ValidationError("Group type must be error")
+    def validate_type(self, value: str) -> DetectorType:
+        type = super().validate_type(value)
+        if type != DetectorType.ERROR:
+            raise serializers.ValidationError("Detector type must be error")
 
-        return detector_type
+        return type
 
-    def validate_fingerprinting_rules(self, value):
+    def validate_condition_group(self, value: Any) -> Any:
+        if value:
+            raise serializers.ValidationError(
+                "Condition group is not supported for error detectors"
+            )
+
+        return None
+
+    def validate_name(self, value: str) -> str:
+        # if name is different from existing, raise an error
+        if self.instance and self.instance.name != value:
+            raise serializers.ValidationError("Name changes are not supported for error detectors")
+        return value
+
+    def validate_fingerprinting_rules(self, value: str | None) -> str | None:
         if not value:
             return value
 
         try:
-            FingerprintingRules.from_config_string(value)
+            FingerprintingConfig.from_config_string(value)
         except InvalidFingerprintingConfig as e:
             raise serializers.ValidationError(str(e))
 
         return value
 
-    def validate_resolve_age(self, value):
+    def validate_resolve_age(self, value: int | None) -> int | None:
         if value is not None and value < 0:
             raise serializers.ValidationError("Resolve age must be a non-negative number")
 
         return value
 
-    def create(self, validated_data):
+    def create(self, validated_data: dict[str, Any]) -> Detector:
+        raise PermissionDenied("Creating error detectors is not supported")
+
+    def update(self, instance: Detector, validated_data: dict[str, Any]) -> Detector:
         with transaction.atomic(router.db_for_write(Detector)):
-            detector = Detector.objects.create(
-                project_id=self.context["project"].id,
-                name=validated_data["name"],
-                # no workflow_condition_group
-                type=validated_data["group_type"].slug,
-                config={},
-            )
+            # ignores name update
 
-            project: Project | None = detector.project
-            if not project:
-                raise serializers.ValidationError("Error detector must have a project")
+            super().update(instance, validated_data)
 
+            project = instance.linked_project
             # update configs, which are project options. continue using them
             for config in validated_data:
                 if config in Detector.error_detector_project_options:
@@ -63,11 +84,4 @@ class ErrorDetectorValidator(BaseGroupTypeDetectorValidator):
                         Detector.error_detector_project_options[config], validated_data[config]
                     )
 
-            create_audit_entry(
-                request=self.context["request"],
-                organization=self.context["organization"],
-                target_object=detector.id,
-                event=audit_log.get_event_id("WORKFLOW_ENGINE_DETECTOR_ADD"),
-                data=detector.get_audit_log_data(),
-            )
-        return detector
+        return instance

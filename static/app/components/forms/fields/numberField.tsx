@@ -1,14 +1,14 @@
 import type React from 'react';
+import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import FormFieldControlState from 'sentry/components/forms/formField/controlState';
-import type FormModel from 'sentry/components/forms/model';
-import {inputStyles} from 'sentry/components/input';
-import {InputGroup} from 'sentry/components/inputGroup';
-import {space} from 'sentry/styles/space';
+import {Input, InputGroup} from '@sentry/scraps/input';
+
+import {FormFieldControlState} from 'sentry/components/forms/formField/controlState';
+import type {FormModel} from 'sentry/components/forms/model';
 
 import type {InputFieldProps, OnEvent} from './inputField';
-import InputField from './inputField';
+import {InputField} from './inputField';
 
 export interface NumberFieldProps extends Omit<InputFieldProps, 'type'> {
   /**
@@ -17,7 +17,7 @@ export interface NumberFieldProps extends Omit<InputFieldProps, 'type'> {
   suffix?: React.ReactNode;
 }
 
-function NumberField({suffix, ...props}: NumberFieldProps) {
+export function NumberField({suffix, ...props}: NumberFieldProps) {
   return (
     <InputField
       field={suffix ? createFieldWithSuffix({suffix}) : undefined}
@@ -26,8 +26,6 @@ function NumberField({suffix, ...props}: NumberFieldProps) {
     />
   );
 }
-
-export default NumberField;
 
 /**
  * Custom field factory which can render an inline suffix
@@ -50,22 +48,25 @@ function createFieldWithSuffix({suffix}: {suffix: React.ReactNode}) {
     onKeyDown: OnEvent;
     suffix: React.ReactNode;
     value: string | number;
+    alignRight?: boolean;
     hideControlState?: boolean;
     monospace?: NumberFieldProps['monospace'];
     placeholder?: string;
     size?: NumberFieldProps['size'];
   }) {
-    const {size, monospace} = rest;
+    const {size, monospace, alignRight} = rest;
     return (
       <InputGroup>
         <InputGroup.Input
           onBlur={e => onBlur(e.target.value, e)}
-          onKeyDown={e => onKeyDown((e.target as any).value, e)}
+          onKeyDown={e => onKeyDown((e.target as HTMLInputElement).value, e)}
           onChange={e => onChange(e.target.value, e)}
           name={name}
           {...rest}
+          // Do not forward required to `input` to avoid default browser behavior
+          required={undefined}
         />
-        <SuffixWrapper {...{size, monospace}}>
+        <SuffixWrapper {...{size, monospace, alignRight}}>
           <HiddenValue aria-hidden>{rest.value || rest.placeholder}</HiddenValue>
           <Suffix>{suffix}</Suffix>
         </SuffixWrapper>
@@ -78,22 +79,31 @@ function createFieldWithSuffix({suffix}: {suffix: React.ReactNode}) {
     );
   };
 }
-const SuffixWrapper = styled('span')<Omit<NumberFieldProps, 'name'>>`
-  ${p => inputStyles(p)};
+const SuffixWrapper = styled(Input.withComponent('span'))<Omit<NumberFieldProps, 'name'>>`
   color: transparent;
   background: transparent;
   border-color: transparent;
-  box-shadow: inset transparent;
   position: absolute;
   top: 0;
   left: 0;
+  overflow: hidden;
+  text-overflow: clip;
   pointer-events: none;
   font-variant-numeric: tabular-nums;
+  ${p =>
+    p.alignRight
+      ? css`
+          text-align: right;
+        `
+      : undefined}
 `;
 const HiddenValue = styled('span')`
   visibility: hidden;
 `;
 const Suffix = styled('span')`
-  color: ${p => p.theme.formPlaceholder};
-  margin-left: ${space(0.5)};
+  color: ${p => p.theme.tokens.content.secondary};
+  margin-left: ${p => p.theme.space.xs};
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
 `;

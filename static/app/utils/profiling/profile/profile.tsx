@@ -1,7 +1,6 @@
+import {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
+import {Frame} from 'sentry/utils/profiling/frame';
 import type {ProfilingFormatterUnit} from 'sentry/utils/profiling/units/units';
-
-import {CallTreeNode} from '../callTreeNode';
-import {Frame} from '../frame';
 
 interface ProfileStats {
   discardedSamplesCount: number;
@@ -28,7 +27,7 @@ export class Profile {
   name = 'Unknown';
 
   callTree: CallTreeNode = new CallTreeNode(Frame.Root, null);
-  framesInStack: Set<Profiling.Event['frame']> = new Set();
+  framesInStack = new Set<Profiling.Event['frame']>();
 
   // Min duration of a single frame in our profile
   minFrameDuration = Number.POSITIVE_INFINITY;
@@ -41,13 +40,12 @@ export class Profile {
   weights: number[] = [];
   rawWeights: number[] = [];
 
-  stats: ProfileStats = {
-    discardedSamplesCount: 0,
-    negativeSamplesCount: 0,
-  };
+  stats: ProfileStats = {discardedSamplesCount: 0, negativeSamplesCount: 0};
 
-  callTreeNodeProfileIdMap: Map<CallTreeNode, Profiling.ProfileReference[] | string[]> =
-    new Map();
+  callTreeNodeProfileIdMap = new Map<
+    CallTreeNode,
+    Set<Profiling.ProfileReference> | Set<string>
+  >();
 
   constructor({
     duration,
@@ -148,7 +146,7 @@ export class Profile {
     }
   }
 
-  build(): Profile {
+  build(): this {
     this.duration = Math.max(
       this.duration,
       this.weights.reduce((a, b) => a + b, 0)

@@ -1,8 +1,8 @@
 import type {RefObject} from 'react';
 import {useCallback} from 'react';
+import {parseAsInteger, useQueryState} from 'nuqs';
 
 import {useResizableDrawer} from 'sentry/utils/useResizableDrawer';
-import useUrlParams from 'sentry/utils/useUrlParams';
 
 interface OnClickProps {
   dataIndex: number;
@@ -10,7 +10,7 @@ interface OnClickProps {
 }
 
 interface Props {
-  containerRef: RefObject<HTMLDivElement>;
+  containerRef: RefObject<HTMLDivElement | null>;
   frames: undefined | readonly unknown[];
   handleHeight: number;
   urlParamName: string;
@@ -18,7 +18,7 @@ interface Props {
   onShowDetails?: (props: OnClickProps) => void;
 }
 
-export default function useDetailsSplit({
+export function useDetailsSplit({
   containerRef,
   frames,
   handleHeight,
@@ -26,26 +26,23 @@ export default function useDetailsSplit({
   onShowDetails,
   urlParamName,
 }: Props) {
-  const {getParamValue: getDetailIndex, setParamValue: setDetailIndex} = useUrlParams(
-    urlParamName,
-    ''
-  );
+  const [detailIndex, setDetailIndex] = useQueryState(urlParamName, parseAsInteger);
 
   const onClickCell = useCallback(
     ({dataIndex, rowIndex}: OnClickProps) => {
-      if (getDetailIndex() === String(dataIndex)) {
-        setDetailIndex('');
+      if (detailIndex === dataIndex) {
+        setDetailIndex(null);
         onHideDetails?.();
       } else {
-        setDetailIndex(String(dataIndex));
+        setDetailIndex(dataIndex);
         onShowDetails?.({dataIndex, rowIndex});
       }
     },
-    [getDetailIndex, setDetailIndex, onHideDetails, onShowDetails]
+    [detailIndex, setDetailIndex, onHideDetails, onShowDetails]
   );
 
   const onCloseDetailsSplit = useCallback(() => {
-    setDetailIndex('');
+    setDetailIndex(null);
     onHideDetails?.();
   }, [setDetailIndex, onHideDetails]);
 
@@ -61,15 +58,18 @@ export default function useDetailsSplit({
   });
 
   const maxContainerHeight =
+    // oxlint-disable-next-line react/refs
     (containerRef.current?.clientHeight || window.innerHeight) - handleHeight;
   const splitSize =
-    frames && getDetailIndex() ? Math.min(maxContainerHeight, containerSize) : undefined;
+    frames && detailIndex !== null
+      ? Math.min(maxContainerHeight, containerSize)
+      : undefined;
 
   return {
     onClickCell,
     onCloseDetailsSplit,
     resizableDrawerProps,
-    selectedIndex: getDetailIndex(),
+    selectedIndex: detailIndex,
     splitSize,
   };
 }

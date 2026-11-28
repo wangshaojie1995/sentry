@@ -1,72 +1,73 @@
-import {type RouteObject, RouterProvider, type To, useRouteError} from 'react-router-dom';
-import {cache} from '@emotion/css'; // eslint-disable-line @emotion/no-vanilla
-import {CacheProvider, ThemeProvider} from '@emotion/react';
+import {Fragment} from 'react';
+import {createPortal} from 'react-dom';
 import {
-  createMemoryHistory,
-  createRouter,
+  Outlet,
+  UNSAFE_createMemoryHistory,
+  UNSAFE_createRouter,
+  useRouteError,
+  type DataRouter,
   type InitialEntry,
-  type MemoryHistory,
-  type Router,
   type RouterNavigateOptions,
-} from '@remix-run/router';
+  type RouteObject,
+  type To,
+} from 'react-router';
+import {RouterProvider} from 'react-router/dom';
+import {cache} from '@emotion/css'; // eslint-disable-line @sentry/no-vanilla-emotion
+import {CacheProvider, ThemeProvider} from '@emotion/react';
+import {QueryClientProvider} from '@tanstack/react-query';
 import * as rtl from '@testing-library/react'; // eslint-disable-line no-restricted-imports
-import userEvent from '@testing-library/user-event'; // eslint-disable-line no-restricted-imports
-import * as qs from 'query-string';
+import {userEvent} from '@testing-library/user-event'; // eslint-disable-line no-restricted-imports
+import type {OnUrlUpdateFunction} from 'nuqs/adapters/testing';
 import {LocationFixture} from 'sentry-fixture/locationFixture';
+import {ThemeFixture} from 'sentry-fixture/theme';
 
-import {makeTestQueryClient} from 'sentry-test/queryClient';
+import {instrumentUserEvent} from 'sentry-test/instrumentedEnv/userEventIntegration';
 
-import {GlobalDrawer} from 'sentry/components/globalDrawer';
-import GlobalModal from 'sentry/components/globalModal';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
+import {GlobalDrawer} from '@sentry/scraps/drawer';
+import {GlobalModal} from '@sentry/scraps/modal';
+
+import {CommandPaletteProvider} from 'sentry/components/commandPalette/ui/cmdk';
+import {SentryOverlayProvider} from 'sentry/scrapsProviders/overlay';
 import type {Organization} from 'sentry/types/organization';
-import {
-  DANGEROUS_SET_REACT_ROUTER_6_HISTORY,
-  DANGEROUS_SET_TEST_HISTORY,
-} from 'sentry/utils/browserHistory';
+import {OrganizationContext} from 'sentry/utils/organizationContext';
 import {ProvideAriaRouter} from 'sentry/utils/provideAriaRouter';
-import {QueryClientProvider} from 'sentry/utils/queryClient';
-import {lightTheme} from 'sentry/utils/theme';
-import {OrganizationContext} from 'sentry/views/organizationContext';
-import {TestRouteContext} from 'sentry/views/routeContext';
-
-import {instrumentUserEvent} from '../instrumentedEnv/userEventIntegration';
+import * as qs from 'sentry/utils/url/qs';
+import {GlobalAlertProvider} from 'sentry/views/app/globalAlerts';
+import {TopBarSlots} from 'sentry/views/navigation/topBarSlot';
+import {LLMContextProvider} from 'sentry/views/seerExplorer/contexts/llmContext';
 
 import {initializeOrg} from './initializeOrg';
+import {SentryNuqsTestingAdapter} from './nuqsTestingAdapter';
+import {makeTestQueryClient} from './queryClient';
+import {ScrapsTestingProviders} from './scrapsTestingProviders';
 
 interface ProviderOptions {
   /**
-   * Do not shim the router use{Routes,Router,Navigate,Location} functions, and
-   * instead allow them to work as normal, rendering inside of a memory router.
-   *
-   * When enabling this passing a `router` object *will do nothing*!
+   * Pass additional context providers
    */
-  disableRouterMocks?: boolean;
+  additionalWrapper?: rtl.RenderOptions['wrapper'];
   /**
-   * Sets the history for the router.
+   * Observe nuqs URL updates, including navigation options.
    */
-  history?: MemoryHistory;
+  onNuqsUrlUpdate?: OnUrlUpdateFunction;
   /**
    * Sets the OrganizationContext. You may pass null to provide no organization
    */
   organization?: Partial<Organization> | null;
+}
+
+interface LocationConfig {
+  pathname: string;
+  query?: Record<string, string | number | string[]>;
+  state?: any;
+}
+
+export interface RouterConfig {
   /**
-   * Sets the RouterContext.
+   * Child routes
    */
-  router?: Partial<InjectedRouter>;
-}
+  children?: RouteObject[];
 
-interface BaseRenderOptions<T extends boolean = boolean>
-  extends Omit<ProviderOptions, 'history' | 'disableRouterMocks'>,
-    rtl.RenderOptions {
-  disableRouterMocks?: T;
-}
-
-type LocationConfig =
-  | string
-  | {pathname: string; query?: Record<string, string | number | string[]>};
-
-type RouterConfig = {
   /**
    * Sets the initial location for the router.
    */
@@ -79,6 +80,7 @@ type RouterConfig = {
    * route: '/issues/:issueId/'
    */
   route?: string;
+
   /**
    * Sets the initial routes for the router.
    *
@@ -90,98 +92,93 @@ type RouterConfig = {
    * routes: ['/issues/:issueId/', '/issues/:issueId/events/:eventId/']
    */
   routes?: string[];
-};
+}
 
-type RenderOptions<T extends boolean = false> = T extends true
-  ? BaseRenderOptions<T> & {initialRouterConfig?: RouterConfig}
-  : BaseRenderOptions<T>;
+export interface RenderOptions extends rtl.RenderOptions, ProviderOptions {
+  initialRouterConfig?: RouterConfig;
+  outletContext?: Record<string, unknown>;
+}
 
-type RenderReturn<T extends boolean = boolean> = T extends true
-  ? rtl.RenderResult & {router: TestRouter}
-  : rtl.RenderResult;
+interface RenderReturn extends rtl.RenderResult {
+  router: TestRouter;
+}
 
-// Inject legacy react-router 3 style router mocked navigation functions
-// into the memory history used in react router 6
-function patchBrowserHistoryMocksEnabled(
-  history: MemoryHistory,
-  router: InjectedRouter<Record<string, string>, any>
-) {
-  Object.defineProperty(history, 'location', {get: () => router.location});
-  history.replace = router.replace;
-  history.push = (path: any) => {
-    if (typeof path === 'object' && path.search) {
-      path.query = qs.parse(path.search);
-      delete path.search;
-      delete path.hash;
-      delete path.state;
-      delete path.key;
-    }
+interface RenderHookWithProvidersOptions<Props>
+  extends Omit<rtl.RenderHookOptions<Props>, 'wrapper'>, ProviderOptions {
+  initialRouterConfig?: RouterConfig;
+  outletContext?: Record<string, unknown>;
+}
 
-    // XXX(epurkhiser): This is a hack for react-router 3 to 6. react-router
-    // 6 will not convert objects into strings before pushing. We can detect
-    // this by looking for an empty hash, which we normally do not set for
-    // our browserHistory.push calls
-    if (typeof path === 'object' && path.hash === '') {
-      const queryString = path.query ? qs.stringify(path.query) : null;
-      path = `${path.pathname}${queryString ? `?${queryString}` : ''}`;
-    }
+interface InitialRouterOptions {
+  initialRouterConfig?: RouterConfig;
+  outletContext?: Record<string, unknown>;
+}
 
-    router.push(path);
-  };
-
-  DANGEROUS_SET_TEST_HISTORY({
-    goBack: router.goBack,
-    push: router.push,
-    replace: router.replace,
-    listen: jest.fn(() => {}),
-    listenBefore: jest.fn(),
-    getCurrentLocation: jest.fn(() => ({pathname: '', query: {}})),
-  });
+/**
+ * Mounts the TopBar slot outlets so that content routed into the TopBar (the
+ * page-frame layout renders headers/actions/feedback into these slots) is
+ * rendered and queryable in tests. The outlets are portaled to `document.body`
+ * (rather than the render container) so that `screen.*` queries still find the
+ * slotted content while leaving the test's `container` untouched (e.g. for
+ * `toBeEmptyDOMElement` assertions on components that render nothing).
+ */
+function TopBarTestSlotOutlets() {
+  return createPortal(
+    <Fragment>
+      <TopBarSlots.Outlet name="breadcrumbs">{p => <div {...p} />}</TopBarSlots.Outlet>
+      <TopBarSlots.Outlet name="title">{p => <div {...p} />}</TopBarSlots.Outlet>
+      <TopBarSlots.Outlet name="search">{p => <div {...p} />}</TopBarSlots.Outlet>
+      <TopBarSlots.Outlet name="actions">{p => <div {...p} />}</TopBarSlots.Outlet>
+      <TopBarSlots.Outlet name="feedback">{p => <div {...p} />}</TopBarSlots.Outlet>
+    </Fragment>,
+    document.body
+  );
 }
 
 function makeAllTheProviders(options: ProviderOptions) {
-  const {organization, router} = initializeOrg({
+  const {organization} = initializeOrg({
     organization: options.organization === null ? undefined : options.organization,
-    router: options.router,
   });
 
   // In some cases we may want to not provide an organization at all
   const optionalOrganization = options.organization === null ? null : organization;
+  // Any additional test providers
+  const AdditionalWrapper = options.additionalWrapper ?? Fragment;
 
   return function ({children}: {children?: React.ReactNode}) {
     const content = (
-      <OrganizationContext.Provider value={optionalOrganization}>
-        <GlobalDrawer>{children}</GlobalDrawer>
-      </OrganizationContext.Provider>
+      <TopBarSlots.Provider>
+        <TopBarTestSlotOutlets />
+        <LLMContextProvider>
+          <OrganizationContext value={optionalOrganization}>
+            <SentryOverlayProvider>
+              <GlobalAlertProvider>
+                <GlobalDrawer>
+                  <AdditionalWrapper>{children}</AdditionalWrapper>
+                </GlobalDrawer>
+              </GlobalAlertProvider>
+            </SentryOverlayProvider>
+          </OrganizationContext>
+        </LLMContextProvider>
+      </TopBarSlots.Provider>
     );
 
-    const wrappedContent = options.disableRouterMocks ? (
-      content
-    ) : (
-      <TestRouteContext.Provider
-        value={{
-          router,
-          location: router.location,
-          params: router.params,
-          routes: router.routes,
-        }}
-      >
-        {/* ProvideAriaRouter may not be necessary in tests but matches routes.tsx */}
-        <ProvideAriaRouter>{content}</ProvideAriaRouter>
-      </TestRouteContext.Provider>
-    );
-
-    if (!options.disableRouterMocks) {
-      patchBrowserHistoryMocksEnabled(options.history ?? createMemoryHistory(), router);
-    }
+    const wrappedContent = <ProvideAriaRouter>{content}</ProvideAriaRouter>;
 
     return (
       <CacheProvider value={{...cache, compat: true}}>
-        <ThemeProvider theme={lightTheme}>
-          <QueryClientProvider client={makeTestQueryClient()}>
-            {wrappedContent}
-          </QueryClientProvider>
-        </ThemeProvider>
+        <QueryClientProvider client={makeTestQueryClient()}>
+          <SentryNuqsTestingAdapter
+            defaultOptions={{shallow: false}}
+            onUrlUpdate={options.onNuqsUrlUpdate}
+          >
+            <ThemeProvider theme={ThemeFixture()}>
+              <ScrapsTestingProviders>
+                <CommandPaletteProvider>{wrappedContent}</CommandPaletteProvider>
+              </ScrapsTestingProviders>
+            </ThemeProvider>
+          </SentryNuqsTestingAdapter>
+        </QueryClientProvider>
       </CacheProvider>
     );
   };
@@ -191,18 +188,27 @@ function createRoutesFromConfig(
   children: React.ReactNode,
   config: RouterConfig | undefined
 ): RouteObject[] {
-  // By default react-router 6 catches exceptions and displays the stack
+  // By default React Router catches exceptions and displays the stack
   // trace. For tests we want them to bubble out
   function ErrorBoundary(): React.ReactNode {
     throw useRouteError();
   }
 
-  const fallbackRoute = {path: '*', element: children, errorElement: <ErrorBoundary />};
+  const emptyRoute = {
+    path: '*',
+    element: <div>No routes match, check that your location matches your route</div>,
+    errorElement: <ErrorBoundary />,
+  };
 
   if (config?.route) {
     return [
-      {path: config.route, element: children, errorElement: <ErrorBoundary />},
-      fallbackRoute,
+      {
+        path: config.route,
+        element: children,
+        errorElement: <ErrorBoundary />,
+        children: config.children,
+      },
+      emptyRoute,
     ];
   }
 
@@ -212,8 +218,9 @@ function createRoutesFromConfig(
         path: route,
         element: children,
         errorElement: <ErrorBoundary />,
+        children: config.children,
       })),
-      fallbackRoute,
+      emptyRoute,
     ];
   }
 
@@ -224,26 +231,27 @@ function makeRouter({
   children,
   history,
   config,
+  outletContext,
 }: {
   children: React.ReactNode;
   config: RouterConfig | undefined;
-  history: MemoryHistory;
+  history: ReturnType<typeof UNSAFE_createMemoryHistory>;
+  outletContext: Record<string, unknown> | undefined;
 }) {
-  const routes = createRoutesFromConfig(children, config);
+  const childRoutes = createRoutesFromConfig(children, config);
+  const routes = outletContext
+    ? [{path: '/', element: <Outlet context={outletContext} />, children: childRoutes}]
+    : childRoutes;
 
-  const router = createRouter({
-    future: {v7_prependBasename: true},
-    history,
-    routes,
-  }).initialize();
+  const router = UNSAFE_createRouter({history, routes}).initialize();
 
   return router;
 }
 
 class TestRouter {
-  private router: Router;
+  private router: DataRouter;
 
-  constructor(router: Router) {
+  constructor(router: DataRouter) {
     this.router = router;
   }
 
@@ -251,10 +259,15 @@ class TestRouter {
     // Return parsed query params for convenience
     const query = qs.parse(this.router.state.location.search);
 
-    return {
-      ...this.router.state.location,
-      query,
-    };
+    return {...this.router.state.location, query};
+  }
+
+  /**
+   * How the current location was reached: 'POP' (initial entry or back/forward),
+   * 'PUSH', or 'REPLACE'.
+   */
+  get historyAction() {
+    return this.router.state.historyAction;
   }
 
   navigate = (to: To | number, opts?: RouterNavigateOptions) => {
@@ -273,19 +286,41 @@ function parseLocationConfig(location: LocationConfig | undefined): InitialEntry
     return LocationFixture().pathname;
   }
 
-  if (typeof location === 'string') {
-    return location;
+  if (!location.query && !location.state) {
+    return location.pathname;
   }
+
+  const config: InitialEntry = {pathname: location.pathname};
 
   if (location.query) {
-    const queryString = qs.stringify(location.query);
-    return {
-      pathname: location.pathname,
-      search: queryString,
-    };
+    config.search = parseQueryString(location.query);
   }
 
-  return location.pathname;
+  if (location.state) {
+    config.state = location.state;
+  }
+
+  return config;
+}
+
+function parseQueryString(query: Record<string, string | number | string[]> | undefined) {
+  if (!query) {
+    return '';
+  }
+  const queryString = qs.stringify(query);
+  return queryString ? `?${queryString}` : '';
+}
+
+function getInitialRouterConfig(options: InitialRouterOptions): {
+  config: RouterConfig | undefined;
+  initialEntry: InitialEntry;
+  outletContext: Record<string, unknown> | undefined;
+} {
+  return {
+    initialEntry: parseLocationConfig(options.initialRouterConfig?.location),
+    config: options.initialRouterConfig,
+    outletContext: options.outletContext,
+  };
 }
 
 /**
@@ -297,40 +332,27 @@ function parseLocationConfig(location: LocationConfig | undefined): InitialEntry
  * If your component requires additional context you can pass it in the
  * options.
  *
- * To test route changes, pass `disableRouterMocks: true`. This will return a
- * `router` property which can be used to access the location or manually
- * navigate to a route. To set the initial location with mocks disabled,
- * pass an `initialRouterConfig`.
+ * To test route changes, this function returns a `router` you can use to
+ * access the location or manually navigate to a route. To set the initial
+ * location, pass an `initialRouterConfig`.
  */
-function render<T extends boolean = false>(
-  ui: React.ReactElement,
-  options: RenderOptions<T> = {} as RenderOptions<T>
-): RenderReturn<T> {
-  const initialEntry =
-    (options.disableRouterMocks
-      ? parseLocationConfig(options.initialRouterConfig?.location)
-      : options.router?.location?.pathname) ?? LocationFixture().pathname;
+function render(ui: React.ReactElement, options: RenderOptions = {}): RenderReturn {
+  const {initialEntry, config, outletContext} = getInitialRouterConfig(options);
 
-  const history = createMemoryHistory({
-    initialEntries: [initialEntry],
-  });
+  const history = UNSAFE_createMemoryHistory({initialEntries: [initialEntry]});
 
   const AllTheProviders = makeAllTheProviders({
     organization: options.organization,
-    router: options.router,
-    disableRouterMocks: options.disableRouterMocks,
-    history,
+    additionalWrapper: options.additionalWrapper,
+    onNuqsUrlUpdate: options.onNuqsUrlUpdate,
   });
 
   const memoryRouter = makeRouter({
     children: <AllTheProviders>{ui}</AllTheProviders>,
     history,
-    config: options.disableRouterMocks ? options.initialRouterConfig : undefined,
+    config,
+    outletContext,
   });
-
-  if (options.disableRouterMocks) {
-    DANGEROUS_SET_REACT_ROUTER_6_HISTORY(memoryRouter);
-  }
 
   const renderResult = rtl.render(<RouterProvider router={memoryRouter} />, options);
 
@@ -338,19 +360,64 @@ function render<T extends boolean = false>(
     const newRouter = makeRouter({
       children: <AllTheProviders>{newUi}</AllTheProviders>,
       history,
-      config: options.disableRouterMocks ? options.initialRouterConfig : undefined,
+      config,
+      outletContext,
     });
 
     renderResult.rerender(<RouterProvider router={newRouter} />);
+    // Force the router to update children
+    rtl.act(() => {
+      newRouter.revalidate();
+    });
   };
 
   const testRouter = new TestRouter(memoryRouter);
 
-  return {
-    ...renderResult,
-    rerender,
-    ...(options.disableRouterMocks ? {router: testRouter} : {}),
-  } as RenderReturn<T>;
+  return {...renderResult, rerender, router: testRouter} as RenderReturn;
+}
+
+function renderHookWithProviders<Result = unknown, Props = unknown>(
+  callback: (initialProps: Props) => Result,
+  options: RenderHookWithProvidersOptions<Props> = {}
+): rtl.RenderHookResult<Result, Props> & {router: TestRouter} {
+  const {initialEntry, config, outletContext} = getInitialRouterConfig(options);
+
+  const history = UNSAFE_createMemoryHistory({initialEntries: [initialEntry]});
+
+  const AllTheProviders = makeAllTheProviders({
+    organization: options.organization,
+    additionalWrapper: options.additionalWrapper,
+    onNuqsUrlUpdate: options.onNuqsUrlUpdate,
+  });
+
+  let memoryRouter: DataRouter | null = null;
+
+  function Wrapper({children}: {children?: React.ReactNode}) {
+    // oxlint-disable-next-line react/globals -- Test helper exposes the router built inside the wrapper.
+    memoryRouter = makeRouter({
+      children: <AllTheProviders>{children}</AllTheProviders>,
+      history,
+      config,
+      outletContext,
+    });
+
+    return <RouterProvider router={memoryRouter} />;
+  }
+
+  const {initialProps, ...rest} = options;
+
+  const hookResult = rtl.renderHook(callback, {
+    ...(rest as Omit<rtl.RenderHookOptions<Props>, 'wrapper'>),
+    initialProps,
+    wrapper: Wrapper,
+  });
+
+  if (!memoryRouter) {
+    throw new Error('renderHookWithProviders failed to initialize router');
+  }
+  const testRouter = new TestRouter(memoryRouter);
+
+  return {...hookResult, router: testRouter};
 }
 
 /**
@@ -360,7 +427,7 @@ function render<T extends boolean = false>(
  */
 const fireEvent = rtl.fireEvent;
 
-function renderGlobalModal(options?: BaseRenderOptions) {
+function renderGlobalModal(options?: RenderOptions) {
   const result = render(<GlobalModal />, options);
 
   /**
@@ -399,12 +466,10 @@ instrumentUserEvent();
 export * from '@testing-library/react';
 
 export {
-  // eslint-disable-next-line import/export
+  fireEvent,
   render,
   renderGlobalModal,
+  renderHookWithProviders,
   userEvent,
-  // eslint-disable-next-line import/export
-  fireEvent,
   waitForDrawerToHide,
-  makeAllTheProviders,
 };

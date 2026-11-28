@@ -2,26 +2,17 @@ import styled from '@emotion/styled';
 import {motion} from 'framer-motion';
 import {PlatformIcon} from 'platformicons';
 
-import {space} from 'sentry/styles/space';
-import type {PlatformKey} from 'sentry/types/project';
+import type {PlatformKey} from 'sentry/types/platform';
+import {ONBOARDING_ENTER} from 'sentry/views/onboarding/animations';
 
-import StepHeading from './stepHeading';
+import {OnboardingStepHeading} from './onboardingStepHeading';
 
-type Props = {
-  platform: PlatformKey;
-  stepHeaderText: string;
-};
-export default function SetupIntroduction({stepHeaderText, platform}: Props) {
+type Props = {platform: PlatformKey; stepHeaderText: string};
+export function SetupIntroduction({stepHeaderText, platform}: Props) {
   return (
     <TitleContainer>
-      <StepHeading step={2}>{stepHeaderText}</StepHeading>
-      <IconWrapper
-        variants={{
-          initial: {opacity: 0, x: 20},
-          animate: {opacity: 1, x: 0},
-          exit: {opacity: 0},
-        }}
-      >
+      <OnboardingStepHeading>{stepHeaderText}</OnboardingStepHeading>
+      <IconWrapper {...ONBOARDING_ENTER}>
         <PlatformIcon size={48} format="lg" platform={platform} />
       </IconWrapper>
     </TitleContainer>
@@ -30,9 +21,9 @@ export default function SetupIntroduction({stepHeaderText, platform}: Props) {
 
 const TitleContainer = styled('div')`
   display: flex;
-  gap: ${space(2)};
+  gap: ${p => p.theme.space.xl};
 
-  ${StepHeading} {
+  ${OnboardingStepHeading} {
     margin-bottom: 0;
     min-width: 0;
   }

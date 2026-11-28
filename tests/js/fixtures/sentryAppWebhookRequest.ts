@@ -8,11 +8,12 @@ export function SentryAppWebhookRequestFixture(
     sentryAppSlug: 'sample-app',
     eventType: 'issue.assigned',
     date: '2019-09-25T23:54:54.440Z',
-    organization: {
-      slug: 'test-org',
-      name: 'Test Org',
-    },
+    organization: {slug: 'test-org', id: 1, name: 'Test Org'},
     responseCode: 400,
+    durationMs: 150,
+    requestId: 'abc-123',
+    subjectType: 'group',
+    subjectId: '42',
 
     ...params,
   };

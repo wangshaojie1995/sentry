@@ -1,9 +1,9 @@
+import functools
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
-from typing import cast
 
-import sentry_sdk
+from sentry_sdk import traces
 from snuba_sdk import Column, Condition
 
 from sentry.discover.arithmetic import categorize_columns
@@ -17,12 +17,19 @@ from sentry.search.events.builder.errors import (
 )
 from sentry.search.events.types import EventsResponse, QueryBuilderConfig, SnubaParams
 from sentry.snuba.dataset import Dataset
-from sentry.snuba.discover import OTHER_KEY, TOP_KEYS_DEFAULT_LIMIT, FacetResult, create_result_key
+from sentry.snuba.discover import (
+    OTHER_KEY,
+    TOP_KEYS_DEFAULT_LIMIT,
+    FacetResult,
+    create_groupby_dict,
+    create_result_key,
+    transform_tips,
+    zerofill,
+)
 from sentry.snuba.discover import get_facets as get_discover_facets
-from sentry.snuba.discover import transform_tips, zerofill
 from sentry.snuba.metrics.extraction import MetricSpecType
 from sentry.snuba.query_sources import QuerySource
-from sentry.utils.snuba import SnubaTSResult, bulk_snuba_queries
+from sentry.utils.snuba import SnubaTSResult, bulk_snuba_queries, get_snuba_column_name
 
 is_filter_translation = {}
 for status_key, status_value in STATUS_QUERY_CHOICES.items():
@@ -40,7 +47,6 @@ def query(
     orderby: list[str] | None = None,
     offset: int | None = None,
     limit: int = 50,
-    referrer: str | None = None,
     auto_fields: bool = False,
     auto_aggregations: bool = False,
     include_equation_fields: bool = False,
@@ -51,7 +57,6 @@ def query(
     transform_alias_to_input_format: bool = False,
     sample: float | None = None,
     has_metrics: bool = False,
-    use_metrics_layer: bool = False,
     skip_tag_resolution: bool = False,
     extra_columns: list[Column] | None = None,
     on_demand_metrics_enabled: bool = False,
@@ -59,6 +64,8 @@ def query(
     dataset: Dataset = Dataset.Events,
     fallback_to_transactions: bool = False,
     query_source: QuerySource | None = None,
+    *,
+    referrer: str,
 ) -> EventsResponse:
     if not selected_columns:
         raise InvalidSearchQuery("No columns selected")
@@ -90,6 +97,8 @@ def query(
         builder.add_conditions(conditions)
     result = builder.process_results(builder.run_query(referrer, query_source=query_source))
     result["meta"]["tips"] = transform_tips(builder.tips)
+    if snuba_params.debug:
+        result["meta"]["debug_info"] = {"query": str(builder.get_snql_query().query)}
     return result
 
 
@@ -98,22 +107,24 @@ def timeseries_query(
     query: str,
     snuba_params: SnubaParams,
     rollup: int,
-    referrer: str | None = None,
     zerofill_results: bool = True,
     comparison_delta: timedelta | None = None,
     functions_acl: list[str] | None = None,
-    allow_metric_aggregates=False,
-    has_metrics=False,
-    use_metrics_layer=False,
-    on_demand_metrics_enabled=False,
+    allow_metric_aggregates: bool = False,
+    has_metrics: bool = False,
+    on_demand_metrics_enabled: bool = False,
     on_demand_metrics_type: MetricSpecType | None = None,
     query_source: QuerySource | None = None,
     fallback_to_transactions: bool = False,
     transform_alias_to_input_format: bool = False,
-):
-
-    with sentry_sdk.start_span(op="errors", name="timeseries.filter_transform"):
+    *,
+    referrer: str,
+) -> SnubaTSResult:
+    with traces.start_span(name="timeseries.filter_transform", attributes={"sentry.op": "errors"}):
         equations, columns = categorize_columns(selected_columns)
+
+        column_resolver = functools.partial(get_snuba_column_name, dataset=Dataset.Events)
+
         base_builder = ErrorsTimeseriesQueryBuilder(
             Dataset.Events,
             params={},
@@ -127,6 +138,7 @@ def timeseries_query(
                 has_metrics=has_metrics,
                 parser_config_overrides=PARSER_CONFIG_OVERRIDES,
                 transform_alias_to_input_format=transform_alias_to_input_format,
+                column_resolver=column_resolver,
             ),
         )
         query_list = [base_builder]
@@ -134,6 +146,8 @@ def timeseries_query(
             if len(base_builder.aggregates) != 1:
                 raise InvalidSearchQuery("Only one column can be selected for comparison queries")
             comp_query_params = snuba_params.copy()
+            assert comp_query_params.start is not None
+            assert comp_query_params.end is not None
             comp_query_params.start -= comparison_delta
             comp_query_params.end -= comparison_delta
             comparison_builder = ErrorsTimeseriesQueryBuilder(
@@ -144,7 +158,10 @@ def timeseries_query(
                 query=query,
                 selected_columns=columns,
                 equations=equations,
-                config=QueryBuilderConfig(parser_config_overrides=PARSER_CONFIG_OVERRIDES),
+                config=QueryBuilderConfig(
+                    parser_config_overrides=PARSER_CONFIG_OVERRIDES,
+                    column_resolver=column_resolver,
+                ),
             )
             query_list.append(comparison_builder)
 
@@ -152,9 +169,11 @@ def timeseries_query(
             [query.get_snql_query() for query in query_list], referrer, query_source=query_source
         )
 
-    with sentry_sdk.start_span(op="errors", name="timeseries.transform_results"):
+    with traces.start_span(name="timeseries.transform_results", attributes={"sentry.op": "errors"}):
         results = []
         for snql_query, result in zip(query_list, query_results):
+            assert snql_query.params.start is not None
+            assert snql_query.params.end is not None
             results.append(
                 {
                     "data": (
@@ -163,7 +182,7 @@ def timeseries_query(
                             snql_query.params.start,
                             snql_query.params.end,
                             rollup,
-                            "time",
+                            ["time"],
                             time_col_name="events.time",
                         )
                         if zerofill_results
@@ -177,9 +196,9 @@ def timeseries_query(
         col_name = base_builder.aggregates[0].alias
         # If we have two sets of results then we're doing a comparison queries. Divide the primary
         # results by the comparison results.
-        for result, cmp_result in zip(results[0]["data"], results[1]["data"]):
+        for ret_result, cmp_result in zip(results[0]["data"], results[1]["data"]):
             cmp_result_val = cmp_result.get(col_name, 0)
-            result["comparisonCount"] = cmp_result_val
+            ret_result["comparisonCount"] = cmp_result_val
 
     result = base_builder.process_results(results[0])
 
@@ -204,7 +223,6 @@ def top_events_timeseries(
     limit: int,
     organization: Organization,
     equations: list[str] | None = None,
-    referrer: str | None = None,
     top_events: EventsResponse | None = None,
     allow_empty: bool = True,
     zerofill_results: bool = True,
@@ -216,6 +234,8 @@ def top_events_timeseries(
     query_source: QuerySource | None = None,
     fallback_to_transactions: bool = False,
     transform_alias_to_input_format: bool = False,
+    *,
+    referrer: str,
 ) -> dict[str, SnubaTSResult] | SnubaTSResult:
     """
     High-level API for doing arbitrary user timeseries queries for a limited number of top events
@@ -243,7 +263,9 @@ def top_events_timeseries(
 
     """
     if top_events is None:
-        with sentry_sdk.start_span(op="discover.errors", name="top_events.fetch_events"):
+        with traces.start_span(
+            name="top_events.fetch_events", attributes={"sentry.op": "discover.errors"}
+        ):
             top_events = query(
                 selected_columns,
                 query=user_query,
@@ -288,6 +310,11 @@ def top_events_timeseries(
             timeseries_columns=timeseries_columns,
             equations=equations,
             snuba_params=snuba_params,
+            config=QueryBuilderConfig(
+                functions_acl=functions_acl,
+                skip_tag_resolution=True,
+                transform_alias_to_input_format=transform_alias_to_input_format,
+            ),
         )
         result, other_result = bulk_snuba_queries(
             [top_events_builder.get_snql_query(), other_events_builder.get_snql_query()],
@@ -309,37 +336,48 @@ def top_events_timeseries(
                     if zerofill_results
                     else []
                 ),
+                "meta": top_events_builder.process_results(result)["meta"],
             },
             snuba_params.start_date,
             snuba_params.end_date,
             rollup,
         )
-    with sentry_sdk.start_span(op="discover.errors", name="top_events.transform_results") as span:
-        span.set_data("result_count", len(result.get("data", [])))
+    with traces.start_span(
+        name="top_events.transform_results",
+        attributes={
+            "sentry.op": "discover.errors",
+            "result_count": len(result.get("data", [])),
+        },
+    ):
         result = top_events_builder.process_results(result)
+        if len(other_result.get("data", [])):
+            other_result = other_events_builder.process_results(other_result)
 
         issues: Mapping[int, str | None] = {}
         if "issue" in selected_columns:
             issues = Group.objects.get_issues_mapping(
-                {cast(int, event["issue.id"]) for event in top_events["data"]},
+                {event["issue.id"] for event in top_events["data"]},
                 snuba_params.project_ids,
                 organization,
             )
         translated_groupby = top_events_builder.translated_groupby
 
         results = (
-            {OTHER_KEY: {"order": limit, "data": other_result["data"]}}
+            {OTHER_KEY: {"order": limit, "data": other_result["data"], "is_other": True}}
             if len(other_result.get("data", []))
             else {}
         )
         # Using the top events add the order to the results
         for index, item in enumerate(top_events["data"]):
             result_key = create_result_key(item, translated_groupby, issues)
-            results[result_key] = {"order": index, "data": []}
+            results[result_key] = {"order": index, "data": [], "is_other": False}
         for row in result["data"]:
             result_key = create_result_key(row, translated_groupby, issues)
             if result_key in results:
                 results[result_key]["data"].append(row)
+                results[result_key]["groupby"] = create_groupby_dict(
+                    row, translated_groupby, issues
+                )
             else:
                 logger.warning(
                     "discover.top-events.timeseries.key-mismatch",
@@ -361,8 +399,10 @@ def top_events_timeseries(
                         if zerofill_results
                         else item["data"]
                     ),
+                    "groupby": item.get("groupby", None),
                     "meta": result["meta"],
                     "order": item["order"],
+                    "is_other": item["is_other"],
                 },
                 snuba_params.start_date,
                 snuba_params.end_date,

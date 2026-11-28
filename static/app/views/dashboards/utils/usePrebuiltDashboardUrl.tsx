@@ -1,0 +1,60 @@
+import {pageFiltersToQueryParams} from 'sentry/components/pageFilters/parse';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import * as qs from 'sentry/utils/url/qs';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import type {DashboardFilters, GlobalFilter} from 'sentry/views/dashboards/types';
+
+import {PrebuiltDashboardId} from './prebuiltConfigs';
+import {useGetPrebuiltDashboard} from './usePopulateLinkedDashboards';
+
+interface PrebuiltDashboardUrlOptions {
+  /**
+   * Dashboard-specific filters (release, global filters) to apply
+   * when navigating to a prebuilt dashboard URL.
+   * Only applied to dashboard URLs, not module URL fallbacks.
+   */
+  filters?: DashboardFilters;
+}
+
+function applyDashboardFilters(
+  queryParams: Record<string, unknown>,
+  filters?: DashboardFilters
+) {
+  if (filters?.release?.length) {
+    queryParams.release = filters.release;
+  }
+  if (filters?.globalFilter?.length) {
+    queryParams.globalFilter = filters.globalFilter.map(filter =>
+      JSON.stringify({...filter, isTemporary: true} satisfies GlobalFilter)
+    );
+  }
+}
+
+export function usePrebuiltDashboardUrl(
+  prebuiltId: PrebuiltDashboardId,
+  options: PrebuiltDashboardUrlOptions = {}
+): string | undefined {
+  const {filters} = options;
+  const organization = useOrganization({allowNull: true});
+  const {selection} = usePageFilters();
+  const {dashboard: prebuiltDashboard} = useGetPrebuiltDashboard(prebuiltId);
+
+  const queryParams = pageFiltersToQueryParams(selection);
+
+  if (!organization) {
+    return undefined;
+  }
+
+  if (!prebuiltDashboard.id) {
+    return undefined;
+  }
+
+  const {slug} = organization;
+
+  applyDashboardFilters(queryParams, filters);
+  const query = Object.keys(queryParams).length ? `?${qs.stringify(queryParams)}` : '';
+  return normalizeUrl(
+    `/organizations/${slug}/dashboard/${prebuiltDashboard.id}/${query}`
+  );
+}

@@ -1,292 +1,445 @@
-import {Fragment} from 'react';
-import styled from '@emotion/styled';
+import {Fragment, useCallback, useEffect, useMemo, useState} from 'react';
+import * as Sentry from '@sentry/react';
+import {skipToken, useQuery} from '@tanstack/react-query';
+import {useQueryStates} from 'nuqs';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import FieldGroup from 'sentry/components/forms/fieldGroup';
-import IdBadge from 'sentry/components/idBadge';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import NarrowLayout from 'sentry/components/narrowLayout';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {t, tct} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import type {Integration, IntegrationProvider} from 'sentry/types/integrations';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import type {Organization} from 'sentry/types/organization';
-import {generateOrgSlugUrl, urlEncode} from 'sentry/utils';
-import type {IntegrationAnalyticsKey} from 'sentry/utils/analytics/integrations';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import type {SelectOption} from '@sentry/scraps/compactSelect';
+import {Stack} from '@sentry/scraps/layout';
+import {singleLineRenderer} from '@sentry/scraps/markdown';
+import {Select} from '@sentry/scraps/select';
+import {Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {FieldGroup} from 'sentry/components/forms/fieldGroup';
+import {IdBadge} from 'sentry/components/idBadge';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {NarrowLayout} from 'sentry/components/narrowLayout';
 import {
-  getIntegrationFeatureGate,
-  trackIntegrationAnalytics,
-} from 'sentry/utils/integrationUtil';
-import {singleLineRenderer} from 'sentry/utils/marked';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import {DisabledNotice} from 'sentry/views/settings/organizationIntegrations/abstractIntegrationDetailedView';
-import AddIntegration from 'sentry/views/settings/organizationIntegrations/addIntegration';
+  getPipelineDefinition,
+  type ProvidersByType,
+} from 'sentry/components/pipeline/registry';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {TextCopyInput} from 'sentry/components/textCopyInput';
+import {t, tct} from 'sentry/locale';
+import {ConfigStore} from 'sentry/stores/configStore';
+import type {Integration, IntegrationProvider} from 'sentry/types/integrations';
+import type {Organization} from 'sentry/types/organization';
+import {generateOrgSlugUrl} from 'sentry/utils';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useAddIntegration} from 'sentry/utils/integrations/useAddIntegration';
+import {getIntegrationFeatureGate} from 'sentry/utils/integrationUtil';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import * as qs from 'sentry/utils/url/qs';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useParams} from 'sentry/utils/useParams';
+import {parseAsSingleScalar} from 'sentry/views/explore/queryParams/parsers';
+import {RouteError} from 'sentry/views/routeError';
+import {IntegrationLayout} from 'sentry/views/settings/organizationIntegrations/detailedView/integrationLayout';
 
-// installationId present for Github flow
-type Props = RouteComponentProps<{integrationSlug: string; installationId?: string}, {}>;
+import {GitHubInstallationCallout} from './gitHubInstallationCallout';
 
-type State = DeprecatedAsyncComponent['state'] & {
-  installationData?: GitHubIntegrationInstallation;
-  installationDataLoading?: boolean;
-  organization?: Organization;
-  provider?: IntegrationProvider;
-  selectedOrgSlug?: string;
+const integrationLinkParsers = {
+  // GitHub installs forwarded here from `/extensions/external-install/...`
+  // carry `installationId` in the query string.
+  installationId: parseAsSingleScalar,
+  next: parseAsSingleScalar,
+  installationReceipt: parseAsSingleScalar,
+  code: parseAsSingleScalar,
+  guild_id: parseAsSingleScalar,
+  signed_params: parseAsSingleScalar,
+  targetId: parseAsSingleScalar,
 };
 
-interface GitHubIntegrationInstallation {
-  account: {
-    login: string;
-    type: string;
-  };
-  sender: {
-    id: number;
-    login: string;
-  };
-}
+/**
+ * Landing page that completes an integration install initiated from a
+ * third-party "app directory" or marketplace listing. After the user authorizes
+ * on the provider side, the provider redirects here so the user can pick which
+ * Sentry organization the install should land in, and then the install
+ * pipeline is driven with the params the provider supplied.
+ *
+ * Provider-initiated entry points handled here:
+ *
+ *  - GitHub
+ *    `/extensions/github/link/?installationId=...` (redirected from
+ *    `/extensions/external-install/github/:installationId`). Drives the
+ *    pipeline with `gitHubAppListingParams`.
+ *
+ *  - Discord
+ *    `/extensions/discord/link/?code=...&guild_id=...` (redirected from
+ *    `/extensions/discord/configure/`). Drives the pipeline with
+ *    `discordAppDirectoryParams`.
+ *
+ *  - Microsoft Teams
+ *    `/extensions/msteams/link/?signed_params=...` (redirected from
+ *    `/extensions/msteams/configure/`). Drives the pipeline with
+ *    `msTeamsParams`.
+ *
+ *  - Jira
+ *    `/extensions/jira/link/?signed_params=...` (redirected from
+ *    `/extensions/jira/configure/`). Drives the pipeline with
+ *    `jiraParams`.
+ *
+ *  - Vercel
+ *    `/extensions/vercel/link/...` (redirected from
+ *    `/extensions/vercel/configure/`). Drives the pipeline with
+ *    `vercelParams`.
+ *
+ *  - Azure DevOps (VSTS Marketplace)
+ *    `/extensions/vsts/link/?targetId=...` (redirected from
+ *    `/extensions/vsts/configure/`). Drives the `vsts` pipeline with
+ *    `vstsParams`.
+ *
+ * Every install routes through the API-driven pipeline modal. Providers without
+ * provider-supplied params just start the flow with no `urlParams`. A provider
+ * with no registered pipeline is treated as an invalid flow: the error is
+ * reported to Sentry and an inline error is shown instead of an install button.
+ */
+export default function IntegrationOrganizationLink() {
+  const location = useLocation();
+  const {integrationSlug} = useParams<{integrationSlug: string}>();
+  const [
+    {
+      installationId,
+      next: nextParam,
+      installationReceipt,
+      code,
+      guild_id: guildId,
+      signed_params: signedParams,
+      targetId,
+    },
+  ] = useQueryStates(integrationLinkParsers);
+  const [selectedOrgSlug, setSelectedOrgSlug] = useState<string | null>(null);
 
-export default class IntegrationOrganizationLink extends DeprecatedAsyncComponent<
-  Props,
-  State
-> {
-  disableErrorReport = false;
+  const {
+    data: organizations = [],
+    isPending: isPendingOrganizations,
+    error: organizationsError,
+  } = useQuery(apiOptions.as<Organization[]>()('/organizations/', {staleTime: Infinity}));
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    return [['organizations', '/organizations/?include_feature_flags=1']];
-  }
-
-  trackIntegrationAnalytics = (
-    eventName: IntegrationAnalyticsKey,
-    startSession?: boolean
-  ) => {
-    const {organization, provider} = this.state;
-    // should have these set but need to make TS happy
-    if (!organization || !provider) {
-      return;
+  const hasSelectedOrg = !!selectedOrgSlug;
+  const organizationQuery = useQuery(
+    apiOptions.as<Organization>()('/organizations/$organizationIdOrSlug/', {
+      path: hasSelectedOrg ? {organizationIdOrSlug: selectedOrgSlug} : skipToken,
+      query: {include_feature_flags: 1},
+      staleTime: Infinity,
+    })
+  );
+  const organization = organizationQuery.data ?? null;
+  useEffect(() => {
+    if (hasSelectedOrg && organizationQuery.error) {
+      toast.error(t('Failed to retrieve organization details'));
     }
+  }, [hasSelectedOrg, organizationQuery.error]);
 
-    trackIntegrationAnalytics(
-      eventName,
+  const providerQuery = useQuery(
+    apiOptions.as<{providers: IntegrationProvider[]}>()(
+      '/organizations/$organizationIdOrSlug/config/integrations/',
       {
-        integration_type: 'first_party',
-        integration: provider.key,
-        // We actually don't know if it's installed but neither does the user in the view and multiple installs is possible
-        already_installed: false,
-        view: 'external_install',
-        organization,
-      },
-      {startSession: !!startSession}
-    );
-  };
+        path: hasSelectedOrg ? {organizationIdOrSlug: selectedOrgSlug} : skipToken,
+        query: {provider_key: integrationSlug},
+        staleTime: Infinity,
+      }
+    )
+  );
 
-  trackOpened() {
-    this.trackIntegrationAnalytics('integrations.integration_viewed', true);
-  }
+  const provider = providerQuery.data?.providers[0] ?? null;
 
-  trackInstallationStart() {
-    this.trackIntegrationAnalytics('integrations.installation_start');
-  }
-
-  get integrationSlug() {
-    return this.props.params.integrationSlug;
-  }
-
-  get queryParams() {
-    return this.props.location.query;
-  }
-
-  getOrgBySlug = (orgSlug: string): Organization | undefined => {
-    return this.state.organizations.find((org: Organization) => org.slug === orgSlug);
-  };
-
-  onLoadAllEndpointsSuccess() {
-    // auto select the org if there is only one
-    const {organizations} = this.state;
-    if (organizations.length === 1) {
-      this.onSelectOrg(organizations[0].slug);
+  useEffect(() => {
+    const hasEmptyProvider = !provider && !providerQuery.isPending;
+    if (hasSelectedOrg && (providerQuery.error || hasEmptyProvider)) {
+      toast.error(t('Failed to retrieve integration details'));
     }
+  }, [hasSelectedOrg, providerQuery.error, providerQuery.isPending, provider]);
 
-    // now check the subomdain and use that org slug if it exists
+  // These two queries are recomputed when an organization is selected
+  const isPendingSelection =
+    hasSelectedOrg && (organizationQuery.isPending || providerQuery.isPending);
+
+  const selectOrganization = useCallback(
+    (orgSlug: string) => {
+      const customerDomain = ConfigStore.get('customerDomain');
+      // redirect to the org if it's different than the org being selected
+      if (customerDomain?.subdomain && orgSlug !== customerDomain?.subdomain) {
+        const urlWithQuery = generateOrgSlugUrl(orgSlug) + location.search;
+        testableWindowLocation.assign(urlWithQuery);
+        return;
+      }
+      // otherwise proceed as normal
+      setSelectedOrgSlug(orgSlug);
+    },
+    [location.search]
+  );
+
+  useEffect(() => {
+    // If only one organization, select it and redirect
+    if (organizations.length === 1) {
+      // oxlint-disable-next-line react/set-state-in-effect
+      selectOrganization(organizations[0]!.slug);
+    }
+    // Now, check the subdomain and use that org slug if it exists
     const customerDomain = ConfigStore.get('customerDomain');
     if (customerDomain?.subdomain) {
-      this.onSelectOrg(customerDomain.subdomain);
+      selectOrganization(customerDomain.subdomain);
     }
-  }
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
+  }, [organizations, location.search, selectOrganization]);
 
-  onSelectOrg = async (orgSlug: string) => {
-    const customerDomain = ConfigStore.get('customerDomain');
-    // redirect to the org if it's different than the org being selected
-    if (customerDomain?.subdomain && orgSlug !== customerDomain?.subdomain) {
-      const urlWithQuery = generateOrgSlugUrl(orgSlug) + this.props.location.search;
-      window.location.assign(urlWithQuery);
+  const hasAccess = organization?.access.includes('org:integrations');
+
+  const {startFlow} = useAddIntegration();
+
+  // Lands the user on the integration's settings page after a successful
+  // API-driven install. Used as `startFlow`'s `onInstall` callback by both
+  // the GitHub App listing and Discord App Directory entry points.
+  const onInstall = useCallback(
+    (data: Integration) => {
+      const orgId = organization?.slug;
+      const normalizedUrl = normalizeUrl(
+        `/settings/${orgId}/integrations/${data.provider.key}/${data.id}/`
+      );
+      // Preserve the `next` param (e.g. Vercel's marketplace return URL) so the
+      // integration's configure page can offer a "Complete on <provider>" link
+      // back to where the install was initiated.
+      const search = nextParam ? `?${qs.stringify({next: nextParam})}` : '';
+      testableWindowLocation.assign(
+        `${organization?.links.organizationUrl || ''}${normalizedUrl}${search}`
+      );
+    },
+    [organization, nextParam]
+  );
+
+  // GitHub App listing installs arrive here with `installationId` as a URL
+  // path segment. The install button uses this as `initialData` for the
+  // pipeline modal.
+  const gitHubAppListingParams = useMemo<Record<string, string> | null>(() => {
+    if (integrationSlug !== 'github' || !installationId) {
+      return null;
+    }
+    return {installation_id: installationId};
+  }, [integrationSlug, installationId]);
+
+  // Origin marketplace installs arrive here with the signed installation receipt
+  // in the URL query (forwarded from `/extensions/cursor_origin/setup/`). The
+  // pipeline verifies it again before it trusts the installation it names.
+  const cursorOriginParams = useMemo<Record<string, string> | null>(() => {
+    if (integrationSlug !== 'cursor_origin') {
+      return null;
+    }
+    if (installationReceipt === null) {
+      return null;
+    }
+    return {installationReceipt};
+  }, [integrationSlug, installationReceipt]);
+
+  // Discord App Directory installs arrive here with `code` and `guild_id` in
+  // the URL query (forwarded from `/extensions/discord/configure/`). The
+  // install button uses these as `initialData` for the pipeline modal.
+  const discordAppDirectoryParams = useMemo<Record<string, string> | null>(() => {
+    if (integrationSlug !== 'discord') {
+      return null;
+    }
+    if (code === null || guildId === null) {
+      return null;
+    }
+    return {code, guild_id: guildId, use_configure: '1'};
+  }, [integrationSlug, code, guildId]);
+
+  // Microsoft Teams installs arrive here with `signed_params` in the URL query
+  // (forwarded from `/extensions/msteams/configure/`). The install button uses
+  // it as `initialData` for the pipeline modal.
+  const msTeamsParams = useMemo<Record<string, string> | null>(() => {
+    if (integrationSlug !== 'msteams') {
+      return null;
+    }
+    if (signedParams === null) {
+      return null;
+    }
+    return {signedParams};
+  }, [integrationSlug, signedParams]);
+
+  // Jira Cloud installs arrive here with `signed_params` in the URL query
+  // (forwarded from `/extensions/jira/configure/`). The install button uses it
+  // as `initialData` for the pipeline modal.
+  const jiraParams = useMemo<Record<string, string> | null>(() => {
+    if (integrationSlug !== 'jira') {
+      return null;
+    }
+    if (signedParams === null) {
+      return null;
+    }
+    return {signedParams};
+  }, [integrationSlug, signedParams]);
+
+  // Vercel marketplace installs arrive here (forwarded from
+  // `/extensions/vercel/configure/`) with the OAuth `code` Vercel already
+  // granted. The install pipeline exchanges that code, so we forward it as
+  // initialData for the modal -- no second authorize round-trip.
+  const vercelParams = useMemo<Record<string, string> | null>(() => {
+    if (integrationSlug !== 'vercel') {
+      return null;
+    }
+    if (code === null) {
+      return null;
+    }
+    return {code};
+  }, [integrationSlug, code]);
+
+  // Azure DevOps Marketplace installs arrive here with `targetId` in the URL
+  // query (forwarded from `/extensions/vsts/configure/`). It identifies the
+  // Azure DevOps organization to install; the `vsts` pipeline treats it as a
+  // pre-selected account (verified against the user's memberships) and
+  // auto-advances past account selection.
+  const vstsParams = useMemo<Record<string, string> | null>(() => {
+    if (integrationSlug !== 'vsts') {
+      return null;
+    }
+    if (targetId === null) {
+      return null;
+    }
+    return {targetId};
+  }, [integrationSlug, targetId]);
+
+  // A flow is invalid when the resolved provider has no pipeline registered for
+  // it. Every first-party provider should have one, so this only happens for an
+  // unsupported provider landing on this page -- we surface it instead of
+  // rendering a dead install button.
+  const isInvalidFlow = useMemo(() => {
+    if (!provider) {
+      return false;
+    }
+    try {
+      // `provider.key` is an unconstrained string; an unsupported provider has
+      // no registered pipeline and `getPipelineDefinition` throws for it.
+      getPipelineDefinition(
+        'integration',
+        provider.key as ProvidersByType['integration']
+      );
+      return false;
+    } catch {
+      return true;
+    }
+  }, [provider]);
+
+  useEffect(() => {
+    if (provider && isInvalidFlow) {
+      Sentry.captureException(
+        new Error(`No integration pipeline registered for ${provider.key}`)
+      );
+    }
+  }, [provider, isInvalidFlow]);
+
+  const handleInstallClick = useCallback(() => {
+    if (!provider || !organization || isInvalidFlow) {
       return;
     }
 
-    // otherwise proceed as normal
-    this.setState({selectedOrgSlug: orgSlug, reloading: true, organization: undefined});
+    // Each provider-initiated entry point contributes its own params bag.
+    // Whichever one is non-null is forwarded to the API pipeline modal as
+    // initial data; otherwise the flow starts with no provider-supplied params.
+    const urlParams =
+      gitHubAppListingParams ??
+      cursorOriginParams ??
+      discordAppDirectoryParams ??
+      msTeamsParams ??
+      jiraParams ??
+      vercelParams ??
+      vstsParams ??
+      undefined;
 
-    try {
-      const [organization, {providers}]: [
-        Organization,
-        {providers: IntegrationProvider[]},
-      ] = await Promise.all([
-        this.api.requestPromise(`/organizations/${orgSlug}/`, {
-          query: {
-            include_feature_flags: 1,
-          },
-        }),
-        this.api.requestPromise(
-          `/organizations/${orgSlug}/config/integrations/?provider_key=${this.integrationSlug}`
-        ),
-      ]);
+    startFlow({provider, organization, onInstall, urlParams});
+  }, [
+    provider,
+    organization,
+    isInvalidFlow,
+    gitHubAppListingParams,
+    cursorOriginParams,
+    discordAppDirectoryParams,
+    msTeamsParams,
+    jiraParams,
+    vercelParams,
+    vstsParams,
+    startFlow,
+    onInstall,
+  ]);
 
-      // should never happen with a valid provider
-      if (providers.length === 0) {
-        throw new Error('Invalid provider');
-      }
-
-      let installationData = undefined;
-      if (this.integrationSlug === 'github') {
-        const {installationId} = this.props.params;
-        try {
-          // The API endpoint /extensions/github/installation is not prefixed with /api/0
-          // so we have to use this workaround.
-          installationData = await this.api.requestPromise(
-            `/../../extensions/github/installation/${installationId}/`
-          );
-        } catch (_err) {
-          addErrorMessage(t('Failed to retrieve GitHub installation details'));
-        }
-        this.setState({installationDataLoading: false});
-      }
-
-      this.setState(
-        {organization, reloading: false, provider: providers[0], installationData},
-        this.trackOpened
-      );
-    } catch (_err) {
-      addErrorMessage(t('Failed to retrieve organization or integration details'));
-      this.setState({reloading: false});
-    }
-  };
-
-  hasAccess = () => {
-    const {organization} = this.state;
-    return organization?.access.includes('org:integrations');
-  };
-
-  // used with Github to redirect to the integration detail
-  onInstallWithInstallationId = (data: Integration) => {
-    const {organization} = this.state;
-    const orgId = organization?.slug;
-    const normalizedUrl = normalizeUrl(
-      `/settings/${orgId}/integrations/${data.provider.key}/${data.id}/`
-    );
-    window.location.assign(
-      `${organization?.links.organizationUrl || ''}${normalizedUrl}`
-    );
-  };
-
-  // non-Github redirects to the extension view where the backend will finish the installation
-  finishInstallation = () => {
-    // add the selected org to the query parameters and then redirect back to configure
-    const {selectedOrgSlug, organization} = this.state;
-    const query = {orgSlug: selectedOrgSlug, ...this.queryParams};
-    this.trackInstallationStart();
-    // need to send to control silo to finish the installation
-    window.location.assign(
-      `${organization?.links.organizationUrl || ''}/extensions/${
-        this.integrationSlug
-      }/configure/?${urlEncode(query)}`
-    );
-  };
-
-  renderAddButton() {
-    const {installationId} = this.props.params;
-    const {organization, provider} = this.state;
-    // should never happen but we need this check for TS
+  const renderAddButton = useMemo(() => {
     if (!provider || !organization) {
       return null;
     }
+
+    if (isInvalidFlow) {
+      return (
+        <Alert.Container>
+          <Alert variant="danger">
+            {tct('Sentry does not support installing [provider] from this page.', {
+              provider: <strong>{provider.name}</strong>,
+            })}
+          </Alert>
+        </Alert.Container>
+      );
+    }
+
     const {features} = provider.metadata;
 
     // Prepare the features list
     const featuresComponents = features.map(f => ({
       featureGate: f.featureGate,
       description: (
-        <FeatureListItem
-          dangerouslySetInnerHTML={{__html: singleLineRenderer(f.description)}}
-        />
+        <Text density="comfortable">
+          <span dangerouslySetInnerHTML={{__html: singleLineRenderer(f.description)}} />
+        </Text>
       ),
     }));
 
     const {IntegrationFeatures} = getIntegrationFeatureGate();
 
-    // Github uses a different installation flow with the installationId as a parameter
-    // We have to wrap our installation button with AddIntegration so we can get the
-    // addIntegrationWithInstallationId callback.
-    // if we don't have an installationId, we need to use the finishInstallation callback.
     return (
       <IntegrationFeatures organization={organization} features={featuresComponents}>
         {({disabled, disabledReason}) => (
-          <AddIntegration
-            provider={provider}
-            onInstall={this.onInstallWithInstallationId}
-            organization={organization}
-          >
-            {addIntegrationWithInstallationId => (
-              <ButtonWrapper>
-                <Button
-                  priority="primary"
-                  disabled={!this.hasAccess() || disabled}
-                  onClick={() =>
-                    installationId
-                      ? addIntegrationWithInstallationId({
-                          installation_id: installationId,
-                        })
-                      : this.finishInstallation()
-                  }
-                >
-                  {t('Install %s', provider.name)}
-                </Button>
-                {disabled && <DisabledNotice reason={disabledReason} />}
-              </ButtonWrapper>
-            )}
-          </AddIntegration>
+          <Stack align="center" justify="center">
+            <Button
+              variant="primary"
+              disabled={!hasAccess || disabled}
+              onClick={handleInstallClick}
+            >
+              {t('Install %s', provider.name)}
+            </Button>
+            {disabled && <IntegrationLayout.DisabledNotice reason={disabledReason} />}
+          </Stack>
         )}
       </IntegrationFeatures>
     );
-  }
+  }, [provider, organization, hasAccess, handleInstallClick, isInvalidFlow]);
 
-  renderBottom() {
-    const {organization, selectedOrgSlug, provider, reloading} = this.state;
+  const renderBottom = useMemo(() => {
     const {FeatureList} = getIntegrationFeatureGate();
-    if (reloading) {
+
+    if (isPendingSelection) {
       return <LoadingIndicator />;
     }
 
     return (
       <Fragment>
-        {selectedOrgSlug && organization && !this.hasAccess() && (
-          <Alert type="error" showIcon>
-            <p>
-              {tct(
-                `You do not have permission to install integrations in
+        {selectedOrgSlug && organization && !hasAccess && (
+          <Alert.Container>
+            <Alert variant="danger">
+              <p>
+                {tct(
+                  `You do not have permission to install integrations in
                 [organization]. Ask an organization owner or manager to
                 visit this page to finish installing this integration.`,
-                {organization: <strong>{organization.slug}</strong>}
-              )}
-            </p>
-            <InstallLink>{generateOrgSlugUrl(selectedOrgSlug)}</InstallLink>
-          </Alert>
+                  {organization: <strong>{organization.slug}</strong>}
+                )}
+              </p>
+              <TextCopyInput>{generateOrgSlugUrl(selectedOrgSlug)}</TextCopyInput>
+            </Alert>
+          </Alert.Container>
         )}
 
-        {provider && organization && this.hasAccess() && FeatureList && (
+        {provider && organization && hasAccess && FeatureList && (
           <Fragment>
             <p>
               {tct(
@@ -301,123 +454,61 @@ export default class IntegrationOrganizationLink extends DeprecatedAsyncComponen
             />
           </Fragment>
         )}
-
-        <div className="form-actions">{this.renderAddButton()}</div>
+        <div className="form-actions">{renderAddButton}</div>
       </Fragment>
     );
+  }, [
+    isPendingSelection,
+    hasAccess,
+    provider,
+    organization,
+    renderAddButton,
+    selectedOrgSlug,
+  ]);
+
+  if (isPendingOrganizations) {
+    return <LoadingIndicator />;
   }
 
-  renderCallout() {
-    const {installationData, installationDataLoading} = this.state;
-
-    if (this.integrationSlug !== 'github') {
-      return null;
-    }
-
-    if (!installationData) {
-      if (installationDataLoading !== false) {
-        return null;
-      }
-
-      return (
-        <Alert type="warning" showIcon>
-          {t(
-            'We could not verify the authenticity of the installation request. We recommend restarting the installation process.'
-          )}
-        </Alert>
-      );
-    }
-
-    const sender_url = `https://github.com/${installationData?.sender.login}`;
-    const target_url = `https://github.com/${installationData?.account.login}`;
-
-    const alertText = tct(
-      `GitHub user [sender_login] has installed GitHub app to [account_type] [account_login]. Proceed if you want to attach this installation to your Sentry account.`,
-      {
-        account_type: <strong>{installationData?.account.type}</strong>,
-        account_login: (
-          <strong>
-            <ExternalLink href={target_url}>
-              {installationData?.account.login}
-            </ExternalLink>
-          </strong>
-        ),
-        sender_id: <strong>{installationData?.sender.id}</strong>,
-        sender_login: (
-          <strong>
-            <ExternalLink href={sender_url}>
-              {installationData?.sender.login}
-            </ExternalLink>
-          </strong>
-        ),
-      }
-    );
-
-    return (
-      <Alert type="info" showIcon>
-        {alertText}
-      </Alert>
-    );
+  if (organizationsError) {
+    return <RouteError error={organizationsError} />;
   }
 
-  renderBody() {
-    const {selectedOrgSlug} = this.state;
-    const options = this.state.organizations.map((org: Organization) => ({
-      value: org.slug,
-      label: (
-        <IdBadge
-          organization={org}
-          avatarSize={20}
-          displayName={org.name}
-          avatarProps={{consistentWidth: true}}
+  const options = organizations.map((org: Organization) => ({
+    value: org.slug,
+    label: (
+      <IdBadge
+        organization={org}
+        avatarSize={20}
+        displayName={org.name}
+        avatarProps={{consistentWidth: true}}
+      />
+    ),
+  }));
+
+  return (
+    <NarrowLayout>
+      <SentryDocumentTitle title={t('Choose Installation Organization')} />
+      <h3>{t('Finish integration installation')}</h3>
+      {integrationSlug === 'github' && installationId && (
+        <GitHubInstallationCallout installationId={installationId} />
+      )}
+      <p>
+        {tct(
+          `Please pick a specific [organization:organization] to link with
+          your integration installation of [integation].`,
+          {organization: <strong />, integation: <strong>{integrationSlug}</strong>}
+        )}
+      </p>
+      <FieldGroup label={t('Organization')} inline={false} stacked required>
+        <Select
+          onChange={(option: SelectOption<string>) => selectOrganization(option.value)}
+          value={selectedOrgSlug}
+          placeholder={t('Select an organization')}
+          options={options}
         />
-      ),
-    }));
-
-    return (
-      <NarrowLayout>
-        <SentryDocumentTitle title={t('Choose Installation Organization')} />
-        <h3>{t('Finish integration installation')}</h3>
-        {this.renderCallout()}
-        <p>
-          {tct(
-            `Please pick a specific [organization:organization] to link with
-            your integration installation of [integation].`,
-            {
-              organization: <strong />,
-              integation: <strong>{this.integrationSlug}</strong>,
-            }
-          )}
-        </p>
-
-        <FieldGroup label={t('Organization')} inline={false} stacked required>
-          <SelectControl
-            // @ts-expect-error TS(7031): Binding element 'orgSlug' implicitly has an 'any' ... Remove this comment to see the full error message
-            onChange={({value: orgSlug}) => this.onSelectOrg(orgSlug)}
-            value={selectedOrgSlug}
-            placeholder={t('Select an organization')}
-            options={options}
-          />
-        </FieldGroup>
-        {this.renderBottom()}
-      </NarrowLayout>
-    );
-  }
+      </FieldGroup>
+      {renderBottom}
+    </NarrowLayout>
+  );
 }
-
-const InstallLink = styled('pre')`
-  margin-bottom: 0;
-  background: #fbe3e1;
-`;
-
-const FeatureListItem = styled('span')`
-  line-height: 24px;
-`;
-
-const ButtonWrapper = styled('div')`
-  margin-left: auto;
-  align-self: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-`;

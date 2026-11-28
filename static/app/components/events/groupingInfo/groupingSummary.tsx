@@ -1,34 +1,32 @@
-import {useEventGroupingInfo} from 'sentry/components/events/groupingInfo/useEventGroupingInfo';
+import {Fragment} from 'react';
+
 import {t} from 'sentry/locale';
-import type {Event} from 'sentry/types/event';
-import type {Group} from 'sentry/types/group';
+
+import type {EventGroupingInfoResponse} from './useEventGroupingInfo';
 
 export function GroupInfoSummary({
-  event,
-  group,
-  projectSlug,
+  groupInfo,
+  showGroupingConfig,
 }: {
-  event: Event;
-  group: Group | undefined;
-  projectSlug: string;
+  groupInfo: EventGroupingInfoResponse | null;
+  showGroupingConfig: boolean;
 }) {
-  const {groupInfo} = useEventGroupingInfo({
-    event,
-    group,
-    projectSlug,
-    query: {},
-  });
-  const groupedBy = groupInfo
-    ? Object.values(groupInfo)
-        .filter(variant => variant.hash !== null && variant.description !== null)
-        .map(variant => variant.description!)
-        .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
-        .join(', ')
-    : t('nothing');
+  const groupedBy =
+    Object.values(groupInfo?.variants ?? {})
+      .filter(variant => variant.contributes)
+      .flatMap(variant => (variant.description ? [variant.description] : []))
+      .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+      .join(', ') || t('nothing');
 
   return (
     <p data-test-id="loaded-grouping-info">
       <strong>{t('Grouped by:')}</strong> {groupedBy}
+      {showGroupingConfig && groupInfo?.grouping_config && (
+        <Fragment>
+          <br />
+          <strong>{t('Grouping Config:')}</strong> {groupInfo.grouping_config}
+        </Fragment>
+      )}
     </p>
   );
 }

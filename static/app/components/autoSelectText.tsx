@@ -1,4 +1,4 @@
-import {forwardRef, useImperativeHandle, useRef} from 'react';
+import {useImperativeHandle, useRef} from 'react';
 import classNames from 'classnames';
 
 import {selectText} from 'sentry/utils/selectText';
@@ -6,24 +6,14 @@ import {selectText} from 'sentry/utils/selectText';
 type Props = {
   children: React.ReactNode;
   className?: string;
+  ref?: React.Ref<AutoSelectHandle>;
   style?: React.CSSProperties;
 };
 
-type AutoSelectHandle = {
-  selectText: () => void;
-};
+type AutoSelectHandle = {selectText: () => void};
 
-function AutoSelectText(
-  {children, className, ...props}: Props,
-  forwardedRef: React.Ref<AutoSelectHandle>
-) {
+export function AutoSelectText({children, className, ref, ...props}: Props) {
   const element = useRef<HTMLSpanElement>(null);
-
-  // We need to expose a selectText method to parent components
-  // and need an imperative ref handle.
-  useImperativeHandle(forwardedRef, () => ({
-    selectText: () => handleClick(),
-  }));
 
   function handleClick() {
     if (!element.current) {
@@ -31,6 +21,10 @@ function AutoSelectText(
     }
     selectText(element.current);
   }
+
+  // We need to expose a selectText method to parent components
+  // and need an imperative ref handle.
+  useImperativeHandle(ref, () => ({selectText: () => handleClick()}));
 
   // use an inner span here for the selection as otherwise the selectText
   // function will create a range that includes the entire part of the
@@ -46,5 +40,3 @@ function AutoSelectText(
     </div>
   );
 }
-
-export default forwardRef(AutoSelectText);

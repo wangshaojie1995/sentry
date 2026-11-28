@@ -1,19 +1,19 @@
-import EmptyMessage from 'sentry/components/emptyMessage';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Panel from 'sentry/components/panels/panel';
-import PanelAlert from 'sentry/components/panels/panelAlert';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
+import {ExternalLink} from '@sentry/scraps/link';
+
+import {EmptyMessage} from 'sentry/components/emptyMessage';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelAlert} from 'sentry/components/panels/panelAlert';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
 import {t, tct} from 'sentry/locale';
 import type {AuthProvider} from 'sentry/types/auth';
-import type {Organization} from 'sentry/types/organization';
 import {descopeFeatureName} from 'sentry/utils';
-import getCsrfToken from 'sentry/utils/getCsrfToken';
-import withOrganization from 'sentry/utils/withOrganization';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import PermissionAlert from 'sentry/views/settings/organization/permissionAlert';
+import {getCsrfToken} from 'sentry/utils/getCsrfToken';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {OrganizationPermissionAlert} from 'sentry/views/settings/organization/organizationPermissionAlert';
 
-import ProviderItem from './providerItem';
+import {ProviderItem} from './providerItem';
 
 const PROVIDER_POPULARITY: Record<string, number> = {
   google: 0,
@@ -27,13 +27,10 @@ const PROVIDER_POPULARITY: Record<string, number> = {
   jumpcloud: 8,
 };
 
-type Props = {
-  organization: Organization;
-  providerList: AuthProvider[];
-  activeProvider?: AuthProvider;
-};
+type Props = {providerList: AuthProvider[]; activeProvider?: AuthProvider};
 
-function OrganizationAuthList({organization, providerList, activeProvider}: Props) {
+export function OrganizationAuthList({providerList, activeProvider}: Props) {
+  const organization = useOrganization();
   const features = organization.features;
 
   // Sort provider list twice: first, by popularity,
@@ -69,12 +66,12 @@ function OrganizationAuthList({organization, providerList, activeProvider}: Prop
   return (
     <div className="sso">
       <SettingsPageHeader title="Authentication" />
-      <PermissionAlert />
+      <OrganizationPermissionAlert />
       <Panel>
         <PanelHeader>{t('Choose a provider')}</PanelHeader>
         <PanelBody>
           {!activeProvider && (
-            <PanelAlert type="info">
+            <PanelAlert variant="info">
               {tct(
                 'Get started with Single Sign-on for your organization by selecting a provider. Read more in our [link:SSO documentation].',
                 {
@@ -87,7 +84,7 @@ function OrganizationAuthList({organization, providerList, activeProvider}: Prop
           )}
 
           {warn2FADisable && (
-            <PanelAlert type="warning">
+            <PanelAlert variant="warning">
               {t('Require 2FA will be disabled if you enable SSO.')}
             </PanelAlert>
           )}
@@ -117,8 +114,3 @@ function OrganizationAuthList({organization, providerList, activeProvider}: Prop
     </div>
   );
 }
-
-export default withOrganization(OrganizationAuthList);
-
-// For tests
-export {OrganizationAuthList};

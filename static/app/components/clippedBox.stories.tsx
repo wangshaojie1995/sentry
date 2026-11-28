@@ -3,34 +3,29 @@ import styled from '@emotion/styled';
 
 import onboardingFrameworkSelectionJavascript from 'sentry-images/spot/replay-dead-rage-changelog.svg';
 
-import ClippedBox from 'sentry/components/clippedBox';
-import JSXNode from 'sentry/components/stories/jsxNode';
-import JSXProperty from 'sentry/components/stories/jsxProperty';
-import Matrix from 'sentry/components/stories/matrix';
-import SideBySide from 'sentry/components/stories/sideBySide';
-import SizingWindow from 'sentry/components/stories/sizingWindow';
-import storyBook from 'sentry/stories/storyBook';
-import {space} from 'sentry/styles/space';
+import * as Storybook from 'sentry/stories';
 
-export default storyBook('ClippedBox', story => {
+import {ClippedBox} from './clippedBox';
+
+export default Storybook.story('ClippedBox', story => {
   story('Default', () => (
     <Fragment>
       <p>
-        By default <JSXNode name="ClippedBox" /> is just a container. Add{' '}
-        <JSXProperty name="defaultClipped" value /> to occlude the bottom part of the
-        content if the content height is larger than{' '}
-        <JSXProperty name="clipHeight" value={Number} />. You should also set{' '}
-        <JSXProperty name="clipHeight" value={Number} /> (default: 300) to be something
-        reasonable for the situation.
+        By default <Storybook.JSXNode name="ClippedBox" /> is just a container. Add{' '}
+        <Storybook.JSXProperty name="defaultClipped" value /> to occlude the bottom part
+        of the content if the content height is larger than{' '}
+        <Storybook.JSXProperty name="clipHeight" value={Number} />. You should also set{' '}
+        <Storybook.JSXProperty name="clipHeight" value={Number} /> (default: 300) to be
+        something reasonable for the situation.
       </p>
       <p>
-        Once expanded, <JSXNode name="ClippedBox" /> cannot be collapsed again.
+        Once expanded, <Storybook.JSXNode name="ClippedBox" /> cannot be collapsed again.
       </p>
-      <SizingWindow>
+      <Storybook.SizingWindow>
         <ClippedBox>
           <img src={onboardingFrameworkSelectionJavascript} height={300} />
         </ClippedBox>
-      </SizingWindow>
+      </Storybook.SizingWindow>
     </Fragment>
   ));
 
@@ -39,26 +34,26 @@ export default storyBook('ClippedBox', story => {
     left: 0;
     right: 0;
     bottom: 0;
-    padding: ${space(1)};
-    background: ${p => p.theme.background};
+    padding: ${p => p.theme.space.md};
+    background: ${p => p.theme.tokens.background.primary};
     text-align: center;
     pointer-events: none;
   `;
 
   story('Title', () => (
-    <SizingWindow>
+    <Storybook.SizingWindow>
       <ClippedBox title="This is the title">
         <img src={onboardingFrameworkSelectionJavascript} height={300} />
       </ClippedBox>
-    </SizingWindow>
+    </Storybook.SizingWindow>
   ));
 
   story('Custom Button & Fade', () => (
-    <Matrix
+    <Storybook.PropMatrix
       render={ClippedBox}
       propMatrix={{
         btnText: ['Custom Label'],
-        buttonProps: [undefined, {priority: 'danger'}],
+        buttonProps: [undefined, {variant: 'danger'}],
         clipHeight: [100],
         clipFade: [
           undefined,
@@ -77,40 +72,31 @@ export default storyBook('ClippedBox', story => {
       <Fragment>
         <p>
           Some callbacks are available:{' '}
-          <JSXProperty name="onSetRenderedHeight" value={Function} />&{' '}
-          <JSXProperty name="onReveal" value={Function} />.
+          <Storybook.JSXProperty name="onReveal" value={Function} />.
         </p>
-        <SideBySide>
+        <Storybook.SideBySide>
           {[50, 100, 150].map(imgHeight => {
             const [isRevealed, setIsRevealed] = useState(false);
-            const [renderedHeight, setRenderedHeight] = useState<number | undefined>(
-              undefined
-            );
             return (
               <div key={imgHeight}>
                 <p>
-                  <JSXNode name="ClippedBox" props={{clipHeight: 100}}>
-                    <JSXNode name="img" props={{height: imgHeight}} />
-                  </JSXNode>
+                  <Storybook.JSXNode name="ClippedBox" props={{clipHeight: 100}}>
+                    <Storybook.JSXNode name="img" props={{height: imgHeight}} />
+                  </Storybook.JSXNode>
                 </p>
                 <p>isRevealed = {String(isRevealed)}</p>
-                <p>renderedHeight = {renderedHeight}</p>
-                <SizingWindow>
-                  <ClippedBox
-                    clipHeight={100}
-                    onReveal={() => setIsRevealed(true)}
-                    onSetRenderedHeight={setRenderedHeight}
-                  >
+                <Storybook.SizingWindow>
+                  <ClippedBox clipHeight={100} onReveal={() => setIsRevealed(true)}>
                     <img
                       src={onboardingFrameworkSelectionJavascript}
                       height={imgHeight}
                     />
                   </ClippedBox>
-                </SizingWindow>
+                </Storybook.SizingWindow>
               </div>
             );
           })}
-        </SideBySide>
+        </Storybook.SideBySide>
       </Fragment>
     );
   });

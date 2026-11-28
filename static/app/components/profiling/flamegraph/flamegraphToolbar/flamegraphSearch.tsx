@@ -1,11 +1,12 @@
 import {Fragment, useCallback, useEffect, useMemo, useRef} from 'react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
+import {IconInfo} from '@sentry/icons/info';
 
-import SearchBar, {SearchBarTrailingButton} from 'sentry/components/searchBar';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconChevron, IconInfo} from 'sentry/icons';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {SearchBar, SearchBarTrailingButton} from 'sentry/components/searchBar';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {CanvasPoolManager} from 'sentry/utils/profiling/canvasScheduler';
 import type {Flamegraph} from 'sentry/utils/profiling/flamegraph';
 import type {FlamegraphSearch as FlamegraphSearchResults} from 'sentry/utils/profiling/flamegraph/flamegraphStateProvider/reducers/flamegraphSearch';
@@ -13,10 +14,11 @@ import {useFlamegraphSearch} from 'sentry/utils/profiling/flamegraph/hooks/useFl
 import {useDispatchFlamegraphState} from 'sentry/utils/profiling/flamegraph/hooks/useFlamegraphState';
 import type {FlamegraphFrame} from 'sentry/utils/profiling/flamegraphFrame';
 import {getFlamegraphFrameSearchId} from 'sentry/utils/profiling/flamegraphFrame';
-import {fzf} from 'sentry/utils/profiling/fzf/fzf';
 import {memoizeByReference} from 'sentry/utils/profiling/profile/utils';
 import type {SpanChart, SpanChartNode} from 'sentry/utils/profiling/spanChart';
 import {parseRegExp} from 'sentry/utils/profiling/validators/regExp';
+import {fzf} from 'sentry/utils/search/fzf';
+import {SpanFields} from 'sentry/views/insights/types';
 
 function isFlamegraphFrame(
   frame: FlamegraphFrame | SpanChartNode
@@ -35,14 +37,11 @@ export function searchFrameFzf(
     return match;
   }
 
-  matches.set(getFlamegraphFrameSearchId(frame), {
-    frame,
-    match: match.matches,
-  });
+  matches.set(getFlamegraphFrameSearchId(frame), {frame, match: match.matches});
   return match;
 }
 
-export function searchSpanFzf(
+function searchSpanFzf(
   span: SpanChartNode,
   matches: FlamegraphSearchResults['results']['spans'],
   query: string
@@ -53,10 +52,7 @@ export function searchSpanFzf(
     return match;
   }
 
-  matches.set(span.node.span.span_id, {
-    span,
-    match: match.matches,
-  });
+  matches.set(span.node.span[SpanFields.SPAN_ID], {span, match: match.matches});
   return match;
 }
 
@@ -79,14 +75,11 @@ export function searchFrameRegExp(
     return match;
   }
 
-  matches.set(getFlamegraphFrameSearchId(frame), {
-    frame,
-    match: [match],
-  });
+  matches.set(getFlamegraphFrameSearchId(frame), {frame, match: [match]});
   return match;
 }
 
-export function searchSpanRegExp(
+function searchSpanRegExp(
   span: SpanChartNode,
   matches: FlamegraphSearchResults['results']['spans'],
   query: string,
@@ -105,10 +98,7 @@ export function searchSpanRegExp(
     return match;
   }
 
-  matches.set(span.node.span.span_id, {
-    span,
-    match: [match],
-  });
+  matches.set(span.node.span[SpanFields.SPAN_ID], {span, match: [match]});
   return match;
 }
 
@@ -225,13 +215,13 @@ function sortFrameResults(
   // If frames have the same start times, move frames with lower stack depth first.
   // This results in top down and left to right iteration
   let sid = -1;
-  const spans: Array<SpanChartNode | FlamegraphFrame> = new Array(results.frames.size);
+  const spans = Array.from<SpanChartNode | FlamegraphFrame>({length: results.spans.size});
   for (const n of results.spans.values()) {
     spans[++sid] = n.span;
   }
 
   let fid = -1;
-  const frames: FlamegraphFrame[] = new Array(results.frames.size);
+  const frames = Array.from<FlamegraphFrame>({length: results.frames.size});
   for (const n of results.frames.values()) {
     frames[++fid] = n.frame;
   }
@@ -339,17 +329,11 @@ function FlamegraphSearch({
       }
 
       rafHandler.current = yieldingRafFrameSearch(
-        query,
+        query.trim(), // search without leading/trailing whitespaces for better UX
         allSpanChartNodes,
         allFlamegraphFrames,
         results => {
-          dispatch({
-            type: 'set search results',
-            payload: {
-              results,
-              query,
-            },
-          });
+          dispatch({type: 'set search results', payload: {results, query}});
         }
       );
     },
@@ -372,48 +356,19 @@ function FlamegraphSearch({
   }, [handleChange, allFlamegraphFrames, spans]);
 
   const onNextSearchClick = useCallback(() => {
-    const frames = memoizedSortFrameResults(search.results);
-    if (!frames.length) {
-      return;
-    }
-
-    if (search.index === null || search.index === frames.length - 1) {
-      dispatch({type: 'set search index position', payload: 0});
-      return;
-    }
-
-    dispatch({
-      type: 'set search index position',
-      payload: search.index + 1,
-    });
-  }, [search.results, search.index, dispatch]);
+    dispatch({type: 'next search result'});
+  }, [dispatch]);
 
   const onPreviousSearchClick = useCallback(() => {
-    const frames = memoizedSortFrameResults(search.results);
-    if (!frames.length) {
-      return;
-    }
-
-    if (search.index === null || search.index === 0) {
-      dispatch({
-        type: 'set search index position',
-        payload: frames.length - 1,
-      });
-      return;
-    }
-
-    dispatch({
-      type: 'set search index position',
-      payload: search.index - 1,
-    });
-  }, [search.results, search.index, dispatch]);
+    dispatch({type: 'previous search result'});
+  }, [dispatch]);
 
   const handleKeyDown = useCallback(
     (evt: React.KeyboardEvent<HTMLInputElement>) => {
-      if (evt.key === 'ArrowDown') {
+      if (evt.key === 'ArrowDown' || (!evt.shiftKey && evt.key === 'Enter')) {
         evt.preventDefault();
         onNextSearchClick();
-      } else if (evt.key === 'ArrowUp') {
+      } else if (evt.key === 'ArrowUp' || (evt.shiftKey && evt.key === 'Enter')) {
         evt.preventDefault();
         onPreviousSearchClick();
       }
@@ -440,22 +395,22 @@ function FlamegraphSearch({
             </StyledTrailingText>
             <StyledSearchBarTrailingButton
               size="zero"
-              borderless
+              variant="transparent"
               icon={<IconChevron size="xs" />}
               aria-label={t('Next')}
               onClick={onPreviousSearchClick}
             />
             <StyledSearchBarTrailingButton
               size="zero"
-              borderless
+              variant="transparent"
               icon={<IconChevron size="xs" direction="down" />}
               aria-label={t('Previous')}
               onClick={onNextSearchClick}
             />
           </Fragment>
         ) : (
-          <Tooltip title={t(`Also supports regular expressions, e.g. /^functionName/i`)}>
-            <StyledIconInfo size="xs" color="gray300" />
+          <Tooltip title={t('Also supports regular expressions, e.g. /^functionName/i')}>
+            <StyledIconInfo size="xs" variant="muted" />
           </Tooltip>
         )
       }
@@ -472,15 +427,15 @@ const StyledSearchBarTrailingButton = styled(SearchBarTrailingButton)`
 `;
 
 const StyledTrailingText = styled('span')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;
 
 const StyledSearchBar = styled(SearchBar)`
   flex: 1 1 100%;
 
   > div > div:last-child {
-    gap: ${space(0.25)};
+    gap: ${p => p.theme.space['2xs']};
   }
 `;
 

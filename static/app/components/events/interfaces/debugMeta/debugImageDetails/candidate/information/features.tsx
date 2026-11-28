@@ -1,17 +1,16 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import Tag from 'sentry/components/badge/tag';
+import {Tag} from '@sentry/scraps/badge';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {getImageFeatureDescription} from 'sentry/components/events/interfaces/debugMeta/debugImageDetails/candidate/utils';
 import type {CandidateDownload} from 'sentry/types/debugImage';
 import {CandidateDownloadStatus, ImageFeature} from 'sentry/types/debugImage';
 
-import {getImageFeatureDescription} from '../utils';
+type Props = {download: CandidateDownload};
 
-type Props = {
-  download: CandidateDownload;
-};
-
-function Features({download}: Props) {
+export function Features({download}: Props) {
   let features: string[] = [];
 
   if (
@@ -32,20 +31,16 @@ function Features({download}: Props) {
         const isDisabled = !features.includes(imageFeature);
 
         return (
-          <StyledTag
-            key={label}
-            disabled={isDisabled}
-            tooltipText={isDisabled ? undefined : description}
-          >
-            {label}
-          </StyledTag>
+          <Tooltip key={label} title={isDisabled ? undefined : description} skipWrapper>
+            <StyledTag disabled={isDisabled} variant="muted">
+              {label}
+            </StyledTag>
+          </Tooltip>
         );
       })}
     </Fragment>
   );
 }
-
-export default Features;
 
 const StyledTag = styled(Tag)<{disabled: boolean}>`
   opacity: ${p => (p.disabled ? '0.35' : 1)};

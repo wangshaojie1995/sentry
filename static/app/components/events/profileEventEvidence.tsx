@@ -1,14 +1,16 @@
-import {LinkButton} from 'sentry/components/button';
-import KeyValueList from 'sentry/components/events/interfaces/keyValueList';
-import {IconProfiling} from 'sentry/icons';
+import {IconProfiling} from '@sentry/icons/profiling';
+
+import {LinkButton} from '@sentry/scraps/button';
+
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
 import {generateProfileFlamechartRouteWithHighlightFrame} from 'sentry/utils/profiling/routes';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
 type ProfileEvidenceProps = {event: Event; projectSlug: string};
 
@@ -33,7 +35,6 @@ export function ProfileEventEvidence({event, projectSlug}: ProfileEvidenceProps)
                   traceSlug,
                   timestamp: evidenceData.timestamp,
                   eventId: evidenceData.transactionId,
-                  projectSlug,
                   location: {...location, query: {...location.query, referrer: 'issue'}},
                   organization,
                 })}
@@ -41,6 +42,7 @@ export function ProfileEventEvidence({event, projectSlug}: ProfileEvidenceProps)
                 {t('View Transaction')}
               </LinkButton>
             ) : null,
+            actionButtonAlwaysVisible: true,
           },
         ]
       : []),
@@ -54,20 +56,19 @@ export function ProfileEventEvidence({event, projectSlug}: ProfileEvidenceProps)
               <LinkButton
                 size="xs"
                 to={generateProfileFlamechartRouteWithHighlightFrame({
+                  organization,
                   profileId: evidenceData.profileId,
                   projectSlug,
-                  orgSlug: organization.slug,
                   frameName: evidenceData.frameName,
                   framePackage: evidenceData.framePackage,
-                  query: {
-                    referrer: 'issue',
-                  },
+                  query: {referrer: 'issue'},
                 })}
                 icon={<IconProfiling />}
               >
                 {t('View Profile')}
               </LinkButton>
             ),
+            actionButtonAlwaysVisible: true,
           },
         ]
       : []),
@@ -79,8 +80,11 @@ export function ProfileEventEvidence({event, projectSlug}: ProfileEvidenceProps)
   ];
 
   return (
-    <InterimSection title={t('Function Evidence')} type={SectionKey.EVIDENCE}>
-      <KeyValueList data={keyValueListData} shouldSort={false} />
-    </InterimSection>
+    <FoldSection title={t('Function Evidence')} sectionKey={SectionKey.EVIDENCE}>
+      <KeyValueTableCard
+        contentItems={keyValueListData.map(item => ({item}))}
+        variant="label"
+      />
+    </FoldSection>
   );
 }

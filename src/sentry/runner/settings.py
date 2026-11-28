@@ -4,6 +4,7 @@ import warnings
 import click
 
 from sentry.runner import importer
+from sentry.runner.boot_gc import frozen_after_boot
 
 DEFAULT_SETTINGS_CONF = "config.yml"
 DEFAULT_SETTINGS_OVERRIDE = "sentry.conf.py"
@@ -16,7 +17,8 @@ def get_sentry_conf() -> str:
     """
     try:
         ctx = click.get_current_context()
-        return ctx.obj["config"]
+        config = ctx.obj["config"]
+        return config
     except (RuntimeError, KeyError, TypeError):
         try:
             return os.environ["SENTRY_CONF"]
@@ -24,17 +26,20 @@ def get_sentry_conf() -> str:
             return "~/.sentry"
 
 
-def discover_configs() -> tuple[str, str, str | None]:
+def discover_configs(directory: str | None = None) -> tuple[str, str, str | None]:
     """
     Discover the locations of three configuration components:
      * Config directory (~/.sentry)
      * Optional python config file (~/.sentry/sentry.conf.py)
      * Optional yaml config (~/.sentry/config.yml)
     """
-    try:
-        config = os.environ["SENTRY_CONF"]
-    except KeyError:
-        config = "~/.sentry"
+    if directory is not None:
+        config = directory
+    else:
+        try:
+            config = os.environ["SENTRY_CONF"]
+        except KeyError:
+            config = "~/.sentry"
 
     config = os.path.expanduser(config)
 
@@ -62,6 +67,17 @@ def configure(
     if __installed:
         return
 
+    # This creates most of the long-lived objects a process accumulates during
+    # boot. See sentry.runner.boot_gc for why GC is paused while it runs and
+    # the heap frozen after it.
+    with frozen_after_boot("configure"):
+        _configure(ctx, py, yaml, skip_service_validation)
+        __installed = True
+
+
+def _configure(
+    ctx: click.Context | None, py: str, yaml: str | None, skip_service_validation: bool
+) -> None:
     # Make sure that our warnings are always displayed.
     warnings.filterwarnings("default", "", Warning, r"^sentry")
 
@@ -82,6 +98,27 @@ def configure(
     ):
         mimetypes.add_type(type, "." + ext)
 
+    configure_settings(ctx, py, yaml)
+
+    from django.conf import settings
+
+    from .initializer import initialize_app
+
+    initialize_app(
+        {"config_path": py, "settings": settings, "options": yaml},
+        skip_service_validation=skip_service_validation,
+    )
+
+    if os.environ.get("OPENAPIGENERATE", False):
+        # see https://drf-spectacular.readthedocs.io/en/latest/customization.html#step-5-extensions
+        from sentry.apidocs import extensions  # NOQA
+
+
+def configure_settings(ctx: click.Context | None, py: str, yaml: str | None) -> None:
+    """
+    Load the settings files without initializing the app, which takes most of
+    the time `configure` does.
+    """
     if yaml is None:
         # `yaml` will be None when SENTRY_CONF is pointed
         # directly to a file, in which case, this file must exist
@@ -100,12 +137,6 @@ def configure(
             )
         raise ValueError("Configuration file does not exist at '%s'" % click.format_filename(yaml))
 
-    # Add autoreload for config.yml file if needed
-    if yaml is not None and os.path.exists(yaml):
-        from sentry.utils.uwsgi import reload_on_change
-
-        reload_on_change(yaml)
-
     importer.SENTRY_CONF_PY = py
 
     os.environ["DJANGO_SETTINGS_MODULE"] = "sentry.runner.default_settings"
@@ -115,19 +146,6 @@ def configure(
     # HACK: we need to force access of django.conf.settings to
     # ensure we don't hit any import-driven recursive behavior
     hasattr(settings, "INSTALLED_APPS")
-
-    from .initializer import initialize_app
-
-    initialize_app(
-        {"config_path": py, "settings": settings, "options": yaml},
-        skip_service_validation=skip_service_validation,
-    )
-
-    if os.environ.get("OPENAPIGENERATE", False):
-        # see https://drf-spectacular.readthedocs.io/en/latest/customization.html#step-5-extensions
-        from sentry.apidocs import extensions  # NOQA
-
-    __installed = True
 
 
 __installed = False

@@ -1,35 +1,68 @@
-import {useMemo} from 'react';
 import styled from '@emotion/styled';
 
-import {CompactSelect, type SelectOption} from 'sentry/components/compactSelect';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t} from 'sentry/locale';
-import {useSpanTags} from 'sentry/views/explore/contexts/spanTagsContext';
+import {useGroupByFields} from 'sentry/views/explore/hooks/useGroupByFields';
+import {useSpanItemAttributes} from 'sentry/views/explore/hooks/useTraceItemAttributes';
 import {
-  Section,
-  SectionHeader,
-  SectionLabel,
-} from 'sentry/views/explore/multiQueryMode/queryConstructors/styles';
+  useUpdateQueryAtIndex,
+  type ReadableExploreQueryParts,
+} from 'sentry/views/explore/multiQueryMode/locationUtils';
+import {TraceItemDataset} from 'sentry/views/explore/types';
+import {sortSearchedAttributes} from 'sentry/views/explore/utils/sortSearchedAttributes';
 
-export function GroupBySection() {
-  const tags = useSpanTags();
+import {Section, SectionHeader, SectionLabel} from './styles';
 
-  const enabledOptions: Array<SelectOption<string>> = useMemo(() => {
-    const potentialOptions = Object.keys(tags).filter(key => key !== 'id');
-    potentialOptions.sort();
+type Props = {index: number; query: ReadableExploreQueryParts};
 
-    return potentialOptions.map(key => ({
-      label: key,
-      value: key,
-      textValue: key,
-    }));
-  }, [tags]);
+export function GroupBySection({query, index}: Props) {
+  const {attributes: numberTags} = useSpanItemAttributes({}, 'number');
+  const {attributes: stringTags} = useSpanItemAttributes({}, 'string');
+  const {attributes: booleanTags} = useSpanItemAttributes({}, 'boolean');
+
+  const updateGroupBys = useUpdateQueryAtIndex(index);
+
+  const enabledOptions = useGroupByFields({
+    groupBys: [],
+    numberTags,
+    stringTags,
+    booleanTags,
+    traceItemType: TraceItemDataset.SPANS,
+    hideEmptyOption: true,
+  });
 
   return (
-    <Section data-test-id="section-group-by">
+    <Section data-test-id={`section-group-by-${index}`}>
       <SectionHeader>
-        <SectionLabel underlined={false}>{t('Group By')}</SectionLabel>
+        <Tooltip
+          title={t(
+            'Aggregate data by a key attribute to calculate averages, percentiles, count and more.'
+          )}
+        >
+          <SectionLabel>{t('Group By')}</SectionLabel>
+        </Tooltip>
       </SectionHeader>
-      <StyledCompactSelect multiple options={enabledOptions} clearable searchable />
+      <StyledCompactSelect
+        multiple
+        options={enabledOptions}
+        value={query.groupBys}
+        clearable
+        search={{
+          highlight: true,
+          filter: (option, searchText) => {
+            return sortSearchedAttributes({
+              fieldDefinitionType: TraceItemDataset.SPANS,
+              option,
+              searchText,
+            });
+          },
+        }}
+        onChange={options =>
+          updateGroupBys({groupBys: options.map(value => value.value.toString())})
+        }
+      />
     </Section>
   );
 }

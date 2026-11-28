@@ -1,26 +1,30 @@
-import {getInterval} from 'sentry/components/charts/utils';
-import DropdownAutoComplete from 'sentry/components/dropdownAutoComplete';
-import type autoCompleteFilter from 'sentry/components/dropdownAutoComplete/autoCompleteFilter';
-import DropdownButton from 'sentry/components/dropdownButton';
+import {useState} from 'react';
+
+import {CompactSelect, type SelectOption} from '@sentry/scraps/compactSelect';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
 import {
   _timeRangeAutoCompleteFilter,
   makeItem,
 } from 'sentry/components/timeRangeSelector/utils';
 import {t, tn} from 'sentry/locale';
-import type EventView from 'sentry/utils/discover/eventView';
+import type {EventView} from 'sentry/utils/discover/eventView';
 import {INTERVAL_DISPLAY_MODES} from 'sentry/utils/discover/types';
 import {parsePeriodToHours} from 'sentry/utils/duration/parsePeriodToHours';
 
+import {getInterval} from './utils';
+
 type IntervalUnits = 's' | 'm' | 'h' | 'd';
 
-type RelativeUnitsMapping = {
-  [Unit: string]: {
+type RelativeUnitsMapping = Record<
+  string,
+  {
     convertToDaysMultiplier: number;
     label: (num: number) => string;
     momentUnit: moment.unitOfTime.DurationConstructor;
     searchKey: string;
-  };
-};
+  }
+>;
 
 const SUPPORTED_RELATIVE_PERIOD_UNITS: RelativeUnitsMapping = {
   s: {
@@ -67,30 +71,15 @@ type IntervalOption = {
 };
 
 const INTERVAL_OPTIONS: IntervalOption[] = [
-  {
-    rangeStart: 90 * 24,
-    min: 1,
-    default: '4h',
-    options: ['1h', '4h', '1d', '5d'],
-  },
+  {rangeStart: 90 * 24, min: 1, default: '4h', options: ['1h', '4h', '1d', '5d']},
   {
     rangeStart: 30 * 24,
     min: 0.5,
     default: '1h',
     options: ['30m', '1h', '4h', '1d', '5d'],
   },
-  {
-    rangeStart: 14 * 24,
-    min: 1 / 6,
-    default: '30m',
-    options: ['30m', '1h', '4h', '1d'],
-  },
-  {
-    rangeStart: 7 * 24,
-    min: 1 / 20,
-    default: '30m',
-    options: ['30m', '1h', '4h', '1d'],
-  },
+  {rangeStart: 14 * 24, min: 1 / 6, default: '30m', options: ['30m', '1h', '4h', '1d']},
+  {rangeStart: 7 * 24, min: 1 / 20, default: '30m', options: ['30m', '1h', '4h', '1d']},
   {
     rangeStart: 1 * 24, // 1 day
     min: 1 / 60,
@@ -122,8 +111,7 @@ function formatHoursToInterval(hours: number): [number, IntervalUnits] {
 }
 
 function getIntervalOption(rangeHours: number): IntervalOption {
-  for (const index in INTERVAL_OPTIONS) {
-    const currentOption = INTERVAL_OPTIONS[index]!;
+  for (const currentOption of INTERVAL_OPTIONS) {
     if (currentOption.rangeStart <= rangeHours) {
       return currentOption;
     }
@@ -143,15 +131,7 @@ function bindInterval(
   return intervalHours < intervalOption.min || intervalHours > optionMax;
 }
 
-export default function IntervalSelector({
-  displayMode,
-  eventView,
-  onIntervalChange,
-}: Props) {
-  if (!INTERVAL_DISPLAY_MODES.includes(displayMode)) {
-    return null;
-  }
-
+export function IntervalSelector({displayMode, eventView, onIntervalChange}: Props) {
   // Get the interval from the eventView if one was set, otherwise determine what the default is
   // TODO: use the INTERVAL_OPTIONS default instead
   // Can't just do usingDefaultInterval ? ... : ...; here cause the type of interval will include undefined
@@ -173,8 +153,16 @@ export default function IntervalSelector({
     }
   }
 
-  const intervalAutoComplete: typeof autoCompleteFilter = function (items, filterValue) {
-    let newItem: number | undefined = undefined;
+  const [items, setItems] = useState<Array<SelectOption<string>>>(() =>
+    intervalOption.options.map(option => ({
+      value: option,
+      textValue: option,
+      label: option,
+    }))
+  );
+
+  const intervalAutoComplete = (filterValue: string) => {
+    let newItem: number | undefined;
     const results = _timeRangeAutoCompleteFilter(items, filterValue, {
       supportedPeriods: SUPPORTED_RELATIVE_PERIOD_UNITS,
       supportedUnits: SUPPORTED_RELATIVE_UNITS_LIST,
@@ -193,35 +181,40 @@ export default function IntervalSelector({
     if (newItem) {
       const [amount, unit] = formatHoursToInterval(newItem);
       filteredResults.push(
-        makeItem(
-          amount,
-          unit,
-          SUPPORTED_RELATIVE_PERIOD_UNITS[unit]!.label,
-          results.length + 1
-        )
+        makeItem(amount, unit, SUPPORTED_RELATIVE_PERIOD_UNITS[unit]!.label)
       );
     }
-    return filteredResults;
+
+    return filteredResults.map(option => ({...option, textValue: option.value}));
   };
 
+  if (!INTERVAL_DISPLAY_MODES.includes(displayMode)) {
+    return null;
+  }
+
   return (
-    <DropdownAutoComplete
-      onSelect={item => onIntervalChange(item.value)}
-      items={intervalOption.options.map(option => ({
-        value: option,
-        searchKey: option,
-        label: option,
-      }))}
-      searchPlaceholder={t('Provide a time interval')}
-      autoCompleteFilter={(items, filterValue) =>
-        intervalAutoComplete(items, filterValue)
-      }
-    >
-      {({isOpen}) => (
-        <DropdownButton borderless prefix={t('Interval')} isOpen={isOpen}>
+    <CompactSelect
+      search={{
+        placeholder: t('Provide a time interval'),
+        filter: false,
+        onChange: filterValue => setItems(intervalAutoComplete(filterValue)),
+      }}
+      value={interval}
+      options={items}
+      onChange={option => onIntervalChange(option.value)}
+      size="sm"
+      position="bottom-end"
+      menuWidth={200}
+      trigger={triggerProps => (
+        <OverlayTrigger.Button
+          {...triggerProps}
+          prefix={t('Interval')}
+          variant="transparent"
+        >
           {interval}
-        </DropdownButton>
+        </OverlayTrigger.Button>
       )}
-    </DropdownAutoComplete>
+      disabled={false}
+    />
   );
 }

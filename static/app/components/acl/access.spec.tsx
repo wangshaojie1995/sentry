@@ -6,44 +6,35 @@ import {UserFixture} from 'sentry-fixture/user';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import Access from 'sentry/components/acl/access';
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 
-describe('Access', function () {
-  const organization = OrganizationFixture({
-    access: ['project:write', 'project:read'],
-  });
+import {Access} from './access';
 
-  describe('as render prop', function () {
+describe('Access', () => {
+  const organization = OrganizationFixture({access: ['project:write', 'project:read']});
+
+  describe('as render prop', () => {
     const childrenMock = jest.fn().mockReturnValue(null);
 
-    beforeEach(function () {
+    beforeEach(() => {
       childrenMock.mockClear();
     });
 
-    it('has access', function () {
+    it('has access', () => {
       render(<Access access={['project:write', 'project:read']}>{childrenMock}</Access>, {
         organization,
       });
 
-      expect(childrenMock).toHaveBeenCalledWith({
-        hasAccess: true,
-        hasSuperuser: false,
-      });
+      expect(childrenMock).toHaveBeenCalledWith({hasAccess: true, hasSuperuser: false});
     });
 
-    it('has no access', function () {
-      render(<Access access={['org:write']}>{childrenMock}</Access>, {
-        organization,
-      });
+    it('has no access', () => {
+      render(<Access access={['org:write']}>{childrenMock}</Access>, {organization});
 
-      expect(childrenMock).toHaveBeenCalledWith({
-        hasAccess: false,
-        hasSuperuser: false,
-      });
+      expect(childrenMock).toHaveBeenCalledWith({hasAccess: false, hasSuperuser: false});
     });
 
-    it('read access from team', function () {
+    it('read access from team', () => {
       const org = OrganizationFixture({access: []});
 
       const team1 = TeamFixture({access: []});
@@ -55,15 +46,10 @@ describe('Access', function () {
       );
 
       expect(childrenMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasAccess: false,
-          hasSuperuser: false,
-        })
+        expect.objectContaining({hasAccess: false, hasSuperuser: false})
       );
 
-      const team2 = TeamFixture({
-        access: ['team:read', 'team:write', 'team:admin'],
-      });
+      const team2 = TeamFixture({access: ['team:read', 'team:write', 'team:admin']});
       render(
         <Access access={['team:admin']} team={team2}>
           {childrenMock}
@@ -72,14 +58,11 @@ describe('Access', function () {
       );
 
       expect(childrenMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasAccess: true,
-          hasSuperuser: false,
-        })
+        expect.objectContaining({hasAccess: true, hasSuperuser: false})
       );
     });
 
-    it('read access from project', function () {
+    it('read access from project', () => {
       const org = OrganizationFixture({access: []});
 
       const proj1 = ProjectFixture({access: []});
@@ -91,10 +74,7 @@ describe('Access', function () {
       );
 
       expect(childrenMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasAccess: false,
-          hasSuperuser: false,
-        })
+        expect.objectContaining({hasAccess: false, hasSuperuser: false})
       );
 
       const proj2 = ProjectFixture({access: ['project:read']});
@@ -106,89 +86,50 @@ describe('Access', function () {
       );
 
       expect(childrenMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasAccess: true,
-          hasSuperuser: false,
-        })
+        expect.objectContaining({hasAccess: true, hasSuperuser: false})
       );
     });
 
-    it('handles no org', function () {
-      render(<Access access={['org:write']}>{childrenMock}</Access>, {
-        organization,
-      });
+    it('handles no org', () => {
+      render(<Access access={['org:write']}>{childrenMock}</Access>, {organization});
 
       expect(childrenMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasAccess: false,
-          hasSuperuser: false,
-        })
+        expect.objectContaining({hasAccess: false, hasSuperuser: false})
       );
     });
 
-    it('handles no user', function () {
+    it('handles no user', () => {
       // Regression test for the share sheet.
+      ConfigStore.loadInitialData(ConfigFixture({user: undefined}));
+
+      render(<Access access={[]}>{childrenMock}</Access>, {organization});
+
+      expect(childrenMock).toHaveBeenCalledWith({hasAccess: true, hasSuperuser: false});
+    });
+
+    it('is superuser', () => {
       ConfigStore.loadInitialData(
-        ConfigFixture({
-          user: undefined,
-        })
+        ConfigFixture({user: UserFixture({isSuperuser: true})})
       );
 
       render(<Access access={[]}>{childrenMock}</Access>, {organization});
 
-      expect(childrenMock).toHaveBeenCalledWith({
-        hasAccess: true,
-        hasSuperuser: false,
-      });
+      expect(childrenMock).toHaveBeenCalledWith({hasAccess: true, hasSuperuser: true});
     });
 
-    it('is superuser', function () {
+    it('is not superuser', () => {
       ConfigStore.loadInitialData(
-        ConfigFixture({
-          user: UserFixture({isSuperuser: true}),
-        })
+        ConfigFixture({user: UserFixture({isSuperuser: false})})
       );
 
-      render(
-        <Access access={[]} isSuperuser>
-          {childrenMock}
-        </Access>,
-        {
-          organization,
-        }
-      );
+      render(<Access access={[]}>{childrenMock}</Access>, {organization});
 
-      expect(childrenMock).toHaveBeenCalledWith({
-        hasAccess: true,
-        hasSuperuser: true,
-      });
-    });
-
-    it('is not superuser', function () {
-      ConfigStore.loadInitialData(
-        ConfigFixture({
-          user: UserFixture({isSuperuser: false}),
-        })
-      );
-
-      render(
-        <Access access={[]} isSuperuser>
-          {childrenMock}
-        </Access>,
-        {
-          organization,
-        }
-      );
-
-      expect(childrenMock).toHaveBeenCalledWith({
-        hasAccess: true,
-        hasSuperuser: false,
-      });
+      expect(childrenMock).toHaveBeenCalledWith({hasAccess: true, hasSuperuser: false});
     });
   });
 
-  describe('as React node', function () {
-    it('has access', function () {
+  describe('as React node', () => {
+    it('has access', () => {
       render(
         <Access access={['project:write']}>
           <p>The Child</p>
@@ -199,7 +140,7 @@ describe('Access', function () {
       expect(screen.getByText('The Child')).toBeInTheDocument();
     });
 
-    it('has no access', function () {
+    it('has no access', () => {
       render(
         <Access access={['org:write']}>
           <p>The Child</p>
@@ -208,39 +149,6 @@ describe('Access', function () {
       );
 
       expect(screen.queryByText('The Child')).not.toBeInTheDocument();
-    });
-
-    it('has superuser', function () {
-      ConfigStore.loadInitialData(
-        ConfigFixture({
-          user: UserFixture({isSuperuser: true}),
-        })
-      );
-
-      render(
-        <Access access={[]} isSuperuser>
-          <p>The Child</p>
-        </Access>,
-        {organization}
-      );
-
-      expect(screen.getByText('The Child')).toBeInTheDocument();
-    });
-
-    it('has no superuser', function () {
-      ConfigStore.loadInitialData(
-        ConfigFixture({
-          user: UserFixture({isSuperuser: false}),
-        })
-      );
-
-      render(
-        <Access access={[]} isSuperuser>
-          <p>The Child</p>
-        </Access>,
-        {organization}
-      );
-      expect(screen.queryByRole('The Child')).not.toBeInTheDocument();
     });
   });
 });

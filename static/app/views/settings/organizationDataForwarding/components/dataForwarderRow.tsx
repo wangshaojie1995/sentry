@@ -1,0 +1,84 @@
+import {IconDelete} from '@sentry/icons/delete';
+import {IconEdit} from '@sentry/icons/edit';
+
+import {Tag} from '@sentry/scraps/badge';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Container, Flex, Grid, Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+
+import {PluginIcon} from 'sentry/icons/pluginIcon';
+import {t, tct, tn} from 'sentry/locale';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {
+  ProviderLabels,
+  type DataForwarder,
+} from 'sentry/views/settings/organizationDataForwarding/util/types';
+
+import {DataForwarderDeleteConfirm} from './dataForwarderDeleteConfirm';
+
+export function DataForwarderRow({
+  dataForwarder,
+  disabled,
+}: {
+  dataForwarder: DataForwarder;
+  disabled: boolean;
+}) {
+  const organization = useOrganization();
+  return (
+    <Container padding="xl" border="secondary" radius="md" key={dataForwarder.id}>
+      <Grid columns="auto 1fr auto" align="center" gap="md">
+        <PluginIcon pluginId={dataForwarder.provider} size={32} />
+        <Stack gap="xs">
+          <Flex align="center" gap="md">
+            <Text bold>
+              {tct('[provider] Data Forwarder', {
+                provider: ProviderLabels[dataForwarder.provider],
+              })}
+            </Text>
+            <Tag variant={dataForwarder.isEnabled ? 'success' : 'danger'}>
+              {dataForwarder.isEnabled ? t('Enabled') : t('Disabled')}
+            </Tag>
+          </Flex>
+          <Text size="sm" variant="muted">
+            {getDataForwarderProjectText(dataForwarder)}
+          </Text>
+        </Stack>
+        <Grid flow="column" align="center" gap="md">
+          <LinkButton
+            icon={<IconEdit />}
+            to={`/settings/${organization.slug}/data-forwarding/${dataForwarder.id}/edit/`}
+            onClick={() => {
+              trackAnalytics('data_forwarding.edit_clicked', {organization});
+            }}
+            disabled={disabled}
+          >
+            {t('Edit')}
+          </LinkButton>
+          <DataForwarderDeleteConfirm dataForwarder={dataForwarder}>
+            <Button
+              tooltipProps={{title: t('Delete Data Forwarder')}}
+              aria-label={t('Delete Data Forwarder')}
+              icon={<IconDelete />}
+              // Deletions are always permitted, even if you lose the feature.
+              disabled={false}
+            />
+          </DataForwarderDeleteConfirm>
+        </Grid>
+      </Grid>
+    </Container>
+  );
+}
+
+function getDataForwarderProjectText(dataForwarder: DataForwarder) {
+  const count = dataForwarder.enrolledProjects.length;
+  const projectText =
+    count > 0
+      ? dataForwarder.isEnabled
+        ? tn('Enabled for %s project', 'Enabled for %s projects', count)
+        : tn('Configured for %s project', 'Configured for %s projects', count)
+      : t('Not connected to any projects');
+  return dataForwarder.enrollNewProjects
+    ? projectText.concat(t(', will auto-enroll new projects'))
+    : projectText;
+}

@@ -7,24 +7,22 @@ import {UserFixture} from 'sentry-fixture/user';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 
-import ProjectOwnershipModal from './modal';
+import {ProjectOwnershipModal} from './modal';
 
 describe('Project Ownership', () => {
   const org = OrganizationFixture();
   const project = ProjectFixture();
   const issueId = '1234';
   const stacktrace = EventEntryStacktraceFixture();
-  const event = EventFixture({
-    entries: [stacktrace],
-  });
+  const event = EventFixture({entries: [stacktrace]});
   const user = UserFixture();
 
   beforeEach(() => {
     ConfigStore.set('user', user);
     MockApiClient.addMockResponse({
-      url: `/issues/${issueId}/tags/url/`,
+      url: `/organizations/${org.slug}/issues/${issueId}/tags/url/`,
       body: {
         key: 'url',
         name: 'URL',
@@ -91,6 +89,42 @@ describe('Project Ownership', () => {
     ).toBeInTheDocument();
   });
 
+  it('skips events without a url when suggesting a url rule', async () => {
+    const urlValue = {
+      key: 'url',
+      name: 'https://example.com/path',
+      value: 'https://example.com/path',
+      count: 2,
+      lastSeen: '2022-08-27T03:24:53Z',
+      firstSeen: '2022-08-27T03:24:53Z',
+    };
+    MockApiClient.addMockResponse({
+      url: `/organizations/${org.slug}/issues/${issueId}/tags/url/`,
+      body: {
+        key: 'url',
+        name: 'URL',
+        uniqueValues: 2,
+        totalValues: 3,
+        // The least common url is suggested, so the empty value would win
+        topValues: [urlValue, {...urlValue, name: '', value: '', count: 1}],
+      },
+    });
+
+    render(
+      <ProjectOwnershipModal
+        issueId={issueId}
+        organization={org}
+        project={project}
+        eventData={event}
+        onCancel={() => {}}
+      />
+    );
+
+    expect(
+      await screen.findByText(`url:*/path ${user.email}`, {exact: false})
+    ).toBeInTheDocument();
+  });
+
   it('can cancel', async () => {
     const onCancel = jest.fn();
     render(
@@ -110,7 +144,7 @@ describe('Project Ownership', () => {
 
   it('still renders if 404 error occurs', async () => {
     MockApiClient.addMockResponse({
-      url: `/issues/${issueId}/tags/url/`,
+      url: `/organizations/${org.slug}/issues/${issueId}/tags/url/`,
       statusCode: 404,
     });
 
@@ -135,7 +169,7 @@ describe('Project Ownership', () => {
 
   it('does not render if any other error status occurs', async () => {
     MockApiClient.addMockResponse({
-      url: `/issues/${issueId}/tags/url/`,
+      url: `/organizations/${org.slug}/issues/${issueId}/tags/url/`,
       statusCode: 401,
     });
 

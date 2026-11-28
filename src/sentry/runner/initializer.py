@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-import importlib.metadata
 import logging
 import os
 import sys
+import time
 from typing import IO, Any
 
 import click
 from django.conf import settings
 
+from sentry.runner import gc_metrics
 from sentry.silo.patches.silo_aware_transaction_patch import patch_silo_aware_atomic
 from sentry.utils import warnings
+from sentry.utils.arroyo import initialize_arroyo_main
 from sentry.utils.sdk import configure_sdk
+from sentry.utils.security.encrypted_field_key_store import initialize_encrypted_field_key_store
 from sentry.utils.warnings import DeprecatedSettingWarning
 
 
@@ -25,35 +28,6 @@ class ConfigurationError(ValueError, click.ClickException):
 
 
 def register_plugins(settings: Any, raise_on_plugin_load_failure: bool = False) -> None:
-    from sentry.plugins.base import plugins
-
-    # entry_points={
-    #    'sentry.plugins': [
-    #         'example = sentry_plugins.example.plugin:ExamplePlugin'
-    #     ],
-    # },
-    entry_points = {
-        ep
-        for dist in importlib.metadata.distributions()
-        for ep in dist.entry_points
-        if ep.group == "sentry.plugins"
-    }
-
-    for ep in entry_points:
-        try:
-            plugin = ep.load()
-        except Exception:
-            import traceback
-
-            click.echo(f"Failed to load plugin {ep.name!r}:\n{traceback.format_exc()}", err=True)
-            if raise_on_plugin_load_failure:
-                raise
-        else:
-            plugins.register(plugin)
-
-    for plugin in plugins.all(version=None):
-        init_plugin(plugin)
-
     from sentry.integrations.manager import default_manager as integrations
     from sentry.utils.imports import import_string
 
@@ -75,41 +49,6 @@ def register_plugins(settings: Any, raise_on_plugin_load_failure: bool = False) 
             integration.setup()
         except AttributeError:
             pass
-
-
-def init_plugin(plugin: Any) -> None:
-    from sentry.plugins.base import bindings
-
-    plugin.setup(bindings)
-
-    # Register contexts from plugins if necessary
-    if hasattr(plugin, "get_custom_contexts"):
-        from sentry.interfaces.contexts import contexttype
-
-        for cls in plugin.get_custom_contexts() or ():
-            contexttype(cls)
-
-    if hasattr(plugin, "get_cron_schedule") and plugin.is_enabled():
-        schedules = plugin.get_cron_schedule()
-        if schedules:
-            settings.CELERYBEAT_SCHEDULE.update(schedules)
-
-    if hasattr(plugin, "get_worker_imports") and plugin.is_enabled():
-        imports = plugin.get_worker_imports()
-        if imports:
-            settings.CELERY_IMPORTS += tuple(imports)
-
-    if hasattr(plugin, "get_worker_queues") and plugin.is_enabled():
-        from kombu import Queue
-
-        for queue in plugin.get_worker_queues():
-            try:
-                name, routing_key = queue
-            except ValueError:
-                name = routing_key = queue
-            q = Queue(name, routing_key=routing_key)
-            q.durable = False
-            settings.CELERY_QUEUES.append(q)
 
 
 def initialize_receivers() -> None:
@@ -134,7 +73,6 @@ def get_asset_version(settings: Any) -> str:
 options_mapper = {
     # 'cache.backend': 'SENTRY_CACHE',
     # 'cache.options': 'SENTRY_CACHE_OPTIONS',
-    # 'system.databases': 'DATABASES',
     # 'system.debug': 'DEBUG',
     "system.secret-key": "SECRET_KEY",
     "mail.backend": "EMAIL_BACKEND",
@@ -153,6 +91,112 @@ options_mapper = {
     "github-login.api-domain": "GITHUB_API_DOMAIN",
     "github-login.extended-permissions": "GITHUB_EXTENDED_PERMISSIONS",
     "github-login.organization": "GITHUB_ORGANIZATION",
+}
+
+# Backward-compat promotion for self-hosted: config.yml keys that were migrated
+# to Django settings still work when SENTRY_SELF_HOSTED is True.
+self_hosted_options_mapper = {
+    "system.base-hostname": "SENTRY_BASE_HOSTNAME",
+    "system.organization-base-hostname": "SENTRY_ORGANIZATION_BASE_HOSTNAME",
+    "system.organization-url-template": "SENTRY_ORGANIZATION_URL_TEMPLATE",
+    "system.region-api-url-template": "SENTRY_REGION_API_URL_TEMPLATE",
+    "intercom.sentry-api-secret": "SENTRY_INTERCOM_API_SECRET",
+    "relay.static_auth": "SENTRY_RELAY_STATIC_AUTH",
+    "objectstore.config": "SENTRY_OBJECTSTORE_CONFIG",
+    "analytics.backend": "SENTRY_ANALYTICS_BACKEND",
+    "analytics.options": "SENTRY_ANALYTICS_OPTIONS",
+    "mail.list-namespace": "SENTRY_MAIL_LIST_NAMESPACE",
+    "filestore.backend": "SENTRY_FILE_STORAGE_BACKEND",
+    "filestore.options": "SENTRY_FILE_STORAGE_CONFIG",
+    "filestore.relocation-backend": "SENTRY_RELOCATION_FILE_STORAGE_BACKEND",
+    "filestore.relocation-options": "SENTRY_RELOCATION_FILE_STORAGE_CONFIG",
+    "filestore.profiles-backend": "SENTRY_PROFILES_FILE_STORAGE_BACKEND",
+    "filestore.profiles-options": "SENTRY_PROFILES_FILE_STORAGE_CONFIG",
+    "filestore.control.backend": "SENTRY_CONTROL_FILE_STORAGE_BACKEND",
+    "filestore.control.options": "SENTRY_CONTROL_FILE_STORAGE_CONFIG",
+}
+
+migrated_options_mapper = {
+    "auth-fly.client-secret": "SENTRY_AUTH_FLY_CLIENT_SECRET",
+    "auth-google.client-secret": "SENTRY_AUTH_GOOGLE_CLIENT_SECRET",
+    "aws-lambda.secret-access-key": "SENTRY_AWS_LAMBDA_SECRET_ACCESS_KEY",
+    "codecov.signing_secret": "SENTRY_CODECOV_SIGNING_SECRET",
+    "cursor-origin-app.private-key": "SENTRY_CURSOR_ORIGIN_APP_PRIVATE_KEY",
+    "discord.bot-token": "SENTRY_DISCORD_BOT_TOKEN",
+    "discord.client-secret": "SENTRY_DISCORD_CLIENT_SECRET",
+    "gcp.client-secret": "SENTRY_GCP_CLIENT_SECRET",
+    "github-app.client-secret": "SENTRY_GITHUB_APP_CLIENT_SECRET",
+    "github-app.private-key": "SENTRY_GITHUB_APP_PRIVATE_KEY",
+    "github-app.webhook-secret": "SENTRY_GITHUB_APP_WEBHOOK_SECRET",
+    "mail.mailgun-api-key": "SENTRY_MAILGUN_API_KEY",
+    "msteams.client-secret": "SENTRY_MSTEAMS_CLIENT_SECRET",
+    "slack.client-secret": "SENTRY_SLACK_CLIENT_SECRET",
+    "slack.signing-secret": "SENTRY_SLACK_SIGNING_SECRET",
+    "slack-staging.client-secret": "SENTRY_SLACK_STAGING_CLIENT_SECRET",
+    "slack-staging.signing-secret": "SENTRY_SLACK_STAGING_SIGNING_SECRET",
+    "slack.verification-token": "SENTRY_SLACK_VERIFICATION_TOKEN",
+    "sms.twilio-token": "SENTRY_SMS_TWILIO_TOKEN",
+    "vercel.client-secret": "SENTRY_VERCEL_CLIENT_SECRET",
+    "vsts.client-secret": "SENTRY_VSTS_CLIENT_SECRET",
+    "vsts-limited.client-secret": "SENTRY_VSTS_LIMITED_CLIENT_SECRET",
+    "vsts_new.client-secret": "SENTRY_VSTS_NEW_CLIENT_SECRET",
+    "auth-fly.client-id": "SENTRY_AUTH_FLY_CLIENT_ID",
+    "auth-google.client-id": "SENTRY_AUTH_GOOGLE_CLIENT_ID",
+    "msteams.app-id": "SENTRY_MSTEAMS_APP_ID",
+    "sms.backend": "SENTRY_SMS_BACKEND",
+    "github-app.id": "SENTRY_GITHUB_APP_ID",
+    "github-app.name": "SENTRY_GITHUB_APP_NAME",
+    "github-app.client-id": "SENTRY_GITHUB_APP_CLIENT_ID",
+    "github-console-sdk-app.id": "SENTRY_GITHUB_CONSOLE_SDK_APP_ID",
+    "slack.client-id": "SENTRY_SLACK_CLIENT_ID",
+    "slack-staging.client-id": "SENTRY_SLACK_STAGING_CLIENT_ID",
+    "msteams.client-id": "SENTRY_MSTEAMS_CLIENT_ID",
+    "msteams.tenant-id": "SENTRY_MSTEAMS_TENANT_ID",
+    "vercel.client-id": "SENTRY_VERCEL_CLIENT_ID",
+    "discord.application-id": "SENTRY_DISCORD_APPLICATION_ID",
+    "discord.public-key": "SENTRY_DISCORD_PUBLIC_KEY",
+    "gcp.client-id": "SENTRY_GCP_CLIENT_ID",
+    "vsts.client-id": "SENTRY_VSTS_CLIENT_ID",
+    "vsts-limited.client-id": "SENTRY_VSTS_LIMITED_CLIENT_ID",
+    "vsts_new.client-id": "SENTRY_VSTS_NEW_CLIENT_ID",
+    "aws-lambda.access-key-id": "SENTRY_AWS_LAMBDA_ACCESS_KEY_ID",
+    "aws-lambda.account-number": "SENTRY_AWS_LAMBDA_ACCOUNT_NUMBER",
+    "aws-lambda.cloudformation-url": "SENTRY_AWS_LAMBDA_CLOUDFORMATION_URL",
+    "pagerduty.app-id": "SENTRY_PAGERDUTY_APP_ID",
+    "cursor-origin-app.id": "SENTRY_CURSOR_ORIGIN_APP_ID",
+    "system.internal-url-prefix": "SENTRY_SYSTEM_INTERNAL_URL_PREFIX",
+    "symbolicator.enabled": "SENTRY_SYMBOLICATOR_ENABLED",
+    "symbolicator.options": "SENTRY_SYMBOLICATOR_OPTIONS",
+    "symbolserver.enabled": "SENTRY_SYMBOLSERVER_ENABLED",
+    "symbolserver.options": "SENTRY_SYMBOLSERVER_OPTIONS",
+    "replay.storage.backend": "SENTRY_REPLAY_STORAGE_BACKEND",
+    "replay.storage.options": "SENTRY_REPLAY_STORAGE_OPTIONS",
+    "chart-rendering.enabled": "SENTRY_CHART_RENDERING_ENABLED",
+    "chart-rendering.chartcuterie": "SENTRY_CHART_RENDERING_CHARTCUTERIE",
+    "chart-rendering.storage.backend": "SENTRY_CHART_RENDERING_STORAGE_BACKEND",
+    "chart-rendering.storage.options": "SENTRY_CHART_RENDERING_STORAGE_OPTIONS",
+    "dsym.cache-path": "SENTRY_DSYM_CACHE_PATH",
+    "releasefile.cache-path": "SENTRY_RELEASEFILE_CACHE_PATH",
+    "mail.enable-replies": "SENTRY_MAIL_ENABLE_REPLIES",
+    "mail.reply-hostname": "SENTRY_MAIL_REPLY_HOSTNAME",
+    "u2f.facets": "SENTRY_U2F_FACETS",
+    "sms.twilio-account": "SENTRY_SMS_TWILIO_ACCOUNT",
+    "sms.twilio-number": "SENTRY_SMS_TWILIO_NUMBER",
+}
+
+# Existing mapped settings used registered defaults during bootstrap. Initialize
+# them only after copying explicitly configured settings back into option keys,
+# so defaults never create synthetic login keys that override app credentials.
+legacy_mapped_settings_defaults: dict[str, str | bool | list[str]] = {
+    "EMAIL_BACKEND": "smtp",
+    "EMAIL_SUBJECT_PREFIX": "[Sentry]",
+    "GITHUB_APP_ID": "",
+    "GITHUB_API_SECRET": "",
+    "GITHUB_REQUIRE_VERIFIED_EMAIL": False,
+    "GITHUB_BASE_DOMAIN": "github.com",
+    "GITHUB_API_DOMAIN": "api.github.com",
+    "GITHUB_EXTENDED_PERMISSIONS": [],
+    "GITHUB_ORGANIZATION": "",
 }
 
 
@@ -196,6 +240,25 @@ def bootstrap_options(settings: Any, config: str | None = None) -> None:
 
     # First move options from settings into options
     for k, v in options_mapper.items():
+        if (
+            settings.SENTRY_SINGLE_ORGANIZATION
+            and not settings.SENTRY_SELF_HOSTED
+            and k in ("github-app.client-id", "github-app.client-secret")
+        ):
+            continue
+        # A modern credential pair owns empty partners. Explicit app option
+        # keys also take precedence over synthesized legacy login values.
+        if (
+            settings.SENTRY_SINGLE_ORGANIZATION
+            and k in ("github-app.client-id", "github-app.client-secret")
+            and k not in options
+            and (
+                k in settings.SENTRY_OPTIONS
+                or settings.SENTRY_GITHUB_APP_CLIENT_ID
+                or settings.SENTRY_GITHUB_APP_CLIENT_SECRET
+            )
+        ):
+            continue
         if getattr(settings, v, DEAD) is not DEAD and k not in options:
             warnings.warn(DeprecatedSettingWarning(options_mapper[k], "SENTRY_OPTIONS['%s']" % k))
             options[k] = getattr(settings, v)
@@ -208,9 +271,20 @@ def bootstrap_options(settings: Any, config: str | None = None) -> None:
     # Now go back through all of SENTRY_OPTIONS and promote
     # back into settings. This catches the case when values are defined
     # only in SENTRY_OPTIONS and no config.yml file
+    for setting_name, default in legacy_mapped_settings_defaults.items():
+        if getattr(settings, setting_name, DEAD) is DEAD:
+            if setting_name == "EMAIL_BACKEND":
+                default = settings.SENTRY_EMAIL_BACKEND_ALIASES.get(default, default)
+            setattr(settings, setting_name, default)
+
+    effective_mapper = (
+        {**options_mapper, **self_hosted_options_mapper}
+        if settings.SENTRY_SELF_HOSTED
+        else options_mapper
+    )
     for o in (settings.SENTRY_DEFAULT_OPTIONS, settings.SENTRY_OPTIONS):
         for k, v in o.items():
-            if k in options_mapper:
+            if k in effective_mapper:
                 # Map the mail.backend aliases to something Django understands
                 if k == "mail.backend":
                     try:
@@ -218,7 +292,34 @@ def bootstrap_options(settings: Any, config: str | None = None) -> None:
                     except KeyError:
                         pass
                 # Escalate the few needed to actually get the app bootstrapped into settings
-                setattr(settings, options_mapper[k], v)
+                setattr(settings, effective_mapper[k], v)
+
+    if settings.SENTRY_SELF_HOSTED:
+        for k, v in settings.SENTRY_OPTIONS.items():
+            if k in migrated_options_mapper and v is not None:
+                setattr(settings, migrated_options_mapper[k], v)
+
+    settings.SENTRY_GITHUB_LOGIN_CLIENT_ID = settings.SENTRY_OPTIONS.get(
+        "github-login.client-id", settings.GITHUB_APP_ID
+    )
+
+    # Single organization mode reuses the GitHub integration app for SSO. The
+    # remap in initialize_app handles the option key; this handles the setting.
+    if settings.SENTRY_SINGLE_ORGANIZATION:
+        if not settings.SENTRY_SELF_HOSTED:
+            settings.GITHUB_APP_ID = settings.SENTRY_GITHUB_APP_CLIENT_ID
+            settings.GITHUB_API_SECRET = settings.SENTRY_GITHUB_APP_CLIENT_SECRET
+        else:
+            if (
+                "github-app.client-secret" not in settings.SENTRY_OPTIONS
+                and settings.SENTRY_GITHUB_APP_CLIENT_SECRET
+            ):
+                settings.GITHUB_API_SECRET = settings.SENTRY_GITHUB_APP_CLIENT_SECRET
+            if (
+                "github-app.client-id" not in settings.SENTRY_OPTIONS
+                and settings.SENTRY_GITHUB_APP_CLIENT_ID
+            ):
+                settings.GITHUB_APP_ID = settings.SENTRY_GITHUB_APP_CLIENT_ID
 
 
 def configure_structlog() -> None:
@@ -230,7 +331,6 @@ def configure_structlog() -> None:
     import structlog
     from django.conf import settings
 
-    from sentry import options
     from sentry.logging import LoggingFormat
 
     kwargs: dict[str, Any] = {
@@ -243,11 +343,7 @@ def configure_structlog() -> None:
         ],
     }
 
-    fmt_from_env = os.environ.get("SENTRY_LOG_FORMAT")
-    if fmt_from_env:
-        settings.SENTRY_OPTIONS["system.logging-format"] = fmt_from_env.lower()
-
-    fmt = options.get("system.logging-format")
+    fmt = settings.SENTRY_LOGGING_FORMAT
 
     if fmt == LoggingFormat.HUMAN:
         from sentry.logging.handlers import HumanRenderer
@@ -305,10 +401,26 @@ def show_big_error(message: str | list[str]) -> None:
 def initialize_app(config: dict[str, Any], skip_service_validation: bool = False) -> None:
     settings = config["settings"]
 
+    # Instrumentation to diagnose slow/hanging startup (e.g. the process-spans
+    # flusher subprocess timing out during configure()). Opt-in via the
+    # SENTRY_TRACE_STARTUP env var. Logging isn't configured until
+    # configure_structlog() runs partway through this function, so emit
+    # breadcrumbs straight to stderr with cumulative timing.
+    _trace_startup = bool(os.environ.get("SENTRY_TRACE_STARTUP"))
+    _init_start = time.monotonic()
+
+    def _trace(step: str) -> None:
+        if not _trace_startup:
+            return
+        sys.stderr.write(f"[initialize_app] +{time.monotonic() - _init_start:6.1f}s {step}\n")
+        sys.stderr.flush()
+
+    _trace("start")
+
     # Just reuse the integration app for Single Org / Self-Hosted as
     # it doesn't make much sense to use 2 separate apps for SSO and
     # integration.
-    if settings.SENTRY_SINGLE_ORGANIZATION:
+    if settings.SENTRY_SINGLE_ORGANIZATION and settings.SENTRY_SELF_HOSTED:
         options_mapper.update(
             {
                 "github-app.client-id": "GITHUB_APP_ID",
@@ -316,19 +428,27 @@ def initialize_app(config: dict[str, Any], skip_service_validation: bool = False
             }
         )
 
+    _trace("bootstrap_options")
     bootstrap_options(settings, config["options"])
+
+    # The SENTRY_LOG_FORMAT env var (e.g. the `--logformat` CLI flag) overrides
+    # the SENTRY_LOGGING_FORMAT setting from server.py.
+    fmt_from_env = os.environ.get("SENTRY_LOG_FORMAT")
+    if fmt_from_env:
+        settings.SENTRY_LOGGING_FORMAT = fmt_from_env.lower()
 
     logging.raiseExceptions = settings.DEBUG
 
+    _trace("configure_structlog")
     configure_structlog()
 
     # Commonly setups don't correctly configure themselves for production envs
     # so lets try to provide a bit more guidance
-    if settings.CELERY_ALWAYS_EAGER and not settings.DEBUG:
+    if settings.TASKWORKER_ALWAYS_EAGER and not settings.DEBUG:
         warnings.warn(
             "Sentry is configured to run asynchronous tasks in-process. "
             "This is not recommended within production environments. "
-            "See https://develop.sentry.dev/services/queue/ for more information."
+            "See https://develop.sentry.dev/backend/application/domains/tasks/ for more information."
         )
 
     if settings.SENTRY_SINGLE_ORGANIZATION:
@@ -355,45 +475,62 @@ def initialize_app(config: dict[str, Any], skip_service_validation: bool = False
     settings.ASSET_VERSION = get_asset_version(settings)
     settings.STATIC_URL = settings.STATIC_URL.format(version=settings.ASSET_VERSION)
 
-    if getattr(settings, "SENTRY_DEBUGGER", None) is None:
-        settings.SENTRY_DEBUGGER = settings.DEBUG
-
     monkeypatch_drf_listfield_serializer_errors()
 
     import django
 
+    _trace("django.setup")
     django.setup()
 
+    _trace("monkeypatch_request_principal")
+    monkeypatch_request_principal()
+
+    _trace("validate_regions")
     validate_regions(settings)
 
+    _trace("validate_outbox_config")
     validate_outbox_config()
 
+    _trace("monkeypatch_django_migrations")
     monkeypatch_django_migrations()
 
+    _trace("patch_silo_aware_atomic")
     patch_silo_aware_atomic()
 
+    _trace("apply_legacy_settings")
     apply_legacy_settings(settings)
 
+    _trace("bind_cache_to_option_store")
     bind_cache_to_option_store()
 
+    _trace("register_plugins")
     register_plugins(settings)
 
+    _trace("initialize_receivers")
     initialize_receivers()
 
+    _trace("validate_options")
     validate_options(settings)
 
+    _trace("validate_snuba")
     validate_snuba()
 
+    _trace("configure_sdk")
     configure_sdk()
 
+    _trace("setup_services")
     setup_services(validate=not skip_service_validation)
 
+    _trace("import_grouptype")
     import_grouptype()
 
-    from django.utils import timezone
+    _trace("initialize_arroyo_main")
+    initialize_arroyo_main()
 
-    from sentry.app import env
-    from sentry.runner.settings import get_sentry_conf
+    # Encryption keys should be initialized before any
+    # database queries that use encrypted fields are made
+    _trace("initialize_encrypted_field_key_store")
+    initialize_encrypted_field_key_store()
 
     # Hacky workaround to dynamically set the CSRF_TRUSTED_ORIGINS for self hosted
     if settings.SENTRY_SELF_HOSTED and not settings.CSRF_TRUSTED_ORIGINS:
@@ -406,8 +543,10 @@ def initialize_app(config: dict[str, Any], skip_service_validation: bool = False
             # For first time users that have not yet set system url prefix, let's default to localhost url
             settings.CSRF_TRUSTED_ORIGINS = ["http://localhost:9000", "http://127.0.0.1:9000"]
 
-    env.data["config"] = get_sentry_conf()
-    env.data["start_date"] = timezone.now()
+    _trace("gc_metrics")
+    gc_metrics.install()
+
+    _trace("done")
 
 
 def setup_services(validate: bool = True) -> None:
@@ -458,17 +597,23 @@ def setup_services(validate: bool = True) -> None:
 def validate_options(settings: Any) -> None:
     from sentry.options import default_manager
 
-    default_manager.validate(settings.SENTRY_OPTIONS, warn=True)
+    opts = {
+        k: v
+        for k, v in settings.SENTRY_OPTIONS.items()
+        if not (settings.SENTRY_SELF_HOSTED and k in self_hosted_options_mapper)
+        and not (settings.SENTRY_SELF_HOSTED and k in migrated_options_mapper)
+        and not (k in options_mapper and options_mapper[k] in legacy_mapped_settings_defaults)
+    }
+    default_manager.validate(opts, warn=True)
 
 
 def validate_regions(settings: Any) -> None:
-    from sentry.types.region import load_from_config
+    from sentry.types.cell import load_from_config
 
-    region_config = getattr(settings, "SENTRY_REGION_CONFIG", None)
-    if not region_config:
+    if not settings.SENTRY_CELLS:
         return
 
-    load_from_config(region_config).validate_all()
+    load_from_config(settings.SENTRY_CELLS, settings.SENTRY_LOCALITIES).validate_all()
 
 
 def monkeypatch_django_migrations() -> None:
@@ -477,6 +622,12 @@ def monkeypatch_django_migrations() -> None:
     from sentry.new_migrations.monkey import monkey_migrations
 
     monkey_migrations()
+
+
+def monkeypatch_request_principal() -> None:
+    from sentry.auth.principal import patch_request_principal
+
+    patch_request_principal()
 
 
 def monkeypatch_drf_listfield_serializer_errors() -> None:
@@ -522,29 +673,33 @@ def bind_cache_to_option_store() -> None:
     # loaded at this point, so we can plug in the cache backend before
     # continuing to initialize the remainder of the application.
     from django.core.cache import cache as default_cache
+    from django.core.cache import caches
+    from django.utils.connection import ConnectionProxy
 
     from sentry.options import default_store
 
-    default_store.set_cache_impl(default_cache)
+    # Prefer the 'options' cache profile if defined.
+    # Use a ConnectionProxy as caches['options'] performs
+    # poorly in threaded contexts.
+    # We type ignore because django's types are lies and default_cache
+    # is ConnectionProxy.
+    backend = default_cache
+    if "options" in settings.CACHES:
+        backend = ConnectionProxy(caches, "options")  # type: ignore[assignment]
+    default_store.set_cache_impl(backend)
 
 
 def apply_legacy_settings(settings: Any) -> None:
     from sentry import options
 
-    # SENTRY_USE_QUEUE used to determine if Celery was eager or not
-    if hasattr(settings, "SENTRY_USE_QUEUE"):
-        warnings.warn(
-            DeprecatedSettingWarning(
-                "SENTRY_USE_QUEUE",
-                "CELERY_ALWAYS_EAGER",
-                "https://develop.sentry.dev/services/queue/",
-            )
-        )
-        settings.CELERY_ALWAYS_EAGER = not settings.SENTRY_USE_QUEUE
+    effective_mapper = (
+        {**options_mapper, **migrated_options_mapper, **self_hosted_options_mapper}
+        if settings.SENTRY_SELF_HOSTED
+        else options_mapper
+    )
 
     for old, new in (
         ("SENTRY_ADMIN_EMAIL", "system.admin-email"),
-        ("SENTRY_SYSTEM_MAX_EVENTS_PER_MINUTE", "system.rate-limit"),
         ("SENTRY_ENABLE_EMAIL_REPLIES", "mail.enable-replies"),
         ("SENTRY_SMTP_HOSTNAME", "mail.reply-hostname"),
         ("MAILGUN_API_KEY", "mail.mailgun-api-key"),
@@ -552,12 +707,23 @@ def apply_legacy_settings(settings: Any) -> None:
         ("SENTRY_FILESTORE_OPTIONS", "filestore.options"),
         ("SENTRY_RELOCATION_BACKEND", "filestore.relocation-backend"),
         ("SENTRY_RELOCATION_OPTIONS", "filestore.relocation-options"),
+        ("SENTRY_PROFILES_BACKEND", "filestore.profiles-backend"),
+        ("SENTRY_PROFILES_OPTIONS", "filestore.profiles-options"),
         ("GOOGLE_CLIENT_ID", "auth-google.client-id"),
         ("GOOGLE_CLIENT_SECRET", "auth-google.client-secret"),
     ):
         if new not in settings.SENTRY_OPTIONS and hasattr(settings, old):
+            if not settings.SENTRY_SELF_HOSTED and (
+                new in self_hosted_options_mapper or new in migrated_options_mapper
+            ):
+                continue
             warnings.warn(DeprecatedSettingWarning(old, "SENTRY_OPTIONS['%s']" % new))
-            settings.SENTRY_OPTIONS[new] = getattr(settings, old)
+            value = getattr(settings, old)
+            settings.SENTRY_OPTIONS[new] = value
+            if new in effective_mapper and (
+                new not in migrated_options_mapper or value is not None
+            ):
+                setattr(settings, effective_mapper[new], value)
 
     if hasattr(settings, "SENTRY_REDIS_OPTIONS"):
         if "redis.clusters" in settings.SENTRY_OPTIONS:
@@ -638,7 +804,11 @@ def validate_snuba() -> None:
         and
         # TODO(mattrobenolt): Remove ServiceDelegator check
         settings.SENTRY_TSDB
-        in ("sentry.tsdb.redissnuba.RedisSnubaTSDB", "sentry.utils.services.ServiceDelegator")
+        in (
+            "sentry.tsdb.snuba.SnubaTSDB",
+            "sentry.tsdb.redissnuba.RedisSnubaTSDB",
+            "sentry.utils.services.ServiceDelegator",
+        )
     )
 
     eventstream_is_snuba = (
@@ -698,13 +868,16 @@ See: https://github.com/getsentry/snuba#sentry--snuba"""
 
 
 def validate_outbox_config() -> None:
-    from sentry.hybridcloud.models.outbox import ControlOutboxBase, RegionOutboxBase
+    from sentry.hybridcloud.models.outbox import CellOutboxBase, ControlOutboxBase
+    from sentry.issues.models.groupactionlogoutbox import GroupActionLogOutbox
 
-    for outbox_name in settings.SENTRY_OUTBOX_MODELS["CONTROL"]:
+    for outbox_name in settings.SENTRY_HYBRIDCLOUD_OUTBOX_MODELS["CONTROL"]:
         ControlOutboxBase.from_outbox_name(outbox_name)
 
-    for outbox_name in settings.SENTRY_OUTBOX_MODELS["REGION"]:
-        RegionOutboxBase.from_outbox_name(outbox_name)
+    for outbox_name in settings.SENTRY_HYBRIDCLOUD_OUTBOX_MODELS["CELL"]:
+        CellOutboxBase.from_outbox_name(outbox_name)
+
+    CellOutboxBase.from_outbox_name(GroupActionLogOutbox._meta.label)
 
 
 def import_grouptype() -> None:

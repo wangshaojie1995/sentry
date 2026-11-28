@@ -2,30 +2,36 @@ import type {ReactNode} from 'react';
 import type {ListState} from '@react-stately/list';
 import type {Node} from '@react-types/shared';
 
+import {Grid, type GridProps} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip, type TooltipProps} from '@sentry/scraps/tooltip';
+
 import type {ParseResultToken} from 'sentry/components/searchSyntax/parser';
-import {Tooltip, type TooltipProps} from 'sentry/components/tooltip';
 import {t} from 'sentry/locale';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 
 interface InvalidTokenTooltipProps extends Omit<TooltipProps, 'title'> {
   children: ReactNode;
   item: Node<ParseResultToken>;
   state: ListState<ParseResultToken>;
   token: ParseResultToken;
+  warning?: ReactNode;
 }
 
 function getForceVisible({
   isFocused,
   isInvalid,
+  hasTokenWarning,
   hasWarning,
   forceVisible,
 }: {
+  hasTokenWarning: boolean;
   hasWarning: boolean;
   isFocused: boolean;
   isInvalid: boolean;
-  forceVisible?: boolean;
+  forceVisible?: TooltipProps['forceVisible'];
 }) {
-  if (!isInvalid && !hasWarning) {
+  if (!isInvalid && !hasTokenWarning && !hasWarning) {
     return false;
   }
 
@@ -42,25 +48,64 @@ export function InvalidTokenTooltip({
   state,
   item,
   forceVisible,
+  warning,
   ...tooltipProps
 }: InvalidTokenTooltipProps) {
   const invalid = 'invalid' in token ? token.invalid : null;
-  const warning = 'warning' in token ? token.warning : null;
+  const tokenWarning = 'warning' in token ? token.warning : null;
 
+  const hasTokenWarning = Boolean(tokenWarning);
   const hasWarning = Boolean(warning);
   const isInvalid = Boolean(invalid);
   const isFocused =
     state.selectionManager.isFocused && state.selectionManager.focusedKey === item.key;
 
+  const title = warning ?? tokenWarning ?? invalid?.reason ?? t('This token is invalid');
+
   return (
     <Tooltip
       skipWrapper
-      forceVisible={getForceVisible({isFocused, isInvalid, hasWarning, forceVisible})}
+      forceVisible={getForceVisible({
+        isFocused,
+        isInvalid,
+        hasTokenWarning,
+        hasWarning,
+        forceVisible,
+      })}
       position="bottom"
-      title={warning ?? invalid?.reason ?? t('This token is invalid')}
+      title={title ? <Text wrap="pre-line">{title}</Text> : null}
       {...tooltipProps}
     >
       {children}
     </Tooltip>
+  );
+}
+
+type GridInvalidTokenTooltipProps = InvalidTokenTooltipProps &
+  Pick<GridProps, 'height' | 'minHeight'> & {columnCount: number};
+
+// The token's height defaults to one line; pass `auto` with a `minHeight` for a
+// token whose content wraps.
+
+export function GridInvalidTokenTooltip({
+  children,
+  columnCount,
+  height = '22px',
+  minHeight,
+  ...props
+}: GridInvalidTokenTooltipProps) {
+  return (
+    <Grid
+      align="stretch"
+      height={height}
+      minHeight={minHeight}
+      columns={`repeat(${columnCount}, auto)`}
+    >
+      {styleProps => (
+        <InvalidTokenTooltip {...props} {...styleProps}>
+          {children}
+        </InvalidTokenTooltip>
+      )}
+    </Grid>
   );
 }

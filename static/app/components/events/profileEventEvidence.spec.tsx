@@ -3,10 +3,11 @@ import {GroupFixture} from 'sentry-fixture/group';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import {ProfileEventEvidence} from 'sentry/components/events/profileEventEvidence';
 import {IssueType} from 'sentry/types/group';
 
-describe('ProfileEventEvidence', function () {
+import {ProfileEventEvidence} from './profileEventEvidence';
+
+describe('ProfileEventEvidence', () => {
   const defaultProps = {
     event: EventFixture({
       id: 'event-id',
@@ -21,46 +22,40 @@ describe('ProfileEventEvidence', function () {
           templateName: 'profile',
         },
       },
-      contexts: {
-        trace: {
-          trace_id: 'trace-id',
-        },
-      },
+      contexts: {trace: {trace_id: 'trace-id'}},
     }),
-    group: GroupFixture({
-      issueType: IssueType.PROFILE_FILE_IO_MAIN_THREAD,
-    }),
+    group: GroupFixture({issueType: IssueType.PROFILE_FILE_IO_MAIN_THREAD}),
     projectSlug: 'project-slug',
   };
 
-  it('displays profile ID and data in evidence display', function () {
+  it('displays profile ID and data in evidence display', () => {
     render(<ProfileEventEvidence {...defaultProps} />);
 
-    expect(screen.getByRole('cell', {name: 'Transaction Name'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: /SomeTransaction/})).toBeInTheDocument();
+    expect(screen.getByText('Transaction Name')).toBeInTheDocument();
+    expect(screen.getByText(/SomeTransaction/)).toBeInTheDocument();
 
-    expect(screen.getByRole('cell', {name: 'Profile ID'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: /profile-id/})).toBeInTheDocument();
+    expect(screen.getByText('Profile ID')).toBeInTheDocument();
+    expect(screen.getByText(/profile-id/)).toBeInTheDocument();
 
-    expect(screen.getByRole('cell', {name: 'Evidence name'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: 'Evidence value'})).toBeInTheDocument();
+    expect(screen.getByText('Evidence name')).toBeInTheDocument();
+    expect(screen.getByText('Evidence value')).toBeInTheDocument();
   });
 
-  it('correctly links to the profile frame', function () {
+  it('correctly links to the profile frame', () => {
     render(<ProfileEventEvidence {...defaultProps} />);
 
     expect(screen.getByRole('button', {name: 'View Profile'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/profiling/profile/project-slug/profile-id/flamegraph/?frameName=some_func&framePackage=something.dll&referrer=issue'
+      '/organizations/org-slug/explore/profiles/profile/project-slug/profile-id/flamegraph/?frameName=some_func&framePackage=something.dll&referrer=issue'
     );
   });
 
-  it('correctly links to the transaction', function () {
+  it('correctly links to the transaction', () => {
     render(<ProfileEventEvidence {...defaultProps} />);
 
     expect(screen.getByRole('button', {name: 'View Transaction'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/performance/project-slug:transaction-id/?referrer=issue'
+      '/organizations/org-slug/explore/traces/trace/trace-id/?eventId=transaction-id&referrer=issue&statsPeriod=14d'
     );
   });
 });

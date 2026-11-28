@@ -1,21 +1,26 @@
+from collections.abc import Iterator, Sequence
 from fnmatch import fnmatch
+from importlib import reload
 
-from django.urls import URLResolver, get_resolver, reverse
+from django.conf import settings as django_settings
+from django.test import override_settings
+from django.urls import URLPattern, URLResolver, get_resolver, reverse
 
+from sentry.conf.types.sentry_config import SentryMode
 from sentry.models.organization import OrganizationStatus
 from sentry.testutils.cases import TestCase
+from sentry.testutils.cell import override_cells
 from sentry.testutils.helpers.options import override_options
-from sentry.testutils.region import override_regions
 from sentry.testutils.silo import control_silo_test
-from sentry.types.region import Region, RegionCategory
+from sentry.types.cell import Cell
 from sentry.web.frontend.react_page import NON_CUSTOMER_DOMAIN_URL_NAMES, ReactMixin
 
-us = Region("us", 1, "http://us.testserver", RegionCategory.MULTI_TENANT)
+us = Cell("us", 1, "http://us.testserver")
 
 
 @control_silo_test
 class ReactPageViewTest(TestCase):
-    def test_redirects_unauthenticated_request(self):
+    def test_redirects_unauthenticated_request(self) -> None:
         owner = self.create_user("bar@example.com")
         org = self.create_organization(owner=owner)
 
@@ -25,7 +30,7 @@ class ReactPageViewTest(TestCase):
         self.assertRedirects(resp, reverse("sentry-auth-organization", args=[org.slug]))
         assert resp["X-Robots-Tag"] == "noindex, nofollow"
 
-    def test_superuser_can_load(self):
+    def test_superuser_can_load(self) -> None:
         org = self.create_organization(owner=self.user)
         path = reverse("sentry-organization-home", args=[org.slug])
 
@@ -37,7 +42,7 @@ class ReactPageViewTest(TestCase):
         self.assertTemplateUsed(resp, "sentry/base-react.html")
         assert resp.context["request"]
 
-    def test_redirects_user_to_auth_without_membership(self):
+    def test_redirects_user_to_auth_without_membership(self) -> None:
         owner = self.create_user("bar@example.com")
         org = self.create_organization(owner=owner)
         non_member = self.create_user("foo@example.com")
@@ -69,7 +74,7 @@ class ReactPageViewTest(TestCase):
         self.assertTemplateUsed(resp, "sentry/base-react.html")
         assert resp.context["request"]
 
-    def test_inactive_superuser_bypasses_server_auth(self):
+    def test_inactive_superuser_bypasses_server_auth(self) -> None:
         owner = self.create_user("bar@example.com")
         org = self.create_organization(owner=owner)
         non_member = self.create_user("foo@example.com", is_superuser=True)
@@ -84,7 +89,7 @@ class ReactPageViewTest(TestCase):
         self.assertTemplateUsed(resp, "sentry/base-react.html")
         assert resp.context["request"]
 
-    def test_org_subpages_capture_slug(self):
+    def test_org_subpages_capture_slug(self) -> None:
         owner = self.create_user("bar@example.com")
         org = self.create_organization(owner=owner)
         # User is *not* logged in. Check for redirect to org's auth login.
@@ -101,7 +106,7 @@ class ReactPageViewTest(TestCase):
             assert resp.status_code == 302
             assert resp.headers["Location"] == f"/auth/login/{org.slug}/"
 
-    def test_redirect_to_customer_domain(self):
+    def test_redirect_to_customer_domain(self) -> None:
         user = self.create_user("bar@example.com")
         org = self.create_organization(owner=user)
 
@@ -158,8 +163,8 @@ class ReactPageViewTest(TestCase):
             assert response.status_code == 200
             assert response.redirect_chain == [(f"http://{org.slug}.testserver/issues/", 302)]
 
-    @override_regions((us,))
-    def test_redirect_to_customer_domain_from_region_domain(self):
+    @override_cells((us,))
+    def test_redirect_to_customer_domain_from_region_domain(self) -> None:
         user = self.create_user("bar@example.com")
         org = self.create_organization(owner=user)
 
@@ -176,7 +181,7 @@ class ReactPageViewTest(TestCase):
             assert response.status_code == 302
             assert response["Location"] == f"http://{org.slug}.testserver/issues/"
 
-    def test_does_not_redirect_to_customer_domain_for_unsupported_paths(self):
+    def test_does_not_redirect_to_customer_domain_for_unsupported_paths(self) -> None:
         user = self.create_user("bar@example.com")
         org = self.create_organization(owner=user)
         self.login_as(user)
@@ -186,9 +191,9 @@ class ReactPageViewTest(TestCase):
             url_name_is_non_customer_domain = any(
                 fnmatch(url_name, p) for p in NON_CUSTOMER_DOMAIN_URL_NAMES
             )
-            assert (
-                url_name_is_non_customer_domain
-            ), "precondition missing. org-create should be non-customer-domain"
+            assert url_name_is_non_customer_domain, (
+                "precondition missing. org-create should be non-customer-domain"
+            )
 
             # Induce last active org.
             assert "activeorg" not in self.client.session
@@ -211,24 +216,26 @@ class ReactPageViewTest(TestCase):
             assert response.status_code == 200
             assert response.redirect_chain == []
 
-    def test_non_customer_domain_url_names(self):
+    def test_non_customer_domain_url_names(self) -> None:
         user = self.create_user("bar@example.com")
         org = self.create_organization(owner=user)
         self.login_as(user)
 
-        def extract_url_names(urlpatterns, parents):
+        def extract_url_names(
+            urlpatterns: Sequence[URLPattern | URLResolver],
+            parents: list[URLPattern | URLResolver],
+        ) -> Iterator[str]:
             for pattern in urlpatterns:
                 path = parents[:] + [pattern]
                 if isinstance(pattern, URLResolver):
                     yield from extract_url_names(pattern.url_patterns, path)
                 else:
-                    url_pattern = path[-1]
-                    url_name = url_pattern.name
+                    url_name = pattern.name
                     if (
                         url_name
-                        and url_pattern.callback
-                        and hasattr(url_pattern.callback, "view_class")
-                        and issubclass(url_pattern.callback.view_class, ReactMixin)
+                        and pattern.callback is not None
+                        and hasattr(pattern.callback, "view_class")
+                        and issubclass(pattern.callback.view_class, ReactMixin)
                     ):
                         yield url_name
 
@@ -251,7 +258,7 @@ class ReactPageViewTest(TestCase):
                 assert response.status_code == 302
                 assert response["Location"] == f"http://testserver{path}"
 
-    def test_handles_unknown_url_name(self):
+    def test_handles_unknown_url_name(self) -> None:
         user = self.create_user("bar@example.com")
         org = self.create_organization(owner=user)
         self.login_as(user)
@@ -260,7 +267,7 @@ class ReactPageViewTest(TestCase):
         assert response.status_code == 200
         self.assertTemplateUsed(response, "sentry/base-react.html")
 
-    def test_customer_domain_non_member(self):
+    def test_customer_domain_non_member(self) -> None:
         self.create_organization(owner=self.user)
         other_org = self.create_organization()
 
@@ -277,7 +284,7 @@ class ReactPageViewTest(TestCase):
             assert response.redirect_chain == [(f"http://{other_org.slug}.testserver/issues/", 302)]
             assert "activeorg" not in self.client.session
 
-    def _run_customer_domain_elevated_privileges(self, is_superuser: bool, is_staff: bool):
+    def _run_customer_domain_elevated_privileges(self, is_superuser: bool, is_staff: bool) -> None:
         user = self.create_user("foo@example.com", is_superuser=is_superuser, is_staff=is_staff)
         org = self.create_organization(owner=user)
         other_org = self.create_organization()
@@ -299,7 +306,8 @@ class ReactPageViewTest(TestCase):
                 assert self.client.session["activeorg"] == other_org.slug
             else:
                 assert response.redirect_chain == [
-                    (f"http://{other_org.slug}.testserver/auth/login/{other_org.slug}/", 302)
+                    (f"http://{other_org.slug}.testserver/auth/login/{other_org.slug}/", 302),
+                    (f"http://testserver/auth/login/{other_org.slug}/", 302),
                 ]
                 assert "activeorg" not in self.client.session
 
@@ -311,18 +319,18 @@ class ReactPageViewTest(TestCase):
         assert response.status_code == 200
         assert response.redirect_chain == []
 
-    def test_customer_domain_non_member_org_superuser(self):
+    def test_customer_domain_non_member_org_superuser(self) -> None:
         self._run_customer_domain_elevated_privileges(is_superuser=True, is_staff=False)
 
     @override_options({"staff.ga-rollout": True})
-    def test_customer_domain_non_member_org_staff(self):
+    def test_customer_domain_non_member_org_staff(self) -> None:
         self._run_customer_domain_elevated_privileges(is_superuser=False, is_staff=True)
 
     @override_options({"staff.ga-rollout": True})
-    def test_customer_domain_non_member_org_superuser_and_staff(self):
+    def test_customer_domain_non_member_org_superuser_and_staff(self) -> None:
         self._run_customer_domain_elevated_privileges(is_superuser=True, is_staff=True)
 
-    def test_customer_domain_superuser(self):
+    def test_customer_domain_superuser(self) -> None:
         org = self.create_organization(owner=self.user)
         other_org = self.create_organization(slug="albertos-apples")
 
@@ -346,7 +354,7 @@ class ReactPageViewTest(TestCase):
                 (f"http://{other_org.slug}.testserver/issues/", 302),
             ]
 
-    def test_customer_domain_loads(self):
+    def test_customer_domain_loads(self) -> None:
         org = self.create_organization(owner=self.user, status=OrganizationStatus.ACTIVE)
 
         self.login_as(self.user)
@@ -361,7 +369,7 @@ class ReactPageViewTest(TestCase):
             assert response.context["request"]
             assert self.client.session["activeorg"] == org.slug
 
-    def test_customer_domain_org_pending_deletion(self):
+    def test_customer_domain_org_pending_deletion(self) -> None:
         org = self.create_organization(owner=self.user, status=OrganizationStatus.PENDING_DELETION)
 
         self.login_as(self.user)
@@ -378,7 +386,7 @@ class ReactPageViewTest(TestCase):
             ]
             assert "activeorg" in self.client.session
 
-    def test_customer_domain_org_deletion_in_progress(self):
+    def test_customer_domain_org_deletion_in_progress(self) -> None:
         org = self.create_organization(
             owner=self.user, status=OrganizationStatus.DELETION_IN_PROGRESS
         )
@@ -397,21 +405,7 @@ class ReactPageViewTest(TestCase):
             ]
             assert "activeorg" in self.client.session
 
-    def test_document_policy_header_when_flag_is_enabled(self):
-        org = self.create_organization(owner=self.user)
-
-        self.login_as(self.user)
-
-        with self.feature({"organizations:profiling-browser": [org.slug]}):
-            response = self.client.get(
-                "/issues/",
-                HTTP_HOST=f"{org.slug}.testserver",
-                follow=True,
-            )
-            assert response.status_code == 200
-            assert response.headers["Document-Policy"] == "js-profiling"
-
-    def test_document_policy_header_when_flag_is_disabled(self):
+    def test_document_policy_header(self) -> None:
         org = self.create_organization(owner=self.user)
 
         self.login_as(self.user)
@@ -422,12 +416,12 @@ class ReactPageViewTest(TestCase):
             follow=True,
         )
         assert response.status_code == 200
-        assert "Document-Policy" not in response.headers
+        assert response.headers["Document-Policy"] == "js-profiling"
 
-    def test_dns_prefetch(self):
-        us_region = Region("us", 1, "https://us.testserver", RegionCategory.MULTI_TENANT)
-        de_region = Region("de", 1, "https://de.testserver", RegionCategory.MULTI_TENANT)
-        with override_regions(regions=[us_region, de_region]):
+    def test_dns_prefetch(self) -> None:
+        us_cell = Cell("us", 1, "https://us.testserver")
+        de_cell = Cell("de", 1, "https://de.testserver")
+        with override_cells(cells=[us_cell, de_cell]):
             user = self.create_user("bar@example.com")
             org = self.create_organization(owner=user)
             self.login_as(user)
@@ -439,7 +433,7 @@ class ReactPageViewTest(TestCase):
                 "utf-8"
             )
 
-    def test_preconnect(self):
+    def test_preconnect(self) -> None:
         user = self.create_user("bar@example.com")
         org = self.create_organization(owner=user)
         self.login_as(user)
@@ -452,3 +446,47 @@ class ReactPageViewTest(TestCase):
                 '<link rel="preconnect" href="https://s1.sentry-cdn.com"'
                 in response_body.decode("utf-8")
             )
+
+    def test_manage_endpoint_only_available_in_non_saas_mode(self) -> None:
+        import sentry.web.urls
+
+        # Test that manage/ route does NOT exist in SAAS mode
+        with override_settings(SENTRY_MODE=SentryMode.SAAS):
+            reload(sentry.web.urls)
+
+            has_admin_route = any(
+                getattr(pattern, "name", None) == "sentry-admin-overview"
+                for pattern in sentry.web.urls.urlpatterns
+            )
+            assert not has_admin_route, (
+                f"sentry-admin-overview should not exist in SAAS mode. "
+                f"SENTRY_MODE={django_settings.SENTRY_MODE}"
+            )
+
+        # Test that manage/ route IS registered in SELF_HOSTED mode
+        with override_settings(SENTRY_MODE=SentryMode.SELF_HOSTED):
+            reload(sentry.web.urls)
+
+            has_admin_route = any(
+                getattr(pattern, "name", None) == "sentry-admin-overview"
+                for pattern in sentry.web.urls.urlpatterns
+            )
+            assert has_admin_route, (
+                f"sentry-admin-overview should exist in SELF_HOSTED mode. "
+                f"SENTRY_MODE={django_settings.SENTRY_MODE}"
+            )
+
+        # Test that manage/ route IS registered in SINGLE_TENANT mode
+        with override_settings(SENTRY_MODE=SentryMode.SINGLE_TENANT):
+            reload(sentry.web.urls)
+
+            has_admin_route = any(
+                getattr(pattern, "name", None) == "sentry-admin-overview"
+                for pattern in sentry.web.urls.urlpatterns
+            )
+            assert has_admin_route, (
+                f"sentry-admin-overview should exist in SINGLE_TENANT mode. "
+                f"SENTRY_MODE={django_settings.SENTRY_MODE}"
+            )
+
+        reload(sentry.web.urls)

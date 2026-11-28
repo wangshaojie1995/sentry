@@ -1,12 +1,13 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
+import {Button} from '@sentry/scraps/button';
+
+import {AnsiText} from 'sentry/components/ansiText';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {ExceptionValue} from 'sentry/types/event';
 import type {StackTraceMechanism} from 'sentry/types/stacktrace';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 
 type ExceptionGroupContextProps = {
   allExceptions: ExceptionValue[];
@@ -38,10 +39,20 @@ type ExceptionTreeItemProps = {
 
 function getExceptionName(exception: ExceptionValue) {
   if (exception.type) {
-    return exception.value ? `${exception.type}: ${exception.value}` : exception.type;
+    return exception.value ? (
+      <span>
+        {exception.type}: <AnsiText>{exception.value}</AnsiText>
+      </span>
+    ) : (
+      exception.type
+    );
   }
 
-  return exception.value ?? t('Exception');
+  return defined(exception.value) ? (
+    <AnsiText>{exception.value}</AnsiText>
+  ) : (
+    t('Exception')
+  );
 }
 
 function ExceptionLink({exception, link, onExceptionClick}: ExceptionLinkProps) {
@@ -55,14 +66,14 @@ function ExceptionLink({exception, link, onExceptionClick}: ExceptionLinkProps) 
 
   return (
     <Button
-      priority="link"
+      variant="link"
       onClick={() => {
         onExceptionClick(exceptionId);
 
         // Schedule the scroll event for next render because it may not be visible until expanded
         setTimeout(() => {
           const linkedElement = document.getElementById(`exception-${exceptionId}`);
-          linkedElement?.scrollIntoView?.({behavior: 'smooth'});
+          linkedElement?.scrollIntoView?.({behavior: 'smooth', block: 'center'});
         }, 0);
       }}
     >
@@ -150,7 +161,7 @@ export function RelatedExceptions({
   newestFirst,
   onExceptionClick,
 }: ExceptionGroupContextProps) {
-  if (!mechanism || !mechanism.is_exception_group) {
+  if (!mechanism?.is_exception_group) {
     return null;
   }
 
@@ -179,10 +190,10 @@ export function RelatedExceptions({
 }
 
 const Heading = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
-  font-size: ${p => p.theme.fontSizeMedium};
-  margin: ${space(1)} 0 ${space(0.5)} 0;
-  color: ${p => p.theme.subText};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
+  font-size: ${p => p.theme.font.size.md};
+  margin: ${p => p.theme.space.md} 0 ${p => p.theme.space.xs} 0;
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const StyledPre = styled('pre')`
@@ -201,7 +212,7 @@ const TreeItem = styled('div')<{level: number}>`
   display: grid;
   align-items: center;
   grid-template-columns: auto auto 1fr;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   padding-left: ${p => (p.level > 0 ? 20 : 0)}px;
   margin-left: ${p => Math.max((p.level - 1) * 20, 0)}px;
   height: 24px;
@@ -212,5 +223,5 @@ const Circle = styled('div')`
   border-radius: 50%;
   height: 12px;
   width: 12px;
-  border: 1px solid ${p => p.theme.textColor};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
 `;

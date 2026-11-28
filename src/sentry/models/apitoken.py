@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import logging
+import re
 import secrets
-from collections.abc import Collection
-from datetime import timedelta
-from typing import Any, ClassVar
+from collections.abc import Collection, Mapping
+from datetime import datetime, timedelta
+from typing import Any, ClassVar, TypeGuard
 
 from django.db import models, router, transaction
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.utils.encoding import force_str
 
+from sentry.auth.services.auth import AuthenticatedToken
 from sentry.backup.dependencies import ImportKind, NormalizedModelName, get_model_name
 from sentry.backup.helpers import ImportFlags
 from sentry.backup.sanitize import SanitizableField, Sanitizer
@@ -17,18 +22,85 @@ from sentry.backup.scopes import ImportScope, RelocationScope
 from sentry.constants import SentryAppStatus
 from sentry.db.models import FlexibleForeignKey, control_silo_model, sane_repr
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
+from sentry.hybridcloud.models import ApiTokenReplica
+from sentry.hybridcloud.models.outbox import OutboxDatabaseError, OutboxFlushError, outbox_context
 from sentry.hybridcloud.outbox.base import ControlOutboxProducingManager, ReplicatedControlModel
 from sentry.hybridcloud.outbox.category import OutboxCategory
-from sentry.models.apigrant import ApiGrant
+from sentry.locks import locks
+from sentry.models.apiapplication import ApiApplicationStatus
+from sentry.models.apigrant import ApiGrant, ExpiredGrantError, InvalidGrantError
 from sentry.models.apiscopes import HasApiScopes
-from sentry.types.region import find_all_region_names
+from sentry.silo.safety import unguarded_write
+from sentry.types.cell import find_all_cell_names
 from sentry.types.token import AuthTokenType
+from sentry.utils.locking import UnableToAcquireLock
 
 DEFAULT_EXPIRATION = timedelta(days=30)
 TOKEN_REDACTED = "***REDACTED***"
 
+logger = logging.getLogger("sentry.apitoken")
 
-def default_expiration():
+
+# RFC 7636 §4.1: code_verifier is 43-128 unreserved characters
+# ABNF: code-verifier = 43*128unreserved
+# unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
+CODE_VERIFIER_REGEX = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
+
+
+def validate_pkce_challenge(
+    code_challenge: str | None,
+    code_challenge_method: str | None,
+    code_verifier: str | None,
+) -> tuple[bool, str | None]:
+    """Validate PKCE code_verifier against the stored challenge.
+
+    RFC 7636 §4.6: The authorization server MUST verify the code_verifier as follows:
+    - If code_challenge_method is S256, compute BASE64URL(SHA256(code_verifier))
+      and compare to code_challenge
+    - If code_challenge_method is plain, compare code_verifier directly to code_challenge
+
+    Args:
+        code_challenge: The challenge stored in the grant
+        code_challenge_method: The method used (S256 or plain)
+        code_verifier: The verifier string provided by the client
+
+    Returns:
+        (is_valid, error_reason) tuple where:
+        - is_valid: True if validation passes, False otherwise
+        - error_reason: None if valid, descriptive error string if invalid
+
+    Reference:
+        https://datatracker.ietf.org/doc/html/rfc7636#section-4.6
+    """
+    if code_challenge is None:
+        # No PKCE challenge was provided during authorization, so no verification needed
+        return True, None
+
+    # If a challenge exists, verifier is required
+    if not code_verifier:
+        return False, "PKCE verifier required"
+
+    # Require S256 method explicitly (plain method not supported for security)
+    if code_challenge_method != "S256":
+        return False, f"unsupported challenge method: {code_challenge_method}"
+
+    # Validate verifier format per RFC 7636 §4.1
+    if not CODE_VERIFIER_REGEX.match(code_verifier):
+        return False, "invalid code_verifier format"
+
+    # RFC 7636 §4.6: BASE64URL(SHA256(ASCII(code_verifier)))
+    verifier_hash = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    # Base64url encoding without padding
+    computed_challenge = base64.urlsafe_b64encode(verifier_hash).decode("ascii").rstrip("=")
+
+    # Use constant-time comparison to prevent timing attacks (RFC 7636 security considerations)
+    if not constant_time_compare(computed_challenge, code_challenge):
+        return False, "PKCE verification failed"
+
+    return True, None
+
+
+def default_expiration() -> datetime:
     return timezone.now() + DEFAULT_EXPIRATION
 
 
@@ -53,8 +125,14 @@ class NotSupported(Exception):
     pass
 
 
+class TokenRefreshError(Exception):
+    """the token refresh could not be completed (e.g. concurrent refresh or stale token)"""
+
+    pass
+
+
 class ApiTokenManager(ControlOutboxProducingManager["ApiToken"]):
-    def create(self, *args, **kwargs):
+    def create(self, *args: Any, **kwargs: Any) -> ApiToken:
         token_type: AuthTokenType | None = kwargs.get("token_type", None)
 
         # Typically the .create() method is called with `refresh_token=None` as an
@@ -106,6 +184,7 @@ class ApiTokenManager(ControlOutboxProducingManager["ApiToken"]):
 class ApiToken(ReplicatedControlModel, HasApiScopes):
     __relocation_scope__ = {RelocationScope.Global, RelocationScope.Config}
     category = OutboxCategory.API_TOKEN_UPDATE
+    replication_version = 2
 
     # users can generate tokens without being application-bound
     application = FlexibleForeignKey("sentry.ApiApplication", null=True)
@@ -121,7 +200,7 @@ class ApiToken(ReplicatedControlModel, HasApiScopes):
     name = models.CharField(max_length=255, null=True)
     token = models.CharField(max_length=71, unique=True, default=generate_token)
     hashed_token = models.CharField(max_length=128, unique=True, null=True)
-    token_type = models.CharField(max_length=7, choices=AuthTokenType, null=True)
+    token_type = models.CharField(max_length=7, choices=AuthTokenType.choices(), null=True)
     token_last_characters = models.CharField(max_length=4, null=True)
     refresh_token = models.CharField(max_length=71, unique=True, null=True, default=generate_token)
     hashed_refresh_token = models.CharField(max_length=128, unique=True, null=True)
@@ -136,7 +215,7 @@ class ApiToken(ReplicatedControlModel, HasApiScopes):
 
     __repr__ = sane_repr("user_id", "token", "application_id")
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"token_id={force_str(self.id)}"
 
     def _set_plaintext_token(self, token: str) -> None:
@@ -247,62 +326,217 @@ class ApiToken(ReplicatedControlModel, HasApiScopes):
 
         return super().update(*args, **kwargs)
 
-    def outbox_region_names(self) -> Collection[str]:
-        return list(find_all_region_names())
+    def outbox_cell_names(self) -> Collection[str]:
+        return list(find_all_cell_names())
 
-    def handle_async_replication(self, region_name: str, shard_identifier: int) -> None:
+    def handle_async_replication(self, cell_name: str, shard_identifier: int) -> None:
         from sentry.auth.services.auth.serial import serialize_api_token
-        from sentry.hybridcloud.services.replica import region_replica_service
+        from sentry.hybridcloud.services.replica import cell_replica_service
 
-        region_replica_service.upsert_replicated_api_token(
+        cell_replica_service.upsert_replicated_api_token(
             api_token=serialize_api_token(self),
-            region_name=region_name,
+            cell_name=cell_name,
         )
 
     @classmethod
-    def from_grant(cls, grant: ApiGrant):
-        with transaction.atomic(router.db_for_write(cls)):
-            api_token = cls.objects.create(
-                application=grant.application,
-                user=grant.user,
-                scope_list=grant.get_scopes(),
-                scoping_organization_id=grant.organization_id,
-            )
+    def handle_async_deletion(
+        cls,
+        identifier: int,
+        cell_name: str,
+        shard_identifier: int,
+        payload: Mapping[str, Any] | None,
+    ) -> None:
+        from sentry.hybridcloud.services.replica import cell_replica_service
 
-            # remove the ApiGrant from the database to prevent reuse of the same
-            # authorization code
-            grant.delete()
+        cell_replica_service.delete_replicated_api_token(
+            apitoken_id=identifier,
+            cell_name=cell_name,
+        )
 
-            return api_token
+    @classmethod
+    def get_lock_key(cls, token_id: int) -> str:
+        return f"api_token:{token_id}"
 
-    def is_expired(self):
+    @classmethod
+    def from_grant(
+        cls,
+        grant: ApiGrant,
+        redirect_uri: str | None = None,
+        code_verifier: str | None = None,
+    ) -> ApiToken:
+        """Create an ApiToken from an ApiGrant with full OAuth2 validation.
+
+        This method performs comprehensive validation including:
+        - Application status verification
+        - Grant expiry checks
+        - redirect_uri binding (RFC 6749 §4.1.3)
+        - PKCE verification (RFC 7636 §4.6)
+
+        All validations occur inside a lock to prevent TOCTOU race conditions.
+        Failed validation attempts invalidate the grant per RFC 6749 §10.5.
+
+        Args:
+            grant: The authorization grant to exchange for a token
+            redirect_uri: Must match grant.redirect_uri if grant has one bound
+            code_verifier: Required if grant.code_challenge exists (PKCE)
+
+        Returns:
+            The created ApiToken
+
+        Raises:
+            InvalidGrantError: If validation fails for any reason
+            ExpiredGrantError: If the grant has expired
+        """
+        lock = locks.get(
+            ApiGrant.get_lock_key(grant.id),
+            duration=10,
+            name="api_grant",
+        )
+
+        try:
+            with lock.acquire():
+                # Re-fetch grant inside lock to prevent TOCTOU race condition
+                # Another request may have already deleted the grant before we acquired the lock
+                try:
+                    grant = ApiGrant.objects.select_related("application").get(id=grant.id)
+                except ApiGrant.DoesNotExist:
+                    raise InvalidGrantError("grant no longer exists")
+
+                # Re-validate inside lock to prevent race conditions
+                if grant.application.status != ApiApplicationStatus.active:
+                    with unguarded_write(using=router.db_for_write(ApiGrant)):
+                        grant.delete()
+                    raise InvalidGrantError("application not active")
+
+                if grant.is_expired():
+                    with unguarded_write(using=router.db_for_write(ApiGrant)):
+                        grant.delete()
+                    raise ExpiredGrantError("grant expired")
+
+                # Validate redirect_uri binding (RFC 6749 §4.1.3)
+                # Only validate if redirect_uri was provided in the token request (not None)
+                # This maintains backward compatibility with direct from_grant() calls.
+                # Compare normalized forms so that cosmetic differences (trailing
+                # slash, percent-encoding case) don't cause spurious mismatches.
+                normalize = grant.application.normalize_url
+                if (
+                    redirect_uri is not None
+                    and grant.redirect_uri
+                    and normalize(grant.redirect_uri) != normalize(redirect_uri)
+                ):
+                    # RFC 6749 §10.5: Authorization codes are single-use and must be invalidated
+                    # on failed exchange attempts to prevent authorization code replay attacks
+                    with unguarded_write(using=router.db_for_write(ApiGrant)):
+                        grant.delete()
+                    raise InvalidGrantError("invalid redirect URI")
+
+                # Validate PKCE (RFC 7636 §4.6)
+                is_valid, error_reason = validate_pkce_challenge(
+                    grant.code_challenge,
+                    grant.code_challenge_method,
+                    code_verifier,
+                )
+                if not is_valid:
+                    # RFC 6749 §10.5: Authorization codes are single-use and must be invalidated
+                    # on failed exchange attempts to prevent brute-force attacks on PKCE verifiers
+                    with unguarded_write(using=router.db_for_write(ApiGrant)):
+                        grant.delete()
+                    raise InvalidGrantError(error_reason)
+
+                api_token: ApiToken | None = None
+                try:
+                    # Create token and delete grant atomically
+                    with outbox_context(transaction.atomic(router.db_for_write(cls))):
+                        api_token = cls.objects.create(
+                            application=grant.application,
+                            user=grant.user,
+                            scope_list=grant.get_scopes(),
+                            scoping_organization_id=grant.organization_id,
+                        )
+
+                        # Remove the ApiGrant from the database to prevent reuse of the same
+                        # authorization code (RFC 6749 §10.5: single-use requirement)
+                        with unguarded_write(using=router.db_for_write(ApiGrant)):
+                            grant.delete()
+                except (OutboxDatabaseError, OutboxFlushError):
+                    # Raised by the post-commit flush; the token's outbox will replicate it later.
+                    if api_token is None:
+                        raise
+                    logger.warning(
+                        "api_token.from_grant.outbox-flush-failure",
+                        extra={"token_id": api_token.id, "application_id": grant.application_id},
+                        exc_info=True,
+                    )
+
+                return api_token
+
+        except UnableToAcquireLock:
+            # If we can't acquire the lock, another request is currently processing this grant.
+            # That request will handle deletion (RFC 6749 §10.5 single-use requirement).
+            # We should not delete here as it could interfere with the lock holder.
+            raise InvalidGrantError("grant already in use")
+
+    def is_expired(self) -> bool:
         if not self.expires_at:
             return False
 
         return timezone.now() >= self.expires_at
 
-    def get_audit_log_data(self):
+    def get_audit_log_data(self) -> dict[str, Any]:
         return {"scopes": self.get_scopes()}
 
-    def get_allowed_origins(self):
+    def get_allowed_origins(self) -> list[str]:
         if self.application:
             return self.application.get_allowed_origins()
-        return ()
+        return []
 
-    def refresh(self, expires_at=None):
+    def refresh(self, expires_at: datetime | None = None) -> None:
         if self.token_type == AuthTokenType.USER:
             raise NotSupported("User auth tokens do not support refreshing the token")
 
-        if expires_at is None:
-            expires_at = timezone.now() + DEFAULT_EXPIRATION
+        lock = locks.get(
+            self.get_lock_key(self.id),
+            duration=10,
+            name="api_token_refresh",
+        )
 
-        new_token = generate_token(token_type=self.token_type)
-        new_refresh_token = generate_token(token_type=self.token_type)
+        try:
+            with lock.acquire():
+                # Re-fetch inside lock to prevent race condition.
+                # If another request already refreshed this token, the refresh_token
+                # will have changed and this request should fail.
+                try:
+                    current = ApiToken.objects.get(id=self.id)
+                except ApiToken.DoesNotExist:
+                    raise TokenRefreshError("token no longer exists")
 
-        self.update(token=new_token, refresh_token=new_refresh_token, expires_at=expires_at)
+                if current.refresh_token != self.refresh_token:
+                    raise TokenRefreshError("refresh token has already been rotated")
+
+                if expires_at is None:
+                    expires_at = timezone.now() + DEFAULT_EXPIRATION
+
+                new_token = generate_token(token_type=self.token_type)
+                new_refresh_token = generate_token(token_type=self.token_type)
+
+                try:
+                    self.update(
+                        token=new_token, refresh_token=new_refresh_token, expires_at=expires_at
+                    )
+                except (OutboxDatabaseError, OutboxFlushError):
+                    # Guard against replication fanout failures. The token has been
+                    # rotated, and its outbox has been committed alongside it,
+                    # guaranteeing that it will eventually be valid in all regions.
+                    logger.warning(
+                        "api_token.refresh.outbox-flush-failure",
+                        extra={"token_id": self.id, "application_id": self.application_id},
+                        exc_info=True,
+                    )
+        except UnableToAcquireLock:
+            raise TokenRefreshError("token refresh already in progress")
 
     def get_relocation_scope(self) -> RelocationScope:
-        if self.application_id is not None:
+        if getattr(self, "application_id", None) is not None:
             # TODO(getsentry/team-ospo#188): this should be extension scope once that gets added.
             return RelocationScope.Global
 
@@ -315,7 +549,7 @@ class ApiToken(ReplicatedControlModel, HasApiScopes):
         query = models.Q(token=self.token) | models.Q(
             refresh_token__isnull=False, refresh_token=self.refresh_token
         )
-        existing = self.__class__.objects.filter(query).first()
+        existing = self.__class__.objects.filter(query).first()  # noqa: S035
         if existing:
             self.token = generate_token(token_type=self.token_type)
             if self.refresh_token is not None:
@@ -359,6 +593,17 @@ class ApiToken(ReplicatedControlModel, HasApiScopes):
             lambda _: hashed_refresh_token,
         )
 
+    def normalize_before_relocation_export(self) -> None:
+        """
+        Trim ApiToken scopes to eliminate scopes that are no longer valid.
+
+        We have historical ApiToken records with the `project:distribution` scope
+        which is no longer valid for ApiTokens.
+        """
+        from sentry.receivers.tokens import enforce_scope_hierarchy
+
+        enforce_scope_hierarchy(self)
+
     @property
     def organization_id(self) -> int | None:
         from sentry.sentry_apps.models.sentry_app_installation import SentryAppInstallation
@@ -386,7 +631,7 @@ class ApiToken(ReplicatedControlModel, HasApiScopes):
         return installation.organization_id
 
 
-def is_api_token_auth(auth: object) -> bool:
+def is_api_token_auth(auth: object) -> TypeGuard[AuthenticatedToken | ApiToken | ApiTokenReplica]:
     """:returns True when an API token is hitting the API."""
     from sentry.auth.services.auth import AuthenticatedToken
     from sentry.hybridcloud.models.apitokenreplica import ApiTokenReplica

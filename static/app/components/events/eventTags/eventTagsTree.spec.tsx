@@ -1,7 +1,5 @@
 import {EventFixture} from 'sentry-fixture/event';
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {
@@ -14,7 +12,7 @@ import {
 
 import {EventTags} from 'sentry/components/events/eventTags';
 
-describe('EventTagsTree', function () {
+describe('EventTagsTree', () => {
   const {organization, project} = initializeOrg();
   const tags = [
     {key: 'app', value: 'Sentry'},
@@ -30,7 +28,7 @@ describe('EventTagsTree', function () {
     {key: 'magic.is', value: 'real'},
     {key: 'magic.is.probably.not', value: 'spells'},
     {key: 'double..dot', value: 'works'},
-    {key: 'im.a.bit.too.nested.to.display', value: 'bird'},
+    {key: 'very.deeply.nested.key.still.displays', value: 'bird'},
   ];
   const pillOnlyTags = [
     'app.app_start_time',
@@ -43,8 +41,18 @@ describe('EventTagsTree', function () {
     'favorite.game',
     'magic.is',
     'magic.is.probably.not',
+    'very.deeply.nested.key.still.displays',
   ];
-  const emptyBranchTags = ['favorite', 'magic', 'probably'];
+  const emptyBranchTags = [
+    'favorite',
+    'magic',
+    'probably',
+    'very',
+    'deeply',
+    'nested',
+    'key',
+    'still',
+  ];
   const treeBranchTags = [
     'app_start_time',
     'app_name',
@@ -58,14 +66,28 @@ describe('EventTagsTree', function () {
     'is',
     'not',
     'double..dot',
-    'im.a.bit.too.nested.to.display',
+    'displays',
   ].concat(emptyBranchTags);
 
   const event = EventFixture({tags});
   const referrer = 'event-tags-table';
   let mockDetailedProject: jest.Mock;
 
-  beforeEach(function () {
+  async function hoverRow(element: HTMLElement) {
+    const row = element.closest('[data-test-id="tag-tree-row"]');
+    if (!row) {
+      throw new Error('Expected tag action to be inside a tag tree row');
+    }
+    await userEvent.hover(row);
+  }
+
+  async function clickAction(element: HTMLElement) {
+    await hoverRow(element);
+    // jsdom does not evaluate :hover styles, so bypass the hidden action's pointer-events check.
+    await userEvent.click(element, {pointerEventsCheck: 0});
+  }
+
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     mockDetailedProject = MockApiClient.addMockResponse({
       url: `/projects/${organization.slug}/${project.slug}/`,
@@ -73,14 +95,11 @@ describe('EventTagsTree', function () {
     });
   });
 
-  it('renders tag tree', async function () {
-    render(<EventTags projectSlug={project.slug} event={event} />, {
-      organization,
-    });
+  it('renders tag tree', async () => {
+    render(<EventTags projectSlug={project.slug} event={event} />, {organization});
     expect(mockDetailedProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-    tags.forEach(({value}) => {
+    expect(await screen.findByText(tags[0]!.value)).toBeInTheDocument();
+    tags.slice(1).forEach(({value}) => {
       expect(screen.getByText(value)).toBeInTheDocument();
     });
 
@@ -106,54 +125,35 @@ describe('EventTagsTree', function () {
     expect(linkDropdowns).toHaveLength(tags.length);
 
     for (const link of linkDropdowns) {
-      await userEvent.click(link);
+      await clickAction(link);
       expect(
         await screen.findByLabelText('Search issues with this tag value')
       ).toBeInTheDocument();
       expect(
         await screen.findByLabelText('View other events with this tag value')
       ).toBeInTheDocument();
-      expect(screen.getByLabelText('Copy tag value to clipboard')).toBeInTheDocument();
+      expect(
+        await screen.findByLabelText('Copy tag value to clipboard')
+      ).toBeInTheDocument();
     }
   });
 
-  it('renders release tag differently', async function () {
+  it('renders release tag differently', async () => {
     const releaseVersion = 'v1.0';
 
-    const reposRequest = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/repos/`,
-      body: [],
-    });
-    const releasesRequest = MockApiClient.addMockResponse({
-      url: `/projects/${organization.slug}/${project.slug}/releases/${releaseVersion}/`,
-      body: [],
-    });
-    const deploysRequest = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/releases/${releaseVersion}/deploys/`,
-      body: [],
-    });
-
-    const releaseEvent = EventFixture({
-      tags: [{key: 'release', value: releaseVersion}],
-    });
-    render(<EventTags projectSlug={project.slug} event={releaseEvent} />, {
-      organization,
-    });
+    const releaseEvent = EventFixture({tags: [{key: 'release', value: releaseVersion}]});
+    render(<EventTags projectSlug={project.slug} event={releaseEvent} />, {organization});
     expect(mockDetailedProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-    const versionText = screen.getByText<
+    const versionText = await screen.findByText<
       HTMLElement & {parentElement: HTMLAnchorElement}
     >(releaseVersion);
     const anchorLink = versionText.parentElement;
+    // Release links are opened in the Release Drawer
     expect(anchorLink.href).toContain(
-      `/organizations/${organization.slug}/releases/${releaseVersion}/`
+      `/mock-pathname/?rd=show&rdRelease=${releaseVersion}&rdSource=release-version-link`
     );
-    expect(reposRequest).toHaveBeenCalled();
-    expect(releasesRequest).toHaveBeenCalled();
-    expect(deploysRequest).toHaveBeenCalled();
     const dropdown = screen.getByLabelText('Tag Actions Menu');
-    await userEvent.click(dropdown);
+    await clickAction(dropdown);
     expect(screen.getByLabelText('View this release')).toBeInTheDocument();
   });
 
@@ -164,9 +164,7 @@ describe('EventTagsTree', function () {
       validateLink: () => {
         const linkElement = screen.getByRole('link', {name: 'abc123'});
         const href = linkElement.attributes.getNamedItem('href');
-        expect(href?.value).toContain(
-          `/organizations/${organization.slug}/performance/summary/`
-        );
+        expect(href?.value).toContain('/organizations/org-slug/insights/summary/');
         expect(href?.value).toContain(`project=${project.id}`);
         expect(href?.value).toContain('transaction=abc123');
         expect(href?.value).toContain(`referrer=${referrer}`);
@@ -179,7 +177,7 @@ describe('EventTagsTree', function () {
         const linkElement = screen.getByRole('link', {name: 'def456'});
         expect(linkElement).toHaveAttribute(
           'href',
-          `/organizations/${organization.slug}/replays/def456/?referrer=${referrer}`
+          `/organizations/${organization.slug}/explore/replays/def456/?referrer=${referrer}`
         );
       },
     },
@@ -188,7 +186,7 @@ describe('EventTagsTree', function () {
       labelText: 'Visit this external link',
       validateLink: async () => {
         renderGlobalModal();
-        const linkElement = screen.getByText('https://example.com');
+        const linkElement = await screen.findByText('https://example.com');
         await userEvent.click(linkElement);
         expect(await screen.findByTestId('external-link-warning')).toBeInTheDocument();
       },
@@ -201,37 +199,22 @@ describe('EventTagsTree', function () {
         organization,
       });
       expect(mockDetailedProject).toHaveBeenCalled();
-      expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-      const dropdown = screen.getByLabelText('Tag Actions Menu');
-      await userEvent.click(dropdown);
+      const dropdown = await screen.findByLabelText('Tag Actions Menu');
+      await clickAction(dropdown);
       expect(screen.getByLabelText(labelText)).toBeInTheDocument();
-      validateLink();
+      await (validateLink as () => Promise<void>)();
     }
   );
 
-  it('renders error message tooltips instead of dropdowns', async function () {
+  it('renders error message tooltips instead of dropdowns', async () => {
     const errorTagEvent = EventFixture({
       _meta: {
         tags: {
-          0: {
-            value: {
-              '': {
-                err: ['value_too_long'],
-              },
-            },
-          },
+          0: {value: {'': {err: ['value_too_long']}}},
           2: {
             value: {
               '': {
-                err: [
-                  [
-                    'invalid_data',
-                    {
-                      reason: "invalid character '\\n'",
-                    },
-                  ],
-                ],
+                err: [['invalid_data', {reason: "invalid character '\\n'"}]],
                 val: 'invalid\ncharacters\n🇨🇦🔥🤡',
               },
             },
@@ -248,17 +231,15 @@ describe('EventTagsTree', function () {
       organization,
     });
     expect(mockDetailedProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
     // Should only be one dropdown, others have errors
-    const dropdown = screen.getByLabelText('Tag Actions Menu');
+    const dropdown = await screen.findByLabelText('Tag Actions Menu');
     expect(dropdown).toBeInTheDocument();
 
     const errorRows = screen.queryAllByTestId('tag-tree-row-errors');
     expect(errorRows).toHaveLength(2);
   });
 
-  it('avoids rendering nullish tags', async function () {
+  it('avoids rendering nullish tags', async () => {
     const uniqueTagsEvent = EventFixture({
       tags: [
         {key: null, value: 'null tag'},
@@ -270,15 +251,28 @@ describe('EventTagsTree', function () {
       organization,
     });
     expect(mockDetailedProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-    expect(screen.getByText('boring-tag', {selector: 'div'})).toBeInTheDocument();
+    expect(await screen.findByText('boring-tag', {selector: 'div'})).toBeInTheDocument();
     expect(screen.getByText('boring tag')).toBeInTheDocument();
     expect(screen.queryByText('null tag')).not.toBeInTheDocument();
     expect(screen.queryByText('undefined tag')).not.toBeInTheDocument();
   });
 
-  it("renders 'Add to event highlights' option based on highlights", async function () {
+  it('renders tags rooted at object prototype property names', async () => {
+    const prototypeTagEvent = EventFixture({
+      tags: [{key: 'constructor.name', value: 'Event'}],
+    });
+
+    render(<EventTags projectSlug={project.slug} event={prototypeTagEvent} />, {
+      organization,
+    });
+
+    expect(mockDetailedProject).toHaveBeenCalled();
+    expect(await screen.findByText('constructor', {selector: 'div'})).toBeInTheDocument();
+    expect(screen.getByText('name', {selector: 'div'})).toBeInTheDocument();
+    expect(screen.getByText('Event')).toBeInTheDocument();
+  });
+
+  it("renders 'Add to event highlights' option based on highlights", async () => {
     const highlightsEvent = EventFixture({
       tags: [
         {key: 'useless-tag', value: 'not so much'},
@@ -295,28 +289,29 @@ describe('EventTagsTree', function () {
       organization,
     });
     expect(mockHighlightProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
 
-    const normalTagRow = screen
-      .getByText('useless-tag', {selector: 'div'})
-      .closest('div[data-test-id=tag-tree-row]') as HTMLElement;
+    // https://github.com/typescript-eslint/typescript-eslint/issues/10722
+    // eslint-disable-next-line @typescript-eslint/non-nullable-type-assertion-style
+    const normalTagRow = (
+      await screen.findByText('useless-tag', {selector: 'div'})
+    ).closest('div[data-test-id=tag-tree-row]') as HTMLElement;
     const normalTagDropdown = within(normalTagRow).getByLabelText('Tag Actions Menu');
-    await userEvent.click(normalTagDropdown);
+    await clickAction(normalTagDropdown);
     expect(screen.getByLabelText('Add to event highlights')).toBeInTheDocument();
 
+    // https://github.com/typescript-eslint/typescript-eslint/issues/10722
+    // eslint-disable-next-line @typescript-eslint/non-nullable-type-assertion-style
     const highlightTagRow = screen
       .getByText('highlighted-tag', {selector: 'div'})
       .closest('div[data-test-id=tag-tree-row]') as HTMLElement;
     const highlightTagDropdown =
       within(highlightTagRow).getByLabelText('Tag Actions Menu');
-    await userEvent.click(highlightTagDropdown);
+    await clickAction(highlightTagDropdown);
     expect(screen.queryByLabelText('Add to event highlights')).not.toBeInTheDocument();
   });
 
-  it("renders 'Add to event highlights' option based on permissions", async function () {
-    const readAccessOrganization = OrganizationFixture({
-      access: ['org:read'],
-    });
+  it("renders 'Add to event highlights' option based on permissions", async () => {
+    const readAccessOrganization = OrganizationFixture({access: ['org:read']});
     const highlightsEvent = EventFixture({
       tags: [{key: 'useless-tag', value: 'not so much'}],
     });
@@ -334,37 +329,38 @@ describe('EventTagsTree', function () {
       organization: readAccessOrganization,
     });
     expect(mockHighlightProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-    const normalTagRow = screen
-      .getByText('useless-tag', {selector: 'div'})
-      .closest('div[data-test-id=tag-tree-row]') as HTMLElement;
+    // https://github.com/typescript-eslint/typescript-eslint/issues/10722
+    // eslint-disable-next-line @typescript-eslint/non-nullable-type-assertion-style
+    const normalTagRow = (
+      await screen.findByText('useless-tag', {selector: 'div'})
+    ).closest('div[data-test-id=tag-tree-row]') as HTMLElement;
     const normalTagDropdown = within(normalTagRow).getByLabelText('Tag Actions Menu');
-    await userEvent.click(normalTagDropdown);
+    await clickAction(normalTagDropdown);
     expect(screen.queryByLabelText('Add to event highlights')).not.toBeInTheDocument();
   });
 
-  it('renders tag details link when on issue details route', async function () {
+  it('renders tag details link when on issue details route', async () => {
     const highlightsEvent = EventFixture({
       tags: [{key: 'useless-tag', value: 'not so much'}],
-    });
-    const issueDetailsRouter = RouterFixture({
-      location: LocationFixture({
-        pathname: `/organizations/${organization.slug}/issues/${event.groupID}/`,
-      }),
     });
 
     render(<EventTags projectSlug={project.slug} event={highlightsEvent} />, {
       organization,
-      router: issueDetailsRouter,
+      initialRouterConfig: {
+        location: {
+          pathname: `/organizations/${organization.slug}/issues/${event.groupID}/`,
+          query: {},
+        },
+        route: '/organizations/:orgId/issues/:groupId/',
+      },
     });
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-    const normalTagRow = screen
-      .getByText('useless-tag', {selector: 'div'})
-      .closest('div[data-test-id=tag-tree-row]') as HTMLElement;
+    // https://github.com/typescript-eslint/typescript-eslint/issues/10722
+    // eslint-disable-next-line @typescript-eslint/non-nullable-type-assertion-style
+    const normalTagRow = (
+      await screen.findByText('useless-tag', {selector: 'div'})
+    ).closest('div[data-test-id=tag-tree-row]') as HTMLElement;
     const normalTagDropdown = within(normalTagRow).getByLabelText('Tag Actions Menu');
-    await userEvent.click(normalTagDropdown);
+    await clickAction(normalTagDropdown);
     expect(await screen.findByLabelText('Tag breakdown')).toBeInTheDocument();
   });
 });

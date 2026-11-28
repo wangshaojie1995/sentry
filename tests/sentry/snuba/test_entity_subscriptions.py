@@ -1,36 +1,27 @@
-from datetime import datetime
-from unittest.mock import patch
-
 import pytest
+from sentry_protos.snuba.v1.endpoint_time_series_pb2 import Expression
+from sentry_protos.snuba.v1.trace_item_attribute_pb2 import (
+    ExtrapolationMode as ProtoExtrapolationMode,
+)
 from snuba_sdk import And, Column, Condition, Entity, Function, Join, Op, Relationship
 
-from sentry.exceptions import (
-    IncompatibleMetricsQuery,
-    InvalidQuerySubscription,
-    UnsupportedQuerySubscription,
-)
+from sentry.exceptions import InvalidQuerySubscription, UnsupportedQuerySubscription
 from sentry.models.group import GroupStatus
-from sentry.search.events.builder.metrics import AlertMetricsQueryBuilder
-from sentry.search.events.constants import METRICS_MAP
 from sentry.sentry_metrics import indexer
 from sentry.sentry_metrics.use_case_id_registry import UseCaseID
 from sentry.sentry_metrics.utils import resolve, resolve_tag_key, resolve_tag_value
-from sentry.snuba.dataset import Dataset, EntityKey
+from sentry.snuba.dataset import Dataset
 from sentry.snuba.entity_subscription import (
     EventsEntitySubscription,
     MetricsCountersEntitySubscription,
     MetricsSetsEntitySubscription,
-    PerformanceMetricsEntitySubscription,
     PerformanceSpansEAPRpcEntitySubscription,
     PerformanceTransactionsEntitySubscription,
-    get_entity_key_from_snuba_query,
     get_entity_subscription,
-    get_entity_subscription_from_snuba_query,
 )
 from sentry.snuba.metrics.naming_layer.mri import SessionMRI
-from sentry.snuba.models import SnubaQuery
+from sentry.snuba.models import ExtrapolationMode, SnubaQuery
 from sentry.testutils.cases import TestCase
-from sentry.testutils.helpers import Feature
 from sentry.testutils.skips import requires_snuba
 
 pytestmark = [pytest.mark.sentry_metrics, requires_snuba]
@@ -111,8 +102,6 @@ class EntitySubscriptionTestCase(TestCase):
                 time_window=3600,
             )
 
-    def test_get_entity_subscription_for_metrics_dataset_for_users_with_metrics_layer(self) -> None:
-        with Feature("organizations:custom-metrics"):
             org_id = self.organization.id
             use_case_id = UseCaseID.SESSIONS
 
@@ -240,83 +229,6 @@ class EntitySubscriptionTestCase(TestCase):
             ),
         ]
 
-    def test_get_entity_subscription_for_metrics_dataset_for_sessions_with_metrics_layer(
-        self,
-    ) -> None:
-        with Feature("organizations:custom-metrics"):
-            org_id = self.organization.id
-            use_case_id = UseCaseID.SESSIONS
-            aggregate = "percentage(sessions_crashed, sessions) AS _crash_rate_alert_aggregate"
-            entity_subscription = get_entity_subscription(
-                query_type=SnubaQuery.Type.CRASH_RATE,
-                dataset=Dataset.Metrics,
-                aggregate=aggregate,
-                time_window=3600,
-                extra_fields={"org_id": self.organization.id},
-            )
-            assert isinstance(entity_subscription, MetricsCountersEntitySubscription)
-            assert entity_subscription.aggregate == aggregate
-            assert entity_subscription.get_entity_extra_params() == {
-                "organization": self.organization.id,
-                "granularity": 10,
-            }
-            assert entity_subscription.dataset == Dataset.Metrics
-            session_status = resolve_tag_key(use_case_id, org_id, "session.status")
-            session_status_crashed = resolve_tag_value(use_case_id, org_id, "crashed")
-            session_status_init = resolve_tag_value(use_case_id, org_id, "init")
-            metric_id = resolve(use_case_id, org_id, entity_subscription.metric_key.value)
-            snql_query = entity_subscription.build_query_builder(
-                "", [self.project.id], None, {"organization_id": self.organization.id}
-            ).get_snql_query()
-            key = lambda func: func.alias
-            assert sorted(snql_query.query.select, key=key) == sorted(
-                [
-                    Function(
-                        "sumIf",
-                        parameters=[
-                            Column("value"),
-                            Function(
-                                "and",
-                                parameters=[
-                                    Function("equals", [Column("metric_id"), metric_id]),
-                                    Function(
-                                        "equals", [Column(session_status), session_status_init]
-                                    ),
-                                ],
-                            ),
-                        ],
-                        alias="count",
-                    ),
-                    Function(
-                        "sumIf",
-                        parameters=[
-                            Column("value"),
-                            Function(
-                                "and",
-                                parameters=[
-                                    Function("equals", [Column("metric_id"), metric_id]),
-                                    Function(
-                                        "equals", [Column(session_status), session_status_crashed]
-                                    ),
-                                ],
-                            ),
-                        ],
-                        alias="crashed",
-                    ),
-                ],
-                key=key,
-            )
-            assert snql_query.query.where == [
-                Condition(Column("org_id"), Op.EQ, self.organization.id),
-                Condition(Column("project_id"), Op.IN, [self.project.id]),
-                Condition(
-                    Column(session_status),
-                    Op.IN,
-                    [session_status_crashed, session_status_init],
-                ),
-                Condition(Column("metric_id"), Op.IN, [metric_id]),
-            ]
-
     def test_get_entity_subscription_for_performance_transactions_dataset(self) -> None:
         aggregate = "percentile(transaction.duration,.95)"
         entity_subscription = get_entity_subscription(
@@ -343,201 +255,6 @@ class EntitySubscriptionTestCase(TestCase):
 
     # This test has been kept in order to validate whether the old queries through metrics are supported, in the future
     # this should be removed.
-    def test_get_entity_subscription_for_performance_metrics_dataset(self) -> None:
-        aggregate = "percentile(transaction.duration,.95)"
-        entity_subscription = get_entity_subscription(
-            query_type=SnubaQuery.Type.PERFORMANCE,
-            dataset=Dataset.PerformanceMetrics,
-            aggregate=aggregate,
-            time_window=3600,
-            extra_fields={"org_id": self.organization.id},
-        )
-        assert isinstance(entity_subscription, PerformanceMetricsEntitySubscription)
-        assert entity_subscription.aggregate == aggregate
-        assert entity_subscription.get_entity_extra_params() == {
-            "organization": self.organization.id,
-            "granularity": 60,
-        }
-        assert entity_subscription.dataset == Dataset.PerformanceMetrics
-        snql_query = entity_subscription.build_query_builder(
-            "",
-            [self.project.id],
-            None,
-            {
-                "organization_id": self.organization.id,
-            },
-        ).get_snql_query()
-
-        metric_id = resolve(
-            UseCaseID.TRANSACTIONS, self.organization.id, METRICS_MAP["transaction.duration"]
-        )
-
-        assert snql_query.query.select == [
-            Function(
-                function="arrayElement",
-                parameters=[
-                    Function(
-                        function="quantilesIf(0.95)",
-                        parameters=[
-                            Column(name="value"),
-                            Function(
-                                function="equals",
-                                parameters=[Column(name="metric_id"), metric_id],
-                            ),
-                        ],
-                    ),
-                    1,
-                ],
-                alias="percentile_transaction_duration__95",
-            )
-        ]
-        assert snql_query.query.where == [
-            Condition(Column("project_id"), Op.IN, [self.project.id]),
-            Condition(Column("org_id"), Op.EQ, self.organization.id),
-            Condition(Column("metric_id"), Op.IN, [metric_id]),
-        ]
-
-    def test_get_entity_subscription_for_performance_metrics_dataset_with_metrics_layer(
-        self,
-    ) -> None:
-        with Feature("organizations:custom-metrics"):
-            aggregate = "percentile(transaction.duration,.95)"
-            entity_subscription = get_entity_subscription(
-                query_type=SnubaQuery.Type.PERFORMANCE,
-                dataset=Dataset.PerformanceMetrics,
-                aggregate=aggregate,
-                time_window=3600,
-                extra_fields={"org_id": self.organization.id},
-            )
-            assert isinstance(entity_subscription, PerformanceMetricsEntitySubscription)
-            assert entity_subscription.aggregate == aggregate
-            assert entity_subscription.get_entity_extra_params() == {
-                "organization": self.organization.id,
-                "granularity": 60,
-            }
-            assert entity_subscription.dataset == Dataset.PerformanceMetrics
-            snql_query = entity_subscription.build_query_builder(
-                "",
-                [self.project.id],
-                None,
-                {
-                    "organization_id": self.organization.id,
-                },
-            ).get_snql_query()
-
-            metric_id = resolve(
-                UseCaseID.TRANSACTIONS, self.organization.id, METRICS_MAP["transaction.duration"]
-            )
-
-            assert snql_query.query.select == [
-                Function(
-                    "arrayElement",
-                    parameters=[
-                        Function(
-                            "quantilesIf(0.95)",
-                            parameters=[
-                                Column("value"),
-                                Function(
-                                    "equals",
-                                    parameters=[Column("metric_id"), metric_id],
-                                ),
-                            ],
-                        ),
-                        1,
-                    ],
-                    alias="percentile_transaction_duration__95",
-                )
-            ]
-            assert snql_query.query.where == [
-                Condition(Column("org_id"), Op.EQ, self.organization.id),
-                Condition(Column("project_id"), Op.IN, [self.project.id]),
-                Condition(Column("metric_id"), Op.IN, [metric_id]),
-            ]
-
-    def test_get_entity_subscription_for_performance_metrics_dataset_with_custom_metric_and_metrics_layer(
-        self,
-    ) -> None:
-        mri = "d:custom/sentry.process_profile.track_outcome@second"
-        indexer.record(use_case_id=UseCaseID.CUSTOM, org_id=self.organization.id, string=mri)
-
-        with Feature("organizations:custom-metrics"):
-            aggregate = f"max({mri})"
-            entity_subscription = get_entity_subscription(
-                query_type=SnubaQuery.Type.PERFORMANCE,
-                dataset=Dataset.PerformanceMetrics,
-                aggregate=aggregate,
-                time_window=3600,
-                extra_fields={"org_id": self.organization.id},
-            )
-            assert isinstance(entity_subscription, PerformanceMetricsEntitySubscription)
-            assert entity_subscription.aggregate == aggregate
-            assert entity_subscription.get_entity_extra_params() == {
-                "organization": self.organization.id,
-                "granularity": 60,
-            }
-            assert entity_subscription.dataset == Dataset.PerformanceMetrics
-            snql_query = entity_subscription.build_query_builder(
-                "",
-                [self.project.id],
-                None,
-                {
-                    "organization_id": self.organization.id,
-                },
-            ).get_snql_query()
-
-            metric_id = resolve(UseCaseID.CUSTOM, self.organization.id, mri)
-
-            assert snql_query.query.select == [
-                Function(
-                    "maxIf",
-                    parameters=[
-                        Column(
-                            "value",
-                        ),
-                        Function(
-                            "equals",
-                            parameters=[
-                                Column("metric_id"),
-                                10000,
-                            ],
-                            alias=None,
-                        ),
-                    ],
-                    alias="max_d_custom_sentry_process_profile_track_outcome_second",
-                )
-            ]
-            assert snql_query.query.where == [
-                Condition(Column("org_id"), Op.EQ, self.organization.id),
-                Condition(Column("project_id"), Op.IN, [self.project.id]),
-                Condition(Column("metric_id"), Op.IN, [metric_id]),
-            ]
-
-    def test_get_entity_subscription_with_multiple_entities_with_metrics_layer(
-        self,
-    ) -> None:
-        with Feature("organizations:custom-metrics"):
-            aggregate = "percentile(transaction.duration,.95)"
-            entity_subscription = get_entity_subscription(
-                query_type=SnubaQuery.Type.PERFORMANCE,
-                dataset=Dataset.PerformanceMetrics,
-                aggregate=aggregate,
-                time_window=3600,
-                extra_fields={"org_id": self.organization.id},
-            )
-            with patch(
-                "sentry.snuba.entity_subscription.PerformanceMetricsEntitySubscription.get_snql_aggregations",
-                # We have two aggregates on the metrics dataset but one with generic_metrics_sets and the other with
-                # generic_metrics_distributions.
-                return_value=[aggregate, "count_unique(user)"],
-            ):
-                with pytest.raises(IncompatibleMetricsQuery):
-                    entity_subscription.build_query_builder(
-                        "",
-                        [self.project.id],
-                        None,
-                        {"organization_id": self.organization.id},
-                    ).get_snql_query()
-
     def test_get_entity_subscription_for_events_dataset(self) -> None:
         aggregate = "count_unique(user)"
         entity_subscription = get_entity_subscription(
@@ -620,42 +337,48 @@ class EntitySubscriptionTestCase(TestCase):
             Condition(Column("project_id", entity=g_entity), Op.IN, [self.project.id]),
         ]
 
-    def test_get_entity_subscription_for_insights_queries(self) -> None:
-        indexer.record(use_case_id=UseCaseID.SPANS, org_id=self.organization.id, string="cache.hit")
-        with Feature("organizations:custom-metrics"):
-            cases = [
-                ("count()", "", True),
-                ("avg(transaction.duration)", "", True),
-                ("count()", "span.module:http", False),
-                ("count()", "span.category:http", False),
-                ("count()", "span.op:http.client", False),
-                ("count()", "span.description:abc", False),
-                ("performance_score(measurements.score.lcp)", "", False),
-                ("cache_miss_rate()", "", False),
-                ("http_response_rate(3)", "", False),
-                ("avg(span.self_time)", "", False),
-                ("spm()", "", False),
-            ]
-            for aggregate, query, use_metrics_layer in cases:
-                entity_subscription = get_entity_subscription(
-                    query_type=SnubaQuery.Type.PERFORMANCE,
-                    dataset=Dataset.PerformanceMetrics,
-                    aggregate=aggregate,
-                    time_window=3600,
-                    extra_fields={"org_id": self.organization.id},
-                )
-                builder = entity_subscription.build_query_builder(
-                    query,
-                    [self.project.id],
-                    None,
-                    {
-                        "organization_id": self.organization.id,
-                        "start": datetime(2024, 1, 1),
-                        "end": datetime(2024, 1, 2),
-                    },
-                )
-                assert isinstance(builder, AlertMetricsQueryBuilder)
-                assert builder.use_metrics_layer is use_metrics_layer
+    def test_events_subscription_count_upsampling_toggle(self) -> None:
+        project = self.create_project(organization=self.organization)
+        sub = get_entity_subscription(
+            query_type=SnubaQuery.Type.ERROR,
+            dataset=Dataset.Events,
+            aggregate="count()",
+            time_window=60,
+        )
+
+        # Not allowlisted → expect plain count and no sample_weight
+        with self.options({"issues.client_error_sampling.project_allowlist": []}):
+            qb = sub.build_query_builder(query="", project_ids=[project.id], environment=None)
+            req = qb.get_snql_query()
+            assert len(req.query.select) == 1
+            func = req.query.select[0]
+            assert getattr(func, "alias", None) == "count"
+
+        # Allowlisted → expect full upsampled function structure
+        with self.options({"issues.client_error_sampling.project_allowlist": [project.id]}):
+            qb = sub.build_query_builder(query="", project_ids=[project.id], environment=None)
+            req = qb.get_snql_query()
+            assert len(req.query.select) == 1
+            func = req.query.select[0]
+            assert getattr(func, "alias", None) == "upsampled_count"
+            # Expect: toInt64(sum(ifNull(sample_weight, 1))) structure
+            assert isinstance(func, Function)
+            assert func.function == "toInt64"
+            assert len(func.parameters) == 1
+
+            outer_sum = func.parameters[0]
+            assert isinstance(outer_sum, Function)
+            assert outer_sum.function == "sum"
+            assert len(outer_sum.parameters) == 1
+
+            inner_ifnull = outer_sum.parameters[0]
+            assert isinstance(inner_ifnull, Function)
+            assert inner_ifnull.function == "ifNull"
+            assert len(inner_ifnull.parameters) == 2
+
+            weight_col = inner_ifnull.parameters[0]
+            assert isinstance(weight_col, Column)
+            assert weight_col.name == "sample_weight"
 
     def test_get_entity_subscription_for_eap_rpc_query(self) -> None:
         aggregate = "count(span.duration)"
@@ -678,211 +401,68 @@ class EntitySubscriptionTestCase(TestCase):
 
         assert rpc_timeseries_request.granularity_secs == 3600
         assert rpc_timeseries_request.filter.comparison_filter.value.val_str == "http.client"
-        assert rpc_timeseries_request.aggregations[0].label == "count(span.duration)"
+        assert rpc_timeseries_request.expressions[0].aggregation.label == "count(span.duration)"
+        assert (
+            rpc_timeseries_request.expressions[0].aggregation.extrapolation_mode
+            == ProtoExtrapolationMode.EXTRAPOLATION_MODE_SAMPLE_WEIGHTED
+        )
 
+    def test_get_entity_subscription_for_eap_with_extrapolation_mode(self) -> None:
+        aggregate = "count(span.duration)"
+        query = "span.op:http.client"
 
-class GetEntitySubscriptionFromSnubaQueryTest(TestCase):
-    def test(self):
-        cases = [
-            (EventsEntitySubscription, SnubaQuery.Type.ERROR, Dataset.Events, "count()"),
-            (
-                PerformanceTransactionsEntitySubscription,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.Transactions,
-                "count()",
-            ),
-            (
-                PerformanceMetricsEntitySubscription,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.Metrics,
-                "count()",
-            ),
-            (
-                PerformanceMetricsEntitySubscription,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "count()",
-            ),
-            (
-                PerformanceMetricsEntitySubscription,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.Metrics,
-                "count_unique(user)",
-            ),
-            (
-                PerformanceMetricsEntitySubscription,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "count_unique(user)",
-            ),
-            (
-                PerformanceMetricsEntitySubscription,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "max(d:custom/sentry.process_profile.track_outcome@second)",
-            ),
-            (
-                MetricsCountersEntitySubscription,
-                SnubaQuery.Type.CRASH_RATE,
-                Dataset.Metrics,
-                "percentage(sessions_crashed, sessions) AS _crash_rate_alert_aggregate",
-            ),
-            (
-                MetricsSetsEntitySubscription,
-                SnubaQuery.Type.CRASH_RATE,
-                Dataset.Metrics,
-                "percentage(users_crashed, users) AS _crash_rate_alert_aggregate",
-            ),
-        ]
+        # Test with SERVER_WEIGHTED extrapolation mode
+        entity_subscription = get_entity_subscription(
+            query_type=SnubaQuery.Type.PERFORMANCE,
+            dataset=Dataset.EventsAnalyticsPlatform,
+            aggregate=aggregate,
+            time_window=3600,
+            extra_fields={
+                "org_id": self.organization.id,
+                "extrapolation_mode": ExtrapolationMode.SERVER_WEIGHTED,
+            },
+        )
+        assert isinstance(entity_subscription, PerformanceSpansEAPRpcEntitySubscription)
+        assert entity_subscription.extrapolation_mode == ExtrapolationMode.SERVER_WEIGHTED
 
-        for expected_entity_subscription, query_type, dataset, aggregate in cases:
-            snuba_query = SnubaQuery.objects.create(
-                time_window=60,
-                type=query_type.value,
-                dataset=dataset.value,
-                aggregate=aggregate,
-                resolution=5,
-            )
-            assert isinstance(
-                get_entity_subscription_from_snuba_query(snuba_query, self.organization.id),
-                expected_entity_subscription,
-            )
+        rpc_timeseries_request = entity_subscription.build_rpc_request(
+            query, [self.project.id], None
+        )
 
+        # Verify the extrapolation mode is passed to the RPC request
+        assert (
+            rpc_timeseries_request.expressions[0].aggregation.extrapolation_mode
+            == ProtoExtrapolationMode.EXTRAPOLATION_MODE_SERVER_ONLY
+        )
 
-class GetEntityKeyFromSnubaQueryTest(TestCase):
-    def test(self):
-        cases = [
-            (EntityKey.Events, SnubaQuery.Type.ERROR, Dataset.Events, "count()", "", True, True),
-            (
-                EntityKey.Transactions,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.Transactions,
-                "count()",
-                "",
-                True,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsDistributions,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.Metrics,
-                "count()",
-                "",
-                True,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsSets,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.Metrics,
-                "count_unique(user)",
-                "",
-                True,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsDistributions,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "count()",
-                "",
-                True,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsSets,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "count_unique(user)",
-                "",
-                True,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsCounters,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "sum(c:custom/sentry.process_profile.track_outcome@second)",
-                "",
-                # Custom metrics are not supported when the metrics layer integration with mqb is disabled.
-                False,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsDistributions,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "max(d:custom/sentry.process_profile.track_outcome@second)",
-                "",
-                # Custom metrics are not supported when the metrics layer integration with mqb is disabled.
-                False,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsSets,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "count_unique(s:custom/sentry.process_profile.track_outcome@second)",
-                "",
-                # Custom metrics are not supported when the metrics layer integration with mqb is disabled.
-                False,
-                True,
-            ),
-            (
-                EntityKey.GenericMetricsGauges,
-                SnubaQuery.Type.PERFORMANCE,
-                Dataset.PerformanceMetrics,
-                "last(g:custom/sentry.process_profile.track_outcome@second)",
-                "",
-                # Custom metrics are not supported when the metrics layer integration with mqb is disabled.
-                False,
-                True,
-            ),
-            (
-                EntityKey.MetricsCounters,
-                SnubaQuery.Type.CRASH_RATE,
-                Dataset.Metrics,
-                "percentage(sessions_crashed, sessions) AS _crash_rate_alert_aggregate",
-                "",
-                True,
-                True,
-            ),
-            (
-                EntityKey.MetricsSets,
-                SnubaQuery.Type.CRASH_RATE,
-                Dataset.Metrics,
-                "percentage(users_crashed, users) AS _crash_rate_alert_aggregate",
-                "",
-                True,
-                True,
-            ),
-        ]
+    def test_get_entity_subscription_for_eap_equation(self) -> None:
+        aggregate = "equation|sum(span.duration) / count(span.duration)"
+        entity_subscription = get_entity_subscription(
+            query_type=SnubaQuery.Type.PERFORMANCE,
+            dataset=Dataset.EventsAnalyticsPlatform,
+            aggregate=aggregate,
+            time_window=3600,
+            extra_fields={"org_id": self.organization.id},
+        )
+        assert isinstance(entity_subscription, PerformanceSpansEAPRpcEntitySubscription)
 
-        for (
-            expected_entity_key,
-            query_type,
-            dataset,
-            aggregate,
-            query,
-            supported_with_no_metrics_layer,
-            supported_with_metrics_layer,
-        ) in cases:
-            snuba_query = SnubaQuery.objects.create(
-                time_window=60,
-                type=query_type.value,
-                dataset=dataset.value,
-                aggregate=aggregate,
-                query=query,
-                resolution=5,
-            )
+        rpc_timeseries_request = entity_subscription.build_rpc_request(
+            "span.op:http.client", [self.project.id], None
+        )
 
-            if supported_with_no_metrics_layer:
-                assert expected_entity_key == get_entity_key_from_snuba_query(
-                    snuba_query, self.organization.id, self.project.id
-                )
-
-            if supported_with_metrics_layer:
-                with Feature("organizations:custom-metrics"):
-                    assert expected_entity_key == get_entity_key_from_snuba_query(
-                        snuba_query, self.organization.id, self.project.id
-                    )
+        # Snuba subscriptions require exactly one expression with an extrapolation mode on
+        # every aggregation, so the equation must arrive as a single formula.
+        assert len(rpc_timeseries_request.expressions) == 1
+        expression = rpc_timeseries_request.expressions[0]
+        assert expression.label == aggregate
+        assert expression.formula.op == Expression.BinaryFormula.OP_DIVIDE
+        assert expression.formula.left.aggregation.label == "sum(span.duration)"
+        assert expression.formula.right.aggregation.label == "count(span.duration)"
+        assert (
+            expression.formula.left.aggregation.extrapolation_mode
+            == ProtoExtrapolationMode.EXTRAPOLATION_MODE_SAMPLE_WEIGHTED
+        )
+        assert (
+            expression.formula.right.aggregation.extrapolation_mode
+            == ProtoExtrapolationMode.EXTRAPOLATION_MODE_SAMPLE_WEIGHTED
+        )

@@ -24,9 +24,7 @@ export enum ImageFeature {
   HAS_SYMBOLS = 'has_symbols',
 }
 
-type CandidateProcessingInfoOkStatus = {
-  status: CandidateProcessingStatus.OK;
-};
+type CandidateProcessingInfoOkStatus = {status: CandidateProcessingStatus.OK};
 
 type CandidateProcessingInfoOtherStatus = {
   status: CandidateProcessingStatus.MALFORMED | CandidateProcessingStatus.ERROR;
@@ -148,6 +146,7 @@ export enum ImageStatus {
   UNUSED = 'unused',
   MISSING = 'missing',
   MALFORMED = 'malformed',
+  UNSUPPORTED = 'unsupported',
   FETCHING_FAILED = 'fetching_failed',
   TIMEOUT = 'timeout',
   OTHER = 'other',

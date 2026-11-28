@@ -1,10 +1,10 @@
 import {useCallback, useMemo, useRef} from 'react';
 
-import type {SelectKey, SelectOption} from 'sentry/components/compactSelect';
+import type {SelectKey, SelectOption} from '@sentry/scraps/compactSelect';
 
 type Option = SelectOption<SelectKey>;
 
-type OptionCache<T extends Option> = Map<SelectKey, T>;
+const DEFAULT_CACHE_KEY = 'cacheKey';
 
 /**
  * Cache designed for the `option` prop of a `CompactSelect`. Accepts
@@ -22,22 +22,28 @@ type OptionCache<T extends Option> = Map<SelectKey, T>;
  */
 export function useCompactSelectOptionsCache<T extends Option>(
   options: T[]
-): {
-  clear: () => void;
-  options: T[];
-} {
-  const cache = useRef<OptionCache<T>>(new Map());
+): {clear: () => void; options: T[]} {
+  const cacheMap = useRef({[DEFAULT_CACHE_KEY]: new Map()});
+  // oxlint-disable-next-line react/refs
+  if (!cacheMap.current[DEFAULT_CACHE_KEY]) {
+    // oxlint-disable-next-line react/refs
+    cacheMap.current[DEFAULT_CACHE_KEY] = new Map();
+  }
 
   const clearCache = useCallback(() => {
-    cache.current.clear();
+    cacheMap.current[DEFAULT_CACHE_KEY]?.clear();
   }, []);
 
   const outgoingOptions = useMemo(() => {
+    // oxlint-disable-next-line react/refs
     options.forEach(option => {
-      cache.current.set(option.value, option);
+      cacheMap.current[DEFAULT_CACHE_KEY]?.set(option.value, option);
     });
 
-    return Array.from(cache.current.values()).sort(alphabeticalCompare);
+    // oxlint-disable-next-line react/refs
+    return Array.from(cacheMap.current[DEFAULT_CACHE_KEY]?.values() ?? []).sort(
+      alphabeticalCompare
+    );
   }, [options]);
 
   return {options: outgoingOptions, clear: clearCache};

@@ -1,12 +1,14 @@
 import type {Location} from 'history';
 
-import {getContextKeys} from 'sentry/components/events/contexts/utils';
-import {generateTraceTarget} from 'sentry/components/quickTrace/utils';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {getContextKeys} from 'sentry/components/events/contexts/dataUtils';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import type {KeyValueListData} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
+import {getTraceTargetFromEvent} from 'sentry/views/performance/traceDetails/traceTarget';
 import {transactionSummaryRouteWithQuery} from 'sentry/views/performance/transactionSummary/utils';
 
 enum TraceContextKeys {
@@ -45,9 +47,9 @@ export function getTraceContextData({
   meta,
 }: {
   data: TraceContext;
-  event: Event;
   location: Location;
   organization: Organization;
+  event?: Event;
   meta?: Record<keyof TraceContext, any>;
 }): KeyValueListData {
   return getContextKeys({data})
@@ -56,22 +58,33 @@ export function getTraceContextData({
         case TraceContextKeys.TRACE_ID: {
           const traceId = data.trace_id || '';
           if (!traceId) {
-            return undefined;
+            return;
           }
-          const link = generateTraceTarget(event, organization, location);
+
+          // We want to default to true for backwards compatibility, but we want to show
+          // a tooltip if the trace was not sampled.
+          const traceWasSampled = data?.sampled ?? true;
+
+          if (traceWasSampled) {
+            const link = event
+              ? getTraceTargetFromEvent(event, organization, location)
+              : undefined;
+
+            return {key: ctxKey, subject: t('Trace ID'), value: traceId, action: {link}};
+          }
+
           return {
             key: ctxKey,
             subject: t('Trace ID'),
-            value: traceId,
-            action: {link},
+            value: (
+              <Tooltip showUnderline title={t('Trace was not sampled.')}>
+                {traceId}
+              </Tooltip>
+            ),
           };
         }
         case TraceContextKeys.SPAN_ID: {
-          return {
-            key: ctxKey,
-            subject: t('Span ID'),
-            value: data.span_id || '',
-          };
+          return {key: ctxKey, subject: t('Span ID'), value: data.span_id || ''};
         }
         case TraceContextKeys.PARENT_SPAN_ID: {
           return {
@@ -81,18 +94,10 @@ export function getTraceContextData({
           };
         }
         case TraceContextKeys.OP_NAME: {
-          return {
-            key: ctxKey,
-            subject: t('Operation Name'),
-            value: data.op || '',
-          };
+          return {key: ctxKey, subject: t('Operation Name'), value: data.op || ''};
         }
         case TraceContextKeys.STATUS: {
-          return {
-            key: ctxKey,
-            subject: t('Status'),
-            value: data.status || '',
-          };
+          return {key: ctxKey, subject: t('Status'), value: data.status || ''};
         }
         case TraceContextKeys.EXCLUSIVE_TIME: {
           return {
@@ -116,18 +121,10 @@ export function getTraceContextData({
           };
         }
         case TraceContextKeys.ORIGIN: {
-          return {
-            key: ctxKey,
-            subject: t('Origin'),
-            value: data.origin,
-          };
+          return {key: ctxKey, subject: t('Origin'), value: data.origin};
         }
         case TraceContextKeys.DATA: {
-          return {
-            key: ctxKey,
-            subject: t('Data'),
-            value: data.data,
-          };
+          return {key: ctxKey, subject: t('Data'), value: data.data};
         }
         case 'transaction_name': {
           const eventTag = event?.tags.find(tag => {
@@ -135,22 +132,14 @@ export function getTraceContextData({
           });
 
           if (!eventTag || typeof eventTag.value !== 'string') {
-            return undefined;
+            return;
           }
           const transactionName = eventTag.value;
-
-          if (!organization.features.includes('performance-view')) {
-            return {
-              key: ctxKey,
-              subject: t('Transaction'),
-              value: transactionName,
-            };
-          }
 
           const link = transactionSummaryRouteWithQuery({
             organization,
             transaction: transactionName,
-            projectID: event.projectID,
+            projectID: event?.projectID,
             query: {},
           });
 

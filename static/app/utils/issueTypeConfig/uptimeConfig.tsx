@@ -1,8 +1,9 @@
 import {t} from 'sentry/locale';
-import type {IssueCategoryConfigMapping} from 'sentry/utils/issueTypeConfig/types';
 import {Tab} from 'sentry/views/issueDetails/types';
 
-const uptimeConfig: IssueCategoryConfigMapping = {
+import type {IssueCategoryConfigMapping} from './types';
+
+export const uptimeConfig: IssueCategoryConfigMapping = {
   _categoryDefaults: {
     actions: {
       archiveUntilOccurrence: {enabled: true},
@@ -16,24 +17,23 @@ const uptimeConfig: IssueCategoryConfigMapping = {
     },
     header: {
       filterBar: {enabled: true, fixedEnvironment: true},
-      graph: {enabled: true, type: 'checkin-timeline'},
+      graph: {enabled: true, type: 'uptime-checks'},
+      eventNavigation: {enabled: true},
       tagDistribution: {enabled: false},
-      occurrenceSummary: {enabled: true, duration: true},
+      occurrenceSummary: {enabled: true, downtime: true},
     },
     detector: {
       enabled: true,
       title: t('Uptime Monitor'),
-      ctaText: t('View alert details'),
+      ctaText: t('View monitor details'),
     },
-    customCopy: {
-      eventUnits: t('Check-ins'),
-      resolution: t('Resolved'),
-    },
+    customCopy: {eventUnits: t('Events'), resolution: t('Resolved')},
     pages: {
-      landingPage: Tab.CHECK_INS,
-      events: {enabled: false},
+      landingPage: Tab.EVENTS,
+      events: {enabled: true},
       openPeriods: {enabled: false},
-      checkIns: {enabled: true},
+      checkIns: {enabled: false},
+      uptimeChecks: {enabled: true},
       attachments: {enabled: false},
       userFeedback: {enabled: false},
       replays: {enabled: false},
@@ -48,5 +48,3 @@ const uptimeConfig: IssueCategoryConfigMapping = {
     issueSummary: {enabled: false},
   },
 };
-
-export default uptimeConfig;

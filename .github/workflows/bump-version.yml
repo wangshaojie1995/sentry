@@ -12,7 +12,7 @@ on:
       pr_options:
         type: string
         default: ''
-        description: additional options for gh pr create, such as for asking for specific reviewers
+        description: space-delimited additional options for gh pr create, such as asking for specific reviewers
 
   # for use in other (cron/scheduled) workflows to bump specific
   # company-internal dependencies on a more aggressive schedule
@@ -27,48 +27,38 @@ on:
       pr_options:
         type: string
         default: ''
+    secrets:
+      SENTRY_RELEASE_BOT_PRIVATE_KEY:
+        required: true
 
-# disable all permissions -- we use the PAT's permissions instead
+# Disable the default token permissions; the GitHub App token below supplies access.
 permissions: {}
 
 jobs:
   bump-version:
     runs-on: ubuntu-latest
     steps:
+      - name: getsentry token
+        id: getsentry
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SENTRY_RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.SENTRY_RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         with:
-          token: ${{ secrets.BUMP_SENTRY_TOKEN }}
-      - run: |
-          set -euxo pipefail
-
-          if [ "$VERSION" = latest ]; then
-            VERSION="$(curl -sL https://pypi.org/pypi/$PACKAGE/json | jq -r .info.version)"
-          fi
-
-          git checkout -b "bot/bump-version/$PACKAGE/$VERSION"
-
-          re="$(sed 's/[_-]/[_-]/g' <<< "$PACKAGE")"
-          sed -i "s/^$re==.*/$PACKAGE==$VERSION/g" -- requirements*.txt
-          sed -i "s/^$re>=.*/$PACKAGE>=$VERSION/g" -- requirements*.txt
-
-          if git diff --exit-code; then
-            exit 0
-          fi
-
-          git \
-              -c user.name=getsentry-bot \
-              -c user.email='10587625+getsentry-bot@users.noreply.github.com' \
-              commit \
-              --all \
-              --message "ref: bump $PACKAGE to $VERSION" \
-              --message "Co-Authored-By: $SENDER <$SENDER_ID+$SENDER@users.noreply.github.com>"
-
-          git push origin HEAD --quiet
-
-          gh pr create --fill ${{ inputs.pr_options }}
+          token: ${{ steps.getsentry.outputs.token }}
+          persist-credentials: true
+      - uses: astral-sh/setup-uv@884ad927a57e558e7a70b92f2bccf9198a4be546 # v6
+        with:
+          version: '0.13.7'
+      - run: .github/workflows/scripts/bump-version.py
         env:
-          GH_TOKEN: ${{ secrets.BUMP_SENTRY_TOKEN }}
+          GH_TOKEN: ${{ steps.getsentry.outputs.token }}
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
+          PR_OPTIONS: ${{ inputs.pr_options }}
           SENDER: ${{ github.event.sender.login }}
           SENDER_ID: ${{ github.event.sender.id }}

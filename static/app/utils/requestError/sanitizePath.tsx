@@ -14,9 +14,11 @@ const TYPE_TO_PLACEHOLDER = {
   projects: '{projectSlug}',
   releases: '{releaseId}',
   replays: '{replayId}',
+  shortids: '{shortId}',
   subscriptions: '{orgSlug}',
   tags: '{tagName}',
   teams: '{teamSlug}',
+  users: '{userId}',
 };
 
 function getSlugPlaceholder(rawSlugType: string, slugValue: string): string {
@@ -39,10 +41,10 @@ export function sanitizePath(path: string) {
       .split('?')[0]!
       .replace(
         /(?<start>.*?\/)(?<type>organizations|issues|groups|customers|subscriptions|projects|teams|users)\/(?<second>[^/]+)\/(?<third>[^/]+\/)?(?<fourth>[^/]+\/)?(?<fifth>[^/]+\/)?(?<sixth>[^/]+\/)?(?<seventh>[^/]+\/)?(?<end>.*)/,
-        function (...args) {
+        (...args) => {
           const matches = args[args.length - 1];
 
-          let {type} = matches;
+          const {type} = matches;
           const {
             start,
             second,
@@ -53,14 +55,6 @@ export function sanitizePath(path: string) {
             seventh = '',
             end,
           } = matches;
-
-          // The `rule-conditions` endpoint really ought to be an org endpoint,
-          // and it's formatted like one, so for now, let's treat it like one.
-          // We can fix it before we return our final value. See
-          // `ProjectAgnosticRuleConditionsEndpoint` in `sentry/api/urls.py`.
-          if (third === 'rule-conditions/') {
-            type = 'organizations';
-          }
 
           const isOrgLike = [
             'organizations',
@@ -82,6 +76,7 @@ export function sanitizePath(path: string) {
 
           let primarySlugPlaceholder = getSlugPlaceholder(type, primarySlug);
           let secondarySlugPlaceholder = getSlugPlaceholder(contentType, secondarySlug);
+          let contentSubtypePlaceholder = contentSubtype;
           const tertiarySlugPlaceholder = getSlugPlaceholder(
             contentSubtype,
             tertiarySlug
@@ -105,17 +100,33 @@ export function sanitizePath(path: string) {
                 // OrganizationPluginsConfigsEndpoint
                 secondarySlugPlaceholder = secondarySlug;
               }
+            } else if (contentType === 'seer/') {
+              if (secondarySlug === 'explorer-chat/' && contentSubtype) {
+                // OrganizationSeerAgentChatEndpoint
+                contentSubtypePlaceholder = '{runId}/';
+              }
             }
           }
 
-          // Now that we've handled all our special cases based on type, we can
-          // restore the correct value for `rule-conditions`
-          if (contentType === 'rule-conditions/') {
-            type = 'projects';
+          if (isProjectLike) {
+            if (contentType === 'trace-items/' && secondarySlug) {
+              // ProjectTraceItemDetailsEndpoint (org-level trace-items/ only has
+              // static subpaths, so this is limited to projects)
+              secondarySlugPlaceholder = '{itemId}/';
+            } else if (
+              contentType === 'profiling/' &&
+              secondarySlug === 'profiles/' &&
+              contentSubtype
+            ) {
+              // ProjectProfilingProfileEndpoint
+              contentSubtypePlaceholder = '{profileId}/';
+            }
           }
 
-          return `${start}${type}/${primarySlugPlaceholder}${contentType}${secondarySlugPlaceholder}${contentSubtype}${tertiarySlugPlaceholder}${end}`;
+          return `${start}${type}/${primarySlugPlaceholder}${contentType}${secondarySlugPlaceholder}${contentSubtypePlaceholder}${tertiarySlugPlaceholder}${end}`;
         }
       )
+      // SetupWizard
+      .replace(/\/wizard\/[^/]+(\/|$)/, '/wizard/{wizardHash}$1')
   );
 }

@@ -1,31 +1,35 @@
 import {useState} from 'react';
-import styled from '@emotion/styled';
+import {IconDelete} from '@sentry/icons/delete';
+import {useMutation} from '@tanstack/react-query';
 
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  clearIndicators,
-} from 'sentry/actionCreators/indicator';
-import {Button} from 'sentry/components/button';
-import Link from 'sentry/components/links/link';
-import PanelItem from 'sentry/components/panels/panelItem';
-import {IconDelete} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {Stack} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {ConfirmDelete} from 'sentry/components/confirmDelete';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {TimeSince} from 'sentry/components/timeSince';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {ApiApplication} from 'sentry/types/user';
-import getDynamicText from 'sentry/utils/getDynamicText';
-import useApi from 'sentry/utils/useApi';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
 
 const ROUTE_PREFIX = '/settings/account/api/';
 
-type Props = {
-  app: ApiApplication;
-  onRemove: (app: ApiApplication) => void;
-};
+type Props = {app: ApiApplication; onRemove: (app: ApiApplication) => void};
 
-function Row({app, onRemove}: Props) {
-  const api = useApi();
+export function Row({app, onRemove}: Props) {
   const [isLoading, setLoading] = useState(false);
+
+  const {mutateAsync: deleteApplication} = useMutation({
+    mutationFn: () =>
+      fetchMutation({
+        url: getApiUrl('/api-applications/$appId/', {path: {appId: app.id}}),
+        method: 'DELETE',
+      }),
+  });
 
   async function handleRemove() {
     if (isLoading) {
@@ -33,61 +37,52 @@ function Row({app, onRemove}: Props) {
     }
 
     setLoading(true);
-    addLoadingMessage();
+    toast.loading(t('Saving changes...'));
 
     try {
-      await api.requestPromise(`/api-applications/${app.id}/`, {
-        method: 'DELETE',
-      });
+      await deleteApplication();
 
-      clearIndicators();
+      toast.dismiss();
       onRemove(app);
     } catch (_err) {
-      addErrorMessage(t('Unable to remove application. Please try again.'));
+      toast.error(t('Unable to remove application. Please try again.'));
     }
   }
 
   return (
-    <StyledPanelItem>
-      <ApplicationNameWrapper>
-        <ApplicationName to={`${ROUTE_PREFIX}applications/${app.id}/`}>
-          {getDynamicText({value: app.name, fixed: 'CI_APPLICATION_NAME'})}
-        </ApplicationName>
-        <ClientId>
-          {getDynamicText({value: app.clientID, fixed: 'CI_CLIENT_ID'})}
-        </ClientId>
-      </ApplicationNameWrapper>
+    <SimpleTable.Row>
+      <SimpleTable.RowCell>
+        <Stack flex="1" minWidth="0">
+          <Link to={`${ROUTE_PREFIX}applications/${app.id}/`}>{app.name}</Link>
+          <Text as="span" variant="muted" size="sm" monospace ellipsis>
+            {app.clientID}
+          </Text>
+        </Stack>
+      </SimpleTable.RowCell>
 
-      <Button
-        aria-label={t('Remove')}
-        onClick={handleRemove}
-        disabled={isLoading}
-        size="sm"
-        icon={<IconDelete size="sm" />}
-      />
-    </StyledPanelItem>
+      <SimpleTable.RowCell>
+        {app.dateCreated ? (
+          <TimeSince date={app.dateCreated} suffix="" />
+        ) : (
+          <Text as="span" variant="muted">
+            -
+          </Text>
+        )}
+      </SimpleTable.RowCell>
+
+      <SimpleTable.RowCell justify="end" padding="lg xl lg 0">
+        <ConfirmDelete
+          message={t(
+            'Removing this API Application will break existing usages of the application!'
+          )}
+          confirmInput={app.name}
+          onConfirm={handleRemove}
+        >
+          <Button disabled={isLoading} size="sm" icon={<IconDelete />}>
+            {t('Remove')}
+          </Button>
+        </ConfirmDelete>
+      </SimpleTable.RowCell>
+    </SimpleTable.Row>
   );
 }
-
-const StyledPanelItem = styled(PanelItem)`
-  padding: ${space(2)};
-  align-items: center;
-`;
-
-const ApplicationNameWrapper = styled('div')`
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  margin-right: ${space(1)};
-`;
-
-const ApplicationName = styled(Link)`
-  margin-bottom: ${space(1)};
-`;
-
-const ClientId = styled('div')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
-`;
-
-export default Row;

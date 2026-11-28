@@ -1,38 +1,45 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
-from typing import Any, TypedDict
+from datetime import date, datetime
+from typing import Any, cast
 
 import orjson
 from django.core.exceptions import ObjectDoesNotExist
 from sentry_relay.processing import parse_release
+from slack_sdk.models.blocks import SectionBlock
 
 from sentry import tagstore
 from sentry.constants import LOG_LEVELS
-from sentry.eventstore.models import Event, GroupEvent
 from sentry.identity.services.identity import RpcIdentity, identity_service
 from sentry.integrations.messaging.message_builder import (
     build_attachment_replay_link,
     build_attachment_text,
     build_attachment_title,
-    build_footer,
     format_actor_option_slack,
     format_actor_options_slack,
     get_title_link,
 )
 from sentry.integrations.slack.message_builder.base.block import BlockSlackMessageBuilder
 from sentry.integrations.slack.message_builder.image_block_builder import ImageBlockBuilder
+from sentry.integrations.slack.message_builder.routing import encode_action_id
 from sentry.integrations.slack.message_builder.types import (
     ACTION_EMOJI,
     ACTIONED_CATEGORY_TO_EMOJI,
     CATEGORY_TO_EMOJI,
     LEVEL_TO_EMOJI,
     SLACK_URL_FORMAT,
+    SlackAction,
     SlackBlock,
 )
-from sentry.integrations.slack.utils.escape import escape_slack_markdown_text, escape_slack_text
+from sentry.integrations.slack.message_builder.util import build_slack_footer
+from sentry.integrations.slack.utils.escape import (
+    escape_slack_markdown_text,
+    escape_slack_text,
+)
+from sentry.integrations.slack.utils.nudge import record_nudge_metric
 from sentry.integrations.time_utils import get_approx_start_time, time_since
 from sentry.integrations.types import ExternalProviders
 from sentry.issues.endpoints.group_details import get_group_global_count
@@ -41,38 +48,34 @@ from sentry.models.commit import Commit
 from sentry.models.group import Group, GroupStatus
 from sentry.models.project import Project
 from sentry.models.projectownership import ProjectOwnership
-from sentry.models.pullrequest import PullRequest
 from sentry.models.release import Release
-from sentry.models.repository import Repository
-from sentry.models.rule import Rule
 from sentry.models.team import Team
 from sentry.notifications.notifications.base import ProjectNotification
+from sentry.notifications.platform.slack.renderers.seer import SeerSlackRenderer
+from sentry.notifications.platform.tracking import NotificationLinkDecorator
+from sentry.notifications.types import NotificationOrigin
 from sentry.notifications.utils.actions import BlockKitMessageAction, MessageAction
 from sentry.notifications.utils.participants import (
     dedupe_suggested_assignees,
     get_suspect_commit_users,
 )
+from sentry.seer.entrypoints.operator import SeerAutofixOperator
+from sentry.seer.entrypoints.types import SeerEntrypointKey
+from sentry.services.eventstore.models import Event, GroupEvent
 from sentry.snuba.referrer import Referrer
 from sentry.types.actor import Actor
 from sentry.types.group import SUBSTATUS_TO_STR
 from sentry.users.services.user.model import RpcUser
 
 STATUSES = {"resolved": "resolved", "ignored": "ignored", "unresolved": "re-opened"}
-SUPPORTED_COMMIT_PROVIDERS = (
-    "github",
-    "integrations:github",
-    "integrations:github_enterprise",
-    "integrations:vsts",
-    "integrations:gitlab",
-    "bitbucket",
-    "integrations:bitbucket",
-)
-
 MAX_BLOCK_TEXT_LENGTH = 256
 USER_FEEDBACK_MAX_BLOCK_TEXT_LENGTH = 1500
+MAX_SUGGESTED_ASSIGNEES = 3
+# Escaped titles contain entities like "&amp;", so a cut can leave half of one at the end.
+PARTIAL_SLACK_ENTITY_RE = re.compile(r"&[a-z]*$")
 
 
-def get_group_users_count(group: Group, rules: list[Rule] | None = None) -> int:
+def get_group_users_count(group: Group, rules: list[NotificationOrigin] | None = None) -> int:
     environment_ids: list[int] | None = None
     if rules:
         environment_ids = [rule.environment_id for rule in rules if rule.environment_id is not None]
@@ -87,18 +90,21 @@ def get_group_users_count(group: Group, rules: list[Rule] | None = None) -> int:
 
 # NOTE: if this starts getting large and functions get complicated,
 # pull things out into their own functions
-SUPPORTED_CONTEXT_DATA: dict[NotificationContextField, Callable] = {
+ContextDataFunc = Callable[[Group, list[NotificationOrigin] | None], str | int | date]
+
+
+SUPPORTED_CONTEXT_DATA: dict[NotificationContextField, ContextDataFunc] = {
     NotificationContextField.EVENTS: lambda group, rules: get_group_global_count(group),
     NotificationContextField.USERS_AFFECTED: get_group_users_count,
-    NotificationContextField.STATE: lambda group, rules: SUBSTATUS_TO_STR.get(group.substatus, "")
+    NotificationContextField.STATE: lambda group, rules: (
+        SUBSTATUS_TO_STR.get(group.substatus, "") if group.substatus is not None else ""
+    )
     .replace("_", " ")
     .title(),
     NotificationContextField.FIRST_SEEN: lambda group, rules: time_since(group.first_seen),
     NotificationContextField.APPROX_START_TIME: lambda group, rules: datetime.fromtimestamp(
-        get_approx_start_time(group=group)
-    ).strftime(
-        "%Y-%m-%d %H:%M:%S"
-    ),  # format moment into YYYY-mm-dd h:m:s
+        cast(int, get_approx_start_time(group=group))
+    ).strftime("%Y-%m-%d %H:%M:%S"),  # format moment into YYYY-mm-dd h:m:s
 }
 
 
@@ -167,7 +173,7 @@ def format_release_tag(value: str, event: Event | GroupEvent | None) -> str:
 def get_tags(
     event_for_tags: Event | GroupEvent | None,
     tags: set[str] | list[tuple[str]] | None = None,
-) -> Sequence[Mapping[str, str | bool]]:
+) -> Sequence[Mapping[str, str | bool | None]]:
     """Get tag keys and values for block kit"""
     fields = []
     if not tags:
@@ -186,6 +192,7 @@ def get_tags(
                 continue
             labeled_value = tagstore.backend.get_tag_value_label(key, value)
             if std_key == "release":
+                assert labeled_value is not None
                 labeled_value = format_release_tag(labeled_value, event_for_tags)
             fields.append(
                 {
@@ -196,7 +203,7 @@ def get_tags(
     return fields
 
 
-def get_context(group: Group, rules: list[Rule] | None = None) -> str:
+def get_context(group: Group, rules: list[NotificationOrigin] | None = None) -> str:
     context_text = ""
 
     context = group.issue_type.notification_config.context.copy()
@@ -212,7 +219,7 @@ def get_context(group: Group, rules: list[Rule] | None = None) -> str:
     if NotificationContextField.EVENTS in context:
         event_count = SUPPORTED_CONTEXT_DATA[NotificationContextField.EVENTS](group, rules)
 
-    if (state and state == "New") or (event_count and int(event_count) <= 1):
+    if (state and state == "New") or (event_count and int(cast(Any, event_count)) <= 1):
         if NotificationContextField.EVENTS in context:
             context.remove(NotificationContextField.EVENTS)
 
@@ -222,57 +229,25 @@ def get_context(group: Group, rules: list[Rule] | None = None) -> str:
 
     for c in context:
         if c in SUPPORTED_CONTEXT_DATA:
-            v = SUPPORTED_CONTEXT_DATA[c](group, rules)
+            v = SUPPORTED_CONTEXT_DATA[NotificationContextField(c)](group, rules)
             if v:
                 context_text += f"{c}: *{v}*   "
 
     return context_text.rstrip()
 
 
-class OptionGroup(TypedDict):
-    label: Mapping[str, str]
-    options: Sequence[Mapping[str, Any]]
-
-
-def get_option_groups(group: Group) -> Sequence[OptionGroup]:
-    all_members = group.project.get_members_as_rpc_users()
-    members = list({m.id: m for m in all_members}.values())
-    teams = group.project.teams.all()
-
-    option_groups = []
-    if teams:
-        team_option_group: OptionGroup = {
-            "label": {"type": "plain_text", "text": "Teams"},
-            "options": format_actor_options_slack(teams),
-        }
-        option_groups.append(team_option_group)
-
-    if members:
-        member_option_group: OptionGroup = {
-            "label": {"type": "plain_text", "text": "People"},
-            "options": format_actor_options_slack(members),
-        }
-        option_groups.append(member_option_group)
-    return option_groups
-
-
 def get_suggested_assignees(
     project: Project, event: Event | GroupEvent, current_assignee: RpcUser | Team | None
 ) -> list[str]:
     """Get suggested assignees as a list of formatted strings"""
-    suggested_assignees = []
-    issue_owners, _ = ProjectOwnership.get_owners(project.id, event.data)
-    if (
-        issue_owners != ProjectOwnership.Everyone
-    ):  # we don't want every user in the project to be a suggested assignee
-        suggested_assignees = issue_owners
+    suggested_assignees, _ = ProjectOwnership.get_owners(project.id, event.data)
     try:
         suspect_commit_users = Actor.many_from_object(get_suspect_commit_users(project, event))
         suggested_assignees.extend(suspect_commit_users)
     except (Release.DoesNotExist, Commit.DoesNotExist):
         logger.info("Skipping suspect committers because release does not exist.")
     except Exception:
-        logger.exception("Could not get suspect committers. Continuing execution.")
+        logger.warning("Could not get suspect committers. Continuing execution.")
 
     if suggested_assignees:
         suggested_assignees = dedupe_suggested_assignees(suggested_assignees)
@@ -292,53 +267,6 @@ def get_suggested_assignees(
                     assignee_texts.append(assignee_as_user.get_display_name())
         return assignee_texts
     return []
-
-
-def get_suspect_commit_text(group: Group) -> str | None:
-    """Build up the suspect commit text for the given event"""
-
-    commit = group.get_suspect_commit()
-    if not commit:
-        return None
-
-    suspect_commit_text = "Suspect Commit: "
-
-    author = commit.author
-    commit_id = commit.key
-    if not (author and commit_id):  # we need both the author and commit id to continue
-        return None
-
-    author_display = author.name if author.name else author.email
-    pull_request = PullRequest.objects.filter(
-        merge_commit_sha=commit.key, organization_id=group.project.organization_id
-    ).first()
-    if pull_request:
-        repo = Repository.objects.get(id=pull_request.repository_id)
-        repo_base = repo.url
-        provider = repo.provider
-        if repo_base and provider in SUPPORTED_COMMIT_PROVIDERS:
-            if "bitbucket" in provider:
-                commit_link = f"<{repo_base}/commits/{commit_id}"
-            else:
-                commit_link = f"<{repo_base}/commit/{commit_id}"
-            commit_link += f"|{commit_id[:6]}>"
-            suspect_commit_text += f"{commit_link} by {author_display}"
-        else:  # for unsupported providers
-            suspect_commit_text += f"{commit_id[:6]} by {author_display}"
-
-        pr_date = pull_request.date_added
-        if pr_date:
-            pr_date = time_since(pr_date)
-        pr_id = pull_request.key
-        pr_title = pull_request.title
-        pr_link = pull_request.get_external_url()
-        if pr_date and pr_id and pr_title and pr_link:
-            suspect_commit_text += (
-                f" {pr_date} \n'{pr_title} (#{pr_id})' <{pr_link}|View Pull Request>"
-            )
-    else:
-        suspect_commit_text += f"{commit_id[:6]} by {author_display}"
-    return suspect_commit_text
 
 
 def get_action_text(actions: Sequence[Any], identity: RpcIdentity) -> str:
@@ -370,32 +298,79 @@ def build_actions(
         if group.issue_category == GroupCategory.FEEDBACK:
             return None
         if status == GroupStatus.IGNORED:
-            return MessageAction(name="status", label="Mark as Ongoing", value="unresolved:ongoing")
+            return MessageAction(
+                name="status",
+                label="Mark as Ongoing",
+                value="unresolved:ongoing",
+                action_id=encode_action_id(
+                    action=SlackAction.UNRESOLVED_ONGOING,
+                    organization_id=group.organization.id,
+                    project_id=group.project.id,
+                ),
+            )
 
-        return MessageAction(name="status", label="Archive", value="archive_dialog")
+        return MessageAction(
+            name="status",
+            label="Archive",
+            value="archive_dialog",
+            action_id=encode_action_id(
+                action=SlackAction.ARCHIVE_DIALOG,
+                organization_id=group.organization.id,
+                project_id=group.project.id,
+            ),
+        )
 
     def _resolve_button() -> MessageAction:
         if status == GroupStatus.RESOLVED:
             return MessageAction(
-                name="unresolved:ongoing", label="Unresolve", value="unresolved:ongoing"
+                name="unresolved:ongoing",
+                label="Unresolve",
+                value="unresolved:ongoing",
+                action_id=encode_action_id(
+                    action=SlackAction.UNRESOLVED_ONGOING,
+                    organization_id=group.organization.id,
+                    project_id=group.project.id,
+                ),
             )
         if not project.flags.has_releases:
-            return MessageAction(name="status", label="Resolve", value="resolved")
+            return MessageAction(
+                name="status",
+                label="Resolve",
+                value="resolved",
+                action_id=encode_action_id(
+                    action=SlackAction.STATUS,
+                    organization_id=group.organization.id,
+                    project_id=group.project.id,
+                ),
+            )
 
         return MessageAction(
             name="status",
             label="Resolve",
             value="resolve_dialog",
+            action_id=encode_action_id(
+                action=SlackAction.RESOLVE_DIALOG,
+                organization_id=group.organization.id,
+                project_id=group.project.id,
+            ),
         )
 
     def _assign_button() -> MessageAction:
-        assignee = group.get_assignee()
+        try:
+            assignee = group.get_assignee()
+        except Actor.InvalidActor:
+            assignee = None
+
         assign_button = MessageAction(
             name="assign",
             label="Select Assignee...",
             type="select",
             selected_options=format_actor_options_slack([assignee]) if assignee else [],
-            option_groups=get_option_groups(group),
+            action_id=encode_action_id(
+                action=SlackAction.ASSIGN,
+                organization_id=group.organization.id,
+                project_id=group.project.id,
+            ),
         )
         return assign_button
 
@@ -422,7 +397,7 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
         tags: set[str] | None = None,
         identity: RpcIdentity | None = None,
         actions: Sequence[MessageAction | BlockKitMessageAction] | None = None,
-        rules: list[Rule] | None = None,
+        rules: list[NotificationOrigin] | None = None,
         link_to_event: bool = False,
         issue_details: bool = False,
         notification: ProjectNotification | None = None,
@@ -430,6 +405,10 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
         is_unfurl: bool = False,
         skip_fallback: bool = False,
         notes: str | None = None,
+        send_nudge: bool = False,
+        has_mentions_read_scope: bool = False,
+        workflow_id: int | None = None,
+        link_decorator: NotificationLinkDecorator | None = None,
     ) -> None:
         super().__init__()
         self.group = group
@@ -445,52 +424,60 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
         self.is_unfurl = is_unfurl
         self.skip_fallback = skip_fallback
         self.notes = notes
+        self.send_nudge = send_nudge
+        self.has_mentions_read_scope = has_mentions_read_scope
+        self.workflow_id = workflow_id
+        self.link_decorator = link_decorator
+        self._has_autofix = (
+            not is_unfurl
+            and SeerAutofixOperator.has_access(
+                organization=self.group.organization, entrypoint_key=SeerEntrypointKey.SLACK
+            )
+            and SeerAutofixOperator.can_trigger_autofix(group=self.group)
+        )
 
     def get_title_block(
         self,
         event_or_group: Event | GroupEvent | Group,
         has_action: bool,
-        rule_id: int | None = None,
-        notification_uuid: str | None = None,
+        title_link: str | None = None,
     ) -> SlackBlock:
-        title_link = get_title_link(
-            self.group,
-            self.event,
-            self.link_to_event,
-            self.issue_details,
-            self.notification,
-            ExternalProviders.SLACK,
-            rule_id,
-            notification_uuid=notification_uuid,
-        )
-        title = build_attachment_title(event_or_group)
+        title = escape_slack_text(build_attachment_title(event_or_group))
+        title_emojis = self.get_title_emoji(has_action)
+        prefix = f"{title_emojis} <{title_link}|*"
+        suffix = "*>"
+        # Slack rejects the whole message when one section is too long, and some titles, such as
+        # native crash reports, carry an entire stack trace.
+        max_title_length = SectionBlock.text_max_length - len(prefix) - len(suffix)
+        if len(title) > max_title_length:
+            title = PARTIAL_SLACK_ENTITY_RE.sub("", title[: max_title_length - 3]) + "..."
+        return self.get_markdown_block(f"{prefix}{title}{suffix}")
 
+    def get_title_emoji(self, has_action: bool) -> str:
         is_error_issue = self.group.issue_category == GroupCategory.ERROR
-        title_emoji = None
+
+        title_emojis: list[str] = []
         if has_action:
             # if issue is resolved, archived, or assigned, replace circle emojis with white circle
-            title_emoji = (
+            title_emojis = (
                 ACTION_EMOJI
                 if is_error_issue
-                else ACTIONED_CATEGORY_TO_EMOJI.get(self.group.issue_category)
+                else ACTIONED_CATEGORY_TO_EMOJI.get(self.group.issue_category, [])
             )
         elif is_error_issue:
             level_text = LOG_LEVELS[self.group.level]
-            title_emoji = LEVEL_TO_EMOJI.get(level_text)
+            title_emojis = LEVEL_TO_EMOJI.get(level_text, [])
         else:
-            title_emoji = CATEGORY_TO_EMOJI.get(self.group.issue_category)
+            title_emojis = CATEGORY_TO_EMOJI.get(self.group.issue_category, [])
 
-        title_emoji = title_emoji + " " if title_emoji else ""
-        title_text = title_emoji + f"<{title_link}|*{escape_slack_text(title)}*>"
-
-        return self.get_markdown_block(title_text)
+        return " ".join(title_emojis)
 
     def get_culprit_block(self, event_or_group: Event | GroupEvent | Group) -> SlackBlock | None:
         if event_or_group.culprit and isinstance(event_or_group.culprit, str):
             return self.get_context_block(event_or_group.culprit)
         return None
 
-    def get_text_block(self, text) -> SlackBlock:
+    def get_text_block(self, text: str) -> SlackBlock:
         if self.group.issue_category == GroupCategory.FEEDBACK:
             max_block_text_length = USER_FEEDBACK_MAX_BLOCK_TEXT_LENGTH
         else:
@@ -498,15 +485,13 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
 
         return self.get_markdown_quote_block(text, max_block_text_length)
 
-    def get_suggested_assignees_block(self, suggested_assignees: list[str]) -> SlackBlock:
-        suggested_assignee_text = "Suggested Assignees: "
-        for assignee in suggested_assignees:
-            suggested_assignee_text += assignee + ", "
-        return self.get_context_block(suggested_assignee_text[:-2])  # get rid of comma at the end
-
     def get_footer(self) -> SlackBlock:
         # This link does not contain user input (it's a static label and a url), must not escape it.
-        replay_link = build_attachment_replay_link(self.group, self.event)
+        replay_link = build_attachment_replay_link(
+            group=self.group,
+            url_format=SLACK_URL_FORMAT,
+            event=self.event,
+        )
 
         timestamp = None
         if not self.issue_details:
@@ -517,7 +502,11 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
         footer = (
             self.notification.build_notification_footer(self.recipient, ExternalProviders.SLACK)
             if self.notification and self.recipient
-            else build_footer(self.group, project, self.rules, SLACK_URL_FORMAT)
+            else build_slack_footer(
+                group=self.group,
+                project=project,
+                rules=self.rules,
+            )
         )
 
         if not self.notification:
@@ -535,9 +524,50 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
                 footer_text += replay_link
             else:
                 footer_text = footer_text[:-4]  # chop off the empty space
+
             return self.get_context_block(text=footer_text)
         else:
             return self.get_context_block(text=footer, timestamp=timestamp)
+
+    def get_slack_app_update_nudge_block(self) -> SlackBlock:
+        org = self.group.organization
+
+        # app_mentions:read is mandatory for every new Slack app installation, so its
+        # presence tells us the app is up to date.
+        # groups/channels:history scopes are optional, so they may not be present in
+        # new Slack app installations.
+        if self.has_mentions_read_scope:
+            nudge_text = "Mention or tag Sentry to investigate issues more deeply."
+            nudge_type = "mention_reminder"
+        else:
+            reinstall_url = org.absolute_url(
+                f"/settings/{org.slug}/integrations/slack/",
+                query="showInstallModal=1&referrer=slack_alert_nudge",
+            )
+            nudge_text = f"Ask Sentry questions and debug faster, <{reinstall_url}|reinstall Sentry Slack app>."
+            nudge_type = "reinstall"
+        record_nudge_metric("sent", nudge_type=nudge_type)
+        return self.get_context_block(text=nudge_text)
+
+    def build_description_block(self, description_text: str) -> SlackBlock | None:
+        text = description_text.lstrip(" ")
+        # XXX(CEO): sometimes text is " " and slack will error if we pass an empty string (now "")
+        return self.get_text_block(text) if text else None
+
+    def build_group_context_block(self, suggested_assignees: list[str]) -> SlackBlock | None:
+        """Combine stats (events, users, state, first seen) with suggested assignees in one context block."""
+        context_text = get_context(self.group, self.rules)
+
+        if suggested_assignees:
+            truncated_assignees = suggested_assignees[:MAX_SUGGESTED_ASSIGNEES]
+            suggested_text = ", ".join(truncated_assignees)
+            context_text += f"   Suggested: {suggested_text}"
+
+        context_text = context_text.strip()
+        if not context_text:
+            return None
+
+        return self.get_context_block(context_text)
 
     def build(self, notification_uuid: str | None = None) -> SlackBlock:
         # XXX(dcramer): options are limited to 100 choices, even when nested
@@ -565,9 +595,23 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
             payload_actions = []
             has_action = False
 
-        rule_id = None
-        if self.rules:
-            rule_id = self.rules[0].id
+        workflow_id = self.workflow_id
+        environment_id = None
+        origin = self.rules[0] if self.rules else None
+        if origin is not None:
+            workflow_id = origin.workflow_id if origin.workflow_id is not None else workflow_id
+            environment_id = origin.environment_id
+
+            if workflow_id is None and not origin.is_test_notification():
+                logger.error(
+                    "slack.issue_alert.missing_workflow_id",
+                    extra={
+                        "legacy_rule_id": origin.legacy_rule_id,
+                        "group_id": self.group.id,
+                        "project_id": self.group.project_id,
+                        "organization_id": project.organization_id,
+                    },
+                )
 
         # build up actions text
         if self.actions and self.identity and not action_text:
@@ -575,38 +619,60 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
             action_text = get_action_text(self.actions, self.identity)
             has_action = True
 
-        blocks = [self.get_title_block(event_or_group, has_action, rule_id, notification_uuid)]
+        title_link = get_title_link(
+            self.group,
+            self.event,
+            self.link_to_event,
+            self.issue_details,
+            self.notification,
+            ExternalProviders.SLACK,
+            workflow_id,
+            environment_id,
+            notification_uuid=notification_uuid,
+        )
+        if title_link is not None and self.link_decorator is not None:
+            title_link = self.link_decorator.decorate_url(title_link)
+
+        blocks = [self.get_title_block(event_or_group, has_action, title_link)]
 
         if culprit_block := self.get_culprit_block(event_or_group):
             blocks.append(culprit_block)
 
-        # build up text block
-        text = text.lstrip(" ")
-        # XXX(CEO): sometimes text is " " and slack will error if we pass an empty string (now "")
-        if text:
-            blocks.append(self.get_text_block(text))
-
-        if self.actions:
-            blocks.append(self.get_markdown_block(action_text))
+        if description_block := self.build_description_block(text):
+            blocks.append(description_block)
 
         # set up block id
         block_id = {"issue": self.group.id}
-        if rule_id:
-            block_id["rule"] = rule_id
+        if workflow_id:
+            block_id["workflow"] = workflow_id
 
         # build tags block
         tags = get_tags(event_for_tags=event_for_tags, tags=self.tags)
         if tags:
             blocks.append(self.get_tags_block(tags, block_id))
 
-        # add event count, user count, substate, first seen
-        context = get_context(self.group, self.rules)
-        if context:
-            blocks.append(self.get_context_block(context))
+        try:
+            assignee = self.group.get_assignee()
+        except Actor.InvalidActor:
+            assignee = None
+
+        suggested_assignees = []
+        if event_for_tags:
+            suggested_assignees = get_suggested_assignees(
+                self.group.project, event_for_tags, assignee
+            )
+
+        if group_context_block := self.build_group_context_block(
+            suggested_assignees=suggested_assignees
+        ):
+            blocks.append(group_context_block)
+
+        # If an action has been taken, add the text for it (e.g. "Issue resolved by <@U0234567890>")
+        if self.actions:
+            blocks.append(self.get_markdown_block(action_text))
 
         # build actions
         actions = []
-        assignee = self.group.get_assignee()
         for action in payload_actions:
             if action.label in (
                 "Archive",
@@ -626,22 +692,13 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
                 )
 
         if actions:
+            if self._has_autofix and not self.is_unfurl:
+                autofix_button = SeerSlackRenderer.render_autofix_button(group=self.group)
+                # We have to coerce this since we're not using the proper SlackSDK client to emit this
+                # notification yet, it just takes JSON.
+                actions.append(autofix_button.to_dict())
             action_block = {"type": "actions", "elements": [action for action in actions]}
             blocks.append(action_block)
-
-        # suggested assignees
-        suggested_assignees = []
-        if event_for_tags:
-            suggested_assignees = get_suggested_assignees(
-                self.group.project, event_for_tags, assignee
-            )
-        if len(suggested_assignees) > 0:
-            blocks.append(self.get_suggested_assignees_block(suggested_assignees))
-
-        # add suspect commit info
-        suspect_commit_text = get_suspect_commit_text(self.group)
-        if suspect_commit_text:
-            blocks.append(self.get_context_block(suspect_commit_text))
 
         # add notes
         if self.notes:
@@ -650,11 +707,13 @@ class SlackIssuesMessageBuilder(BlockSlackMessageBuilder):
 
         # build footer block
         blocks.append(self.get_footer())
-        blocks.append(self.get_divider())
 
         chart_block = ImageBlockBuilder(group=self.group).build_image_block()
         if chart_block:
             blocks.append(chart_block)
+
+        if self.send_nudge:
+            blocks.append(self.get_slack_app_update_nudge_block())
 
         return self._build_blocks(
             *blocks,

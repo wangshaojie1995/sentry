@@ -1,6 +1,6 @@
-import {sanitizePath} from 'sentry/utils/requestError/sanitizePath';
+import {sanitizePath} from './sanitizePath';
 
-describe('sanitizePath', function () {
+describe('sanitizePath', () => {
   for (const prefix of ['https://sentry.io/api/0', '']) {
     test.each([
       // /organizations/ endpoints
@@ -70,6 +70,36 @@ describe('sanitizePath', function () {
         '/organizations/{orgSlug}/tags/{tagName}/values/',
       ],
 
+      [
+        // OrganizationSeerAgentChatEndpoint
+        '/organizations/sentry/seer/explorer-chat/12345678/',
+        '/organizations/{orgSlug}/seer/explorer-chat/{runId}/',
+      ],
+
+      [
+        // OrganizationSeerAgentChatEndpoint
+        '/organizations/sentry/seer/explorer-chat/',
+        '/organizations/{orgSlug}/seer/explorer-chat/',
+      ],
+
+      [
+        // OrganizationUserDetailsEndpoint
+        '/organizations/sentry/users/123456/',
+        '/organizations/{orgSlug}/users/{userId}/',
+      ],
+
+      [
+        // ShortIdLookupEndpoint
+        '/organizations/sentry/shortids/JAVASCRIPT-1A2B/',
+        '/organizations/{orgSlug}/shortids/{shortId}/',
+      ],
+
+      [
+        // OrganizationTraceItemAttributesEndpoint
+        '/organizations/sentry/trace-items/attributes/',
+        '/organizations/{orgSlug}/trace-items/attributes/',
+      ],
+
       // /projects/ endpoints
       [
         // ProjectAlertRuleDetailsEndpoint
@@ -102,10 +132,15 @@ describe('sanitizePath', function () {
       ],
 
       [
-        // XXX: This should probably be an organization endpoint...
-        // ProjectAgnosticRuleConditionsEndpoint
-        '/projects/sentry/rule-conditions/',
-        '/projects/{orgSlug}/rule-conditions/',
+        // ProjectTraceItemDetailsEndpoint
+        '/projects/sentry/javascript/trace-items/0123456789abcdef/',
+        '/projects/{orgSlug}/{projectSlug}/trace-items/{itemId}/',
+      ],
+
+      [
+        // ProjectProfilingProfileEndpoint
+        '/projects/sentry/javascript/profiling/profiles/11a21f2012e12b31c2012a09d08a2013/',
+        '/projects/{orgSlug}/{projectSlug}/profiling/profiles/{profileId}/',
       ],
 
       [
@@ -118,12 +153,6 @@ describe('sanitizePath', function () {
         // CustomerDetailsEndpoint
         '/customers/sentry/',
         '/customers/{orgSlug}/',
-      ],
-
-      [
-        // CustomerDetailsEndpoint
-        '/subscriptions/sentry/',
-        '/subscriptions/{orgSlug}/',
       ],
 
       // replays endpionts
@@ -174,6 +203,25 @@ describe('sanitizePath', function () {
         // GroupExternalIssuesEndpoint
         '/groups/11211231/external-issues/',
         '/groups/{groupId}/external-issues/',
+      ],
+
+      // users endpoints
+      [
+        // UserEmailsEndpoint
+        '/users/me/emails/',
+        '/users/{userId}/emails/',
+      ],
+
+      [
+        // SetupWizard
+        '/wizard/abc123def456ghi789jkl012mno345pqr678stu901vwx234yz567abc890def1/',
+        '/wizard/{wizardHash}/',
+      ],
+
+      [
+        // SetupWizard
+        '/wizard/',
+        '/wizard/',
       ],
 
       [

@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import uuid
 import zlib
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Generator, Iterator
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
 from django.conf import settings
 from django.db.models import Prefetch
+from sentry_sdk import traces
 from snuba_sdk import (
     Column,
     Condition,
@@ -25,20 +25,22 @@ from snuba_sdk import (
 
 from sentry.models.files.file import File
 from sentry.models.files.fileblobindex import FileBlobIndex
-from sentry.replays.lib.storage import (
-    RecordingSegmentStorageMeta,
-    filestore,
-    make_video_filename,
-    storage,
-    storage_kv,
-)
+from sentry.replays.lib.storage import RecordingSegmentStorageMeta, filestore, storage
 from sentry.replays.models import ReplayRecordingSegment
 from sentry.replays.usecases.pack import unpack
+from sentry.utils.concurrent import ContextPropagatingThreadPoolExecutor
 from sentry.utils.snuba import raw_snql_query
 
 # METADATA QUERY BEHAVIOR.
 
 
+class _SegmentRow(TypedDict):
+    segment_id: int
+    retention_days: int
+    timestamp: str
+
+
+@traces.trace
 def fetch_segments_metadata(
     project_id: int,
     replay_id: str,
@@ -72,6 +74,7 @@ def fetch_segment_metadata(
     return fetch_direct_storage_segment_meta(project_id, replay_id, segment_id)
 
 
+@traces.trace
 def fetch_filestore_segments_meta(
     project_id: int,
     replay_id: str,
@@ -116,11 +119,11 @@ def fetch_filestore_segment_meta(
     segment_id: int,
 ) -> RecordingSegmentStorageMeta | None:
     """Return filestore metadata derived from our Postgres table."""
-    segment = ReplayRecordingSegment.objects.filter(
+    segment = ReplayRecordingSegment.objects.get_or_none(
         project_id=project_id,
         replay_id=replay_id,
         segment_id=segment_id,
-    ).first()
+    )
     if segment is None:
         return None
 
@@ -134,6 +137,7 @@ def fetch_filestore_segment_meta(
     )
 
 
+@traces.trace
 def fetch_direct_storage_segments_meta(
     project_id: int,
     replay_id: str,
@@ -168,6 +172,7 @@ def fetch_direct_storage_segment_meta(
         return results[0]
 
 
+@traces.trace
 def has_archived_segment(project_id: int, replay_id: str) -> bool:
     """Return true if an archive row exists for this replay."""
     snuba_request = Request(
@@ -235,7 +240,7 @@ def _fetch_segments_from_snuba(
 def segment_row_to_storage_meta(
     project_id: int,
     replay_id: str,
-    row,
+    row: _SegmentRow,
 ) -> RecordingSegmentStorageMeta:
     return RecordingSegmentStorageMeta(
         project_id=project_id,
@@ -250,44 +255,48 @@ def segment_row_to_storage_meta(
 # BLOB DOWNLOAD BEHAVIOR.
 
 
+@traces.trace
 def download_segments(segments: list[RecordingSegmentStorageMeta]) -> Iterator[bytes]:
     """Download segment data from remote storage."""
     yield b"["
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    for i, segment in iter_segment_data(segments):
+        yield segment.tobytes()
+        if i < len(segments) - 1:
+            yield b","
+
+    yield b"]"
+
+
+def iter_segment_data(
+    segments: list[RecordingSegmentStorageMeta],
+) -> Generator[tuple[int, memoryview]]:
+    with ContextPropagatingThreadPoolExecutor(max_workers=10) as pool:
         segment_data = pool.map(_download_segment, segments)
 
     for i, result in enumerate(segment_data):
         if result is None:
-            yield b"[]"
+            yield i, memoryview(b"[]")
         else:
-            yield result[1]
-            if i < len(segments) - 1:
-                yield b","
-    yield b"]"
+            yield i, result[1]
 
 
 def download_segment(segment: RecordingSegmentStorageMeta, span: Any) -> bytes:
     results = _download_segment(segment)
-    return results[1] if results is not None else b"[]"
+    return results[1].tobytes() if results is not None else b"[]"
 
 
 def download_video(segment: RecordingSegmentStorageMeta) -> bytes | None:
     result = _download_segment(segment)
-    if result is None:
-        return storage_kv.get(make_video_filename(segment))
-
-    video, _ = result
-    if video is None:
-        # Fallback -- video was saved separately. This could be removed
-        # post GA if we don't care about breaking beta customers old
-        # replays.
-        return storage_kv.get(make_video_filename(segment))
-    else:
-        return video
+    if result is not None:
+        video, _ = result
+        return video.tobytes() if video is not None else None
+    return None
 
 
-def _download_segment(segment: RecordingSegmentStorageMeta) -> tuple[bytes | None, bytes] | None:
+def _download_segment(
+    segment: RecordingSegmentStorageMeta,
+) -> tuple[memoryview | None, memoryview] | None:
     driver = filestore if segment.file_id else storage
 
     result = driver.get(segment)
@@ -298,6 +307,7 @@ def _download_segment(segment: RecordingSegmentStorageMeta) -> tuple[bytes | Non
     return unpack(decompressed)
 
 
+@traces.trace
 def decompress(buffer: bytes) -> bytes:
     """Return decompressed output."""
     # If the file starts with a valid JSON character we assume its uncompressed.

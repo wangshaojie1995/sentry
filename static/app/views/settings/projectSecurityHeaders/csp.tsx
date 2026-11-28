@@ -1,24 +1,38 @@
-import Access from 'sentry/components/acl/access';
-import Form from 'sentry/components/forms/form';
-import JsonForm from 'sentry/components/forms/jsonForm';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import formGroups from 'sentry/data/forms/cspReports';
+import {mutationOptions, useQuery, useQueryClient} from '@tanstack/react-query';
+import {z} from 'zod';
+
+import {AutoSaveForm, FieldGroup, FormSearch} from '@sentry/scraps/form';
+import {ExternalLink} from '@sentry/scraps/link';
+
+import {Access} from 'sentry/components/acl/access';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import type {Project, ProjectKey} from 'sentry/types/project';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import routeTitleGen from 'sentry/utils/routeTitle';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {DetailedProject, ProjectKey} from 'sentry/types/project';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {
+  makeDetailedProjectQueryKey,
+  useDetailedProject,
+} from 'sentry/utils/project/useDetailedProject';
+import {projectKeysApiOptions} from 'sentry/utils/projectKeys';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {routeTitleGen} from 'sentry/utils/routeTitle';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import ReportUri, {
-  getSecurityDsn,
-} from 'sentry/views/settings/projectSecurityHeaders/reportUri';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+
+import {getSecurityDsn, ReportUri} from './reportUri';
+
+const cspSchema = z.object({
+  'sentry:csp_ignored_sources_defaults': z.boolean(),
+  'sentry:csp_ignored_sources': z.string(),
+});
+
+type CspSchema = z.infer<typeof cspSchema>;
 
 function getInstructions(keyList: ProjectKey[]) {
   return (
@@ -49,25 +63,24 @@ function getReportOnlyInstructions(keyList: ProjectKey[]) {
 
 export default function ProjectCspReports() {
   const organization = useOrganization();
-  const params = useParams();
-  const projectId = params.projectId!;
+  const {projectId} = useParams<{projectId: string}>();
+  const queryClient = useQueryClient();
 
   const {
     data: keyList,
     isPending: isLoadingKeyList,
     isError: isKeyListError,
     refetch: refetchKeyList,
-  } = useApiQuery<ProjectKey[]>([`/projects/${organization.slug}/${projectId}/keys/`], {
-    staleTime: 0,
-  });
+  } = useQuery(projectKeysApiOptions({orgSlug: organization.slug, projSlug: projectId}));
   const {
     data: project,
     isPending: isLoadingProject,
     isError: isProjectError,
     refetch: refetchProject,
-  } = useApiQuery<Project>([`/projects/${organization.slug}/${projectId}/`], {
-    staleTime: 0,
-  });
+  } = useDetailedProject(
+    {orgSlug: organization.slug, projectSlug: projectId},
+    {staleTime: 0}
+  );
 
   if (isLoadingKeyList || isLoadingProject) {
     return <LoadingIndicator />;
@@ -84,8 +97,38 @@ export default function ProjectCspReports() {
     );
   }
 
+  const projectEndpoint = getApiUrl('/projects/$organizationIdOrSlug/$projectIdOrSlug/', {
+    path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: projectId},
+  });
+  const projectQueryKey = makeDetailedProjectQueryKey({
+    orgSlug: organization.slug,
+    projectSlug: projectId,
+  });
+
+  const cspMutationOptions = mutationOptions({
+    mutationFn: (data: Partial<CspSchema>) =>
+      fetchMutation<DetailedProject>({
+        url: projectEndpoint,
+        method: 'PUT',
+        data: {options: data},
+      }),
+    onSuccess: (updatedProject: DetailedProject) => {
+      queryClient.setQueryData(projectQueryKey, prev => {
+        const previous = prev?.json;
+        const merged = previous
+          ? {
+              ...previous,
+              ...updatedProject,
+              options: {...previous.options, ...updatedProject.options},
+            }
+          : updatedProject;
+        return {headers: prev?.headers ?? {}, json: merged};
+      });
+    },
+  });
+
   return (
-    <div>
+    <FormSearch route="/settings/:orgId/projects/:projectId/security-headers/csp/">
       <SentryDocumentTitle
         title={routeTitleGen(t('Content Security Policy (CSP)'), projectId, false)}
       />
@@ -93,16 +136,60 @@ export default function ProjectCspReports() {
 
       <ReportUri keyList={keyList} orgId={organization.slug} projectId={projectId} />
 
-      <Form
-        saveOnBlur
-        apiMethod="PUT"
-        initialData={project.options}
-        apiEndpoint={`/projects/${organization.slug}/${projectId}/`}
-      >
-        <Access access={['project:write']} project={project}>
-          {({hasAccess}) => <JsonForm disabled={!hasAccess} forms={formGroups} />}
-        </Access>
-      </Form>
+      <Access access={['project:write']} project={project}>
+        {({hasAccess}) => (
+          <FieldGroup title={t('CSP Settings')}>
+            <AutoSaveForm
+              name="sentry:csp_ignored_sources_defaults"
+              schema={cspSchema}
+              initialValue={Boolean(
+                project.options?.['sentry:csp_ignored_sources_defaults']
+              )}
+              mutationOptions={cspMutationOptions}
+            >
+              {field => (
+                <field.Layout.Row
+                  label={t('Use default ignored sources')}
+                  hintText={t(
+                    'Our default list will attempt to ignore common issues and reduce noise.'
+                  )}
+                >
+                  <field.Switch
+                    checked={field.state.value}
+                    onChange={field.handleChange}
+                    disabled={!hasAccess}
+                  />
+                </field.Layout.Row>
+              )}
+            </AutoSaveForm>
+
+            <AutoSaveForm
+              name="sentry:csp_ignored_sources"
+              schema={cspSchema}
+              initialValue={String(project.options?.['sentry:csp_ignored_sources'] ?? '')}
+              mutationOptions={cspMutationOptions}
+            >
+              {field => (
+                <field.Layout.Stack
+                  label={t('Additional ignored sources')}
+                  hintText={t(
+                    'Discard reports about requests from the given sources. Separate multiple entries with a newline.'
+                  )}
+                >
+                  <field.TextArea
+                    value={field.state.value}
+                    onChange={field.handleChange}
+                    autosize
+                    rows={4}
+                    placeholder={'e.g.\nfile://*\n*.example.com\nexample.com'}
+                    disabled={!hasAccess}
+                  />
+                </field.Layout.Stack>
+              )}
+            </AutoSaveForm>
+          </FieldGroup>
+        )}
+      </Access>
 
       <Panel>
         <PanelHeader>{t('About')}</PanelHeader>
@@ -129,9 +216,7 @@ export default function ProjectCspReports() {
               `To configure [csp:CSP] reports
               in Sentry, you'll need to send a header from your server describing your
               policy, as well specifying the authenticated Sentry endpoint.`,
-              {
-                csp: <abbr title="Content Security Policy" />,
-              }
+              {csp: <abbr title="Content Security Policy" />}
             )}
           </p>
 
@@ -162,6 +247,6 @@ export default function ProjectCspReports() {
           </p>
         </PanelBody>
       </Panel>
-    </div>
+    </FormSearch>
   );
 }

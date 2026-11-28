@@ -2,17 +2,13 @@ import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
+from typing import Any
 from unittest import mock
 
 import pytest
-from arroyo.backends.kafka import KafkaPayload
-from arroyo.types import BrokerValue, Message, Partition
-from arroyo.types import Topic as ArroyoTopic
-from dateutil.parser import parse as parse_date
 from sentry_kafka_schemas import get_codec
 
 from sentry.conf.types.kafka_definition import Topic
-from sentry.runner.commands.run import DEFAULT_BLOCK_SIZE
 from sentry.snuba.dataset import Dataset
 from sentry.snuba.models import SnubaQuery
 from sentry.snuba.query_subscriptions.consumer import (
@@ -21,37 +17,35 @@ from sentry.snuba.query_subscriptions.consumer import (
     register_subscriber,
     subscriber_registry,
 )
-from sentry.snuba.query_subscriptions.run import QuerySubscriptionStrategyFactory
+from sentry.snuba.query_subscriptions.run import _process_subscription_message
 from sentry.snuba.subscriptions import create_snuba_query, create_snuba_subscription
 from sentry.testutils.cases import TestCase
-from sentry.testutils.skips import requires_kafka, requires_snuba
+from sentry.testutils.skips import requires_snuba
 from sentry.utils import json
-from sentry.utils.batching_kafka_consumer import create_topics
-from sentry.utils.kafka_config import get_topic_definition
 
-pytestmark = [requires_snuba, requires_kafka]
+pytestmark = [requires_snuba]
 
 
 @pytest.mark.snuba_ci
 class BaseQuerySubscriptionTest:
     @cached_property
-    def dataset(self):
+    def dataset(self) -> Dataset:
         return Dataset.Metrics
 
     @cached_property
-    def topic(self):
+    def topic(self) -> str:
         return Topic.METRICS_SUBSCRIPTIONS_RESULTS.value
 
     @cached_property
-    def jsoncodec(self):
+    def jsoncodec(self) -> Any:
         return get_codec(self.topic)
 
     @cached_property
-    def valid_wrapper(self):
+    def valid_wrapper(self) -> dict[str, Any]:
         return {"version": 3, "payload": self.valid_payload}
 
     @cached_property
-    def valid_payload(self):
+    def valid_payload(self) -> dict[str, Any]:
         return {
             "subscription_id": "1234",
             "result": {
@@ -68,24 +62,14 @@ class BaseQuerySubscriptionTest:
             "timestamp": "2020-01-01T01:23:45.1234",
         }
 
-    def build_mock_message(self, data, topic=None):
-        message = mock.Mock()
-        message.value.return_value = json.dumps(data)
-        if topic:
-            message.topic.return_value = topic
-        return message
-
 
 class HandleMessageTest(BaseQuerySubscriptionTest, TestCase):
     @pytest.fixture(autouse=True)
-    def _setup_metrics(self):
+    def _setup_metrics(self) -> object:
         with mock.patch("sentry.utils.metrics") as self.metrics:
             yield
 
-    def test_arroyo_consumer(self):
-        topic_defn = get_topic_definition(Topic.EVENTS)
-        create_topics(topic_defn["cluster"], [topic_defn["real_topic_name"]])
-
+    def test_raw_subscription_task(self) -> None:
         registration_key = "registered_test_2"
         mock_callback = mock.Mock()
         register_subscriber(registration_key)(mock_callback)
@@ -104,51 +88,29 @@ class HandleMessageTest(BaseQuerySubscriptionTest, TestCase):
 
         data = self.valid_wrapper
         data["payload"]["subscription_id"] = sub.subscription_id
-        commit = mock.Mock()
-        partition = Partition(ArroyoTopic("test"), 0)
-        strategy = QuerySubscriptionStrategyFactory(
-            self.dataset.value,
-            1,
-            1,
-            1,
-            DEFAULT_BLOCK_SIZE,
-            DEFAULT_BLOCK_SIZE,
-            # We have to disable multi_proc here, otherwise the consumer attempts to access the dev
-            # database rather than the test one due to reinitialising Django
-            multi_proc=False,
-        ).create_with_partitions(commit, {partition: 0})
-        message = self.build_mock_message(data, topic=self.topic)
-
-        strategy.submit(
-            Message(
-                BrokerValue(
-                    KafkaPayload(b"key", message.value().encode("utf-8"), [("should_drop", b"1")]),
-                    partition,
-                    1,
-                    datetime.now(),
-                )
-            )
-        )
+        _process_subscription_message(json.dumps(data).encode("utf-8"), self.dataset)
 
         data = deepcopy(data)
         data["payload"]["values"] = data["payload"]["result"]
         data["payload"].pop("result")
         data["payload"].pop("request")
-        data["payload"]["timestamp"] = parse_date(data["payload"]["timestamp"]).replace(
+        data["payload"]["timestamp"] = datetime.fromisoformat(data["payload"]["timestamp"]).replace(
             tzinfo=timezone.utc
         )
         mock_callback.assert_called_once_with(data["payload"], sub)
 
 
 class ParseMessageValueTest(BaseQuerySubscriptionTest, unittest.TestCase):
-    def run_test(self, message):
+    def run_test(self, message: Any) -> None:
         parse_message_value(json.dumps(message).encode(), self.jsoncodec)
 
-    def run_invalid_schema_test(self, message):
+    def run_invalid_schema_test(self, message: Any) -> None:
         with pytest.raises(InvalidSchemaError):
             self.run_test(message)
 
-    def run_invalid_payload_test(self, remove_fields=None, update_fields=None):
+    def run_invalid_payload_test(
+        self, remove_fields: Any = None, update_fields: Any = None
+    ) -> None:
         payload = deepcopy(self.valid_payload)
         if remove_fields:
             for field in remove_fields:
@@ -157,7 +119,7 @@ class ParseMessageValueTest(BaseQuerySubscriptionTest, unittest.TestCase):
             payload.update(update_fields)
         self.run_invalid_schema_test({"version": 3, "payload": payload})
 
-    def test_invalid_payload(self):
+    def test_invalid_payload(self) -> None:
         self.run_invalid_payload_test(remove_fields=["subscription_id"])
         self.run_invalid_payload_test(remove_fields=["result"])
         self.run_invalid_payload_test(remove_fields=["timestamp"])
@@ -168,34 +130,34 @@ class ParseMessageValueTest(BaseQuerySubscriptionTest, unittest.TestCase):
         self.run_invalid_payload_test(update_fields={"timestamp": -1})
         self.run_invalid_payload_test(update_fields={"entity": -1})
 
-    def test_invalid_version(self):
+    def test_invalid_version(self) -> None:
         with pytest.raises(InvalidSchemaError) as excinfo:
             self.run_test({"version": 50, "payload": self.valid_payload})
         assert str(excinfo.value) == "Message wrapper does not match schema"
 
-    def test_valid(self):
+    def test_valid(self) -> None:
         self.run_test({"version": 3, "payload": self.valid_payload})
 
-    def test_valid_nan(self):
+    def test_valid_nan(self) -> None:
         payload = deepcopy(self.valid_payload)
         payload["result"]["data"][0]["hello"] = float("nan")
         self.run_test({"version": 3, "payload": payload})
 
-    def test_invalid_wrapper(self):
+    def test_invalid_wrapper(self) -> None:
         self.run_invalid_schema_test({})
         self.run_invalid_schema_test({"version": 1})
         self.run_invalid_schema_test({"payload": self.valid_payload})
 
 
 class RegisterSubscriberTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.orig_registry = deepcopy(subscriber_registry)
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         subscriber_registry.clear()
         subscriber_registry.update(self.orig_registry)
 
-    def test_register(self):
+    def test_register(self) -> None:
         callback = lambda a, b: None
         other_callback = lambda a, b: None
         register_subscriber("hello")(callback)
@@ -203,7 +165,7 @@ class RegisterSubscriberTest(unittest.TestCase):
         register_subscriber("goodbye")(other_callback)
         assert subscriber_registry["goodbye"] is other_callback
 
-    def test_already_registered(self):
+    def test_already_registered(self) -> None:
         callback = lambda a, b: None
         other_callback = lambda a, b: None
         register_subscriber("hello")(callback)

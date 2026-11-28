@@ -6,22 +6,44 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Any, Protocol, TypedDict, TypeGuard
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    NotRequired,
+    Protocol,
+    TypedDict,
+    TypeGuard,
+    cast,
+)
 
-import sentry_sdk
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.db.models import Min, prefetch_related_objects
+from sentry_sdk import traces
 
-from sentry import tagstore
+from sentry import features, tagstore
+from sentry.api.event_search import SearchFilter
 from sentry.api.serializers import Serializer, register, serialize
-from sentry.api.serializers.models.actor import ActorSerializer
-from sentry.api.serializers.models.plugin import is_plugin_deprecated
-from sentry.app import env
-from sentry.auth.superuser import is_active_superuser
+from sentry.api.serializers.models.activity_response_schemas import group_activity_schema
+from sentry.api.serializers.models.actor import ActorSerializer, ActorSerializerResponse
+from sentry.api.serializers.models.event import SharedEventSerializerResponse
+from sentry.api.serializers.models.event_metadata import EventMetadataResponse
+from sentry.api.serializers.models.project import SharedProjectSerializerResponse
+from sentry.apidocs.descriptions import ApiDescription, ApiSchema
+from sentry.apidocs.formats import NumericId, Slug, Url, absolute_url, numeric_id, slug
+from sentry.auth.principal import has_user
 from sentry.constants import LOG_LEVELS
+from sentry.eventtypes import EventTypeStr
+from sentry.integrations.base import IntegrationFeatures
 from sentry.integrations.mixins.issues import IssueBasicIntegration
+from sentry.integrations.models.external_issue import ExternalIssue
 from sentry.integrations.services.integration import integration_service
+from sentry.issues.derived.serialization import (
+    GroupDerivedDataResponse,
+    get_bulk_group_derived_data,
+)
 from sentry.issues.grouptype import GroupCategory
 from sentry.models.commit import Commit
 from sentry.models.environment import Environment
@@ -36,8 +58,7 @@ from sentry.models.groupseen import GroupSeen
 from sentry.models.groupshare import GroupShare
 from sentry.models.groupsnooze import GroupSnooze
 from sentry.models.groupsubscription import GroupSubscription
-from sentry.models.organizationmember import OrganizationMember
-from sentry.models.orgauthtoken import is_org_auth_token_auth
+from sentry.models.project import Project
 from sentry.models.team import Team
 from sentry.notifications.helpers import (
     SubscriptionDetails,
@@ -48,12 +69,17 @@ from sentry.notifications.services import notifications_service
 from sentry.notifications.types import NotificationSettingEnum
 from sentry.reprocessing2 import get_progress
 from sentry.search.events.constants import RELEASE_STAGE_ALIAS
-from sentry.search.events.filter import convert_search_filter_to_snuba_query, format_search_filter
+from sentry.search.events.filter import (
+    FilterConvertParams,
+    convert_search_filter_to_snuba_query,
+    format_search_filter,
+)
+from sentry.services.eventstore.reprocessing.base import ReprocessingInfo
 from sentry.snuba.dataset import Dataset
 from sentry.tagstore.snuba.backend import fix_tag_value_data
-from sentry.tagstore.types import GroupTagValue
+from sentry.tagstore.types import GroupTagValue, TagKeySerializerResponse
 from sentry.tsdb.snuba import SnubaTSDB
-from sentry.types.group import SUBSTATUS_TO_STR, PriorityLevel
+from sentry.types.group import SUBSTATUS_TO_STR, GroupPriorityStr, GroupSubStatusStr, PriorityLevel
 from sentry.users.api.serializers.user import UserSerializerResponse
 from sentry.users.models.user import User
 from sentry.users.services.user.model import RpcUser
@@ -61,7 +87,16 @@ from sentry.users.services.user.serial import serialize_generic_user
 from sentry.users.services.user.service import user_service
 from sentry.utils.cache import cache
 from sentry.utils.safe import safe_execute
-from sentry.utils.snuba import aliased_query, raw_query
+from sentry.utils.snuba import aliased_query, get_snuba_column_name, raw_query
+
+if TYPE_CHECKING:
+    from sentry.api.serializers.types import ReleaseSerializerResponse
+    from sentry.integrations.api.serializers.models.external_issue import ExternalIssueResponse
+    from sentry.models.groupinbox import InboxDetails
+    from sentry.models.groupowner import OwnersSerialized
+    from sentry.sentry_apps.api.serializers.platform_external_issue import (
+        PlatformExternalIssueSerializerResponse,
+    )
 
 # TODO(jess): remove when snuba is primary backend
 snuba_tsdb = SnubaTSDB(**settings.SENTRY_TSDB_OPTIONS)
@@ -72,74 +107,245 @@ logger = logging.getLogger(__name__)
 
 def merge_list_dictionaries(
     dict1: MutableMapping[Any, list[Any]], dict2: Mapping[Any, Sequence[Any]]
-):
+) -> None:
     for key, val in dict2.items():
         dict1.setdefault(key, []).extend(val)
 
 
 class GroupAnnotation(TypedDict):
-    displayName: str
-    url: str
+    displayName: Annotated[str, ApiDescription("Display name of the linked external issue")]
+    url: Annotated[str, ApiDescription("URL of the linked external issue")]
 
 
 class GroupStatusDetailsResponseOptional(TypedDict, total=False):
-    autoResolved: bool
-    ignoreCount: int
-    ignoreUntil: datetime
-    ignoreUserCount: int
-    ignoreUserWindow: int
-    ignoreWindow: int
-    actor: UserSerializerResponse
-    inNextRelease: bool
-    inRelease: str
-    inCommit: str
-    pendingEvents: int
-    info: Any
+    ignoreCount: Annotated[
+        int | None,
+        ApiDescription("Number of additional events after which the issue stops being ignored"),
+    ]
+    ignoreUntil: Annotated[
+        datetime | None, ApiDescription("When the issue stops being ignored (ISO 8601)")
+    ]
+    ignoreUserCount: Annotated[
+        int | None,
+        ApiDescription(
+            "Number of additional affected users after which the issue stops being ignored"
+        ),
+    ]
+    ignoreUserWindow: Annotated[
+        int | None, ApiDescription("Time window in minutes for ignoreUserCount")
+    ]
+    ignoreWindow: Annotated[int | None, ApiDescription("Time window in minutes for ignoreCount")]
+    actor: Annotated[
+        UserSerializerResponse | None, ApiDescription("User who ignored or resolved the issue")
+    ]
+    inNextRelease: Annotated[
+        bool, ApiDescription("Whether the issue is resolved in the next release")
+    ]
+    inRelease: Annotated[str, ApiDescription("Version of the release the issue is resolved in")]
+    inCommit: Annotated[str, ApiDescription("Commit the issue is resolved in")]
+    pendingEvents: Annotated[
+        int, ApiDescription("Number of events still waiting to be reprocessed")
+    ]
+    info: Annotated[ReprocessingInfo | None, ApiDescription("Reprocessing progress details")]
 
 
 class GroupProjectResponse(TypedDict):
-    id: str
-    name: str
-    slug: str
-    platform: str | None
+    id: Annotated[NumericId, ApiDescription("ID of the project")]
+    name: Annotated[str, ApiDescription("Name of the project")]
+    slug: Annotated[Slug, ApiDescription("Slug of the project")]
+    platform: Annotated[str | None, ApiDescription("Platform of the project")]
 
 
 class BaseGroupResponseOptional(TypedDict, total=False):
-    isUnhandled: bool
-    count: int
-    userCount: int
-    firstSeen: datetime
-    lastSeen: datetime
+    isUnhandled: Annotated[bool, ApiDescription("Whether the issue includes unhandled events")]
+    count: Annotated[str, ApiDescription("Total number of events in the issue")]
+    userCount: Annotated[int, ApiDescription("Number of users affected by the issue")]
+    firstSeen: Annotated[
+        datetime | None, ApiDescription("When the issue was first seen (ISO 8601)")
+    ]
+    lastSeen: Annotated[datetime | None, ApiDescription("When the issue was last seen (ISO 8601)")]
+    derivedData: Annotated[
+        GroupDerivedDataResponse,
+        ApiDescription(
+            "Additional data derived for the issue. Only included when requested with expand"
+        ),
+    ]
 
 
 class BaseGroupSerializerResponse(BaseGroupResponseOptional):
-    id: str
-    shareId: str
-    shortId: str
-    title: str
-    culprit: str | None
-    permalink: str
-    logger: str | None
-    level: str
-    status: str
-    statusDetails: GroupStatusDetailsResponseOptional
-    substatus: str | None
-    isPublic: bool
-    platform: str | None
-    priority: str | None
-    priorityLockedAt: datetime | None
-    project: GroupProjectResponse
-    type: str
-    issueType: str
-    issueCategory: str
-    metadata: Mapping[str, Any]
-    numComments: int
-    assignedTo: UserSerializerResponse
-    isBookmarked: bool
-    isSubscribed: bool
-    subscriptionDetails: SubscriptionDetails | None
-    hasSeen: bool
-    annotations: Sequence[GroupAnnotation]
+    id: Annotated[NumericId, ApiDescription("ID of the issue")]
+    shareId: Annotated[
+        str | None,
+        ApiDescription("ID used in the issue's public share URL. Null when the issue isn't shared"),
+    ]
+    shortId: Annotated[str | None, ApiDescription("Short ID of the issue, such as PROJECT-1A")]
+    title: Annotated[str, ApiDescription("Title of the issue")]
+    culprit: Annotated[str | None, ApiDescription("Function or module where the issue occurs")]
+    permalink: Annotated[Url, ApiDescription("URL of the issue in Sentry")]
+    logger: Annotated[str | None, ApiDescription("Logger of the issue's events")]
+    level: Annotated[GroupLevelStr, ApiDescription("Severity level of the issue")]
+    status: Annotated[GroupStatusStr, ApiDescription("Issue status")]
+    statusDetails: Annotated[
+        GroupStatusDetailsResponseOptional,
+        ApiDescription(
+            "Details of the issue's status, such as when an ignore expires or which release resolves it"
+        ),
+    ]
+    substatus: Annotated[
+        GroupSubStatusStr | None,
+        ApiDescription("Substatus of the issue, such as ongoing, regressed or escalating"),
+    ]
+    isPublic: Annotated[bool, ApiDescription("Whether the issue is shared publicly")]
+    platform: Annotated[str | None, ApiDescription("Platform of the issue's events")]
+    priority: Annotated[
+        GroupPriorityStr | None, ApiDescription("Priority of the issue: high, medium or low")
+    ]
+    priorityLockedAt: Annotated[
+        datetime | None,
+        ApiDescription(
+            "When the priority was last set manually, which stops automatic priority updates (ISO 8601)"
+        ),
+    ]
+    seerFixabilityScore: Annotated[
+        float | None, ApiDescription("Seer's score for how likely the issue is to be fixable")
+    ]
+    seerAutofixLastTriggered: Annotated[
+        datetime | None,
+        ApiDescription("When Seer Autofix was last triggered for the issue (ISO 8601)"),
+    ]
+    seerExplorerAutofixLastTriggered: Annotated[
+        datetime | None,
+        ApiDescription(
+            "When the Seer explorer agent last completed an Autofix step for the issue (ISO 8601)"
+        ),
+    ]
+    project: Annotated[GroupProjectResponse, ApiDescription("Project the issue belongs to")]
+    type: Annotated[
+        EventTypeStr, ApiDescription("Event type of the issue, such as error or default")
+    ]
+    issueType: Annotated[
+        str, ApiDescription("Issue type, such as error or performance_n_plus_one_db_queries")
+    ]
+    issueCategory: Annotated[str, ApiDescription("Issue category, such as error or performance")]
+    metadata: Annotated[EventMetadataResponse, ApiDescription("Issue metadata")]
+    numComments: Annotated[int, ApiDescription("Number of comments on the issue")]
+    assignedTo: Annotated[
+        ActorSerializerResponse | None, ApiDescription("User or team the issue is assigned to")
+    ]
+    isBookmarked: Annotated[
+        bool, ApiDescription("Whether the requesting user bookmarked the issue")
+    ]
+    isSubscribed: Annotated[
+        bool, ApiDescription("Whether the requesting user is subscribed to the issue")
+    ]
+    subscriptionDetails: Annotated[
+        SubscriptionDetails | None,
+        ApiDescription("Why the requesting user is subscribed to the issue"),
+    ]
+    hasSeen: Annotated[
+        bool,
+        ApiDescription("Whether the requesting user has seen the issue since it last occurred"),
+    ]
+    annotations: Annotated[
+        list[GroupAnnotation], ApiDescription("External issues linked to the issue")
+    ]
+
+
+class GroupReleaseVersionResponse(TypedDict):
+    version: Annotated[str, ApiDescription("Version of the release")]
+
+
+class GroupForecastResponse(TypedDict):
+    data: Annotated[
+        list[int],
+        ApiDescription(
+            "Forecast daily event counts, starting on the day the forecast was generated"
+        ),
+    ]
+    date_added: Annotated[
+        float, ApiDescription("When the forecast was generated, as a Unix timestamp")
+    ]
+
+
+class GroupSeenByResponse(UserSerializerResponse):
+    lastSeen: Annotated[datetime, ApiDescription("When the user last saw the issue (ISO 8601)")]
+
+
+class GroupParticipantResponse(UserSerializerResponse):
+    type: Annotated[Literal["user"], ApiDescription("Kind of participant. Always user")]
+
+
+class GroupDetailsResponseOptional(TypedDict, total=False):
+    # Included by default; removable via `?collapse=release|tags|stats`
+    # A release that no longer exists serializes to just its version.
+    firstRelease: Annotated[
+        ReleaseSerializerResponse | GroupReleaseVersionResponse | None,
+        ApiDescription("First release the issue was seen in. Omitted when release is collapsed"),
+    ]
+    lastRelease: Annotated[
+        ReleaseSerializerResponse | GroupReleaseVersionResponse | None,
+        ApiDescription("Latest release the issue was seen in. Omitted when release is collapsed"),
+    ]
+    tags: Annotated[
+        list[TagKeySerializerResponse],
+        ApiDescription(
+            "Tag keys seen on the issue's events, with their top values. Omitted when tags is collapsed"
+        ),
+    ]
+    stats: Annotated[
+        dict[str, list[list[float]]],
+        ApiDescription(
+            "Event counts for the last 24 hours (hourly) and 30 days (daily), as [timestamp, count] pairs. Omitted when stats is collapsed"
+        ),
+    ]
+    # Opt-in via `?expand=...`
+    inbox: Annotated[
+        InboxDetails | None,
+        ApiDescription("Why the issue is in the inbox. Only included when requested with expand"),
+    ]
+    owners: Annotated[
+        list[OwnersSerialized] | None,
+        ApiDescription("Suggested owners of the issue. Only included when requested with expand"),
+    ]
+    forecast: Annotated[
+        GroupForecastResponse,
+        ApiDescription(
+            "Escalation forecast for the issue. Only included when requested with expand"
+        ),
+    ]
+    integrationIssues: Annotated[
+        list[ExternalIssueResponse],
+        ApiDescription(
+            "External issues linked through integrations. Only included when requested with expand"
+        ),
+    ]
+    sentryAppIssues: Annotated[
+        list[PlatformExternalIssueSerializerResponse],
+        ApiDescription(
+            "External issues linked through Sentry apps. Only included when requested with expand"
+        ),
+    ]
+    latestEventHasAttachments: Annotated[
+        bool,
+        ApiDescription(
+            "Whether the issue's latest event has attachments. Only included when requested with expand"
+        ),
+    ]
+
+
+class GroupDetailsResponse(BaseGroupSerializerResponse, GroupDetailsResponseOptional):
+    activity: Annotated[
+        list[Annotated[dict[str, Any], ApiSchema(group_activity_schema)]],
+        ApiDescription("Recent activity on the issue, newest first"),
+    ]
+    seenBy: Annotated[
+        list[GroupSeenByResponse],
+        ApiDescription("Users who have seen the issue, with when they last saw it"),
+    ]
+    userReportCount: Annotated[int, ApiDescription("Number of user reports for the issue")]
+    participants: Annotated[
+        list[GroupParticipantResponse], ApiDescription("Users participating in the issue")
+    ]
 
 
 class SeenStats(TypedDict):
@@ -147,6 +353,19 @@ class SeenStats(TypedDict):
     first_seen: datetime | None
     last_seen: datetime | None
     user_count: int
+    filtered: NotRequired[SeenStats | None]
+    lifetime: NotRequired[SeenStats | None]
+
+
+class _SeenStatsQueryResult(TypedDict):
+    data: Sequence[Mapping[str, object]]
+
+
+class SeenStatsResponse(TypedDict):
+    count: str
+    userCount: int
+    firstSeen: datetime | None
+    lastSeen: datetime | None
 
 
 def is_seen_stats(o: object) -> TypeGuard[SeenStats]:
@@ -154,12 +373,67 @@ def is_seen_stats(o: object) -> TypeGuard[SeenStats]:
     return isinstance(o, dict) and "times_seen" in o
 
 
+def _make_group_project_response(project: Project) -> GroupProjectResponse:
+    return {
+        "id": numeric_id(project.id),
+        "name": project.name,
+        "slug": slug(project.slug),
+        "platform": project.platform,
+    }
+
+
+GroupStatusStr = Literal[
+    "resolved",
+    "ignored",
+    "pending_deletion",
+    "pending_merge",
+    "reprocessing",
+    "unresolved",
+]
+
+
+def _get_status_label(group: Group) -> GroupStatusStr:
+    status = group.get_status()
+
+    if status == GroupStatus.RESOLVED:
+        return "resolved"
+    elif status == GroupStatus.IGNORED:
+        return "ignored"
+    elif status in [GroupStatus.PENDING_DELETION, GroupStatus.DELETION_IN_PROGRESS]:
+        return "pending_deletion"
+    elif status == GroupStatus.PENDING_MERGE:
+        return "pending_merge"
+    elif status == GroupStatus.REPROCESSING:
+        return "reprocessing"
+    else:
+        return "unresolved"
+
+
+def _get_substatus_label(group: Group) -> GroupSubStatusStr | None:
+    return SUBSTATUS_TO_STR[group.substatus] if group.substatus else None
+
+
+GroupLevelStr = Literal[
+    "sample",
+    "debug",
+    "info",
+    "warning",
+    "error",
+    "fatal",
+    "unknown",
+]
+
+
+def _get_level_label(group: Group) -> GroupLevelStr:
+    return LOG_LEVELS.get(group.level, "unknown")
+
+
 class GroupSerializerBase(Serializer, ABC):
     def __init__(
         self,
-        collapse=None,
-        expand=None,
-    ):
+        collapse: Sequence[str] | None = None,
+        expand: Sequence[str] | None = None,
+    ) -> None:
         self.collapse = collapse
         self.expand = expand
 
@@ -196,7 +470,7 @@ class GroupSerializerBase(Serializer, ABC):
         # making unnecessary queries.
         prefetch_related_objects(item_list, "project__organization")
 
-        if user.is_authenticated and item_list:
+        if has_user(user) and item_list:
             bookmarks = set(
                 GroupBookmark.objects.filter(user_id=user.id, group__in=item_list).values_list(
                     "group_id", flat=True
@@ -232,7 +506,10 @@ class GroupSerializerBase(Serializer, ABC):
                 filter={"user_ids": user_ids, "is_active": True},
                 as_user=serialize_generic_user(user),
             )
-            actors = {id: u for id, u in zip(user_ids, serialized_users)}
+            # `serialize_many` may omit user_ids that are inactive or missing in
+            # the control silo; key by the returned id rather than zipping so
+            # drifted users don't silently misalign with the request ordering.
+            actors = {int(u["id"]): u for u in serialized_users}
         else:
             actors = {}
 
@@ -257,8 +534,6 @@ class GroupSerializerBase(Serializer, ABC):
         # should only have 1 org at this point
         organization_id = organization_id_list[0]
 
-        authorized = self._is_authorized(user, organization_id)
-
         annotations_by_group_id: MutableMapping[int, list[Any]] = defaultdict(list)
         for annotations_by_group in itertools.chain.from_iterable(
             [
@@ -269,6 +544,17 @@ class GroupSerializerBase(Serializer, ABC):
             merge_list_dictionaries(annotations_by_group_id, annotations_by_group)
 
         snuba_stats = self._get_group_snuba_stats(item_list, seen_stats)
+
+        derived_data_by_group_id = (
+            get_bulk_group_derived_data({item.id for item in item_list})
+            if self._expand("derivedData")
+            else {}
+        )
+        if not features.has(
+            "organizations:seer-impact-assessment", organization=item_list[0].organization
+        ):
+            for derived_data in derived_data_by_group_id.values():
+                derived_data.pop("impact", None)
 
         result = {}
         for item in item_list:
@@ -293,19 +579,23 @@ class GroupSerializerBase(Serializer, ABC):
                 "is_bookmarked": item.id in bookmarks,
                 "subscription": subscriptions[item.id],
                 "has_seen": seen_groups.get(item.id, active_date) > active_date,
-                "annotations": self._resolve_and_extend_plugin_annotation(
-                    item, annotations_by_group_id[item.id]
-                ),
+                "annotations": annotations_by_group_id[item.id],
                 "ignore_until": ignore_item,
-                "ignore_actor": actors.get(ignore_item.actor_id) if ignore_item else None,
+                "ignore_actor": (
+                    actors.get(ignore_item.actor_id)
+                    if ignore_item and ignore_item.actor_id is not None
+                    else None
+                ),
                 "resolution": resolution,
                 "resolution_type": resolution_type,
                 "resolution_actor": resolution_actor,
                 "share_id": share_ids.get(item.id),
-                "authorized": authorized,
             }
             if snuba_stats is not None:
                 result[item]["is_unhandled"] = bool(snuba_stats.get(item.id, {}).get("unhandled"))
+
+            if item.id in derived_data_by_group_id:
+                result[item]["derived_data"] = derived_data_by_group_id[item.id]
 
             if seen_stats:
                 result[item].update(seen_stats.get(item, {}))
@@ -323,28 +613,26 @@ class GroupSerializerBase(Serializer, ABC):
         is_subscribed, subscription_details = get_subscription_from_attributes(attrs)
         share_id = attrs["share_id"]
         priority_label = PriorityLevel(obj.priority).to_str() if obj.priority else None
+        issue_category = obj.issue_category.name.lower()
+        qualified_short_id = obj.qualified_short_id
+
         group_dict: BaseGroupSerializerResponse = {
-            "id": str(obj.id),
+            "id": numeric_id(obj.id),
             "shareId": share_id,
-            "shortId": obj.qualified_short_id,
+            "shortId": qualified_short_id,
             "title": obj.title,
             "culprit": obj.culprit,
-            "permalink": permalink,
+            "permalink": absolute_url(permalink),
             "logger": obj.logger or None,
-            "level": LOG_LEVELS.get(obj.level, "unknown"),
+            "level": _get_level_label(obj),
             "status": status_label,
             "statusDetails": status_details,
-            "substatus": SUBSTATUS_TO_STR[obj.substatus] if obj.substatus else None,
+            "substatus": _get_substatus_label(obj),
             "isPublic": share_id is not None,
             "platform": obj.platform,
-            "project": {
-                "id": str(obj.project.id),
-                "name": obj.project.name,
-                "slug": obj.project.slug,
-                "platform": obj.project.platform,
-            },
+            "project": _make_group_project_response(obj.project),
             "type": obj.get_event_type(),
-            "metadata": obj.get_event_metadata(),
+            "metadata": cast(EventMetadataResponse, obj.get_event_metadata()),
             "numComments": obj.num_comments,
             "assignedTo": serialize(attrs["assigned_to"], user, ActorSerializer()),
             "isBookmarked": attrs["is_bookmarked"],
@@ -353,44 +641,53 @@ class GroupSerializerBase(Serializer, ABC):
             "hasSeen": attrs["has_seen"],
             "annotations": attrs["annotations"],
             "issueType": obj.issue_type.slug,
-            "issueCategory": obj.issue_category.name.lower(),
+            "issueCategory": issue_category,
             "priority": priority_label,
             "priorityLockedAt": obj.priority_locked_at,
+            "seerFixabilityScore": obj.seer_fixability_score,
+            "seerAutofixLastTriggered": obj.seer_autofix_last_triggered,
+            "seerExplorerAutofixLastTriggered": obj.seer_explorer_autofix_last_triggered,
         }
 
         # This attribute is currently feature gated
         if "is_unhandled" in attrs:
             group_dict["isUnhandled"] = attrs["is_unhandled"]
+        if "derived_data" in attrs:
+            group_dict["derivedData"] = attrs["derived_data"]
         if is_seen_stats(attrs):
-            group_dict.update(self._convert_seen_stats(attrs))
+            cast("dict[str, Any]", group_dict).update(self._convert_seen_stats(attrs))
         return group_dict
 
     @abstractmethod
     def _seen_stats_error(
-        self, error_issue_list: Sequence[Group], user
+        self, error_issue_list: Sequence[Group], user: User | RpcUser | AnonymousUser
     ) -> Mapping[Group, SeenStats]:
         pass
 
     @abstractmethod
     def _seen_stats_generic(
-        self, generic_issue_list: Sequence[Group], user
+        self, generic_issue_list: Sequence[Group], user: User | RpcUser | AnonymousUser
     ) -> Mapping[Group, SeenStats]:
         pass
 
-    def _expand(self, key) -> bool:
+    def _expand(self, key: str) -> bool:
         if self.expand is None:
             return False
 
         return key in self.expand
 
-    def _collapse(self, key) -> bool:
+    def _collapse(self, key: str) -> bool:
         if self.collapse is None:
             return False
         return key in self.collapse
 
-    def _get_status(self, attrs: Mapping[str, Any], obj: Group):
+    def _get_status(
+        self,
+        attrs: Mapping[str, Any],
+        obj: Group,
+    ) -> tuple[GroupStatusDetailsResponseOptional, GroupStatusStr]:
         status = obj.status
-        status_details = {}
+        status_details: GroupStatusDetailsResponseOptional = {}
         if attrs["ignore_until"]:
             snooze = attrs["ignore_until"]
             if snooze.is_valid(group=obj):
@@ -417,10 +714,7 @@ class GroupSerializerBase(Serializer, ABC):
                 )
             else:
                 status = GroupStatus.UNRESOLVED
-        if status == GroupStatus.UNRESOLVED and obj.is_over_resolve_age():
-            # When an issue is over the auto-resolve age but the task has not yet run
-            status = GroupStatus.RESOLVED
-            status_details["autoResolved"] = True
+        status_label: GroupStatusStr
         if status == GroupStatus.RESOLVED:
             status_label = "resolved"
             if attrs["resolution_type"] == "release":
@@ -447,7 +741,9 @@ class GroupSerializerBase(Serializer, ABC):
             status_label = "unresolved"
         return status_details, status_label
 
-    def _get_seen_stats(self, item_list: Sequence[Group], user) -> Mapping[Group, SeenStats] | None:
+    def _get_seen_stats(
+        self, item_list: Sequence[Group], user: User | RpcUser | AnonymousUser
+    ) -> Mapping[Group, SeenStats] | None:
         """
         Returns a dictionary keyed by item that includes:
             - times_seen
@@ -478,11 +774,11 @@ class GroupSerializerBase(Serializer, ABC):
 
     def _get_group_snuba_stats(
         self, item_list: Sequence[Group], seen_stats: Mapping[Group, SeenStats] | None
-    ):
+    ) -> dict[int, dict[str, bool | None]] | None:
         if self._collapse("unhandled") and len(item_list) > 0:
             return None
         start = self._get_start_from_seen_stats(seen_stats)
-        unhandled = {}
+        unhandled: dict[int, bool | None] = {}
 
         cache_keys = []
         for item in item_list:
@@ -492,12 +788,16 @@ class GroupSerializerBase(Serializer, ABC):
         for item, cache_key in zip(item_list, cache_keys):
             unhandled[item.id] = cache_data.get(cache_key)
 
-        filter_keys: dict[str, list[int]] = {}
+        filter_keys: dict[str, Sequence[int]] = {}
+        project_ids: list[int] = []
+        group_ids: list[int] = []
         for item in item_list:
             if unhandled.get(item.id) is not None:
                 continue
-            filter_keys.setdefault("project_id", []).append(item.project_id)
-            filter_keys.setdefault("group_id", []).append(item.id)
+            project_ids.append(item.project_id)
+            group_ids.append(item.id)
+        if project_ids:
+            filter_keys = {"project_id": project_ids, "group_id": group_ids}
 
         if filter_keys:
             rv = raw_query(
@@ -519,18 +819,21 @@ class GroupSerializerBase(Serializer, ABC):
                     {"organization_id": item_list[0].project.organization_id} if item_list else None
                 ),
             )
+            to_cache: dict[str, bool | None] = {}
             for x in rv["data"]:
                 unhandled[x["group_id"]] = x["unhandled"]
+                to_cache[f"group-mechanism-handled:{x['group_id']}"] = x["unhandled"]
 
-                # cache the handled flag for 60 seconds.  This is broadly in line with
-                # the time we give for buffer flushes so the user experience is somewhat
-                # consistent here.
-                cache.set("group-mechanism-handled:%d" % x["group_id"], x["unhandled"], 60)
+            # cache the handled flag for 60 seconds.  This is broadly in line with
+            # the time we give for buffer flushes so the user experience is somewhat
+            # consistent here.
+            if to_cache:
+                cache.set_many(to_cache, 60)
 
         return {group_id: {"unhandled": unhandled} for group_id, unhandled in unhandled.items()}
 
     @staticmethod
-    def _get_start_from_seen_stats(seen_stats: Mapping[Group, SeenStats] | None):
+    def _get_start_from_seen_stats(seen_stats: Mapping[Group, SeenStats] | None) -> datetime:
         # Try to figure out what is a reasonable time frame to look into stats,
         # based on a given "seen stats".  We try to pick a day prior to the earliest last seen,
         # but it has to be at least 14 days, and not more than 90 days ago.
@@ -602,7 +905,7 @@ class GroupSerializerBase(Serializer, ABC):
 
     @staticmethod
     def _resolve_resolutions(
-        groups: Sequence[Group], user
+        groups: Sequence[Group], user: User | RpcUser | AnonymousUser
     ) -> tuple[Mapping[int, Sequence[Any]], Mapping[int, Any]]:
         resolved_groups = [i for i in groups if i.status == GroupStatus.RESOLVED]
         if not resolved_groups:
@@ -633,7 +936,8 @@ class GroupSerializerBase(Serializer, ABC):
             )
         )
         _commit_resolutions = {
-            i.group_id: d for i, d in zip(commit_results, serialize(commit_results, user))  # type: ignore[attr-defined]  # django-stubs
+            i.group_id: d  # type: ignore[attr-defined]  # django-stubs
+            for i, d in zip(commit_results, serialize(commit_results, user))
         }
 
         return _release_resolutions, _commit_resolutions
@@ -652,11 +956,32 @@ class GroupSerializerBase(Serializer, ABC):
     def _resolve_integration_annotations(
         org_id: int, groups: Sequence[Group]
     ) -> Sequence[Mapping[int, Sequence[Any]]]:
-        from sentry.integrations.base import IntegrationFeatures
+        group_ids_by_external_issue_id: dict[int, list[int]] = defaultdict(list)
+        for group_id, linked_id in GroupLink.objects.filter(
+            group_id__in=[group.id for group in groups],
+            linked_type=GroupLink.LinkedType.issue,
+            relationship=GroupLink.Relationship.references,
+        ).values_list("group_id", "linked_id"):
+            group_ids_by_external_issue_id[linked_id].append(group_id)
+
+        # The cross-silo issue tracking lookups below will never have results
+        # without GroupLink rows, skip the lookup in that case.
+        if not group_ids_by_external_issue_id:
+            return []
+
+        external_issues_by_integration_id: dict[int, list[ExternalIssue]] = defaultdict(list)
+        for external_issue in ExternalIssue.objects.filter(
+            id__in=group_ids_by_external_issue_id, organization_id=org_id
+        ):
+            external_issues_by_integration_id[external_issue.integration_id].append(external_issue)
+
+        if not external_issues_by_integration_id:
+            return []
 
         integration_annotations = []
-        # find all the integration installs that have issue tracking
-        integrations = integration_service.get_integrations(organization_id=org_id)
+        integrations = integration_service.get_integrations(
+            organization_id=org_id, integration_ids=list(external_issues_by_integration_id)
+        )
         for integration in integrations:
             if not (
                 integration.has_feature(feature=IntegrationFeatures.ISSUE_BASIC)
@@ -666,79 +991,28 @@ class GroupSerializerBase(Serializer, ABC):
 
             install = integration.get_installation(organization_id=org_id)
             assert isinstance(install, IssueBasicIntegration), install
-            local_annotations_by_group_id = (
-                safe_execute(install.get_annotations_for_group_list, group_list=groups) or {}
+            external_issues = external_issues_by_integration_id[integration.id]
+            annotations = (
+                safe_execute(install.map_external_issues_to_annotations, external_issues) or []
             )
+            local_annotations_by_group_id: dict[int, list[Any]] = defaultdict(list)
+            for external_issue, annotation in zip(external_issues, annotations):
+                for group_id in group_ids_by_external_issue_id[external_issue.id]:
+                    local_annotations_by_group_id[group_id].append(annotation)
             integration_annotations.append(local_annotations_by_group_id)
 
         return integration_annotations
 
     @staticmethod
-    def _resolve_and_extend_plugin_annotation(
-        item: Group, current_annotations: list[Any]
-    ) -> Sequence[Any]:
-        from sentry.plugins.base import plugins
-
-        annotations_for_group = []
-        annotations_for_group.extend(current_annotations)
-
-        # add the annotations for plugins
-        # note that the model GroupMeta(where all the information is stored) is already cached at the start of
-        # `get_attrs`, so these for loops doesn't make a bunch of queries
-        for plugin in plugins.for_project(project=item.project, version=1):
-            if is_plugin_deprecated(plugin, item.project):
-                continue
-            safe_execute(plugin.tags, None, item, annotations_for_group)
-        for plugin in plugins.for_project(project=item.project, version=2):
-            annotations_for_group.extend(safe_execute(plugin.get_annotations, group=item) or ())
-
-        return annotations_for_group
-
-    @staticmethod
-    def _is_authorized(user, organization_id: int):
-        # If user is not logged in and member of the organization,
-        # do not return the permalink which contains private information i.e. org name.
-        request = env.request
-        if request and is_active_superuser(request) and request.user.id == user.id:
-            return True
-
-        # If user is a sentry_app then it's a proxy user meaning we can't do a org lookup via `get_orgs()`
-        # because the user isn't an org member. Instead we can use the auth token and the installation
-        # it's associated with to find out what organization the token has access to.
-        if (
-            request is not None
-            and getattr(request.user, "is_sentry_app", False)
-            and request.auth is not None
-            and request.auth.kind == "api_token"
-            and request.auth.token_has_org_access(organization_id)
+    def _get_permalink(attrs: Mapping[str, object], obj: Group) -> str:
+        with traces.start_span(
+            name="GroupSerializerBase.serialize.permalink.build",
+            attributes={"sentry.op": "GroupSerializerBase.serialize.permalink.build"},
         ):
-            return True
-
-        if (
-            request
-            and user.is_anonymous
-            and hasattr(request, "auth")
-            and is_org_auth_token_auth(request.auth)
-        ):
-            return request.auth.organization_id == organization_id
-
-        return (
-            user.is_authenticated
-            and OrganizationMember.objects.filter(
-                user_id=user.id, organization_id=organization_id
-            ).exists()
-        )
+            return obj.get_absolute_url()
 
     @staticmethod
-    def _get_permalink(attrs, obj: Group):
-        if attrs["authorized"]:
-            with sentry_sdk.start_span(op="GroupSerializerBase.serialize.permalink.build"):
-                return obj.get_absolute_url()
-        else:
-            return None
-
-    @staticmethod
-    def _convert_seen_stats(attrs: SeenStats):
+    def _convert_seen_stats(attrs: SeenStats) -> SeenStatsResponse:
         return {
             "count": str(attrs["times_seen"]),
             "userCount": attrs["user_count"],
@@ -776,14 +1050,16 @@ class _EnvironmentSeenStatsFunc(Protocol):
 class GroupSerializer(GroupSerializerBase):
     def __init__(
         self,
-        collapse=None,
-        expand=None,
+        collapse: Sequence[str] | None = None,
+        expand: Sequence[str] | None = None,
         environment_func: Callable[[], Environment | None] | None = None,
-    ):
+    ) -> None:
         GroupSerializerBase.__init__(self, collapse=collapse, expand=expand)
         self.environment_func = environment_func if environment_func is not None else lambda: None
 
-    def _seen_stats_error(self, item_list, user) -> Mapping[Group, SeenStats]:
+    def _seen_stats_error(
+        self, item_list: Sequence[Group], user: User | RpcUser | AnonymousUser
+    ) -> Mapping[Group, SeenStats]:
         return self.__seen_stats_impl(
             item_list,
             tagstore.backend.get_groups_user_counts,
@@ -791,7 +1067,7 @@ class GroupSerializer(GroupSerializerBase):
         )
 
     def _seen_stats_generic(
-        self, generic_issue_list: Sequence[Group], user
+        self, generic_issue_list: Sequence[Group], user: User | RpcUser | AnonymousUser
     ) -> Mapping[Group, SeenStats]:
         return self.__seen_stats_impl(
             generic_issue_list,
@@ -817,15 +1093,17 @@ class GroupSerializer(GroupSerializerBase):
 
         project_id = issue_list[0].project_id
         item_ids = [g.id for g in issue_list]
-        tenant_ids = {"organization_id": issue_list[0].project.organization_id}
+        tenant_ids: dict[str, str | int] = {
+            "organization_id": issue_list[0].project.organization_id
+        }
         user_counts: Mapping[int, int] = user_counts_func(
             [project_id],
             item_ids,
             environment_ids=[environment.id] if environment is not None else None,
             tenant_ids=tenant_ids,
         )
-        first_seen: MutableMapping[int, datetime] = {}
-        last_seen: MutableMapping[int, datetime] = {}
+        first_seen: MutableMapping[int, datetime | None] = {}
+        last_seen: MutableMapping[int, datetime | None] = {}
         times_seen: MutableMapping[int, int] = {}
 
         if environment is not None:
@@ -860,15 +1138,24 @@ class GroupSerializer(GroupSerializerBase):
 
 
 class SharedGroupSerializerResponse(TypedDict):
-    culprit: str | None
-    id: str
-    isUnhandled: bool | None
-    issueCategory: str
-    permalink: str
-    shortId: str
-    title: str
-    latestEvent: dict[str, Any]
-    project: dict[str, Any]
+    culprit: Annotated[str | None, ApiDescription("Function or module where the issue occurs")]
+    id: Annotated[str, ApiDescription("ID of the issue")]
+    isUnhandled: Annotated[
+        bool | None,
+        ApiDescription("Whether the issue includes unhandled events. Null when it isn't known"),
+    ]
+    issueCategory: Annotated[str, ApiDescription("Issue category, such as error or performance")]
+    permalink: Annotated[Url, ApiDescription("URL of the issue in Sentry")]
+    shortId: Annotated[str | None, ApiDescription("Short ID of the issue, such as PROJECT-1A")]
+    title: Annotated[str, ApiDescription("Title of the issue")]
+    latestEvent: Annotated[
+        SharedEventSerializerResponse | None,
+        ApiDescription(
+            "Latest event of the issue, without its user, tags, contexts, SDK, extra data, "
+            "processing errors or breadcrumbs. Null when the issue has no stored event"
+        ),
+    ]
+    project: Annotated[SharedProjectSerializerResponse, ApiDescription("Project of the issue")]
 
 
 class SharedGroupSerializer(GroupSerializer):
@@ -903,6 +1190,8 @@ SKIP_SNUBA_FIELDS = frozenset(
     (
         "status",
         "substatus",
+        "detector",  # TODO - delete this once the UI has been updated
+        "monitor",
         "bookmarked_by",
         "assigned_to",
         "for_review",
@@ -915,6 +1204,10 @@ SKIP_SNUBA_FIELDS = frozenset(
         "issue.category",
         "issue.priority",
         "issue.type",
+        "issue.seer_actionability",
+        "issue.seer_last_run",
+        "issue.progress",
+        "issue.autofix_state",
     )
 )
 
@@ -924,6 +1217,7 @@ class GroupSerializerSnuba(GroupSerializerBase):
         *SKIP_SNUBA_FIELDS,
         "last_seen",
         "times_seen",
+        "user_count",
         "date",
         "timestamp",  # We merge this with start/end, so don't want to include it as its own
         # condition
@@ -938,12 +1232,12 @@ class GroupSerializerSnuba(GroupSerializerBase):
         environment_ids: list[int] | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
-        search_filters=None,
-        collapse=None,
-        expand=None,
-        organization_id=None,
-        project_ids=None,
-    ):
+        search_filters: Sequence[SearchFilter] | None = None,
+        collapse: Sequence[str] | None = None,
+        expand: Sequence[str] | None = None,
+        organization_id: int | None = None,
+        project_ids: list[int] | None = None,
+    ) -> None:
         super().__init__(collapse=collapse, expand=expand)
         from sentry.search.snuba.executors import get_search_filter
 
@@ -980,15 +1274,19 @@ class GroupSerializerSnuba(GroupSerializerBase):
 
         conditions = []
         if search_filters is not None:
+            params = cast(
+                FilterConvertParams,
+                {
+                    "organization_id": organization_id,
+                    "project_id": project_ids,
+                    "environment_id": environment_ids,
+                },
+            )
             for search_filter in search_filters:
                 if search_filter.key.name not in self.skip_snuba_fields:
                     formatted_conditions, projects_to_filter, group_ids = format_search_filter(
                         search_filter,
-                        params={
-                            "organization_id": organization_id,
-                            "project_id": project_ids,
-                            "environment_id": environment_ids,
-                        },
+                        params=params,
                     )
 
                     # if no re-formatted conditions, use fallback method
@@ -998,11 +1296,7 @@ class GroupSerializerSnuba(GroupSerializerBase):
                     elif group_ids:
                         new_condition = convert_search_filter_to_snuba_query(
                             search_filter,
-                            params={
-                                "organization_id": organization_id,
-                                "project_id": project_ids,
-                                "environment_id": environment_ids,
-                            },
+                            params=params,
                         )
 
                     if new_condition:
@@ -1010,7 +1304,7 @@ class GroupSerializerSnuba(GroupSerializerBase):
         self.conditions = conditions
 
     def _seen_stats_error(
-        self, error_issue_list: Sequence[Group], user
+        self, error_issue_list: Sequence[Group], user: User | RpcUser | AnonymousUser
     ) -> Mapping[Group, SeenStats]:
         return self._parse_seen_stats_results(
             self._execute_error_seen_stats_query(
@@ -1026,7 +1320,7 @@ class GroupSerializerSnuba(GroupSerializerBase):
         )
 
     def _seen_stats_generic(
-        self, generic_issue_list: Sequence[Group], user
+        self, generic_issue_list: Sequence[Group], user: User | RpcUser | AnonymousUser
     ) -> Mapping[Group, SeenStats]:
         return self._parse_seen_stats_results(
             self._execute_generic_seen_stats_query(
@@ -1043,8 +1337,12 @@ class GroupSerializerSnuba(GroupSerializerBase):
 
     @staticmethod
     def _execute_error_seen_stats_query(
-        item_list, start=None, end=None, conditions=None, environment_ids=None
-    ):
+        item_list: Sequence[Group],
+        start: datetime | None = None,
+        end: datetime | None = None,
+        conditions: Sequence[Sequence[object]] | None = None,
+        environment_ids: list[int] | None = None,
+    ) -> _SeenStatsQueryResult:
         project_ids = list({item.project_id for item in item_list})
         group_ids = [item.id for item in item_list]
         aggregations = [
@@ -1053,28 +1351,37 @@ class GroupSerializerSnuba(GroupSerializerBase):
             ["max", "timestamp", "last_seen"],
             ["uniq", "tags[sentry:user]", "count"],
         ]
+
         filters = {"project_id": project_ids, "group_id": group_ids}
         if environment_ids:
             filters["environment"] = environment_ids
 
-        return aliased_query(
-            dataset=Dataset.Events,
-            start=start,
-            end=end,
-            groupby=["group_id"],
-            conditions=conditions,
-            filter_keys=filters,
-            aggregations=aggregations,
-            referrer="serializers.GroupSerializerSnuba._execute_error_seen_stats_query",
-            tenant_ids=(
-                {"organization_id": item_list[0].project.organization_id} if item_list else None
+        return cast(
+            _SeenStatsQueryResult,
+            aliased_query(
+                dataset=Dataset.Events,
+                start=start,
+                end=end,
+                groupby=["group_id"],
+                conditions=conditions,
+                filter_keys=filters,
+                aggregations=aggregations,
+                condition_resolver=get_snuba_column_name,
+                referrer="serializers.GroupSerializerSnuba._execute_error_seen_stats_query",
+                tenant_ids=(
+                    {"organization_id": item_list[0].project.organization_id} if item_list else None
+                ),
             ),
         )
 
     @staticmethod
     def _execute_generic_seen_stats_query(
-        item_list, start=None, end=None, conditions=None, environment_ids=None
-    ):
+        item_list: Sequence[Group],
+        start: datetime | None = None,
+        end: datetime | None = None,
+        conditions: Sequence[Sequence[object]] | None = None,
+        environment_ids: list[int] | None = None,
+    ) -> _SeenStatsQueryResult:
         project_ids = list({item.project_id for item in item_list})
         group_ids = [item.id for item in item_list]
         aggregations = [
@@ -1086,24 +1393,32 @@ class GroupSerializerSnuba(GroupSerializerBase):
         filters = {"project_id": project_ids, "group_id": group_ids}
         if environment_ids:
             filters["environment"] = environment_ids
-        return aliased_query(
-            dataset=Dataset.IssuePlatform,
-            start=start,
-            end=end,
-            groupby=["group_id"],
-            conditions=conditions,
-            filter_keys=filters,
-            aggregations=aggregations,
-            referrer="serializers.GroupSerializerSnuba._execute_generic_seen_stats_query",
-            tenant_ids=(
-                {"organization_id": item_list[0].project.organization_id} if item_list else None
+
+        return cast(
+            _SeenStatsQueryResult,
+            aliased_query(
+                dataset=Dataset.IssuePlatform,
+                start=start,
+                end=end,
+                groupby=["group_id"],
+                conditions=conditions,
+                filter_keys=filters,
+                aggregations=aggregations,
+                condition_resolver=get_snuba_column_name,
+                referrer="serializers.GroupSerializerSnuba._execute_generic_seen_stats_query",
+                tenant_ids=(
+                    {"organization_id": item_list[0].project.organization_id} if item_list else None
+                ),
             ),
         )
 
     @staticmethod
     def _parse_seen_stats_results(
-        result, item_list, use_result_first_seen_times_seen, environment_ids=None
-    ):
+        result: _SeenStatsQueryResult,
+        item_list: Sequence[Group],
+        use_result_first_seen_times_seen: bool,
+        environment_ids: list[int] | None = None,
+    ) -> Mapping[Group, SeenStats]:
         seen_data = {
             issue["group_id"]: fix_tag_value_data(
                 dict(filter(lambda key: key[0] != "group_id", issue.items()))
@@ -1139,3 +1454,67 @@ class GroupSerializerSnuba(GroupSerializerBase):
             }
             for item in item_list
         }
+
+
+class SimpleGroupSerializerResponse(TypedDict):
+    id: Annotated[NumericId, ApiDescription("ID of the issue")]
+    title: Annotated[str, ApiDescription("Title of the issue")]
+    culprit: Annotated[str | None, ApiDescription("Function or module where the issue occurs")]
+    shortId: Annotated[str | None, ApiDescription("Short ID of the issue, such as PROJECT-1A")]
+    level: Annotated[GroupLevelStr, ApiDescription("Severity level of the issue")]
+    status: Annotated[GroupStatusStr, ApiDescription("Issue status")]
+    substatus: Annotated[
+        GroupSubStatusStr | None,
+        ApiDescription("Substatus of the issue, such as ongoing, regressed or escalating"),
+    ]
+    platform: Annotated[str | None, ApiDescription("Platform of the issue's events")]
+    project: Annotated[GroupProjectResponse, ApiDescription("Project the issue belongs to")]
+    type: Annotated[
+        EventTypeStr, ApiDescription("Event type of the issue, such as error or default")
+    ]
+    issueType: Annotated[
+        str, ApiDescription("Issue type, such as error or performance_n_plus_one_db_queries")
+    ]
+    issueCategory: Annotated[str, ApiDescription("Issue category, such as error or performance")]
+    metadata: Annotated[EventMetadataResponse, ApiDescription("Issue metadata")]
+    numComments: Annotated[int, ApiDescription("Number of comments on the issue")]
+    firstSeen: Annotated[
+        datetime | None, ApiDescription("When the issue was first seen (ISO 8601)")
+    ]
+    lastSeen: Annotated[datetime | None, ApiDescription("When the issue was last seen (ISO 8601)")]
+
+
+class SimpleGroupSerializer(Serializer[SimpleGroupSerializerResponse]):
+    """
+    A serializer that only returns the most basic information about a group.
+    It should make minimal queries to the database.
+    """
+
+    def serialize(
+        self,
+        obj: Group,
+        attrs: Mapping[str, Any],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: Any,
+    ) -> SimpleGroupSerializerResponse:
+        issue_category = obj.issue_category.name.lower()
+        qualified_short_id = obj.qualified_short_id
+
+        return SimpleGroupSerializerResponse(
+            id=numeric_id(obj.id),
+            title=obj.title,
+            culprit=obj.culprit,
+            shortId=qualified_short_id,
+            level=_get_level_label(obj),
+            status=_get_status_label(obj),
+            substatus=_get_substatus_label(obj),
+            platform=obj.platform,
+            project=_make_group_project_response(obj.project),
+            type=obj.get_event_type(),
+            issueType=obj.issue_type.slug,
+            issueCategory=issue_category,
+            metadata=cast(EventMetadataResponse, obj.get_event_metadata()),
+            numComments=obj.num_comments,
+            firstSeen=obj.first_seen,
+            lastSeen=obj.last_seen,
+        )

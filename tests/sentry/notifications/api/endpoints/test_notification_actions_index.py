@@ -6,6 +6,7 @@ import responses
 from rest_framework import serializers, status
 
 from sentry.api.serializers.base import serialize
+from sentry.constants import ALL_ACCESS_PROJECTS_SLUG
 from sentry.integrations.pagerduty.utils import add_service
 from sentry.models.organizationmemberteam import OrganizationMemberTeam
 from sentry.notifications.models.notificationaction import (
@@ -27,7 +28,8 @@ ActionRegistrationT = TypeVar("ActionRegistrationT", bound=ActionRegistration)
 
 class _Query(TypedDict, total=False):
     triggerType: str
-    project: int
+    project: int | str
+    projectSlug: str
 
 
 class _QueryResult(TypedDict):
@@ -36,7 +38,7 @@ class _QueryResult(TypedDict):
 
 
 def _mock_register(
-    data: MutableMapping[str, Any]
+    data: MutableMapping[str, Any],
 ) -> Callable[[type[ActionRegistrationT]], type[ActionRegistrationT]]:
     trigger_type = ActionTrigger.get_value(data["triggerType"])
     service_type = ActionService.get_value(data["serviceType"])
@@ -55,7 +57,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
     endpoint = "sentry-api-0-organization-notification-actions"
 
     @patch.dict(NotificationAction._registry, {})
-    def setUp(self):
+    def setUp(self) -> None:
         self.user = self.create_user("thepaleking@hk.com")
         self.organization = self.create_organization(name="hallownest", owner=self.user)
         self.other_organization = self.create_organization(name="pharloom", owner=self.user)
@@ -75,7 +77,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         }
         self.login_as(user=self.user)
 
-    def test_get_simple(self):
+    def test_get_simple(self) -> None:
         notif_actions = [
             self.create_notification_action(organization=self.organization),
             self.create_notification_action(organization=self.organization),
@@ -91,12 +93,31 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         for action in notif_actions:
             assert serialize(action) in response.data
 
+    def test_get_project_slug_all_includes_org_actions(self) -> None:
+        project_notif_action = self.create_notification_action(
+            organization=self.organization,
+            projects=self.projects,
+        )
+        org_notif_action = self.create_notification_action(organization=self.organization)
+        other_notif_action = self.create_notification_action(organization=self.other_organization)
+
+        response = self.get_success_response(
+            self.organization.slug,
+            status_code=status.HTTP_200_OK,
+            qs_params={"projectSlug": ALL_ACCESS_PROJECTS_SLUG},
+        )
+
+        assert len(response.data) == 2
+        assert serialize(project_notif_action) in response.data
+        assert serialize(org_notif_action) in response.data
+        assert serialize(other_notif_action) not in response.data
+
     @patch.object(
         NotificationAction,
         "get_trigger_types",
         return_value=[(0, "teacher"), (1, "watcher"), (2, "beast")],
     )
-    def test_get_with_queries(self, mock_trigger_types):
+    def test_get_with_queries(self, mock_trigger_types: MagicMock) -> None:
         project = self.create_project(name="deepnest", organization=self.organization)
         no_team_project = self.create_project(
             name="waterways", organization=self.organization, teams=[]
@@ -133,6 +154,15 @@ class NotificationActionsIndexEndpointTest(APITestCase):
                 "query": {"project": project.id},
                 "result": {na2, na3},
             },
+            "regular project slug": {
+                "query": {"project": project.slug},
+                "result": {na2, na3},
+            },
+            "empty project": {"query": {"project": ""}, "result": {na1, na2, na3, na4}},
+            "empty project slug": {
+                "query": {"projectSlug": ""},
+                "result": {na1, na2, na3, na4},
+            },
             "regular trigger": {
                 "query": {"triggerType": "teacher"},
                 "result": {na1, na2, na4},
@@ -162,7 +192,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
             for action in data["result"]:
                 assert serialize(action) in response.data
 
-    def test_post_missing_fields(self):
+    def test_post_missing_fields(self) -> None:
         required_fields = ["serviceType", "triggerType"]
         response = self.get_error_response(
             self.organization.slug,
@@ -172,7 +202,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         for field in required_fields:
             assert field in response.data
 
-    def test_post_invalid_types(self):
+    def test_post_invalid_types(self) -> None:
         invalid_types = {
             "serviceType": "stag",
             "triggerType": "ascension",
@@ -190,7 +220,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
             )
             assert type_key in response.data
 
-    def test_post_invalid_integration(self):
+    def test_post_invalid_integration(self) -> None:
         data = {**self.base_data}
 
         # Unknown integration
@@ -216,7 +246,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         )
         assert "integrationId" in response.data
 
-    def test_post_invalid_projects(self):
+    def test_post_invalid_projects(self) -> None:
         data = {**self.base_data}
 
         # Unknown project
@@ -239,7 +269,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         )
         assert "projects" in response.data
 
-    def test_post_no_project_access(self):
+    def test_post_no_project_access(self) -> None:
         user = self.create_user("hornet@hk.com")
         self.create_member(user=user, organization=self.organization)
         self.login_as(user)
@@ -254,7 +284,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
             **data,
         )
 
-    def test_post_org_member(self):
+    def test_post_org_member(self) -> None:
         user = self.create_user("hornet@hk.com")
         self.create_member(user=user, organization=self.organization, teams=[self.team])
         self.login_as(user)
@@ -270,7 +300,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         )
 
     @patch.dict(NotificationAction._registry, {})
-    def test_post_raises_validation_from_registry(self):
+    def test_post_raises_validation_from_registry(self) -> None:
         error_message = "oops-idea-installed"
 
         class MockActionRegistration(ActionRegistration):
@@ -296,7 +326,9 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         body={"ok": True, "channel": "CABC123", "scheduled_message_id": "Q1298393284"},
     )
     @mock_slack_response("chat_deleteScheduledMessage", body={"ok": True})
-    def test_post_with_slack_validation(self, mock_delete, mock_schedule):
+    def test_post_with_slack_validation(
+        self, mock_delete: MagicMock, mock_schedule: MagicMock
+    ) -> None:
         class MockActionRegistration(ActionRegistration):
             def fire(self, data: Any) -> None:
                 raise NotImplementedError
@@ -324,7 +356,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         assert response.data["targetIdentifier"] == channel_id
 
     @patch.dict(NotificationAction._registry, {})
-    def test_post_with_pagerduty_validation(self):
+    def test_post_with_pagerduty_validation(self) -> None:
         class MockActionRegistration(ActionRegistration):
             def fire(self, data: Any) -> None:
                 raise NotImplementedError
@@ -392,8 +424,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         assert response.data["targetDisplay"] == service["service_name"]
 
     @patch.dict(NotificationAction._registry, {})
-    def test_post_simple(self):
-
+    def test_post_simple(self) -> None:
         class MockActionRegistration(ActionRegistration):
             validate_action = MagicMock()
 
@@ -423,7 +454,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         assert len(notif_action_projects) == len(self.projects)
 
     @patch.dict(NotificationAction._registry, {})
-    def test_post_org_admin(self):
+    def test_post_org_admin(self) -> None:
         user = self.create_user()
         self.create_member(organization=self.organization, user=user, role="admin")
         self.login_as(user)
@@ -431,7 +462,7 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         self.test_post_simple()
 
     @patch.dict(NotificationAction._registry, {})
-    def test_post_team_admin__success(self):
+    def test_post_team_admin__success(self) -> None:
         user = self.create_user()
         member = self.create_member(organization=self.organization, user=user, role="member")
         OrganizationMemberTeam.objects.create(
@@ -442,7 +473,44 @@ class NotificationActionsIndexEndpointTest(APITestCase):
         self.test_post_simple()
 
     @patch.dict(NotificationAction._registry, {})
-    def test_post_team_admin__missing_access(self):
+    def test_post_team_admin__success_with_project_ids(self) -> None:
+        user = self.create_user()
+        member = self.create_member(organization=self.organization, user=user, role="member")
+        OrganizationMemberTeam.objects.create(
+            team=self.team, organizationmember=member, role="admin"
+        )
+        self.login_as(user)
+
+        class MockActionRegistration(ActionRegistration):
+            validate_action = MagicMock()
+
+            def fire(self, data: Any) -> None:
+                raise NotImplementedError
+
+        registration = MockActionRegistration
+        _mock_register(self.base_data)(registration)
+
+        data = {
+            **self.base_data,
+            "projects": [self.projects[0].id, str(self.projects[1].id)],
+        }
+        response = self.get_success_response(
+            self.organization.slug,
+            status_code=status.HTTP_201_CREATED,
+            method="POST",
+            **data,
+        )
+
+        registration.validate_action.assert_called()
+        notif_action_projects = NotificationActionProject.objects.filter(
+            action_id=response.data["id"]
+        )
+        assert {action_project.project_id for action_project in notif_action_projects} == {
+            project.id for project in self.projects
+        }
+
+    @patch.dict(NotificationAction._registry, {})
+    def test_post_team_admin__missing_access(self) -> None:
         user = self.create_user()
         member = self.create_member(organization=self.organization, user=user, role="member")
         OrganizationMemberTeam.objects.create(
@@ -476,6 +544,47 @@ class NotificationActionsIndexEndpointTest(APITestCase):
             **data,
         )
 
+        assert (
+            "You do not have permission to create notification actions for projects"
+            in response.data["detail"]
+        )
+
+    @patch.dict(NotificationAction._registry, {})
+    def test_post_team_admin__missing_access_with_project_id(self) -> None:
+        user = self.create_user()
+        member = self.create_member(organization=self.organization, user=user, role="member")
+        OrganizationMemberTeam.objects.create(
+            team=self.team, organizationmember=member, role="admin"
+        )
+        self.login_as(user)
+
+        non_admin_project = self.create_project(
+            organization=self.organization, teams=[self.create_team()]
+        )
+
+        class MockActionRegistration(ActionRegistration):
+            validate_action = MagicMock()
+
+            def fire(self, data: Any) -> None:
+                raise NotImplementedError
+
+        registration = MockActionRegistration
+        _mock_register(self.base_data)(registration)
+
+        data = {
+            **self.base_data,
+            "projects": [self.projects[0].id, non_admin_project.id],
+        }
+
+        assert not registration.validate_action.called
+        response = self.get_error_response(
+            self.organization.slug,
+            status_code=status.HTTP_403_FORBIDDEN,
+            method="POST",
+            **data,
+        )
+
+        assert not registration.validate_action.called
         assert (
             "You do not have permission to create notification actions for projects"
             in response.data["detail"]

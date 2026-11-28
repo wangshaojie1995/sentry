@@ -1,4 +1,4 @@
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from rest_framework.response import Response
 
@@ -8,28 +8,36 @@ from sentry.integrations.models.integration import Integration
 from sentry.integrations.source_code_management.issues import SourceCodeIssueIntegration
 from sentry.integrations.source_code_management.metrics import SCMIntegrationInteractionType
 from sentry.integrations.source_code_management.search import SourceCodeSearchEndpoint
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.shared_integrations.exceptions import ApiError
 
 T = TypeVar("T", bound=SourceCodeIssueIntegration)
 
+if TYPE_CHECKING:
+    _SearchEndpointBase = SourceCodeSearchEndpoint[GitlabIntegration]
+else:
+    _SearchEndpointBase = SourceCodeSearchEndpoint
+
 
 @control_silo_endpoint
-class GitlabIssueSearchEndpoint(SourceCodeSearchEndpoint):
+class GitlabIssueSearchEndpoint(_SearchEndpointBase):
     @property
-    def repository_field(self):
+    def repository_field(self) -> str:
         return "project"
 
     @property
-    def integration_provider(self):
-        return "gitlab"
+    def integration_provider(self) -> str:
+        return IntegrationProviderSlug.GITLAB.value
 
     @property
-    def installation_class(self):
+    def installation_class(self) -> type[GitlabIntegration]:
         return GitlabIntegration
 
     def handle_search_issues(self, installation: T, query: str, repo: str | None) -> Response:
         with self.record_event(
-            SCMIntegrationInteractionType.HANDLE_SEARCH_ISSUES
+            SCMIntegrationInteractionType.HANDLE_SEARCH_ISSUES,
+            organization_id=installation.organization_id,
+            integration_id=installation.org_integration.integration_id,
         ).capture() as lifecycle:
             assert repo
 
@@ -62,7 +70,9 @@ class GitlabIssueSearchEndpoint(SourceCodeSearchEndpoint):
         self, integration: Integration, installation: T, query: str
     ) -> Response:
         with self.record_event(
-            SCMIntegrationInteractionType.HANDLE_SEARCH_REPOSITORIES
+            SCMIntegrationInteractionType.HANDLE_SEARCH_REPOSITORIES,
+            organization_id=installation.organization_id,
+            integration_id=integration.id,
         ).capture() as lifecyle:
             assert isinstance(installation, self.installation_class)
             try:
@@ -72,7 +82,10 @@ class GitlabIssueSearchEndpoint(SourceCodeSearchEndpoint):
                 return Response({"detail": str(e)}, status=400)
             return Response(
                 [
-                    {"label": project["name_with_namespace"], "value": project["id"]}
+                    {
+                        "label": project["name_with_namespace"],
+                        "value": project["path_with_namespace"],
+                    }
                     for project in response
                 ]
             )

@@ -1,15 +1,17 @@
 import {useState} from 'react';
 
-import KeyValueList from 'sentry/components/events/interfaces/keyValueList';
-import {SegmentedControl} from 'sentry/components/segmentedControl';
+import {SegmentedControl} from '@sentry/scraps/segmentedControl';
+
+import {StructuredData} from 'sentry/components/structuredEventData';
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
 import type {HelpProps} from './help';
-import Help from './help';
+import {CSPHelp as Help} from './help';
 
 type View = 'report' | 'raw' | 'help';
 
@@ -17,16 +19,23 @@ function getView(view: View, data: Record<any, any>, meta: Record<any, any>) {
   switch (view) {
     case 'report':
       return (
-        <KeyValueList
-          data={Object.entries(data).map(([key, value]) => {
-            return {
+        <KeyValueTableCard
+          variant="label"
+          contentItems={Object.entries(data).map(([key, value]) => ({
+            item: {
               key,
               subject: key,
-              value,
-              meta: meta?.[key]?.[''],
-            };
-          })}
-          isContextData
+              value: (
+                <StructuredData
+                  withAnnotatedText
+                  value={value}
+                  maxDefaultDepth={2}
+                  meta={meta?.[key]?.['']}
+                />
+              ),
+            },
+          }))}
+          sortAlphabetically
         />
       );
     case 'raw':
@@ -38,10 +47,7 @@ function getView(view: View, data: Record<any, any>, meta: Record<any, any>) {
   }
 }
 
-type Props = {
-  data: Record<string, any>;
-  event: Event;
-};
+type Props = {data: Record<string, any>; event: Event};
 
 export function Csp({data, event}: Props) {
   const [view, setView] = useState<View>('report');
@@ -50,13 +56,13 @@ export function Csp({data, event}: Props) {
   const meta = event._meta?.entries?.[entryIndex]?.data;
 
   const cleanData =
-    data.original_policy !== 'string'
-      ? data
-      : {
+    data.original_policy === 'string'
+      ? {
           ...data,
           // Hide the report-uri since this is redundant and silly
           original_policy: data.original_policy.replace(/(;\s+)?report-uri [^;]+/, ''),
-        };
+        }
+      : data;
 
   const actions = (
     <SegmentedControl aria-label={t('View')} size="xs" value={view} onChange={setView}>
@@ -67,8 +73,8 @@ export function Csp({data, event}: Props) {
   );
 
   return (
-    <InterimSection title={t('CSP Report')} actions={actions} type={SectionKey.CSP}>
+    <FoldSection title={t('CSP Report')} actions={actions} sectionKey={SectionKey.CSP}>
       {getView(view, cleanData, meta)}
-    </InterimSection>
+    </FoldSection>
   );
 }

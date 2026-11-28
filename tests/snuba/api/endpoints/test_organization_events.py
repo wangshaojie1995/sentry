@@ -1,13 +1,16 @@
 import math
 import uuid
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 from unittest import mock
+from unittest.mock import MagicMock
 
 import pytest
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
+from rest_framework.response import Response
 from snuba_sdk.column import Column
 from snuba_sdk.function import Function
 
@@ -17,30 +20,38 @@ from sentry.discover.models import (
     DiscoverSavedQueryTypes,
     TeamKeyTransaction,
 )
+from sentry.ingestion_delay.status import IngestionDelayStatus, IngestionStatus
 from sentry.issues.grouptype import ProfileFileIOGroupType
 from sentry.models.group import GroupStatus
 from sentry.models.project import Project
 from sentry.models.projectteam import ProjectTeam
-from sentry.models.releaseprojectenvironment import ReleaseStages
+from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment, ReleaseStages
 from sentry.models.transaction_threshold import (
     ProjectTransactionThreshold,
     ProjectTransactionThresholdOverride,
     TransactionMetric,
 )
 from sentry.search.events import constants
+from sentry.services.eventstore.models import Event
 from sentry.testutils.cases import (
     APITransactionTestCase,
+    OurLogTestCase,
     PerformanceIssueTestCase,
+    ProcessingErrorTestCase,
+    ProfileFunctionsTestCase,
     ProfilesSnubaTestCase,
     SnubaTestCase,
     SpanTestCase,
+    TraceMetricsTestCase,
 )
 from sentry.testutils.helpers import parse_link_header
 from sentry.testutils.helpers.datetime import before_now, freeze_time
 from sentry.testutils.helpers.discover import user_misery_formula
+from sentry.testutils.helpers.eap import EAP_DEFAULT_STATS_PERIOD
 from sentry.types.group import GroupSubStatus
 from sentry.utils import json
 from sentry.utils.samples import load_data
+from sentry.utils.snuba_rpc import SnubaRPCError
 from tests.sentry.issues.test_utils import SearchIssueTestMixin
 
 MAX_QUERYABLE_TRANSACTION_THRESHOLDS = 1
@@ -48,11 +59,25 @@ MAX_QUERYABLE_TRANSACTION_THRESHOLDS = 1
 pytestmark = pytest.mark.sentry_metrics
 
 
-class OrganizationEventsEndpointTestBase(APITransactionTestCase, SnubaTestCase, SpanTestCase):
+class OrganizationEventsEndpointTestBase(
+    APITransactionTestCase,
+    SnubaTestCase,
+    SpanTestCase,
+    OurLogTestCase,
+    ProcessingErrorTestCase,
+    TraceMetricsTestCase,
+    ProfileFunctionsTestCase,
+):
     viewname = "sentry-api-0-organization-events"
     referrer = "api.organization-events"
+    # Match EAPClient / EAP_FULL_FIDELITY_QUERY_DAYS. Snuba forces tier 8 when the
+    # query start is older than the standard retention window (~30d). API endpoints
+    # still default unset windows to 90d, and some EAP paths (e.g. trace-meta) are
+    # not covered by EAPClient's path/dataset heuristics, so this base injects the
+    # full-fidelity window unless the test sets an explicit one.
+    default_stats_period = EAP_DEFAULT_STATS_PERIOD
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.nine_mins_ago = before_now(minutes=9)
         self.ten_mins_ago = before_now(minutes=10)
@@ -60,24 +85,68 @@ class OrganizationEventsEndpointTestBase(APITransactionTestCase, SnubaTestCase, 
         self.eleven_mins_ago = before_now(minutes=11)
         self.eleven_mins_ago_iso = self.eleven_mins_ago.isoformat()
         self.transaction_data = load_data("transaction", timestamp=self.ten_mins_ago)
-        self.features = {}
+        self.features: dict[str, bool] = {}
 
-    def client_get(self, *args, **kwargs):
-        return self.client.get(*args, **kwargs)
+    def with_default_stats_period(self, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Ensure EAP queries stay on tier 1 unless the test sets an explicit window."""
+        query = {} if data is None else dict(data)
+        has_explicit_window = any(
+            key in query
+            for key in (
+                "statsPeriod",
+                "statsPeriodStart",
+                "statsPeriodEnd",
+                "start",
+                "end",
+                "range",
+                "timestamp",
+            )
+        )
+        if not has_explicit_window:
+            query["statsPeriod"] = self.default_stats_period
+        return query
 
-    def reverse_url(self):
+    def client_get(
+        self,
+        path: str | None = None,
+        query: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        url: str | None = None,
+    ) -> Response:
+        """GET helper that defaults statsPeriod for EAP tier-1 routing."""
+        target = path if path is not None else url
+        if target is None:
+            target = getattr(self, "url", None)
+        if target is None:
+            raise TypeError("client_get requires url= or a path argument")
+
+        params = query if path is not None else data
+        if params is None and "?" in target:
+            response: Response[Any] = self.client.get(target, format="json")
+            return response
+        response = self.client.get(target, self.with_default_stats_period(params), format="json")
+        return response
+
+    def reverse_url(self) -> str:
         return reverse(
             self.viewname,
             kwargs={"organization_id_or_slug": self.organization.slug},
         )
 
-    def do_request(self, query, features=None, **kwargs):
+    def do_request(
+        self,
+        query: dict[str, Any],
+        features: dict[str, bool] | None = None,
+    ) -> Response:
         if features is None:
             features = {"organizations:discover-basic": True}
         features.update(self.features)
         self.login_as(user=self.user)
         with self.feature(features):
-            return self.client_get(self.reverse_url(), query, format="json", **kwargs)
+            return self.client_get(
+                self.reverse_url(),
+                self.with_default_stats_period(query),
+            )
 
     def _setup_user_misery(
         self, per_transaction_threshold: bool = False, project: Project | None = None
@@ -114,7 +183,7 @@ class OrganizationEventsEndpointTestBase(APITransactionTestCase, SnubaTestCase, 
 
 
 class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, PerformanceIssueTestCase):
-    def test_no_projects(self):
+    def test_no_projects(self) -> None:
         response = self.do_request({})
 
         assert response.status_code == 200, response.content
@@ -123,7 +192,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             "tips": {"query": "Need at least one valid project to query."}
         }
 
-    def test_environment_filter(self):
+    def test_environment_filter(self) -> None:
         self.create_environment(self.project, name="production")
         self.store_event(
             data={
@@ -151,7 +220,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200
         assert len(response.data["data"]) == 2
 
-    def test_performance_view_feature(self):
+    def test_query_event(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -166,28 +235,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200
         assert len(response.data["data"]) == 1
 
-    def test_multi_project_feature_gate_rejection(self):
-        team = self.create_team(organization=self.organization, members=[self.user])
-
-        project = self.create_project(organization=self.organization, teams=[team])
-        project2 = self.create_project(organization=self.organization, teams=[team])
-
-        query = {"field": ["id", "project.id"], "project": [project.id, project2.id]}
-        response = self.do_request(query)
-        assert response.status_code == 400
-        assert "events from multiple projects" in response.data["detail"]
-
-    def test_multi_project_feature_gate_replays(self):
-        team = self.create_team(organization=self.organization, members=[self.user])
-
-        project = self.create_project(organization=self.organization, teams=[team])
-        project2 = self.create_project(organization=self.organization, teams=[team])
-
-        query = {"field": ["id", "project.id"], "project": [project.id, project2.id]}
-        response = self.do_request(query, **{"HTTP_X-Sentry-Replay-Request": "1"})
-        assert response.status_code == 200
-
-    def test_invalid_search_terms(self):
+    def test_invalid_search_terms(self) -> None:
         self.create_project()
 
         query = {"field": ["id"], "query": "hi \n there"}
@@ -198,8 +246,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             == "Parse error at 'hi \n ther' (column 4). This is commonly caused by unmatched parentheses. Enclose any text in double quotes."
         )
 
-    def test_invalid_field(self):
-        self.features["organizations:performance-discover-dataset-selector"] = True
+    def test_invalid_field(self) -> None:
         self.create_project()
         query: dict[str, Any] = {"field": ["foo[…]bar"], "dataset": "transactions"}
         model = DiscoverSavedQuery.objects.create(
@@ -218,7 +265,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 400, response.content
         assert response.data["detail"] == "Invalid characters in field foo[…]bar"
 
-    def test_invalid_trace_span(self):
+    def test_invalid_trace_span(self) -> None:
         self.create_project()
 
         query = {"field": ["id"], "query": "trace.span:invalid"}
@@ -252,7 +299,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             == "Wildcard conditions are not permitted on `trace.parent_span` field"
         )
 
-    def test_has_trace_context(self):
+    def test_has_trace_context(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -279,7 +326,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 0
 
-    def test_treat_status_as_tag_discover_transaction(self):
+    def test_treat_status_as_tag_discover_transaction(self) -> None:
         event_1 = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -318,7 +365,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             {"event_id": "", "id": event_1.event_id, "project.name": self.project.slug}
         ]
 
-    def test_not_has_trace_context(self):
+    def test_not_has_trace_context(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -345,7 +392,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["id"] == "a" * 32
 
-    def test_parent_span_id_in_context(self):
+    def test_parent_span_id_in_context(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -368,7 +415,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["id"] == "a" * 32
 
-    def test_out_of_retention(self):
+    def test_out_of_retention(self) -> None:
         self.create_project()
         with self.options({"system.event-retention-days": 10}):
             query = {
@@ -381,7 +428,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 400, response.content
         assert response.data["detail"] == "Invalid date range. Please try a more recent date range."
 
-    def test_raw_data(self):
+    def test_raw_data(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -422,7 +469,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert field_meta["user.ip"] == "string"
         assert field_meta["timestamp"] == "date"
 
-    def test_project_name(self):
+    def test_project_name(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -440,7 +487,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert "project.id" not in response.data["data"][0]
         assert response.data["data"][0]["environment"] == "staging"
 
-    def test_project_without_name(self):
+    def test_project_without_name(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -459,7 +506,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert "project.id" not in response.data["data"][0]
         assert response.data["data"][0]["environment"] == "staging"
 
-    def test_project_in_query(self):
+    def test_project_in_query(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -480,7 +527,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["project"] == self.project.slug
         assert "project.id" not in response.data["data"][0]
 
-    def test_project_in_query_not_in_header(self):
+    def test_project_in_query_not_in_header(self) -> None:
         project = self.create_project()
         other_project = self.create_project()
         self.store_event(
@@ -505,7 +552,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             == f"Invalid query. Project(s) {project.slug} do not exist or are not actively selected."
         )
 
-    def test_project_in_query_does_not_exist(self):
+    def test_project_in_query_does_not_exist(self) -> None:
         self.create_project()
 
         query = {"field": ["project", "count()"], "query": "project:morty", "statsPeriod": "14d"}
@@ -517,7 +564,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             == "Invalid query. Project(s) morty do not exist or are not actively selected."
         )
 
-    def test_not_project_in_query_but_in_header(self):
+    def test_not_project_in_query_but_in_header(self) -> None:
         team = self.create_team(organization=self.organization, members=[self.user])
 
         project = self.create_project(organization=self.organization, teams=[team])
@@ -549,40 +596,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200
         assert response.data["data"] == [{"id": "a" * 32, "project.id": project.id}]
 
-    def test_not_project_in_query_with_all_projects(self):
-        team = self.create_team(organization=self.organization, members=[self.user])
-
-        project = self.create_project(organization=self.organization, teams=[team])
-        project2 = self.create_project(organization=self.organization, teams=[team])
-
-        self.store_event(
-            data={
-                "event_id": "a" * 32,
-                "timestamp": self.ten_mins_ago_iso,
-                "fingerprint": ["group1"],
-            },
-            project_id=project.id,
-        )
-        self.store_event(
-            data={
-                "event_id": "b" * 32,
-                "timestamp": self.ten_mins_ago_iso,
-                "fingerprint": ["group2"],
-            },
-            project_id=project2.id,
-        )
-
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
-        query = {
-            "field": ["id", "project.id"],
-            "project": [-1],
-            "query": f"!project:{project2.slug}",
-        }
-        response = self.do_request(query, features=features)
-        assert response.status_code == 200
-        assert response.data["data"] == [{"id": "a" * 32, "project.id": project.id}]
-
-    def test_project_condition_used_for_automatic_filters(self):
+    def test_project_condition_used_for_automatic_filters(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -603,7 +617,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["project"] == self.project.slug
         assert "project.id" not in response.data["data"][0]
 
-    def test_auto_insert_project_name_when_event_id_present(self):
+    def test_auto_insert_project_name_when_event_id_present(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -617,7 +631,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert response.data["data"] == [{"project.name": self.project.slug, "id": "a" * 32}]
 
-    def test_auto_insert_project_name_when_event_id_present_with_aggregate(self):
+    def test_auto_insert_project_name_when_event_id_present_with_aggregate(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -633,8 +647,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             {"project.name": self.project.slug, "id": "a" * 32, "count()": 1}
         ]
 
-    def test_performance_short_group_id(self):
+    def test_performance_short_group_id(self) -> None:
         event = self.create_performance_issue()
+        assert event.group is not None
         query = {
             "field": ["count()"],
             "statsPeriod": "1h",
@@ -645,9 +660,11 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 1
 
-    def test_multiple_performance_short_group_ids_filter(self):
+    def test_multiple_performance_short_group_ids_filter(self) -> None:
         event1 = self.create_performance_issue()
         event2 = self.create_performance_issue()
+        assert event1.group is not None
+        assert event2.group is not None
 
         query = {
             "field": ["count()"],
@@ -659,7 +676,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 2
 
-    def test_event_id_with_in_search(self):
+    def test_event_id_with_in_search(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -697,7 +714,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["id"] == "a" * 32
         assert response.data["data"][1]["id"] == "b" * 32
 
-    def test_user_search(self):
+    def test_user_search(self) -> None:
         self.transaction_data["user"] = {
             "email": "foo@example.com",
             "id": "123",
@@ -711,7 +728,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             "ip_address": "user.ip",
             "username": "user.username",
         }
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         for dataset in ["discover", "transactions"]:
             for key, value in self.transaction_data["user"].items():
                 field = fields[key]
@@ -727,10 +744,10 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 assert response.data["data"][0]["project"] == self.project.slug
                 assert response.data["data"][0]["user"] == "id:123"
 
-    def test_has_user(self):
+    def test_has_user(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         for dataset in ["discover", "transactions"]:
             for value in self.transaction_data["user"].values():
                 query = {
@@ -747,7 +764,22 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                     self.transaction_data["user"]["ip_address"]
                 )
 
-    def test_team_param_no_access(self):
+    def test_range_as_statsperiod(self) -> None:
+        self.store_event(self.transaction_data, project_id=self.project.id)
+
+        features = {"organizations:discover-basic": True}
+        query = {
+            "field": ["project", "user"],
+            "query": "",
+            "range": "14d",
+            "dataset": "discover",
+        }
+        response = self.do_request(query, features=features)
+
+        assert response.status_code == 400, response.content
+        assert response.data["detail"] == "range is not a supported parameter"
+
+    def test_team_param_no_access(self) -> None:
         org = self.create_organization(
             owner=self.user,  # use other user as owner
             name="foo",
@@ -776,17 +808,18 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
         assert response.data["detail"] == "You do not have permission to perform this action."
 
-    def test_team_is_nan(self):
+    def test_team_is_nan(self) -> None:
         query = {"field": ["id"], "project": [self.project.id], "team": [math.nan]}
         response = self.do_request(query)
         assert response.status_code == 400, response.content
 
         assert response.data["detail"] == "Invalid Team ID: nan"
 
-    def test_comparison_operators_on_numeric_field(self):
+    def test_comparison_operators_on_numeric_field(self) -> None:
         event = self.store_event(
             {"timestamp": before_now(minutes=1).isoformat()}, project_id=self.project.id
         )
+        assert event.group is not None
 
         query = {"field": ["issue"], "query": f"issue.id:>{event.group.id - 1}"}
         response = self.do_request(query)
@@ -799,8 +832,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 0
 
-    def test_negation_on_numeric_field_excludes_issue(self):
+    def test_negation_on_numeric_field_excludes_issue(self) -> None:
         event = self.store_event({"timestamp": self.ten_mins_ago_iso}, project_id=self.project.id)
+        assert event.group is not None
 
         query = {"field": ["issue"], "query": f"issue.id:{event.group.id}"}
         response = self.do_request(query)
@@ -813,8 +847,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 0
 
-    def test_negation_on_numeric_in_filter_excludes_issue(self):
+    def test_negation_on_numeric_in_filter_excludes_issue(self) -> None:
         event = self.store_event({"timestamp": self.ten_mins_ago_iso}, project_id=self.project.id)
+        assert event.group is not None
 
         query = {"field": ["issue"], "query": f"issue.id:[{event.group.id}]"}
         response = self.do_request(query)
@@ -827,9 +862,13 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 0
 
-    def test_negation_on_duration_filter_excludes_transaction(self):
+    def test_negation_on_duration_filter_excludes_transaction(self) -> None:
         event = self.store_event(self.transaction_data, project_id=self.project.id)
-        duration = int(event.data.get("timestamp") - event.data.get("start_timestamp")) * 1000
+        timestamp = event.data.get("timestamp")
+        start_timestamp = event.data.get("start_timestamp")
+        assert timestamp is not None
+        assert start_timestamp is not None
+        duration = int(timestamp - start_timestamp) * 1000
 
         for dataset in ["discover", "transactions"]:
             query = {
@@ -847,12 +886,13 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert response.status_code == 200, response.content
             assert len(response.data["data"]) == 0
 
-    def test_has_issue(self):
+    def test_has_issue(self) -> None:
         event = self.store_event({"timestamp": self.ten_mins_ago_iso}, project_id=self.project.id)
+        assert event.group is not None
 
         self.store_event(self.transaction_data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
 
         # should only show 1 event of type default
         query = {"field": ["project", "issue"], "query": "has:issue", "statsPeriod": "14d"}
@@ -904,12 +944,13 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["issue"] == "unknown"
 
     @pytest.mark.skip("Cannot look up group_id of transaction events")
-    def test_unknown_issue(self):
+    def test_unknown_issue(self) -> None:
         event = self.store_event({"timestamp": self.ten_mins_ago_iso}, project_id=self.project.id)
+        assert event.group is not None
 
         self.store_event(self.transaction_data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {"field": ["project", "issue"], "query": "issue:unknown", "statsPeriod": "14d"}
         response = self.do_request(query, features=features)
 
@@ -924,7 +965,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["issue"] == event.group.qualified_short_id
 
-    def test_negative_user_search(self):
+    def test_negative_user_search(self) -> None:
         user_data = {"email": "foo@example.com", "id": "123", "username": "foo"}
 
         # Load an event with data that shouldn't match
@@ -941,7 +982,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data["user"] = user_data
         self.store_event(data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         for dataset in ["discover", "transactions"]:
             query = {
                 "field": ["project", "user"],
@@ -957,7 +998,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert "user.email" not in response.data["data"][0]
             assert "user.id" not in response.data["data"][0]
 
-    def test_not_project_in_query(self):
+    def test_not_project_in_query(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         self.store_event(
@@ -977,7 +1018,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project2.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["project", "count()"],
             "query": '!project:"%s"' % project1.slug,
@@ -990,7 +1031,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["project"] == project2.slug
         assert "project.id" not in response.data["data"][0]
 
-    def test_error_handled_condition(self):
+    def test_error_handled_condition(self) -> None:
         prototype = self.load_data(platform="android-ndk")
         events = (
             ("a" * 32, "not handled", False),
@@ -1028,7 +1069,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert 1 == response.data["data"][0]["error.handled"]
             assert 1 == response.data["data"][1]["error.handled"]
 
-    def test_error_unhandled_condition(self):
+    def test_error_unhandled_condition(self) -> None:
         prototype = self.load_data(platform="android-ndk")
         events = (
             ("a" * 32, "not handled", False),
@@ -1069,7 +1110,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert 1 == response.data["data"][1]["error.handled"]
             assert 0 == response.data["data"][1]["error.unhandled"]
 
-    def test_groupby_error_handled_and_unhandled(self):
+    def test_groupby_error_handled_and_unhandled(self) -> None:
         prototype = self.load_data(platform="android-ndk")
         events = (
             ("a" * 32, "not handled", False),
@@ -1110,7 +1151,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert 1 == response.data["data"][1]["error.unhandled"]
             assert 1 == response.data["data"][1]["count()"]
 
-    def test_error_main_thread_condition(self):
+    def test_error_main_thread_condition(self) -> None:
         prototype = self.load_data(platform="android-ndk")
 
         prototype["timestamp"] = self.ten_mins_ago_iso
@@ -1136,7 +1177,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert response.status_code == 200, response.data
             assert 0 == len(response.data["data"])
 
-    def test_implicit_groupby(self):
+    def test_implicit_groupby(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -1181,7 +1222,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         meta = response.data["meta"]["fields"]
         assert meta["count(id)"] == "integer"
 
-    def test_orderby(self):
+    def test_orderby(self) -> None:
         self.store_event(
             data={"event_id": "a" * 32, "timestamp": self.eleven_mins_ago_iso},
             project_id=self.project.id,
@@ -1203,7 +1244,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[1]["id"] == "b" * 32
         assert data[2]["id"] == "a" * 32
 
-    def test_sort_title(self):
+    def test_sort_title(self) -> None:
         self.store_event(
             data={"event_id": "a" * 32, "message": "zlast", "timestamp": self.eleven_mins_ago_iso},
             project_id=self.project.id,
@@ -1225,7 +1266,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[1]["id"] == "b" * 32
         assert data[2]["id"] == "a" * 32
 
-    def test_sort_invalid(self):
+    def test_sort_invalid(self) -> None:
         self.create_project()
 
         query = {"field": ["id"], "sort": "garbage"}
@@ -1233,7 +1274,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 400
         assert "sort by" in response.data["detail"]
 
-    def test_latest_release_alias(self):
+    def test_latest_release_alias(self) -> None:
         event1 = self.store_event(
             data={"event_id": "a" * 32, "timestamp": self.eleven_mins_ago_iso, "release": "0.8"},
             project_id=self.project.id,
@@ -1259,7 +1300,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["issue.id"] == event2.group_id
         assert data[0]["release"] == "0.9"
 
-    def test_semver(self):
+    def test_semver(self) -> None:
         release_1 = self.create_release(version="test@1.2.3")
         release_2 = self.create_release(version="test@1.2.4")
         release_3 = self.create_release(version="test@1.2.5")
@@ -1337,7 +1378,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             release_3_e_2,
         }
 
-    def test_release_stage(self):
+    def test_release_stage(self) -> None:
         replaced_release = self.create_release(
             version="replaced_release",
             environments=[self.environment],
@@ -1424,7 +1465,44 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             replaced_release_e_2,
         }
 
-    def test_semver_package(self):
+    def test_release_stage_is_scoped_to_selected_environment(self) -> None:
+        staging = self.create_environment(name="staging", project=self.project)
+        release = self.create_release(
+            version="adopted_in_production_only",
+            environments=[self.environment, staging],
+            adopted=timezone.now(),
+        )
+        ReleaseProjectEnvironment.objects.filter(release=release, environment=staging).update(
+            adopted=None
+        )
+        staging_event = self.store_event(
+            data={
+                "release": release.version,
+                "timestamp": self.ten_mins_ago_iso,
+                "environment": staging.name,
+            },
+            project_id=self.project.id,
+        ).event_id
+
+        query = {
+            "field": ["id"],
+            "query": f"{constants.RELEASE_STAGE_ALIAS}:{ReleaseStages.ADOPTED.value}",
+            "environment": [staging.name],
+        }
+        response = self.do_request(query)
+        assert response.status_code == 200, response.content
+        assert response.data["data"] == []
+
+        query = {
+            "field": ["id"],
+            "query": f"{constants.RELEASE_STAGE_ALIAS}:{ReleaseStages.LOW_ADOPTION.value}",
+            "environment": [staging.name],
+        }
+        response = self.do_request(query)
+        assert response.status_code == 200, response.content
+        assert {r["id"] for r in response.data["data"]} == {staging_event}
+
+    def test_semver_package(self) -> None:
         release_1 = self.create_release(version="test@1.2.3")
         release_2 = self.create_release(version="test2@1.2.4")
 
@@ -1456,7 +1534,33 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             release_2_e_1,
         }
 
-    def test_semver_build(self):
+    def test_semver_package_multiple_values(self) -> None:
+        release_1 = self.create_release(version="test@1.2.3")
+        release_2 = self.create_release(version="test2@1.2.4")
+        release_3 = self.create_release(version="test3@1.2.5")
+
+        release_1_e_1 = self.store_event(
+            data={"release": release_1.version, "timestamp": self.ten_mins_ago_iso},
+            project_id=self.project.id,
+        ).event_id
+        release_2_e_1 = self.store_event(
+            data={"release": release_2.version, "timestamp": self.ten_mins_ago_iso},
+            project_id=self.project.id,
+        ).event_id
+        self.store_event(
+            data={"release": release_3.version, "timestamp": self.ten_mins_ago_iso},
+            project_id=self.project.id,
+        )
+
+        query = {"field": ["id"], "query": f"{constants.SEMVER_PACKAGE_ALIAS}:[test, test2]"}
+        response = self.do_request(query)
+        assert response.status_code == 200, response.content
+        assert {r["id"] for r in response.data["data"]} == {
+            release_1_e_1,
+            release_2_e_1,
+        }
+
+    def test_semver_build(self) -> None:
         release_1 = self.create_release(version="test@1.2.3+123")
         release_2 = self.create_release(version="test2@1.2.4+124")
 
@@ -1495,7 +1599,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             release_1_e_2,
         }
 
-    def test_aliased_fields(self):
+    def test_aliased_fields(self) -> None:
         event1 = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -1539,7 +1643,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[1]["count(id)"] == 2
         assert data[1]["count_unique(user)"] == 2
 
-    def test_aggregate_field_with_dotted_param(self):
+    def test_aggregate_field_with_dotted_param(self) -> None:
         event1 = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -1585,7 +1689,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[1]["count(id)"] == 2
         assert data[1]["count_unique(user.email)"] == 2
 
-    def test_failure_rate_alias_field(self):
+    def test_failure_rate_alias_field(self) -> None:
         data = self.transaction_data.copy()
         data["transaction"] = "/failure_rate/success"
         self.store_event(data, project_id=self.project.id)
@@ -1612,9 +1716,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert response.status_code == 200, response.content
             assert len(response.data["data"]) == 1
             data = response.data["data"]
-            assert data[0]["failure_rate()"] == 0.75
+            assert data[0]["failure_rate()"] == 0.875
 
-    def test_count_miserable_alias_field(self):
+    def test_count_miserable_alias_field(self) -> None:
         self._setup_user_misery()
         for dataset in ["discover", "transactions"]:
             query = {
@@ -1637,7 +1741,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         "sentry.search.events.datasets.discover.MAX_QUERYABLE_TRANSACTION_THRESHOLDS",
         MAX_QUERYABLE_TRANSACTION_THRESHOLDS,
     )
-    def test_too_many_transaction_thresholds(self):
+    def test_too_many_transaction_thresholds(self) -> None:
         project_transaction_thresholds = []
         project_ids = []
         for i in range(MAX_QUERYABLE_TRANSACTION_THRESHOLDS + 1):
@@ -1667,7 +1771,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             query,
             features={
                 "organizations:discover-basic": True,
-                "organizations:global-views": True,
             },
         )
 
@@ -1677,7 +1780,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             == "Exceeded 1 configured transaction thresholds limit, try with fewer Projects."
         )
 
-    def test_count_miserable_new_alias_field(self):
+    def test_count_miserable_new_alias_field(self) -> None:
         ProjectTransactionThreshold.objects.create(
             project=self.project,
             organization=self.project.organization,
@@ -1724,7 +1827,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         for expected in [_expected(2, 1), _expected(3, 1), _expected(5, 1)]:
             assert expected in response.data["data"]
 
-    def test_user_misery_denominator(self):
+    def test_user_misery_denominator(self) -> None:
         """This is to test against a bug where the denominator of misery(total unique users) was wrong
         This is because the total unique users for a LCP misery should only count users that have had a txn with lcp,
         and not count all transactions (ie. uniq_if(transaction has lcp) not just uniq())
@@ -1782,7 +1885,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         # (3 frustrated + 5.8875) / (6 + 117.75)
         assert abs(data[0]["user_misery()"] - user_misery_formula(3, 6)) < 0.0001
 
-    def test_user_misery_alias_field(self):
+    def test_user_misery_alias_field(self) -> None:
         events = [
             ("one", 300),
             ("one", 300),
@@ -1808,7 +1911,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data = response.data["data"]
         assert abs(data[0]["user_misery(300)"] - user_misery_formula(2, 3)) < 0.0001
 
-    def test_apdex_denominator_correct(self):
+    def test_apdex_denominator_correct(self) -> None:
         """This is to test against a bug where the denominator of apdex(total count) was wrong
 
         This is because the total_count for a LCP apdex should only count transactions that have lcp, and not count
@@ -1871,7 +1974,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         # 3 satisfied + 1 tolerated => 3.5/7
         assert data[0]["apdex()"] == 0.5
 
-    def test_apdex_new_alias_field(self):
+    def test_apdex_new_alias_field(self) -> None:
         ProjectTransactionThreshold.objects.create(
             project=self.project,
             organization=self.project.organization,
@@ -1929,7 +2032,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data = response.data["data"]
         assert data[0]["apdex()"] == 1.0
 
-    def test_user_misery_alias_field_with_project_threshold(self):
+    def test_user_misery_alias_field_with_project_threshold(self) -> None:
         ProjectTransactionThreshold.objects.create(
             project=self.project,
             organization=self.project.organization,
@@ -1986,7 +2089,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["user_misery()"] == user_misery_formula(1, 2)
         assert data[1]["user_misery()"] == user_misery_formula(2, 2)
 
-    def test_user_misery_alias_field_with_transaction_threshold(self):
+    def test_user_misery_alias_field_with_transaction_threshold(self) -> None:
         self._setup_user_misery(per_transaction_threshold=True)
 
         query = {
@@ -2035,7 +2138,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[1]["user_misery()"] == user_misery_formula(1, 1)
         assert data[2]["user_misery()"] == user_misery_formula(1, 1)
 
-    def test_user_misery_alias_field_with_transaction_threshold_and_project_threshold(self):
+    def test_user_misery_alias_field_with_transaction_threshold_and_project_threshold(self) -> None:
         project = self.create_project()
 
         ProjectTransactionThreshold.objects.create(
@@ -2068,7 +2171,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             query,
             features={
                 "organizations:discover-basic": True,
-                "organizations:global-views": True,
             },
         )
 
@@ -2101,14 +2203,13 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             query,
             features={
                 "organizations:discover-basic": True,
-                "organizations:global-views": True,
             },
         )
 
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 4
 
-    def test_aggregation(self):
+    def test_aggregation(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2166,7 +2267,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["count(sub_customer.is-Enterprise-42)"] == 1
         assert data[1]["count(sub_customer.is-Enterprise-42)"] == 3
 
-    def test_aggregation_comparison(self):
+    def test_aggregation_comparison(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2227,7 +2328,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["count(id)"] == 2
         assert data[0]["count_unique(user)"] == 2
 
-    def test_aggregation_alias_comparison(self):
+    def test_aggregation_alias_comparison(self) -> None:
         data = self.load_data(
             timestamp=self.ten_mins_ago,
             duration=timedelta(seconds=5),
@@ -2255,7 +2356,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["transaction"] == event.transaction
         assert data[0]["p95()"] == 3000
 
-    def test_auto_aggregations(self):
+    def test_auto_aggregations(self) -> None:
         data = self.load_data(
             timestamp=self.ten_mins_ago,
             duration=timedelta(seconds=5),
@@ -2291,7 +2392,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
         assert response.status_code == 400, response.content
 
-    def test_aggregation_comparison_with_conditions(self):
+    def test_aggregation_comparison_with_conditions(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2347,7 +2448,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["issue.id"] == event.group_id
         assert data[0]["count(id)"] == 2
 
-    def test_aggregation_date_comparison_with_conditions(self):
+    def test_aggregation_date_comparison_with_conditions(self) -> None:
         event = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2401,7 +2502,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data = response.data["data"]
         assert data[0]["issue.id"] == event.group_id
 
-    def test_percentile_function(self):
+    def test_percentile_function(self) -> None:
         data = self.load_data(
             timestamp=self.ten_mins_ago,
             duration=timedelta(seconds=5),
@@ -2431,7 +2532,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[1]["transaction"] == event2.transaction
         assert data[1]["percentile(transaction.duration, 0.95)"] == 3000
 
-    def test_percentile_function_as_condition(self):
+    def test_percentile_function_as_condition(self) -> None:
         data = self.load_data(
             timestamp=self.ten_mins_ago,
             duration=timedelta(seconds=5),
@@ -2459,7 +2560,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["transaction"] == event1.transaction
         assert data[0]["percentile(transaction.duration, 0.95)"] == 5000
 
-    def test_epm_function(self):
+    def test_epm_function(self) -> None:
         data = self.load_data(
             timestamp=self.ten_mins_ago,
             duration=timedelta(seconds=5),
@@ -2474,12 +2575,17 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data["transaction"] = "/aggregates/2"
         event2 = self.store_event(data, project_id=self.project.id)
 
+        # Derive start/end from the same base timestamp so the window is exactly
+        # 2 minutes, avoiding drift from separate before_now() calls in setUp.
+        start = (self.ten_mins_ago - timedelta(minutes=1)).isoformat()
+        end = (self.ten_mins_ago + timedelta(minutes=1)).isoformat()
+
         query = {
             "field": ["transaction", "epm()"],
             "query": "event.type:transaction",
             "orderby": ["transaction"],
-            "start": self.eleven_mins_ago_iso,
-            "end": self.nine_mins_ago,
+            "start": start,
+            "end": end,
         }
         response = self.do_request(query)
 
@@ -2494,7 +2600,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert meta["fields"]["epm()"] == "rate"
         assert meta["units"]["epm()"] == "1/minute"
 
-    def test_nonexistent_fields(self):
+    def test_nonexistent_fields(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2509,7 +2615,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["issue_world.id"] == ""
 
-    def test_no_requested_fields_or_grouping(self):
+    def test_no_requested_fields_or_grouping(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2524,7 +2630,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 400, response.content
         assert response.data["detail"] == "No columns selected"
 
-    def test_condition_on_aggregate_misses(self):
+    def test_condition_on_aggregate_misses(self) -> None:
         self.store_event(
             data={
                 "event_id": "c" * 32,
@@ -2541,7 +2647,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 0
 
-    def test_next_prev_link_headers(self):
+    def test_next_prev_link_headers(self) -> None:
         events = [("a", "group_1"), ("b", "group_2"), ("c", "group_2"), ("d", "group_2")]
         for e in events:
             self.store_event(
@@ -2576,7 +2682,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["count(id)"] == 3
         assert data[1]["count(id)"] == 1
 
-    def test_empty_count_query(self):
+    def test_empty_count_query(self) -> None:
         event = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2600,7 +2706,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["count()"] == 0
 
-    def test_stack_wildcard_condition(self):
+    def test_stack_wildcard_condition(self) -> None:
         data = self.load_data(platform="javascript")
         data["timestamp"] = self.ten_mins_ago_iso
         self.store_event(data=data, project_id=self.project.id)
@@ -2611,7 +2717,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert response.data["meta"]["fields"]["message"] == "string"
 
-    def test_email_wildcard_condition(self):
+    def test_email_wildcard_condition(self) -> None:
         data = self.load_data(platform="javascript")
         data["timestamp"] = self.ten_mins_ago_iso
         self.store_event(data=data, project_id=self.project.id)
@@ -2622,7 +2728,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert response.data["meta"]["fields"]["message"] == "string"
 
-    def test_release_wildcard_condition(self):
+    def test_release_wildcard_condition(self) -> None:
         release = self.create_release(version="test@1.2.3+123")
 
         self.store_event(
@@ -2636,7 +2742,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["release"] == release.version
 
-    def test_transaction_event_type(self):
+    def test_transaction_event_type(self) -> None:
         self.store_event(data=self.transaction_data, project_id=self.project.id)
 
         for dataset in ["discover", "transactions"]:
@@ -2653,7 +2759,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert response.data["meta"]["units"]["transaction.duration"] == "millisecond"
             assert response.data["data"][0]["transaction.status"] == "ok"
 
-    def test_trace_columns(self):
+    def test_trace_columns(self) -> None:
         self.store_event(data=self.transaction_data, project_id=self.project.id)
 
         for dataset in ["discover", "transactions"]:
@@ -2667,7 +2773,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 == self.transaction_data["contexts"]["trace"]["trace_id"]
             )
 
-    def test_issue_in_columns(self):
+    def test_issue_in_columns(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         event1 = self.store_event(
@@ -2680,6 +2786,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=project1.id,
         )
+        assert event1.group is not None
         event2 = self.store_event(
             data={
                 "event_id": "b" * 32,
@@ -2690,8 +2797,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=project2.id,
         )
+        assert event2.group is not None
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {"field": ["id", "issue"], "orderby": ["id"]}
         response = self.do_request(query, features=features)
         assert response.status_code == 200, response.content
@@ -2704,7 +2812,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[1]["issue.id"] == event2.group_id
         assert data[1]["issue"] == event2.group.qualified_short_id
 
-    def test_issue_in_search_and_columns(self):
+    def test_issue_in_search_and_columns(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         event1 = self.store_event(
@@ -2717,6 +2825,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=project1.id,
         )
+        assert event1.group is not None
         self.store_event(
             data={
                 "event_id": "b" * 32,
@@ -2735,7 +2844,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             ("issue.id", "issue.id:%s" % event1.group_id),
         ]
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         for testdata in tests:
             query = {"field": [testdata[0]], "query": testdata[1]}
             response = self.do_request(query, features=features)
@@ -2749,7 +2858,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             else:
                 assert data[0].get("issue", None) is None
 
-    def test_issue_negation(self):
+    def test_issue_negation(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         event1 = self.store_event(
@@ -2762,6 +2871,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=project1.id,
         )
+        assert event1.group is not None
         event2 = self.store_event(
             data={
                 "event_id": "b" * 32,
@@ -2773,7 +2883,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project2.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["title", "issue.id"],
             "query": f"!issue:{event1.group.qualified_short_id}",
@@ -2785,7 +2895,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["title"] == event2.title
         assert data[0]["issue.id"] == event2.group_id
 
-    def test_search_for_nonexistent_issue(self):
+    def test_search_for_nonexistent_issue(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2797,7 +2907,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=self.project.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {"field": ["count()"], "query": "issue.id:112358"}
         response = self.do_request(query, features=features)
         assert response.status_code == 200, response.content
@@ -2805,7 +2915,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["count()"] == 0
 
-    def test_issue_alias_inside_aggregate(self):
+    def test_issue_alias_inside_aggregate(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2828,7 +2938,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=self.project.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["project", "count(id)", "count_unique(issue.id)", "count_unique(issue)"],
             "sort": "-count(id)",
@@ -2842,7 +2952,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["count_unique(issue.id)"] == 2
         assert data[0]["count_unique(issue)"] == 2
 
-    def test_project_alias_inside_aggregate(self):
+    def test_project_alias_inside_aggregate(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         self.store_event(
@@ -2866,7 +2976,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project2.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": [
                 "event.type",
@@ -2885,7 +2995,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["count_unique(project.id)"] == 2
         assert data[0]["count_unique(project)"] == 2
 
-    def test_user_display(self):
+    def test_user_display(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         self.store_event(
@@ -2909,7 +3019,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project2.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "user.display"],
             "query": "user.display:cath*",
@@ -2922,7 +3032,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         result = {r["user.display"] for r in data}
         assert result == {"catherine", "cathy@example.com"}
 
-    def test_user_display_with_aggregates(self):
+    def test_user_display_with_aggregates(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -2934,7 +3044,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=self.project.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "user.display", "count_unique(title)"],
             "statsPeriod": "24h",
@@ -2953,7 +3063,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["count_unique(user.display)"] == 1
 
-    def test_orderby_user_display(self):
+    def test_orderby_user_display(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         self.store_event(
@@ -2977,7 +3087,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project2.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "user.display"],
             "query": "user.display:cath*",
@@ -2992,7 +3102,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         # because we're ordering by `-user.display`, we expect the results in reverse sorted order
         assert result == ["cathy@example.com", "catherine"]
 
-    def test_orderby_user_display_with_aggregates(self):
+    def test_orderby_user_display_with_aggregates(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         self.store_event(
@@ -3016,7 +3126,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project2.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "user.display", "count_unique(title)"],
             "query": "user.display:cath*",
@@ -3031,7 +3141,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         # because we're ordering by `user.display`, we expect the results in sorted order
         assert result == ["catherine", "cathy@example.com"]
 
-    def test_any_field_alias(self):
+    def test_any_field_alias(self) -> None:
         day_ago = before_now(days=1).replace(hour=10, minute=11, second=12, microsecond=13)
         self.store_event(
             data={
@@ -3044,7 +3154,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=self.project.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": [
                 "event.type",
@@ -3069,7 +3179,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             day_ago.replace(minute=0, second=0, microsecond=0, tzinfo=None).isoformat()
         }
 
-    def test_field_aliases_in_conflicting_functions(self):
+    def test_field_aliases_in_conflicting_functions(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -3083,7 +3193,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=self.project.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
 
         field_aliases = ["user.display", "timestamp.to_day", "timestamp.to_hour"]
         for alias in field_aliases:
@@ -3105,12 +3215,12 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
          Does not affect production or ClickHouse versions > 20.4.
          """
     )
-    def test_has_message(self):
+    def test_has_message(self) -> None:
         event = self.store_event(
             {"timestamp": self.ten_mins_ago_iso, "message": "a"}, project_id=self.project.id
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {"field": ["project", "message"], "query": "has:message", "statsPeriod": "14d"}
         response = self.do_request(query, features=features)
 
@@ -3124,10 +3234,10 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 0
 
-    def test_has_transaction_status(self):
+    def test_has_transaction_status(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         for dataset in ["discover", "transactions"]:
             query = {
                 "field": ["event.type", "count(id)"],
@@ -3143,10 +3253,10 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert data[0]["count(id)"] == 1
 
     @pytest.mark.xfail(reason="Started failing on ClickHouse 21.8")
-    def test_not_has_transaction_status(self):
+    def test_not_has_transaction_status(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         for dataset in ["discover", "transactions"]:
             query = {
                 "field": ["event.type", "count(id)"],
@@ -3161,7 +3271,51 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert len(data) == 1
             assert data[0]["count(id)"] == 0
 
-    def test_tag_that_looks_like_aggregation(self):
+    def test_has_and_has_in_filter(self) -> None:
+        """Legacy path: single-key has: and multi-key has:[...] on discover dataset."""
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "timestamp": self.ten_mins_ago_iso,
+                "tags": {"tag_a": "1"},
+            },
+            project_id=self.project.id,
+        )
+        self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "timestamp": self.ten_mins_ago_iso,
+                "tags": {"tag_b": "2"},
+            },
+            project_id=self.project.id,
+        )
+        self.store_event(
+            data={
+                "event_id": "c" * 32,
+                "timestamp": self.ten_mins_ago_iso,
+                "tags": {"tag_a": "3", "tag_c": "4"},
+            },
+            project_id=self.project.id,
+        )
+        features = {"organizations:discover-basic": True}
+        # Multi-key has:[...] (events that have tag_a OR tag_b)
+        response2 = self.do_request(
+            {
+                "field": ["id", "tag_a", "tag_b"],
+                "query": "has:[tag_a,tag_c]",
+                "sort": "id",
+                "statsPeriod": "24h",
+                "dataset": "discover",
+            },
+            features=features,
+        )
+        assert response2.status_code == 200, response2.content
+        data2 = response2.data["data"]
+        assert len(data2) == 2
+        ids2 = {r["id"] for r in data2}
+        assert ids2 == {"a" * 32, "c" * 32}
+
+    def test_tag_that_looks_like_aggregation(self) -> None:
         data = {
             "message": "Failure state",
             "timestamp": self.ten_mins_ago_iso,
@@ -3186,14 +3340,14 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert "Failure state" == data["message"]
         assert 1 == data["count()"]
 
-    def test_aggregate_negation(self):
+    def test_aggregate_negation(self) -> None:
         data = self.load_data(
             timestamp=self.ten_mins_ago,
             duration=timedelta(seconds=5),
         )
         self.store_event(data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "count()"],
             "query": "event.type:transaction count():1",
@@ -3214,7 +3368,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data = response.data["data"]
         assert len(data) == 0
 
-    def test_all_aggregates_in_columns(self):
+    def test_all_aggregates_in_columns(self) -> None:
         data = self.load_data(
             timestamp=self.eleven_mins_ago,
             duration=timedelta(seconds=5),
@@ -3230,7 +3384,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data["contexts"]["trace"]["status"] = "unauthenticated"
         event = self.store_event(data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": [
                 "event.type",
@@ -3284,10 +3438,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
         features = {
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
         }
 
-        query = {
+        second_query: dict[str, Any] = {
             "field": [
                 "event.type",
                 "p50()",
@@ -3307,7 +3460,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             "query": "event.type:transaction",
             "project": [self.project.id],
         }
-        response = self.do_request(query, features=features)
+        response = self.do_request(second_query, features=features)
         assert response.status_code == 200, response.content
         meta = response.data["meta"]["fields"]
         units = response.data["meta"]["units"]
@@ -3396,11 +3549,11 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["linear_regression(transaction.duration, transaction.duration)"] == [0, 0]
         assert data[0]["sum(transaction.duration)"] == 10000
 
-    def test_null_user_misery_returns_zero(self):
+    def test_null_user_misery_returns_zero(self) -> None:
         self.transaction_data["user"] = None
         self.transaction_data["transaction"] = "/no_users/1"
         self.store_event(self.transaction_data, project_id=self.project.id)
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         for dataset in ["discover", "transactions"]:
             query = {
                 "field": ["user_misery(300)"],
@@ -3415,7 +3568,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             data = response.data["data"]
             assert data[0]["user_misery(300)"] == 0
 
-    def test_null_user_misery_new_returns_zero(self):
+    def test_null_user_misery_new_returns_zero(self) -> None:
         self.transaction_data["user"] = None
         self.transaction_data["transaction"] = "/no_users/1"
         self.store_event(self.transaction_data, project_id=self.project.id)
@@ -3437,7 +3590,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             data = response.data["data"]
             assert data[0]["user_misery()"] == 0
 
-    def test_all_aggregates_in_query(self):
+    def test_all_aggregates_in_query(self) -> None:
         data = self.load_data(
             timestamp=self.eleven_mins_ago,
             duration=timedelta(seconds=5),
@@ -3453,7 +3606,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data["contexts"]["trace"]["status"] = "unauthenticated"
         self.store_event(data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": [
                 "event.type",
@@ -3565,7 +3718,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["apdex(400)"] == 0
 
-    def test_functions_in_orderby(self):
+    def test_functions_in_orderby(self) -> None:
         data = self.load_data(
             timestamp=self.eleven_mins_ago,
             duration=timedelta(seconds=5),
@@ -3581,7 +3734,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data["contexts"]["trace"]["status"] = "unauthenticated"
         event = self.store_event(data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "p75()"],
             "sort": "-p75",
@@ -3648,7 +3801,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["min(transaction.duration)"] == 5000
 
-    def test_issue_alias_in_aggregate(self):
+    def test_issue_alias_in_aggregate(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -3667,7 +3820,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         )
 
         query = {"field": ["event.type", "count_unique(issue)"], "query": "count_unique(issue):>1"}
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         response = self.do_request(query, features=features)
 
         assert response.status_code == 200, response.content
@@ -3675,7 +3828,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["count_unique(issue)"] == 2
 
-    def test_deleted_issue_in_results(self):
+    def test_deleted_issue_in_results(self) -> None:
         event1 = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -3684,6 +3837,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=self.project.id,
         )
+        assert event1.group is not None
         event2 = self.store_event(
             data={
                 "event_id": "b" * 32,
@@ -3692,9 +3846,10 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=self.project.id,
         )
+        assert event2.group is not None
         event2.group.delete()
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {"field": ["issue", "count()"], "sort": "issue.id"}
         response = self.do_request(query, features=features)
 
@@ -3704,7 +3859,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["issue"] == event1.group.qualified_short_id
         assert data[1]["issue"] == "unknown"
 
-    def test_last_seen_negative_duration(self):
+    def test_last_seen_negative_duration(self) -> None:
         self.store_event(
             data={
                 "event_id": "f" * 32,
@@ -3714,7 +3869,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=self.project.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {"field": ["id", "last_seen()"], "query": "last_seen():-30d"}
         response = self.do_request(query, features=features)
 
@@ -3723,7 +3878,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["id"] == "f" * 32
 
-    def test_last_seen_aggregate_condition(self):
+    def test_last_seen_aggregate_condition(self) -> None:
         self.store_event(
             data={
                 "event_id": "f" * 32,
@@ -3737,7 +3892,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             "field": ["id", "last_seen()"],
             "query": f"last_seen():>{before_now(days=30).isoformat()}",
         }
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         response = self.do_request(query, features=features)
 
         assert response.status_code == 200, response.content
@@ -3745,7 +3900,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["id"] == "f" * 32
 
-    def test_conditional_filter(self):
+    def test_conditional_filter(self) -> None:
         for v in ["a", "b"]:
             self.store_event(
                 data={
@@ -3761,7 +3916,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             "query": "id:{} OR id:{}".format("a" * 32, "b" * 32),
             "orderby": "id",
         }
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         response = self.do_request(query, features=features)
 
         assert response.status_code == 200, response.content
@@ -3770,7 +3925,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["id"] == "a" * 32
         assert data[1]["id"] == "b" * 32
 
-    def test_aggregation_comparison_with_conditional_filter(self):
+    def test_aggregation_comparison_with_conditional_filter(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -3827,12 +3982,14 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["count(id)"] == 2
 
     def run_test_in_query(
-        self, query, expected_events, expected_negative_events=None, dataset="discover"
-    ):
+        self,
+        query: str,
+        expected_events: Sequence[Event],
+        expected_negative_events: Sequence[Event] | None = None,
+        dataset: str = "discover",
+    ) -> None:
         params = {"field": ["id"], "query": query, "orderby": "id", "dataset": dataset}
-        response = self.do_request(
-            params, {"organizations:discover-basic": True, "organizations:global-views": True}
-        )
+        response = self.do_request(params, {"organizations:discover-basic": True})
         assert response.status_code == 200, response.content
         assert [row["id"] for row in response.data["data"]] == [e.event_id for e in expected_events]
 
@@ -3840,14 +3997,14 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             params["query"] = f"!{query}"
             response = self.do_request(
                 params,
-                {"organizations:discover-basic": True, "organizations:global-views": True},
+                {"organizations:discover-basic": True},
             )
             assert response.status_code == 200, response.content
             assert [row["id"] for row in response.data["data"]] == [
                 e.event_id for e in expected_negative_events
             ]
 
-    def test_in_query_events(self):
+    def test_in_query_events(self) -> None:
         project_1 = self.create_project()
         event_1 = self.store_event(
             data={
@@ -3862,6 +4019,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=project_1.id,
         )
+        assert event_1.group is not None
         project_2 = self.create_project()
         event_2 = self.store_event(
             data={
@@ -3877,6 +4035,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             },
             project_id=project_2.id,
         )
+        assert event_2.group is not None
         project_3 = self.create_project()
         event_3 = self.store_event(
             data={
@@ -3923,7 +4082,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         self.run_test_in_query("tags[random]:[789,456]", [event_2, event_3], [event_1])
         self.run_test_in_query("release:[1.0,1.2]", [event_1, event_2], [event_3])
 
-    def test_in_query_events_stack(self):
+    def test_in_query_events_stack(self) -> None:
         test_js = self.store_event(
             self.load_data(
                 platform="javascript",
@@ -3944,7 +4103,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             "stack.filename:[../../sentry/scripts/views.js]", [test_js], [test_java]
         )
 
-    def test_in_query_transactions(self):
+    def test_in_query_transactions(self) -> None:
         data = self.transaction_data.copy()
         data["event_id"] = "a" * 32
         data["contexts"]["trace"]["status"] = "ok"
@@ -3968,7 +4127,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 dataset=dataset,
             )
 
-    def test_messed_up_function_values(self):
+    def test_messed_up_function_values(self) -> None:
         # TODO (evanh): It would be nice if this surfaced an error to the user.
         # The problem: The && causes the parser to treat that term not as a bad
         # function call but a valid raw search with parens in it. It's not trivial
@@ -3983,7 +4142,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 project_id=self.project.id,
             )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": [
                 "transaction",
@@ -4006,7 +4165,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data = response.data["data"]
         assert len(data) == 0
 
-    def test_context_fields_between_datasets(self):
+    def test_context_fields_between_datasets(self) -> None:
         event_data = self.load_data(platform="android")
         transaction_data = self.load_data()
         event_data["spans"] = transaction_data["spans"]
@@ -4055,7 +4214,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 expected = str(event_data["contexts"][key][value])
                 assert results[0][field] == expected, field + str(datum)
 
-    def test_http_fields_between_datasets(self):
+    def test_http_fields_between_datasets(self) -> None:
         event_data = self.load_data(platform="android")
         transaction_data = self.load_data()
         event_data["spans"] = transaction_data["spans"]
@@ -4089,7 +4248,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             for field, exp in zip(fields, expected):
                 assert results[0][field] == exp, field + str(datum)
 
-    def test_failure_count_alias_field(self):
+    def test_failure_count_alias_field(self) -> None:
         data = self.transaction_data.copy()
         data["transaction"] = "/failure_count/success"
         self.store_event(data, project_id=self.project.id)
@@ -4117,10 +4276,10 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert len(response.data["data"]) == 1
             data = response.data["data"]
             assert data[0]["count()"] == 8
-            assert data[0]["failure_count()"] == 6
+            assert data[0]["failure_count()"] == 7
 
     @mock.patch("sentry.utils.snuba.quantize_time")
-    def test_quantize_dates(self, mock_quantize):
+    def test_quantize_dates(self, mock_quantize: mock.MagicMock) -> None:
         self.create_project()
         mock_quantize.return_value = before_now(days=1)
 
@@ -4144,20 +4303,20 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         self.do_request(query)
         assert len(mock_quantize.mock_calls) == 2
 
-    def test_limit_number_of_fields(self):
+    def test_limit_number_of_fields(self) -> None:
         self.create_project()
-        for i in range(1, 25):
+        for i in range(1, 60, 10):
             response = self.do_request({"field": ["id"] * i})
-            if i <= 20:
+            if i <= 50:
                 assert response.status_code == 200
             else:
                 assert response.status_code == 400
                 assert (
                     response.data["detail"]
-                    == "You can view up to 20 fields at a time. Please delete some and try again."
+                    == "You can view up to 50 fields at a time. Please delete some and try again."
                 )
 
-    def test_percentile_function_meta_types(self):
+    def test_percentile_function_meta_types(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
         for dataset in ["discover", "transactions"]:
@@ -4203,7 +4362,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert units["percentile(measurements.ttfb, 0.95)"] == "millisecond"
             assert units["percentile(measurements.ttfb.requesttime, 0.95)"] == "millisecond"
 
-    def test_count_at_least_query(self):
+    def test_count_at_least_query(self) -> None:
         self.store_event(self.transaction_data, self.project.id)
 
         for dataset in ["discover", "transactions"]:
@@ -4223,7 +4382,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert len(response.data["data"]) == 1
             assert response.data["data"][0][f"count_at_least(measurements.fcp, {fcp})"] == 0
 
-    def test_measurements_query(self):
+    def test_measurements_query(self) -> None:
         self.store_event(self.transaction_data, self.project.id)
         for dataset in ["discover", "transactions"]:
             query = {
@@ -4264,7 +4423,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                     == self.transaction_data["measurements"][measure]["value"]
                 )
 
-    def test_measurements_aggregations(self):
+    def test_measurements_aggregations(self) -> None:
         self.store_event(self.transaction_data, self.project.id)
 
         # should try all the potential aggregates
@@ -4308,7 +4467,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 == self.transaction_data["measurements"]["fcp"]["value"]
             )
 
-    def get_measurement_condition_response(self, query_str, field, dataset="discover"):
+    def get_measurement_condition_response(
+        self, query_str: str, field: list[str] | None, dataset: str = "discover"
+    ) -> Response:
         query = {
             "field": ["transaction", "count()"] + (field if field else []),
             "query": query_str,
@@ -4319,18 +4480,20 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         return response
 
     def assert_measurement_condition_without_results(
-        self, query_str, field=None, dataset="discover"
-    ):
+        self, query_str: str, field: list[str] | None = None, dataset: str = "discover"
+    ) -> None:
         response = self.get_measurement_condition_response(query_str, field, dataset=dataset)
         assert len(response.data["data"]) == 0
 
-    def assert_measurement_condition_with_results(self, query_str, field=None, dataset="discover"):
+    def assert_measurement_condition_with_results(
+        self, query_str: str, field: list[str] | None = None, dataset: str = "discover"
+    ) -> None:
         response = self.get_measurement_condition_response(query_str, field, dataset=dataset)
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["transaction"] == self.transaction_data["metadata"]["title"]
         assert response.data["data"][0]["count()"] == 1
 
-    def test_measurements_conditions(self):
+    def test_measurements_conditions(self) -> None:
         self.store_event(self.transaction_data, self.project.id)
 
         fcp = self.transaction_data["measurements"]["fcp"]["value"]
@@ -4365,7 +4528,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 "!has:measurements.fcp", dataset=dataset
             )
 
-    def test_measurements_aggregation_conditions(self):
+    def test_measurements_aggregation_conditions(self) -> None:
         self.store_event(self.transaction_data, self.project.id)
 
         fcp = self.transaction_data["measurements"]["fcp"]["value"]
@@ -4400,7 +4563,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 f"{count_unique}:0", field=[count_unique], dataset=dataset
             )
 
-    def test_compare_numeric_aggregate(self):
+    def test_compare_numeric_aggregate(self) -> None:
         self.store_event(self.transaction_data, self.project.id)
 
         for dataset in ["discover", "transactions"]:
@@ -4431,7 +4594,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert len(response.data["data"]) == 1
             assert response.data["data"][0]["compare_numeric_aggregate(p75,equals,0)"] == 0
 
-    def test_no_team_key_transactions(self):
+    def test_no_team_key_transactions(self) -> None:
         transactions = [
             "/blah_transaction/",
             "/foo_transaction/",
@@ -4471,7 +4634,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert data[2]["team_key_transaction"] == 0
             assert data[2]["transaction"] == "/zoo_transaction/"
 
-    def test_team_key_transactions_my_teams(self):
+    def test_team_key_transactions_my_teams(self) -> None:
         team1 = self.create_team(organization=self.organization, name="Team A")
         self.create_team_membership(team1, user=self.user)
         self.project.add_team(team1)
@@ -4553,7 +4716,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert data[2]["team_key_transaction"] == 1
             assert data[2]["transaction"] == "/foo_transaction/"
 
-    def test_team_key_transactions_orderby(self):
+    def test_team_key_transactions_orderby(self) -> None:
         team1 = self.create_team(organization=self.organization, name="Team A")
         team2 = self.create_team(organization=self.organization, name="Team B")
 
@@ -4620,7 +4783,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert data[2]["team_key_transaction"] == 0
             assert data[2]["transaction"] == "/blah_transaction/"
 
-    def test_team_key_transactions_query(self):
+    def test_team_key_transactions_query(self) -> None:
         team1 = self.create_team(organization=self.organization, name="Team A")
         team2 = self.create_team(organization=self.organization, name="Team B")
 
@@ -4705,7 +4868,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert data[0]["team_key_transaction"] == 0
             assert data[0]["transaction"] == "/blah_transaction/"
 
-    def test_too_many_team_key_transactions(self):
+    def test_too_many_team_key_transactions(self) -> None:
         MAX_QUERYABLE_TEAM_KEY_TRANSACTIONS = 1
         with mock.patch(
             "sentry.search.events.fields.MAX_QUERYABLE_TEAM_KEY_TRANSACTIONS",
@@ -4757,7 +4920,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                     == MAX_QUERYABLE_TEAM_KEY_TRANSACTIONS
                 )
 
-    def test_no_pagination_param(self):
+    def test_no_pagination_param(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -4773,14 +4936,14 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert "Link" not in response
 
-    def test_nan_result(self):
+    def test_nan_result(self) -> None:
         query = {"field": ["apdex(300)"], "project": [self.project.id], "query": f"id:{'0' * 32}"}
         response = self.do_request(query)
         assert response.status_code == 200
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["apdex(300)"] == 0
 
-    def test_equation_simple(self):
+    def test_equation_simple(self) -> None:
         event_data = self.load_data(
             timestamp=self.ten_mins_ago,
         )
@@ -4808,7 +4971,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             )
             assert response.data["meta"]["fields"]["equation|spans.http / 3"] == "number"
 
-    def test_equation_sort(self):
+    def test_equation_sort(self) -> None:
         event_data = self.transaction_data.copy()
         event_data["breakdowns"] = {"span_ops": {"ops.http": {"value": 1500}}}
         self.store_event(data=event_data, project_id=self.project.id)
@@ -4842,7 +5005,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 == event_data2["breakdowns"]["span_ops"]["ops.http"]["value"] / 3
             )
 
-    def test_equation_operation_limit(self):
+    def test_equation_operation_limit(self) -> None:
         for dataset in ["discover", "transactions"]:
             query = {
                 "field": ["spans.http", f"equation|spans.http{' * 2' * 11}"],
@@ -4860,7 +5023,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert response.status_code == 400
 
     @mock.patch("sentry.api.bases.organization_events.MAX_FIELDS", 2)
-    def test_equation_field_limit(self):
+    def test_equation_field_limit(self) -> None:
         for dataset in ["discover", "transactions"]:
             query = {
                 "field": ["spans.http", "transaction.duration", "equation|5 * 2"],
@@ -4877,7 +5040,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
             assert response.status_code == 400
 
-    def test_count_if(self):
+    def test_count_if(self) -> None:
         unicode_phrase1 = "\u716e\u6211\u66f4\u591a\u7684\u98df\u7269\uff0c\u6211\u9913\u4e86"
         for i in range(5):
             data = self.load_data(
@@ -4913,7 +5076,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         )
         assert response.data["data"][0][f"count_if(unicode-phrase, equals, {unicode_phrase1})"] == 1
 
-    def test_count_if_array_field(self):
+    def test_count_if_array_field(self) -> None:
         data = self.load_data(platform="javascript")
         data["timestamp"] = self.ten_mins_ago_iso
         self.store_event(data=data, project_id=self.project.id)
@@ -4928,7 +5091,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["count_if(stack.filename, equals, raven.js)"] == 1
 
-    def test_count_if_measurements_cls(self):
+    def test_count_if_measurements_cls(self) -> None:
         data = self.transaction_data.copy()
         data["measurements"] = {"cls": {"value": 0.5}}
         self.store_event(data, project_id=self.project.id)
@@ -4949,7 +5112,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["count_if(measurements.cls, greater, 0.05)"] == 2
         assert response.data["data"][0]["count_if(measurements.cls, less, 0.3)"] == 1
 
-    def test_count_if_filter(self):
+    def test_count_if_filter(self) -> None:
         for i in range(5):
             data = self.load_data(
                 timestamp=before_now(minutes=(10 + i)),
@@ -4982,7 +5145,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200
         assert len(response.data["data"]) == 0
 
-    def test_filters_with_escaped_asterisk(self):
+    def test_filters_with_escaped_asterisk(self) -> None:
         self.transaction_data["transaction"] = r"/:a*/:b-:c(\d\.\e+)"
         self.store_event(self.transaction_data, project_id=self.project.id)
 
@@ -4996,7 +5159,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200
         assert len(response.data["data"]) == 1
 
-    def test_filters_with_back_slashes(self):
+    def test_filters_with_back_slashes(self) -> None:
         self.transaction_data["transaction"] = r"a\b\c@d"
         self.store_event(self.transaction_data, project_id=self.project.id)
 
@@ -5009,7 +5172,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200
         assert len(response.data["data"]) == 1
 
-    def test_mobile_measurements(self):
+    def test_mobile_measurements(self) -> None:
         self.transaction_data["measurements"]["frames_total"] = {"value": 100}
         self.transaction_data["measurements"]["frames_slow"] = {"value": 10}
         self.transaction_data["measurements"]["frames_frozen"] = {"value": 5}
@@ -5053,8 +5216,8 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert meta["measurements.frames_slow_rate"] == "percentage"
         assert meta["measurements.frames_frozen_rate"] == "percentage"
         assert meta["measurements.stall_count"] == "number"
-        assert meta["measurements.stall_total_time"] == "number"
-        assert meta["measurements.stall_longest_time"] == "number"
+        assert meta["measurements.stall_total_time"] == "duration"
+        assert meta["measurements.stall_longest_time"] == "duration"
         assert meta["measurements.stall_percentage"] == "percentage"
 
         query = {
@@ -5086,7 +5249,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert meta["percentile(measurements.frames_slow_rate,0.5)"] == "percentage"
         assert meta["percentile(measurements.stall_percentage,0.5)"] == "percentage"
 
-    def test_project_auto_fields(self):
+    def test_project_auto_fields(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -5103,7 +5266,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["environment"] == "staging"
         assert response.data["data"][0]["project.name"] == self.project.slug
 
-    def test_timestamp_different_from_params(self):
+    def test_timestamp_different_from_params(self) -> None:
         fifteen_days_ago = before_now(days=15)
         fifteen_days_later = before_now(days=-15)
 
@@ -5124,7 +5287,9 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             assert response.status_code == 400, query_text
 
     @mock.patch("sentry.search.events.builder.base.raw_snql_query")
-    def test_removes_unnecessary_default_project_and_transaction_thresholds(self, mock_snql_query):
+    def test_removes_unnecessary_default_project_and_transaction_thresholds(
+        self, mock_snql_query: mock.MagicMock
+    ) -> None:
         mock_snql_query.side_effect = [{"meta": {}, "data": []}]
 
         ProjectTransactionThreshold.objects.create(
@@ -5153,7 +5318,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             query,
             features={
                 "organizations:discover-basic": True,
-                "organizations:global-views": True,
             },
         )
 
@@ -5168,8 +5332,8 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
     @mock.patch("sentry.search.events.builder.base.raw_snql_query")
     def test_removes_unnecessary_default_project_and_transaction_thresholds_keeps_others(
-        self, mock_snql_query
-    ):
+        self, mock_snql_query: MagicMock
+    ) -> None:
         mock_snql_query.side_effect = [{"meta": {}, "data": []}]
 
         ProjectTransactionThreshold.objects.create(
@@ -5214,7 +5378,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             query,
             features={
                 "organizations:discover-basic": True,
-                "organizations:global-views": True,
             },
         )
 
@@ -5269,7 +5432,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             in mock_snql_query.call_args_list[0][0][0].query.select
         )
 
-    def test_count_web_vitals(self):
+    def test_count_web_vitals(self) -> None:
         # Good
         self.transaction_data["measurements"] = {
             "lcp": {"value": constants.VITAL_THRESHOLDS["lcp"]["meh"] - 100},
@@ -5297,7 +5460,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             "count_web_vitals(measurements.lcp, good)": 1,
         }
 
-    def test_count_web_vitals_invalid_vital(self):
+    def test_count_web_vitals_invalid_vital(self) -> None:
         query = {
             "field": [
                 "count_web_vitals(measurements.foo, poor)",
@@ -5334,7 +5497,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         response = self.do_request(query)
         assert response.status_code == 400, response.content
 
-    def test_tag_that_looks_like_aggregate(self):
+    def test_tag_that_looks_like_aggregate(self) -> None:
         data = self.load_data()
         data["tags"] = {"p95": "<5k"}
         self.store_event(data, project_id=self.project.id)
@@ -5350,7 +5513,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["p95"] == "<5k"
 
-    def test_chained_or_query_meta_tip(self):
+    def test_chained_or_query_meta_tip(self) -> None:
         query = {
             "field": ["transaction"],
             "query": "transaction:a OR transaction:b",
@@ -5365,7 +5528,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         }
 
     @override_settings(SENTRY_SELF_HOSTED=False)
-    def test_no_ratelimit(self):
+    def test_no_ratelimit(self) -> None:
         query = {
             "field": ["transaction"],
             "project": [self.project.id],
@@ -5376,7 +5539,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             response = self.do_request(query)
             assert response.status_code == 200, response.content
 
-    def test_transaction_source(self):
+    def test_transaction_source(self) -> None:
         query = {
             "field": ["transaction"],
             "query": "transaction.source:task",
@@ -5385,7 +5548,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         response = self.do_request(query)
         assert response.status_code == 200, response.content
 
-    def test_readable_device_name(self):
+    def test_readable_device_name(self) -> None:
         data = self.load_data()
         data["tags"] = {"device": "iPhone14,3"}
         self.store_event(data, project_id=self.project.id)
@@ -5403,7 +5566,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["device"] == "iPhone14,3"
         assert data[0]["readable"] == "iPhone 13 Pro Max"
 
-    def test_http_status_code(self):
+    def test_http_status_code(self) -> None:
         project1 = self.create_project()
         project2 = self.create_project()
         self.store_event(
@@ -5427,7 +5590,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project2.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "http.status_code"],
             "query": "",
@@ -5440,7 +5603,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         result = {r["http.status_code"] for r in data}
         assert result == {"200", "400"}
 
-    def test_http_status_code_context_priority(self):
+    def test_http_status_code_context_priority(self) -> None:
         project1 = self.create_project()
         self.store_event(
             data={
@@ -5454,7 +5617,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project1.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["event.type", "http.status_code"],
             "query": "",
@@ -5466,7 +5629,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["http.status_code"] == "400"
 
-    def test_total_count(self):
+    def test_total_count(self) -> None:
         project1 = self.create_project()
         for i in range(3):
             self.store_event(data=self.load_data(platform="javascript"), project_id=project1.id)
@@ -5480,7 +5643,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project1.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["transaction", "total.count", "count()"],
             "query": "!transaction:/example",
@@ -5492,12 +5655,12 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["total.count"] == 3
 
-    def test_total_count_by_itself(self):
+    def test_total_count_by_itself(self) -> None:
         project1 = self.create_project()
         for i in range(3):
             self.store_event(data=self.load_data(platform="javascript"), project_id=project1.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["total.count"],
             "statsPeriod": "24h",
@@ -5505,7 +5668,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         response = self.do_request(query, features=features)
         assert response.status_code == 400, response.content
 
-    def test_total_count_equation(self):
+    def test_total_count_equation(self) -> None:
         project1 = self.create_project()
         for i in range(3):
             self.store_event(data=self.load_data(platform="javascript"), project_id=project1.id)
@@ -5519,7 +5682,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project1.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["transaction", "count()", "total.count", "equation|count()/total.count"],
             "query": "",
@@ -5533,7 +5696,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["equation|count()/total.count"] == 0.25
         assert data[1]["equation|count()/total.count"] == 0.75
 
-    def test_total_count_filter(self):
+    def test_total_count_filter(self) -> None:
         project1 = self.create_project()
         for i in range(3):
             self.store_event(data=self.load_data(platform="javascript"), project_id=project1.id)
@@ -5548,7 +5711,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=project1.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["transaction", "count()", "total.count"],
             "query": "total.count:>45",
@@ -5561,7 +5724,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["total.count"] == 1
 
-    def test_total_sum_transaction_duration_equation(self):
+    def test_total_sum_transaction_duration_equation(self) -> None:
         for i in range(3):
             data = self.load_data(
                 timestamp=self.eleven_mins_ago,
@@ -5577,7 +5740,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         data["transaction"] = "/endpoint/2"
         self.store_event(data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
 
         query = {
             "field": [
@@ -5597,21 +5760,23 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["equation|sum(transaction.duration)/total.transaction_duration"] == 0.75
         assert data[1]["equation|sum(transaction.duration)/total.transaction_duration"] == 0.25
 
-    def test_device_class(self):
+    def test_device_class(self) -> None:
         project1 = self.create_project()
-        for i in range(3):
+        # Relay derives ``device.class`` from the device context rather than
+        # trusting a client-supplied tag, so classify via known device models.
+        for model in ("iPhone8,1", "iPhone10,1", "iPhone14,3"):
             self.store_event(
                 data={
                     "event_id": "a" * 32,
                     "transaction": "/example",
                     "message": "how to make fast",
                     "timestamp": self.ten_mins_ago_iso,
-                    "tags": {"device.class": f"{i + 1}"},
+                    "contexts": {"device": {"type": "device", "family": "iPhone", "model": model}},
                 },
                 project_id=project1.id,
             )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["device.class"],
             "statsPeriod": "24h",
@@ -5625,7 +5790,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert "medium" in result
         assert "high" in result
 
-    def test_device_class_filter_low(self):
+    def test_device_class_filter_low(self) -> None:
         project1 = self.create_project()
         for i in range(3):
             self.store_event(data=self.load_data(platform="javascript"), project_id=project1.id)
@@ -5635,12 +5800,14 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
                 "transaction": "/example",
                 "message": "how to make fast",
                 "timestamp": self.ten_mins_ago_iso,
-                "tags": {"device.class": "1"},
+                "contexts": {
+                    "device": {"type": "device", "family": "iPhone", "model": "iPhone8,1"}
+                },
             },
             project_id=project1.id,
         )
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["device.class", "count()"],
             "query": "device.class:low",
@@ -5653,7 +5820,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert len(data) == 1
         assert data[0]["count()"] == 1
 
-    def test_group_id_as_custom_tag(self):
+    def test_group_id_as_custom_tag(self) -> None:
         project1 = self.create_project()
         self.store_event(
             data={
@@ -5675,7 +5842,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["group_id"] == "this should just get returned"
 
-    def test_floored_epm(self):
+    def test_floored_epm(self) -> None:
         for _ in range(5):
             data = self.load_data(
                 timestamp=self.ten_mins_ago,
@@ -5684,12 +5851,16 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             data["transaction"] = "/aggregates/1"
             event1 = self.store_event(data, project_id=self.project.id)
 
+        # Derive start/end from the same base timestamp to ensure an exact
+        # 2-minute window, avoiding flakiness from separate before_now() calls.
+        start = (self.ten_mins_ago - timedelta(minutes=1)).replace(microsecond=0)
+        end = (self.ten_mins_ago + timedelta(minutes=1)).replace(microsecond=0)
         query = {
             "field": ["transaction", "floored_epm()", "epm()"],
             "query": "event.type:transaction",
             "orderby": ["transaction"],
-            "start": self.eleven_mins_ago_iso,
-            "end": self.nine_mins_ago,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
         }
         response = self.do_request(query)
 
@@ -5700,7 +5871,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["floored_epm()"] == 1
         assert data[0]["epm()"] == 2.5
 
-    def test_floored_epm_more_events(self):
+    def test_floored_epm_more_events(self) -> None:
         for _ in range(25):
             data = self.load_data(
                 timestamp=self.ten_mins_ago,
@@ -5709,12 +5880,16 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             data["transaction"] = "/aggregates/1"
             event1 = self.store_event(data, project_id=self.project.id)
 
+        # Derive start/end from the same base timestamp to ensure an exact
+        # 2-minute window, avoiding flakiness from separate before_now() calls.
+        start = (self.ten_mins_ago - timedelta(minutes=1)).replace(microsecond=0)
+        end = (self.ten_mins_ago + timedelta(minutes=1)).replace(microsecond=0)
         query = {
             "field": ["transaction", "floored_epm()", "epm()"],
             "query": "event.type:transaction",
             "orderby": ["transaction"],
-            "start": self.eleven_mins_ago_iso,
-            "end": self.nine_mins_ago,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
         }
         response = self.do_request(query)
 
@@ -5725,7 +5900,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert data[0]["epm()"] == 12.5
         assert data[0]["floored_epm()"] == 10
 
-    def test_saves_discover_saved_query_split_flag(self):
+    def test_saves_discover_saved_query_split_flag(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
         query = {"fields": ["message"], "query": "", "limit": 10}
         model = DiscoverSavedQuery.objects.create(
@@ -5741,28 +5916,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert model.dataset == DiscoverSavedQueryTypes.DISCOVER
         assert model.dataset_source == DatasetSourcesTypes.UNKNOWN.value
 
-        features = {
-            "organizations:discover-basic": True,
-            "organizations:global-views": True,
-            "organizations:performance-discover-dataset-selector": False,
-        }
-        query = {
-            "field": ["project", "user"],
-            "query": "has:user event.type:transaction",
-            "statsPeriod": "14d",
-            "discoverSavedQueryId": model.id,
-        }
-        response = self.do_request(query, features=features)
-
-        assert response.status_code == 200, response.content
-        assert len(response.data["data"]) == 1
-        assert "discoverSplitDecision" not in response.data["meta"]
-
-        model = DiscoverSavedQuery.objects.get(id=model.id)
-        assert model.dataset == DiscoverSavedQueryTypes.DISCOVER
-        assert model.dataset_source == DatasetSourcesTypes.UNKNOWN.value
-
-    def test_saves_discover_saved_query_split_transaction(self):
+    def test_saves_discover_saved_query_split_transaction(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
         query = {"fields": ["message"], "query": "", "limit": 10}
         model = DiscoverSavedQuery.objects.create(
@@ -5779,8 +5933,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
         features = {
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
-            "organizations:performance-discover-dataset-selector": True,
         }
         query = {
             "field": ["project", "user"],
@@ -5798,7 +5950,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert model.dataset == DiscoverSavedQueryTypes.TRANSACTION_LIKE
         assert model.dataset_source == DatasetSourcesTypes.INFERRED.value
 
-    def test_saves_discover_saved_query_split_error(self):
+    def test_saves_discover_saved_query_split_error(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
         data = self.load_data(platform="javascript")
@@ -5820,8 +5972,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
         features = {
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
-            "organizations:performance-discover-dataset-selector": True,
         }
         query = {
             "field": ["project", "user"],
@@ -5838,7 +5988,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         model = DiscoverSavedQuery.objects.get(id=model.id)
         assert model.dataset == DiscoverSavedQueryTypes.ERROR_EVENTS
 
-    def test_saves_discover_saved_query_ambiguous_as_error(self):
+    def test_saves_discover_saved_query_ambiguous_as_error(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
         data = self.load_data(platform="javascript")
@@ -5860,8 +6010,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
         features = {
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
-            "organizations:performance-discover-dataset-selector": True,
         }
         query = {
             "field": ["transaction"],
@@ -5878,7 +6026,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         model = DiscoverSavedQuery.objects.get(id=model.id)
         assert model.dataset == DiscoverSavedQueryTypes.ERROR_EVENTS
 
-    def test_applies_inferred_dataset_by_columns(self):
+    def test_applies_inferred_dataset_by_columns(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
         data = self.load_data(platform="javascript")
@@ -5900,8 +6048,6 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
 
         features = {
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
-            "organizations:performance-discover-dataset-selector": True,
         }
         query = {
             "field": ["transaction.status"],
@@ -5918,10 +6064,10 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         model = DiscoverSavedQuery.objects.get(id=model.id)
         assert model.dataset == DiscoverSavedQueryTypes.TRANSACTION_LIKE
 
-    def test_issues_with_transaction_dataset(self):
+    def test_issues_with_transaction_dataset(self) -> None:
         self.store_event(self.transaction_data, project_id=self.project.id)
 
-        features = {"organizations:discover-basic": True, "organizations:global-views": True}
+        features = {"organizations:discover-basic": True}
         query = {
             "field": ["issue", "count()"],
             "query": "",
@@ -5935,7 +6081,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         assert response.data["data"][0]["issue"] == "unknown"
         assert response.data["data"][0]["count()"] == 1
 
-    def test_metrics_enhanced_defaults_to_transactions_with_feature_flag(self):
+    def test_metrics_enhanced_defaults_to_transactions_with_feature_flag(self) -> None:
         # Store an error
         self.store_event(
             data={
@@ -5954,9 +6100,7 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
             project_id=self.project.id,
         )
         features = {
-            "organizations:performance-discover-dataset-selector": True,
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
         }
         query = {
             "field": ["count()"],
@@ -5972,10 +6116,134 @@ class OrganizationEventsEndpointTest(OrganizationEventsEndpointTestBase, Perform
         # count() is 1 because it falls back to transactions
         assert response.data["data"][0]["count()"] == 1
 
+    def test_profiled_transaction_condition(self) -> None:
+        no_profile = load_data("transaction", timestamp=self.ten_mins_ago)
+        self.store_event(no_profile, project_id=self.project.id)
+
+        profile_id = uuid.uuid4().hex
+        transaction_profile = load_data("transaction", timestamp=self.ten_mins_ago)
+        transaction_profile.setdefault("contexts", {}).setdefault("profile", {})["profile_id"] = (
+            profile_id
+        )
+        transaction_profile["event_id"] = uuid.uuid4().hex
+        self.store_event(transaction_profile, project_id=self.project.id)
+
+        profiler_id = uuid.uuid4().hex
+        continuous_profile = load_data("transaction", timestamp=self.ten_mins_ago)
+        continuous_profile.setdefault("contexts", {}).setdefault("profile", {})["profiler_id"] = (
+            profiler_id
+        )
+        continuous_profile.setdefault("contexts", {}).setdefault("trace", {}).setdefault(
+            "data", {}
+        )["thread.id"] = "12345"
+        continuous_profile["event_id"] = uuid.uuid4().hex
+        self.store_event(continuous_profile, project_id=self.project.id)
+        query = {
+            "field": ["id", "profile.id", "profiler.id"],
+            "query": "has:profile.id OR (has:profiler.id has:thread.id)",
+            "dataset": "discover",
+            "orderby": "id",
+        }
+        response = self.do_request(query)
+
+        assert response.status_code == 200, response.content
+
+        assert response.data["data"] == sorted(
+            [
+                {
+                    "id": transaction_profile["event_id"],
+                    "profile.id": profile_id,
+                    "profiler.id": None,
+                    "project.name": self.project.slug,
+                },
+                {
+                    "id": continuous_profile["event_id"],
+                    "profile.id": None,
+                    "profiler.id": profiler_id,
+                    "project.name": self.project.slug,
+                },
+            ],
+            key=lambda row: row["id"],
+        )
+
+    def test_debug_param(self) -> None:
+        self.user = self.create_user("user@example.com", is_superuser=False)
+
+        query = {
+            "field": ["spans.http"],
+            "project": [self.project.id],
+            "query": "event.type:transaction",
+            "dataset": "discover",
+            "debug": True,
+        }
+        response = self.do_request(
+            query,
+            {
+                "organizations:discover-basic": True,
+            },
+        )
+        assert response.status_code == 200, response.content
+        # Debug should be ignored without superuser
+        assert "debug_info" not in response.data["meta"]
+
+        self.user = self.create_user("superuser@example.com", is_superuser=True)
+        self.create_team(organization=self.organization, members=[self.user])
+
+        response = self.do_request(
+            query,
+            {
+                "organizations:discover-basic": True,
+            },
+        )
+        assert response.status_code == 200, response.content
+        assert "debug_info" in response.data["meta"]
+        # We should get the snql query back in the query key
+        assert "MATCH" in response.data["meta"]["debug_info"]["query"]
+
+    @mock.patch("sentry.utils.snuba_rpc.table_rpc")
+    def test_debug_param_with_error(self, mock_query: MagicMock) -> None:
+        mock_query.side_effect = SnubaRPCError("test")
+        self.user = self.create_user("superuser@example.com", is_superuser=True)
+        self.create_team(organization=self.organization, members=[self.user])
+
+        response = self.do_request(
+            {
+                "field": ["spans.http"],
+                "project": [self.project.id],
+                "query": "event.type:transaction",
+                "dataset": "spans",
+                "debug": True,
+            },
+            {
+                "organizations:discover-basic": True,
+            },
+        )
+        assert response.status_code == 500, response.content
+        assert "debug_info" in response.data["meta"]
+        # We should get the snql query back in the query key
+        assert "virtualColumnContexts" in response.data["meta"]["debug_info"]["query"]
+
+        # Need to reset the mock, otherwise previous query is still attached
+        mock_query.side_effect = SnubaRPCError("test")
+        response = self.do_request(
+            {
+                "field": ["spans.http"],
+                "project": [self.project.id],
+                "query": "event.type:transaction",
+                "dataset": "spans",
+            },
+            {
+                "organizations:discover-basic": True,
+            },
+        )
+        assert response.status_code == 500, response.content
+        assert "meta" not in response.data
+        assert "debug_info" not in response.data
+
 
 class OrganizationEventsProfilesDatasetEndpointTest(OrganizationEventsEndpointTestBase):
     @mock.patch("sentry.search.events.builder.base.raw_snql_query")
-    def test_profiles_dataset_simple(self, mock_snql_query):
+    def test_profiles_dataset_simple(self, mock_snql_query: mock.MagicMock) -> None:
         mock_snql_query.side_effect = [
             {
                 "data": [
@@ -6077,7 +6345,7 @@ class OrganizationEventsProfilesDatasetEndpointTest(OrganizationEventsEndpointTe
 class OrganizationEventsProfileFunctionsDatasetEndpointTest(
     OrganizationEventsEndpointTestBase, ProfilesSnubaTestCase
 ):
-    def test_functions_dataset_simple(self):
+    def test_functions_dataset_simple(self) -> None:
         one_hour_ago = before_now(hours=1)
         three_hours_ago = before_now(hours=3)
 
@@ -6195,8 +6463,8 @@ class OrganizationEventsProfileFunctionsDatasetEndpointTest(
             f"regression_score(function.duration, 0.95, {int(mid.timestamp())})": None,
         }
 
-        def all_examples_sort_key(example):
-            return example.get("profile_id") or example.get("profiler_id")
+        def all_examples_sort_key(example: dict[str, Any]) -> str:
+            return example.get("profile_id") or example.get("profiler_id") or ""
 
         for row in response.data["data"]:
             row["examples()"].sort()
@@ -6280,9 +6548,10 @@ class OrganizationEventsProfileFunctionsDatasetEndpointTest(
 class OrganizationEventsIssuePlatformDatasetEndpointTest(
     OrganizationEventsEndpointTestBase, SearchIssueTestMixin, PerformanceIssueTestCase
 ):
-    def test_performance_issue_id_filter(self):
+    def test_performance_issue_id_filter(self) -> None:
         event = self.create_performance_issue()
 
+        assert event.group is not None
         query = {
             "field": ["count()"],
             "statsPeriod": "2h",
@@ -6293,7 +6562,7 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 1
 
-    def test_generic_issue_ids_filter(self):
+    def test_generic_issue_ids_filter(self) -> None:
         user_data = {
             "id": self.user.id,
             "username": "user",
@@ -6348,8 +6617,9 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
         assert response.data["data"][0]["user.display"] == user_data["email"]
         assert response.data["data"][0]["timestamp"] == event.timestamp
 
-    def test_performance_short_group_id(self):
+    def test_performance_short_group_id(self) -> None:
         event = self.create_performance_issue()
+        assert event.group is not None
         query = {
             "field": ["count()"],
             "statsPeriod": "1h",
@@ -6360,9 +6630,11 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 1
 
-    def test_multiple_performance_short_group_ids_filter(self):
+    def test_multiple_performance_short_group_ids_filter(self) -> None:
         event1 = self.create_performance_issue()
         event2 = self.create_performance_issue()
+        assert event1.group is not None
+        assert event2.group is not None
 
         query = {
             "field": ["count()"],
@@ -6374,7 +6646,7 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 2
 
-    def test_user_display_issue_platform(self):
+    def test_user_display_issue_platform(self) -> None:
         project1 = self.create_project()
         user_data = {
             "id": self.user.id,
@@ -6394,7 +6666,6 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
 
         features = {
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
             "organizations:profiling": True,
         }
         query = {
@@ -6410,7 +6681,7 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
         result = {r["user.display"] for r in data}
         assert result == {user_data["email"]}
 
-    def test_all_events_fields(self):
+    def test_all_events_fields(self) -> None:
         user_data = {
             "id": self.user.id,
             "username": "user",
@@ -6431,6 +6702,7 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
             },
             user_data=user_data,
         )
+        assert event.group is not None
 
         query = {
             "field": [
@@ -6479,7 +6751,7 @@ class OrganizationEventsIssuePlatformDatasetEndpointTest(
 
 
 class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTestBase):
-    def test_status(self):
+    def test_status(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -6496,6 +6768,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             },
             project_id=self.project.id,
         ).group
+        assert group_2 is not None
         group_3 = self.store_event(
             data={
                 "event_id": "c" * 32,
@@ -6504,6 +6777,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             },
             project_id=self.project.id,
         ).group
+        assert group_3 is not None
 
         query = {
             "field": ["count()"],
@@ -6527,7 +6801,488 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 1
 
-    def test_is_status(self):
+    def test_error_upsampling_with_allowlisted_project(self) -> None:
+        """Test that count() is upsampled for allowlisted projects when querying error events."""
+        # Set up allowlisted project
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            # Store error event with error_sampling context
+            self.store_event(
+                data={
+                    "event_id": "a" * 32,
+                    "message": "Error event for upsampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group1"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+
+            # Store error event without error_sampling context (sample_weight = null should count as 1)
+            self.store_event(
+                data={
+                    "event_id": "a1" * 16,
+                    "message": "Error event without sampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something else went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group1_no_sampling"],
+                },
+                project_id=self.project.id,
+            )
+
+            # Test with errors dataset
+            query = {
+                "field": ["count()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+            }
+            response = self.do_request(query)
+            assert response.status_code == 200, response.content
+            # Expect the count to be upsampled (1 event / 0.1 = 10) + 1 event with no sampling = 11
+            assert response.data["data"][0]["count()"] == 11
+
+            # Check meta information
+            meta = response.data["meta"]
+            assert "fields" in meta
+            assert "count()" in meta["fields"]
+            assert meta["fields"]["count()"] == "integer"
+
+    def test_error_upsampling_eps_with_allowlisted_project(self) -> None:
+        """Test that eps() is upsampled for allowlisted projects when querying error events."""
+        # Set up allowlisted project
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            # Store error event with error_sampling context
+            self.store_event(
+                data={
+                    "event_id": "b" * 32,
+                    "message": "Error event for eps upsampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group2"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+
+            # Store error event without error_sampling context (sample_weight = null should count as 1)
+            self.store_event(
+                data={
+                    "event_id": "b1" * 16,
+                    "message": "Error event without sampling for eps",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something else went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group2_no_sampling"],
+                },
+                project_id=self.project.id,
+            )
+
+            # Test with errors dataset - eps() should be upsampled
+            query = {
+                "field": ["eps()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+            }
+            response = self.do_request(query)
+            assert response.status_code == 200, response.content
+            # Expect eps to be upsampled (10 events / 7200 seconds) + (1 event / 7200 seconds) = 11/7200
+            # Since we have 1 event upsampled to 10 + 1 event with no sampling over 2 hour period
+            expected_eps = 11 / 7200
+            actual_eps = response.data["data"][0]["eps()"]
+            assert abs(actual_eps - expected_eps) < 0.0001  # Allow small rounding differences
+
+            # Check meta information
+            meta = response.data["meta"]
+            assert "fields" in meta
+            assert "eps()" in meta["fields"]
+            assert meta["fields"]["eps()"] == "rate"
+            assert meta["units"]["eps()"] == "1/second"
+
+    def test_error_upsampling_epm_with_allowlisted_project(self) -> None:
+        """Test that epm() is upsampled for allowlisted projects when querying error events."""
+        # Set up allowlisted project
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            # Store error event with error_sampling context
+            self.store_event(
+                data={
+                    "event_id": "c" * 32,
+                    "message": "Error event for epm upsampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group3"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+
+            # Store error event without error_sampling context (sample_weight = null should count as 1)
+            self.store_event(
+                data={
+                    "event_id": "c1" * 16,
+                    "message": "Error event without sampling for epm",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something else went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group3_no_sampling"],
+                },
+                project_id=self.project.id,
+            )
+
+            # Test with errors dataset - epm() should be upsampled
+            query = {
+                "field": ["epm()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+            }
+            response = self.do_request(query)
+            assert response.status_code == 200, response.content
+            # Expect epm to be upsampled (10 events / 120 minutes) + (1 event / 120 minutes) = 11/120
+            # Since we have 1 event upsampled to 10 + 1 event with no sampling over 2 hour period
+            expected_epm = 11 / 120
+            actual_epm = response.data["data"][0]["epm()"]
+            assert abs(actual_epm - expected_epm) < 0.001  # Allow small rounding differences
+
+            # Check meta information
+            meta = response.data["meta"]
+            assert "fields" in meta
+            assert "epm()" in meta["fields"]
+            assert meta["fields"]["epm()"] == "rate"
+            assert meta["units"]["epm()"] == "1/minute"
+
+    def test_error_upsampling_with_no_allowlist(self) -> None:
+        """Test that count() is not upsampled when project is not allowlisted."""
+        # No allowlisted projects
+        with self.options({"issues.client_error_sampling.project_allowlist": []}):
+            # Store error event with error_sampling context
+            self.store_event(
+                data={
+                    "event_id": "a" * 32,
+                    "message": "Error event for upsampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group1"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+
+            # Test with errors dataset
+            query = {
+                "field": ["count()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+            }
+            response = self.do_request(query)
+            assert response.status_code == 200, response.content
+            # Expect the count to remain as-is (no upsampling)
+            assert response.data["data"][0]["count()"] == 1
+
+    def test_error_upsampling_with_partial_allowlist(self) -> None:
+        """Test that count() is upsampled when any project in the query is allowlisted."""
+        # Create a second project
+        project2 = self.create_project(organization=self.organization)
+
+        # Only allowlist the first project
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            # Store error events in both projects
+            self.store_event(
+                data={
+                    "event_id": "a" * 32,
+                    "message": "Error event for upsampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group1"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+            self.store_event(
+                data={
+                    "event_id": "b" * 32,
+                    "message": "Error event for upsampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group2"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=project2.id,
+            )
+
+            # Test with errors dataset, querying both projects
+            query = {
+                "field": ["count()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+                "project": [self.project.id, project2.id],
+            }
+            features = {"organizations:discover-basic": True}
+            response = self.do_request(query, features=features)
+            assert response.status_code == 200, response.content
+            # Expect upsampling since any project is allowlisted (both events upsampled: 10 + 10 = 20)
+            assert response.data["data"][0]["count()"] == 20
+
+    def test_sample_count_with_allowlisted_project(self) -> None:
+        """Test that sample_count() returns raw sample count (not upsampled) for allowlisted projects."""
+        # Set up allowlisted project
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            # Store error event with error_sampling context
+            self.store_event(
+                data={
+                    "event_id": "a" * 32,
+                    "message": "Error event for sample_count",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group1"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+
+            # Store error event without error_sampling context (sample_weight = null should count as 1)
+            self.store_event(
+                data={
+                    "event_id": "a1" * 16,
+                    "message": "Error event without sampling",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something else went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group1_no_sampling"],
+                },
+                project_id=self.project.id,
+            )
+
+            # Test with errors dataset - sample_count() should return raw count, not upsampled
+            query = {
+                "field": ["sample_count()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+            }
+            response = self.do_request(query)
+            assert response.status_code == 200, response.content
+            # Expect sample_count to return raw count: 2 events (not upsampled 11)
+            assert response.data["data"][0]["sample_count()"] == 2
+
+            # Check meta information
+            meta = response.data["meta"]
+            assert "fields" in meta
+            assert "sample_count()" in meta["fields"]
+            assert meta["fields"]["sample_count()"] == "integer"
+
+    def test_sample_eps_with_allowlisted_project(self) -> None:
+        """Test that sample_eps() returns raw sample rate (not upsampled) for allowlisted projects."""
+        # Set up allowlisted project
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            # Store error event with error_sampling context
+            self.store_event(
+                data={
+                    "event_id": "b" * 32,
+                    "message": "Error event for sample_eps",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group2"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+
+            # Store error event without error_sampling context (sample_weight = null should count as 1)
+            self.store_event(
+                data={
+                    "event_id": "b1" * 16,
+                    "message": "Error event without sampling for sample_eps",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something else went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group2_no_sampling"],
+                },
+                project_id=self.project.id,
+            )
+
+            # Test with errors dataset - sample_eps() should return raw rate, not upsampled
+            query = {
+                "field": ["sample_eps()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+            }
+            response = self.do_request(query)
+            assert response.status_code == 200, response.content
+            # Expect sample_eps to return raw rate: 2 events / 7200 seconds = 2/7200
+            expected_sample_eps = 2 / 7200
+            actual_sample_eps = response.data["data"][0]["sample_eps()"]
+            assert (
+                abs(actual_sample_eps - expected_sample_eps) < 0.0001
+            )  # Allow small rounding differences
+
+            # Check meta information
+            meta = response.data["meta"]
+            assert "fields" in meta
+            assert "sample_eps()" in meta["fields"]
+            assert meta["fields"]["sample_eps()"] == "rate"
+            assert meta["units"]["sample_eps()"] == "1/second"
+
+    def test_sample_epm_with_allowlisted_project(self) -> None:
+        """Test that sample_epm() returns raw sample rate (not upsampled) for allowlisted projects."""
+        # Set up allowlisted project
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            # Store error event with error_sampling context
+            self.store_event(
+                data={
+                    "event_id": "c" * 32,
+                    "message": "Error event for sample_epm",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group3"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+
+            # Store error event without error_sampling context (sample_weight = null should count as 1)
+            self.store_event(
+                data={
+                    "event_id": "c1" * 16,
+                    "message": "Error event without sampling for sample_epm",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "Something else went wrong"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["group3_no_sampling"],
+                },
+                project_id=self.project.id,
+            )
+
+            # Test with errors dataset - sample_epm() should return raw rate, not upsampled
+            query = {
+                "field": ["sample_epm()"],
+                "statsPeriod": "2h",
+                "query": "event.type:error",
+                "dataset": "errors",
+            }
+            response = self.do_request(query)
+            assert response.status_code == 200, response.content
+            # Expect sample_epm to return raw rate: 2 events / 120 minutes = 2/120
+            expected_sample_epm = 2 / 120
+            actual_sample_epm = response.data["data"][0]["sample_epm()"]
+            assert (
+                abs(actual_sample_epm - expected_sample_epm) < 0.001
+            )  # Allow small rounding differences
+
+            # Check meta information
+            meta = response.data["meta"]
+            assert "fields" in meta
+            assert "sample_epm()" in meta["fields"]
+            assert meta["fields"]["sample_epm()"] == "rate"
+            assert meta["units"]["sample_epm()"] == "1/minute"
+
+    def test_sort_upsampled_columns(self) -> None:
+        # Create two issues/groups where raw vs upsampled metrics imply different orderings
+        # A: 1 sampled event with client_sample_rate=0.1 -> upsampled_count=10, raw=1
+        # B: 2 unsampled events -> upsampled_count=2, raw=2
+        with self.options({"issues.client_error_sampling.project_allowlist": [self.project.id]}):
+            event_a = self.store_event(
+                data={
+                    "event_id": "a" * 32,
+                    "message": "Sampled event A",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "x"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["upsampling_group_a"],
+                    "contexts": {"error_sampling": {"client_sample_rate": 0.1}},
+                },
+                project_id=self.project.id,
+            )
+            assert event_a.group is not None
+
+            event_b1 = self.store_event(
+                data={
+                    "event_id": "b" * 32,
+                    "message": "Unsampled event B1",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "y"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["upsampling_group_b"],
+                },
+                project_id=self.project.id,
+            )
+            assert event_b1.group is not None
+            self.store_event(
+                data={
+                    "event_id": "c" * 32,
+                    "message": "Unsampled event B2",
+                    "type": "error",
+                    "exception": [{"type": "ValueError", "value": "z"}],
+                    "timestamp": self.ten_mins_ago_iso,
+                    "fingerprint": ["upsampling_group_b"],
+                },
+                project_id=self.project.id,
+            )
+
+            group_a_id = event_a.group.id
+            group_b_id = event_b1.group.id
+
+            # Test all 6 upsampling fields with sorting
+            # A: 1 sampled event with rate 0.1 -> upsampled=10, raw=1
+            # B: 2 unsampled events -> upsampled=2, raw=2
+            # Test all 6 upsampling fields with sorting - all work!
+            test_cases = [
+                # (field, sort_field, expected_a_first) - True if A should come first in desc order
+                ("count()", "count", True),  # upsampled: A=10 > B=2
+                ("eps()", "eps", True),  # upsampled: A=10/120 > B=2/120
+                ("epm()", "epm", True),  # upsampled: A=10/2 > B=2/2
+                ("sample_count()", "sample_count", False),  # raw: A=1 < B=2
+                ("sample_eps()", "sample_eps", False),  # raw: A=1/120 < B=2/120
+                ("sample_epm()", "sample_epm", False),  # raw: A=1/2 < B=2/2
+            ]
+
+            for field, sort_field, expected_a_first in test_cases:
+                query = {
+                    "field": ["issue.id", field],
+                    "statsPeriod": "2h",
+                    "query": "event.type:error",
+                    "dataset": "errors",
+                    "sort": f"-{sort_field}",
+                    "per_page": 10,
+                }
+
+                response = self.do_request(query)
+                assert response.status_code == 200, f"Field {field} failed: {response.content}"
+                data = response.data["data"]
+                assert len(data) >= 2
+
+                if expected_a_first:
+                    # A should come first (higher upsampled values)
+                    assert data[0]["issue.id"] == group_a_id, (
+                        f"Field {field}: Expected group A ({group_a_id}) first, but got {data[0]['issue.id']}"
+                    )
+                    assert data[1]["issue.id"] == group_b_id, (
+                        f"Field {field}: Expected group B ({group_b_id}) second, but got {data[1]['issue.id']}"
+                    )
+                else:
+                    # B should come first (higher raw values)
+                    assert data[0]["issue.id"] == group_b_id, (
+                        f"Field {field}: Expected group B ({group_b_id}) first, but got {data[0]['issue.id']}"
+                    )
+                    assert data[1]["issue.id"] == group_a_id, (
+                        f"Field {field}: Expected group A ({group_a_id}) second, but got {data[1]['issue.id']}"
+                    )
+
+    def test_is_status(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -6544,6 +7299,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             },
             project_id=self.project.id,
         ).group
+        assert group_2 is not None
         group_3 = self.store_event(
             data={
                 "event_id": "c" * 32,
@@ -6552,6 +7308,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             },
             project_id=self.project.id,
         ).group
+        assert group_3 is not None
 
         query = {
             "field": ["count()"],
@@ -6575,7 +7332,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 1
 
-    def test_short_group_id(self):
+    def test_short_group_id(self) -> None:
         group_1 = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -6584,6 +7341,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             },
             project_id=self.project.id,
         ).group
+        assert group_1 is not None
         query = {
             "field": ["count()"],
             "statsPeriod": "1h",
@@ -6594,7 +7352,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
         assert response.status_code == 200, response.content
         assert response.data["data"][0]["count()"] == 1
 
-    def test_user_display(self):
+    def test_user_display(self) -> None:
         group_1 = self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -6606,10 +7364,10 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             },
             project_id=self.project.id,
         ).group
+        assert group_1 is not None
 
         features = {
             "organizations:discover-basic": True,
-            "organizations:global-views": True,
         }
         query = {
             "field": ["user.display"],
@@ -6624,7 +7382,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
         result = {r["user.display"] for r in data}
         assert result == {"hellboy@bar.com"}
 
-    def test_performance_score(self):
+    def test_performance_score(self) -> None:
         self.transaction_data["measurements"] = {
             "score.lcp": {"value": 0.03},
             "score.weight.lcp": {"value": 0.3},
@@ -6647,7 +7405,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             "performance_score(measurements.score.lcp)": 0.7923076923076923,
         }
 
-    def test_invalid_performance_score_column(self):
+    def test_invalid_performance_score_column(self) -> None:
         self.transaction_data["measurements"] = {
             "score.total": {"value": 0.0},
         }
@@ -6660,7 +7418,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
         response = self.do_request(query)
         assert response.status_code == 400, response.content
 
-    def test_all_events_fields(self):
+    def test_all_events_fields(self) -> None:
         user_data = {
             "id": self.user.id,
             "username": "user",
@@ -6685,6 +7443,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             },
             project_id=self.project.id,
         )
+        assert event.group is not None
 
         query = {
             "field": [
@@ -6723,7 +7482,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             "timestamp": event.datetime.replace(microsecond=0).isoformat(),
         }
 
-    def test_opportunity_score(self):
+    def test_opportunity_score(self) -> None:
         self.transaction_data["measurements"] = {
             "score.lcp": {"value": 0.03},
             "score.weight.lcp": {"value": 0.3},
@@ -6756,7 +7515,7 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
             "opportunity_score(measurements.score.total)": 1.57,
         }
 
-    def test_count_scores(self):
+    def test_count_scores(self) -> None:
         self.transaction_data["measurements"] = {
             "score.lcp": {"value": 0.03},
             "score.total": {"value": 0.43},
@@ -6782,4 +7541,115 @@ class OrganizationEventsErrorsDatasetEndpointTest(OrganizationEventsEndpointTest
         assert response.data["data"][0] == {
             "count_scores(measurements.score.lcp)": 1,
             "count_scores(measurements.score.total)": 3,
+        }
+
+    def test_remapping(self) -> None:
+        self.store_event(self.transaction_data, self.project.id)
+        response = self.do_request(
+            {
+                "field": [
+                    "transaction.duration",
+                    "span.duration",
+                ],
+                "query": "has:span.duration",
+            }
+        )
+
+        assert response.status_code == 200, response.content
+
+        data = response.data["data"]
+        meta = response.data["meta"]
+
+        assert len(data) == 1
+
+        assert data[0]["transaction.duration"] == 3000
+        assert data[0]["span.duration"] == 3000
+
+        assert meta["fields"]["span.duration"] == "duration"
+        assert meta["fields"]["transaction.duration"] == "duration"
+        assert meta["units"]["span.duration"] == "millisecond"
+        assert meta["units"]["transaction.duration"] == "millisecond"
+
+    def test_error_received_filter(self) -> None:
+        """Test that error.received filter works correctly with datetime comparison."""
+        # Store an event 10 minutes ago
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "timestamp": self.ten_mins_ago_iso,
+                "fingerprint": ["group1"],
+                "message": "older event",
+            },
+            project_id=self.project.id,
+        )
+
+        # Store an event 9 minutes ago
+        nine_mins_ago_iso = self.nine_mins_ago.replace(microsecond=0).isoformat()
+        self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "timestamp": nine_mins_ago_iso,
+                "fingerprint": ["group2"],
+                "message": "newer event",
+            },
+            project_id=self.project.id,
+        )
+
+        # Query for events received after 10 mins ago (should only get the newer one)
+        query = {
+            "field": ["count()", "message"],
+            "statsPeriod": "1h",
+            "query": f"error.received:>{self.ten_mins_ago_iso}",
+            "dataset": "errors",
+        }
+        response = self.do_request(query)
+        assert response.status_code == 200, response.content
+        assert response.data["data"][0]["count()"] == 1
+
+        # Query for events received after 11 mins ago (should get both)
+        query = {
+            "field": ["count()"],
+            "statsPeriod": "1h",
+            "query": f"error.received:>{self.eleven_mins_ago_iso}",
+            "dataset": "errors",
+        }
+        response = self.do_request(query)
+        assert response.status_code == 200, response.content
+        assert response.data["data"][0]["count()"] == 2
+
+
+class OrganizationEventsIngestionDelayTest(OrganizationEventsEndpointTestBase):
+    def _do_request(self, flagged: bool = True, dataset: str = "spans") -> Response:
+        query: dict[str, Any] = {
+            "field": ["count()"],
+            "project": [self.project.id],
+            "dataset": dataset,
+        }
+        features = {
+            "organizations:discover-basic": True,
+            "organizations:measured-ingestion-delay-metadata": flagged,
+        }
+        return self.do_request(query, features=features)
+
+    @mock.patch("sentry.api.helpers.ingestion_delay.compute_ingestion_delay_status")
+    def test_ingestion_absent_for_a_non_eap_dataset(self, mock_measure: mock.MagicMock) -> None:
+        response = self._do_request(dataset="errors")
+        assert response.status_code == 200, response.content
+        assert "ingestion" not in response.data["meta"]
+        assert not mock_measure.called
+
+    @mock.patch("sentry.api.helpers.ingestion_delay.compute_ingestion_delay_status")
+    def test_ingestion_present(self, mock_measure: mock.MagicMock) -> None:
+        complete_through = before_now(minutes=5)
+        mock_measure.return_value = IngestionDelayStatus(
+            delay_seconds=42.5,
+            complete_through=complete_through,
+            status=IngestionStatus.HEALTHY,
+        )
+        response = self._do_request()
+        assert response.status_code == 200, response.content
+        assert response.data["meta"]["ingestion"] == {
+            "status": "healthy",
+            "delaySeconds": 42.5,
+            "completeThrough": complete_through.timestamp() * 1000,
         }

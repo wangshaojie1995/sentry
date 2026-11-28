@@ -1,8 +1,6 @@
 import {t} from 'sentry/locale';
-import {defined} from 'sentry/utils';
-import {RATE_UNIT_TITLE, RateUnit} from 'sentry/utils/discover/fields';
 
-export type DataKey =
+type DataKey =
   | 'change'
   | 'timeSpent'
   | 'p50p95'
@@ -25,7 +23,8 @@ export type DataKey =
   | 'httpCodeBreakdown'
   | 'cache_miss_rate()'
   | 'avg(cache.item_size)'
-  | 'transaction.duration';
+  | 'transaction.duration'
+  | 'performanceScore';
 
 export const DataTitles: Record<DataKey, string> = {
   change: t('Change'),
@@ -51,38 +50,5 @@ export const DataTitles: Record<DataKey, string> = {
   httpCodeBreakdown: t('Response Code Breakdown'),
   'cache_miss_rate()': t('Miss Rate'),
   'transaction.duration': t('Transaction Duration'),
-};
-
-export const getThroughputTitle = (
-  spanOp?: string,
-  throughputUnit = RateUnit.PER_MINUTE
-) => {
-  if (spanOp?.startsWith('db')) {
-    return `${t('Queries')} ${RATE_UNIT_TITLE[throughputUnit]}`;
-  }
-  if (defined(spanOp)) {
-    return `${t('Requests')} ${RATE_UNIT_TITLE[throughputUnit]}`;
-  }
-  return '--';
-};
-
-export const getDurationChartTitle = (spanOp?: string) => {
-  if (spanOp) {
-    return t('Average Duration');
-  }
-
-  return '--';
-};
-
-export const getThroughputChartTitle = (
-  spanOp?: string,
-  throughputUnit = RateUnit.PER_MINUTE
-) => {
-  if (spanOp?.startsWith('db')) {
-    return `${t('Queries')} ${RATE_UNIT_TITLE[throughputUnit]}`;
-  }
-  if (spanOp) {
-    return `${t('Requests')} ${RATE_UNIT_TITLE[throughputUnit]}`;
-  }
-  return '--';
+  performanceScore: t('Perf Score'),
 };

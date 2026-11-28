@@ -2,9 +2,9 @@ import {Fragment} from 'react';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import GlobalModal from 'sentry/components/globalModal';
-import FeatureTourModal from 'sentry/components/modals/featureTourModal';
-import ModalStore from 'sentry/stores/modalStore';
+import {GlobalModal} from '@sentry/scraps/modal';
+
+import {FeatureTourModal} from './featureTourModal';
 
 const steps = [
   {
@@ -20,7 +20,7 @@ const steps = [
   {title: 'Second', body: 'Second step'},
 ];
 
-describe('FeatureTourModal', function () {
+describe('FeatureTourModal', () => {
   let onAdvance!: jest.Mock;
   let onCloseModal!: jest.Mock;
 
@@ -48,13 +48,12 @@ describe('FeatureTourModal', function () {
     await userEvent.click(screen.getByTestId('reveal'));
   }
 
-  beforeEach(function () {
-    ModalStore.reset();
+  beforeEach(() => {
     onAdvance = jest.fn();
     onCloseModal = jest.fn();
   });
 
-  it('shows the modal on click', async function () {
+  it('shows the modal on click', async () => {
     createWrapper();
 
     // No modal showing
@@ -65,35 +64,35 @@ describe('FeatureTourModal', function () {
     expect(screen.getByTestId('feature-tour')).toBeInTheDocument();
   });
 
-  it('advances on click', async function () {
+  it('advances on click', async () => {
     createWrapper();
 
     await clickModal();
 
     // Should start on the first step.
-    expect(screen.getByRole('heading')).toHaveTextContent(steps[0]!.title);
+    screen.getByRole('heading', {name: 'First'});
 
     // Advance to the next step.
     await userEvent.click(screen.getByRole('button', {name: 'Next'}));
 
     // Should move to next step.
-    expect(screen.getByRole('heading')).toHaveTextContent(steps[1]!.title);
+    screen.getByRole('heading', {name: 'Second'});
     expect(onAdvance).toHaveBeenCalled();
   });
 
-  it('shows step content', async function () {
+  it('shows step content', async () => {
     createWrapper();
 
     await clickModal();
 
     // Should show title, image and actions
-    expect(screen.getByRole('heading')).toHaveTextContent(steps[0]!.title);
+    screen.getByRole('heading', {name: 'First'});
     expect(screen.getByTestId('step-image')).toBeInTheDocument();
     expect(screen.getByTestId('step-action')).toBeInTheDocument();
     expect(screen.getByText('1 of 2')).toBeInTheDocument();
   });
 
-  it('last step shows done', async function () {
+  it('last step shows done', async () => {
     createWrapper();
 
     await clickModal();
@@ -109,7 +108,7 @@ describe('FeatureTourModal', function () {
     expect(onCloseModal).toHaveBeenCalledTimes(1);
   });
 
-  it('last step shows doneText and uses doneUrl', async function () {
+  it('last step shows doneText and uses doneUrl', async () => {
     const props = {doneText: 'Finished', doneUrl: 'http://example.org'};
     createWrapper(props);
 
@@ -129,7 +128,7 @@ describe('FeatureTourModal', function () {
     expect(onCloseModal).toHaveBeenCalledTimes(1);
   });
 
-  it('close button dismisses modal', async function () {
+  it('close button dismisses modal', async () => {
     createWrapper();
 
     await clickModal();

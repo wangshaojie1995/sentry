@@ -1,3 +1,4 @@
+from drf_spectacular.utils import extend_schema
 from rest_framework import serializers
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -9,12 +10,17 @@ from sentry.api.base import control_silo_endpoint
 from sentry.api.fields.sentry_slug import SentrySerializerSlugField
 from sentry.api.paginator import OffsetPaginator
 from sentry.api.serializers import serialize
+from sentry.apidocs.constants import RESPONSE_FORBIDDEN, RESPONSE_NOT_FOUND, RESPONSE_UNAUTHORIZED
+from sentry.apidocs.parameters import CursorQueryParam, GlobalParams
+from sentry.apidocs.utils import inline_sentry_response_serializer
 from sentry.auth.superuser import superuser_has_permission
 from sentry.constants import SENTRY_APP_SLUG_MAX_LENGTH, SentryAppStatus
 from sentry.features.exceptions import FeatureNotRegistered
 from sentry.integrations.models.integration_feature import IntegrationFeature, IntegrationTypes
+from sentry.models.organization import Organization
 from sentry.sentry_apps.api.bases.sentryapps import SentryAppInstallationsBaseEndpoint
 from sentry.sentry_apps.api.serializers.sentry_app_installation import (
+    SentryAppInstallationResult,
     SentryAppInstallationSerializer,
 )
 from sentry.sentry_apps.installations import SentryAppInstallationCreator
@@ -28,15 +34,34 @@ class SentryAppInstallationsSerializer(serializers.Serializer):
     slug = SentrySerializerSlugField(required=True, max_length=SENTRY_APP_SLUG_MAX_LENGTH)
 
 
+@extend_schema(tags=["Integration"])
 @control_silo_endpoint
 class SentryAppInstallationsEndpoint(SentryAppInstallationsBaseEndpoint):
-    owner = ApiOwner.INTEGRATIONS
+    owner = ApiOwner.INTEGRATION_PLATFORM
     publish_status = {
-        "GET": ApiPublishStatus.UNKNOWN,
+        "GET": ApiPublishStatus.PRIVATE,
         "POST": ApiPublishStatus.PRIVATE,
     }
+    project_scope = {"GET": "org-metadata"}
 
-    def get(self, request: Request, organization) -> Response:
+    @extend_schema(
+        operation_id="List an Organization's Sentry App Installations",
+        parameters=[GlobalParams.ORG_ID_OR_SLUG, CursorQueryParam],
+        responses={
+            200: inline_sentry_response_serializer(
+                "ListSentryAppInstallations", list[SentryAppInstallationResult]
+            ),
+            401: RESPONSE_UNAUTHORIZED,
+            403: RESPONSE_FORBIDDEN,
+            404: RESPONSE_NOT_FOUND,
+        },
+    )
+    def get(
+        self, request: Request, organization: Organization
+    ) -> Response[list[SentryAppInstallationResult]]:
+        """
+        Return a list of an organization's installations of custom integrations (Sentry Apps).
+        """
         queryset = SentryAppInstallation.objects.filter(organization_id=organization.id)
 
         return self.paginate(
@@ -49,7 +74,7 @@ class SentryAppInstallationsEndpoint(SentryAppInstallationsBaseEndpoint):
             ),
         )
 
-    def post(self, request: Request, organization) -> Response:
+    def post(self, request: Request, organization: Organization) -> Response:
         serializer = SentryAppInstallationsSerializer(data=request.data)
 
         if not serializer.is_valid():
@@ -58,7 +83,7 @@ class SentryAppInstallationsEndpoint(SentryAppInstallationsBaseEndpoint):
         slug = serializer.validated_data.get("slug")
 
         # only published or owned apps are allowed to be installed
-        app = SentryApp.objects.filter(slug=slug).first()
+        app = SentryApp.objects.get_or_none(slug=slug)
         if app is None or (
             app.status != SentryAppStatus.PUBLISHED
             and app.owner_id != organization.id
@@ -97,9 +122,9 @@ class SentryAppInstallationsEndpoint(SentryAppInstallationsBaseEndpoint):
                 sentry_app__slug=slug, organization_id=organization.id
             )
         except SentryAppInstallation.DoesNotExist:
-            assert isinstance(
-                request.user, (User, RpcUser)
-            ), "user must be authenticated to create a SentryAppInstallation"
+            assert isinstance(request.user, (User, RpcUser)), (
+                "user must be authenticated to create a SentryAppInstallation"
+            )
             install = SentryAppInstallationCreator(
                 organization_id=organization.id, slug=slug, notify=True
             ).run(user=request.user, request=request)

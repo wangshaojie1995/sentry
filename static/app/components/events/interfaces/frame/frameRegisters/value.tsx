@@ -1,85 +1,57 @@
-import {useState} from 'react';
-import styled from '@emotion/styled';
+import {CopyToClipboardButton} from '@sentry/scraps/clipboard';
+import {Grid} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
 
 import {AnnotatedText} from 'sentry/components/events/meta/annotatedText';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconSliders} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Meta} from 'sentry/types/group';
+import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
 
-const REGISTER_VIEWS = [t('Hexadecimal'), t('Numeric')];
+type Props = {isHexadecimal: boolean; meta: Meta | undefined; value: string | number};
 
-type Props = {
-  value: string | number;
-  meta?: Meta;
-};
+function formatRegisterValue(value: string | number, isHexadecimal: boolean) {
+  const parsed = typeof value === 'string' ? parseInt(value, 16) : value;
 
-type State = {
-  view: number;
-};
-
-export function FrameRegisterValue({meta, value}: Props) {
-  const [state, setState] = useState<State>({view: 0});
-
-  function formatValue() {
-    try {
-      const parsed = typeof value === 'string' ? parseInt(value, 16) : value;
-      if (isNaN(parsed)) {
-        return value;
-      }
-
-      switch (state.view) {
-        case 1:
-          return `${parsed}`;
-        case 0:
-        default:
-          return `0x${parsed.toString(16).padStart(16, '0')}`;
-      }
-    } catch {
-      return value;
-    }
+  if (isNaN(parsed)) {
+    return value;
   }
 
-  return (
-    <InlinePre>
-      <AnnotatedText value={formatValue()} meta={meta} />
-      <StyledTooltip
-        title={REGISTER_VIEWS[state.view]}
-        containerDisplayMode="inline-flex"
-      >
-        <Toggle
-          onClick={() => {
-            setState({view: (state.view + 1) % REGISTER_VIEWS.length});
-          }}
-          size="xs"
-          aria-label={t('Toggle register value format')}
-        />
-      </StyledTooltip>
-    </InlinePre>
-  );
+  return isHexadecimal ? `0x${parsed.toString(16).padStart(16, '0')}` : `${parsed}`;
 }
 
-const StyledTooltip = styled(Tooltip)`
-  align-items: center;
-`;
+export function FrameRegisterValue({isHexadecimal, meta, value}: Props) {
+  const formattedValue = formatRegisterValue(value, isHexadecimal);
 
-const InlinePre = styled('pre')`
-  margin: 0;
-  padding: ${space(1)};
-  display: inline-grid;
-  line-height: 1rem;
-  grid-template-columns: 1fr max-content;
-  gap: ${space(1)};
-  text-align: left;
-  font-size: ${p => p.theme.fontSizeSmall};
-`;
-
-const Toggle = styled(IconSliders)`
-  opacity: 0.33;
-  cursor: pointer;
-
-  &:hover {
-    opacity: 1;
-  }
-`;
+  return (
+    <Grid
+      columns="minmax(0, 1fr) 1.5rem"
+      align="center"
+      gap="xs"
+      width="100%"
+      minWidth="0"
+      padding="sm md sm lg"
+      radius="sm"
+      background="secondary"
+    >
+      <Text
+        align="left"
+        density="compressed"
+        monospace
+        size="sm"
+        tabular
+        wordBreak="break-word"
+      >
+        <AnnotatedText value={formattedValue} meta={meta} />
+      </Text>
+      {isEmptyObject(meta) ? (
+        <CopyToClipboardButton
+          text={String(formattedValue)}
+          size="zero"
+          variant="transparent"
+          aria-label={t('Copy register value to clipboard')}
+          tooltipProps={{title: t('Copy register value')}}
+        />
+      ) : null}
+    </Grid>
+  );
+}

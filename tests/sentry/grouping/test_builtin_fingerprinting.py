@@ -1,35 +1,31 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import pytest
 
-from sentry import eventstore
 from sentry.event_manager import EventManager, get_event_type, materialize_metadata
-from sentry.eventstore.models import Event
 from sentry.grouping.api import (
-    apply_server_fingerprinting,
+    apply_server_side_fingerprinting,
     get_default_grouping_config_dict,
     get_fingerprinting_config_for_project,
 )
-from sentry.grouping.fingerprinting import (
-    FINGERPRINTING_BASES,
-    BuiltInFingerprintingRules,
-    FingerprintingRules,
-    _load_configs,
-)
+from sentry.grouping.fingerprinting import FINGERPRINTING_BASES, FingerprintingConfig, _load_configs
+from sentry.services import eventstore
+from sentry.services.eventstore.models import Event
 from sentry.testutils.cases import TestCase
 
 GROUPING_CONFIG = get_default_grouping_config_dict()
 
 
 @pytest.fixture
-def default_bases():
+def default_bases() -> list[str]:
     return ["javascript@2024-02-02"]
 
 
-def test_default_bases(default_bases):
+def test_default_bases(default_bases: list[str]) -> None:
     assert FINGERPRINTING_BASES
     assert set(default_bases) == set(FINGERPRINTING_BASES.keys())
     assert {
@@ -52,7 +48,7 @@ def test_default_bases(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -66,7 +62,7 @@ def test_default_bases(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -80,7 +76,7 @@ def test_default_bases(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -94,7 +90,7 @@ def test_default_bases(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -108,7 +104,7 @@ def test_default_bases(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -122,8 +118,8 @@ def test_default_bases(default_bases):
     }
 
 
-def test_built_in_nextjs_rules_base(default_bases):
-    rules = FingerprintingRules(rules=[], bases=default_bases)
+def test_built_in_nextjs_rules_base(default_bases: list[str]) -> None:
+    rules = FingerprintingConfig(rules=[], bases=default_bases)
 
     assert rules._to_config_structure() == {"rules": [], "version": 1}
     assert rules._to_config_structure(include_builtin=True) == {
@@ -143,7 +139,7 @@ def test_built_in_nextjs_rules_base(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -157,7 +153,7 @@ def test_built_in_nextjs_rules_base(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -171,7 +167,7 @@ def test_built_in_nextjs_rules_base(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -185,7 +181,7 @@ def test_built_in_nextjs_rules_base(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -199,7 +195,7 @@ def test_built_in_nextjs_rules_base(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -214,8 +210,10 @@ def test_built_in_nextjs_rules_base(default_bases):
     }
 
 
-def test_built_in_nextjs_rules_from_empty_config_string(default_bases):
-    rules = FingerprintingRules.from_config_string("", bases=default_bases)
+def test_built_in_nextjs_rules_from_empty_config_string(
+    default_bases: list[str],
+) -> None:
+    rules = FingerprintingConfig.from_config_string("", bases=default_bases)
 
     assert rules._to_config_structure() == {"rules": [], "version": 1}
     assert rules._to_config_structure(include_builtin=True) == {
@@ -235,7 +233,7 @@ def test_built_in_nextjs_rules_from_empty_config_string(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -249,7 +247,7 @@ def test_built_in_nextjs_rules_from_empty_config_string(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -263,7 +261,7 @@ def test_built_in_nextjs_rules_from_empty_config_string(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -277,7 +275,7 @@ def test_built_in_nextjs_rules_from_empty_config_string(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -291,7 +289,7 @@ def test_built_in_nextjs_rules_from_empty_config_string(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -306,8 +304,10 @@ def test_built_in_nextjs_rules_from_empty_config_string(default_bases):
     }
 
 
-def test_built_in_nextjs_rules_from_config_string_with_custom(default_bases):
-    rules = FingerprintingRules.from_config_string(
+def test_built_in_nextjs_rules_from_config_string_with_custom(
+    default_bases: list[str],
+) -> None:
+    rules = FingerprintingConfig.from_config_string(
         "error.type:DatabaseUnavailable -> DatabaseUnavailable",
         bases=default_bases,
     )
@@ -345,7 +345,7 @@ def test_built_in_nextjs_rules_from_config_string_with_custom(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -359,7 +359,7 @@ def test_built_in_nextjs_rules_from_config_string_with_custom(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -373,7 +373,7 @@ def test_built_in_nextjs_rules_from_config_string_with_custom(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating this Suspense boundary. Switched to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -387,7 +387,7 @@ def test_built_in_nextjs_rules_from_config_string_with_custom(default_bases):
                 "is_builtin": True,
             },
             {
-                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering." -> "hydrationerror", "{{tags.transaction}}"',
                 "matchers": [
                     ["family", "javascript"],
                     ["tags.transaction", "*"],
@@ -407,7 +407,7 @@ def test_built_in_nextjs_rules_from_config_string_with_custom(default_bases):
                     ["message", "Text content does not match server-rendered HTML."],
                 ],
                 "fingerprint": ["hydrationerror", "{{tags.transaction}}"],
-                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+                "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
                 "attributes": {},
                 "is_builtin": True,
             },
@@ -416,18 +416,18 @@ def test_built_in_nextjs_rules_from_config_string_with_custom(default_bases):
     }
 
 
-def test_load_configs_empty_doesnt_blow_up(tmp_path):
+def test_load_configs_empty_doesnt_blow_up(tmp_path: Path) -> None:
     with mock.patch("sentry.grouping.fingerprinting.CONFIGS_DIR", tmp_path):
         assert _load_configs() == {}
 
 
-def test_load_configs_non_existent_path_doesnt_blow_up(tmp_path):
+def test_load_configs_non_existent_path_doesnt_blow_up(tmp_path: Path) -> None:
     tmp_path.rmdir()
     with mock.patch("sentry.grouping.fingerprinting.CONFIGS_DIR", tmp_path):
         assert _load_configs() == {}
 
 
-def test_load_configs_borked_file_doesnt_blow_up(tmp_path):
+def test_load_configs_borked_file_doesnt_blow_up(tmp_path: Path) -> None:
     base = "foo@2077-01-02"
     rule_dir = tmp_path / base
     rule_dir.mkdir()
@@ -454,8 +454,10 @@ def test_load_configs_borked_file_doesnt_blow_up(tmp_path):
 
 
 @pytest.mark.parametrize("is_builtin", [True, False, None])
-def test_builtinfingerprinting_rules_from_config_structure_overrides_is_builtin(is_builtin):
-    rules = BuiltInFingerprintingRules._from_config_structure(
+def test_builtinfingerprinting_rules_from_config_structure_overrides_is_builtin(
+    is_builtin: bool | None,
+) -> None:
+    rules = FingerprintingConfig._from_config_structure(
         {
             "rules": [
                 {
@@ -467,14 +469,17 @@ def test_builtinfingerprinting_rules_from_config_structure_overrides_is_builtin(
             ],
         },
         bases=[],
+        mark_as_built_in=True,
     )
 
     assert rules.rules[0].is_builtin is True
 
 
 @pytest.mark.parametrize("is_builtin", [True, False, None])
-def test_fingerprinting_rules_from_config_structure_preserves_is_builtin(is_builtin):
-    rules = FingerprintingRules._from_config_structure(
+def test_fingerprinting_rules_from_config_structure_preserves_is_builtin(
+    is_builtin: bool | None,
+) -> None:
+    rules = FingerprintingConfig._from_config_structure(
         {
             "rules": [
                 {
@@ -492,7 +497,7 @@ def test_fingerprinting_rules_from_config_structure_preserves_is_builtin(is_buil
 
 
 class BuiltInFingerprintingTest(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.project = self.create_project()
         self.chunkload_error_trace: dict[str, Any] = {
@@ -534,14 +539,14 @@ class BuiltInFingerprintingTest(TestCase):
         data = mgr.get_data()
         data.setdefault("fingerprint", ["{{ default }}"])
         fingerprinting_config = get_fingerprinting_config_for_project(project=self.project)
-        apply_server_fingerprinting(data, fingerprinting_config)
+        apply_server_side_fingerprinting(data, fingerprinting_config)
         event_type = get_event_type(data)
         event_metadata = event_type.get_metadata(data)
         data.update(materialize_metadata(data, event_type, event_metadata))
 
         return eventstore.backend.create_event(project_id=1, data=data)
 
-    def test_built_in_chunkload_rules(self):
+    def test_built_in_chunkload_rules(self) -> None:
         """
         With flag enabled, the built-in rules for ChunkLoadError should be applied.
         """
@@ -557,26 +562,24 @@ class BuiltInFingerprintingTest(TestCase):
             "is_builtin": True,
         }
 
-    def test_built_in_chunkload_rules_variants(self):
+    def test_built_in_chunkload_rules_variants(self) -> None:
         event = self._get_event_for_trace(stacktrace=self.chunkload_error_trace)
-        variants = {
-            variant_name: variant.as_dict()
-            for variant_name, variant in event.get_grouping_variants(
-                force_config=GROUPING_CONFIG
-            ).items()
-        }
+        variants = event.get_grouping_variants(GROUPING_CONFIG)
         assert "built_in_fingerprint" in variants
 
-        assert variants["built_in_fingerprint"] == {
+        assert variants["built_in_fingerprint"].as_dict() == {
             "hash": mock.ANY,  # ignore hash as it can change for unrelated reasons
-            "type": "built_in_fingerprint",
+            "type": "custom_fingerprint",
+            "key": "built_in_fingerprint",
+            "contributes": True,
             "description": "Sentry defined fingerprint",
             "values": ["chunkloaderror"],
             "client_values": ["my-route", "{{ default }}"],
             "matched_rule": 'family:"javascript" type:"ChunkLoadError" -> "chunkloaderror"',
+            "hint": None,
         }
 
-    def test_built_in_chunkload_rules_value_only(self):
+    def test_built_in_chunkload_rules_value_only(self) -> None:
         """
         ChunkLoadError rule based on value should apply even if error is not ChunkLoadError type.
         """
@@ -592,7 +595,7 @@ class BuiltInFingerprintingTest(TestCase):
             "is_builtin": True,
         }
 
-    def test_built_in_chunkload_rules_wrong_sdk(self):
+    def test_built_in_chunkload_rules_wrong_sdk(self) -> None:
         """
         Built-in ChunkLoadError rule should also apply regardless of the SDK value.
         """
@@ -609,7 +612,7 @@ class BuiltInFingerprintingTest(TestCase):
             "is_builtin": True,
         }
 
-    def test_built_in_hydration_rules_same_transactions(self):
+    def test_built_in_hydration_rules_same_transactions(self) -> None:
         """
         Hydration errors with the same transaction should be grouped and the built-in rules for
         hydration errors should be applied.
@@ -631,7 +634,7 @@ class BuiltInFingerprintingTest(TestCase):
                 ["tags.transaction", "*"],
                 ["message", self.hydration_error_trace["message"]],
             ],
-            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
             "is_builtin": True,
         }
         assert event_message2.data.data["fingerprint"] == ["hydrationerror", "{{tags.transaction}}"]
@@ -643,13 +646,13 @@ class BuiltInFingerprintingTest(TestCase):
                 ["tags.transaction", "*"],
                 ["message", data_message2["message"]],
             ],
-            "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror{{tags.transaction}}"',
+            "text": 'family:"javascript" tags.transaction:"*" message:"Hydration failed because the initial UI does not match what was rendered on the server." -> "hydrationerror", "{{tags.transaction}}"',
             "is_builtin": True,
         }
 
         assert event_message1.group == event_message2.group
 
-    def test_built_in_hydration_rules_different_transactions(self):
+    def test_built_in_hydration_rules_different_transactions(self) -> None:
         """
         Hydration errors with different transactions should not be grouped and the built-in rules
         for hydration errors should be applied.
@@ -676,7 +679,7 @@ class BuiltInFingerprintingTest(TestCase):
                 ["tags.transaction", "*"],
                 ["message", self.hydration_error_trace["message"]],
             ],
-            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
             "is_builtin": True,
         }
         assert event_transaction_text.data.data["fingerprint"] == [
@@ -691,13 +694,13 @@ class BuiltInFingerprintingTest(TestCase):
                 ["tags.transaction", "*"],
                 ["message", self.hydration_error_trace["message"]],
             ],
-            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
             "is_builtin": True,
         }
 
         assert event_transaction_slash.group != event_transaction_text.group
 
-    def test_built_in_hydration_rules_no_transactions(self):
+    def test_built_in_hydration_rules_no_transactions(self) -> None:
         """
         For hydration errors with no transactions the built-in HydrationError rules should NOT be
         applied.
@@ -718,7 +721,7 @@ class BuiltInFingerprintingTest(TestCase):
         assert "built_in_fingerprint" not in variants
         assert event_transaction_no_tx.data["fingerprint"] == ["my-route", "{{ default }}"]
 
-    def test_hydration_rule_w_family_matcher(self):
+    def test_hydration_rule_w_family_matcher(self) -> None:
         """
         Testing if rules are applied correctly with a family matcher
         """
@@ -727,10 +730,10 @@ class BuiltInFingerprintingTest(TestCase):
         mgr.normalize()
         data = mgr.get_data()
         data.setdefault("fingerprint", ["{{ default }}"])
-        fingerprinting_config = FingerprintingRules.from_config_string(
+        fingerprinting_config = FingerprintingConfig.from_config_string(
             'family:javascript tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> hydrationerror, {{tags.transaction}}'
         )
-        apply_server_fingerprinting(data, fingerprinting_config)
+        apply_server_side_fingerprinting(data, fingerprinting_config)
         event_type = get_event_type(data)
         event_metadata = event_type.get_metadata(data)
         data.update(materialize_metadata(data, event_type, event_metadata))
@@ -745,5 +748,5 @@ class BuiltInFingerprintingTest(TestCase):
                 ["tags.transaction", "*"],
                 ["message", self.hydration_error_trace["message"]],
             ],
-            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror{{tags.transaction}}"',
+            "text": 'family:"javascript" tags.transaction:"*" message:"Text content does not match server-rendered HTML." -> "hydrationerror", "{{tags.transaction}}"',
         }

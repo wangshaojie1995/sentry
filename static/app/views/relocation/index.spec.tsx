@@ -1,7 +1,6 @@
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 
 import RelocationOnboardingContainer from './index';
 
@@ -15,52 +14,42 @@ IAxCAaGQJVsg9dhKOORjAf4XK9aXHvy/jUSyT43opj6AgNqXlKEQjb1NBA8qbJJS
 8wIDAQAB
 -----END PUBLIC KEY-----`;
 
-describe('Relocation Onboarding Container', function () {
-  beforeEach(function () {
-    MockApiClient.asyncDelay = undefined;
+describe('Relocation Onboarding Container', () => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
       url: '/publickeys/relocations/',
-      body: {
-        public_key: fakePublicKey,
-      },
+      body: {public_key: fakePublicKey},
     });
-
-    // The tests fail because we have a "component update was not wrapped in act" error. It should
-    // be safe to ignore this error, but we should remove the mock once we move to react testing
-    // library.
-    //
-
-    jest.spyOn(console, 'error').mockImplementation(jest.fn());
+    MockApiClient.addMockResponse({url: '/relocations/', body: []});
   });
 
-  it('should render if feature enabled', function () {
-    const {routerProps, router, organization} = initializeOrg({
-      router: {
-        params: {step: '1'},
+  it('should render if feature enabled', async () => {
+    ConfigStore.set('features', new Set(['relocation:enabled']));
+    render(<RelocationOnboardingContainer />, {
+      initialRouterConfig: {
+        location: {pathname: '/relocation/get-started/'},
+        route: '/relocation/:step/',
       },
     });
-    ConfigStore.set('features', new Set(['relocation:enabled']));
-    render(<RelocationOnboardingContainer {...routerProps} />, {
-      router,
-      organization,
-    });
+    expect(
+      await screen.findByText(/Choose where to store your organization's data/)
+    ).toBeInTheDocument();
     expect(
       screen.queryByText("You don't have access to this feature")
     ).not.toBeInTheDocument();
   });
 
-  it('should not render if feature disabled', function () {
-    const {routerProps, router, organization} = initializeOrg({
-      router: {
-        params: {step: '1'},
+  it('should not render if feature disabled', async () => {
+    ConfigStore.set('features', new Set());
+    render(<RelocationOnboardingContainer />, {
+      initialRouterConfig: {
+        location: {pathname: '/relocation/get-started/'},
+        route: '/relocation/:step/',
       },
     });
-    ConfigStore.set('features', new Set([]));
-    render(<RelocationOnboardingContainer {...routerProps} />, {
-      router,
-      organization,
-    });
-    expect(screen.getByText("You don't have access to this feature")).toBeInTheDocument();
+    expect(
+      await screen.findByText("You don't have access to this feature")
+    ).toBeInTheDocument();
   });
 });

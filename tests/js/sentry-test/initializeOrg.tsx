@@ -15,8 +15,9 @@ interface RouteWithName extends PlainRoute {
   name?: string;
 }
 
-interface PartialInjectedRouter<P>
-  extends Partial<Omit<InjectedRouter<P>, 'location' | 'routes'>> {
+interface PartialInjectedRouter<P> extends Partial<
+  Omit<InjectedRouter<P>, 'location' | 'routes'>
+> {
   location?: Partial<Location>;
   routes?: RouteWithName[];
 }
@@ -25,6 +26,9 @@ interface InitializeOrgOptions<RouterParams> {
   organization?: Partial<Organization>;
   project?: Partial<Project>;
   projects?: Array<Partial<Project>>;
+  /**
+   * @deprecated Use `initialRouterConfig` and the router returned from `render` instead.
+   */
   router?: PartialInjectedRouter<RouterParams>;
 }
 
@@ -64,7 +68,7 @@ export function initializeOrg<RouterParams = {orgId: string; projectId: string}>
    * initializeOrg({router: {params: {alertId: '123'}}})
    * ```
    */
-  const routerProps: RouteComponentProps<RouterParams, {}> = {
+  const routerProps: RouteComponentProps<RouterParams> = {
     params: router.params as any,
     routeParams: router.params,
     router,
@@ -73,11 +77,5 @@ export function initializeOrg<RouterParams = {orgId: string; projectId: string}>
     location: router.location,
   };
 
-  return {
-    organization,
-    project: project!,
-    projects,
-    router,
-    routerProps,
-  };
+  return {organization, project: project!, projects, routerProps};
 }

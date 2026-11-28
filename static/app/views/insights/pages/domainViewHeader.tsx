@@ -1,37 +1,60 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconBusiness} from '@sentry/icons/business';
 
-import {Breadcrumbs, type Crumb} from 'sentry/components/breadcrumbs';
-import ButtonBar from 'sentry/components/buttonBar';
-import FeedbackWidgetButton from 'sentry/components/feedback/widget/feedbackWidgetButton';
+import {FeatureBadge} from '@sentry/scraps/badge';
+import type {
+  BreadcrumbListProps,
+  BreadcrumbTitleItem,
+} from '@sentry/scraps/breadcrumbList';
+import {Container} from '@sentry/scraps/layout';
+import {
+  LinkTabs,
+  Tabs,
+  type LinkTabListItemProps,
+  type TabsComponents,
+} from '@sentry/scraps/tabs';
+
 import * as Layout from 'sentry/components/layouts/thirds';
-import {TabList} from 'sentry/components/tabs';
-import type {TabListItemProps} from 'sentry/components/tabs/item';
-import {IconBusiness} from 'sentry/icons';
-import {space} from 'sentry/styles/space';
-import useOrganization from 'sentry/utils/useOrganization';
+import {extractSelectionParameters} from 'sentry/components/pageFilters/parse';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useModuleTitles} from 'sentry/views/insights/common/utils/useModuleTitle';
 import {
-  type RoutableModuleNames,
   useModuleURLBuilder,
+  type RoutableModuleNames,
 } from 'sentry/views/insights/common/utils/useModuleURL';
-import {OVERVIEW_PAGE_TITLE} from 'sentry/views/insights/pages/settings';
-import {isModuleEnabled, isModuleVisible} from 'sentry/views/insights/pages/utils';
-import type {ModuleName} from 'sentry/views/insights/types';
+import {ModuleName} from 'sentry/views/insights/types';
+import {TopBar} from 'sentry/views/navigation/topBar';
 
-export type Props = {
+import {useIsLaravelInsightsAvailable} from './platform/laravel/features';
+import {useIsNextJsInsightsAvailable} from './platform/nextjs/features';
+import {OVERVIEW_PAGE_TITLE} from './settings';
+import {useDomainViewFilters} from './useFilters';
+import {
+  isModuleConsideredNew,
+  isModuleEnabled,
+  isModuleInBeta,
+  isModuleVisible,
+} from './utils';
+
+export type Props<T extends string = string> = {
   domainBaseUrl: string;
   domainTitle: string;
   modules: ModuleName[];
   selectedModule: ModuleName | undefined;
-  additionalBreadCrumbs?: Crumb[];
+  additionalBreadCrumbs?: BreadcrumbListProps['items'];
   additonalHeaderActions?: React.ReactNode;
-  headerTitle?: React.ReactNode;
+  headerTitle?: string | BreadcrumbTitleItem;
   hideDefaultTabs?: boolean;
-  tabs?: {onTabChange: (key: string) => void; tabList: React.ReactNode; value: string};
+  tabs?: {
+    onTabChange: (key: T) => void;
+    renderTabList: (TabList: TabsComponents<T>['TabList']) => React.ReactNode;
+    value: T;
+  };
 };
 
-export function DomainViewHeader({
+export function DomainViewHeader<T extends string = string>({
   modules,
   headerTitle,
   domainTitle,
@@ -41,83 +64,142 @@ export function DomainViewHeader({
   additionalBreadCrumbs = [],
   domainBaseUrl,
   tabs,
-}: Props) {
+}: Props<T>) {
   const organization = useOrganization();
+  const location = useLocation();
   const moduleURLBuilder = useModuleURLBuilder();
+  const isLaravelInsightsAvailable = useIsLaravelInsightsAvailable();
+  const isNextJsInsightsAvailable = useIsNextJsInsightsAvailable();
+  const {view, isInOverviewPage} = useDomainViewFilters();
 
-  const crumbs: Crumb[] = [
-    {
-      label: domainTitle,
-      to: domainBaseUrl,
-      preservePageFilters: true,
-    },
-    ...additionalBreadCrumbs,
-  ];
+  const isLaravelInsights = isLaravelInsightsAvailable && isInOverviewPage;
+  const isNextJsInsights = isNextJsInsightsAvailable && isInOverviewPage;
+  const isAgentMonitoring = view === 'ai-agents';
+  const isSessionsInsights = selectedModule === ModuleName.SESSIONS;
 
-  const tabValue =
-    hideDefaultTabs && tabs?.value ? tabs.value : selectedModule ?? OVERVIEW_PAGE_TITLE;
+  const globalQuery = {...extractSelectionParameters(location?.query)};
 
-  const tabList: TabListItemProps[] = [
+  // The domain link is only useful when there is a deeper page below it;
+  // otherwise the domain itself is the current page title.
+  const breadcrumbItems: BreadcrumbListProps['items'] | undefined =
+    additionalBreadCrumbs.length > 0
+      ? [
+          {
+            type: 'link',
+            label: domainTitle,
+            to: {pathname: domainBaseUrl, query: globalQuery},
+          },
+          ...additionalBreadCrumbs,
+        ]
+      : undefined;
+
+  const tabList = [
     {
       key: OVERVIEW_PAGE_TITLE,
       children: OVERVIEW_PAGE_TITLE,
-      to: domainBaseUrl,
+      to: {pathname: domainBaseUrl, query: globalQuery},
     },
     ...modules
       .filter(moduleName => isModuleVisible(moduleName, organization))
       .map(moduleName => ({
         key: moduleName,
         children: <TabLabel moduleName={moduleName} />,
-        to: `${moduleURLBuilder(moduleName as RoutableModuleNames)}/`,
+        textValue: moduleName,
+        to: {
+          pathname: `${moduleURLBuilder(moduleName as RoutableModuleNames)}/`,
+          query: globalQuery,
+        },
       })),
+  ] satisfies LinkTabListItemProps[];
+
+  const feedbackConfig: Array<[boolean, {owner: string; source: string}]> = [
+    [isAgentMonitoring, {owner: 'telemetry-experience', source: 'agent-monitoring'}],
+    [!!isLaravelInsights, {owner: 'performance', source: 'laravel-insights'}],
+    [isSessionsInsights, {owner: 'replay', source: 'sessions-insights'}],
+    [!!isNextJsInsights, {owner: 'performance', source: 'nextjs-insights'}],
   ];
 
+  const activeFeedback = feedbackConfig.find(([condition]) => condition)?.[1];
+
+  const feedbackOptions = activeFeedback
+    ? {
+        tags: {
+          'feedback.source': activeFeedback.source,
+          'feedback.owner': activeFeedback.owner,
+        },
+      }
+    : undefined;
   return (
     <Fragment>
       <Layout.Header>
-        <Layout.HeaderContent>
-          {crumbs.length > 1 && <Breadcrumbs crumbs={crumbs} />}
-          <Layout.Title>{headerTitle || domainTitle}</Layout.Title>
-        </Layout.HeaderContent>
-        <Layout.HeaderActions>
-          <ButtonBar gap={1}>
-            <FeedbackWidgetButton />
-            {additonalHeaderActions}
-          </ButtonBar>
-        </Layout.HeaderActions>
-        <Layout.HeaderTabs value={tabValue} onChange={tabs?.onTabChange}>
-          {!hideDefaultTabs && (
-            <TabList hideBorder>
-              {tabList.map(tab => (
-                <TabList.Item {...tab} key={tab.key} />
-              ))}
-            </TabList>
-          )}
-          {hideDefaultTabs && tabs && tabs.tabList}
-        </Layout.HeaderTabs>
+        <TopBar.Slot
+          name="breadcrumbs"
+          title={
+            typeof headerTitle === 'object'
+              ? headerTitle
+              : {type: 'page-title', label: headerTitle || domainTitle}
+          }
+          items={breadcrumbItems}
+        />
+        {additonalHeaderActions && (
+          <TopBar.Slot name="actions">{additonalHeaderActions}</TopBar.Slot>
+        )}
+        <TopBar.Slot name="feedback" feedbackOptions={feedbackOptions} />
+        <Container column="1 / -1">
+          {tabsRootProps =>
+            hideDefaultTabs && tabs ? (
+              <Tabs value={tabs.value} onChange={tabs.onTabChange} {...tabsRootProps}>
+                {({TabList}) => tabs.renderTabList(TabList)}
+              </Tabs>
+            ) : (
+              <LinkTabs value={selectedModule ?? OVERVIEW_PAGE_TITLE} {...tabsRootProps}>
+                {({TabList}) =>
+                  !hideDefaultTabs && (
+                    <TabList>
+                      {tabList.map(tab => (
+                        <TabList.Item {...tab} key={tab.key} />
+                      ))}
+                    </TabList>
+                  )
+                }
+              </LinkTabs>
+            )
+          }
+        </Container>
       </Layout.Header>
     </Fragment>
   );
 }
 
-function TabLabel({moduleName}: {moduleName: ModuleName}) {
+interface TabLabelProps {
+  moduleName: ModuleName;
+}
+
+function TabLabel({moduleName}: TabLabelProps) {
   const moduleTitles = useModuleTitles();
   const organization = useOrganization();
   const showBusinessIcon = !isModuleEnabled(moduleName, organization);
-  if (showBusinessIcon) {
+
+  const hasTrailingBadge =
+    showBusinessIcon || isModuleConsideredNew(moduleName) || isModuleInBeta(moduleName);
+
+  if (hasTrailingBadge) {
     return (
-      <TabWithIconContainer>
+      <TabContainer>
         {moduleTitles[moduleName]}
-        <IconBusiness />
-      </TabWithIconContainer>
+        {isModuleConsideredNew(moduleName) && <FeatureBadge type="new" />}
+        {isModuleInBeta(moduleName) && <FeatureBadge type="beta" />}
+        {showBusinessIcon && <IconBusiness />}
+      </TabContainer>
     );
   }
-  return <Fragment>{moduleTitles[moduleName]}</Fragment>;
+
+  return moduleTitles[moduleName];
 }
 
-const TabWithIconContainer = styled('div')`
+const TabContainer = styled('div')`
   display: inline-flex;
   align-items: center;
   text-align: left;
-  gap: ${space(0.5)};
+  gap: ${p => p.theme.space.md};
 `;

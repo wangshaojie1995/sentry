@@ -1,76 +1,47 @@
 import {useCallback} from 'react';
+import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
+import {z} from 'zod';
 
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  addSuccessMessage,
-} from 'sentry/actionCreators/indicator';
-import FieldGroup from 'sentry/components/forms/fieldGroup';
-import TextField from 'sentry/components/forms/fields/textField';
-import Form from 'sentry/components/forms/form';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {Button} from '@sentry/scraps/button';
+import {defaultFormOptions, useScrapsForm} from '@sentry/scraps/form';
+import {Flex} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {toast} from '@sentry/scraps/toast';
+
+import {FieldGroup} from 'sentry/components/forms/fieldGroup';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import type {Organization} from 'sentry/types/organization';
 import type {OrgAuthToken} from 'sentry/types/user';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
 import {handleXhrErrorResponse} from 'sentry/utils/handleXhrErrorResponse';
-import {
-  getApiQueryData,
-  setApiQueryData,
-  useApiQuery,
-  useMutation,
-  useQueryClient,
-} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useApi from 'sentry/utils/useApi';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import type {RequestError} from 'sentry/utils/requestError/requestError';
 import {useNavigate} from 'sentry/utils/useNavigate';
-import withOrganization from 'sentry/utils/withOrganization';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
-import {
-  makeFetchOrgAuthTokensForOrgQueryKey,
-  tokenPreview,
-} from 'sentry/views/settings/organizationAuthTokens';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {TextBlock} from 'sentry/views/settings/components/text/textBlock';
+import {orgAuthTokensOptions} from 'sentry/views/settings/organizationAuthTokens';
 
-type Props = {
-  organization: Organization;
-  params: {tokenId: string};
-};
+import {tokenPreview} from './tokenUtils';
 
-type FetchOrgAuthTokenParameters = {
-  orgSlug: string;
-  tokenId: string;
-};
+type FetchOrgAuthTokenParameters = {orgSlug: string; tokenId: string};
 type FetchOrgAuthTokenResponse = OrgAuthToken;
-type UpdateTokenQueryVariables = {
-  name: string;
-};
 
-export const makeFetchOrgAuthTokenKey = ({
-  orgSlug,
-  tokenId,
-}: FetchOrgAuthTokenParameters) =>
-  [`/organizations/${orgSlug}/org-auth-tokens/${tokenId}/`] as const;
+const orgAuthTokenOptions = ({orgSlug, tokenId}: FetchOrgAuthTokenParameters) =>
+  apiOptions.as<FetchOrgAuthTokenResponse>()(
+    '/organizations/$organizationIdOrSlug/org-auth-tokens/$tokenId/',
+    {path: {organizationIdOrSlug: orgSlug, tokenId}, staleTime: Infinity}
+  );
 
-function AuthTokenDetailsForm({
-  token,
-  organization,
-}: {
-  organization: Organization;
-  token: OrgAuthToken;
-}) {
-  const initialData = {
-    name: token.name,
-    tokenPreview: tokenPreview(token.tokenLastCharacters || '****'),
-  };
+const schema = z.object({name: z.string().min(1, t('Name is required'))});
 
+function AuthTokenDetailsForm({token}: {token: OrgAuthToken}) {
+  const organization = useOrganization();
   const navigate = useNavigate();
-  const api = useApi();
   const queryClient = useQueryClient();
 
   const handleGoBack = useCallback(
@@ -78,58 +49,50 @@ function AuthTokenDetailsForm({
     [navigate, organization.slug]
   );
 
-  const {mutate: submitToken} = useMutation<{}, RequestError, UpdateTokenQueryVariables>({
-    mutationFn: ({name}) =>
-      api.requestPromise(
-        `/organizations/${organization.slug}/org-auth-tokens/${token.id}/`,
-        {
-          method: 'PUT',
-          data: {
-            name,
-          },
-        }
-      ),
+  const mutation = useMutation<unknown, RequestError, z.infer<typeof schema>>({
+    mutationFn: data =>
+      fetchMutation({
+        url: getApiUrl('/organizations/$organizationIdOrSlug/org-auth-tokens/$tokenId/', {
+          path: {organizationIdOrSlug: organization.slug, tokenId: token.id},
+        }),
+        method: 'PUT',
+        data,
+      }),
 
     onSuccess: (_data, {name}) => {
-      addSuccessMessage(t('Updated auth token.'));
+      toast.success(t('Updated auth token.'));
 
       // Update get by id query
-      setApiQueryData(
-        queryClient,
-        makeFetchOrgAuthTokenKey({orgSlug: organization.slug, tokenId: token.id}),
-        (oldData: OrgAuthToken | undefined) => {
+      queryClient.setQueryData(
+        orgAuthTokenOptions({orgSlug: organization.slug, tokenId: token.id}).queryKey,
+        oldData => {
           if (!oldData) {
             return oldData;
           }
 
-          oldData.name = name;
-
-          return oldData;
+          return {...oldData, json: {...oldData.json, name}};
         }
       );
 
       // Update get list query
       if (
-        getApiQueryData(
-          queryClient,
-          makeFetchOrgAuthTokensForOrgQueryKey({orgSlug: organization.slug})
+        queryClient.getQueryData(
+          orgAuthTokensOptions({orgSlug: organization.slug}).queryKey
         )
       ) {
-        setApiQueryData(
-          queryClient,
-          makeFetchOrgAuthTokensForOrgQueryKey({orgSlug: organization.slug}),
-          (oldData: OrgAuthToken[] | undefined) => {
-            if (!Array.isArray(oldData)) {
+        queryClient.setQueryData(
+          orgAuthTokensOptions({orgSlug: organization.slug}).queryKey,
+          oldData => {
+            if (!oldData) {
               return oldData;
             }
 
-            const existingToken = oldData.find(oldToken => oldToken.id === token.id);
-
-            if (existingToken) {
-              existingToken.name = name;
-            }
-
-            return oldData;
+            return {
+              ...oldData,
+              json: oldData.json.map(oldToken =>
+                oldToken.id === token.id ? {...oldToken, name} : oldToken
+              ),
+            };
           }
         );
       }
@@ -139,67 +102,72 @@ function AuthTokenDetailsForm({
     onError: error => {
       const message = t('Failed to update the auth token.');
       handleXhrErrorResponse(message, error);
-      addErrorMessage(message);
+      toast.error(message);
+    },
+  });
+
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues: {name: token.name},
+    validators: {onDynamic: schema},
+    onSubmit: ({value}) => {
+      toast.loading(t('Saving changes...'));
+      return mutation.mutateAsync(value).catch(() => {});
     },
   });
 
   return (
-    <Form
-      apiMethod="PUT"
-      initialData={initialData}
-      apiEndpoint={`/organizations/${organization.slug}/org-auth-tokens/${token.id}/`}
-      onSubmit={({name}) => {
-        addLoadingMessage();
+    <form.AppForm form={form}>
+      <form.FieldGroup title={t('Organization Token Details')}>
+        <form.AppField name="name">
+          {field => (
+            <field.Layout.Row
+              label={t('Name')}
+              hintText={t('A name to help you identify this token.')}
+              required
+            >
+              <field.Input value={field.state.value} onChange={field.handleChange} />
+            </field.Layout.Row>
+          )}
+        </form.AppField>
+        <FieldGroup
+          label={t('Token')}
+          help={t('You can only view the token once after creation.')}
+        >
+          <div>{tokenPreview(token.tokenLastCharacters || '****')}</div>
+        </FieldGroup>
 
-        return submitToken({
-          name,
-        });
-      }}
-      onCancel={handleGoBack}
-    >
-      <TextField
-        name="name"
-        label={t('Name')}
-        required
-        help={t('A name to help you identify this token.')}
-      />
+        <FieldGroup
+          label={t('Scopes')}
+          help={t('You cannot change the scopes of an existing token.')}
+        >
+          <div>{token.scopes.toSorted().join(', ')}</div>
+        </FieldGroup>
+      </form.FieldGroup>
 
-      <TextField
-        name="tokenPreview"
-        label={t('Token')}
-        disabled
-        help={t('You can only view the token once after creation.')}
-      />
-
-      <FieldGroup
-        label={t('Scopes')}
-        help={t('You cannot change the scopes of an existing token.')}
-      >
-        <div>{token.scopes.slice().sort().join(', ')}</div>
-      </FieldGroup>
-    </Form>
+      <Flex justify="end" gap="md" padding="md">
+        <Button onClick={handleGoBack}>{t('Cancel')}</Button>
+        <form.SubmitButton>{t('Save Changes')}</form.SubmitButton>
+      </Flex>
+    </form.AppForm>
   );
 }
 
-export function OrganizationAuthTokensDetails({params, organization}: Props) {
-  const {tokenId} = params;
+function OrganizationAuthTokensDetails() {
+  const organization = useOrganization();
+  const {tokenId} = useParams<{tokenId: string}>();
 
   const {
     isPending,
     isError,
     data: token,
     refetch: refetchToken,
-  } = useApiQuery<FetchOrgAuthTokenResponse>(
-    makeFetchOrgAuthTokenKey({orgSlug: organization.slug, tokenId}),
-    {
-      staleTime: Infinity,
-    }
-  );
+  } = useQuery(orgAuthTokenOptions({orgSlug: organization.slug, tokenId}));
 
   return (
     <div>
-      <SentryDocumentTitle title={t('Edit Auth Token')} />
-      <SettingsPageHeader title={t('Edit Auth Token')} />
+      <SentryDocumentTitle title={t('Edit Organization Token')} />
+      <SettingsPageHeader title={t('Edit Organization Token')} />
 
       <TextBlock>
         {t(
@@ -209,31 +177,22 @@ export function OrganizationAuthTokensDetails({params, organization}: Props) {
       <TextBlock>
         {tct(
           'For more information on how to use the web API, see our [link:documentation].',
-          {
-            link: <ExternalLink href="https://docs.sentry.io/api/" />,
-          }
+          {link: <ExternalLink href="https://docs.sentry.io/api/" />}
         )}
       </TextBlock>
-      <Panel>
-        <PanelHeader>{t('Auth Token Details')}</PanelHeader>
 
-        <PanelBody>
-          {isError && (
-            <LoadingError
-              message={t('Failed to load auth token.')}
-              onRetry={refetchToken}
-            />
-          )}
+      {isError && (
+        <LoadingError
+          message={t('Failed to load organization token.')}
+          onRetry={refetchToken}
+        />
+      )}
 
-          {isPending && <LoadingIndicator />}
+      {isPending && <LoadingIndicator />}
 
-          {!isPending && !isError && token && (
-            <AuthTokenDetailsForm token={token} organization={organization} />
-          )}
-        </PanelBody>
-      </Panel>
+      {!isPending && !isError && token && <AuthTokenDetailsForm token={token} />}
     </div>
   );
 }
 
-export default withOrganization(OrganizationAuthTokensDetails);
+export default OrganizationAuthTokensDetails;

@@ -7,17 +7,14 @@ import {ReleaseFixture} from 'sentry-fixture/release';
 import {RepositoryFixture} from 'sentry-fixture/repository';
 import {RepositoryProjectPathConfigFixture} from 'sentry-fixture/repositoryProjectPathConfig';
 
-import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+import {act, cleanup, render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import HookStore from 'sentry/stores/hookStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Frame} from 'sentry/types/event';
-import {CodecovStatusCode} from 'sentry/types/integrations';
-import * as analytics from 'sentry/utils/analytics';
 
 import {StacktraceLink} from './stacktraceLink';
 
-describe('StacktraceLink', function () {
+describe('StacktraceLink', () => {
   const org = OrganizationFixture();
   const platform = 'python';
   const project = ProjectFixture();
@@ -32,64 +29,77 @@ describe('StacktraceLink', function () {
   const frame = {filename: '/sentry/app.py', lineNo: 233, inApp: true} as Frame;
   const config = RepositoryProjectPathConfigFixture({project, repo, integration});
 
-  const analyticsSpy = jest.spyOn(analytics, 'trackAnalytics');
-
-  beforeEach(function () {
+  beforeEach(() => {
     jest.clearAllMocks();
     MockApiClient.clearMockResponses();
     ProjectsStore.loadInitialData([project]);
-    HookStore.init?.();
   });
 
-  it('renders setup CTA with integration but no configs', async function () {
+  it('renders setup CTA with integration but no configs', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
       body: {config: null, sourceUrl: null, integrations: [integration]},
     });
-    render(<StacktraceLink frame={frame} event={event} line="foo()" />);
+    render(
+      <StacktraceLink frame={frame} event={event} line="foo()" disableSetup={false} />
+    );
     expect(await screen.findByText('Set up Code Mapping')).toBeInTheDocument();
   });
 
-  it('renders source url link', async function () {
+  it('renders source url link', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
       body: {config, sourceUrl: 'https://something.io', integrations: [integration]},
     });
-    render(<StacktraceLink frame={frame} event={event} line="foo()" />);
-    const link = await screen.findByRole('link', {name: 'Open this line in GitHub'});
-    expect(link).toBeInTheDocument();
+    render(
+      <StacktraceLink frame={frame} event={event} line="foo()" disableSetup={false} />
+    );
+    const link = await screen.findByRole('button', {name: 'Open this line in GitHub'});
     expect(link).toHaveAttribute('href', 'https://something.io#L233');
   });
 
-  it('displays fix modal on error', async function () {
-    MockApiClient.addMockResponse({
+  it("requests the link for the frame's file revision", async () => {
+    const request = MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
-      body: {
-        config,
-        sourceUrl: null,
-        integrations: [integration],
-      },
+      body: {config, sourceUrl: 'https://something.io', integrations: [integration]},
+      match: [MockApiClient.matchQuery({fileRevision: '12345'})],
     });
-    render(<StacktraceLink frame={frame} event={event} line="foo()" />);
+    render(
+      <StacktraceLink
+        frame={{...frame, fileRevision: '12345'}}
+        event={event}
+        line="foo()"
+        disableSetup={false}
+      />
+    );
     expect(
-      await screen.findByRole('button', {name: 'Set up Code Mapping'})
+      await screen.findByRole('button', {name: 'Open this line in GitHub'})
     ).toBeInTheDocument();
+    expect(request).toHaveBeenCalled();
   });
 
-  it('should hide stacktrace link error state on minified javascript frames', async function () {
+  it('displays fix modal on error', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
-      body: {
-        config,
-        sourceUrl: null,
-        integrations: [integration],
-      },
+      body: {config, sourceUrl: null, integrations: [integration]},
+    });
+    render(
+      <StacktraceLink frame={frame} event={event} line="foo()" disableSetup={false} />
+    );
+    expect(await screen.findByText('Set up Code Mapping')).toBeInTheDocument();
+  });
+
+  it('should hide stacktrace link error state on minified javascript frames', async () => {
+    MockApiClient.addMockResponse({
+      url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
+      body: {config, sourceUrl: null, integrations: [integration]},
     });
     const {container} = render(
       <StacktraceLink
         frame={frame}
         event={{...event, platform: 'javascript'}}
         line="{snip} somethingInsane=e.IsNotFound {snip}"
+        disableSetup={false}
       />
     );
     await waitFor(() => {
@@ -97,115 +107,23 @@ describe('StacktraceLink', function () {
     });
   });
 
-  it('should hide stacktrace link error state on unsupported platforms', async function () {
+  it('should show setup button for native platforms', async () => {
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
-      body: {
-        config,
-        sourceUrl: null,
-        integrations: [integration],
-      },
+      body: {config, sourceUrl: null, integrations: [integration]},
     });
-    const {container} = render(
-      <StacktraceLink frame={frame} event={{...event, platform: 'unreal'}} line="" />
+    render(
+      <StacktraceLink
+        frame={frame}
+        event={{...event, platform: 'cocoa'}}
+        line=""
+        disableSetup={false}
+      />
     );
-    await waitFor(() => {
-      expect(container).toBeEmptyDOMElement();
-    });
+    expect(await screen.findByText('Set up Code Mapping')).toBeInTheDocument();
   });
 
-  it('renders the codecov link', async function () {
-    const organization = {
-      ...org,
-      codecovAccess: true,
-      features: ['codecov-integration'],
-    };
-    MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
-      body: {
-        config,
-        sourceUrl: 'https://github.com/username/path/to/file.py',
-        integrations: [integration],
-      },
-    });
-    MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/stacktrace-coverage/`,
-      body: {
-        status: CodecovStatusCode.COVERAGE_EXISTS,
-        lineCoverage: [[233, 0]],
-        coverageUrl: 'https://app.codecov.io/gh/path/to/file.py',
-      },
-    });
-    render(<StacktraceLink frame={frame} event={event} line="foo()" />, {
-      organization,
-    });
-
-    const link = await screen.findByRole('link', {name: 'Open in Codecov'});
-    expect(link).toBeInTheDocument();
-    expect(link).toHaveAttribute(
-      'href',
-      'https://app.codecov.io/gh/path/to/file.py#L233'
-    );
-
-    await userEvent.click(link);
-    expect(analyticsSpy).toHaveBeenCalledWith(
-      'integrations.stacktrace_codecov_link_clicked',
-      expect.anything()
-    );
-  });
-
-  it('renders the missing coverage warning', async function () {
-    const organization = {
-      ...org,
-      codecovAccess: true,
-      features: ['codecov-integration'],
-    };
-    MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
-      body: {
-        config,
-        sourceUrl: 'https://github.com/username/path/to/file.py',
-        integrations: [integration],
-      },
-    });
-    MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/stacktrace-coverage/`,
-      body: {status: CodecovStatusCode.NO_COVERAGE_DATA},
-    });
-    render(<StacktraceLink frame={frame} event={event} line="foo()" />, {
-      organization,
-    });
-    expect(await screen.findByText('Code Coverage not found')).toBeInTheDocument();
-  });
-
-  it('skips codecov when the feature is disabled at org level', async function () {
-    const organization = {
-      ...org,
-      codecovAccess: false,
-      features: ['codecov-integration'],
-    };
-    MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
-      body: {
-        config,
-        sourceUrl: 'https://github.com/username/path/to/file.py',
-        integrations: [integration],
-      },
-    });
-    const stacktraceCoverageMock = MockApiClient.addMockResponse({
-      url: `/projects/${org.slug}/${project.slug}/stacktrace-coverage/`,
-      body: {status: CodecovStatusCode.NO_COVERAGE_DATA},
-    });
-    render(<StacktraceLink frame={frame} event={event} line="foo()" />, {
-      organization,
-    });
-    expect(
-      await screen.findByRole('link', {name: 'Open this line in GitHub'})
-    ).toBeInTheDocument();
-    expect(stacktraceCoverageMock).not.toHaveBeenCalled();
-  });
-
-  it('renders the link using a valid sourceLink for a .NET project', async function () {
+  it('renders the link using a valid sourceLink for a .NET project', async () => {
     const dotnetFrame = {
       filename: 'path/to/file.py',
       sourceLink: 'https://www.github.com/username/path/to/file.py#L100',
@@ -213,39 +131,81 @@ describe('StacktraceLink', function () {
     } as unknown as Frame;
     MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
-      body: {
-        config,
-        integrations: [integration],
-      },
+      body: {config, integrations: [integration]},
     });
     render(
       <StacktraceLink
         frame={dotnetFrame}
         event={{...event, platform: 'csharp'}}
         line="foo()"
+        disableSetup={false}
       />
     );
-    const link = await screen.findByRole('link', {name: 'GitHub'});
-    expect(link).toBeInTheDocument();
+    const link = await screen.findByRole('button', {name: 'GitHub'});
     expect(link).toHaveAttribute(
       'href',
       'https://www.github.com/username/path/to/file.py#L100'
     );
   });
 
-  it('renders in-frame stacktrace links and fetches data with 100ms delay', async function () {
+  it('renders in-frame stacktrace links and fetches data with 100ms delay', async () => {
     const mockRequest = MockApiClient.addMockResponse({
       url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
       body: {config, sourceUrl: 'https://something.io', integrations: [integration]},
     });
-    render(<StacktraceLink frame={frame} event={event} line="foo()" />);
+    render(
+      <StacktraceLink frame={frame} event={event} line="foo()" disableSetup={false} />
+    );
 
-    const link = await screen.findByRole('link', {name: 'Open this line in GitHub'});
-    expect(link).toBeInTheDocument();
+    const link = await screen.findByRole('button', {name: 'Open this line in GitHub'});
     expect(link).toHaveAttribute('href', 'https://something.io#L233');
     // The link is an icon with aira label
     expect(link).toHaveTextContent('');
 
     expect(mockRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not render the setup button when disableSetup is true', async () => {
+    MockApiClient.addMockResponse({
+      url: `/projects/${org.slug}/${project.slug}/stacktrace-link/`,
+      body: {config: null, sourceUrl: null, integrations: [integration]},
+    });
+    const {container} = render(
+      <StacktraceLink frame={frame} event={event} line="foo()" disableSetup />
+    );
+    await waitFor(() => {
+      expect(container).toBeEmptyDOMElement();
+    });
+  });
+
+  describe('without a project', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+      ProjectsStore.loadInitialData([]);
+    });
+
+    afterEach(async () => {
+      try {
+        cleanup();
+        await act(() => jest.runOnlyPendingTimersAsync());
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not request a stacktrace link', async () => {
+      const request = MockApiClient.addMockResponse({
+        url: `/projects/${org.slug}/undefined/stacktrace-link/`,
+        body: {config, sourceUrl: 'https://something.io', integrations: [integration]},
+      });
+      const {container} = render(
+        <StacktraceLink frame={frame} event={event} line="foo()" disableSetup={false} />
+      );
+
+      await act(() => jest.advanceTimersByTimeAsync(100));
+
+      expect(request).not.toHaveBeenCalled();
+      expect(container).toBeEmptyDOMElement();
+    });
   });
 });

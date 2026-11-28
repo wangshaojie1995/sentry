@@ -1,8 +1,10 @@
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import responses
 from django.test import override_settings
 from responses import matchers
+from rest_framework.response import Response
 
 from sentry.integrations.aws_lambda.integration import AwsLambdaIntegration
 from sentry.models.projectkey import ProjectKey
@@ -19,7 +21,7 @@ cloudformation_arn = (
 class AbstractServerlessTest(APITestCase):
     endpoint = "sentry-api-0-organization-integration-serverless-functions"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.project = self.create_project(organization=self.organization)
         self.integration, self.org_integration = self.create_provider_integration_for(
@@ -37,14 +39,20 @@ class AbstractServerlessTest(APITestCase):
             self.org_integration.save()
         self.login_as(self.user)
 
-    def get_response(self, **kwargs):
+    def get_response(self, **kwargs: str) -> Response:
         return super().get_response(self.organization.slug, self.integration.id, **kwargs)
 
     @property
-    def sentry_dsn(self):
-        return ProjectKey.get_default(project=self.project).get_dsn(public=True)
+    def sentry_dsn(self) -> str:
+        project_key = ProjectKey.get_default(project=self.project)
+        assert project_key is not None
+        return project_key.get_dsn(public=True)
 
-    def set_up_response_mocks(self, get_function_response, update_function_configuration_kwargs):
+    def set_up_response_mocks(
+        self,
+        get_function_response: dict[str, Any],
+        update_function_configuration_kwargs: dict[str, Any],
+    ) -> None:
         responses.add(
             responses.POST,
             "http://controlserver/api/0/internal/integration-proxy/",
@@ -106,7 +114,9 @@ class OrganizationIntegrationServerlessFunctionsGetTest(AbstractServerlessTest):
 
     @patch("sentry.integrations.aws_lambda.integration.get_supported_functions")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_basic(self, mock_gen_aws_client, mock_get_supported_functions):
+    def test_basic(
+        self, mock_gen_aws_client: MagicMock, mock_get_supported_functions: MagicMock
+    ) -> None:
         mock_get_supported_functions.return_value = [
             {
                 "FunctionName": "lambdaA",
@@ -156,7 +166,9 @@ class OrganizationIntegrationServerlessFunctionsGetTest(AbstractServerlessTest):
 
     @patch("sentry.integrations.aws_lambda.integration.get_supported_functions")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_basic_python_functions(self, mock_gen_aws_client, mock_get_supported_functions):
+    def test_basic_python_functions(
+        self, mock_gen_aws_client: MagicMock, mock_get_supported_functions: MagicMock
+    ) -> None:
         mock_get_supported_functions.return_value = [
             {
                 "FunctionName": "lambdaA",
@@ -233,7 +245,9 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
     @responses.activate
     @patch.object(AwsLambdaIntegration, "get_serialized_lambda_function")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_enable_node_layer(self, mock_gen_aws_client, mock_get_serialized_lambda_function):
+    def test_enable_node_layer(
+        self, mock_gen_aws_client: MagicMock, mock_get_serialized_lambda_function: MagicMock
+    ) -> None:
         mock_client = mock_gen_aws_client.return_value
 
         get_function_response = {
@@ -253,7 +267,7 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
             ],
             "Environment": {
                 "Variables": {
-                    "NODE_OPTIONS": "-r @sentry/aws-serverless/awslambda-auto",
+                    "NODE_OPTIONS": "--import @sentry/aws-serverless/awslambda-auto",
                     "SENTRY_DSN": self.sentry_dsn,
                     "SENTRY_TRACES_SAMPLE_RATE": "1.0",
                 }
@@ -286,7 +300,7 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
             ],
             Environment={
                 "Variables": {
-                    "NODE_OPTIONS": "-r @sentry/aws-serverless/awslambda-auto",
+                    "NODE_OPTIONS": "--import @sentry/aws-serverless/awslambda-auto",
                     "SENTRY_DSN": self.sentry_dsn,
                     "SENTRY_TRACES_SAMPLE_RATE": "1.0",
                 }
@@ -296,7 +310,9 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
     @responses.activate
     @patch.object(AwsLambdaIntegration, "get_serialized_lambda_function")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_enable_python_layer(self, mock_gen_aws_client, mock_get_serialized_lambda_function):
+    def test_enable_python_layer(
+        self, mock_gen_aws_client: MagicMock, mock_get_serialized_lambda_function: MagicMock
+    ) -> None:
         mock_client = mock_gen_aws_client.return_value
 
         get_function_response = {
@@ -362,7 +378,9 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
     @responses.activate
     @patch.object(AwsLambdaIntegration, "get_serialized_lambda_function")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_disable_node(self, mock_gen_aws_client, mock_get_serialized_lambda_function):
+    def test_disable_node(
+        self, mock_gen_aws_client: MagicMock, mock_get_serialized_lambda_function: MagicMock
+    ) -> None:
         mock_client = mock_gen_aws_client.return_value
 
         get_function_response = {
@@ -418,7 +436,9 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
     @responses.activate
     @patch.object(AwsLambdaIntegration, "get_serialized_lambda_function")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_disable_python(self, mock_gen_aws_client, mock_get_serialized_lambda_function):
+    def test_disable_python(
+        self, mock_gen_aws_client: MagicMock, mock_get_serialized_lambda_function: MagicMock
+    ) -> None:
         mock_client = mock_gen_aws_client.return_value
 
         get_function_response = {
@@ -478,7 +498,9 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
     @responses.activate
     @patch.object(AwsLambdaIntegration, "get_serialized_lambda_function")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_update_node_version(self, mock_gen_aws_client, mock_get_serialized_lambda_function):
+    def test_update_node_version(
+        self, mock_gen_aws_client: MagicMock, mock_get_serialized_lambda_function: MagicMock
+    ) -> None:
         mock_client = mock_gen_aws_client.return_value
 
         get_function_response = {
@@ -540,7 +562,9 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
     @responses.activate
     @patch.object(AwsLambdaIntegration, "get_serialized_lambda_function")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
-    def test_update_python_version(self, mock_gen_aws_client, mock_get_serialized_lambda_function):
+    def test_update_python_version(
+        self, mock_gen_aws_client: MagicMock, mock_get_serialized_lambda_function: MagicMock
+    ) -> None:
         mock_client = mock_gen_aws_client.return_value
 
         get_function_response = {
@@ -603,8 +627,8 @@ class OrganizationIntegrationServerlessFunctionsPostTest(AbstractServerlessTest)
     @patch.object(AwsLambdaIntegration, "get_serialized_lambda_function")
     @patch("sentry.integrations.aws_lambda.integration.gen_aws_client")
     def test_enable_python_layer_on_already_enabled(
-        self, mock_gen_aws_client, mock_get_serialized_lambda_function
-    ):
+        self, mock_gen_aws_client: MagicMock, mock_get_serialized_lambda_function: MagicMock
+    ) -> None:
         """
         Test that ensures that if sentry-sdk is already enabled, then
         re-enabling it should not override the env variables since it could be

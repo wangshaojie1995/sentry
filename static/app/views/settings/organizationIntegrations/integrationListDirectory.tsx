@@ -1,603 +1,568 @@
-import {Fragment} from 'react';
+import {Fragment, useCallback, useEffect, useMemo} from 'react';
 import styled from '@emotion/styled';
-import debounce from 'lodash/debounce';
-import groupBy from 'lodash/groupBy';
+import {useInfiniteQuery, useQuery} from '@tanstack/react-query';
 import startCase from 'lodash/startCase';
-import * as qs from 'query-string';
+import {parseAsString, useQueryState, useQueryStates} from 'nuqs';
 
-import DocIntegrationAvatar from 'sentry/components/avatar/docIntegrationAvatar';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
-import HookOrDefault from 'sentry/components/hookOrDefault';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import SearchBar from 'sentry/components/searchBar';
-import SentryAppIcon from 'sentry/components/sentryAppIcon';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {DocIntegrationAvatar, SentryAppAvatar} from '@sentry/scraps/avatar';
+import type {SelectOption} from '@sentry/scraps/compactSelect';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {Select} from '@sentry/scraps/select';
+
+import {sentryAppApiOptions} from 'sentry/actionCreators/sentryApps';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {SearchBar} from 'sentry/components/searchBar';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {PluginIcon} from 'sentry/icons/pluginIcon';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {
   AppOrProviderOrPlugin,
   DocIntegration,
   Integration,
   IntegrationProvider,
-  PluginWithProjectList,
   SentryApp,
   SentryAppInstallation,
 } from 'sentry/types/integrations';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import type {Organization} from 'sentry/types/organization';
+import {useFetchAllPages} from 'sentry/utils/api/apiFetch';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 import {uniq} from 'sentry/utils/array/uniq';
-import type {Fuse} from 'sentry/utils/fuzzySearch';
-import {createFuzzySearch} from 'sentry/utils/fuzzySearch';
 import {
-  getAlertText,
   getCategoriesForIntegration,
   getIntegrationStatus,
+  getProviderIntegrationStatus,
   getSentryAppInstallStatus,
+  integrationRequiresUpgrade,
   isDocIntegration,
-  isPlugin,
   isSentryApp,
+  sortIntegrations,
   trackIntegrationAnalytics,
 } from 'sentry/utils/integrationUtil';
-import withOrganization from 'sentry/utils/withOrganization';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import PermissionAlert from 'sentry/views/settings/organization/permissionAlert';
-import CreateIntegrationButton from 'sentry/views/settings/organizationIntegrations/createIntegrationButton';
-import ReinstallAlert from 'sentry/views/settings/organizationIntegrations/reinstallAlert';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {OrganizationPermissionAlert} from 'sentry/views/settings/organization/organizationPermissionAlert';
 
-import {POPULARITY_WEIGHT} from './constants';
-import IntegrationRow from './integrationRow';
+import {CreateIntegrationButton} from './createIntegrationButton';
+import {IntegrationRow} from './integrationRow';
+import {legacyWebhooksQueryOptions} from './legacyWebhooksQueryOptions';
+import {ReinstallAlert} from './reinstallAlert';
 
-const FirstPartyIntegrationAlert = HookOrDefault({
-  hookName: 'component:first-party-integration-alert',
+const FirstPartyIntegrationAlert = OverrideOrDefault({
+  overrideName: 'component:first-party-integration-alert',
   defaultComponent: () => null,
 });
 
-const fuseOptions = {
-  threshold: 0.3,
-  location: 0,
-  distance: 100,
-  includeScore: true as const,
-  keys: ['slug', 'key', 'name', 'id'],
-};
+const WEBHOOK_ROW_CATEGORIES = ['notification action'];
 
-type Props = RouteComponentProps<{}, {}> & {
-  hideHeader: boolean;
-  organization: Organization;
-};
-
-type State = {
-  appInstalls: SentryAppInstallation[] | null;
-  config: {providers: IntegrationProvider[]} | null;
-  displayedList: AppOrProviderOrPlugin[];
-  docIntegrations: DocIntegration[] | null;
-  integrations: Integration[] | null;
-  list: AppOrProviderOrPlugin[];
-  orgOwnedApps: SentryApp[] | null;
-  plugins: PluginWithProjectList[] | null;
-  publishedApps: SentryApp[] | null;
-  searchInput: string;
-  selectedCategory: string;
-  extraApp?: SentryApp;
-  fuzzy?: Fuse<AppOrProviderOrPlugin>;
-};
-
-const TEXT_SEARCH_ANALYTICS_DEBOUNCE_IN_MS = 1000;
-
-export class IntegrationListDirectory extends DeprecatedAsyncComponent<
-  Props & DeprecatedAsyncComponent['props'],
-  State & DeprecatedAsyncComponent['state']
-> {
-  // Some integrations require visiting a different website to add them. When
-  // we come back to the tab we want to show our integrations as soon as we can.
-  shouldReload = true;
-  reloadOnVisible = true;
-  shouldReloadOnVisible = true;
-
-  getDefaultState() {
-    return {
-      ...super.getDefaultState(),
-      list: [],
-      displayedList: [],
-      selectedCategory: '',
-    };
-  }
-
-  onLoadAllEndpointsSuccess() {
-    const {publishedApps, orgOwnedApps, extraApp, plugins, docIntegrations} = this.state;
-    const published = publishedApps || [];
-    // If we have an extra app in state from query parameter, add it as org owned app
-    if (orgOwnedApps !== null && extraApp) {
-      orgOwnedApps.push(extraApp);
-    }
-
-    // we don't want the app to render twice if its the org that created
-    // the published app.
-    const orgOwned = orgOwnedApps?.filter(
-      app => !published.find(p => p.slug === app.slug)
-    );
-
-    /**
-     * We should have three sections:
-     * 1. Public apps and integrations available to everyone
-     * 2. Unpublished apps available to that org
-     * 3. Internal apps available to that org
-     */
-
-    const combined = ([] as AppOrProviderOrPlugin[])
-      .concat(published)
-      .concat(orgOwned ?? [])
-      .concat(this.providers)
-      .concat(plugins ?? [])
-      .concat(docIntegrations ?? []);
-
-    const list = this.sortIntegrations(combined);
-
-    const {searchInput, selectedCategory} = this.getFilterParameters();
-
-    this.setState({list, searchInput, selectedCategory}, () => {
-      this.updateDisplayedList();
-      this.trackPageViewed();
-    });
-  }
-
-  trackPageViewed() {
-    // count the number of installed apps
-
-    const {integrations, publishedApps, plugins} = this.state;
-    const integrationsInstalled = new Set();
-    // add installed integrations
-    integrations?.forEach((integration: Integration) => {
-      integrationsInstalled.add(integration.provider.key);
-    });
-    // add sentry apps
-    publishedApps?.filter(this.getAppInstall).forEach((sentryApp: SentryApp) => {
-      integrationsInstalled.add(sentryApp.slug);
-    });
-    // add plugins
-    plugins?.forEach((plugin: PluginWithProjectList) => {
-      if (plugin.projectList.length) {
-        integrationsInstalled.add(plugin.slug);
-      }
-    });
-    trackIntegrationAnalytics(
-      'integrations.index_viewed',
-      {
-        integrations_installed: integrationsInstalled.size,
-        view: 'integrations_directory',
-        organization: this.props.organization,
-      },
-      {startSession: true}
-    );
-  }
-
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {organization} = this.props;
-    const baseEndpoints: Array<[string, string, any] | [string, string]> = [
-      ['config', `/organizations/${organization.slug}/config/integrations/`],
-      [
-        'integrations',
-        `/organizations/${organization.slug}/integrations/`,
-        {query: {includeConfig: 0}},
-      ],
-      ['orgOwnedApps', `/organizations/${organization.slug}/sentry-apps/`],
-      ['publishedApps', '/sentry-apps/', {query: {status: 'published'}}],
-      ['appInstalls', `/organizations/${organization.slug}/sentry-app-installations/`],
-      ['plugins', `/organizations/${organization.slug}/plugins/configs/`],
-      ['docIntegrations', '/doc-integrations/'],
-    ];
-    /**
-     * optional app to load for super users
-     * should only be done for unpublished integrations from another org
-     * but no checks are in place to ensure the above condition
-     */
-    const extraAppSlug = new URLSearchParams(this.props.location.search).get('extra_app');
-    if (extraAppSlug) {
-      baseEndpoints.push(['extraApp', `/sentry-apps/${extraAppSlug}/`]);
-    }
-
-    return baseEndpoints;
-  }
-
-  // State
-
-  get unmigratableReposByOrg() {
-    // Group by [GitHub|BitBucket|VSTS] Org name
-    return groupBy(this.state.unmigratableRepos, repo => repo.name.split('/')[0]);
-  }
-
-  get providers(): IntegrationProvider[] {
-    return this.state.config?.providers ?? [];
-  }
-
-  getAppInstall = (app: SentryApp) =>
-    this.state.appInstalls?.find(i => i.app.slug === app.slug);
-
-  // Returns 0 if uninstalled, 1 if pending, and 2 if installed
-  getInstallValue(integration: AppOrProviderOrPlugin) {
-    const {integrations} = this.state;
-
-    if (isPlugin(integration)) {
-      return integration.projectList.length > 0 ? 2 : 0;
-    }
-
-    if (isSentryApp(integration)) {
-      const install = this.getAppInstall(integration);
-      if (install) {
-        return install.status === 'pending' ? 1 : 2;
-      }
-      return 0;
-    }
-
-    if (isDocIntegration(integration)) {
-      return 0;
-    }
-
-    return integrations?.find(i => i.provider.key === integration.key) ? 2 : 0;
-  }
-
-  getInstallStatuses(integrations: Integration[]) {
-    const statusList = integrations?.map(getIntegrationStatus);
-    // if we have conflicting statuses, we have a priority order
-    if (statusList.includes('active')) {
-      return 'Installed';
-    }
-    if (statusList.includes('disabled')) {
-      return 'Disabled';
-    }
-    if (statusList.includes('pending_deletion')) {
-      return 'Pending Deletion';
-    }
-    return 'Not Installed';
-  }
-
-  getPopularityWeight = (integration: AppOrProviderOrPlugin) => {
-    if (isSentryApp(integration) || isDocIntegration(integration)) {
-      return integration?.popularity ?? 1;
-    }
-    return POPULARITY_WEIGHT[integration.slug] ?? 1;
+/**
+ * Everything the directory renders for a search: the matching integrations
+ * plus the synthetic legacy webhook row. Search analytics report numResults
+ * so the count must stay in sync with what is shown.
+ */
+function getDisplayedResults(
+  list: AppOrProviderOrPlugin[],
+  search: string,
+  category: string,
+  hasLegacyWebhooks: boolean
+) {
+  const term = search.toLowerCase();
+  const matches = list.filter(
+    integration =>
+      integration.name.toLowerCase().includes(term) &&
+      (!category || getCategoriesForIntegration(integration).includes(category))
+  );
+  const showLegacyWebhookRow =
+    hasLegacyWebhooks &&
+    t('Webhooks (Legacy)').toLowerCase().includes(term) &&
+    (!category || WEBHOOK_ROW_CATEGORIES.includes(category));
+  return {
+    matches,
+    showLegacyWebhookRow,
+    numResults: matches.length + (showLegacyWebhookRow ? 1 : 0),
   };
-
-  sortByName = (a: AppOrProviderOrPlugin, b: AppOrProviderOrPlugin) =>
-    a.slug.localeCompare(b.slug);
-
-  sortByPopularity = (a: AppOrProviderOrPlugin, b: AppOrProviderOrPlugin) => {
-    const weightA = this.getPopularityWeight(a);
-    const weightB = this.getPopularityWeight(b);
-    return weightB - weightA;
-  };
-
-  sortByInstalled = (a: AppOrProviderOrPlugin, b: AppOrProviderOrPlugin) =>
-    this.getInstallValue(b) - this.getInstallValue(a);
-
-  sortIntegrations(integrations: AppOrProviderOrPlugin[]) {
-    return integrations.sort((a: AppOrProviderOrPlugin, b: AppOrProviderOrPlugin) => {
-      // sort by whether installed first
-      const diffWeight = this.sortByInstalled(a, b);
-      if (diffWeight !== 0) {
-        return diffWeight;
-      }
-      // then sort by popularity
-      const diffPop = this.sortByPopularity(a, b);
-      if (diffPop !== 0) {
-        return diffPop;
-      }
-      // then sort by name
-      return this.sortByName(a, b);
-    });
-  }
-
-  async componentDidUpdate(_: Props, prevState: State) {
-    if (this.state.list.length !== prevState.list.length) {
-      await this.createSearch();
-    }
-  }
-
-  async createSearch() {
-    const {list} = this.state;
-    this.setState({
-      fuzzy: await createFuzzySearch(list || [], fuseOptions),
-    });
-  }
-
-  debouncedTrackIntegrationSearch = debounce((search: string, numResults: number) => {
-    trackIntegrationAnalytics('integrations.directory_item_searched', {
-      view: 'integrations_directory',
-      search_term: search,
-      num_results: numResults,
-      organization: this.props.organization,
-    });
-  }, TEXT_SEARCH_ANALYTICS_DEBOUNCE_IN_MS);
-
-  /**
-   * Get filter parameters and guard against `qs.parse` returning arrays.
-   */
-  getFilterParameters = (): {searchInput: string; selectedCategory: string} => {
-    const {category, search} = qs.parse(this.props.location.search);
-
-    const selectedCategory = Array.isArray(category) ? category[0]! : category || '';
-    const searchInput = Array.isArray(search) ? search[0]! : search || '';
-
-    return {searchInput, selectedCategory};
-  };
-
-  /**
-   * Update the query string with the current filter parameter values.
-   */
-  updateQueryString = () => {
-    const {searchInput, selectedCategory} = this.state;
-
-    const searchString = qs.stringify({
-      ...qs.parse(this.props.location.search),
-      search: searchInput ? searchInput : undefined,
-      category: selectedCategory ? selectedCategory : undefined,
-    });
-
-    this.props.router.replace({
-      pathname: this.props.location.pathname,
-      search: searchString ? `?${searchString}` : undefined,
-    });
-  };
-
-  /**
-   * Filter the integrations list by ANDing together the search query and the category select.
-   */
-  updateDisplayedList = (): AppOrProviderOrPlugin[] => {
-    const {fuzzy, list, searchInput, selectedCategory} = this.state;
-
-    let displayedList = list;
-
-    if (searchInput && fuzzy) {
-      const searchResults = fuzzy.search(searchInput);
-      displayedList = this.sortIntegrations(searchResults.map(i => i.item));
-    }
-
-    if (selectedCategory) {
-      displayedList = displayedList.filter(integration =>
-        getCategoriesForIntegration(integration).includes(selectedCategory)
-      );
-    }
-
-    this.setState({displayedList});
-
-    return displayedList;
-  };
-
-  handleSearchChange = (value: string) => {
-    this.setState({searchInput: value}, () => {
-      this.updateQueryString();
-      const result = this.updateDisplayedList();
-      if (value) {
-        this.debouncedTrackIntegrationSearch(value, result.length);
-      }
-    });
-  };
-
-  onCategorySelect = ({value: category}: {value: string}) => {
-    this.setState({selectedCategory: category}, () => {
-      this.updateQueryString();
-      this.updateDisplayedList();
-
-      if (category) {
-        trackIntegrationAnalytics('integrations.directory_category_selected', {
-          view: 'integrations_directory',
-          category,
-          organization: this.props.organization,
-        });
-      }
-    });
-  };
-
-  getCategoryLabel = (value: string) => {
-    if (value === 'api') {
-      return 'API';
-    }
-    return startCase(value);
-  };
-
-  // Rendering
-  renderProvider = (provider: IntegrationProvider) => {
-    const {organization} = this.props;
-    // find the integration installations for that provider
-    const integrations =
-      this.state.integrations?.filter(i => i.provider.key === provider.key) ?? [];
-
-    return (
-      <IntegrationRow
-        key={`row-${provider.key}`}
-        data-test-id="integration-row"
-        organization={organization}
-        type="firstParty"
-        slug={provider.slug}
-        displayName={provider.name}
-        status={this.getInstallStatuses(integrations)}
-        publishStatus="published"
-        configurations={integrations.length}
-        categories={getCategoriesForIntegration(provider)}
-        alertText={getAlertText(integrations)}
-        resolveText={t('Update Now')}
-        customAlert={
-          <FirstPartyIntegrationAlert integrations={integrations} wrapWithContainer />
-        }
-      />
-    );
-  };
-
-  renderPlugin = (plugin: PluginWithProjectList) => {
-    const {organization} = this.props;
-    const isLegacy = plugin.isHidden;
-    const displayName = `${plugin.name} ${isLegacy ? '(Legacy)' : ''}`;
-    // hide legacy integrations if we don't have any projects with them
-    if (isLegacy && !plugin.projectList.length) {
-      return null;
-    }
-    return (
-      <IntegrationRow
-        key={`row-plugin-${plugin.id}`}
-        data-test-id="integration-row"
-        organization={organization}
-        type="plugin"
-        slug={plugin.slug}
-        displayName={displayName}
-        status={plugin.projectList.length ? 'Installed' : 'Not Installed'}
-        publishStatus="published"
-        configurations={plugin.projectList.length}
-        categories={getCategoriesForIntegration(plugin)}
-        plugin={plugin}
-      />
-    );
-  };
-
-  // render either an internal or non-internal app
-  renderSentryApp = (app: SentryApp) => {
-    const {organization} = this.props;
-    const status = getSentryAppInstallStatus(this.getAppInstall(app));
-    const categories = getCategoriesForIntegration(app);
-
-    return (
-      <IntegrationRow
-        key={`sentry-app-row-${app.slug}`}
-        data-test-id="integration-row"
-        organization={organization}
-        type="sentryApp"
-        slug={app.slug}
-        displayName={app.name}
-        status={status}
-        publishStatus={app.status}
-        configurations={0}
-        categories={categories}
-        customIcon={<SentryAppIcon sentryApp={app} size={36} />}
-      />
-    );
-  };
-
-  renderDocIntegration = (doc: DocIntegration) => {
-    const {organization} = this.props;
-    return (
-      <IntegrationRow
-        key={`doc-int-${doc.slug}`}
-        data-test-id="integration-row"
-        organization={organization}
-        type="docIntegration"
-        slug={doc.slug}
-        displayName={doc.name}
-        publishStatus="published"
-        configurations={0}
-        categories={getCategoriesForIntegration(doc)}
-        customIcon={<DocIntegrationAvatar docIntegration={doc} size={36} />}
-      />
-    );
-  };
-
-  renderIntegration = (integration: AppOrProviderOrPlugin) => {
-    if (isSentryApp(integration)) {
-      return this.renderSentryApp(integration);
-    }
-    if (isPlugin(integration)) {
-      return this.renderPlugin(integration);
-    }
-    if (isDocIntegration(integration)) {
-      return this.renderDocIntegration(integration);
-    }
-    return this.renderProvider(integration);
-  };
-
-  renderBody() {
-    const {organization} = this.props;
-    const {displayedList, list, searchInput, selectedCategory, integrations} = this.state;
-    const title = t('Integrations');
-    const categoryList = uniq(list.flatMap(getCategoriesForIntegration)).sort();
-
-    return (
-      <Fragment>
-        <SentryDocumentTitle title={title} orgSlug={organization.slug} />
-        {!this.props.hideHeader && (
-          <SettingsPageHeader
-            title={title}
-            body={
-              <ActionContainer>
-                <SelectControl
-                  name="select-categories"
-                  onChange={this.onCategorySelect}
-                  value={selectedCategory}
-                  options={[
-                    {value: '', label: t('All Categories')},
-                    ...categoryList.map(category => ({
-                      value: category,
-                      label: this.getCategoryLabel(category),
-                    })),
-                  ]}
-                />
-                <SearchBar
-                  query={searchInput || ''}
-                  onChange={this.handleSearchChange}
-                  placeholder={t('Filter Integrations...')}
-                  aria-label={t('Filter')}
-                  width="100%"
-                  data-test-id="search-bar"
-                />
-              </ActionContainer>
-            }
-            action={<CreateIntegrationButton analyticsView="integrations_directory" />}
-          />
-        )}
-        <PermissionAlert access={['org:integrations']} />
-        <ReinstallAlert integrations={integrations} />
-        <Panel>
-          <PanelBody data-test-id="integration-panel">
-            {displayedList.length ? (
-              displayedList.map(this.renderIntegration)
-            ) : (
-              <EmptyResultsContainer>
-                <EmptyResultsBody>
-                  {tct('No Integrations found for "[searchTerm]".', {
-                    searchTerm: searchInput,
-                  })}
-                </EmptyResultsBody>
-                <EmptyResultsBodyBold>
-                  {t("Not seeing what you're looking for?")}
-                </EmptyResultsBodyBold>
-                <EmptyResultsBody>
-                  {tct('[link:Build it on the Sentry Integration Platform.]', {
-                    link: (
-                      <ExternalLink href="https://docs.sentry.io/product/integrations/integration-platform/" />
-                    ),
-                  })}
-                </EmptyResultsBody>
-              </EmptyResultsContainer>
-            )}
-          </PanelBody>
-        </Panel>
-      </Fragment>
-    );
-  }
 }
 
-const ActionContainer = styled('div')`
-  display: grid;
-  grid-template-columns: 240px auto;
-  gap: ${space(2)};
-`;
+function useIntegrationPages<T>(
+  options: ReturnType<ReturnType<typeof apiOptions.asInfinite<T[]>>>
+) {
+  const result = useInfiniteQuery(options);
+  useFetchAllPages({result});
+  const {data, hasNextPage, isError, isPending} = result;
 
-const EmptyResultsContainer = styled('div')`
-  height: 200px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-`;
+  const integrations = useMemo(() => data?.pages.flatMap(page => page.json), [data]);
+
+  return {data: integrations, isError, isPending: isPending || (!isError && hasNextPage)};
+}
+
+function useIntegrationList() {
+  const queryOptions = {staleTime: 0};
+  const organization = useOrganization();
+  const [extraAppSlug] = useQueryState('extra_app', parseAsString);
+  const isExtraAppEnabled = !!extraAppSlug;
+
+  const {
+    data: config = {providers: []},
+    isPending: isConfigPending,
+    isError: isConfigError,
+  } = useQuery(
+    apiOptions.as<{providers: IntegrationProvider[]}>()(
+      '/organizations/$organizationIdOrSlug/config/integrations/',
+      {path: {organizationIdOrSlug: organization.slug}, ...queryOptions}
+    )
+  );
+  const {
+    data: integrations = [],
+    isPending: isIntegrationsPending,
+    isError: isIntegrationsError,
+  } = useIntegrationPages(
+    apiOptions.asInfinite<Integration[]>()(
+      '/organizations/$organizationIdOrSlug/integrations/',
+      {
+        path: {organizationIdOrSlug: organization.slug},
+        query: {includeConfig: 0},
+        ...queryOptions,
+      }
+    )
+  );
+  const {
+    data: orgOwnedApps = [],
+    isPending: isOrgOwnedAppsPending,
+    isError: isOrgOwnedAppsError,
+  } = useIntegrationPages(
+    apiOptions.asInfinite<SentryApp[]>()(
+      '/organizations/$organizationIdOrSlug/sentry-apps/',
+      {path: {organizationIdOrSlug: organization.slug}, ...queryOptions}
+    )
+  );
+  const {
+    data: publishedApps = [],
+    isPending: isPublishedAppsPending,
+    isError: isPublishedAppsError,
+  } = useIntegrationPages(
+    apiOptions.asInfinite<SentryApp[]>()('/sentry-apps/', {
+      query: {status: 'published'},
+      ...queryOptions,
+    })
+  );
+  const {
+    data: appInstalls = [],
+    isPending: isAppInstallsPending,
+    isError: isAppInstallsError,
+  } = useIntegrationPages(
+    apiOptions.asInfinite<SentryAppInstallation[]>()(
+      '/organizations/$organizationIdOrSlug/sentry-app-installations/',
+      {path: {organizationIdOrSlug: organization.slug}, ...queryOptions}
+    )
+  );
+  const {
+    data: docIntegrations = [],
+    isPending: isDocIntegrationsPending,
+    isError: isDocIntegrationsError,
+  } = useIntegrationPages(
+    apiOptions.asInfinite<DocIntegration[]>()('/doc-integrations/', queryOptions)
+  );
+
+  const {
+    data: legacyWebhooks,
+    isPending: isLegacyWebhooksPending,
+    isError: isLegacyWebhooksError,
+  } = useQuery(legacyWebhooksQueryOptions(organization));
+
+  // This is the only conditional query, so we need to handle the pending and error states uniquely
+  const extraAppQuery = useQuery(sentryAppApiOptions({appSlug: extraAppSlug}));
+  const {data: extraApp} = extraAppQuery;
+  const isExtraAppPending = isExtraAppEnabled && extraAppQuery.isPending;
+  const isExtraAppError = isExtraAppEnabled && extraAppQuery.isError;
+
+  const anyPending =
+    isConfigPending ||
+    isIntegrationsPending ||
+    isOrgOwnedAppsPending ||
+    isPublishedAppsPending ||
+    isAppInstallsPending ||
+    isDocIntegrationsPending ||
+    isExtraAppPending ||
+    isLegacyWebhooksPending;
+
+  const anyError =
+    isConfigError ||
+    isIntegrationsError ||
+    isOrgOwnedAppsError ||
+    isPublishedAppsError ||
+    isAppInstallsError ||
+    isDocIntegrationsError ||
+    isExtraAppError ||
+    isLegacyWebhooksError;
+
+  const sentryAppList = useMemo(() => {
+    const list = [...orgOwnedApps];
+    // Add the extra app if it exists
+    if (extraApp) {
+      list.push(extraApp);
+    }
+    const publishedAppSlugSet = new Set(publishedApps.map(app => app.slug));
+    // Omit this organization's published apps since orgOwnedApps already includes them
+    return list.filter(app => !publishedAppSlugSet.has(app.slug));
+  }, [orgOwnedApps, extraApp, publishedApps]);
+
+  const list = useMemo(() => {
+    return [...publishedApps, ...sentryAppList, ...config.providers, ...docIntegrations];
+  }, [config.providers, publishedApps, sentryAppList, docIntegrations]);
+
+  return {
+    anyPending,
+    anyError,
+    providers: config.providers,
+    docIntegrations,
+    integrations,
+    orgOwnedApps,
+    appInstalls,
+    publishedApps,
+    list,
+    legacyWebhooks,
+  };
+}
+
+export default function IntegrationListDirectory() {
+  const title = t('Integrations');
+  const organization = useOrganization();
+  const [{category, search}, setQueryParams] = useQueryStates({
+    category: parseAsString.withDefault(''),
+    search: parseAsString.withDefault(''),
+  });
+  const {
+    appInstalls,
+    anyPending,
+    integrations,
+    list,
+    anyError,
+    publishedApps,
+    legacyWebhooks,
+  } = useIntegrationList();
+
+  const legacyWebhookProjectCount = legacyWebhooks?.projects?.length ?? 0;
+
+  const {displayList, showLegacyWebhookRow} = useMemo(() => {
+    const results = getDisplayedResults(list, search, category, !!legacyWebhooks);
+    return {
+      displayList: sortIntegrations({
+        list: results.matches,
+        sentryAppInstalls: appInstalls,
+        integrationInstalls: integrations,
+      }),
+      showLegacyWebhookRow: results.showLegacyWebhookRow,
+    };
+  }, [list, search, category, legacyWebhooks, appInstalls, integrations]);
+
+  const getAppInstall = useCallback(
+    (app: SentryApp) => appInstalls.find(i => i.app.slug === app.slug),
+    [appInstalls]
+  );
+
+  const onCategoryChange = useCallback(
+    ({value: newCategory}: SelectOption<string>) => {
+      setQueryParams({category: newCategory});
+      if (newCategory) {
+        trackIntegrationAnalytics('integrations.directory_category_selected', {
+          view: 'integrations_directory',
+          category: newCategory,
+          organization,
+        });
+      }
+    },
+    [setQueryParams, organization]
+  );
+
+  const onSearchChange = useCallback(
+    (newSearch: string) => {
+      setQueryParams({search: newSearch});
+      if (newSearch) {
+        trackIntegrationAnalytics('integrations.directory_item_searched', {
+          view: 'integrations_directory',
+          search_term: newSearch,
+          num_results: getDisplayedResults(list, newSearch, category, !!legacyWebhooks)
+            .numResults,
+          organization,
+        });
+      }
+    },
+    [setQueryParams, organization, list, category, legacyWebhooks]
+  );
+
+  /**
+   * Track the page view only when all data has been loaded
+   */
+  useEffect(() => {
+    if (!anyError && !anyPending) {
+      // count the number of installed apps
+      const integrationsInstalled = new Set();
+      // add installed integrations
+      integrations?.forEach((integration: Integration) => {
+        integrationsInstalled.add(integration.provider.key);
+      });
+      // add sentry apps
+      publishedApps?.filter(getAppInstall).forEach((sentryApp: SentryApp) => {
+        integrationsInstalled.add(sentryApp.slug);
+      });
+      // add legacy webhooks
+      if (legacyWebhooks?.projects?.length) {
+        integrationsInstalled.add('legacy-webhooks');
+      }
+
+      trackIntegrationAnalytics(
+        'integrations.index_viewed',
+        {
+          view: 'integrations_directory',
+          integrations_installed: integrationsInstalled.size,
+          organization,
+        },
+        {startSession: true}
+      );
+    }
+  }, [
+    anyError,
+    anyPending,
+    organization,
+    integrations,
+    publishedApps,
+    getAppInstall,
+    legacyWebhooks,
+  ]);
+
+  const renderProvider = useCallback(
+    (provider: IntegrationProvider) => {
+      const providerIntegrations =
+        integrations?.filter(i => i.provider.key === provider.key) ?? [];
+      return (
+        <IntegrationRow
+          key={`row-${provider.key}`}
+          data-test-id="integration-row"
+          organization={organization}
+          type="firstParty"
+          slug={provider.slug}
+          displayName={provider.name}
+          status={getProviderIntegrationStatus(providerIntegrations)}
+          publishStatus="published"
+          configurations={providerIntegrations.length}
+          disabledConfigurations={
+            providerIntegrations.filter(i => getIntegrationStatus(i) === 'disabled')
+              .length
+          }
+          categories={getCategoriesForIntegration(provider)}
+          outdatedConfigurations={
+            providerIntegrations.filter(integrationRequiresUpgrade).length
+          }
+          customAlert={
+            <FirstPartyIntegrationAlert
+              integrations={providerIntegrations}
+              wrapWithContainer
+            />
+          }
+        />
+      );
+    },
+    [organization, integrations]
+  );
+
+  const renderSentryApp = useCallback(
+    (app: SentryApp) => {
+      const status = getSentryAppInstallStatus(getAppInstall(app));
+      const categories = getCategoriesForIntegration(app);
+      return (
+        <IntegrationRow
+          key={`sentry-app-row-${app.slug}`}
+          data-test-id="integration-row"
+          organization={organization}
+          type="sentryApp"
+          slug={app.slug}
+          displayName={app.name}
+          status={status}
+          publishStatus={app.status}
+          configurations={0}
+          categories={categories}
+          customIcon={<SentryAppAvatar sentryApp={app} size={36} />}
+        />
+      );
+    },
+    [organization, getAppInstall]
+  );
+
+  const renderDocIntegration = useCallback(
+    (doc: DocIntegration) => {
+      return (
+        <IntegrationRow
+          key={`doc-int-${doc.slug}`}
+          data-test-id="integration-row"
+          organization={organization}
+          type="docIntegration"
+          slug={doc.slug}
+          displayName={doc.name}
+          publishStatus="published"
+          configurations={0}
+          categories={getCategoriesForIntegration(doc)}
+          customIcon={<DocIntegrationAvatar docIntegration={doc} size={36} />}
+        />
+      );
+    },
+    [organization]
+  );
+
+  const renderIntegration = useCallback(
+    (integration: AppOrProviderOrPlugin) => {
+      if (isSentryApp(integration)) {
+        return renderSentryApp(integration);
+      }
+      if (isDocIntegration(integration)) {
+        return renderDocIntegration(integration);
+      }
+      return renderProvider(integration);
+    },
+    [renderSentryApp, renderDocIntegration, renderProvider]
+  );
+
+  if (anyError) {
+    return <LoadingError />;
+  }
+
+  if (anyPending) {
+    return <LoadingIndicator />;
+  }
+
+  return (
+    <Fragment>
+      <SentryDocumentTitle title={title} orgSlug={organization.slug} />
+      <Stack gap="xl">
+        <IntegrationSettingsHeader
+          title={title}
+          list={list}
+          category={category}
+          onChangeCategory={onCategoryChange}
+          search={search}
+          onChangeSearch={onSearchChange}
+        />
+        <Stack>
+          <OrganizationPermissionAlert access={['org:integrations']} />
+          <ReinstallAlert integrations={integrations} />
+          <Panel>
+            <PanelBody data-test-id="integration-panel">
+              {displayList.length || showLegacyWebhookRow ? (
+                <Fragment>
+                  {displayList.map(renderIntegration)}
+                  {showLegacyWebhookRow && (
+                    <IntegrationRow
+                      key="row-legacy-webhooks"
+                      data-test-id="integration-row"
+                      organization={organization}
+                      type="firstParty"
+                      slug="legacy-webhooks"
+                      displayName={t('Webhooks (Legacy)')}
+                      status={legacyWebhookProjectCount ? 'Installed' : 'Not Installed'}
+                      publishStatus="published"
+                      configurations={legacyWebhookProjectCount}
+                      categories={WEBHOOK_ROW_CATEGORIES}
+                      customIcon={<PluginIcon pluginId="webhooks" size={36} />}
+                    />
+                  )}
+                </Fragment>
+              ) : (
+                <IntegrationResultsEmpty searchTerm={search} />
+              )}
+            </PanelBody>
+          </Panel>
+        </Stack>
+      </Stack>
+    </Fragment>
+  );
+}
+
+function IntegrationSettingsHeader({
+  title,
+  list,
+  category,
+  onChangeCategory,
+  search,
+  onChangeSearch,
+}: {
+  category: string;
+  list: AppOrProviderOrPlugin[];
+  onChangeCategory: (categoryOption: SelectOption<string>) => void;
+  onChangeSearch: (search: string) => void;
+  search: string;
+  title: string;
+}) {
+  const getCategoryLabel = useCallback((c: string) => {
+    return c === 'api' ? 'API' : startCase(c);
+  }, []);
+
+  const categoryOptions: Array<SelectOption<string>> = useMemo(() => {
+    const categoryList = uniq(list.flatMap(getCategoriesForIntegration))
+      .sort()
+      .map(c => ({value: c, label: getCategoryLabel(c)}));
+    return [{value: '', label: t('All Categories')}, ...categoryList];
+  }, [list, getCategoryLabel]);
+
+  return (
+    <Fragment>
+      <SettingsPageHeader title={title} />
+      <Flex align="center" gap="md">
+        <Container width="240px">
+          <Select
+            name="select-categories"
+            onChange={onChangeCategory}
+            value={category}
+            options={categoryOptions}
+          />
+        </Container>
+        <Container flex={1}>
+          {containerProps => (
+            <SearchBar
+              {...containerProps}
+              query={search}
+              onSearch={onChangeSearch}
+              placeholder={t('Filter Integrations\u2026')}
+              aria-label={t('Filter')}
+              width="100%"
+              data-test-id="search-bar"
+            />
+          )}
+        </Container>
+        <CreateIntegrationButton analyticsView="integrations_directory" size="md" />
+      </Flex>
+    </Fragment>
+  );
+}
+
+function IntegrationResultsEmpty({searchTerm}: {searchTerm: string}) {
+  return (
+    <Stack justify="center" align="center" height="200px">
+      <EmptyResultsBody>
+        {tct('No Integrations found for "[searchTerm]".', {searchTerm})}
+      </EmptyResultsBody>
+      <EmptyResultsBodyBold>
+        {t("Not seeing what you're looking for?")}
+      </EmptyResultsBodyBold>
+      <EmptyResultsBody>
+        {tct('[link:Build it on the Sentry Integration Platform.]', {
+          link: (
+            <ExternalLink href="https://docs.sentry.io/product/integrations/integration-platform/" />
+          ),
+        })}
+      </EmptyResultsBody>
+    </Stack>
+  );
+}
 
 const EmptyResultsBody = styled('div')`
   font-size: 16px;
   line-height: 28px;
-  color: ${p => p.theme.gray300};
-  padding-bottom: ${space(2)};
+  color: ${p => p.theme.tokens.content.secondary};
+  padding-bottom: ${p => p.theme.space.xl};
 `;
 
 const EmptyResultsBodyBold = styled(EmptyResultsBody)`
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
 `;
-
-export default withOrganization(IntegrationListDirectory);

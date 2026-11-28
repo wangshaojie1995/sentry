@@ -4,8 +4,8 @@ import type {DeepPartial} from 'sentry/types/utils';
 import {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
 import {Frame} from 'sentry/utils/profiling/frame';
 
-export const f = (name: string, key: number, in_app: boolean = true) =>
-  new Frame({name, key, is_application: in_app});
+export const f = (name: string, key: number) =>
+  new Frame({name, key, is_application: true});
 export const c = (fr: Frame) => new CallTreeNode(fr, null);
 export const firstCallee = (node: CallTreeNode) => node.children[0];
 export const nthCallee = (node: CallTreeNode, n: number) => {
@@ -70,6 +70,23 @@ export function makeSentryContinuousProfile(
   ) as Profiling.SentryContinousProfileChunk;
 }
 
+export function makeSentryAndroidContinuousProfileChunk(
+  profile?: DeepPartial<Profiling.SentryAndroidContinuousProfileChunk>
+): Profiling.SentryAndroidContinuousProfileChunk {
+  return merge(
+    {
+      transactionName: 'foo',
+      metrics: [],
+      profiles: [],
+      metadata: {},
+      profileID: '1',
+      projectID: 1,
+      shared: {},
+    },
+    profile
+  ) as Profiling.SentryAndroidContinuousProfileChunk;
+}
+
 export const makeSentrySampledProfile = (
   profile?: DeepPartial<Profiling.SentrySampledProfile>
 ) => {
@@ -77,11 +94,7 @@ export const makeSentrySampledProfile = (
     {
       event_id: '1',
       version: '1',
-      os: {
-        name: 'iOS',
-        version: '16.0',
-        build_number: '19H253',
-      },
+      os: {name: 'iOS', version: '16.0', build_number: '19H253'},
       device: {
         architecture: 'arm64e',
         is_emulator: false,
@@ -93,41 +106,16 @@ export const makeSentrySampledProfile = (
       platform: 'cocoa',
       profile: {
         samples: [
-          {
-            stack_id: 0,
-            thread_id: '0',
-            elapsed_since_start_ns: 0,
-          },
-          {
-            stack_id: 1,
-            thread_id: '0',
-            elapsed_since_start_ns: 1000,
-          },
+          {stack_id: 0, thread_id: '0', elapsed_since_start_ns: 0},
+          {stack_id: 1, thread_id: '0', elapsed_since_start_ns: 1000},
         ],
         frames: [
-          {
-            function: 'main',
-            instruction_addr: '',
-            lineno: 1,
-            colno: 1,
-            file: 'main.c',
-          },
-          {
-            function: 'foo',
-            instruction_addr: '',
-            lineno: 2,
-            colno: 2,
-            file: 'main.c',
-          },
+          {function: 'main', instruction_addr: '', lineno: 1, colno: 1, file: 'main.c'},
+          {function: 'foo', instruction_addr: '', lineno: 2, colno: 2, file: 'main.c'},
         ],
         stacks: [[1, 0], [0]],
       },
-      transaction: {
-        id: '',
-        name: 'foo',
-        active_thread_id: 0,
-        trace_id: '1',
-      },
+      transaction: {id: '', name: 'foo', active_thread_id: 0, trace_id: '1'},
     },
     profile
   ) as Profiling.SentrySampledProfile;

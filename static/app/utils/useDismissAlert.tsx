@@ -1,6 +1,6 @@
 import {useCallback} from 'react';
 
-import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
+import {useLocalStorageState} from './useLocalStorageState';
 
 type Opts = {
   /**
@@ -36,9 +36,10 @@ function isValid(timestamp: number, expirationDays: number) {
  * The real lifecycle depends on whether users reset localStorage or not, if you
  * need something really permanent then save the users' preference to the server.
  */
-function useDismissAlert({expirationDays = Number.MAX_SAFE_INTEGER, key}: Opts) {
+export function useDismissAlert({expirationDays = Number.MAX_SAFE_INTEGER, key}: Opts) {
   const [dismissedTimestamp, setDismissedTimestamp] = useLocalStorageState<
     undefined | string
+    // eslint-disable-next-line @typescript-eslint/no-base-to-string
   >(key, val => (val ? String(val) : undefined));
 
   const isDismissed =
@@ -50,10 +51,5 @@ function useDismissAlert({expirationDays = Number.MAX_SAFE_INTEGER, key}: Opts) 
     setDismissedTimestamp(Date.now().toString());
   }, [setDismissedTimestamp]);
 
-  return {
-    isDismissed,
-    dismiss,
-  };
+  return {isDismissed, dismiss};
 }
-
-export default useDismissAlert;

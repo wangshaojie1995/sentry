@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
 
-from django.utils.datastructures import MultiValueDict
 from rest_framework.request import Request
 
 from sentry import release_health
@@ -11,12 +9,8 @@ from sentry.api.bases import FilterParams
 from sentry.api.utils import handle_query_errors
 from sentry.models.organization import Organization
 from sentry.organizations.services.organization.model import RpcOrganization
+from sentry.release_health.base import SessionsQueryResult
 from sentry.snuba.sessions_v2 import QueryDefinition
-
-# In minutes
-TWO_WEEKS = 20160
-ONE_WEEK = 10080
-TWENTY_FOUR_HOURS = 1440
 
 
 def fetch_sessions_data(
@@ -26,7 +20,7 @@ def fetch_sessions_data(
     end: datetime,
     start: datetime,
     field: str | None = "sum(session)",  # alternatively count_unique(user)
-):
+) -> SessionsQueryResult:
     """
     This implementation was derived from organization_sessions GET endpoint
     NOTE: Params are derived from the request query and pulls the relevant project/environment objects
@@ -34,10 +28,9 @@ def fetch_sessions_data(
     TODO: capture potential issues with `interval` returning too many results
     """
     with handle_query_errors():
-        request_get: dict[str, Any] = request.GET
-        query_params: MultiValueDict[str, Any] = MultiValueDict(request_get)
+        query_params = request.GET.copy()
         query_params.setlist("groupBy", ["project", "release", "session.status", "environment"])
-        query_params.setlist("field", [field])
+        query_params.setlist("field", [field] if field is not None else [])
         query_params["query"] = " OR ".join(
             [f"release:{version}" for version in query_params.getlist("release")]
         )
@@ -46,15 +39,10 @@ def fetch_sessions_data(
         query_params["start"] = start.isoformat()
         query_params["end"] = end.isoformat()
 
-        # crash free rates are on a dynamic INTERVAL basis
-        # TODO: determine how this affects results for new releases
-        query_config = release_health.backend.sessions_query_config(organization)
-
         # NOTE: params start/end are overwritten by query start/end
         query = QueryDefinition(
             query=query_params,
             params=params,
-            query_config=query_config,
         )
 
         return release_health.backend.run_sessions_query(

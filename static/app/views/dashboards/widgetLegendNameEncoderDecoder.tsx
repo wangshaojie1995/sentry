@@ -1,19 +1,41 @@
-import type {Series} from 'sentry/types/echarts';
-import type {Widget} from 'sentry/views/dashboards/types';
+import {
+  AGGREGATE_BASE,
+  parseFunction,
+  prettifyParsedFunction,
+} from 'sentry/utils/discover/fields';
 
-const SERIES_NAME_DELIMITER = ';';
+import type {Widget} from './types';
 
-const WidgetLegendNameEncoderDecoder = {
+const SERIES_NAME_DELIMITER = '|~|';
+
+export const WidgetLegendNameEncoderDecoder = {
   encodeSeriesNameForLegend(seriesName: string, widgetId?: string) {
     return `${seriesName}${SERIES_NAME_DELIMITER}${widgetId}`;
   },
 
-  decodeSeriesNameForLegend(encodedSeriesName: string) {
-    return encodedSeriesName.split(SERIES_NAME_DELIMITER)[0];
+  decodeSeriesNameForLegend(encodedSeriesName: string, skipPrettify = false) {
+    let seriesName = encodedSeriesName.split(SERIES_NAME_DELIMITER)[0];
+    if (!seriesName) {
+      return '';
+    }
+
+    // If the series name contains an aggregate function, prettify it
+    const functionMatch = seriesName.match(AGGREGATE_BASE);
+    if (!skipPrettify && functionMatch?.[0] && parseFunction(functionMatch[0])) {
+      seriesName = seriesName.replace(
+        functionMatch[0],
+        prettifyParsedFunction(parseFunction(functionMatch[0])!)
+      );
+    }
+
+    return seriesName;
   },
 
   // change timeseries names to SeriesName:widgetID
-  modifyTimeseriesNames(widget: Widget, timeseriesResults?: Series[]) {
+  modifyTimeseriesNames<T extends {seriesName: string}>(
+    widget: Widget,
+    timeseriesResults?: T[]
+  ): T[] | undefined {
     if (!timeseriesResults) {
       return undefined;
     }
@@ -28,5 +50,3 @@ const WidgetLegendNameEncoderDecoder = {
       : [];
   },
 };
-
-export default WidgetLegendNameEncoderDecoder;

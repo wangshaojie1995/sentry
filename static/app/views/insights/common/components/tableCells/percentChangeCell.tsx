@@ -1,24 +1,12 @@
 import {PercentChange} from 'sentry/components/percentChange';
 import {NumberContainer} from 'sentry/utils/discover/styles';
 
-type PercentChangeCellProps = {
-  deltaValue: number;
-  colorize?: boolean;
-  preferredPolarity?: '+' | '-';
-};
+type PercentChangeCellProps = {deltaValue: number};
 
-export function PercentChangeCell({
-  deltaValue,
-  preferredPolarity,
-  colorize = true,
-}: PercentChangeCellProps) {
+export function PercentChangeCell({deltaValue}: PercentChangeCellProps) {
   return (
     <NumberContainer>
-      <PercentChange
-        value={deltaValue}
-        colorize={colorize}
-        preferredPolarity={preferredPolarity}
-      />
+      <PercentChange value={deltaValue} />
     </NumberContainer>
   );
 }

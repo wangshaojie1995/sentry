@@ -4,9 +4,11 @@ import dataclasses
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import Enum
+from typing import Any, cast
 from urllib.parse import urljoin
 
 import orjson
@@ -14,29 +16,76 @@ import sentry_sdk
 from django.conf import settings
 from requests.exceptions import RequestException
 
-from sentry import options
+from sentry import features
+from sentry.attachments.base import CachedAttachment
 from sentry.lang.native.sources import (
     get_internal_artifact_lookup_source,
     get_internal_source,
     get_scraping_config,
     sources_for_symbolication,
 )
+from sentry.lang.native.utils import Backoff
 from sentry.models.project import Project
 from sentry.net.http import Session
+from sentry.objectstore import UsecaseId, get_internal_download_url, get_session
 from sentry.utils import metrics
 
 MAX_ATTEMPTS = 3
 
+BACKOFF_INITIAL = 0.1
+BACKOFF_MAX = 5
+
+# Symbolicator runs up to 3 tries with 5 minute timeouts
+TOKEN_VALIDITY = timedelta(minutes=15)
+
 logger = logging.getLogger(__name__)
 
 
-class SymbolicatorPlatform(Enum):
-    """The platforms for which we want to
+class SymbolicatorFunction(Enum):
+    """The functions for which we want to
     invoke Symbolicator."""
 
     jvm = "jvm"
     js = "js"
     native = "native"
+    minidump = "minidump"
+    applecrashreport = "applecrashreport"
+
+    def __call__(self, symbolicator: Symbolicator, data: Any) -> Any:
+        return self.function()(symbolicator, data)
+
+    def function(self) -> Callable[[Symbolicator, Any], Any]:
+        from sentry.lang.java.processing import process_jvm_stacktraces
+        from sentry.lang.javascript.processing import process_js_stacktraces
+        from sentry.lang.native.processing import (
+            process_applecrashreport,
+            process_minidump,
+            process_native_stacktraces,
+        )
+
+        match self:
+            case SymbolicatorFunction.native:
+                return process_native_stacktraces
+            case SymbolicatorFunction.js:
+                return process_js_stacktraces
+            case SymbolicatorFunction.jvm:
+                return process_jvm_stacktraces
+            case SymbolicatorFunction.minidump:
+                return process_minidump
+            case SymbolicatorFunction.applecrashreport:
+                return process_applecrashreport
+
+
+class FrameOrder(Enum):
+    """The order in which stack frames are sent to
+    and returned from Symbolicator."""
+
+    # Caller frames come before callee frames. This is the
+    # order in which stack frames are stored in events.
+    caller_first = "caller_first"
+    # Callee frames come before caller frames. This is the
+    # order in which stack frames are usually displayed.
+    callee_first = "callee_first"
 
 
 @dataclass(frozen=True)
@@ -45,11 +94,11 @@ class SymbolicatorTaskKind:
     the platform and whether it's an existing event being reprocessed.
     """
 
-    platform: SymbolicatorPlatform
+    function: SymbolicatorFunction
     is_reprocessing: bool = False
 
-    def with_platform(self, platform: SymbolicatorPlatform) -> SymbolicatorTaskKind:
-        return dataclasses.replace(self, platform=platform)
+    def with_function(self, function: SymbolicatorFunction) -> SymbolicatorTaskKind:
+        return dataclasses.replace(self, function=function)
 
 
 class SymbolicatorPools(Enum):
@@ -58,17 +107,21 @@ class SymbolicatorPools(Enum):
     jvm = "jvm"
 
 
-def pool_for_platform(platform: SymbolicatorPlatform) -> SymbolicatorPools:
+def pool_for_function(function: SymbolicatorFunction) -> SymbolicatorPools:
     """Returns the Symbolicator pool to use to symbolicate events for
     the given platform.
     """
-    match platform:
-        case SymbolicatorPlatform.native:
+    match function:
+        case SymbolicatorFunction.native:
             return SymbolicatorPools.default
-        case SymbolicatorPlatform.js:
+        case SymbolicatorFunction.js:
             return SymbolicatorPools.js
-        case SymbolicatorPlatform.jvm:
+        case SymbolicatorFunction.jvm:
             return SymbolicatorPools.jvm
+        case SymbolicatorFunction.minidump:
+            return SymbolicatorPools.default
+        case SymbolicatorFunction.applecrashreport:
+            return SymbolicatorPools.default
 
 
 class Symbolicator:
@@ -80,26 +133,45 @@ class Symbolicator:
         event_id: str,
     ):
         URLS = settings.SYMBOLICATOR_POOL_URLS
-        pool = pool_for_platform(task_kind.platform)
+        pool = pool_for_function(task_kind.function)
 
         base_url = (
             URLS.get(pool.value)
             or URLS.get(SymbolicatorPools.default.value)
-            or options.get("symbolicator.options")["url"]
+            or settings.SENTRY_SYMBOLICATOR_OPTIONS["url"]
         )
         base_url = base_url.rstrip("/")
         assert base_url
 
         self.base_url = base_url
+        self.task_kind = task_kind
         self.on_request = on_request
         self.project = project
         self.event_id = event_id
 
-    def _process(self, task_name: str, path: str, **kwargs):
+    def with_function(self, function: SymbolicatorFunction) -> Symbolicator:
+        return Symbolicator(
+            task_kind=self.task_kind.with_function(function),
+            on_request=self.on_request,
+            project=self.project,
+            event_id=self.event_id,
+        )
+
+    def _process(
+        self,
+        task_name: str,
+        path: str,
+        kwargs_cb: Callable[[], dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         """
         This function will submit a symbolication task to a Symbolicator and handle
         polling it using the `SymbolicatorSession`.
         It will also correctly handle `TaskIdNotFound` and `ServiceUnavailable` errors.
+
+        `kwargs_cb`, if provided, is called on every new task submission and its result
+        is merged over `kwargs`. Use this for values that must be fresh on each
+        (re)submission, such as expiring tokens.
         """
         session = SymbolicatorSession(
             url=self.base_url,
@@ -109,14 +181,17 @@ class Symbolicator:
         )
 
         task_id: str | None = None
-        json_response = None
+        json_response: dict[str, Any] | None = None
+
+        backoff = Backoff(BACKOFF_INITIAL, BACKOFF_MAX)
 
         with session:
             while True:
                 try:
                     if not task_id:
                         # We are submitting a new task to Symbolicator
-                        json_response = session.create_task(path, **kwargs)
+                        create_kwargs = {**kwargs, **(kwargs_cb() if kwargs_cb else {})}
+                        json_response = session.create_task(path, **create_kwargs)
                     else:
                         # The task has already been submitted to Symbolicator and we are polling
                         json_response = session.query_task(task_id)
@@ -128,6 +203,7 @@ class Symbolicator:
                     # in a staggered fashion, we do not want to create a new `session`, being assigned a different
                     # Symbolicator instance just to it restarted next.
                     task_id = None
+                    backoff.reset()
                     continue
                 except ServiceUnavailable:
                     # This error means that the Symbolicator instance bound to our `session` is not healthy.
@@ -135,10 +211,13 @@ class Symbolicator:
                     # Symbolicator instance.
                     session.reset_worker_id()
                     task_id = None
+                    # Backoff on repeated failures to create or query a task.
+                    backoff.sleep_failure()
                     continue
                 finally:
                     self.on_request()
 
+                backoff.reset()
                 metrics.incr(
                     "events.symbolicator.response",
                     tags={
@@ -156,53 +235,133 @@ class Symbolicator:
                 # Otherwise, we are done processing, yay
                 return json_response
 
-    def process_minidump(self, platform, minidump):
-        (sources, process_response) = sources_for_symbolication(self.project)
+    def process_minidump(
+        self, platform: str | None, minidump: CachedAttachment, rewrite_first_module: list[Any]
+    ) -> dict[str, Any]:
+        (sources, process_response) = sources_for_symbolication(self.project, self.event_id)
         scraping_config = get_scraping_config(self.project)
+
+        if minidump.stored_id:
+            stored_id = minidump.stored_id
+            session = get_session(UsecaseId.ATTACHMENTS, self.project)
+            json: dict[str, Any] = {
+                "platform": platform,
+                "sources": sources,
+                "scraping": scraping_config,
+                "options": {
+                    "dif_candidates": True,
+                    "extract_variables": self._should_extract_variables(),
+                    "apply_source_server_info": self._should_apply_source_server_info(),
+                },
+                "symbolicate": {
+                    "type": "minidump",
+                    "rewrite_first_module": rewrite_first_module,
+                },
+            }
+
+            def cb() -> dict[str, Any]:
+                json["symbolicate"]["storage_url"] = get_internal_download_url(
+                    session, stored_id, token_validity=TOKEN_VALIDITY
+                )
+                return {"json": json}
+
+            res = self._process("process_minidump", "symbolicate-any", kwargs_cb=cb)
+            return process_response(res)
+
         data = {
             "platform": orjson.dumps(platform).decode(),
             "sources": orjson.dumps(sources).decode(),
             "scraping": orjson.dumps(scraping_config).decode(),
-            "options": '{"dif_candidates": true}',
+            "options": orjson.dumps(
+                {
+                    "dif_candidates": True,
+                    "extract_variables": self._should_extract_variables(),
+                    "apply_source_server_info": self._should_apply_source_server_info(),
+                }
+            ).decode(),
+            "rewrite_first_module": orjson.dumps(rewrite_first_module).decode(),
         }
+        files = {"upload_file_minidump": minidump.load_data(self.project)}
 
-        res = self._process(
-            "process_minidump",
-            "minidump",
-            data=data,
-            files={"upload_file_minidump": minidump},
-        )
+        res = self._process("process_minidump", "minidump", data=data, files=files)
         return process_response(res)
 
-    def process_applecrashreport(self, platform, report):
-        (sources, process_response) = sources_for_symbolication(self.project)
+    def process_applecrashreport(
+        self, platform: str | None, report: CachedAttachment
+    ) -> dict[str, Any]:
+        (sources, process_response) = sources_for_symbolication(self.project, self.event_id)
         scraping_config = get_scraping_config(self.project)
+
+        if report.stored_id:
+            stored_id = report.stored_id
+            session = get_session(UsecaseId.ATTACHMENTS, self.project)
+            json: dict[str, Any] = {
+                "platform": platform,
+                "sources": sources,
+                "scraping": scraping_config,
+                "options": {
+                    "dif_candidates": True,
+                    "extract_variables": self._should_extract_variables(),
+                },
+                "symbolicate": {
+                    "type": "applecrashreport",
+                },
+            }
+
+            def cb() -> dict[str, Any]:
+                json["symbolicate"]["storage_url"] = get_internal_download_url(
+                    session, stored_id, token_validity=TOKEN_VALIDITY
+                )
+                return {"json": json}
+
+            res = self._process("process_applecrashreport", "symbolicate-any", kwargs_cb=cb)
+            return process_response(res)
+
         data = {
             "platform": orjson.dumps(platform).decode(),
             "sources": orjson.dumps(sources).decode(),
             "scraping": orjson.dumps(scraping_config).decode(),
-            "options": '{"dif_candidates": true}',
+            "options": orjson.dumps(
+                {"dif_candidates": True, "extract_variables": self._should_extract_variables()}
+            ).decode(),
         }
+        files = {"apple_crash_report": report.load_data(self.project)}
 
-        res = self._process(
-            "process_applecrashreport",
-            "applecrashreport",
-            data=data,
-            files={"apple_crash_report": report},
-        )
+        res = self._process("process_applecrashreport", "applecrashreport", data=data, files=files)
         return process_response(res)
 
     def process_payload(
-        self, platform, stacktraces, modules, signal=None, apply_source_context=True
-    ):
-        (sources, process_response) = sources_for_symbolication(self.project)
+        self,
+        platform: str | None,
+        stacktraces: Sequence[Mapping[str, object]],
+        modules: Sequence[Mapping[str, object]],
+        frame_order: FrameOrder,
+        signal: int | None = None,
+        apply_source_context: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Process a native event by symbolicating its frames.
+
+        :param platform: The event's platform. This should be either unset or one of "objc", "cocoa", "swift", "native", "c", "csharp".
+        :param stacktraces: The event's stacktraces. Frames must contain an `instruction_address`.
+                            Frames are expected to be ordered according to the frame_order (see below).
+        :param modules: ProGuard modules and source bundles. They must contain a `uuid` and have a
+                        `type` of either "proguard" or "source".
+        :param frame_order: The order of frames within stacktraces. See the documentation of `FrameOrder`.
+        :param signal: A numeric crash signal value. This is optional.
+        :param apply_source_context: Whether to add source context to frames.
+        """
+        (sources, process_response) = sources_for_symbolication(self.project, self.event_id)
         scraping_config = get_scraping_config(self.project)
-        json = {
+        json: dict[str, Any] = {
             "platform": platform,
             "sources": sources,
             "options": {
                 "dif_candidates": True,
                 "apply_source_context": apply_source_context,
+                "frame_order": frame_order.value,
+                "extract_variables": self._should_extract_variables(),
+                "apply_source_server_info": self._should_apply_source_server_info(),
             },
             "stacktraces": stacktraces,
             "modules": modules,
@@ -215,7 +374,29 @@ class Symbolicator:
         res = self._process("symbolicate_stacktraces", "symbolicate", json=json)
         return process_response(res)
 
-    def process_js(self, platform, stacktraces, modules, release, dist, apply_source_context=True):
+    def process_js(
+        self,
+        platform: str | None,
+        stacktraces: Sequence[Mapping[str, object]],
+        modules: Sequence[Mapping[str, object]],
+        release: str | None,
+        dist: str | None,
+        frame_order: FrameOrder,
+        apply_source_context: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Process a JS event by remapping its frames with sourcemaps.
+
+        :param platform: The event's platform. This should be unset, "javascript", or "node".
+        :param stacktraces: The event's stacktraces. Frames must contain a `function` and a `module`.
+                            Frames are expected to be ordered according to the frame_order (see below).
+        :param modules: Minified source files/sourcemaps Thy must contain a `type` field with value "sourcemap",
+                        a `code_file`, and a `debug_id`.
+        :param release: The event's release.
+        :param dist: The event's dist.
+        :param frame_order: The order of frames within stacktraces. See the documentation of `FrameOrder`.
+        :param apply_source_context: Whether to add source context to frames.
+        """
         source = get_internal_artifact_lookup_source(self.project)
         scraping_config = get_scraping_config(self.project)
 
@@ -224,7 +405,11 @@ class Symbolicator:
             "source": source,
             "stacktraces": stacktraces,
             "modules": modules,
-            "options": {"apply_source_context": apply_source_context},
+            "options": {
+                "apply_source_context": apply_source_context,
+                "frame_order": frame_order.value,
+                "extract_variables": self._should_extract_variables(),
+            },
             "scraping": scraping_config,
         }
 
@@ -237,14 +422,14 @@ class Symbolicator:
 
     def process_jvm(
         self,
-        platform,
-        exceptions,
-        stacktraces,
-        modules,
-        release_package,
-        classes,
-        apply_source_context=True,
-    ):
+        platform: str | None,
+        exceptions: list[dict[str, Any]],
+        stacktraces: list[dict[str, Any]],
+        modules: list[dict[str, Any]],
+        classes: list[str],
+        frame_order: FrameOrder,
+        apply_source_context: bool = True,
+    ) -> dict[str, Any]:
         """
         Process a JVM event by remapping its frames and exceptions with
         ProGuard.
@@ -252,10 +437,10 @@ class Symbolicator:
         :param platform: The event's platform. This should be either unset or "java".
         :param exceptions: The event's exceptions. These must contain a `type` and a `module`.
         :param stacktraces: The event's stacktraces. Frames must contain a `function` and a `module`.
+                            Frames are expected to be ordered according to the frame_order (see below).
         :param modules: ProGuard modules and source bundles. They must contain a `uuid` and have a
                         `type` of either "proguard" or "source".
-        :param release_package: The name of the release's package. This is optional.
-                                Used for determining whether frames are in-app.
+        :param frame_order: The order of frames within stacktraces. See the documentation of `FrameOrder`.
         :param apply_source_context: Whether to add source context to frames.
         """
         source = get_internal_source(self.project)
@@ -267,13 +452,24 @@ class Symbolicator:
             "stacktraces": stacktraces,
             "modules": modules,
             "classes": classes,
-            "options": {"apply_source_context": apply_source_context},
+            "options": {
+                "apply_source_context": apply_source_context,
+                "frame_order": frame_order.value,
+                "extract_variables": self._should_extract_variables(),
+            },
         }
 
-        if release_package is not None:
-            json["release_package"] = release_package
-
         return self._process("symbolicate_jvm_stacktraces", "symbolicate-jvm", json=json)
+
+    def _should_extract_variables(self) -> bool:
+        """Helper for determining whether to extract variables.
+
+        This just reads the "organizations:native-variable-extraction" feature flag.
+        """
+        return features.has("organizations:native-variable-extraction", self.project.organization)
+
+    def _should_apply_source_server_info(self) -> bool:
+        return self.project.get_option("sentry:enable_native_source_server_mapping")
 
 
 class TaskIdNotFound(Exception):
@@ -296,39 +492,39 @@ class SymbolicatorSession:
 
     def __init__(
         self,
-        url=None,
-        project_id=None,
-        event_id=None,
-        timeout=None,
-    ):
+        url: str | None = None,
+        project_id: str | None = None,
+        event_id: str | None = None,
+        timeout: float | None = None,
+    ) -> None:
         self.url = url
         self.project_id = project_id
         self.event_id = event_id
         self.timeout = timeout
-        self.session = None
+        self.session: Session | None = None
         self.reset_worker_id()
 
-    def __enter__(self):
+    def __enter__(self) -> SymbolicatorSession:
         self.open()
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: object) -> None:
         self.close()
 
-    def open(self):
+    def open(self) -> None:
         if self.session is None:
             self.session = Session()
 
-    def close(self):
+    def close(self) -> None:
         if self.session is not None:
             self.session.close()
             self.session = None
 
-    def _request(self, method, path, **kwargs):
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if not self.session:
             raise RuntimeError("Session not opened")
 
-        url = urljoin(self.url, path)
+        url = urljoin(cast(str, self.url), path)
 
         # required for load balancing
         kwargs.setdefault("headers", {})["x-sentry-project-id"] = self.project_id
@@ -343,7 +539,9 @@ class SymbolicatorSession:
                 with metrics.timer(
                     "events.symbolicator.session.request", tags={"attempt": attempts}
                 ):
-                    response = self.session.request(method, url, timeout=self.timeout + 1, **kwargs)
+                    response = self.session.request(
+                        method, url, timeout=cast(float, self.timeout) + 1, **kwargs
+                    )
 
                 metrics.incr(
                     "events.symbolicator.status_code",
@@ -365,7 +563,8 @@ class SymbolicatorSession:
                     raise ServiceUnavailable()
 
                 if response.ok:
-                    json = response.json()
+                    payload = response.json()
+                    json = payload
 
                     if json["status"] != "pending":
                         metrics.distribution(
@@ -402,7 +601,7 @@ class SymbolicatorSession:
                 time.sleep(wait)
                 wait *= 2.0
 
-    def create_task(self, path, **kwargs):
+    def create_task(self, path: str, **kwargs: Any) -> dict[str, Any]:
         params = {"timeout": self.timeout, "scope": self.project_id}
 
         with metrics.timer(
@@ -411,12 +610,12 @@ class SymbolicatorSession:
         ):
             return self._request(method="post", path=path, params=params, **kwargs)
 
-    def query_task(self, task_id):
+    def query_task(self, task_id: str) -> dict[str, Any]:
         params = {"timeout": self.timeout, "scope": self.project_id}
         task_url = f"requests/{task_id}"
 
         with metrics.timer("events.symbolicator.query_task"):
             return self._request("get", task_url, params=params)
 
-    def reset_worker_id(self):
+    def reset_worker_id(self) -> None:
         self.worker_id = uuid.uuid4().hex

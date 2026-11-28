@@ -1,61 +1,65 @@
-import {Fragment, useMemo} from 'react';
-import styled from '@emotion/styled';
+import {useMemo} from 'react';
+import type {DistributedOmit} from 'type-fest';
 
-import FeatureBadge from 'sentry/components/badge/featureBadge';
 import type {
   MultipleSelectProps,
   SelectOption,
+  SelectOptionWithKey,
   SingleSelectProps,
-} from 'sentry/components/compactSelect';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import type {SelectOptionWithKey} from 'sentry/components/compactSelect/types';
-import Truncate from 'sentry/components/truncate';
-import {defined} from 'sentry/utils';
+} from '@sentry/scraps/compactSelect';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
 
-type BaseProps = {
-  title: string;
-  featureType?: 'alpha' | 'beta' | 'new';
-};
+import {Truncate} from 'sentry/components/truncate';
 
-interface SingleProps
-  extends Omit<
-      SingleSelectProps<string>,
-      'onChange' | 'defaultValue' | 'multiple' | 'title'
-    >,
-    BaseProps {
-  onChange: (value: string) => void;
-  selected: string;
-  defaultValue?: string;
-  multiple?: false;
-}
+type BaseProps = {title: string};
 
-interface MultipleProps
-  extends Omit<
-      MultipleSelectProps<string>,
-      'onChange' | 'defaultValue' | 'multiple' | 'title'
-    >,
-    BaseProps {
-  multiple: true;
-  onChange: (value: string[]) => void;
-  selected: string[];
-  defaultValue?: string[];
-}
+type SingleUnClearableProps = DistributedOmit<
+  SingleSelectProps<string>,
+  'onChange' | 'multiple' | 'title' | 'value'
+> &
+  BaseProps & {
+    onChange: (value: string) => void;
+    selected: string;
+    clearable?: false;
+    multiple?: false;
+  };
 
-function OptionSelector({
+type SingleClearableProps = DistributedOmit<
+  SingleSelectProps<string>,
+  'onChange' | 'multiple' | 'title' | 'value'
+> &
+  BaseProps & {
+    clearable: true;
+    onChange: (value: string | undefined) => void;
+    selected: string;
+    multiple?: false;
+  };
+
+type SingleProps = SingleClearableProps | SingleUnClearableProps;
+
+type MultipleProps = DistributedOmit<
+  MultipleSelectProps<string>,
+  'onChange' | 'multiple' | 'title' | 'value'
+> &
+  BaseProps & {multiple: true; onChange: (value: string[]) => void; selected: string[]};
+
+export function OptionSelector({
   options,
   onChange,
   selected,
   title,
-  featureType,
   multiple,
-  defaultValue,
   closeOnSelect,
+  clearable,
   ...rest
 }: SingleProps | MultipleProps) {
   const mappedOptions = useMemo(() => {
     return options.map(opt => ({
       ...opt,
+      // eslint-disable-next-line @typescript-eslint/no-base-to-string
       textValue: String(opt.label),
+      // eslint-disable-next-line @typescript-eslint/no-base-to-string
       label: <Truncate value={String(opt.label)} maxLength={60} expandDirection="left" />,
     }));
   }, [options]);
@@ -65,8 +69,8 @@ function OptionSelector({
     if (multiple) {
       return {
         multiple,
+        clearable,
         value: selected,
-        defaultValue,
         onChange: (sel: Array<SelectOption<string>>) => {
           onChange?.(sel.map(o => o.value));
         },
@@ -74,14 +78,24 @@ function OptionSelector({
       };
     }
 
+    if (clearable) {
+      return {
+        multiple,
+        clearable,
+        value: selected,
+        onChange: (opt: SelectOption<string> | undefined) => onChange?.(opt?.value),
+        closeOnSelect,
+      };
+    }
+
     return {
       multiple,
+      clearable,
       value: selected,
-      defaultValue,
-      onChange: (opt: any) => onChange?.(opt.value),
+      onChange: (opt: SelectOption<string>) => onChange?.(opt.value),
       closeOnSelect,
     };
-  }, [multiple, selected, defaultValue, onChange, closeOnSelect]);
+  }, [clearable, multiple, selected, onChange, closeOnSelect]);
 
   function isOptionDisabled(option: SelectOptionWithKey<string>) {
     return Boolean(
@@ -90,7 +104,7 @@ function OptionSelector({
       // yet been selected. These options should be disabled to visually indicate that the
       // user has reached the max.
       option.disabled ||
-        (multiple && selected.length === 3 && !selected.includes(option.value))
+      (multiple && selected.length === 3 && !selected.includes(option.value))
     );
   }
 
@@ -102,21 +116,9 @@ function OptionSelector({
       options={mappedOptions}
       isOptionDisabled={isOptionDisabled}
       position="bottom-end"
-      triggerProps={{
-        borderless: true,
-        prefix: (
-          <Fragment>
-            {title}
-            {defined(featureType) ? <StyledFeatureBadge type={featureType} /> : null}
-          </Fragment>
-        ),
-      }}
+      trigger={triggerProps => (
+        <OverlayTrigger.Button {...triggerProps} variant="transparent" prefix={title} />
+      )}
     />
   );
 }
-
-const StyledFeatureBadge = styled(FeatureBadge)`
-  margin-left: 0px;
-`;
-
-export default OptionSelector;

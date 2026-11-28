@@ -1,22 +1,33 @@
-export const PERFORMANCE_SCORE_COLORS = {
-  good: {
-    light: 'green100',
-    normal: 'green300',
-    border: 'green200',
-  },
-  needsImprovement: {
-    light: 'yellow100',
-    normal: 'yellow400',
-    border: 'yellow200',
-  },
-  bad: {
-    light: 'red100',
-    normal: 'red300',
-    border: 'red200',
-  },
-  none: {
-    light: 'gray100',
-    normal: 'gray300',
-    border: 'gray200',
-  },
-} as const;
+import type {Theme} from '@emotion/react';
+
+export type PerformanceScore = 'good' | 'needsImprovement' | 'bad' | 'none';
+
+type PerformanceScoreColors = Record<
+  PerformanceScore,
+  {border: string; light: string; normal: string}
+>;
+
+export const makePerformanceScoreColors = (theme: Theme): PerformanceScoreColors => {
+  return {
+    good: {
+      light: theme.colors.gray100,
+      normal: theme.tokens.content.success,
+      border: theme.tokens.border.success.vibrant,
+    },
+    needsImprovement: {
+      light: theme.colors.yellow100,
+      normal: theme.tokens.content.warning,
+      border: theme.tokens.border.warning.vibrant,
+    },
+    bad: {
+      light: theme.colors.red100,
+      normal: theme.tokens.content.danger,
+      border: theme.tokens.border.danger.vibrant,
+    },
+    none: {
+      light: theme.colors.gray100,
+      normal: theme.tokens.content.secondary,
+      border: theme.tokens.border.secondary,
+    },
+  };
+};

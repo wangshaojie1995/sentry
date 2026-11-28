@@ -1,20 +1,17 @@
-import {useCallback} from 'react';
+import {useCallback, useMemo} from 'react';
+import {useQueryState} from 'nuqs';
 
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  addSuccessMessage,
-} from 'sentry/actionCreators/indicator';
-import {openConfirmModal} from 'sentry/components/confirm';
-import type useListItemCheckboxState from 'sentry/components/feedback/list/useListItemCheckboxState';
+import {openConfirmModal} from '@sentry/scraps/confirm';
+import {toast} from '@sentry/scraps/toast';
+
 import {useDeleteFeedback} from 'sentry/components/feedback/useDeleteFeedback';
-import useMutateFeedback from 'sentry/components/feedback/useMutateFeedback';
-import {t, tct} from 'sentry/locale';
+import {useMutateFeedback} from 'sentry/components/feedback/useMutateFeedback';
+import {t, tct, tn} from 'sentry/locale';
 import {GroupStatus} from 'sentry/types/group';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {decodeList} from 'sentry/utils/queryString';
-import useLocationQuery from 'sentry/utils/url/useLocationQuery';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {ListItemCheckboxState} from 'sentry/utils/list/useListItemCheckboxState';
+import {parseAsStringArray} from 'sentry/utils/url/parseAsStringArray';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 const statusToButtonLabel: Record<string, string> = {
   resolved: t('Resolve'),
@@ -28,27 +25,47 @@ const statusToText: Record<string, string> = {
   ignored: 'spam',
 };
 
-interface Props
-  extends Pick<
-    ReturnType<typeof useListItemCheckboxState>,
-    'deselectAll' | 'selectedIds'
-  > {}
+interface Props extends Pick<ListItemCheckboxState, 'deselectAll' | 'selectedIds'> {}
 
-export default function useBulkEditFeedbacks({deselectAll, selectedIds}: Props) {
+export function useBulkEditFeedbacks({deselectAll, selectedIds}: Props) {
   const organization = useOrganization();
-  const queryView = useLocationQuery({
-    fields: {
-      project: decodeList,
-    },
-  });
+  const [projectIds] = useQueryState('project', parseAsStringArray);
   const {markAsRead, resolve} = useMutateFeedback({
     feedbackIds: selectedIds,
     organization,
-    projectIds: queryView.project,
+    projectIds,
   });
-  const deleteFeedback = useDeleteFeedback(selectedIds, queryView.project);
+  // TODO: should only be true if you're a member of some of the projects of the
+  // selected feedbacks... which is not currently available
+  const enableMarkAsRead = true;
 
-  const onDelete = deleteFeedback;
+  const onDelete = useDeleteFeedback(selectedIds, projectIds);
+  const hasDelete = selectedIds !== 'all';
+  const enableDelete = organization.access.includes('event:admin');
+
+  const selectedIdsLength =
+    selectedIds === 'all' ? Number.MAX_SAFE_INTEGER : selectedIds.length;
+
+  const mutationOptions = useMemo(
+    () => ({
+      onError: () => {
+        toast.error(
+          tn(
+            'An error occurred while updating the feedback item',
+            'An error occurred while updating the feedback items',
+            selectedIdsLength
+          )
+        );
+      },
+      onSuccess: () => {
+        toast.success(
+          tn('Updated feedback item', 'Updated feedback items', selectedIdsLength)
+        );
+        deselectAll();
+      },
+    }),
+    [deselectAll, selectedIdsLength]
+  );
 
   const onToggleResolved = useCallback(
     ({newMailbox, moveToInbox}: {newMailbox: GroupStatus; moveToInbox?: boolean}) => {
@@ -57,31 +74,34 @@ export default function useBulkEditFeedbacks({deselectAll, selectedIds}: Props) 
         onConfirm: () => {
           if (newMailbox === GroupStatus.IGNORED) {
             // target action is marking as spam aka ignored
-            trackAnalytics('feedback.mark-spam-clicked', {
-              organization,
-              type: 'bulk',
-            });
+            trackAnalytics('feedback.mark-spam-clicked', {organization, type: 'bulk'});
           }
-          addLoadingMessage(t('Updating feedbacks...'));
-          resolve(newMailbox, {
-            onError: () => {
-              addErrorMessage(t('An error occurred while updating the feedbacks.'));
-            },
-            onSuccess: () => {
-              addSuccessMessage(t('Updated feedbacks'));
-              deselectAll();
-            },
-          });
+          toast.loading(
+            tn(
+              'Updating feedback item...',
+              'Updating feedback items...',
+              selectedIdsLength
+            )
+          );
+          resolve(newMailbox, mutationOptions);
         },
         message: moveToInbox
-          ? t('Are you sure you want to move these feedbacks to the inbox?')
-          : tct('Are you sure you want to mark these feedbacks as [status]?', {
-              status: statusToText[newMailbox],
-            }),
+          ? tn(
+              'Are you sure you want to move this feedback item to the inbox?',
+              'Are you sure you want to move these feedback items to the inbox?',
+              selectedIdsLength
+            )
+          : selectedIdsLength === 1
+            ? tct('Are you sure you want to mark this feedback item as [status]?', {
+                status: statusToText[newMailbox],
+              })
+            : tct('Are you sure you want to mark these feedback items as [status]?', {
+                status: statusToText[newMailbox],
+              }),
         confirmText: moveToInbox ? t('Move to Inbox') : statusToButtonLabel[newMailbox],
       });
     },
-    [deselectAll, resolve, selectedIds, organization]
+    [selectedIds, selectedIdsLength, resolve, mutationOptions, organization]
   );
 
   const onMarkAsRead = useCallback(
@@ -89,21 +109,23 @@ export default function useBulkEditFeedbacks({deselectAll, selectedIds}: Props) 
       openConfirmModal({
         bypass: Array.isArray(selectedIds) && selectedIds.length === 1,
         onConfirm: () => {
-          addLoadingMessage(t('Updating feedbacks...'));
-          markAsRead(true, {
-            onError: () => {
-              addErrorMessage(t('An error occurred while updating the feedbacks.'));
-            },
-            onSuccess: () => {
-              addSuccessMessage(t('Updated feedbacks'));
-              deselectAll();
-            },
-          });
+          toast.loading(
+            tn(
+              'Updating feedback item...',
+              'Updating feedback items...',
+              selectedIdsLength
+            )
+          );
+          markAsRead(true, mutationOptions);
         },
-        message: t('Are you sure you want to mark these feedbacks as read?'),
+        message: tn(
+          'Are you sure you want to mark this feedback item as read?',
+          'Are you sure you want to mark these feedback items as read?',
+          selectedIdsLength
+        ),
         confirmText: 'Mark read',
       }),
-    [deselectAll, markAsRead, selectedIds]
+    [markAsRead, mutationOptions, selectedIds, selectedIdsLength]
   );
 
   const onMarkUnread = useCallback(
@@ -111,26 +133,47 @@ export default function useBulkEditFeedbacks({deselectAll, selectedIds}: Props) 
       openConfirmModal({
         bypass: Array.isArray(selectedIds) && selectedIds.length === 1,
         onConfirm: () => {
-          addLoadingMessage(t('Updating feedbacks...'));
+          toast.loading(
+            tn(
+              'Updating feedback item...',
+              'Updating feedback items...',
+              selectedIdsLength
+            )
+          );
           markAsRead(false, {
             onError: () => {
-              addErrorMessage(t('An error occurred while updating the feedbacks.'));
+              toast.error(
+                tn(
+                  'An error occurred while updating the feedback item',
+                  'An error occurred while updating the feedback items',
+                  selectedIdsLength
+                )
+              );
             },
             onSuccess: () => {
-              addSuccessMessage(t('Updated feedbacks'));
+              toast.success(
+                tn('Updated feedback item', 'Updated feedback items', selectedIdsLength)
+              );
               deselectAll();
             },
           });
         },
-        message: t('Are you sure you want to mark these feedbacks as unread?'),
+        message: tn(
+          'Are you sure you want to mark this feedback item as unread?',
+          'Are you sure you want to mark these feedback items as unread?',
+          selectedIdsLength
+        ),
         confirmText: 'Mark unread',
       }),
-    [deselectAll, markAsRead, selectedIds]
+    [deselectAll, markAsRead, selectedIds, selectedIdsLength]
   );
 
   return {
+    hasDelete,
+    enableDelete,
     onDelete,
     onToggleResolved,
+    enableMarkAsRead,
     onMarkAsRead,
     onMarkUnread,
   };

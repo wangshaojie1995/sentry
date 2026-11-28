@@ -1,19 +1,19 @@
-import type {User} from '@sentry/core';
+import {useQuery} from '@tanstack/react-query';
 
-import {useApiQuery} from 'sentry/utils/queryClient';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {User} from 'sentry/types/user';
 
-export default function useUserFromId({id}: {id: number}) {
+import {apiOptions} from './api/apiOptions';
+import {useOrganization} from './useOrganization';
+
+export function useUserFromId({id}: {id: number | undefined}) {
   const organization = useOrganization();
 
-  const {isPending, isError, data} = useApiQuery<User>(
-    [`/organizations/${organization.slug}/users/${id}/`],
-    {staleTime: 0, enabled: typeof id === 'number'}
-  );
-
-  if (isError) {
-    return {isPending: false, data: {name: id}};
-  }
-
-  return {isPending, data};
+  return useQuery({
+    ...apiOptions.as<User>()('/organizations/$organizationIdOrSlug/users/$userId/', {
+      path: {organizationIdOrSlug: organization.slug, userId: String(id)},
+      staleTime: Infinity,
+    }),
+    retry: false,
+    enabled: typeof id === 'number',
+  });
 }

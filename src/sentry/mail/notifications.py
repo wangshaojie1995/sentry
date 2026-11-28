@@ -5,10 +5,10 @@ from collections.abc import Iterable, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import orjson
-import sentry_sdk
+from django.conf import settings
 from django.utils.encoding import force_str
+from sentry_sdk import traces
 
-from sentry import options
 from sentry.integrations.types import ExternalProviders
 from sentry.models.options.project_option import ProjectOption
 from sentry.models.project import Project
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from sentry.users.services.user import RpcUser
 
 
-def get_headers(notification: BaseNotification) -> Mapping[str, Any]:
+def get_headers(notification: BaseNotification, context: Mapping[str, Any]) -> Mapping[str, Any]:
     headers = {"X-SMTPAPI": orjson.dumps({"category": notification.metrics_key}).decode()}
     if isinstance(notification, ProjectNotification) and notification.project.slug:
         headers["X-Sentry-Project"] = notification.project.slug
@@ -41,6 +41,8 @@ def get_headers(notification: BaseNotification) -> Mapping[str, Any]:
                 "X-Sentry-Reply-To": group_id_to_email(group.id, group.project.organization_id),
             }
         )
+    if context.get("reply_to"):
+        headers["X-Sentry-Reply-To"] = context["reply_to"]
 
     return headers
 
@@ -48,7 +50,7 @@ def get_headers(notification: BaseNotification) -> Mapping[str, Any]:
 def build_subject_prefix(project: Project) -> str:
     return force_str(
         ProjectOption.objects.get_value(project, "mail:subject_prefix")
-        or options.get("mail.subject-prefix")
+        or settings.EMAIL_SUBJECT_PREFIX
     )
 
 
@@ -114,20 +116,26 @@ def send_notification_as_email(
 ) -> None:
     for recipient in recipients:
         recipient_actor = Actor.from_object(recipient)
-        with sentry_sdk.start_span(op="notification.send_email", name="one_recipient"):
+        with traces.start_span(
+            name="one_recipient", attributes={"sentry.op": "notification.send_email"}
+        ):
             if recipient_actor.is_team:
                 # TODO(mgaeta): MessageBuilder only works with Users so filter out Teams for now.
                 continue
             _log_message(notification, recipient_actor)
 
-            with sentry_sdk.start_span(op="notification.send_email", name="build_message"):
+            with traces.start_span(
+                name="build_message", attributes={"sentry.op": "notification.send_email"}
+            ):
                 msg = MessageBuilder(
                     **get_builder_args(
                         notification, recipient_actor, shared_context, extra_context_by_actor
                     )
                 )
 
-            with sentry_sdk.start_span(op="notification.send_email", name="send_message"):
+            with traces.start_span(
+                name="send_message", attributes={"sentry.op": "notification.send_email"}
+            ):
                 # TODO: find better way of handling this
                 add_users_kwargs = {}
                 if isinstance(notification, ProjectNotification):
@@ -162,7 +170,7 @@ def get_builder_args_from_context(
         "context": context,
         "template": f"{notification.template_path}.txt",
         "html_template": f"{notification.template_path}.html",
-        "headers": get_headers(notification),
+        "headers": get_headers(notification, context),
         "reference": notification.reference,
         "type": notification.metrics_key,
     }

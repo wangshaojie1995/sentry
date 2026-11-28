@@ -1,25 +1,53 @@
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import type {Organization} from 'sentry/types/organization';
-import withOrganizations from 'sentry/utils/withOrganizations';
+import {useStore} from 'zustand';
 
-import AccountNotificationFineTuning from './accountNotificationFineTuning';
+import {NotFound} from 'sentry/components/errors/notFound';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {OrganizationsStore} from 'sentry/stores/organizationsStore';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
 
-interface AccountNotificationFineTuningControllerProps
-  extends RouteComponentProps<{fineTuneType: string}, {}> {
-  organizations: Organization[];
-  organizationsLoading?: boolean;
-}
+import {NotificationSettingsByType} from './notifications/notificationSettingsByType';
+import {getNotificationTypeFromPathname} from './notifications/utils';
+import {AccountNotificationFineTuning} from './accountNotificationFineTuning';
 
-export function AccountNotificationFineTuningController({
-  organizationsLoading,
-  ...props
-}: AccountNotificationFineTuningControllerProps) {
-  if (organizationsLoading) {
+const accountNotifications = [
+  'alerts',
+  'deploy',
+  'workflow',
+  'approval',
+  'quota',
+  'spikeProtection',
+  'reports',
+  'brokenMonitors',
+  'inbox',
+];
+
+export default function AccountNotificationFineTuningController() {
+  const loaded = useStore(OrganizationsStore, state => state.loaded);
+  const organizationLoading = useStore(OrganizationStore, state => state.loading);
+  const organization = useOrganization({allowNull: true});
+  const {fineTuneType: pathnameType} = useParams<{fineTuneType: string}>();
+  const fineTuneType = getNotificationTypeFromPathname(pathnameType);
+
+  if (!loaded) {
     return <LoadingIndicator />;
   }
 
-  return <AccountNotificationFineTuning {...props} />;
-}
+  if (fineTuneType === 'inbox') {
+    // Account settings aren't wrapped in OrganizationContainer, so the org in
+    // context can still be bootstrapping after OrganizationsStore has loaded.
+    if (organizationLoading) {
+      return <LoadingIndicator />;
+    }
+    if (!organization?.features.includes('universal-inbox')) {
+      return <NotFound />;
+    }
+  }
 
-export default withOrganizations(AccountNotificationFineTuningController);
+  if (accountNotifications.includes(fineTuneType)) {
+    return <NotificationSettingsByType notificationType={fineTuneType} />;
+  }
+
+  return <AccountNotificationFineTuning />;
+}

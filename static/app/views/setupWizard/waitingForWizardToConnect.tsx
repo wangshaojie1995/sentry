@@ -1,65 +1,82 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useEffect} from 'react';
 import styled from '@emotion/styled';
+import {IconCheckmark} from '@sentry/icons/checkmark';
+import {useQuery} from '@tanstack/react-query';
 
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {IconCheckmark} from 'sentry/icons';
+import {Flex} from '@sentry/scraps/layout';
+
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Organization} from 'sentry/types/organization';
-import useApi from 'sentry/utils/useApi';
-import {useSetupWizardCompletedAnalytics} from 'sentry/views/setupWizard/utils/setupWizardAnalytics';
+import type {OrganizationSummary} from 'sentry/types/organization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
+
+import {useSetupWizardCompletedAnalytics} from './utils/setupWizardAnalytics';
+import type {WizardSession} from './types';
+import {WizardError} from './wizardError';
 
 export function WaitingForWizardToConnect({
   hash,
   organizations,
 }: {
   hash: string;
-  organizations: Organization[];
+  organizations: OrganizationSummary[];
 }) {
-  const api = useApi();
-  const closeTimeoutRef = useRef<number | undefined>(undefined);
-  const [finished, setFinished] = useState(false);
-
+  const session = useQuery({
+    ...apiOptions.as<WizardSession>()('/wizard/$wizardHash/session/', {
+      path: {wizardHash: hash},
+      staleTime: 0,
+    }),
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchInterval: query =>
+      query.state.data?.json.status === 'selected' ? 1000 : false,
+  });
+  const finished = session.data?.status === 'completed';
   const trackWizardCompleted = useSetupWizardCompletedAnalytics(organizations);
 
   useEffect(() => {
-    return () => {
-      if (closeTimeoutRef.current) {
-        window.clearTimeout(closeTimeoutRef.current);
-      }
-    };
-  }, []);
-
-  const checkFinished = useCallback(async () => {
-    if (finished) {
+    if (!finished) {
       return;
     }
-    try {
-      await api.requestPromise(`/wizard/${hash}/`);
-    } catch {
-      setFinished(true);
-      window.clearTimeout(closeTimeoutRef.current);
-      closeTimeoutRef.current = window.setTimeout(() => window.close(), 10000);
-      trackWizardCompleted();
-    }
-  }, [api, hash, trackWizardCompleted, finished]);
+
+    trackWizardCompleted();
+    const closeTimeout = window.setTimeout(() => window.close(), 10000);
+    return () => window.clearTimeout(closeTimeout);
+  }, [finished, trackWizardCompleted]);
 
   useEffect(() => {
-    const pollingInterval = window.setInterval(checkFinished, 1000);
-    return () => window.clearInterval(pollingInterval);
-  }, [checkFinished]);
+    if (session.data?.status === 'unauthenticated') {
+      testableWindowLocation.assign(session.data.redirectUrl);
+    }
+  }, [session.data]);
 
-  return !finished ? (
-    <LoadingIndicator style={{margin: '2em auto'}}>
-      <h5>{t('Waiting for wizard to connect')}</h5>
-    </LoadingIndicator>
-  ) : (
-    <SuccessWrapper>
-      <SuccessCheckmark color="green300" size="xl" isCircled />
+  if (session.isError) {
+    return (
+      <WizardError
+        message={t('Failed to load wizard session')}
+        onRetry={session.refetch}
+      />
+    );
+  }
+
+  if (session.data?.status === 'expired') {
+    return (
+      <WizardError message={t('This setup session has expired. Run the wizard again.')} />
+    );
+  }
+
+  return finished ? (
+    <Flex align="center" gap="2xl">
+      <SuccessCheckmark variant="success" size="xl" />
       <SuccessHeading>
         {t('Return to your terminal to complete your setup.')}
       </SuccessHeading>
-    </SuccessWrapper>
+    </Flex>
+  ) : (
+    <LoadingIndicator style={{margin: '2em auto'}}>
+      <h5>{t('Waiting for wizard to connect')}</h5>
+    </LoadingIndicator>
   );
 }
 
@@ -69,10 +86,4 @@ const SuccessCheckmark = styled(IconCheckmark)`
 
 const SuccessHeading = styled('h5')`
   margin: 0;
-`;
-
-const SuccessWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  gap: ${space(3)};
 `;

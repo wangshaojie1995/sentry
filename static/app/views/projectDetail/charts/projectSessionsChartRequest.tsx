@@ -5,10 +5,11 @@ import type {LineSeriesOption} from 'echarts';
 import isEqual from 'lodash/isEqual';
 import omit from 'lodash/omit';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
+import {toast} from '@sentry/scraps/toast';
+
 import type {Client} from 'sentry/api';
 import {shouldFetchPreviousPeriod} from 'sentry/components/charts/utils';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
 import {t} from 'sentry/locale';
 import type {PageFilters} from 'sentry/types/core';
 import type {Series} from 'sentry/types/echarts';
@@ -22,9 +23,8 @@ import {
   getSessionsInterval,
   initSessionsChart,
 } from 'sentry/utils/sessions';
-import {getCrashFreePercent} from 'sentry/views/releases/utils';
-
-import {DisplayModes} from '../projectCharts';
+import {getCrashFreePercent} from 'sentry/views/explore/releases/utils';
+import {DisplayModes} from 'sentry/views/projectDetail/displayModes';
 
 const omitIgnoredProps = (props: ProjectSessionsChartRequestProps) =>
   omit(props, ['api', 'organization', 'children', 'selection.datetime.utc']);
@@ -91,7 +91,7 @@ class ProjectSessionsChartRequest extends Component<
     this.unmounting = true;
   }
 
-  private unmounting: boolean = false;
+  private unmounting = false;
 
   fetchData = async () => {
     const {
@@ -109,18 +109,11 @@ class ProjectSessionsChartRequest extends Component<
         period: datetime.period,
       });
 
-    this.setState(state => ({
-      reloading: state.timeseriesData !== null,
-      errored: false,
-    }));
+    this.setState(state => ({reloading: state.timeseriesData !== null, errored: false}));
 
     try {
       const queryParams = this.queryParams({shouldFetchWithPrevious});
-      const requests = [
-        api.requestPromise(this.path, {
-          query: queryParams,
-        }),
-      ];
+      const requests = [api.requestPromise(this.path, {query: queryParams})];
       // for crash free sessions and users, we need to make a separate request to get the total count in period
       if (this.isCrashFreeRate) {
         requests.push(
@@ -165,7 +158,7 @@ class ProjectSessionsChartRequest extends Component<
       });
       onTotalValuesChange(totalCount!);
     } catch {
-      addErrorMessage(t('Error loading chart data'));
+      toast.error(t('Error loading chart data'));
       this.setState({
         errored: true,
         reloading: false,
@@ -201,25 +194,20 @@ class ProjectSessionsChartRequest extends Component<
   }
 
   queryParams({shouldFetchWithPrevious = false}): Record<string, any> {
-    const {selection, query, organization} = this.props;
+    const {selection, query} = this.props;
     const {datetime, projects, environments: environment} = selection;
 
     const baseParams = {
       field: this.field,
       groupBy: this.isCrashFreeRate ? undefined : 'session.status',
-      interval: getSessionsInterval(datetime, {
-        highFidelity: organization.features.includes('minute-resolution-sessions'),
-      }),
+      interval: getSessionsInterval(datetime),
       project: projects[0],
       environment,
       query,
     };
 
     if (!shouldFetchWithPrevious) {
-      return {
-        ...baseParams,
-        ...normalizeDateTimeParams(datetime),
-      };
+      return {...baseParams, ...normalizeDateTimeParams(datetime)};
     }
 
     const {period} = selection.datetime;
@@ -228,10 +216,7 @@ class ProjectSessionsChartRequest extends Component<
       {shouldDoublePeriod: true}
     ).statsPeriod;
 
-    return {
-      ...baseParams,
-      statsPeriod: doubledPeriod,
-    };
+    return {...baseParams, statsPeriod: doubledPeriod};
   }
 
   transformData(
@@ -249,7 +234,7 @@ class ProjectSessionsChartRequest extends Component<
     const timeseriesData = [
       {
         seriesName: t('This Period'),
-        color: theme.green300,
+        color: theme.colors.green400,
         data: responseData.intervals
           .slice(fetchedWithPrevious ? dataMiddleIndex : 0)
           .map((interval, i) => {
@@ -258,10 +243,7 @@ class ProjectSessionsChartRequest extends Component<
                 fetchedWithPrevious ? dataMiddleIndex : 0
               )[i]! * 100;
 
-            return {
-              name: interval,
-              value: getCrashFreePercent(crashedSessionsPercent),
-            };
+            return {name: interval, value: getCrashFreePercent(crashedSessionsPercent)};
           }),
       },
     ] as Series[]; // TODO(project-detail): Change SeriesDataUnit value to support null
@@ -288,11 +270,7 @@ class ProjectSessionsChartRequest extends Component<
           : SessionFieldWithOperation.SESSIONS
       ];
 
-    return {
-      timeseriesData,
-      totalCount,
-      previousTimeseriesData,
-    };
+    return {timeseriesData, totalCount, previousTimeseriesData};
   }
 
   transformSessionCountData(responseData: SessionApiResponse) {

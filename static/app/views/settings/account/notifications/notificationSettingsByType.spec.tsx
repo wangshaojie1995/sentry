@@ -1,15 +1,17 @@
 import {NotificationDefaultsFixture} from 'sentry-fixture/notificationDefaults';
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {UserFixture} from 'sentry-fixture/user';
 
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
-import selectEvent from 'sentry-test/selectEvent';
+import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+import {selectEvent} from 'sentry-test/selectEvent';
 
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationsStore} from 'sentry/stores/organizationsStore';
 import type {OrganizationIntegration} from 'sentry/types/integrations';
 import type {Organization} from 'sentry/types/organization';
 
 import type {NotificationOptionsObject, NotificationProvidersObject} from './constants';
-import NotificationSettingsByType from './notificationSettingsByType';
+import {NotificationSettingsByType} from './notificationSettingsByType';
 import type {Identity} from './types';
 
 function renderMockRequests({
@@ -45,18 +47,13 @@ function renderMockRequests({
     url: '/users/me/organization-integrations/',
     method: 'GET',
     body: organizationIntegrations,
+    match: [MockApiClient.matchQuery({provider: ['slack', 'slack_staging']})],
   });
 
   MockApiClient.addMockResponse({
-    url: `/organizations/org-slug/projects/`,
+    url: '/organizations/org-slug/projects/',
     method: 'GET',
-    body: [
-      {
-        id: '4',
-        slug: 'foo',
-        name: 'foo',
-      },
-    ],
+    body: [{id: '4', slug: 'foo', name: 'foo'}],
   });
 }
 
@@ -84,20 +81,14 @@ function renderComponent({
   });
   organizations = organizations.length ? organizations : [org];
 
-  return render(
-    <NotificationSettingsByType
-      notificationType={notificationType}
-      organizations={organizations}
-    />
-  );
+  OrganizationsStore.load(organizations);
+
+  return render(<NotificationSettingsByType notificationType={notificationType} />);
 }
 
-describe('NotificationSettingsByType', function () {
-  afterEach(() => {
-    MockApiClient.clearMockResponses();
-    jest.clearAllMocks();
-  });
+describe('NotificationSettingsByType', () => {
   beforeEach(() => {
+    OrganizationsStore.init();
     MockApiClient.addMockResponse({
       url: '/notification-defaults/',
       method: 'GET',
@@ -105,7 +96,11 @@ describe('NotificationSettingsByType', function () {
     });
   });
 
-  it('should render when default is disabled', function () {
+  afterEach(() => {
+    MockApiClient.clearMockResponses();
+    jest.clearAllMocks();
+  });
+  it('should render when default is disabled', async () => {
     renderComponent({
       notificationOptions: [
         {
@@ -119,11 +114,11 @@ describe('NotificationSettingsByType', function () {
     });
 
     // There is only one field and it is the default and it is set to "off".
-    expect(screen.getByRole('textbox', {name: 'Issue Alerts'})).toBeInTheDocument();
+    await screen.findByRole('textbox', {name: 'Issue Alerts'});
     expect(screen.getByText('Off')).toBeInTheDocument();
   });
 
-  it('should default to the subdomain org', async function () {
+  it('should default to the subdomain org', async () => {
     const organization = OrganizationFixture();
     const otherOrganization = OrganizationFixture({
       id: '2',
@@ -147,7 +142,18 @@ describe('NotificationSettingsByType', function () {
     expect(projectsMock).toHaveBeenCalledTimes(1);
   });
 
-  it('renders all the quota subcategories', async function () {
+  it('clarifies the Spike Protection notification default scope', async () => {
+    renderComponent({notificationType: 'spikeProtection'});
+
+    expect(
+      await screen.findByRole('textbox', {name: 'Spike Protection Notifications'})
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('This is the default for all projects under all organizations.')
+    ).toBeInTheDocument();
+  });
+
+  it('renders all the quota subcategories', async () => {
     renderComponent({notificationType: 'quota'});
 
     // check for all the quota subcategories
@@ -156,24 +162,22 @@ describe('NotificationSettingsByType', function () {
         'Receive notifications when your organization exceeds the following limits.'
       )
     ).toBeInTheDocument();
-    expect(
-      await screen.findByText('Receive notifications about your error quotas.')
-    ).toBeInTheDocument();
     expect(screen.getByText('Errors')).toBeInTheDocument();
     expect(screen.getByText('Transactions')).toBeInTheDocument();
+    expect(screen.getByText('Spans')).toBeInTheDocument();
     expect(screen.getByText('Session Replays')).toBeInTheDocument();
     expect(screen.getByText('Attachments')).toBeInTheDocument();
+    expect(screen.getByText('Seer Budget')).toBeInTheDocument();
     expect(screen.getByText('Spend Allocations')).toBeInTheDocument();
-    expect(screen.queryByText('Spans')).not.toBeInTheDocument();
   });
-  it('adds a project override and removes it', async function () {
+  it('adds a project override and removes it', async () => {
     renderComponent({});
 
-    await selectEvent.select(screen.getByText('Project\u2026'), 'foo');
+    await selectEvent.select(await screen.findByText('Project\u2026'), 'foo');
     await selectEvent.select(screen.getByText('Value\u2026'), 'On');
 
     const addSettingMock = MockApiClient.addMockResponse({
-      url: `/users/me/notification-options/`,
+      url: '/users/me/notification-options/',
       method: 'PUT',
       body: {
         id: '7',
@@ -190,14 +194,14 @@ describe('NotificationSettingsByType', function () {
 
     // check it hits delete
     const deleteSettingMock = MockApiClient.addMockResponse({
-      url: `/users/me/notification-options/7/`,
+      url: '/users/me/notification-options/7/',
       method: 'DELETE',
       body: {},
     });
     await userEvent.click(screen.getByRole('button', {name: 'Delete'}));
     expect(deleteSettingMock).toHaveBeenCalledTimes(1);
   });
-  it('edits a project override', async function () {
+  it('edits a project override', async () => {
     renderComponent({
       notificationOptions: [
         {
@@ -210,7 +214,7 @@ describe('NotificationSettingsByType', function () {
       ],
     });
     const editSettingMock = MockApiClient.addMockResponse({
-      url: `/users/me/notification-options/`,
+      url: '/users/me/notification-options/',
       method: 'PUT',
       body: {
         id: '7',
@@ -223,7 +227,7 @@ describe('NotificationSettingsByType', function () {
 
     expect(await screen.findByText('foo')).toBeInTheDocument();
     await selectEvent.select(screen.getAllByText('On')[1]!, 'Off');
-
+    await userEvent.tab();
     expect(editSettingMock).toHaveBeenCalledTimes(1);
     expect(editSettingMock).toHaveBeenCalledWith(
       expect.anything(),
@@ -238,7 +242,7 @@ describe('NotificationSettingsByType', function () {
       })
     );
   });
-  it('renders and sets the provider options', async function () {
+  it('renders and sets the provider options', async () => {
     renderComponent({
       notificationProviders: [
         {
@@ -252,206 +256,116 @@ describe('NotificationSettingsByType', function () {
       ],
     });
     const changeProvidersMock = MockApiClient.addMockResponse({
-      url: `/users/me/notification-providers/`,
+      url: '/users/me/notification-providers/',
       method: 'PUT',
       body: [],
     });
-    const multiSelect = screen.getByRole('textbox', {name: 'Delivery Method'});
+    const multiSelect = await screen.findByRole('textbox', {name: 'Delivery Method'});
     await selectEvent.select(multiSelect, ['Email']);
+    await userEvent.tab();
     expect(changeProvidersMock).toHaveBeenCalledTimes(1);
   });
 
-  it('renders spend notifications page instead of quota notifications with flag', async function () {
-    const organizationWithFlag = OrganizationFixture();
-    organizationWithFlag.features.push('spend-visibility-notifications');
-    const organizationNoFlag = OrganizationFixture();
+  it('renders inbox categories as toggles without org or project overrides', async () => {
     renderComponent({
-      notificationType: 'quota',
-      organizations: [organizationWithFlag, organizationNoFlag],
+      notificationType: 'inbox',
+      notificationOptions: [
+        {
+          id: '1',
+          scopeIdentifier: '1',
+          scopeType: 'user',
+          type: 'inboxMentions',
+          value: 'never',
+        },
+      ],
     });
 
-    expect(await screen.getAllByText('Spend Notifications').length).toBe(2);
-    expect(screen.queryByText('Quota Notifications')).not.toBeInTheDocument();
-    expect(
-      screen.getByText('Control the notifications you receive for organization spend.')
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('checkbox', {name: 'Assignments'})).toBeChecked();
+    expect(screen.getByRole('checkbox', {name: 'Mentions'})).not.toBeChecked();
+    expect(screen.getByRole('checkbox', {name: 'Pull Requests Ready'})).toBeChecked();
+    expect(screen.getByRole('checkbox', {name: 'Completion Status'})).toBeChecked();
+    expect(screen.getByRole('button', {name: 'Send notifications to'})).toHaveTextContent(
+      'Email'
+    );
+    expect(screen.queryByText('Value\u2026')).not.toBeInTheDocument();
   });
 
-  it('toggle user spend notifications', async function () {
-    const organizationWithFlag = OrganizationFixture();
-    organizationWithFlag.features.push('spend-visibility-notifications');
-    const organizationNoFlag = OrganizationFixture();
+  it('saves the inbox delivery method from the dropdown', async () => {
     renderComponent({
-      notificationType: 'quota',
-      organizations: [organizationWithFlag, organizationNoFlag],
+      notificationType: 'inbox',
+      notificationProviders: [
+        {
+          id: '1',
+          type: 'inbox',
+          scopeType: 'user',
+          scopeIdentifier: '1',
+          provider: 'email',
+          value: 'never',
+        },
+      ],
+    });
+    const changeProvidersMock = MockApiClient.addMockResponse({
+      url: '/users/me/notification-providers/',
+      method: 'PUT',
+      body: [],
     });
 
-    expect(await screen.getAllByText('Spend Notifications').length).toBe(2);
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Send notifications to'})
+    );
+    await userEvent.click(screen.getByRole('option', {name: 'Email'}));
+    await userEvent.keyboard('{Escape}');
 
-    const editSettingMock = MockApiClient.addMockResponse({
-      url: `/users/me/notification-options/`,
+    await waitFor(() =>
+      expect(changeProvidersMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            type: 'inbox',
+            scopeType: 'user',
+            providers: ['email'],
+          }),
+        })
+      )
+    );
+  });
+
+  it('saves an inbox category toggle as a user setting', async () => {
+    ConfigStore.set('user', UserFixture({id: '1'}));
+    renderComponent({notificationType: 'inbox'});
+    const saveSettingMock = MockApiClient.addMockResponse({
+      url: '/users/me/notification-options/',
       method: 'PUT',
       body: {
         id: '7',
         scopeIdentifier: '1',
         scopeType: 'user',
-        type: 'quota',
+        type: 'inboxAssignments',
         value: 'never',
       },
     });
 
-    // toggle spend notifications off
-    await selectEvent.select(screen.getAllByText('On')[0]!, 'Off');
+    await userEvent.click(await screen.findByRole('checkbox', {name: 'Assignments'}));
 
-    expect(editSettingMock).toHaveBeenCalledTimes(1);
-    expect(editSettingMock).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        data: {
-          scopeIdentifier: '1',
-          scopeType: 'user',
-          type: 'quota',
-          value: 'never',
-        },
-      })
+    await waitFor(() =>
+      expect(saveSettingMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          data: {
+            type: 'inboxAssignments',
+            scopeType: 'user',
+            scopeIdentifier: '1',
+            value: 'never',
+          },
+        })
+      )
     );
   });
 
-  it('spend notifications on org with am3 with spend visibility notifications', async function () {
-    const organization = OrganizationFixture();
-    organization.features.push('spend-visibility-notifications');
-    organization.features.push('am3-tier');
-    renderComponent({
-      notificationType: 'quota',
-      organizations: [organization],
-    });
+  it('hides quota notifications on self-hosted', () => {
+    ConfigStore.set('isSelfHosted', true);
+    const {container} = renderComponent({notificationType: 'quota'});
 
-    expect(await screen.getAllByText('Spend Notifications').length).toBe(2);
-
-    expect(screen.getByText('Errors')).toBeInTheDocument();
-    expect(screen.getByText('Spans')).toBeInTheDocument();
-    expect(screen.getByText('Session Replays')).toBeInTheDocument();
-    expect(screen.getByText('Attachments')).toBeInTheDocument();
-    expect(screen.getByText('Spend Allocations')).toBeInTheDocument();
-    expect(screen.queryByText('Continuous Profiling')).not.toBeInTheDocument(); // TODO(Continuous Profiling GA): should be in document
-    expect(screen.queryByText('Transactions')).not.toBeInTheDocument();
-
-    const editSettingMock = MockApiClient.addMockResponse({
-      url: `/users/me/notification-options/`,
-      method: 'PUT',
-      body: {
-        id: '7',
-        scopeIdentifier: '1',
-        scopeType: 'user',
-        type: 'quotaSpans',
-        value: 'never',
-      },
-    });
-
-    // toggle spans quota notifications off
-    await selectEvent.select(screen.getAllByText('On')[4]!, 'Off');
-
-    expect(editSettingMock).toHaveBeenCalledTimes(1);
-    expect(editSettingMock).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        data: {
-          scopeIdentifier: '1',
-          scopeType: 'user',
-          type: 'quotaSpans',
-          value: 'never',
-        },
-      })
-    );
-  });
-
-  it('spend notifications on org with am3 and org without am3', async function () {
-    const organization = OrganizationFixture();
-    organization.features.push('spend-visibility-notifications');
-    organization.features.push('am3-tier');
-    const otherOrganization = OrganizationFixture();
-    renderComponent({
-      notificationType: 'quota',
-      organizations: [organization, otherOrganization],
-    });
-
-    expect(await screen.getAllByText('Spend Notifications').length).toBe(2);
-
-    expect(screen.getByText('Errors')).toBeInTheDocument();
-    expect(screen.getByText('Spans')).toBeInTheDocument();
-    expect(screen.getByText('Session Replays')).toBeInTheDocument();
-    expect(screen.getByText('Attachments')).toBeInTheDocument();
-    expect(screen.getByText('Spend Allocations')).toBeInTheDocument();
-    expect(screen.getByText('Transactions')).toBeInTheDocument();
-    expect(screen.queryByText('Continuous Profiling')).not.toBeInTheDocument(); // TODO(Continuous Profiling GA): should be in document
-  });
-
-  it('spend notifications on org with am1 org only', async function () {
-    const organization = OrganizationFixture();
-    organization.features.push('spend-visibility-notifications');
-    organization.features.push('am1-tier');
-    const otherOrganization = OrganizationFixture();
-    renderComponent({
-      notificationType: 'quota',
-      organizations: [organization, otherOrganization],
-    });
-
-    expect(await screen.getAllByText('Spend Notifications').length).toBe(2);
-
-    expect(screen.getByText('Errors')).toBeInTheDocument();
-    expect(screen.getByText('Session Replays')).toBeInTheDocument();
-    expect(screen.getByText('Attachments')).toBeInTheDocument();
-    expect(screen.getByText('Spend Allocations')).toBeInTheDocument();
-    expect(screen.getByText('Transactions')).toBeInTheDocument();
-    expect(screen.queryByText('Continuous Profiling')).not.toBeInTheDocument();
-    expect(screen.queryByText('Spans')).not.toBeInTheDocument();
-  });
-
-  it('spend notifications on org with am3 without spend visibility notifications', async function () {
-    const organization = OrganizationFixture();
-    organization.features.push('am3-tier');
-    renderComponent({
-      notificationType: 'quota',
-      organizations: [organization],
-    });
-
-    expect(await screen.getAllByText('Quota Notifications').length).toBe(1);
-    expect(screen.queryByText('Spend Notifications')).not.toBeInTheDocument();
-
-    expect(screen.getByText('Errors')).toBeInTheDocument();
-    expect(screen.getByText('Spans')).toBeInTheDocument();
-    expect(screen.getByText('Session Replays')).toBeInTheDocument();
-    expect(screen.getByText('Attachments')).toBeInTheDocument();
-    expect(screen.getByText('Spend Allocations')).toBeInTheDocument();
-    expect(screen.queryByText('Continuous Profiling')).not.toBeInTheDocument(); // TODO(Continuous Profiling GA): should be in document
-    expect(screen.queryByText('Transactions')).not.toBeInTheDocument();
-
-    const editSettingMock = MockApiClient.addMockResponse({
-      url: `/users/me/notification-options/`,
-      method: 'PUT',
-      body: {
-        id: '7',
-        scopeIdentifier: '1',
-        scopeType: 'user',
-        type: 'quotaSpans',
-        value: 'never',
-      },
-    });
-
-    // toggle spans quota notifications off
-    await selectEvent.select(screen.getAllByText('On')[3]!, 'Off');
-
-    expect(editSettingMock).toHaveBeenCalledTimes(1);
-    expect(editSettingMock).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        data: {
-          scopeIdentifier: '1',
-          scopeType: 'user',
-          type: 'quotaSpans',
-          value: 'never',
-        },
-      })
-    );
+    expect(container).toBeEmptyDOMElement();
   });
 });

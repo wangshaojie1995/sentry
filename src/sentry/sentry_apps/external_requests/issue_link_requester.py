@@ -1,5 +1,6 @@
 import logging
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -9,8 +10,22 @@ from requests import RequestException
 
 from sentry.http import safe_urlread
 from sentry.models.group import Group
-from sentry.sentry_apps.external_requests.utils import send_and_save_sentry_app_request, validate
+from sentry.sentry_apps.event_types import SentryAppEventType
+from sentry.sentry_apps.external_requests.utils import (
+    integrator_error_message,
+    send_and_save_sentry_app_request,
+    validate,
+    validate_outbound_url,
+)
+from sentry.sentry_apps.metrics import (
+    SentryAppExternalRequestFailureReason,
+    SentryAppExternalRequestHaltReason,
+    SentryAppInteractionEvent,
+    SentryAppInteractionType,
+)
+from sentry.sentry_apps.models.sentry_app import SentryApp
 from sentry.sentry_apps.services.app import RpcSentryAppInstallation
+from sentry.sentry_apps.services.app.model import RpcSentryApp
 from sentry.sentry_apps.utils.errors import SentryAppIntegratorError
 from sentry.users.models.user import User
 from sentry.users.services.user import RpcUser
@@ -18,6 +33,15 @@ from sentry.utils import json
 
 logger = logging.getLogger("sentry.sentry_apps.external_requests")
 ACTION_TO_PAST_TENSE = {"create": "created", "link": "linked"}
+FAILURE_REASON_BASE = f"{SentryAppEventType.EXTERNAL_ISSUE_LINKED}.{{}}"
+BAD_RESPONSE_HALT_REASON = FAILURE_REASON_BASE.format(
+    SentryAppExternalRequestHaltReason.BAD_RESPONSE
+)
+
+
+class IssueRequestActionType(StrEnum):
+    CREATE = "create"
+    LINK = "link"
 
 
 @dataclass
@@ -56,68 +80,99 @@ class IssueLinkRequester:
     group: Group
     fields: dict[str, Any]
     user: RpcUser | User
-    action: str
+    action: IssueRequestActionType
 
     def run(self) -> dict[str, Any]:
         response: dict[str, str] = {}
-
-        try:
-            request = send_and_save_sentry_app_request(
-                self._build_url(),
-                self.sentry_app,
-                self.install.organization_id,
-                f"external_issue.{ACTION_TO_PAST_TENSE[self.action]}",
-                headers=self._build_headers(),
-                method="POST",
-                data=self.body,
-            )
-            body = safe_urlread(request)
-            response = json.loads(body)
-        except (json.JSONDecodeError, TypeError):
-            raise SentryAppIntegratorError(
-                message=f"Unable to parse response from {self.sentry_app.slug}",
-                webhook_context={
-                    "error_type": "issue-link-requester.invalid-json",
-                    "uri": self.uri,
-                    "response": body,
-                    "installation_uuid": self.install.uuid,
-                },
-                status_code=500,
-            )
-        except RequestException as e:
-            error_type = "issue-link-requester.error"
-            extras = {
-                "sentry_app": self.sentry_app.slug,
-                "installation_uuid": self.install.uuid,
-                "project": self.group.project.slug,
-                "group": self.group.id,
+        event = SentryAppEventType(f"external_issue.{ACTION_TO_PAST_TENSE[self.action]}")
+        with SentryAppInteractionEvent(
+            operation_type=SentryAppInteractionType.EXTERNAL_REQUEST,
+            event_type=event,
+        ).capture() as lifecycle:
+            extras: dict[str, Any] = {
                 "uri": self.uri,
-                "error_message": str(e),
+                "installation_uuid": self.install.uuid,
+                "sentry_app_slug": self.sentry_app.slug,
+                "project_slug": self.group.project.slug,
+                "group_id": self.group.id,
             }
-            logger.info(error_type, extra=extras)
-            raise SentryAppIntegratorError(
-                message=f"Issue occured while trying to contact {self.sentry_app.slug} to link issue",
-                webhook_context={"error_type": error_type, **extras},
-                status_code=500,
-            )
+            try:
+                request = send_and_save_sentry_app_request(
+                    self._build_url(),
+                    self.sentry_app,
+                    self.install.organization_id,
+                    event,
+                    headers=self._build_headers(),
+                    method="POST",
+                    data=self.body,
+                )
+                response_body = safe_urlread(request)
 
-        if not self._validate_response(response):
-            raise SentryAppIntegratorError(
-                message=f"Invalid response format from sentry app {self.sentry_app} when linking issue",
-                webhook_context={
-                    "error_type": "issue-link-requester.invalid-response",
-                    "response": response,
-                    "installation_uuid": self.install.uuid,
-                    "uri": self.uri,
-                },
-                status_code=500,
-            )
+                response = json.loads(response_body)
+            except (json.JSONDecodeError, TypeError) as e:
+                extras["response_body"] = response_body
+                lifecycle.record_halt(
+                    halt_reason=e,
+                    extra={"halt_reason": BAD_RESPONSE_HALT_REASON, **extras},
+                )
 
-        return response
+                raise SentryAppIntegratorError(
+                    message=f"Unable to parse response from {self.sentry_app.slug}",
+                    webhook_context={"error_type": BAD_RESPONSE_HALT_REASON, **extras},
+                    status_code=500,
+                )
+            except RequestException as e:
+                extras["error_message"] = str(e)
+                lifecycle.record_halt(
+                    halt_reason=e,
+                    extra={"halt_reason": BAD_RESPONSE_HALT_REASON, **extras},
+                )
+
+                raise SentryAppIntegratorError(
+                    message=integrator_error_message(
+                        e.response,
+                        f"Issue occurred while trying to contact {self.sentry_app.slug} to link issue",
+                    ),
+                    webhook_context={"error_type": BAD_RESPONSE_HALT_REASON, **extras},
+                    status_code=e.response.status_code if e.response is not None else 502,
+                )
+            except SentryAppIntegratorError as e:
+                lifecycle.record_halt(halt_reason=e, extra={**extras})
+                raise
+
+            if not self._validate_response(response):
+                extras["response"] = response
+                lifecycle.record_halt(
+                    halt_reason=BAD_RESPONSE_HALT_REASON,
+                    extra={"halt_reason": BAD_RESPONSE_HALT_REASON, **extras},
+                )
+
+                raise SentryAppIntegratorError(
+                    message=f"Invalid response format from sentry app {self.sentry_app} when linking issue",
+                    webhook_context={"error_type": BAD_RESPONSE_HALT_REASON, **extras},
+                    status_code=500,
+                )
+
+            return response
 
     def _build_url(self) -> str:
+        if not self.sentry_app.webhook_url:
+            raise SentryAppIntegratorError(
+                message="Sentry app webhook_url is not configured",
+                webhook_context={
+                    "error_type": FAILURE_REASON_BASE.format(
+                        SentryAppExternalRequestFailureReason.MISSING_URL
+                    ),
+                    "sentry_app_slug": self.sentry_app.slug,
+                    "uri": self.uri,
+                },
+                status_code=500,
+            )
+
         urlparts = urlparse(self.sentry_app.webhook_url)
-        return f"{urlparts.scheme}://{urlparts.netloc}{self.uri}"
+        url = f"{urlparts.scheme}://{urlparts.netloc}{self.uri}"
+        validate_outbound_url(url, urlparts.netloc, self.uri)
+        return url
 
     def _validate_response(self, resp: dict[str, str]) -> bool:
         return validate(instance=resp, schema_type="issue_link")
@@ -132,7 +187,7 @@ class IssueLinkRequester:
         }
 
     @cached_property
-    def body(self):
+    def body(self) -> str:
         body: dict[str, Any] = {
             "fields": {},
             "issueId": self.group.id,
@@ -146,5 +201,5 @@ class IssueLinkRequester:
         return json.dumps(body)
 
     @cached_property
-    def sentry_app(self):
+    def sentry_app(self) -> SentryApp | RpcSentryApp:
         return self.install.sentry_app

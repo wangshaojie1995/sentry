@@ -1,12 +1,12 @@
 import type {EventAttachment} from 'sentry/types/group';
 
-export function EventAttachmentFixture(params = {}): EventAttachment {
+export function EventAttachmentFixture(
+  params: Partial<EventAttachment> = {}
+): EventAttachment {
   return {
     id: '1',
     name: 'screenshot.png',
-    headers: {
-      'Content-Type': 'image/png',
-    },
+    headers: {'Content-Type': 'image/png'},
     mimetype: 'image/png',
     size: 84235,
     sha1: '986043ce8056f3cde048720d30a3959a6692fbef',

@@ -1,15 +1,26 @@
 import {Fragment} from 'react';
+import type {QueryClient} from '@tanstack/react-query';
 
-import {Alert} from 'sentry/components/alert';
-import ExternalLink from 'sentry/components/links/externalLink';
+import {Alert} from '@sentry/scraps/alert';
+import type {ResponsiveKey} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {toast} from '@sentry/scraps/toast';
+
+import {bulkUpdate} from 'sentry/actionCreators/group';
+import type {Client} from 'sentry/api';
+import {getWorkflowEngineResponseErrorMessage} from 'sentry/components/workflowEngine/getWorkflowEngineResponseErrorMessage';
 import {t, tct, tn} from 'sentry/locale';
+import {GroupStore} from 'sentry/stores/groupStore';
+import type {PageFilters} from 'sentry/types/core';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
+import {RequestError} from 'sentry/utils/requestError/requestError';
 import {capitalize} from 'sentry/utils/string/capitalize';
-import commonTheme from 'sentry/utils/theme';
+import type {IssueUpdateData} from 'sentry/views/issueList/types';
+import type {IssueSortOptions} from 'sentry/views/issueList/utils';
 
-import ExtraDescription from './extraDescription';
-
-export const BULK_LIMIT = 1000;
-export const BULK_LIMIT_STR = BULK_LIMIT.toLocaleString();
+import {BULK_LIMIT, BULK_LIMIT_STR} from './constants';
+import {ExtraDescription} from './extraDescription';
 
 export enum ConfirmAction {
   RESOLVE = 'resolve',
@@ -26,19 +37,13 @@ function getBulkConfirmMessage(action: string, queryCount: number) {
   if (queryCount > BULK_LIMIT) {
     return tct(
       'Are you sure you want to [action] the first [bulkNumber] issues that match the search?',
-      {
-        action,
-        bulkNumber: BULK_LIMIT_STR,
-      }
+      {action, bulkNumber: BULK_LIMIT_STR}
     );
   }
 
   return tct(
     'Are you sure you want to [action] all [bulkNumber] issues that match the search?',
-    {
-      action,
-      bulkNumber: queryCount,
-    }
+    {action, bulkNumber: queryCount}
   );
 }
 
@@ -54,9 +59,9 @@ function PerformanceIssueAlert({
   }
 
   return (
-    <Alert type="info" showIcon>
-      {children}
-    </Alert>
+    <Alert.Container>
+      <Alert variant="info">{children}</Alert>
+    </Alert.Container>
   );
 }
 
@@ -85,8 +90,8 @@ export function getConfirm({
       : tn(
           // Use sprintf argument swapping since the number value must come
           // first. See https://github.com/alexei/sprintf.js#argument-swapping
-          `Are you sure you want to %2$s this %s issue%3$s?`,
-          `Are you sure you want to %2$s these %s issues%3$s?`,
+          'Are you sure you want to %2$s this %s issue%3$s?',
+          'Are you sure you want to %2$s these %s issues%3$s?',
           numIssues,
           action,
           append
@@ -102,7 +107,7 @@ export function getConfirm({
                 'Bulk deletion is only recommended for junk data. To clear your stream, consider resolving or ignoring. [link:When should I delete events?]',
                 {
                   link: (
-                    <ExternalLink href="https://sentry.zendesk.com/hc/en-us/articles/23813143627675-When-should-I-delete-events" />
+                    <ExternalLink href="https://www.sentry.help/en/articles/13964890-when-should-i-delete-events" />
                   ),
                 }
               )}
@@ -124,7 +129,7 @@ export function getConfirm({
         );
         break;
       default:
-        message = !canBeUndone ? <p>{t('This action cannot be undone.')}</p> : null;
+        message = canBeUndone ? null : <p>{t('This action cannot be undone.')}</p>;
     }
 
     return (
@@ -150,21 +155,123 @@ export function getLabel(numIssues: number, allInQuerySelected: boolean) {
       ? t('Bulk %s issues', action)
       : // Use sprintf argument swapping to put the capitalized string first. See
         // https://github.com/alexei/sprintf.js#argument-swapping
-        tn(`%2$s %s selected issue`, `%2$s %s selected issues`, numIssues, capitalized);
+        tn('%2$s %s selected issue', '%2$s %s selected issues', numIssues, capitalized);
 
     return text + append;
   };
 }
 
-// A mapping of which screen sizes will trigger the column to disappear
-// e.g. 'Trend': screen.small => 'Trend' column will disappear on screen.small widths
+// The container breakpoint at which each issue-list column becomes visible.
 export const COLUMN_BREAKPOINTS = {
   ISSUE: undefined, // Issue column is always visible
-  TREND: commonTheme.breakpoints.small,
-  AGE: commonTheme.breakpoints.xlarge,
-  SEEN: commonTheme.breakpoints.xlarge,
-  EVENTS: commonTheme.breakpoints.medium,
-  USERS: commonTheme.breakpoints.medium,
-  PRIORITY: commonTheme.breakpoints.large,
-  ASSIGNEE: commonTheme.breakpoints.xsmall,
-};
+  TREND: 'xl',
+  LAST_SEEN: 'sm',
+  FIRST_SEEN: '2xl',
+  EVENTS: 'lg',
+  USERS: '2xl',
+  PRIORITY: '4xl',
+  ASSIGNEE: 'sm',
+} as const satisfies Record<string, ResponsiveKey | undefined>;
+
+function getSelectedProjectIds({
+  selectedGroupIds,
+  selection,
+}: {
+  selectedGroupIds: string[] | undefined;
+  selection: PageFilters;
+}) {
+  if (!selectedGroupIds) {
+    return selection.projects;
+  }
+
+  const groups = selectedGroupIds.map(id => GroupStore.get(id));
+  const projectIds = new Set(groups.map(group => group?.project?.id).filter(defined));
+
+  if (projectIds.size === 1) {
+    return [...projectIds];
+  }
+
+  return selection.projects;
+}
+
+export function invalidateIssueQueries({
+  itemIds,
+  organizationSlug,
+  queryClient,
+}: {
+  itemIds: string[] | undefined;
+  organizationSlug: string;
+  queryClient: QueryClient;
+}) {
+  if (itemIds !== undefined) {
+    for (const itemId of itemIds) {
+      queryClient.invalidateQueries(
+        apiOptions.queryFilter('/organizations/$organizationIdOrSlug/issues/$issueId/', {
+          path: {organizationIdOrSlug: organizationSlug, issueId: itemId},
+        })
+      );
+    }
+    return;
+  }
+
+  queryClient.invalidateQueries(
+    apiOptions.queryFilter('/organizations/$organizationIdOrSlug/issues/*', {
+      path: {organizationIdOrSlug: organizationSlug},
+    })
+  );
+}
+
+function getBulkUpdateErrorMessage(error: unknown): string {
+  const fallback = t('Unable to update issues');
+  if (!(error instanceof RequestError) || error.status !== 400) {
+    return fallback;
+  }
+
+  const message = getWorkflowEngineResponseErrorMessage(error.responseJSON);
+  return message ? t('Unable to update issues: %s', message) : fallback;
+}
+
+export async function performBulkUpdate({
+  api,
+  data,
+  itemIds,
+  organizationSlug,
+  query,
+  selection,
+  sort,
+  onSuccess,
+}: {
+  api: Client;
+  data: IssueUpdateData | Record<string, unknown>;
+  itemIds: string[] | undefined;
+  organizationSlug: string;
+  query: string;
+  selection: PageFilters;
+  sort: IssueSortOptions;
+  onSuccess?: (itemIds: string[] | undefined) => void;
+}) {
+  const projectConstraints = {
+    project: getSelectedProjectIds({selectedGroupIds: itemIds, selection}),
+  };
+
+  toast.loading(t('Saving changes…'));
+
+  try {
+    await bulkUpdate(api, {
+      orgId: organizationSlug,
+      itemIds,
+      data,
+      query,
+      sort,
+      environment: selection.environments,
+      failSilently: true,
+      ...projectConstraints,
+      ...selection.datetime,
+    });
+    toast.dismiss();
+    onSuccess?.(itemIds);
+  } catch (error) {
+    toast.dismiss();
+    toast.error(getBulkUpdateErrorMessage(error));
+  }
+}

@@ -1,17 +1,18 @@
 import {useState} from 'react';
 import styled from '@emotion/styled';
+import {IconImage} from '@sentry/icons/image';
 
-import ImageVisualization from 'sentry/components/events/eventTagsAndScreenshot/screenshot/imageVisualization';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import TextOverflow from 'sentry/components/textOverflow';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconImage} from 'sentry/icons';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {ImageVisualization} from 'sentry/components/events/eventTagsAndScreenshot/screenshot/imageVisualization';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {TextOverflow} from 'sentry/components/textOverflow';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {EventAttachment} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
+import {resolveHostname} from 'sentry/utils/api/resolveHostname';
 
 type Props = {
   organization: Organization;
@@ -21,7 +22,7 @@ type Props = {
   onClick?: () => void;
 };
 
-export default function FeedbackScreenshot({
+export function FeedbackScreenshot({
   className,
   organization,
   projectSlug,
@@ -49,16 +50,7 @@ export default function FeedbackScreenshot({
     />
   );
 
-  return !imgLoadError ? (
-    <StyledPanel className={className}>
-      {isLoading && (
-        <StyledLoadingIndicator>
-          <LoadingIndicator mini />
-        </StyledLoadingIndicator>
-      )}
-      {onClick ? <StyledImageButton onClick={onClick}>{img}</StyledImageButton> : img}
-    </StyledPanel>
-  ) : (
+  return imgLoadError ? (
     <File onClick={onClick}>
       <NoPreviewFound>
         <IconImage />
@@ -67,12 +59,23 @@ export default function FeedbackScreenshot({
       <Tooltip position="right" title={t('Click to download')}>
         <FileDownload
           aria-label="feedback-attachment-download-button"
-          href={`/api/0/projects/${organization.slug}/${projectSlug}/events/${screenshot.event_id}/attachments/${screenshot.id}/?download=1`}
+          href={resolveHostname(
+            `/api/0/projects/${organization.slug}/${projectSlug}/events/${screenshot.event_id}/attachments/${screenshot.id}/?download=1`
+          )}
         >
           <TextOverflow>{screenshot.name}</TextOverflow>
         </FileDownload>
       </Tooltip>
     </File>
+  ) : (
+    <StyledPanel className={className}>
+      {isLoading && (
+        <StyledLoadingIndicator>
+          <LoadingIndicator mini />
+        </StyledLoadingIndicator>
+      )}
+      {onClick ? <StyledImageButton onClick={onClick}>{img}</StyledImageButton> : img}
+    </StyledPanel>
   );
 }
 
@@ -83,7 +86,7 @@ const StyledPanel = styled(Panel)`
   align-items: center;
   margin-bottom: 0;
   border: 0;
-  border-radius: ${p => p.theme.borderRadius};
+  border-radius: ${p => p.theme.radius.md};
 `;
 
 const StyledLoadingIndicator = styled('div')`
@@ -91,7 +94,7 @@ const StyledLoadingIndicator = styled('div')`
   align-items: center;
   justify-content: center;
   height: 100%;
-  background: ${p => p.theme.purple100};
+  background: ${p => p.theme.tokens.background.transparent.accent.muted};
 `;
 
 const StyledImageButton = styled('button')`
@@ -105,16 +108,15 @@ const StyledImageButton = styled('button')`
 const StyledImageVisualization = styled(ImageVisualization)`
   z-index: 1;
   border: 0;
-  border-radius: ${p => p.theme.borderRadius};
+  border-radius: ${p => p.theme.radius.md};
   overflow: hidden;
-  img {
-    width: auto;
-    height: auto;
-  }
+  width: auto;
+  height: auto;
+  object-fit: unset;
 `;
 const FileDownload = styled('a')`
   cursor: pointer;
-  padding: ${space(1)};
+  padding: ${p => p.theme.space.md};
   text-decoration: underline;
   color: inherit;
   :hover {
@@ -124,17 +126,17 @@ const FileDownload = styled('a')`
 `;
 
 const File = styled(StyledPanel)`
-  background: ${p => p.theme.purple100};
-  padding: ${space(2)};
+  background: ${p => p.theme.tokens.background.transparent.accent.muted};
+  padding: ${p => p.theme.space.xl};
   max-width: 300px;
 `;
 
 const NoPreviewFound = styled('p')`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.tokens.content.secondary};
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: ${space(0.5)};
+  gap: ${p => p.theme.space.xs};
   justify-content: center;
   margin: 0;
 `;

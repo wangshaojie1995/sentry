@@ -1,38 +1,50 @@
-from __future__ import annotations
-
 from io import BytesIO
+from typing import Annotated, TypedDict
 
-import sentry_sdk
-import sentry_sdk.tracing
 from django.http import StreamingHttpResponse
-from django.http.response import HttpResponseBase
 from drf_spectacular.utils import extend_schema
 from rest_framework.request import Request
+from rest_framework.response import Response
+from sentry_sdk import traces
 
-from sentry import features
-from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
-from sentry.api.bases.project import ProjectEndpoint
+from sentry.api.base import cell_silo_endpoint
+from sentry.api.utils import handle_query_errors
 from sentry.apidocs.constants import RESPONSE_BAD_REQUEST, RESPONSE_FORBIDDEN, RESPONSE_NOT_FOUND
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.apidocs.examples.replay_examples import ReplayExamples
 from sentry.apidocs.parameters import GlobalParams, ReplayParams
+from sentry.apidocs.response_types import DetailResponse
 from sentry.apidocs.utils import inline_sentry_response_serializer
+from sentry.models.project import Project
+from sentry.replays.endpoints.project_replay_endpoint import ProjectReplayEndpoint
 from sentry.replays.lib.storage import RecordingSegmentStorageMeta, make_recording_filename
-from sentry.replays.types import ReplayRecordingSegment
 from sentry.replays.usecases.reader import download_segment, fetch_segment_metadata
 
 
-@region_silo_endpoint
+class _SegmentMetadataResponse(TypedDict):
+    replayId: Annotated[str, ApiDescription("ID of the replay the segment belongs to")]
+    segmentId: Annotated[int, ApiDescription("ID of the segment within the replay")]
+    projectId: Annotated[str, ApiDescription("ID of the project the replay belongs to")]
+    dateAdded: Annotated[
+        str | None, ApiDescription("When the segment was stored (ISO 8601), or null if unknown")
+    ]
+
+
+class _SegmentDetailsResponse(TypedDict):
+    data: Annotated[_SegmentMetadataResponse, ApiDescription("Metadata of the recording segment")]
+
+
+@cell_silo_endpoint
 @extend_schema(tags=["Replays"])
-class ProjectReplayRecordingSegmentDetailsEndpoint(ProjectEndpoint):
-    owner = ApiOwner.REPLAY
+class ProjectReplayRecordingSegmentDetailsEndpoint(ProjectReplayEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.PUBLIC,
     }
 
     @extend_schema(
-        operation_id="Retrieve a Recording Segment",
+        operation_id="getProjectReplayRecordingSegment",
+        summary="Retrieve a Recording Segment",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             GlobalParams.PROJECT_ID_OR_SLUG,
@@ -41,7 +53,7 @@ class ProjectReplayRecordingSegmentDetailsEndpoint(ProjectEndpoint):
         ],
         responses={
             200: inline_sentry_response_serializer(
-                "GetReplayRecordingSegment", ReplayRecordingSegment
+                "GetReplayRecordingSegment", _SegmentDetailsResponse
             ),
             400: RESPONSE_BAD_REQUEST,
             403: RESPONSE_FORBIDDEN,
@@ -49,39 +61,38 @@ class ProjectReplayRecordingSegmentDetailsEndpoint(ProjectEndpoint):
         },
         examples=ReplayExamples.GET_REPLAY_SEGMENT,
     )
-    def get(self, request: Request, project, replay_id, segment_id) -> HttpResponseBase:
+    def get(
+        self, request: Request, project: Project, replay_id: str, segment_id: str
+    ) -> Response[_SegmentDetailsResponse] | Response[DetailResponse] | StreamingHttpResponse:
         """Return a replay recording segment."""
-        if not features.has(
-            "organizations:session-replay", project.organization, actor=request.user
-        ):
-            return self.respond(status=404)
+        self.check_replay_access(request, project)
 
-        segment = fetch_segment_metadata(project.id, replay_id, int(segment_id))
+        with handle_query_errors():
+            segment = fetch_segment_metadata(project.id, replay_id, int(segment_id))
         if not segment:
             return self.respond({"detail": "Replay recording segment not found."}, status=404)
 
         if request.GET.get("download") is not None:
             return self.download(segment)
         else:
-            return self.respond(
-                {
-                    "data": {
-                        "replayId": segment.replay_id,
-                        "segmentId": segment.segment_id,
-                        "projectId": str(segment.project_id),
-                        "dateAdded": (
-                            segment.date_added.replace(microsecond=0).isoformat()
-                            if segment.date_added
-                            else None
-                        ),
-                    }
+            body: _SegmentDetailsResponse = {
+                "data": {
+                    "replayId": segment.replay_id,
+                    "segmentId": segment.segment_id,
+                    "projectId": str(segment.project_id),
+                    "dateAdded": (
+                        segment.date_added.replace(microsecond=0).isoformat()
+                        if segment.date_added
+                        else None
+                    ),
                 }
-            )
+            }
+            return self.respond(body)
 
     def download(self, segment: RecordingSegmentStorageMeta) -> StreamingHttpResponse:
-        with sentry_sdk.start_span(
-            op="download_segment",
+        with traces.start_span(
             name="ProjectReplayRecordingSegmentDetailsEndpoint.download_segment",
+            attributes={"sentry.op": "download_segment"},
         ) as child_span:
             segment_bytes = download_segment(segment, span=child_span)
             segment_reader = BytesIO(segment_bytes)

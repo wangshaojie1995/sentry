@@ -7,6 +7,7 @@ import importlib
 import inspect
 import logging
 import pkgutil
+import time
 from abc import abstractmethod
 from collections.abc import (
     Callable,
@@ -19,7 +20,8 @@ from collections.abc import (
 )
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn, Self, TypeVar, cast
+from threading import local
+from typing import TYPE_CHECKING, Any, NoReturn, Self, TypeVar
 
 import django.urls
 import pydantic
@@ -27,25 +29,28 @@ import requests
 import sentry_sdk
 from django.conf import settings
 from requests.adapters import HTTPAdapter, Retry
+from sentry_sdk import traces
 
 from sentry import options
 from sentry.hybridcloud.rpc import ArgumentDict, DelegatedBySiloMode, RpcModel
+from sentry.hybridcloud.rpc.circuit_breaker import RpcCircuitBreaker
 from sentry.hybridcloud.rpc.sig import SerializableFunctionSignature
 from sentry.silo.base import SiloMode, SingleProcessSiloModeState
-from sentry.types.region import Region, RegionMappingNotFound
+from sentry.types.cell import Cell, CellMappingNotFound
 from sentry.utils import json, metrics
 from sentry.utils.env import in_test_environment
+from sentry.viewer_context import get_viewer_context
 
 if TYPE_CHECKING:
-    from sentry.hybridcloud.rpc.resolvers import RegionResolutionStrategy
+    from sentry.hybridcloud.rpc.resolvers import CellResolutionStrategy
 
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
 _IS_RPC_METHOD_ATTR = "__is_rpc_method"
-_REGION_RESOLUTION_ATTR = "__region_resolution"
-_REGION_RESOLUTION_OPTIONAL_RETURN_ATTR = "__region_resolution_optional_return"
+_CELL_RESOLUTION_ATTR = "__cell_resolution"
+_CELL_RESOLUTION_OPTIONAL_RETURN_ATTR = "__cell_resolution_optional_return"
 
 
 class RpcException(Exception):
@@ -62,14 +67,14 @@ class RpcMethodSignature(SerializableFunctionSignature):
     """Represent the contract for an RPC method.
 
     This class is responsible for serializing and deserializing arguments. If the
-    base service runs in the region silo, this class is also responsible for
-    resolving the arguments to the correct region for a remote call.
+    base service runs in the cell silo, this class is also responsible for
+    resolving the arguments to the correct cell for a remote call.
     """
 
     def __init__(self, base_service_cls: type[RpcService], base_method: Callable[..., Any]) -> None:
         self.base_service_cls = base_service_cls
         super().__init__(base_method, is_instance_method=True)
-        self._region_resolution = self._extract_region_resolution()
+        self._cell_resolution = self._extract_cell_resolution()
 
     def _setup_exception(self, message: str) -> RpcServiceSetupException:
         return RpcServiceSetupException(
@@ -97,42 +102,42 @@ class RpcMethodSignature(SerializableFunctionSignature):
     def get_name_segments(self) -> Sequence[str]:
         return self.service_name, self.method_name
 
-    def _extract_region_resolution(self) -> RegionResolutionStrategy | None:
-        region_resolution = getattr(self.base_function, _REGION_RESOLUTION_ATTR, None)
+    def _extract_cell_resolution(self) -> CellResolutionStrategy | None:
+        cell_resolution = getattr(self.base_function, _CELL_RESOLUTION_ATTR, None)
 
-        is_region_service = self.base_service_cls.local_mode == SiloMode.REGION
-        if not is_region_service and region_resolution is not None:
+        is_cell_service = self.base_service_cls.local_mode == SiloMode.CELL
+        if not is_cell_service and cell_resolution is not None:
             raise self._setup_exception(
-                "@regional_rpc_method should be used only on a service with "
-                "`local_mode = SiloMode.REGION`"
+                "@cell_rpc_method should be used only on a service with "
+                "`local_mode = SiloMode.CELL`"
             )
-        if is_region_service and region_resolution is None:
-            raise self._setup_exception("Needs @regional_rpc_method")
+        if is_cell_service and cell_resolution is None:
+            raise self._setup_exception("Needs @cell_rpc_method")
 
-        return region_resolution
+        return cell_resolution
 
-    def resolve_to_region(self, arguments: ArgumentDict) -> _RegionResolutionResult:
-        if self._region_resolution is None:
-            raise self._setup_exception("Does not run on the region silo")
+    def resolve_to_cell(self, arguments: ArgumentDict) -> _CellResolutionResult:
+        if self._cell_resolution is None:
+            raise self._setup_exception("Does not run on the cell silo")
 
         try:
-            region = self._region_resolution.resolve(arguments)
-            return _RegionResolutionResult(region)
-        except RegionMappingNotFound:
-            if getattr(self.base_function, _REGION_RESOLUTION_OPTIONAL_RETURN_ATTR, False):
-                return _RegionResolutionResult(None, is_early_halt=True)
+            cell = self._cell_resolution.resolve(arguments)
+            return _CellResolutionResult(cell=cell)
+        except CellMappingNotFound:
+            if getattr(self.base_function, _CELL_RESOLUTION_OPTIONAL_RETURN_ATTR, False):
+                return _CellResolutionResult(cell=None, is_early_halt=True)
             else:
                 raise
 
 
 @dataclass(frozen=True)
-class _RegionResolutionResult:
-    region: Region | None
+class _CellResolutionResult:
+    cell: Cell | None
     is_early_halt: bool = False
 
     def __post_init__(self) -> None:
-        if (self.region is None) != self.is_early_halt:
-            raise ValueError("region must be supplied if and only if not halting early")
+        if (self.cell is None) != self.is_early_halt:
+            raise ValueError("cell must be supplied if and only if not halting early")
 
 
 class DelegatingRpcService(DelegatedBySiloMode["RpcService"]):
@@ -177,24 +182,24 @@ def rpc_method(method: Callable[..., _T]) -> Callable[..., _T]:
     return method
 
 
-def regional_rpc_method(
-    resolve: RegionResolutionStrategy,
+def cell_rpc_method(
+    resolve: CellResolutionStrategy,
     return_none_if_mapping_not_found: bool = False,
 ) -> Callable[[Callable[..., _T]], Callable[..., _T]]:
     """Decorate methods to be exposed as part of the RPC interface.
 
-    In addition, resolves the region based on the resolve callback function.
+    In addition, resolves the cell based on the resolve callback function.
     Should be applied only to methods of an RpcService subclass.
 
     The `return_none_if_mapping_not_found` option indicates that, if we fail to find
-    a region in which to look for the queried object, the decorated method should
+    a cell in which to look for the queried object, the decorated method should
     return `None` indicating that the queried object does not exist. This should be
     set only on methods with an `Optional[...]` return type.
     """
 
     def decorator(method: Callable[..., _T]) -> Callable[..., _T]:
-        setattr(method, _REGION_RESOLUTION_ATTR, resolve)
-        setattr(method, _REGION_RESOLUTION_OPTIONAL_RETURN_ATTR, return_none_if_mapping_not_found)
+        setattr(method, _CELL_RESOLUTION_ATTR, resolve)
+        setattr(method, _CELL_RESOLUTION_OPTIONAL_RETURN_ATTR, return_none_if_mapping_not_found)
         return rpc_method(method)
 
     return decorator
@@ -342,17 +347,17 @@ class RpcService(abc.ABC):
                         f"Signature was not initialized for {cls.__name__}.{method_name}",
                     )
 
-                if cls.local_mode == SiloMode.REGION:
-                    result = signature.resolve_to_region(kwargs)
+                if cls.local_mode == SiloMode.CELL:
+                    result = signature.resolve_to_cell(kwargs)
                     if result.is_early_halt:
                         return None
-                    region = result.region
+                    cell = result.cell
                 else:
-                    region = None
+                    cell = None
 
                 serial_arguments = signature.serialize_arguments(kwargs)
                 return dispatch_remote_call(
-                    region, cls.key, method_name, serial_arguments, use_test_client=use_test_client
+                    cell, cls.key, method_name, serial_arguments, use_test_client=use_test_client
                 )
 
             return remote_method
@@ -362,7 +367,7 @@ class RpcService(abc.ABC):
             for service_method in cls._get_abstract_rpc_methods()
         }
         remote_service_class = type(f"{cls.__name__}__RemoteDelegate", (cls,), overrides)
-        return cast(RpcService, remote_service_class())
+        return remote_service_class()
 
     @classmethod
     def create_delegation(cls, use_test_client: bool | None = None) -> Self:
@@ -397,7 +402,9 @@ def list_all_service_method_signatures() -> Iterable[RpcMethodSignature]:
         "sentry.notifications.services",
         "sentry.organizations.services",
         "sentry.projects.services",
+        "sentry.relocation.services",
         "sentry.sentry_apps.services",
+        "sentry.service_accounts.services",
         "sentry.users.services",
     )
     for package_name in service_packages:
@@ -415,6 +422,22 @@ class RpcResolutionException(Exception):
 
 class RpcRemoteException(RpcException):
     """Indicate that an RPC service returned an error status code."""
+
+
+class RpcValidationException(RpcException):
+    """
+    Indicate that an RPC service call encountered a validation error that can be shown to the user.
+    The RPC endpoint will convert these errors into HTTP 422 responses.
+    """
+
+    def __init__(self, detail: str, code: str, service_name: str, method_name: str) -> None:
+        super().__init__(service_name=service_name, method_name=method_name, message=detail)
+        self.detail = detail
+        self.code = code
+
+
+class RpcSlugCollisionException(RpcRemoteException):
+    """Indicate that an RPC service returned a slug collision error (409 Conflict)."""
 
 
 class RpcResponseException(RpcException):
@@ -466,39 +489,74 @@ _RPC_CONTENT_CHARSET = "utf-8"
 
 
 def dispatch_remote_call(
-    region: Region | None,
+    cell: Cell | None,
     service_name: str,
     method_name: str,
     serial_arguments: ArgumentDict,
     use_test_client: bool = False,
 ) -> Any:
-    remote_silo_call = _RemoteSiloCall(region, service_name, method_name, serial_arguments)
+    remote_silo_call = _RemoteSiloCall(cell, service_name, method_name, serial_arguments)
     return remote_silo_call.dispatch(use_test_client)
+
+
+def _create_request_session(retry_count: int) -> requests.Session:
+    retry_adapter = HTTPAdapter(
+        max_retries=Retry(
+            total=retry_count,
+            backoff_factor=0.1,
+            status_forcelist=[503],
+            allowed_methods=["POST"],
+        )
+    )
+    http = requests.Session()
+    http.mount("http://", retry_adapter)
+    http.mount("https://", retry_adapter)
+    return http
+
+
+_connections = local()
+
+
+def _get_connection(retry_count: int) -> requests.Session:
+    """
+    Get a shared requests.Session.
+
+    Because retry limits are part of the session definition,
+    each unique retry value creates a different connection pool.
+    """
+    if not hasattr(_connections, "lookup"):
+        _connections.lookup = {}
+
+    if not _connections.lookup.get(retry_count, None):
+        http = _create_request_session(retry_count)
+        _connections.lookup[retry_count] = http
+
+    return _connections.lookup[retry_count]
 
 
 @dataclass(frozen=True)
 class _RemoteSiloCall:
-    region: Region | None
+    cell: Cell | None
     service_name: str
     method_name: str
     serial_arguments: ArgumentDict
 
     @property
     def address(self) -> str:
-        if self.region is None:
+        if self.cell is None:
             if not settings.SENTRY_CONTROL_ADDRESS:
                 raise RpcServiceSetupException(
                     self.service_name, self.method_name, "Control silo address is not configured"
                 )
             return settings.SENTRY_CONTROL_ADDRESS
         else:
-            if not self.region.address:
+            if not self.cell.address:
                 raise RpcServiceSetupException(
                     self.service_name,
                     self.method_name,
-                    f"Address for region {self.region.name!r} is not configured",
+                    f"Address for cell {self.cell.name!r} is not configured",
                 )
-            return self.region.address
+            return self.cell.address
 
     @property
     def path(self) -> str:
@@ -516,7 +574,7 @@ class _RemoteSiloCall:
 
     def _metrics_tags(self, **additional_tags: str | int) -> Mapping[str, str | int | None]:
         return dict(
-            rpc_destination_region=self.region.name if self.region else "control",
+            rpc_destination_region=self.cell.name if self.cell else "control",
             rpc_method=f"{self.service_name}.{self.method_name}",
             **additional_tags,
         )
@@ -525,9 +583,9 @@ class _RemoteSiloCall:
         retry_key = f"{self.service_name}.{self.method_name}"
         try:
             retry_counts_map = options.get("hybridcloud.rpc.method_retry_overrides")
-            assert isinstance(
-                retry_counts_map, dict
-            ), "An invalid RPC retry override option was set"
+            assert isinstance(retry_counts_map, dict), (
+                "An invalid RPC retry override option was set"
+            )
             if retry_key in retry_counts_map:
                 return int(retry_counts_map[retry_key])
         except Exception:
@@ -535,15 +593,16 @@ class _RemoteSiloCall:
             # value set for the override is invalid
             sentry_sdk.capture_exception()
 
-        return options.get("hybridcloud.rpc.retries")
+        retries = options.get("hybridcloud.rpc.retries")
+        return retries
 
     def get_method_timeout(self) -> float:
         timeout_key = f"{self.service_name}.{self.method_name}"
         try:
             timeout_overrides_map = options.get("hybridcloud.rpc.method_timeout_overrides")
-            assert isinstance(
-                timeout_overrides_map, dict
-            ), "An invalid RPC timeout override option was set"
+            assert isinstance(timeout_overrides_map, dict), (
+                "An invalid RPC timeout override option was set"
+            )
 
             if timeout_key in timeout_overrides_map:
                 return float(timeout_overrides_map[timeout_key])
@@ -555,15 +614,26 @@ class _RemoteSiloCall:
         return settings.RPC_TIMEOUT
 
     def _send_to_remote_silo(self, use_test_client: bool) -> Any:
+        vc = get_viewer_context()
+        meta: dict[str, Any] = {}
+        if vc is not None:
+            meta["viewer_context"] = vc.serialize()
+
         request_body = {
-            "meta": {},  # reserved for future use
+            "meta": meta,
             "args": self.serial_arguments,
         }
+
+        origin = settings.SENTRY_LOCAL_CELL
+        if not origin:
+            origin = SiloMode.get_current_mode().name
+
         data = json.dumps(request_body).encode(_RPC_CONTENT_CHARSET)
         signature = generate_request_signature(self.path, data)
         headers = {
             "Content-Type": f"application/json; charset={_RPC_CONTENT_CHARSET}",
             "Authorization": f"Rpcsignature {signature}",
+            "User-Agent": f"sentry-rpc/from-{origin}",
         }
 
         with self._open_request_context():
@@ -571,22 +641,56 @@ class _RemoteSiloCall:
             if use_test_client:
                 response = self._fire_test_request(headers, data)
             else:
-                response = self._fire_request(headers, data)
+                destination = self.cell.name if self.cell else "control"
+                breaker = RpcCircuitBreaker(destination, self._metrics_tags())
+                if breaker.should_reject():
+                    raise RpcCircuitBreakerOpenException(
+                        self.service_name,
+                        self.method_name,
+                        f"Circuit breaker open for {destination}",
+                    )
+                start = time.monotonic()
+                try:
+                    response = self._fire_request(headers, data)
+                except RpcRemoteException:
+                    breaker.record_failure()
+                    raise
+                breaker.record_response(response.status_code, time.monotonic() - start)
+            tags = self._metrics_tags(status=response.status_code)
             metrics.incr(
                 "hybrid_cloud.dispatch_rpc.response_code",
-                tags=self._metrics_tags(status=response.status_code),
+                tags=tags,
             )
-
+            metrics.distribution(
+                "hybrid_cloud.dispatch_rpc.response_bytes",
+                len(response.content),
+                tags=tags,
+                unit="byte",
+            )
             if response.status_code == 200:
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as e:
+                    # Handle the case where the response from the remote silo
+                    # is not valid JSON. This could arise if we receive errors
+                    # from the LB rather than the application.
+                    metrics.incr(
+                        "hybrid_cloud.dispatch_rpc.failure",
+                        tags=self._metrics_tags(kind="malformed_response"),
+                    )
+                    raise RpcResponseException(
+                        service_name=self.service_name,
+                        method_name=self.method_name,
+                        message=f"Received malformed 200 response of {len(response.content)} byte(s)",
+                    ) from e
             self._raise_from_response_status_error(response)
 
     @contextmanager
     def _open_request_context(self) -> Generator[None]:
         timer = metrics.timer("hybrid_cloud.dispatch_rpc.duration", tags=self._metrics_tags())
-        span = sentry_sdk.start_span(
-            op="hybrid_cloud.dispatch_rpc",
+        span = traces.start_span(
             name=f"rpc to {self.service_name}.{self.method_name}",
+            attributes={"sentry.op": "hybrid_cloud.dispatch_rpc"},
         )
         with span, timer:
             yield
@@ -596,9 +700,21 @@ class _RemoteSiloCall:
 
     def _raise_from_response_status_error(self, response: requests.Response) -> NoReturn:
         rpc_method = f"{self.service_name}.{self.method_name}"
-        scope = sentry_sdk.Scope.get_isolation_scope()
-        scope.set_tag("rpc_method", rpc_method)
-        scope.set_tag("rpc_status_code", response.status_code)
+        sentry_sdk.set_tag("rpc_method", rpc_method)
+        sentry_sdk.set_attribute("rpc_method", rpc_method)
+        sentry_sdk.set_tag("rpc_status_code", response.status_code)
+        sentry_sdk.set_attribute("rpc_status_code", response.status_code)
+
+        if response.status_code == 422:
+            # Validation/Operation errors that should be shown to end user behave the same
+            # in test/production mode.
+            body = response.json()
+            raise RpcValidationException(
+                detail=body["detail"],
+                code=body["code"],
+                service_name=self.service_name,
+                method_name=self.method_name,
+            )
 
         if in_test_environment():
             if response.status_code == 500:
@@ -609,6 +725,7 @@ class _RemoteSiloCall:
             raise self._remote_exception(
                 f"Error ({response.status_code} status) invoking rpc at {self.path!r}: {detail}"
             )
+
         # Careful not to reveal too much information in production
         if response.status_code == 403:
             raise self._remote_exception("Unauthorized service access")
@@ -632,14 +749,14 @@ class _RemoteSiloCall:
             f"remote service method to {self.path} called inside transaction!  Move service calls to outside of transactions."
         )
 
-        if self.region:
-            target_mode = SiloMode.REGION
+        if self.cell:
+            target_mode = SiloMode.CELL
         else:
             target_mode = SiloMode.CONTROL
 
         with (
             SingleProcessSiloModeState.exit(),
-            SingleProcessSiloModeState.enter(target_mode, self.region),
+            SingleProcessSiloModeState.enter(target_mode, self.cell),
         ):
             extra: Mapping[str, Any] = {
                 f"HTTP_{k.replace('-', '_').upper()}": v for k, v in headers.items()
@@ -648,19 +765,8 @@ class _RemoteSiloCall:
 
     def _fire_request(self, headers: MutableMapping[str, str], data: bytes) -> requests.Response:
         retry_count = self.get_method_retry_count()
-        retry_adapter = HTTPAdapter(
-            max_retries=Retry(
-                total=retry_count,
-                backoff_factor=0.1,
-                status_forcelist=[503],
-                allowed_methods=["POST"],
-            )
-        )
-        http = requests.Session()
-        http.mount("http://", retry_adapter)
-        http.mount("https://", retry_adapter)
+        http = _get_connection(retry_count)
 
-        # TODO: Performance considerations (persistent connections, pooling, etc.)?
         url = self.address + self.path
 
         timeout = self.get_method_timeout()
@@ -690,6 +796,10 @@ class _RemoteSiloCall:
             service_method = f"{self.service_name}.{self.method_name}"
             if service_method in disabled_service_methods:
                 raise RpcDisabledException(f"RPC {service_method} disabled")
+
+
+class RpcCircuitBreakerOpenException(RpcRemoteException):
+    """Indicates that the destination's circuit breaker is open and a request has not been made."""
 
 
 class RpcDisabledException(Exception):

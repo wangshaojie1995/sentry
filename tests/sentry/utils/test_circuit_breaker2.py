@@ -4,8 +4,7 @@ from unittest import TestCase
 from unittest.mock import ANY, MagicMock, patch
 
 import time_machine
-from django.conf import settings
-from redis.client import Pipeline
+from django.test import override_settings
 
 from sentry.ratelimits.sliding_windows import (
     GrantedQuota,
@@ -14,12 +13,20 @@ from sentry.ratelimits.sliding_windows import (
     RequestedQuota,
 )
 from sentry.testutils.helpers.datetime import freeze_time
-from sentry.utils.circuit_breaker2 import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerState
+from sentry.utils.circuit_breaker2 import (
+    _COUNTER_QUOTA_LIMIT,
+    CircuitBreaker,
+    CircuitBreakerState,
+    CountBasedTripStrategy,
+    CountBasedTripStrategyConfig,
+    RateBasedTripStrategy,
+    RateBasedTripStrategyConfig,
+)
 
 # Note: These need to be relatively big. If the limit is too low, the RECOVERY quota isn't big
 # enough to be useful, and if the window is too short, redis (which doesn't seem to listen to the
 # @freezetime decorator) will expire the state keys.
-DEFAULT_CONFIG: CircuitBreakerConfig = {
+DEFAULT_CONFIG: CountBasedTripStrategyConfig = {
     "error_limit": 200,
     "error_limit_window": 3600,  # 1 hr
     "broken_state_duration": 120,  # 2 min
@@ -108,29 +115,28 @@ class MockCircuitBreaker(CircuitBreaker):
 
     def _delete_from_redis(self, keys: list[str]) -> Any:
         for key in keys:
-            self.redis_pipeline.delete(key)
-        return self.redis_pipeline.execute()
+            self.limiter.client.delete(key)
 
 
 @freeze_time()
 class CircuitBreakerTest(TestCase):
     def setUp(self) -> None:
         self.config = DEFAULT_CONFIG
-        self.breaker = MockCircuitBreaker("dogs_are_great", self.config)
+        self.breaker = MockCircuitBreaker(
+            "dogs_are_great", self.config, CountBasedTripStrategy.from_config(self.config)
+        )
 
         # Clear all existing keys from redis
-        self.breaker.redis_pipeline.flushall()
-        self.breaker.redis_pipeline.execute()
+        self.breaker.limiter.client.flushdb()
 
-    def test_sets_default_values(self):
+    def test_sets_default_values(self) -> None:
         breaker = self.breaker
 
         assert breaker.__dict__ == {
             "key": "dogs_are_great",
+            "metrics_key": "dogs_are_great",
             "broken_state_key": "dogs_are_great.circuit_breaker.broken",
             "recovery_state_key": "dogs_are_great.circuit_breaker.in_recovery",
-            "error_limit": 200,
-            "recovery_error_limit": 20,
             "window": 3600,
             "window_granularity": 180,
             "broken_state_duration": 120,
@@ -140,7 +146,7 @@ class CircuitBreakerTest(TestCase):
             "limiter": ANY,
             "primary_quota": ANY,
             "recovery_quota": ANY,
-            "redis_pipeline": ANY,
+            "trip_strategy": ANY,
         }
         assert isinstance(breaker.limiter, RedisSlidingWindowRateLimiter)
         assert isinstance(breaker.primary_quota, Quota)
@@ -157,11 +163,33 @@ class CircuitBreakerTest(TestCase):
             "limit": 20,
             "prefix_override": "dogs_are_great.circuit_breaker.recovery",
         }
-        assert isinstance(breaker.redis_pipeline, Pipeline)
+
+    def test_metrics_key_defaults_to_key(self) -> None:
+        breaker = MockCircuitBreaker(
+            "dogs_are_great", DEFAULT_CONFIG, CountBasedTripStrategy.from_config(DEFAULT_CONFIG)
+        )
+        assert breaker.metrics_key == "dogs_are_great"
+
+    @patch("sentry.utils.circuit_breaker2.metrics.incr")
+    def test_metrics_key_override_used_in_metrics(self, mock_metrics_incr: MagicMock) -> None:
+        config: CountBasedTripStrategyConfig = {**DEFAULT_CONFIG, "metrics_key": "system.webhook"}
+        breaker = MockCircuitBreaker(
+            "sentry_app.12345", config, CountBasedTripStrategy.from_config(config)
+        )
+        assert breaker.key == "sentry_app.12345"
+        assert breaker.metrics_key == "system.webhook"
+
+        # Cache keys still use the per-app key
+        assert "sentry_app.12345" in breaker.broken_state_key
+
+        # Metrics use the system-level key
+        breaker._set_breaker_state(CircuitBreakerState.BROKEN)
+        breaker.should_allow_request()
+        mock_metrics_incr.assert_called_with("circuit_breaker.system.webhook.request_blocked")
 
     @patch("sentry.utils.circuit_breaker2.logger")
-    def test_fixes_too_loose_recovery_limit(self, mock_logger: MagicMock):
-        config: CircuitBreakerConfig = {
+    def test_fixes_too_loose_recovery_limit(self, mock_logger: MagicMock) -> None:
+        config: CountBasedTripStrategyConfig = {
             **DEFAULT_CONFIG,
             "error_limit": 200,
             "recovery_error_limit": 400,
@@ -171,8 +199,10 @@ class CircuitBreakerTest(TestCase):
             (True, mock_logger.error),
             (False, mock_logger.warning),
         ]:
-            settings.DEBUG = settings_debug_value
-            breaker = MockCircuitBreaker("dogs_are_great", config)
+            with override_settings(DEBUG=settings_debug_value):
+                breaker = MockCircuitBreaker(
+                    "dogs_are_great", config, CountBasedTripStrategy.from_config(config)
+                )
 
             expected_log_function.assert_called_with(
                 "Circuit breaker '%s' has a recovery error limit (%d) greater than or equal"
@@ -183,11 +213,11 @@ class CircuitBreakerTest(TestCase):
                 200,
                 20,
             )
-            assert breaker.recovery_error_limit == 20
+            assert breaker.recovery_quota.limit == 20
 
     @patch("sentry.utils.circuit_breaker2.logger")
-    def test_fixes_mismatched_state_durations(self, mock_logger: MagicMock):
-        config: CircuitBreakerConfig = {
+    def test_fixes_mismatched_state_durations(self, mock_logger: MagicMock) -> None:
+        config: CountBasedTripStrategyConfig = {
             **DEFAULT_CONFIG,
             "error_limit_window": 600,
             "broken_state_duration": 100,
@@ -197,8 +227,10 @@ class CircuitBreakerTest(TestCase):
             (True, mock_logger.error),
             (False, mock_logger.warning),
         ]:
-            settings.DEBUG = settings_debug_value
-            breaker = MockCircuitBreaker("dogs_are_great", config)
+            with override_settings(DEBUG=settings_debug_value):
+                breaker = MockCircuitBreaker(
+                    "dogs_are_great", config, CountBasedTripStrategy.from_config(config)
+                )
 
             expected_log_function.assert_called_with(
                 "Circuit breaker '%s' has BROKEN and RECOVERY state durations (%d and %d sec, respectively)"
@@ -219,13 +251,14 @@ class CircuitBreakerTest(TestCase):
 class RecordErrorTest(TestCase):
     def setUp(self) -> None:
         self.config = DEFAULT_CONFIG
-        self.breaker = MockCircuitBreaker("dogs_are_great", self.config)
+        self.breaker = MockCircuitBreaker(
+            "dogs_are_great", self.config, CountBasedTripStrategy.from_config(self.config)
+        )
 
         # Clear all existing keys from redis
-        self.breaker.redis_pipeline.flushall()
-        self.breaker.redis_pipeline.execute()
+        self.breaker.limiter.client.flushdb()
 
-    def test_increments_error_count(self):
+    def test_increments_error_count(self) -> None:
         config = self.config
         breaker = self.breaker
 
@@ -237,18 +270,18 @@ class RecordErrorTest(TestCase):
         # The error has been tallied
         assert breaker._get_remaining_error_quota() == config["error_limit"] - 1
 
-    def test_no_error_recorded_in_broken_state(self):
+    def test_no_error_recorded_in_broken_state(self) -> None:
         breaker = self.breaker
 
         breaker._set_breaker_state(CircuitBreakerState.BROKEN)
-        breaker._add_quota_usage(breaker.primary_quota, breaker.error_limit)
+        breaker._add_quota_usage(breaker.primary_quota, breaker.primary_quota.limit)
 
         # Because we're in the BROKEN state, we start with the main quota maxed out and the
         # RECOVERY quota yet to be used
         assert breaker._get_remaining_error_quota(breaker.primary_quota) == 0
         assert (
             breaker._get_remaining_error_quota(breaker.recovery_quota)
-            == breaker.recovery_error_limit
+            == breaker.recovery_quota.limit
         )
 
         breaker.record_error()
@@ -257,11 +290,11 @@ class RecordErrorTest(TestCase):
         assert breaker._get_remaining_error_quota(breaker.primary_quota) == 0
         assert (
             breaker._get_remaining_error_quota(breaker.recovery_quota)
-            == breaker.recovery_error_limit
+            == breaker.recovery_quota.limit
         )
 
     @patch("sentry.utils.circuit_breaker2.logger")
-    def test_logs_a_warning_in_broken_state(self, mock_logger: MagicMock):
+    def test_logs_a_warning_in_broken_state(self, mock_logger: MagicMock) -> None:
         breaker = self.breaker
 
         seconds_ellapsed_since_circuit_break = 2
@@ -296,16 +329,15 @@ class RecordErrorTest(TestCase):
     @patch("sentry.utils.circuit_breaker2.logger")
     def test_handles_hitting_max_errors_in_non_broken_state(
         self, mock_logger: MagicMock, mock_metrics_incr: MagicMock
-    ):
+    ) -> None:
         config = self.config
         breaker = self.breaker
         now = int(time.time())
 
         for state, quota, limit in [
-            (CircuitBreakerState.OK, breaker.primary_quota, breaker.error_limit),
-            (CircuitBreakerState.RECOVERY, breaker.recovery_quota, breaker.recovery_error_limit),
+            (CircuitBreakerState.OK, breaker.primary_quota, breaker.primary_quota.limit),
+            (CircuitBreakerState.RECOVERY, breaker.recovery_quota, breaker.recovery_quota.limit),
         ]:
-
             breaker._set_breaker_state(state)
             breaker._add_quota_usage(quota, limit - 1)
             assert breaker._get_remaining_error_quota(quota) == 1
@@ -347,7 +379,7 @@ class RecordErrorTest(TestCase):
     @patch("sentry.utils.circuit_breaker2.logger")
     def test_stays_in_current_state_if_redis_call_changing_state_fails(
         self, mock_logger: MagicMock
-    ):
+    ) -> None:
         breaker = self.breaker
 
         for current_state, quota, limit, seconds_left in [
@@ -357,17 +389,16 @@ class RecordErrorTest(TestCase):
             (
                 CircuitBreakerState.OK,
                 breaker.primary_quota,
-                breaker.error_limit,
+                breaker.primary_quota.limit,
                 None,
             ),
             (
                 CircuitBreakerState.RECOVERY,
                 breaker.recovery_quota,
-                breaker.recovery_error_limit,
+                breaker.recovery_quota.limit,
                 1231,
             ),
         ]:
-
             breaker._set_breaker_state(current_state, seconds_left)
             breaker._add_quota_usage(quota, limit - 1)
             assert breaker._get_remaining_error_quota(quota) == 1
@@ -388,23 +419,54 @@ class RecordErrorTest(TestCase):
                 extra={"current_state": current_state},
             )
 
+    @patch("sentry.utils.circuit_breaker2.logger")
+    def test_does_not_raise_if_redis_call_recording_error_fails(
+        self, mock_logger: MagicMock
+    ) -> None:
+        breaker = self.breaker
+
+        with patch.object(breaker.limiter, "use_quotas", side_effect=Exception):
+            breaker.record_error()
+
+        assert breaker._get_state_and_remaining_time() == (CircuitBreakerState.OK, None)
+        mock_logger.exception.assert_called_with(
+            "Couldn't record error in redis for circuit breaker '%s'", breaker.key
+        )
+
+    @patch("sentry.utils.circuit_breaker2.logger")
+    def test_trips_if_redis_call_for_trip_log_context_fails(self, mock_logger: MagicMock) -> None:
+        breaker = self.breaker
+        breaker._add_quota_usage(breaker.primary_quota, breaker.primary_quota.limit - 1)
+
+        with patch.object(breaker.trip_strategy, "get_trip_log_context", side_effect=Exception):
+            breaker.record_error()
+
+        assert breaker._get_state_and_remaining_time() == (
+            CircuitBreakerState.BROKEN,
+            breaker.broken_state_duration,
+        )
+        mock_logger.exception.assert_called_with(
+            "Couldn't get trip log context from redis for circuit breaker '%s'", breaker.key
+        )
+
 
 @freeze_time()
 class ShouldAllowRequestTest(TestCase):
     def setUp(self) -> None:
         self.config = DEFAULT_CONFIG
-        self.breaker = MockCircuitBreaker("dogs_are_great", self.config)
+        self.breaker = MockCircuitBreaker(
+            "dogs_are_great", self.config, CountBasedTripStrategy.from_config(self.config)
+        )
 
         # Clear all existing keys from redis
-        self.breaker.redis_pipeline.flushall()
-        self.breaker.redis_pipeline.execute()
+        self.breaker.limiter.client.flushdb()
 
-    def test_allows_request_in_non_broken_state_with_quota_remaining(self):
+    def test_allows_request_in_non_broken_state_with_quota_remaining(self) -> None:
         breaker = self.breaker
 
         for state, quota, limit in [
-            (CircuitBreakerState.OK, breaker.primary_quota, breaker.error_limit),
-            (CircuitBreakerState.RECOVERY, breaker.recovery_quota, breaker.recovery_error_limit),
+            (CircuitBreakerState.OK, breaker.primary_quota, breaker.primary_quota.limit),
+            (CircuitBreakerState.RECOVERY, breaker.recovery_quota, breaker.recovery_quota.limit),
         ]:
             breaker._set_breaker_state(state)
             breaker._add_quota_usage(quota, limit - 5)
@@ -415,12 +477,12 @@ class ShouldAllowRequestTest(TestCase):
     @patch("sentry.utils.circuit_breaker2.metrics.incr")
     def test_blocks_request_in_non_broken_state_with_no_quota_remaining(
         self, mock_metrics_incr: MagicMock
-    ):
+    ) -> None:
         breaker = self.breaker
 
         for state, quota, limit in [
-            (CircuitBreakerState.OK, breaker.primary_quota, breaker.error_limit),
-            (CircuitBreakerState.RECOVERY, breaker.recovery_quota, breaker.recovery_error_limit),
+            (CircuitBreakerState.OK, breaker.primary_quota, breaker.primary_quota.limit),
+            (CircuitBreakerState.RECOVERY, breaker.recovery_quota, breaker.recovery_quota.limit),
         ]:
             breaker._set_breaker_state(state)
             breaker._add_quota_usage(quota, limit)
@@ -433,7 +495,7 @@ class ShouldAllowRequestTest(TestCase):
             mock_metrics_incr.reset_mock()
 
     @patch("sentry.utils.circuit_breaker2.metrics.incr")
-    def test_blocks_request_in_BROKEN_state(self, mock_metrics_incr: MagicMock):
+    def test_blocks_request_in_BROKEN_state(self, mock_metrics_incr: MagicMock) -> None:
         breaker = self.breaker
 
         breaker._set_breaker_state(CircuitBreakerState.BROKEN)
@@ -444,7 +506,7 @@ class ShouldAllowRequestTest(TestCase):
         )
 
     @patch("sentry.utils.circuit_breaker2.logger")
-    def test_allows_request_if_redis_call_fails(self, mock_logger: MagicMock):
+    def test_allows_request_if_redis_call_fails(self, mock_logger: MagicMock) -> None:
         breaker = self.breaker
 
         with patch(
@@ -454,3 +516,421 @@ class ShouldAllowRequestTest(TestCase):
             mock_logger.exception.assert_called_with(
                 "Couldn't get state from redis for circuit breaker '%s'", breaker.key
             )
+
+    @patch("sentry.utils.circuit_breaker2.logger")
+    def test_allows_request_if_quota_check_fails(self, mock_logger: MagicMock) -> None:
+        breaker = self.breaker
+
+        with patch.object(breaker.limiter, "check_within_quotas", side_effect=Exception):
+            assert breaker.should_allow_request() is True
+            mock_logger.exception.assert_called_with(
+                "Couldn't check quota in redis for circuit breaker '%s'", breaker.key
+            )
+
+    @patch("sentry.utils.circuit_breaker2.logger")
+    def test_failed_redis_execute_does_not_leak_commands_into_next_call(
+        self, mock_logger: MagicMock
+    ) -> None:
+        breaker = self.breaker
+        pipeline_class = type(breaker.limiter.client.pipeline())
+        original_execute = pipeline_class.execute
+        calls = {"count": 0}
+
+        # Mimic redis-py failing to get a connection: raise without resetting the pipeline, which
+        # leaves the queued commands on it
+        def flaky_execute(pipeline: Any, *args: Any, **kwargs: Any) -> Any:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise TimeoutError("Timeout connecting to server")
+            return original_execute(pipeline, *args, **kwargs)
+
+        with patch.object(pipeline_class, "execute", autospec=True, side_effect=flaky_execute):
+            assert breaker._get_state_and_remaining_time() == (CircuitBreakerState.OK, None)
+            assert mock_logger.exception.call_count == 1
+
+            # The second read must only see its own two GETs
+            assert breaker._get_state_and_remaining_time() == (CircuitBreakerState.OK, None)
+            assert mock_logger.exception.call_count == 1
+
+
+# --- Rate-based circuit breaker tests ---
+
+DEFAULT_RATE_BASED_CONFIG: RateBasedTripStrategyConfig = {
+    "error_limit_window": 3600,  # 1 hr
+    "broken_state_duration": 120,  # 2 min
+    "threshold": 0.1,  # 10% of total requests must be errors to trip the breaker
+    "floor": 100,  # Minimum amount of errors to trip the breaker
+}
+
+
+@freeze_time()
+class RateBasedCircuitBreakerTest(TestCase):
+    def setUp(self) -> None:
+        self.config: RateBasedTripStrategyConfig = DEFAULT_RATE_BASED_CONFIG
+        self.breaker = MockCircuitBreaker(
+            "test_rate_breaker",
+            self.config,
+            trip_strategy=RateBasedTripStrategy.from_config(DEFAULT_RATE_BASED_CONFIG),
+        )
+
+        # Clear all existing keys from redis
+        self.breaker.limiter.client.flushdb()
+
+    def test_sets_rate_based_defaults(self) -> None:
+        breaker = self.breaker
+        strategy = breaker.trip_strategy
+        assert isinstance(strategy, RateBasedTripStrategy)
+        assert strategy.threshold == 0.1
+        assert strategy.floor == 100
+
+        # Validate tracking quotas during OK state are setup correctly
+        ok_quotas = strategy.tracking_quotas(is_recovery=False)
+        assert len(ok_quotas) == 1
+        assert ok_quotas[0].prefix_override == "test_rate_breaker.circuit_breaker.total_requests"
+        assert ok_quotas[0].window_seconds == self.config["error_limit_window"]
+
+        # Validate tracking quotas during recovery state are setup correctly
+        recovery_quotas = strategy.tracking_quotas(is_recovery=True)
+        assert len(recovery_quotas) == 2
+        assert (
+            recovery_quotas[0].prefix_override
+            == "test_rate_breaker.circuit_breaker.recovery.total_recovery_requests"
+        )
+        assert recovery_quotas[0].window_seconds == self.config["error_limit_window"]
+
+    def test_low_error_count_below_floor_does_not_trip(self) -> None:
+        """Even at 100% error rate, if error count < floor, don't trip."""
+        for _ in range(50):
+            self.breaker.record_error()
+
+        assert self.breaker.should_allow_request() is True
+        state, _ = self.breaker._get_state_and_remaining_time()
+        assert state == CircuitBreakerState.OK
+
+    def test_high_error_count_low_rate_does_not_trip(self) -> None:
+        """If error count >= floor but rate < threshold, don't trip."""
+        for _ in range(1000):
+            self.breaker.record_success()
+        for _ in range(101):
+            self.breaker.record_error()
+
+        assert self.breaker.should_allow_request() is True
+        state, _ = self.breaker._get_state_and_remaining_time()
+        assert state == CircuitBreakerState.OK
+
+    def test_both_conditions_met_trips_to_broken(self) -> None:
+        """When error_count >= floor AND error_rate >= threshold, trip to BROKEN."""
+        for _ in range(100):
+            self.breaker.record_success()
+        for _ in range(200):
+            self.breaker.record_error()
+
+        state, _ = self.breaker._get_state_and_remaining_time()
+        assert state == CircuitBreakerState.BROKEN
+        assert self.breaker.should_allow_request() is False
+
+    def test_broken_to_recovery_to_ok_lifecycle(self) -> None:
+        """Test the full BROKEN -> RECOVERY -> OK lifecycle."""
+        self.breaker._set_breaker_state(CircuitBreakerState.BROKEN)
+        assert self.breaker.should_allow_request() is False
+
+        self.breaker._set_breaker_state(CircuitBreakerState.RECOVERY)
+        assert self.breaker.should_allow_request() is True
+
+        self.breaker._set_breaker_state(CircuitBreakerState.OK)
+        assert self.breaker.should_allow_request() is True
+
+    def test_recovery_to_broken_on_recovery_errors(self) -> None:
+        """During RECOVERY, rate is computed from recovery traffic only, not diluted by OK-state traffic."""
+        strategy = self.breaker.trip_strategy
+        assert isinstance(strategy, RateBasedTripStrategy)
+
+        # Simulate a large volume of pre-BROKEN OK-state requests by directly writing to
+        # the total_requests quota (bypasses the recovery-only quota entirely)
+        self.breaker._add_quota_usage(strategy.tracking_quotas(is_recovery=False)[0], 10_000)
+
+        self.breaker._set_breaker_state(CircuitBreakerState.RECOVERY)
+
+        # 20 successes + 100 errors in recovery = 83% error rate, floor met
+        for _ in range(20):
+            self.breaker.record_success()
+        for _ in range(100):
+            self.breaker.record_error()
+
+        # Should trip: recovery rate = 100/120 ≈ 83% >= 50% threshold
+        # Without the seperate recovery quota tracking this would NOT trip i.e rate = 100/10120 ≈ 0.99%
+        state, _ = self.breaker._get_state_and_remaining_time()
+        assert state == CircuitBreakerState.BROKEN
+
+    def test_record_success_increments_total_count(self) -> None:
+        """record_success() should increment total request count."""
+        self.breaker.record_success()
+
+        now = int(time.time())
+        assert isinstance(self.breaker.trip_strategy, RateBasedTripStrategy)
+        total_requests_quota = self.breaker.trip_strategy._total_requests_quota
+        assert total_requests_quota is not None
+        _, grants = self.breaker.limiter.check_within_quotas(
+            [
+                RequestedQuota(
+                    self.breaker.key,
+                    total_requests_quota.limit,
+                    [total_requests_quota],
+                )
+            ],
+            now,
+        )
+        total_used = total_requests_quota.limit - grants[0].granted
+        assert total_used == 1
+
+    def test_record_error_increments_both_counts(self) -> None:
+        """record_error() should increment both error and total request counts."""
+        self.breaker.record_error()
+
+        now = int(time.time())
+        # Check total requests
+        assert isinstance(self.breaker.trip_strategy, RateBasedTripStrategy)
+        total_requests_quota = self.breaker.trip_strategy._total_requests_quota
+        assert total_requests_quota is not None
+        _, total_grants = self.breaker.limiter.check_within_quotas(
+            [
+                RequestedQuota(
+                    self.breaker.key,
+                    total_requests_quota.limit,
+                    [total_requests_quota],
+                )
+            ],
+            now,
+        )
+        total_used = total_requests_quota.limit - total_grants[0].granted
+        assert total_used == 1
+
+        # Check error count
+        _, error_grants = self.breaker.limiter.check_within_quotas(
+            [
+                RequestedQuota(
+                    self.breaker.key,
+                    self.breaker.primary_quota.limit,
+                    [self.breaker.primary_quota],
+                )
+            ],
+            now,
+        )
+        errors_used = self.breaker.primary_quota.limit - error_grants[0].granted
+        assert errors_used == 1
+
+    def test_record_success_noop_when_broken(self) -> None:
+        """record_success() should return early when BROKEN."""
+        self.breaker._set_breaker_state(CircuitBreakerState.BROKEN)
+        self.breaker.record_success()
+
+        now = int(time.time())
+        assert isinstance(self.breaker.trip_strategy, RateBasedTripStrategy)
+        total_requests_quota = self.breaker.trip_strategy._total_requests_quota
+        assert total_requests_quota is not None
+        _, grants = self.breaker.limiter.check_within_quotas(
+            [
+                RequestedQuota(
+                    self.breaker.key,
+                    total_requests_quota.limit,
+                    [total_requests_quota],
+                )
+            ],
+            now,
+        )
+        total_used = total_requests_quota.limit - grants[0].granted
+        assert total_used == 0
+
+    @patch("sentry.utils.circuit_breaker2.logger")
+    def test_record_success_does_not_raise_if_redis_call_fails(
+        self, mock_logger: MagicMock
+    ) -> None:
+        breaker = self.breaker
+
+        with patch.object(breaker.limiter, "use_quotas", side_effect=Exception):
+            breaker.record_success()
+
+        mock_logger.exception.assert_called_with(
+            "Couldn't record success in redis for circuit breaker '%s'", breaker.key
+        )
+
+    def test_record_success_noop_when_not_rate_based(self) -> None:
+        """record_success() should be a no-op for count-based breakers."""
+        count_breaker = MockCircuitBreaker(
+            "count_only", DEFAULT_CONFIG, CountBasedTripStrategy.from_config(DEFAULT_CONFIG)
+        )
+        count_breaker.limiter.client.flushdb()
+
+        assert isinstance(count_breaker.trip_strategy, CountBasedTripStrategy)
+        assert count_breaker.trip_strategy.tracking_quotas() == []
+        count_breaker.record_success()  # should be a no-op, no assertion needed beyond no exception
+
+    def test_record_success_in_ok_does_not_increment_recovery_quota(self) -> None:
+        strategy = self.breaker.trip_strategy
+        assert isinstance(strategy, RateBasedTripStrategy)
+
+        self.breaker.record_success()  # breaker is in OK state by default
+
+        now = int(time.time())
+        recovery_quota = strategy.tracking_quotas(is_recovery=True)[0]
+        _, grants = self.breaker.limiter.check_within_quotas(
+            [RequestedQuota(self.breaker.key, recovery_quota.limit, [recovery_quota])],
+            now,
+        )
+        assert recovery_quota.limit - grants[0].granted == 0
+
+    def test_record_success_and_error_in_recovery_increment_recovery_quota(self) -> None:
+        strategy = self.breaker.trip_strategy
+        assert isinstance(strategy, RateBasedTripStrategy)
+
+        self.breaker._set_breaker_state(CircuitBreakerState.RECOVERY)
+        self.breaker.record_success()
+        self.breaker.record_error()
+
+        now = int(time.time())
+        recovery_quota = strategy.tracking_quotas(is_recovery=True)[0]
+        _, grants = self.breaker.limiter.check_within_quotas(
+            [RequestedQuota(self.breaker.key, recovery_quota.limit, [recovery_quota])],
+            now,
+        )
+        assert recovery_quota.limit - grants[0].granted == 2
+
+    def test_record_success_and_error_in_recovery_also_increment_total_quota(self) -> None:
+        strategy = self.breaker.trip_strategy
+        assert isinstance(strategy, RateBasedTripStrategy)
+
+        self.breaker._set_breaker_state(CircuitBreakerState.RECOVERY)
+        self.breaker.record_success()
+        self.breaker.record_error()
+
+        now = int(time.time())
+        total_quota = strategy.tracking_quotas(is_recovery=True)[1]
+        _, grants = self.breaker.limiter.check_within_quotas(
+            [RequestedQuota(self.breaker.key, total_quota.limit, [total_quota])],
+            now,
+        )
+        assert total_quota.limit - grants[0].granted == 2
+
+
+class TripStrategyTest(TestCase):
+    """Unit tests for TripStrategy implementations — no Redis needed."""
+
+    def test_count_based_trips_at_threshold(self) -> None:
+        strategy = CountBasedTripStrategy(error_limit=100)
+        quota = Quota(3600, 180, 100, "test.ok")
+        limiter = MagicMock(spec=RedisSlidingWindowRateLimiter)
+
+        # 100 errors = error_count 100 >= threshold 100 → trip
+        assert strategy.should_trip(quota, 0, limiter, "key", 0) is True
+        # 99 errors → no trip
+        assert strategy.should_trip(quota, 1, limiter, "key", 0) is False
+        assert strategy.should_trip(quota, 50, limiter, "key", 0) is False
+
+    def test_count_based_uses_recovery_threshold_when_is_recovery(self) -> None:
+        strategy = CountBasedTripStrategy(error_limit=100, recovery_error_limit=10)
+        quota = Quota(
+            3600, 180, _COUNTER_QUOTA_LIMIT, "test.ok"
+        )  # large quota, like in combined mode
+        limiter = MagicMock(spec=RedisSlidingWindowRateLimiter)
+
+        # 10 errors during recovery = error_count 10 >= recovery threshold 10 → trip
+        assert (
+            strategy.should_trip(
+                quota, _COUNTER_QUOTA_LIMIT - 10, limiter, "key", 0, is_recovery=True
+            )
+            is True
+        )
+        # 9 errors during recovery → no trip
+        assert (
+            strategy.should_trip(
+                quota, _COUNTER_QUOTA_LIMIT - 9, limiter, "key", 0, is_recovery=True
+            )
+            is False
+        )
+        # 10 errors during OK state: error_count 10 < primary threshold 100 → no trip
+        assert (
+            strategy.should_trip(
+                quota, _COUNTER_QUOTA_LIMIT - 10, limiter, "key", 0, is_recovery=False
+            )
+            is False
+        )
+        # 100 errors during OK state → trip
+        assert (
+            strategy.should_trip(
+                quota, _COUNTER_QUOTA_LIMIT - 100, limiter, "key", 0, is_recovery=False
+            )
+            is True
+        )
+
+    def test_count_based_initialized_correctly(self) -> None:
+        strategy = CountBasedTripStrategy(error_limit=100, recovery_error_limit=200)
+        assert strategy.tracking_quotas() == []
+        assert strategy.primary_quota_limit() == 100
+
+        # recovery_error_limit >= error_limit is invalid; initialize() clamps it to the default
+        with self.assertLogs("sentry.utils.circuit_breaker2", level="WARNING"):
+            strategy.initialize("key", 3600, 180)
+        assert strategy.recovery_quota_limit() == 10  # 100 // DEFAULT_RECOVERY_STRICTNESS
+
+    def test_rate_based_no_trip_below_floor(self) -> None:
+        strategy = RateBasedTripStrategy(threshold=0.5, floor=100)
+        strategy.initialize("test_key", 3600, 180)
+
+        quota = Quota(3600, 180, 10000, "test.ok")
+        limiter = MagicMock(spec=RedisSlidingWindowRateLimiter)
+
+        # 50 errors — below floor of 100, should not trip regardless of rate
+        remaining = 10000 - 50
+        assert strategy.should_trip(quota, remaining, limiter, "test_key", 0) is False
+        limiter.check_within_quotas.assert_not_called()
+
+    def test_rate_based_no_trip_below_threshold(self) -> None:
+        strategy = RateBasedTripStrategy(threshold=0.5, floor=100)
+        strategy.initialize("test_key", 3600, 180)
+
+        quota = Quota(3600, 180, 10000, "test.ok")
+        limiter = MagicMock(spec=RedisSlidingWindowRateLimiter)
+
+        # 100 errors out of 1000 total = 10% rate, floor met but rate below threshold
+        remaining = 10000 - 100
+        total_quota_limit = _COUNTER_QUOTA_LIMIT
+        total_used = 1000
+        limiter.check_within_quotas.return_value = (
+            [],
+            [MagicMock(granted=total_quota_limit - total_used)],
+        )
+
+        assert strategy.should_trip(quota, remaining, limiter, "test_key", 0) is False
+
+    def test_rate_based_no_trip_when_zero_requests(self) -> None:
+        strategy = RateBasedTripStrategy(threshold=0.5, floor=100)
+        strategy.initialize("test_key", 3600, 180)
+
+        quota = Quota(3600, 180, 10000, "test.ok")
+        limiter = MagicMock(spec=RedisSlidingWindowRateLimiter)
+
+        # 100 errors but 0 total requests counted (no requests tracked)
+        remaining = 10000 - 100
+        total_quota_limit = _COUNTER_QUOTA_LIMIT
+        limiter.check_within_quotas.return_value = (
+            [],
+            [MagicMock(granted=total_quota_limit)],
+        )
+
+        assert strategy.should_trip(quota, remaining, limiter, "test_key", 0) is False
+
+    def test_rate_based_tracking_quotas_returns_both_in_recovery(self) -> None:
+        strategy = RateBasedTripStrategy(threshold=0.5, floor=10)
+        strategy.initialize("test_key", 3600, 180)
+
+        ok_quotas = strategy.tracking_quotas(is_recovery=False)
+        assert len(ok_quotas) == 1
+        assert ok_quotas[0].prefix_override == "test_key.circuit_breaker.total_requests"
+
+        recovery_quotas = strategy.tracking_quotas(is_recovery=True)
+        assert len(recovery_quotas) == 2
+        assert (
+            recovery_quotas[0].prefix_override
+            == "test_key.circuit_breaker.recovery.total_recovery_requests"
+        )
+        assert recovery_quotas[1].prefix_override == "test_key.circuit_breaker.total_requests"

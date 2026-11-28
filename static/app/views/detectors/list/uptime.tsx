@@ -1,0 +1,136 @@
+import {useMemo, useRef} from 'react';
+import {useDebouncedValue} from '@tanstack/react-pacer';
+
+import {Flex} from '@sentry/scraps/layout';
+
+import {CheckInPlaceholder} from 'sentry/components/checkInTimeline/checkInPlaceholder';
+import {CheckInTimeline} from 'sentry/components/checkInTimeline/checkInTimeline';
+import {useTimeWindowConfig} from 'sentry/components/checkInTimeline/hooks/useTimeWindowConfig';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {WorkflowEngineListLayout} from 'sentry/components/workflowEngine/layout/list';
+import {t} from 'sentry/locale';
+import type {UptimeDetector} from 'sentry/types/workflowEngine/detectors';
+import {useDimensions} from 'sentry/utils/useDimensions';
+import {
+  MonitorViewContext,
+  type MonitorViewContextValue,
+} from 'sentry/views/detectors/monitorViewContext';
+import {
+  checkStatusPrecedent,
+  MAX_BUCKET_INTERVAL,
+  statusToText,
+  tickStyle,
+} from 'sentry/views/insights/uptime/timelineConfig';
+import {useUptimeMonitorStats} from 'sentry/views/insights/uptime/utils/useUptimeMonitorStats';
+
+import {DetectorListActions} from './common/detectorListActions';
+import {DetectorListContent} from './common/detectorListContent';
+import {DetectorListHeader} from './common/detectorListHeader';
+import {InsightsRedirectNotice} from './common/insightsRedirectNotice';
+import {useDetectorListQuery} from './common/useDetectorListQuery';
+
+function VisualizationCell({detector}: {detector: UptimeDetector}) {
+  const uptimeDetectorId = detector.id;
+
+  const elementRef = useRef<HTMLDivElement>(null);
+  const {width: containerWidth} = useDimensions({elementRef});
+  const [timelineWidth] = useDebouncedValue(containerWidth, {wait: 1000});
+  const timeWindowConfig = useTimeWindowConfig({
+    timelineWidth,
+    maxBucketInterval: MAX_BUCKET_INTERVAL,
+  });
+
+  const {data: uptimeStats, isPending} = useUptimeMonitorStats({
+    detectorIds: [uptimeDetectorId],
+    timeWindowConfig,
+  });
+
+  return (
+    <SimpleTable.RowCell
+      column="-3 / -1"
+      padding="lg 0"
+      borderLeft="secondary"
+      height="100%"
+    >
+      <Flex width="100%" height="100%" ref={elementRef} align="center">
+        {isPending ? (
+          <CheckInPlaceholder />
+        ) : (
+          <CheckInTimeline
+            statusLabel={statusToText}
+            statusStyle={tickStyle}
+            statusPrecedent={checkStatusPrecedent}
+            timeWindowConfig={timeWindowConfig}
+            bucketedData={uptimeStats?.[uptimeDetectorId] ?? []}
+          />
+        )}
+      </Flex>
+    </SimpleTable.RowCell>
+  );
+}
+
+const TITLE = t('Uptime Monitors');
+const DESCRIPTION = t(
+  'Uptime monitors continuously track configured URLs, delivering alerts and insights to quickly identify downtime and troubleshoot issues.'
+);
+const DOCS_URL = 'https://docs.sentry.io/product/alerts/uptime-monitoring/';
+
+export default function UptimeDetectorsList() {
+  const detectorListQuery = useDetectorListQuery({
+    detectorFilter: 'uptime_domain_failure',
+  });
+
+  const contextValue = useMemo<MonitorViewContextValue>(
+    () => ({
+      maxBucketInterval: MAX_BUCKET_INTERVAL,
+      renderVisualization: ({detector}) => {
+        if (!detector) {
+          return (
+            <SimpleTable.RowCell
+              column="-3 / -1"
+              padding="lg 0"
+              borderLeft="secondary"
+              height="100%"
+            >
+              <CheckInPlaceholder />
+            </SimpleTable.RowCell>
+          );
+        }
+        if (detector.type === 'uptime_domain_failure') {
+          return <VisualizationCell detector={detector} />;
+        }
+        return null;
+      },
+    }),
+    []
+  );
+
+  return (
+    <MonitorViewContext.Provider value={contextValue}>
+      <SentryDocumentTitle title={TITLE}>
+        <WorkflowEngineListLayout
+          actions={<DetectorListActions />}
+          title={TITLE}
+          description={DESCRIPTION}
+          docsUrl={DOCS_URL}
+        >
+          <InsightsRedirectNotice>
+            {t('Uptime monitors have been moved from Insights to Monitors.')}
+          </InsightsRedirectNotice>
+          <DetectorListHeader
+            detectorType="uptime_domain_failure"
+            showTimeRangeSelector
+            showTypeFilter={false}
+          />
+          <DetectorListContent
+            isError={detectorListQuery.isError}
+            isLoading={detectorListQuery.isLoading}
+            isSuccess={detectorListQuery.isSuccess}
+            data={detectorListQuery.data}
+          />
+        </WorkflowEngineListLayout>
+      </SentryDocumentTitle>
+    </MonitorViewContext.Provider>
+  );
+}

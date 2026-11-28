@@ -1,10 +1,9 @@
-import styled from '@emotion/styled';
+import {Flex} from '@sentry/scraps/layout';
+import {Switch} from '@sentry/scraps/switch';
 
-import Switch from 'sentry/components/switchButton';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 
-function FeedbackConfigToggle({
+export function FeedbackConfigToggle({
   emailToggle,
   onEmailToggle,
   nameToggle,
@@ -20,39 +19,24 @@ function FeedbackConfigToggle({
   screenshotToggle: boolean;
 }) {
   return (
-    <SwitchWrapper>
-      <SwitchItem htmlFor="name">
+    <Flex align="center" paddingTop="xs" gap="xl">
+      <Flex as="label" align="center" gap="md" htmlFor="name">
         {t('Name Required')}
-        <Switch id="name" toggle={onNameToggle} size="lg" isActive={nameToggle} />
-      </SwitchItem>
-      <SwitchItem htmlFor="email">
+        <Switch id="name" onChange={onNameToggle} size="lg" checked={nameToggle} />
+      </Flex>
+      <Flex as="label" align="center" gap="md" htmlFor="email">
         {t('Email Required')}
-        <Switch id="email" toggle={onEmailToggle} size="lg" isActive={emailToggle} />
-      </SwitchItem>
-      <SwitchItem htmlFor="screenshot">
+        <Switch id="email" onChange={onEmailToggle} size="lg" checked={emailToggle} />
+      </Flex>
+      <Flex as="label" align="center" gap="md" htmlFor="screenshot">
         {t('Enable Screenshots')}
         <Switch
           id="screenshot"
-          toggle={onScreenshotToggle}
+          onChange={onScreenshotToggle}
           size="lg"
-          isActive={screenshotToggle}
+          checked={screenshotToggle}
         />
-      </SwitchItem>
-    </SwitchWrapper>
+      </Flex>
+    </Flex>
   );
 }
-
-const SwitchItem = styled('label')`
-  display: flex;
-  align-items: center;
-  gap: ${space(1)};
-`;
-
-const SwitchWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  gap: ${space(2)};
-  padding-top: ${space(0.5)};
-`;
-
-export default FeedbackConfigToggle;

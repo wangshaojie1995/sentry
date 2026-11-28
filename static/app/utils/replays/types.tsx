@@ -1,31 +1,25 @@
-import {
-  EventType,
-  type eventWithTime as TEventWithTime,
-  IncrementalSource,
-  MouseInteractions,
-} from '@sentry-internal/rrweb';
-
-import type {Event} from 'sentry/types/event';
-
-export type {serializedNodeWithId} from '@sentry-internal/rrweb-snapshot';
-export type {fullSnapshotEvent, incrementalSnapshotEvent} from '@sentry-internal/rrweb';
-
-export {NodeType} from '@sentry-internal/rrweb-snapshot';
-export {EventType, IncrementalSource} from '@sentry-internal/rrweb';
-
 import type {
-  ReplayBreadcrumbFrame as TRawBreadcrumbFrame,
   ReplayBreadcrumbFrameEvent as TBreadcrumbFrameEvent,
   ReplayOptionFrameEvent as TOptionFrameEvent,
+  ReplayBreadcrumbFrame as TRawBreadcrumbFrame,
   ReplaySpanFrame as TRawSpanFrame,
   ReplaySpanFrameEvent as TSpanFrameEvent,
 } from '@sentry/react';
+import {
+  EventType,
+  IncrementalSource,
+  MouseInteractions,
+  type eventWithTime as TEventWithTime,
+} from '@sentry/rrweb';
 import invariant from 'invariant';
 
-export type Dimensions = {
-  height: number;
-  width: number;
-};
+export type {serializedNodeWithId} from '@sentry/rrweb-snapshot';
+export type {fullSnapshotEvent, incrementalSnapshotEvent} from '@sentry/rrweb';
+
+export {NodeType} from '@sentry/rrweb-snapshot';
+export {EventType, IncrementalSource} from '@sentry/rrweb';
+
+export type Dimensions = {height: number; width: number};
 
 // Extracting WebVitalFrame types from TRawSpanFrame so we can document/support
 // the deprecated `nodeId` data field Moving forward, `nodeIds` is the accepted
@@ -41,9 +35,7 @@ type ReplayWebVitalFrameSdk = Extract<TRawSpanFrame, {op: ReplayWebVitalFrameOps
  * aware of to maintain backwards compatibility, i.e. for
  * replay recordings for SDK version < 8.22.0
  */
-type DeprecatedReplayWebVitalFrameData = {
-  nodeId?: number;
-};
+type DeprecatedReplayWebVitalFrameData = {nodeId?: number};
 interface CompatibleReplayWebVitalFrame extends ReplayWebVitalFrameSdk {
   data: ReplayWebVitalFrameSdk['data'] & DeprecatedReplayWebVitalFrameData;
 }
@@ -56,9 +48,7 @@ export type RawHydrationErrorFrame = {
   category: 'replay.hydrate-error';
   timestamp: number;
   type: string;
-  data?: {
-    url?: string;
-  };
+  data?: {url?: string};
   message?: string;
 };
 
@@ -68,27 +58,9 @@ type StubBreadcrumbTypes = RawHydrationErrorFrame;
 
 // TODO: more types get added here
 type MobileBreadcrumbTypes =
-  | {
-      category: 'ui.tap';
-      data: any;
-      message: string;
-      timestamp: number;
-      type: string;
-    }
-  | {
-      category: 'ui.swipe';
-      data: any;
-      timestamp: number;
-      type: string;
-      message?: string;
-    }
-  | {
-      category: 'ui.scroll';
-      data: any;
-      timestamp: number;
-      type: string;
-      message?: string;
-    }
+  | {category: 'ui.tap'; data: any; message: string; timestamp: number; type: string}
+  | {category: 'ui.swipe'; data: any; timestamp: number; type: string; message?: string}
+  | {category: 'ui.scroll'; data: any; timestamp: number; type: string; message?: string}
   | {
       category: 'device.battery';
       data: {charging: boolean; level: number};
@@ -122,10 +94,7 @@ type ExtraBreadcrumbTypes =
   | MobileBreadcrumbTypes
   | {
       category: 'navigation';
-      data: {
-        to: string;
-        from?: string;
-      };
+      data: {to: string; from?: string};
       message: string;
       timestamp: number;
       type: string; // For compatibility reasons
@@ -135,17 +104,12 @@ export type RawBreadcrumbFrame = TRawBreadcrumbFrame | ExtraBreadcrumbTypes;
 export type BreadcrumbFrameEvent = TBreadcrumbFrameEvent;
 export type RecordingFrame = TEventWithTime;
 export type OptionFrame = TOptionFrameEvent['data']['payload'];
-export type OptionFrameEvent = TOptionFrameEvent;
-export type RawSpanFrame =
-  | Exclude<TRawSpanFrame, {op: ReplayWebVitalFrameOps}>
-  | CompatibleReplayWebVitalFrame;
-export type SpanFrameEvent = TSpanFrameEvent;
-
-export type CustomEvent<T = RecordingFrame> = T extends RecordingFrame & {
-  type: EventType.Custom;
-}
-  ? T
-  : never;
+export type RawSpanFrame = OptionalDescription<
+  Exclude<TRawSpanFrame, {op: ReplayWebVitalFrameOps}> | CompatibleReplayWebVitalFrame
+>;
+export type SpanFrameEvent = Omit<TSpanFrameEvent, 'data'> & {
+  data: Omit<TSpanFrameEvent['data'], 'payload'> & {payload: RawSpanFrame};
+};
 
 export function isRecordingFrame(
   attachment: Record<string, any>
@@ -173,6 +137,14 @@ export function isTouchEndFrame(frame: RecordingFrame) {
     frame.type === EventType.IncrementalSnapshot &&
     'type' in frame.data &&
     frame.data.type === MouseInteractions.TouchEnd
+  );
+}
+
+export function isTouchMoveFrame(frame: RecordingFrame) {
+  return (
+    frame.type === EventType.IncrementalSnapshot &&
+    'source' in frame.data &&
+    frame.data.source === IncrementalSource.TouchMove
   );
 }
 
@@ -214,8 +186,13 @@ export function isFeedbackFrame(frame: ReplayFrame | undefined): frame is Feedba
   return Boolean(frame && 'category' in frame && frame.category === 'feedback');
 }
 
-export function isHydrateCrumb(item: BreadcrumbFrame | Event): item is BreadcrumbFrame {
-  return 'category' in item && item.category === 'replay.hydrate-error';
+export function isHydrateCrumb(item: unknown): item is BreadcrumbFrame {
+  return (
+    typeof item === 'object' &&
+    item !== null &&
+    'category' in item &&
+    item.category === 'replay.hydrate-error'
+  );
 }
 
 export function isSpanFrame(frame: ReplayFrame | undefined): frame is SpanFrame {
@@ -248,47 +225,63 @@ export function isConsoleFrame(frame: BreadcrumbFrame): frame is ConsoleFrame {
   return false;
 }
 
-export function isWebVitalFrame(frame: SpanFrame): frame is WebVitalFrame {
-  return frame.op === 'web-vital';
+export function isWebVitalFrame(frame: ReplayFrame): frame is WebVitalFrame {
+  return isSpanFrame(frame) && frame.op === 'web-vital';
 }
 
 export function isCLSFrame(frame: WebVitalFrame): frame is WebVitalFrame {
   return frame.description === 'cumulative-layout-shift';
 }
 
+/**
+ * Memory spans can arrive with `data.memory` missing or without a numeric heap
+ * size, even though the SDK types require them.
+ */
+export function isMemoryFrame(frame: SpanFrame): frame is MemoryFrame {
+  return (
+    frame.op === 'memory' &&
+    typeof frame.data === 'object' &&
+    frame.data !== null &&
+    'memory' in frame.data &&
+    Number.isFinite(frame.data.memory?.usedJSHeapSize)
+  );
+}
+
 export function isPaintFrame(frame: SpanFrame): frame is PaintFrame {
   return frame.op === 'paint';
 }
 
-export function isDeadClick(frame: SlowClickFrame) {
+export function isSlowClickFrame(frame: BreadcrumbFrame): frame is SlowClickFrame {
   return (
-    ['a', 'button', 'input'].includes(frame.data.node?.tagName.toLowerCase() ?? '') &&
-    frame.data.endReason === 'timeout'
+    frame.category === 'ui.slowClickDetected' &&
+    typeof frame.data === 'object' &&
+    frame.data !== null
+  );
+}
+
+export function isDeadClick(frame: SlowClickFrame) {
+  const node: ClickFrameNode | undefined = frame.data?.node;
+
+  return (
+    ['a', 'button', 'input'].includes(node?.tagName?.toLowerCase() ?? '') &&
+    frame.data?.endReason === 'timeout'
   );
 }
 
 export function isDeadRageClick(frame: SlowClickFrame) {
   return Boolean(
-    isDeadClick(frame) && frame.data.clickCount && frame.data.clickCount >= 5
+    isDeadClick(frame) && frame.data?.clickCount && frame.data.clickCount >= 5
   );
 }
 
 export function isRageClick(frame: MultiClickFrame) {
-  return frame.data.clickCount >= 5;
+  return (frame.data?.clickCount ?? 0) >= 5;
 }
 
 export function isHydrationErrorFrame(
   frame: BreadcrumbFrame
 ): frame is HydrationErrorFrame {
   return frame.category === 'replay.hydrate-error';
-}
-
-export function isBackgroundFrame(frame: ReplayFrame): frame is BreadcrumbFrame {
-  return frame && 'category' in frame && frame.category === 'app.background';
-}
-
-export function isForegroundFrame(frame: ReplayFrame): frame is BreadcrumbFrame {
-  return frame && 'category' in frame && frame.category === 'app.foreground';
 }
 
 type Overwrite<T, U> = Pick<T, Exclude<keyof T, keyof U>> & U;
@@ -308,8 +301,22 @@ type HydratedTimestamp = {
   timestampMs: number;
 };
 
+/**
+ * SDKs sometimes send frames without `data`, even for categories and ops where
+ * the SDK types say it is required.
+ */
+type OptionalData<T> = T extends {data: infer Data} ? Omit<T, 'data'> & {data?: Data} : T;
+
+/**
+ * Span frames can arrive without a `description`, even though the SDK types
+ * say it is required. For example, a `beforeAddRecordingEvent` hook can remove it.
+ */
+type OptionalDescription<T> = T extends {description: infer Description}
+  ? Omit<T, 'description'> & {description?: Description}
+  : T;
+
 type HydratedBreadcrumb<Category extends string> = Overwrite<
-  Extract<TRawBreadcrumbFrame | ExtraBreadcrumbTypes, {category: Category}>,
+  OptionalData<Extract<TRawBreadcrumbFrame | ExtraBreadcrumbTypes, {category: Category}>>,
   HydratedTimestamp
 >;
 
@@ -340,7 +347,7 @@ type HydratedStartEndDate = {
   timestampMs: number;
 };
 type HydratedSpan<Op extends string> = Overwrite<
-  Extract<TRawSpanFrame, {op: Op}>,
+  OptionalDescription<OptionalData<Extract<TRawSpanFrame, {op: Op}>>>,
   HydratedStartEndDate // TODO: do we need `{id:string}` added too?
 >;
 
@@ -367,27 +374,20 @@ export type FeedbackFrame = {
   type: string;
 };
 
-export type ForegroundFrame = HydratedBreadcrumb<'app.foreground'>;
-export type BackgroundFrame = HydratedBreadcrumb<'app.background'>;
-export type BlurFrame = HydratedBreadcrumb<'ui.blur'>;
+export type ClickFrameNode = Partial<
+  NonNullable<NonNullable<SlowClickFrame['data']>['node']>
+>;
+
 export type ClickFrame = HydratedBreadcrumb<'ui.click'>;
 export type TapFrame = HydratedBreadcrumb<'ui.tap'>;
 export type SwipeFrame = HydratedBreadcrumb<'ui.swipe'>;
 export type ScrollFrame = HydratedBreadcrumb<'ui.scroll'>;
 export type ConsoleFrame = HydratedBreadcrumb<'console'>;
-export type FocusFrame = HydratedBreadcrumb<'ui.focus'>;
-export type InputFrame = HydratedBreadcrumb<'ui.input'>;
-export type KeyboardEventFrame = HydratedBreadcrumb<'ui.keyDown'>;
 export type MultiClickFrame = HydratedBreadcrumb<'ui.multiClick'>;
 export type MutationFrame = HydratedBreadcrumb<'replay.mutations'>;
 export type HydrationErrorFrame = Overwrite<
   HydratedBreadcrumb<'replay.hydrate-error'>,
-  {
-    data: {
-      description: string;
-      url?: string;
-    };
-  }
+  {data: {description: string; url?: string}}
 >;
 export type NavFrame = HydratedBreadcrumb<'navigation'>;
 export type SlowClickFrame = HydratedBreadcrumb<'ui.slowClickDetected'>;
@@ -422,19 +422,25 @@ export const BreadcrumbCategories = [
 ];
 
 // Spans
-export type SpanFrame = Overwrite<TRawSpanFrame, HydratedStartEndDate>;
-export type HistoryFrame = HydratedSpan<'navigation.push'>;
+export type SpanFrame = Overwrite<
+  OptionalDescription<TRawSpanFrame>,
+  HydratedStartEndDate
+>;
 export type WebVitalFrame = HydratedSpan<
   | 'largest-contentful-paint'
   | 'cumulative-layout-shift'
   | 'first-input-delay'
   | 'interaction-to-next-paint'
 >;
-export type MemoryFrame = HydratedSpan<'memory'>;
+// Narrowed by `isMemoryFrame`, which only accepts frames with a usable heap size.
+export type MemoryFrame = Overwrite<
+  HydratedSpan<'memory'>,
+  {data: NonNullable<HydratedSpan<'memory'>['data']>}
+>;
 export type NavigationFrame = HydratedSpan<
   'navigation.navigate' | 'navigation.reload' | 'navigation.back_forward'
 >;
-export type PaintFrame = HydratedSpan<'paint'>;
+type PaintFrame = HydratedSpan<'paint'>;
 export type RequestFrame = HydratedSpan<
   'resource.fetch' | 'resource.xhr' | 'resource.http'
 >;
@@ -447,27 +453,13 @@ export type ResourceFrame = HydratedSpan<
   | 'resource.script'
 >;
 
-// This list should match each of the operations used in `HydratedSpan` above
-// And any app-specific types that we hydrate (ie: replay.end).
-export const SpanOps = [
-  'web-vital',
-  'memory',
-  'navigation.back_forward',
-  'navigation.navigate',
-  'navigation.push',
-  'navigation.reload',
-  'paint',
-  'replay.end',
-  'resource.css',
-  'resource.fetch',
-  'resource.iframe',
-  'resource.img',
-  'resource.link',
-  'resource.other',
-  'resource.script',
-  'resource.xhr',
-  'resource.http',
-];
+// OurLogs converted from log to frame for use with jump buttons etc.
+export type OurLogsPseudoFrame = {
+  category: 'ourlogs';
+  offsetMs: number;
+  timestampMs: number;
+  data?: undefined;
+};
 
 /**
  * This is a result of a custom discover query
@@ -477,8 +469,11 @@ export type RawReplayError = {
   id: string;
   issue: string;
   ['issue.id']: number;
+  level: string;
   ['project.name']: string;
-  timestamp: string;
+  // Discover returns ms-precision timestamps in "YYYY-MM-DD HH:MM:SS.sss"
+  // format (no "T", no timezone).
+  timestamp_ms: string;
   title: string;
 };
 
@@ -492,13 +487,14 @@ export type ErrorFrame = Overwrite<
       groupShortId: string;
       label: string;
       labels: string[];
+      level: string;
       projectSlug: string;
     };
     message: string;
   }
 >;
 
-export type ReplayFrame = BreadcrumbFrame | ErrorFrame | SpanFrame;
+export type ReplayFrame = BreadcrumbFrame | ErrorFrame | SpanFrame | OurLogsPseudoFrame;
 
 interface VideoFrame {
   container: string;
@@ -515,11 +511,8 @@ interface VideoFrame {
   width: number;
 }
 
-export interface VideoFrameEvent {
-  data: {
-    payload: VideoFrame;
-    tag: 'video';
-  };
+interface VideoFrameEvent {
+  data: {payload: VideoFrame; tag: 'video'};
   timestamp: number;
   type: EventType.Custom;
 }

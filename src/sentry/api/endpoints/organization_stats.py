@@ -1,27 +1,30 @@
+from rest_framework.exceptions import ParseError
 from rest_framework.request import Request
 from rest_framework.response import Response
 
 from sentry import tsdb
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import EnvironmentMixin, StatsMixin, region_silo_endpoint
+from sentry.api.base import StatsMixin, cell_silo_endpoint
 from sentry.api.bases.organization import OrganizationEndpoint
 from sentry.api.exceptions import ResourceDoesNotExist
+from sentry.api.helpers.environments import get_environment_id
 from sentry.models.environment import Environment
+from sentry.models.organization import Organization
 from sentry.models.project import Project
 from sentry.models.team import Team
 from sentry.tsdb.base import TSDBModel
 
 
-@region_silo_endpoint
-class OrganizationStatsEndpoint(OrganizationEndpoint, EnvironmentMixin, StatsMixin):
+@cell_silo_endpoint
+class OrganizationStatsEndpoint(OrganizationEndpoint, StatsMixin):
     publish_status = {
         # Deprecated APIs remain private until removed
         "GET": ApiPublishStatus.PRIVATE,
     }
-    owner = ApiOwner.ENTERPRISE
+    owner = ApiOwner.FOUNDATIONS
 
-    def get(self, request: Request, organization) -> Response:
+    def get(self, request: Request, organization: Organization) -> Response:
         """
         Retrieve Event Counts for an Organization
         `````````````````````````````````````````
@@ -52,15 +55,21 @@ class OrganizationStatsEndpoint(OrganizationEndpoint, EnvironmentMixin, StatsMix
             team_list = Team.objects.get_for_user(organization=organization, user=request.user)
 
             project_ids = request.GET.getlist("projectID")
+            project_list = []
             if not project_ids:
-                project_list = []
                 for team in team_list:
                     project_list.extend(Project.objects.get_for_user(team=team, user=request.user))
             else:
-                project_list = Project.objects.filter(teams__in=team_list, id__in=project_ids)
+                project_list.extend(Project.objects.filter(teams__in=team_list, id__in=project_ids))
             keys = list({p.id for p in project_list})
         else:
-            raise ValueError("Invalid group: %s" % group)
+            raise ParseError(
+                detail=(
+                    f"group={group} is not supported. Use group=organization for "
+                    "organization-wide statistics or group=project for statistics separated "
+                    "by project."
+                )
+            )
 
         if "id" in request.GET:
             id_filter_set = frozenset(map(int, request.GET.getlist("id")))
@@ -71,7 +80,7 @@ class OrganizationStatsEndpoint(OrganizationEndpoint, EnvironmentMixin, StatsMix
 
         stat_model = None
         stat = request.GET.get("stat", "received")
-        query_kwargs = {}
+        environment_id: int | None = None
         if stat == "received":
             if group == "project":
                 stat_model = TSDBModel.project_total_received
@@ -91,18 +100,23 @@ class OrganizationStatsEndpoint(OrganizationEndpoint, EnvironmentMixin, StatsMix
             if group == "project":
                 stat_model = TSDBModel.project
                 try:
-                    query_kwargs["environment_id"] = self._get_environment_id_from_request(
-                        request, organization.id
-                    )
+                    environment_id = get_environment_id(request, organization.id)
                 except Environment.DoesNotExist:
                     raise ResourceDoesNotExist
 
         if stat_model is None:
-            raise ValueError(f"Invalid group: {group}, stat: {stat}")
-        data = tsdb.get_range(
+            raise ParseError(
+                detail=(
+                    f"stat={stat} is not supported with group={group}. Use stat=received, "
+                    "stat=rejected, or stat=blacklisted. stat=generated is only supported "
+                    "with group=project."
+                )
+            )
+        data: dict[int, list[tuple[int, int]]] | list[tuple[int, int]]
+        data = tsdb.backend.get_range(
             model=stat_model,
             keys=keys,
-            **self._parse_args(request, **query_kwargs),
+            **self._parse_args(request, environment_id=environment_id),
             tenant_ids={"organization_id": organization.id},
         )
 

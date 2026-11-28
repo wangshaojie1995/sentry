@@ -1,8 +1,9 @@
 import {t} from 'sentry/locale';
-import type {IssueCategoryConfigMapping} from 'sentry/utils/issueTypeConfig/types';
 import {Tab} from 'sentry/views/issueDetails/types';
 
-const metricIssueConfig: IssueCategoryConfigMapping = {
+import type {IssueCategoryConfigMapping} from './types';
+
+export const metricIssueConfig: IssueCategoryConfigMapping = {
   _categoryDefaults: {
     actions: {
       archiveUntilOccurrence: {enabled: false},
@@ -14,18 +15,17 @@ const metricIssueConfig: IssueCategoryConfigMapping = {
       resolveInRelease: {enabled: false},
       share: {enabled: true},
     },
-    customCopy: {
-      resolution: t('Back to baseline'),
-      eventUnits: t('Open Periods'),
-    },
+    defaultTimePeriod: {sinceFirstSeen: false},
+    customCopy: {resolution: t('Back to baseline'), eventUnits: t('Open Periods')},
     detector: {
       enabled: true,
       title: t('Metric Alert Detector'),
       ctaText: t('View detector details'),
     },
     header: {
-      filterBar: {enabled: true, fixedEnvironment: false},
+      filterBar: {enabled: true, fixedEnvironment: true},
       graph: {enabled: true, type: 'detector-history'},
+      eventNavigation: {enabled: true},
       tagDistribution: {enabled: false},
       occurrenceSummary: {enabled: false},
     },
@@ -34,6 +34,7 @@ const metricIssueConfig: IssueCategoryConfigMapping = {
       events: {enabled: false},
       openPeriods: {enabled: true},
       checkIns: {enabled: false},
+      uptimeChecks: {enabled: false},
       attachments: {enabled: false},
       userFeedback: {enabled: false},
       replays: {enabled: false},
@@ -46,10 +47,8 @@ const metricIssueConfig: IssueCategoryConfigMapping = {
     similarIssues: {enabled: false},
     usesIssuePlatform: true,
     useOpenPeriodChecks: true,
-    stats: {enabled: false},
+    stats: {enabled: true},
     tags: {enabled: false},
     issueSummary: {enabled: false},
   },
 };
-
-export default metricIssueConfig;

@@ -1,9 +1,10 @@
-import {Button} from 'sentry/components/button';
-import {IconSubscribed} from 'sentry/icons';
+import {IconSubscribed} from '@sentry/icons/subscribed';
+
+import {Button} from '@sentry/scraps/button';
+
 import {t} from 'sentry/locale';
 import type {Group} from 'sentry/types/group';
-
-import {getSubscriptionReason} from '../utils';
+import {getSubscriptionReason} from 'sentry/views/issueDetails/utils';
 
 type Props = {
   group: Group;
@@ -18,7 +19,7 @@ type Props = {
   size?: 'xs' | 'sm';
 };
 
-function SubscribeAction({
+export function SubscribeAction({
   className,
   disabled,
   group,
@@ -33,9 +34,8 @@ function SubscribeAction({
     <Button
       className={className}
       disabled={disabled || disabledNotifications}
-      title={getSubscriptionReason(group)}
-      tooltipProps={{delay: 300}}
-      priority={!disablePriority && group.isSubscribed ? 'primary' : 'default'}
+      tooltipProps={{title: getSubscriptionReason(group), delay: 300}}
+      variant={!disablePriority && group.isSubscribed ? 'primary' : 'secondary'}
       size={size}
       aria-label={t('Subscribe')}
       onClick={onClick}
@@ -43,5 +43,3 @@ function SubscribeAction({
     />
   );
 }
-
-export default SubscribeAction;

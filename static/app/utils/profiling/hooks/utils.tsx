@@ -1,6 +1,6 @@
 import {t} from 'sentry/locale';
 import type {EventsStatsSeries} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import {getAggregateAlias} from 'sentry/utils/discover/fields';
 import {makeFormatTo} from 'sentry/utils/profiling/units/units';
 
@@ -12,7 +12,7 @@ export function formatSort<F extends string>(
   fallback: Sort<F>
 ): Sort<F> {
   value = value || '';
-  const order: Sort<F>['order'] = value[0] === '-' ? 'desc' : 'asc';
+  const order = value[0] === '-' ? 'desc' : 'asc';
   const key = order === 'asc' ? value : value.substring(1);
 
   if (!allowedKeys.includes(key as F)) {
@@ -49,32 +49,16 @@ export function transformStatsResponse<F extends string>(
   // into the proposed update for forward compatibility and ease of use
 
   if (yAxes.length === 0) {
-    return {
-      data: [],
-      meta: {
-        dataset,
-        end: 0,
-        start: 0,
-      },
-      timestamps: [],
-    };
+    return {data: [], meta: {dataset, end: 0, start: 0}, timestamps: []};
   }
 
   if (yAxes.length === 1) {
     const {series, meta, timestamps} = transformSingleSeries(dataset, yAxes[0]!, rawData);
-    return {
-      data: [series],
-      meta,
-      timestamps,
-    };
+    return {data: [series], meta, timestamps};
   }
 
   const data: EventsStatsSeries<F>['data'] = [];
-  let meta: EventsStatsSeries<F>['meta'] = {
-    dataset,
-    end: -1,
-    start: -1,
-  };
+  let meta: EventsStatsSeries<F>['meta'] = {dataset, end: -1, start: -1};
   let timestamps: EventsStatsSeries<F>['timestamps'] = [];
 
   let firstAxis = true;
@@ -106,11 +90,7 @@ export function transformStatsResponse<F extends string>(
     firstAxis = false;
   }
 
-  return {
-    data,
-    meta,
-    timestamps,
-  };
+  return {data, meta, timestamps};
 }
 
 export function transformSingleSeries<F extends string>(
@@ -133,11 +113,7 @@ export function transformSingleSeries<F extends string>(
         ? (value: any) => value || ''
         : (value: any) => value;
 
-  const series: EventsStatsSeries<F>['data'][number] = {
-    axis: yAxis,
-    values: [],
-    label,
-  };
+  const series: EventsStatsSeries<F>['data'][number] = {axis: yAxis, values: [], label};
   const meta: EventsStatsSeries<F>['meta'] = {
     dataset,
     end: rawSeries.end,
@@ -145,16 +121,11 @@ export function transformSingleSeries<F extends string>(
   };
   const timestamps: EventsStatsSeries<F>['timestamps'] = [];
 
-  for (let i = 0; i < rawSeries.data.length; i++) {
-    const [timestamp, value] = rawSeries.data[i];
+  for (const [timestamp, value] of rawSeries.data) {
     // the api has this awkward structure for legacy reason
     series.values.push(formatter(value[0].count as number));
     timestamps.push(timestamp);
   }
 
-  return {
-    series,
-    meta,
-    timestamps,
-  };
+  return {series, meta, timestamps};
 }

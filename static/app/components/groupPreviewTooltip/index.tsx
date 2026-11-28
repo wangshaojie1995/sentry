@@ -1,55 +1,61 @@
-import type {ReactChild} from 'react';
+import type {IssueCategory, IssueType} from 'sentry/types/group';
+import type {Project} from 'sentry/types/project';
+import {getConfigForIssueType} from 'sentry/utils/issueTypeConfig';
 
-import {EvidencePreview} from 'sentry/components/groupPreviewTooltip/evidencePreview';
-import {IssueCategory} from 'sentry/types/group';
-
+import {EvidencePreview} from './evidencePreview';
 import {SpanEvidencePreview} from './spanEvidencePreview';
 import {StackTracePreview} from './stackTracePreview';
 
 type GroupPreviewTooltipProps = {
-  children: ReactChild;
+  children: React.ReactNode;
   groupId: string;
   groupingCurrentLevel?: number;
   issueCategory?: IssueCategory;
-  projectId?: string;
+  issueType?: IssueType;
+  project?: Project;
   query?: string;
 };
 
-function GroupPreviewTooltip({
+export function GroupPreviewTooltip({
   children,
   groupId,
   groupingCurrentLevel,
   issueCategory,
+  issueType,
+  project,
   query,
 }: GroupPreviewTooltipProps) {
   if (!issueCategory) {
     return null;
   }
 
-  switch (issueCategory) {
-    case IssueCategory.ERROR:
-      return (
-        <StackTracePreview
-          groupId={groupId}
-          groupingCurrentLevel={groupingCurrentLevel}
-          query={query}
-        >
-          {children}
-        </StackTracePreview>
-      );
-    case IssueCategory.PERFORMANCE:
-      return (
-        <SpanEvidencePreview groupId={groupId} query={query}>
-          {children}
-        </SpanEvidencePreview>
-      );
-    default:
-      return (
-        <EvidencePreview groupId={groupId} query={query}>
-          {children}
-        </EvidencePreview>
-      );
-  }
-}
+  const issueTypeConfig = project
+    ? getConfigForIssueType({issueCategory, issueType}, project)
+    : null;
 
-export default GroupPreviewTooltip;
+  if (issueTypeConfig?.spanEvidence.enabled) {
+    return (
+      <SpanEvidencePreview groupId={groupId} query={query}>
+        {children}
+      </SpanEvidencePreview>
+    );
+  }
+
+  if (issueTypeConfig?.usesIssuePlatform) {
+    return (
+      <EvidencePreview groupId={groupId} query={query}>
+        {children}
+      </EvidencePreview>
+    );
+  }
+
+  return (
+    <StackTracePreview
+      groupId={groupId}
+      groupingCurrentLevel={groupingCurrentLevel}
+      query={query}
+    >
+      {children}
+    </StackTracePreview>
+  );
+}

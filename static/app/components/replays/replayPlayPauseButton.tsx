@@ -1,32 +1,51 @@
-import type {BaseButtonProps} from 'sentry/components/button';
-import {Button} from 'sentry/components/button';
-import {useReplayContext} from 'sentry/components/replays/replayContext';
-import {IconPause, IconPlay, IconRefresh} from 'sentry/icons';
-import {t} from 'sentry/locale';
+import {IconPause} from '@sentry/icons/pause';
+import {IconPlay} from '@sentry/icons/play';
+import {IconRefresh} from '@sentry/icons/refresh';
 
-function ReplayPlayPauseButton(props: BaseButtonProps & {isLoading?: boolean}) {
+import type {ButtonProps} from '@sentry/scraps/button';
+import {Button} from '@sentry/scraps/button';
+
+import {t} from 'sentry/locale';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {ReplayPlayPauseButton as NewReplayPlayPauseButton} from './player/replayPlayPauseButton';
+import {useReplayContext} from './replayContext';
+
+export function ReplayPlayPauseButton({
+  isLoading,
+  ...props
+}: Partial<ButtonProps> & {isLoading?: boolean}) {
+  const organization = useOrganization();
+  if (organization.features.includes('replay-new-context')) {
+    return <NewReplayPlayPauseButton {...props} />;
+  }
+
+  return <OriginalReplayPlayPauseButton isLoading={isLoading} {...props} />;
+}
+
+function OriginalReplayPlayPauseButton(
+  props: Partial<ButtonProps> & {isLoading?: boolean}
+) {
   const {isFinished, isPlaying, restart, togglePlayPause} = useReplayContext();
 
   return isFinished ? (
     <Button
-      title={t('Restart Replay')}
+      tooltipProps={{title: t('Restart Replay')}}
       icon={<IconRefresh />}
       onClick={restart}
       aria-label={t('Restart Replay')}
-      priority="primary"
+      variant="primary"
       {...props}
     />
   ) : (
     <Button
-      title={isPlaying ? t('Pause') : t('Play')}
+      tooltipProps={{title: isPlaying ? t('Pause') : t('Play')}}
       icon={isPlaying ? <IconPause /> : <IconPlay />}
       onClick={() => togglePlayPause(!isPlaying)}
       aria-label={isPlaying ? t('Pause') : t('Play')}
-      priority="primary"
+      variant="primary"
       disabled={props.isLoading}
       {...props}
     />
   );
 }
-
-export default ReplayPlayPauseButton;

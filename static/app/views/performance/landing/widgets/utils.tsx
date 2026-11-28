@@ -1,13 +1,7 @@
-import type {Organization} from 'sentry/types/organization';
-import localStorage from 'sentry/utils/localStorage';
+import {localStorageWrapper} from 'sentry/utils/localStorage';
 import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
-import type {MetricsEnhancedSettingContext} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
-import {
-  canUseMetricsData,
-  MEPState,
-} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
-
-import type {ProjectPerformanceType} from '../../utils';
+import type {MetricsEnhancedSettingContext} from 'sentry/utils/performance/contexts/useMEPSettingContext';
+import type {ProjectPerformanceType} from 'sentry/views/performance/utils';
 
 import {PerformanceWidgetSetting} from './widgetDefinitions';
 
@@ -28,26 +22,19 @@ export const eventsRequestQueryProps = [
 ] as const;
 
 function setWidgetStorageObject(localObject: Record<string, string>) {
-  localStorage.setItem(getContainerLocalStorageObjectKey, JSON.stringify(localObject));
+  localStorageWrapper.setItem(
+    getContainerLocalStorageObjectKey,
+    JSON.stringify(localObject)
+  );
 }
 
 const mepQueryParamBase: Record<string, string> = {};
 
-export function getMEPQueryParams(
-  mepContext: MetricsEnhancedSettingContext,
-  forceAuto?: boolean
-) {
+export function getMEPQueryParams(mepContext: MetricsEnhancedSettingContext) {
   let queryParams: Record<string, string> = {};
   const base = mepQueryParamBase;
-  if (mepContext.shouldQueryProvideMEPAutoParams || forceAuto) {
-    queryParams = {
-      ...queryParams,
-      ...base,
-      dataset: 'metricsEnhanced',
-    };
-    if (forceAuto) {
-      return queryParams;
-    }
+  if (mepContext.shouldQueryProvideMEPAutoParams) {
+    queryParams = {...queryParams, ...base, dataset: 'metricsEnhanced'};
   }
   if (mepContext.shouldQueryProvideMEPTransactionParams) {
     queryParams = {...queryParams, ...base, dataset: 'discover'};
@@ -60,14 +47,7 @@ export function getMEPQueryParams(
   return isEmptyObject(queryParams) ? undefined : queryParams;
 }
 
-export function getMetricOnlyQueryParams() {
-  return {...mepQueryParamBase, dataset: 'metrics'};
-}
-
-export const WIDGET_MAP_DENY_LIST = [
-  PerformanceWidgetSetting.MOST_RELATED_ERRORS,
-  PerformanceWidgetSetting.MOST_RELATED_ISSUES,
-];
+export const WIDGET_MAP_DENY_LIST = [PerformanceWidgetSetting.MOST_RELATED_ISSUES];
 
 /**
  * Some widgets, such as Related Issues, are inherently not possible w/ metrics at the moment since they use event.type:error under the hood.
@@ -77,7 +57,7 @@ export function getMEPParamsIfApplicable(
   widget: PerformanceWidgetSetting
 ) {
   if (WIDGET_MAP_DENY_LIST.includes(widget)) {
-    return undefined;
+    return;
   }
   return getMEPQueryParams(mepContext);
 }
@@ -91,7 +71,7 @@ const getContainerKey = (
 
 function getWidgetStorageObject() {
   const localObject = JSON.parse(
-    localStorage.getItem(getContainerLocalStorageObjectKey) || '{}'
+    localStorageWrapper.getItem(getContainerLocalStorageObjectKey) || '{}'
   );
   return localObject;
 }
@@ -100,12 +80,8 @@ export const getChartSetting = (
   index: number,
   height: number,
   performanceType: ProjectPerformanceType,
-  defaultType: PerformanceWidgetSetting,
-  forceDefaultChartSetting?: boolean // Used for testing.
+  defaultType: PerformanceWidgetSetting
 ): PerformanceWidgetSetting => {
-  if (forceDefaultChartSetting) {
-    return defaultType;
-  }
   const key = getContainerKey(index, performanceType, height);
   const localObject = getWidgetStorageObject();
   const value = localObject?.[key];
@@ -114,7 +90,7 @@ export const getChartSetting = (
     value &&
     Object.values(PerformanceWidgetSetting).includes(value as PerformanceWidgetSetting)
   ) {
-    const _value: PerformanceWidgetSetting = value as PerformanceWidgetSetting;
+    const _value = value as PerformanceWidgetSetting;
     return _value;
   }
   return defaultType;
@@ -131,26 +107,3 @@ export const _setChartSetting = (
 
   setWidgetStorageObject(localObject);
 };
-
-const DISALLOWED_CHARTS_METRICS = [
-  PerformanceWidgetSetting.DURATION_HISTOGRAM,
-  PerformanceWidgetSetting.FCP_HISTOGRAM,
-  PerformanceWidgetSetting.LCP_HISTOGRAM,
-  PerformanceWidgetSetting.FID_HISTOGRAM,
-];
-
-export function filterAllowedChartsMetrics(
-  organization: Organization,
-  allowedCharts: PerformanceWidgetSetting[],
-  mepSetting: MetricsEnhancedSettingContext
-) {
-  if (
-    !canUseMetricsData(organization) ||
-    organization.features.includes('performance-mep-reintroduce-histograms') ||
-    mepSetting.metricSettingState === MEPState.TRANSACTIONS_ONLY
-  ) {
-    return allowedCharts;
-  }
-
-  return allowedCharts.filter(c => !DISALLOWED_CHARTS_METRICS.includes(c));
-}

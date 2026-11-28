@@ -1,8 +1,11 @@
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {toast} from '@sentry/scraps/toast';
+
 import {Client} from 'sentry/api';
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {UserIdentityConfig} from 'sentry/types/auth';
 import type {User} from 'sentry/types/user';
+import {isDemoModeActive} from 'sentry/utils/demoMode';
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
 import type {ChangeAvatarUser} from 'sentry/views/settings/account/accountDetails';
 
 export async function disconnectIdentity(
@@ -14,16 +17,14 @@ export async function disconnectIdentity(
   try {
     await api.requestPromise(
       `/users/me/user-identities/${identity.category}/${identity.id}/`,
-      {
-        method: 'DELETE',
-      }
+      {method: 'DELETE'}
     );
   } catch {
-    addErrorMessage('Error disconnecting identity');
+    toast.error('Error disconnecting identity');
     return;
   }
 
-  addSuccessMessage(`Disconnected ${identity.provider.name}`);
+  toast.success(`Disconnected ${identity.provider.name}`);
   onSuccess();
 }
 
@@ -46,11 +47,31 @@ export function updateUser(user: User | ChangeAvatarUser) {
   ConfigStore.set('user', {...previousUser, ...user, options});
 }
 
-export async function logout(api: Client, redirectUrl = '/auth/login/') {
+type LogoutOptions = {redirect?: boolean; redirectUrl?: string};
+
+export async function logout(
+  api: Client,
+  {redirect = true, redirectUrl}: LogoutOptions = {}
+) {
   const data = await api.requestPromise('/auth/', {method: 'DELETE'});
 
-  // If there's a URL for SAML Single-logout, redirect back to IdP
-  window.location.assign(data?.sloUrl || redirectUrl);
+  if (data?.sloUrl) {
+    testableWindowLocation.assign(data.sloUrl);
+    return true;
+  }
+
+  if (redirect) {
+    testableWindowLocation.assign(getRedirectUrl(redirectUrl));
+    return true;
+  }
+
+  await api.requestPromise('/auth-v2/csrf/');
+
+  return false;
+}
+
+function getRedirectUrl(redirectUrl = '/auth/login/') {
+  return isDemoModeActive() ? 'https://sentry.io' : redirectUrl;
 }
 
 export function removeAuthenticator(api: Client, userId: string, authId: string) {

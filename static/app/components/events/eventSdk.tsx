@@ -1,16 +1,13 @@
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
-import KeyValueList from './interfaces/keyValueList';
 import {AnnotatedText} from './meta/annotatedText';
 
-type Props = {
-  meta?: Record<any, any>;
-  sdk?: Event['sdk'];
-};
+type Props = {meta?: Record<any, any>; sdk?: Event['sdk']};
 
 export function EventSdk({sdk, meta}: Props) {
   if (!sdk || isEmptyObject(sdk)) {
@@ -18,37 +15,34 @@ export function EventSdk({sdk, meta}: Props) {
   }
 
   return (
-    <InterimSection title={t('SDK')} type={SectionKey.SDK} initialCollapse>
-      <KeyValueList
-        data={[
+    <FoldSection title={t('SDK')} sectionKey={SectionKey.SDK} initialCollapse>
+      <KeyValueTableCard
+        variant="label"
+        contentItems={[
           {
-            key: 'name',
-            subject: t('Name'),
-            value: (
-              <pre className="val-string">
-                {meta?.name?.[''] ? (
-                  <AnnotatedText value={sdk.name} meta={meta?.name?.['']} />
-                ) : (
-                  sdk.name
-                )}
-              </pre>
-            ),
+            item: {
+              key: 'name',
+              subject: t('Name'),
+              value: meta?.name?.[''] ? (
+                <AnnotatedText value={sdk.name} meta={meta?.name?.['']} />
+              ) : (
+                sdk.name
+              ),
+            },
           },
           {
-            key: 'version',
-            subject: t('Version'),
-            value: (
-              <pre className="val-string">
-                {meta?.version?.[''] ? (
-                  <AnnotatedText value={sdk.version} meta={meta?.version?.['']} />
-                ) : (
-                  sdk.version
-                )}
-              </pre>
-            ),
+            item: {
+              key: 'version',
+              subject: t('Version'),
+              value: meta?.version?.[''] ? (
+                <AnnotatedText value={sdk.version} meta={meta?.version?.['']} />
+              ) : (
+                sdk.version
+              ),
+            },
           },
         ]}
       />
-    </InterimSection>
+    </FoldSection>
   );
 }

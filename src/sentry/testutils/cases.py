@@ -1,42 +1,44 @@
 from __future__ import annotations
 
+import copy
 import hashlib
-import importlib.metadata
-import inspect
-import os.path
 import random
 import re
 import time
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from io import BytesIO
-from typing import Any, TypedDict, Union
-from unittest import mock
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, Union, cast
+from unittest import TestLoader, mock
 from urllib.parse import urlencode
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zlib import compress
 
+import click
 import pytest
 import requests
 import responses
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from django.conf import settings
 from django.contrib.auth import login
 from django.contrib.auth.models import AnonymousUser
 from django.core import signing
 from django.core.cache import cache
-from django.db import connection, connections
+from django.db import connections
 from django.db.migrations.executor import MigrationExecutor
-from django.http import HttpRequest
-from django.test import RequestFactory
+from django.db.migrations.state import ProjectState
+from django.db.models import QuerySet
+from django.http import HttpRequest, HttpResponse, HttpResponseBase
+from django.test import RequestFactory, override_settings
 from django.test import TestCase as DjangoTestCase
 from django.test import TransactionTestCase as DjangoTransactionTestCase
-from django.test import override_settings
 from django.urls import resolve, reverse
 from django.utils import timezone
 from django.utils.functional import cached_property
+from google.protobuf.timestamp_pb2 import Timestamp
 from requests.utils import CaseInsensitiveDict, get_encoding_from_headers
 from rest_framework import status
 from rest_framework.request import Request
@@ -49,18 +51,27 @@ from sentry_kafka_schemas.schema_types.uptime_results_v1 import (
     REQUESTTYPE_HEAD,
     CheckResult,
     CheckStatus,
+    CheckStatusReason,
 )
+from sentry_protos.snuba.v1.request_common_pb2 import (
+    TRACE_ITEM_TYPE_OCCURRENCE,
+    TraceItemType,
+)
+from sentry_protos.snuba.v1.trace_item_pb2 import AnyValue, TraceItem
 from sentry_relay.consts import SPAN_STATUS_NAME_TO_CODE
 from slack_sdk.web import SlackResponse
 from snuba_sdk import Granularity, Limit, Offset
 from snuba_sdk.conditions import BooleanCondition, Condition, ConditionGroup
 
-from sentry import auth, eventstore
+from sentry import auth
 from sentry.api.serializers.models.dashboard import DATASET_SOURCES
 from sentry.auth.authenticators.totp import TotpInterface
+from sentry.auth.principal import set_request_principal
 from sentry.auth.provider import Provider
 from sentry.auth.providers.dummy import DummyProvider
-from sentry.auth.providers.saml2.activedirectory.apps import ACTIVE_DIRECTORY_PROVIDER_NAME
+from sentry.auth.providers.saml2.activedirectory.apps import (
+    ACTIVE_DIRECTORY_PROVIDER_NAME,
+)
 from sentry.auth.staff import COOKIE_DOMAIN as STAFF_COOKIE_DOMAIN
 from sentry.auth.staff import COOKIE_NAME as STAFF_COOKIE_NAME
 from sentry.auth.staff import COOKIE_PATH as STAFF_COOKIE_PATH
@@ -75,8 +86,12 @@ from sentry.auth.superuser import COOKIE_SECURE as SU_COOKIE_SECURE
 from sentry.auth.superuser import SUPERUSER_ORG_ID, Superuser
 from sentry.conf.types.kafka_definition import Topic, get_topic_codec
 from sentry.event_manager import EventManager
-from sentry.eventstore.models import Event
+from sentry.eventstream.item_helpers import (
+    _encode_attribute_data,
+    _gather_attribute_data_from_event_data,
+)
 from sentry.eventstream.snuba import SnubaEventStream
+from sentry.issue_detection.performance_detection import detect_performance_problems
 from sentry.issues.grouptype import (
     NoiseConfig,
     PerformanceFileIOMainThreadGroupType,
@@ -103,17 +118,20 @@ from sentry.models.project import Project
 from sentry.models.release import Release
 from sentry.models.releasecommit import ReleaseCommit
 from sentry.models.repository import Repository
-from sentry.models.rule import RuleSource
-from sentry.monitors.models import Monitor, MonitorEnvironment, MonitorType, ScheduleType
-from sentry.notifications.models.notificationsettingoption import NotificationSettingOption
-from sentry.notifications.models.notificationsettingprovider import NotificationSettingProvider
+from sentry.models.rule import Rule, RuleSource
+from sentry.monitors.models import Monitor, MonitorEnvironment, ScheduleType
+from sentry.notifications.models.notificationsettingoption import (
+    NotificationSettingOption,
+)
+from sentry.notifications.models.notificationsettingprovider import (
+    NotificationSettingProvider,
+)
 from sentry.notifications.notifications.base import alert_page_needs_org_id
 from sentry.notifications.types import FineTuningAPIKey
 from sentry.organizations.services.organization.serial import serialize_rpc_organization
-from sentry.plugins.base import plugins
-from sentry.projects.project_rules.creator import ProjectRuleCreator
 from sentry.replays.lib.event_linking import transform_event_for_linking_payload
 from sentry.replays.models import ReplayRecordingSegment
+from sentry.rules.actions.base import EventAction
 from sentry.search.events.constants import (
     METRIC_FRUSTRATED_TAG_VALUE,
     METRIC_SATISFACTION_TAG_KEY,
@@ -124,28 +142,33 @@ from sentry.search.events.constants import (
 )
 from sentry.sentry_metrics import indexer
 from sentry.sentry_metrics.aggregation_option_registry import AggregationOption
-from sentry.sentry_metrics.configuration import UseCaseKey
-from sentry.sentry_metrics.use_case_id_registry import METRIC_PATH_MAPPING, UseCaseID
+from sentry.sentry_metrics.use_case_id_registry import UseCaseID
+from sentry.services import eventstore
+from sentry.services.eventstore.models import Event, GroupEvent
 from sentry.silo.base import SiloMode, SingleProcessSiloModeState
 from sentry.snuba.dataset import EntityKey
 from sentry.snuba.metrics.datasource import get_series
 from sentry.snuba.metrics.extraction import OnDemandMetricSpec
-from sentry.snuba.metrics.naming_layer.public import TransactionMetricKey
+from sentry.snuba.metrics.naming_layer.public import SpanMetricKey
 from sentry.tagstore.snuba.backend import SnubaTagStorage
 from sentry.testutils.factories import get_fixture_path
 from sentry.testutils.helpers.datetime import before_now
+from sentry.testutils.helpers.eap import EAPClient
 from sentry.testutils.helpers.notifications import TEST_ISSUE_OCCURRENCE
+from sentry.testutils.helpers.response import is_drf_response
 from sentry.testutils.helpers.slack import install_slack
+from sentry.testutils.helpers.uptime import MOCK_ASSERTION_FAILURE_DATA
 from sentry.testutils.pytest.selenium import Browser
+from sentry.uptime.types import IncidentStatus
 from sentry.users.models.identity import Identity, IdentityProvider, IdentityStatus
 from sentry.users.models.user import User
 from sentry.users.models.user_option import UserOption
 from sentry.users.models.useremail import UserEmail
 from sentry.utils import json
 from sentry.utils.auth import SsoSession
+from sentry.utils.eap import EAP_ITEMS_INSERT_ENDPOINT, hex_to_item_id
 from sentry.utils.json import dumps_htmlsafe
-from sentry.utils.performance_issues.performance_detection import detect_performance_problems
-from sentry.utils.retries import TimedRetryPolicy
+from sentry.utils.not_set import NOT_SET, NotSet, default_if_not_set
 from sentry.utils.samples import load_data
 from sentry.utils.snuba import _snuba_pool
 
@@ -158,13 +181,33 @@ from ..snuba.metrics import (
     MetricOrderByField,
     get_date_range,
 )
-from ..snuba.metrics.naming_layer.mri import SessionMRI, TransactionMRI, parse_mri
+from ..snuba.metrics.naming_layer.mri import SessionMRI, SpanMRI, TransactionMRI, parse_mri
 from .asserts import assert_status_code
 from .factories import Factories
 from .fixtures import Fixtures
-from .helpers import AuthProvider, Feature, TaskRunner, override_options
+from .helpers import Feature, TaskRunner, override_options
 from .silo import assume_test_silo_mode
 from .skips import requires_snuba
+
+if TYPE_CHECKING:
+    from django.db.migrations.state import StateApps
+    from pytest_django.fixtures import DjangoCaptureOnCommitCallbacks
+
+    from sentry.integrations.base import IntegrationProvider
+    from sentry.issue_detection.performance_problem import PerformanceProblem
+    from sentry.issues.grouptype import GroupType
+    from sentry.mail.adapter import MailAdapter
+    from sentry.models.commitfilechange import CommitFileChange
+    from sentry.models.dashboard_widget import DashboardWidgetQuery
+    from sentry.models.deletedproject import DeletedProject
+    from sentry.models.deletedteam import DeletedTeam
+    from sentry.models.group import Group
+    from sentry.models.releaseheadcommit import ReleaseHeadCommit
+    from sentry.models.team import Team
+    from sentry.replays.lib.event_linking import EventLinkKafkaMessage
+    from sentry.testutils.pytest.savepoints import SavepointUsage
+    from sentry.testutils.pytest.stale_database_reads import StaleDatabaseReads
+    from sentry.users.services.user import RpcUser
 
 __all__ = (
     "TestCase",
@@ -198,28 +241,35 @@ __all__ = (
     "MonitorIngestTestCase",
 )
 
-from ..types.region import get_region_by_name
+from ..types.cell import get_cell_by_name
 
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 6.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2228.0 Safari/537.36"
-
-DETECT_TESTCASE_MISUSE = os.environ.get("SENTRY_DETECT_TESTCASE_MISUSE") == "1"
-SILENCE_MIXED_TESTCASE_MISUSE = os.environ.get("SENTRY_SILENCE_MIXED_TESTCASE_MISUSE") == "1"
 
 SessionOrTransactionMRI = Union[SessionMRI, TransactionMRI]
 
 
-class BaseTestCase(Fixtures):
-    @pytest.fixture(autouse=True)
-    def setup_dummy_auth_provider(self):
-        auth.register("dummy", DummyProvider)
-        yield
-        auth.unregister("dummy", DummyProvider)
+class _ElevatedRequest(Protocol):
+    staff: Staff
+    superuser: Superuser
+    successful_authenticator: object | None
 
-    def tasks(self):
+
+class BaseTestCase(Fixtures):
+    client: Any
+
+    @pytest.fixture(autouse=True)
+    def setup_dummy_auth_provider(self) -> Generator[None]:
+        auth.register(DummyProvider)
+        yield
+        auth.unregister(DummyProvider)
+
+    def tasks(self) -> AbstractContextManager[None]:
         return TaskRunner()
 
     @pytest.fixture(autouse=True)
-    def polyfill_capture_on_commit_callbacks(self, django_capture_on_commit_callbacks):
+    def polyfill_capture_on_commit_callbacks(
+        self, django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks
+    ) -> None:
         """
         https://pytest-django.readthedocs.io/en/latest/helpers.html#django_capture_on_commit_callbacks
 
@@ -229,25 +279,25 @@ class BaseTestCase(Fixtures):
         self.capture_on_commit_callbacks = django_capture_on_commit_callbacks
 
     @pytest.fixture(autouse=True)
-    def expose_stale_database_reads(self, stale_database_reads):
+    def expose_stale_database_reads(self, stale_database_reads: StaleDatabaseReads) -> None:
         self.stale_database_reads = stale_database_reads
 
-    def feature(self, names):
+    @pytest.fixture(autouse=True)
+    def expose_savepoint_usage(self, savepoint_usage: SavepointUsage) -> None:
+        self.savepoint_usage = savepoint_usage
+
+    def feature(
+        self, names: str | Iterable[str] | dict[str, bool | list[str]]
+    ) -> AbstractContextManager[None]:
         """
         >>> with self.feature({'feature:name': True})
         >>>     # ...
         """
         return Feature(names)
 
-    def auth_provider(self, name, cls):
-        """
-        >>> with self.auth_provider('name', Provider)
-        >>>     # ...
-        """
-        return AuthProvider(name, cls)
-
-    def save_session(self):
+    def save_session(self) -> None:
         self.session.save()
+        assert self.session.session_key is not None
         self.save_cookie(
             name=settings.SESSION_COOKIE_NAME,
             value=self.session.session_key,
@@ -258,20 +308,20 @@ class BaseTestCase(Fixtures):
             expires=None,
         )
 
-    def save_cookie(self, name, value, **params):
+    def save_cookie(self, name: str, value: str, **params: Any) -> None:
         self.client.cookies[name] = value
         self.client.cookies[name].update({k.replace("_", "-"): v for k, v in params.items()})
 
     def make_request(
         self,
-        user=None,
-        auth=None,
-        method="get",
-        is_superuser=False,
-        is_staff=False,
-        path="/",
-        secure_scheme=False,
-        subdomain=None,
+        user: User | RpcUser | AnonymousUser | None = None,
+        auth: Any = None,
+        method: str = "get",
+        is_superuser: bool | None = False,
+        is_staff: bool | None = False,
+        path: str = "/",
+        secure_scheme: bool = False,
+        subdomain: str | None = None,
         *,
         GET: dict[str, str] | None = None,
     ) -> HttpRequest:
@@ -282,66 +332,64 @@ class BaseTestCase(Fixtures):
         request.META["SERVER_NAME"] = "testserver"
         request.META["SERVER_PORT"] = 80
         if secure_scheme:
+            assert settings.SECURE_PROXY_SSL_HEADER is not None
             secure_header = settings.SECURE_PROXY_SSL_HEADER
             request.META[secure_header[0]] = secure_header[1]
 
         # order matters here, session -> user -> other things
         request.session = self.session
-        request.auth = auth
-        request.user = user or AnonymousUser()
+        set_request_principal(request, user or AnonymousUser(), auth)
         # must happen after request.user/request.session is populated
-        request.superuser = Superuser(request)
-        request.staff = Staff(request)
+        elevated_request = cast("_ElevatedRequest", request)
+        elevated_request.superuser = Superuser(request)
+        elevated_request.staff = Staff(request)
         if is_superuser:
             # XXX: this is gross, but it's a one-off and apis change only once in a great while
-            request.superuser.set_logged_in(user)
-        request.is_superuser = lambda: request.superuser.is_active
+            elevated_request.superuser.set_logged_in(cast("User", user))
 
         if is_staff:
-            request.staff.set_logged_in(user)
-        request.successful_authenticator = None
+            elevated_request.staff.set_logged_in(cast("User", user))
+        elevated_request.successful_authenticator = None
         return request
 
     # TODO(dcramer): ideally superuser_sso would be False by default, but that would require
     # a lot of tests changing
-    @TimedRetryPolicy.wrap(timeout=5)
     def login_as(
         self,
-        user,
-        organization_id=None,
-        organization_ids=None,
-        superuser=False,
-        staff=False,
-        staff_sso=True,
-        superuser_sso=True,
-    ):
+        user: User | OrganizationMember,
+        organization_id: int | None = None,
+        organization_ids: Iterable[int] | None = None,
+        superuser: bool = False,
+        staff: bool = False,
+        staff_sso: bool = True,
+        superuser_sso: bool = True,
+    ) -> None:
         if isinstance(user, OrganizationMember):
             with assume_test_silo_mode(SiloMode.CONTROL):
+                assert user.user_id is not None
                 user = User.objects.get(id=user.user_id)
 
         user.backend = settings.AUTHENTICATION_BACKENDS[0]
 
         request = self.make_request()
+        elevated_request = cast(_ElevatedRequest, request)
         with assume_test_silo_mode(SiloMode.CONTROL):
             login(request, user)
-        request.user = user
+        set_request_principal(request, user, request.auth)
 
-        if organization_ids is None:
-            organization_ids = set()
-        else:
-            organization_ids = set(organization_ids)
+        org_ids: set[int] = set(organization_ids) if organization_ids is not None else set()
         if superuser and superuser_sso is not False:
             if SUPERUSER_ORG_ID:
-                organization_ids.add(SUPERUSER_ORG_ID)
+                org_ids.add(SUPERUSER_ORG_ID)
         if staff and staff_sso is not False:
             if STAFF_ORG_ID:
-                organization_ids.add(SUPERUSER_ORG_ID)
+                org_ids.add(cast(int, SUPERUSER_ORG_ID))
         if organization_id:
-            organization_ids.add(organization_id)
+            org_ids.add(organization_id)
 
         # TODO(dcramer): ideally this would get abstracted
-        if organization_ids:
-            for o in organization_ids:
+        if org_ids:
+            for o in org_ids:
                 sso_session = SsoSession.create(o)
                 self.session[sso_session.session_key] = sso_session.to_dict()
 
@@ -350,15 +398,17 @@ class BaseTestCase(Fixtures):
         # superuser-only code
         if not superuser:
             # XXX(dcramer): we're calling the internal method to avoid logging
-            request.superuser._set_logged_out()
+            elevated_request.superuser._set_logged_out()
         elif request.user.is_superuser and superuser:
-            request.superuser.set_logged_in(request.user)
+            elevated_request.superuser.set_logged_in(request.user)
             # XXX(dcramer): awful hack to ensure future attempts to instantiate
             # the Superuser object are successful
             self.save_cookie(
                 name=SU_COOKIE_NAME,
                 value=signing.get_cookie_signer(salt=SU_COOKIE_NAME + SU_COOKIE_SALT).sign(
-                    request.superuser.token
+                    elevated_request.superuser.token
+                    if elevated_request.superuser.token is not None
+                    else ""
                 ),
                 max_age=None,
                 path=SU_COOKIE_PATH,
@@ -368,13 +418,14 @@ class BaseTestCase(Fixtures):
             )
         # XXX(schew2381): Same as above, but for staff
         if not staff:
-            request.staff._set_logged_out()
+            elevated_request.staff._set_logged_out()
         elif request.user.is_staff and staff:
-            request.staff.set_logged_in(request.user)
+            elevated_request.staff.set_logged_in(request.user)
+            assert elevated_request.staff.token is not None
             self.save_cookie(
                 name=STAFF_COOKIE_NAME,
                 value=signing.get_cookie_signer(salt=STAFF_COOKIE_NAME + STAFF_COOKIE_SALT).sign(
-                    request.staff.token
+                    elevated_request.staff.token
                 ),
                 max_age=None,
                 path=STAFF_COOKIE_PATH,
@@ -385,28 +436,37 @@ class BaseTestCase(Fixtures):
         # Save the session values.
         self.save_session()
 
-    def load_fixture(self, filepath):
+    def load_fixture(self, filepath: str) -> bytes:
         with open(get_fixture_path(filepath), "rb") as fp:
             return fp.read()
 
-    def _pre_setup(self):
-        super()._pre_setup()
+    @classmethod
+    def _pre_setup(cls) -> None:
+        parent_pre_setup = getattr(super(), "_pre_setup", None)
+        if parent_pre_setup is not None:
+            parent_pre_setup()
 
         cache.clear()
         ProjectOption.objects.clear_local_cache()
         GroupMeta.objects.clear_local_cache()
 
-    def _post_teardown(self):
-        super()._post_teardown()
+    def _post_teardown(self) -> None:
+        parent_post_teardown = getattr(super(), "_post_teardown", None)
+        if parent_post_teardown is not None:
+            parent_post_teardown()
 
-    def options(self, options):
+    def options(self, options: Mapping[str, object]) -> AbstractContextManager[None]:
         """
         A context manager that temporarily sets a global option and reverts
         back to the original value when exiting the context.
         """
         return override_options(options)
 
-    def assert_valid_deleted_log(self, deleted_log, original_object):
+    def assert_valid_deleted_log(
+        self,
+        deleted_log: DeletedOrganization | DeletedProject | DeletedTeam,
+        original_object: Organization | Project | Team,
+    ) -> None:
         assert deleted_log is not None
         assert original_object.name == deleted_log.name
 
@@ -414,28 +474,30 @@ class BaseTestCase(Fixtures):
         assert deleted_log.slug == original_object.slug
 
         if not isinstance(deleted_log, DeletedOrganization):
+            assert not isinstance(original_object, Organization)
             assert deleted_log.organization_id == original_object.organization.id
             assert deleted_log.organization_name == original_object.organization.name
             assert deleted_log.organization_slug == original_object.organization.slug
 
+        assert deleted_log.date_created is not None
+        assert deleted_log.date_deleted is not None
         assert deleted_log.date_created == original_object.date_added
         assert deleted_log.date_deleted >= deleted_log.date_created
 
-    def get_mock_uuid(self):
+    def get_mock_uuid(self, hex_value: str = "abc123") -> type[object]:
         class uuid:
-            hex = "abc123"
+            hex = hex_value
             bytes = b"\x00\x01\x02"
 
         return uuid
 
 
-@override_settings(ROOT_URLCONF="sentry.web.urls")
 class TestCase(BaseTestCase, DjangoTestCase):
     # We need Django to flush all databases.
     databases: set[str] | str = "__all__"
 
     @contextmanager
-    def auto_select_silo_mode_on_redirects(self):
+    def auto_select_silo_mode_on_redirects(self) -> Iterator[None]:
         """
         Tests that utilize follow=True may follow redirects between silo modes.  This isn't ideal but convenient for
         testing certain work flows.  Using this context manager, the silo mode in the test will swap automatically
@@ -452,87 +514,20 @@ class TestCase(BaseTestCase, DjangoTestCase):
                     for mode in endpoint_silo_limit.modes:
                         if mode is SiloMode.MONOLITH or mode is SiloMode.get_current_mode():
                             continue
-                        region = None
-                        if mode is SiloMode.REGION:
+                        cell = None
+                        if mode is SiloMode.CELL:
                             # TODO: Can we infer the correct region here?  would need to package up the
                             # the request dictionary into a higher level object, which also involves invoking
                             # _base_environ and maybe other logic buried in Client.....
-                            region = get_region_by_name(settings.SENTRY_MONOLITH_REGION)
+                            cell = get_cell_by_name(settings.SENTRY_FALLBACK_CELL)
                         with (
                             SingleProcessSiloModeState.exit(),
-                            SingleProcessSiloModeState.enter(mode, region),
+                            SingleProcessSiloModeState.enter(mode, cell),
                         ):
                             return old_request(**request)
             return old_request(**request)
 
         with mock.patch.object(self.client, "request", new=request):
-            yield
-
-    # Ensure that testcases that ask for DB setup actually make use of the
-    # DB. If they don't, they're wasting CI time.
-    if DETECT_TESTCASE_MISUSE:
-
-        @pytest.fixture(autouse=True, scope="class")
-        def _require_db_usage(self, request):
-            class State:
-                used_db = {}
-                base = request.cls
-
-            state = State()
-
-            yield state
-
-            did_not_use = set()
-            did_use = set()
-            for name, used in state.used_db.items():
-                if used:
-                    did_use.add(name)
-                else:
-                    did_not_use.add(name)
-
-            if did_not_use and not did_use:
-                pytest.fail(
-                    f"none of the test functions in {state.base} used the DB! Use `unittest.TestCase` "
-                    f"instead of `sentry.testutils.TestCase` for those kinds of tests."
-                )
-            elif did_not_use and did_use and not SILENCE_MIXED_TESTCASE_MISUSE:
-                pytest.fail(
-                    f"Some of the test functions in {state.base} used the DB and some did not! "
-                    f"test functions using the db: {did_use}\n"
-                    f"Use `unittest.TestCase` instead of `sentry.testutils.TestCase` for the tests not using the db."
-                )
-
-        @pytest.fixture(autouse=True, scope="function")
-        def _check_function_for_db(self, request, monkeypatch, _require_db_usage):
-            from django.db.backends.base.base import BaseDatabaseWrapper
-
-            real_ensure_connection = BaseDatabaseWrapper.ensure_connection
-
-            state = _require_db_usage
-
-            def ensure_connection(*args, **kwargs):
-                for info in inspect.stack():
-                    frame = info.frame
-                    try:
-                        first_arg_name = frame.f_code.co_varnames[0]
-                        first_arg = frame.f_locals[first_arg_name]
-                    except LookupError:
-                        continue
-
-                    # make an exact check here for two reasons.  One is that this is
-                    # good enough as we do not expect subclasses, secondly however because
-                    # it turns out doing an isinstance check on untrusted input can cause
-                    # bad things to happen because it's hookable.  In particular this
-                    # blows through max recursion limits here if it encounters certain types
-                    # of broken lazy proxy objects.
-                    if type(first_arg) is state.base and info.function in state.used_db:
-                        state.used_db[info.function] = True
-                        break
-
-                return real_ensure_connection(*args, **kwargs)
-
-            monkeypatch.setattr(BaseDatabaseWrapper, "ensure_connection", ensure_connection)
-            state.used_db[request.function.__name__] = False
             yield
 
 
@@ -547,17 +542,17 @@ class PerformanceIssueTestCase(BaseTestCase):
 
     def create_performance_issue(
         self,
-        tags=None,
-        contexts=None,
-        fingerprint=None,
-        transaction=None,
-        event_data=None,
-        issue_type=None,
-        noise_limit=0,
-        project_id=None,
-        detector_option="performance.issues.n_plus_one_db.problem-creation",
-        user_data=None,
-    ):
+        tags: dict[str, Any] | None = None,
+        contexts: dict[str, Any] | None = None,
+        fingerprint: str | None = None,
+        transaction: str | None = None,
+        event_data: dict[str, Any] | None = None,
+        issue_type: type[GroupType] | None = None,
+        noise_limit: int = 0,
+        project_id: int | None = None,
+        detector_option: str = "performance.issues.n_plus_one_db.problem-creation",
+        user_data: dict[str, Any] | None = None,
+    ) -> Event | GroupEvent:
         if issue_type is None:
             issue_type = PerformanceNPlusOneGroupType
         if event_data is None:
@@ -565,6 +560,7 @@ class PerformanceIssueTestCase(BaseTestCase):
                 "transaction-n-plus-one",
                 timestamp=before_now(minutes=10),
             )
+            assert event_data is not None
         if tags is not None:
             event_data["tags"] = tags
         if contexts is not None:
@@ -580,11 +576,11 @@ class PerformanceIssueTestCase(BaseTestCase):
         perf_event_manager.normalize()
 
         def detect_performance_problems_interceptor(
-            data: Event, project: Project, is_standalone_spans: bool = False
-        ):
-            perf_problems = detect_performance_problems(
-                data, project, is_standalone_spans=is_standalone_spans
-            )
+            data: dict[str, Any],
+            project: Project,
+            standalone: bool = False,
+        ) -> list[PerformanceProblem]:
+            perf_problems = detect_performance_problems(data, project, standalone=standalone)
             if fingerprint:
                 for perf_problem in perf_problems:
                     perf_problem.fingerprint = fingerprint
@@ -608,14 +604,18 @@ class PerformanceIssueTestCase(BaseTestCase):
                 {"performance.issues.all.problem-detection": 1.0, detector_option: 1.0}
             ),
         ):
-            event = perf_event_manager.save(project_id)
+            stored_event = perf_event_manager.save(project_id)
             if mock_eventstream.call_args:
-                event = event.for_group(mock_eventstream.call_args[0][2].group)
-                event.occurrence = mock_eventstream.call_args[0][1]
-            return event
+                group_event = stored_event.for_group(mock_eventstream.call_args[0][2].group)
+                group_event.occurrence = mock_eventstream.call_args[0][1]
+                return group_event
+            return stored_event
 
 
 class APITestCaseMixin:
+    client: Any
+    method: str
+
     """
     Extend APITestCase to inherit access to `client`, an object with methods
     that simulate API calls to Sentry, and the helper `get_response`, which
@@ -627,10 +627,10 @@ class APITestCaseMixin:
     """
 
     @property
-    def endpoint(self):
+    def endpoint(self) -> str:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    def get_response(self, *args, **params):
+    def get_response(self, *args: Any, **params: Any) -> Response:
         """
         Simulate an API call to the test case's URI and method.
 
@@ -664,9 +664,10 @@ class APITestCaseMixin:
         data = raw_data or params
         method = params.pop("method", self.method).lower()
 
-        return getattr(self.client, method)(url, format=format, data=data, **headers)
+        response: Response = getattr(self.client, method)(url, format=format, data=data, **headers)
+        return response
 
-    def get_success_response(self, *args, **params):
+    def get_success_response(self, *args: Any, **params: Any) -> Response:
         """
         Call `get_response` (see above) and assert the response's status code.
 
@@ -701,7 +702,7 @@ class APITestCaseMixin:
 
         return response
 
-    def get_error_response(self, *args, **params):
+    def get_error_response(self, *args: Any, **params: Any) -> Response:
         """
         Call `get_response` (see above) and assert that the response's status
         code is an error code. Basically it's syntactic sugar.
@@ -725,32 +726,24 @@ class APITestCaseMixin:
 
         return response
 
-    def get_cursor_headers(self, response):
+    def get_cursor_headers(self, response: Response) -> list[str]:
+        link_header = response.get("link")
+        assert link_header is not None
         return [
             link["cursor"]
             for link in requests.utils.parse_header_links(
-                response.get("link").rstrip(">").replace(">,<", ",<")
+                link_header.rstrip(">").replace(">,<", ",<")
             )
         ]
 
-    # The analytics event `name` was called with `kwargs` being a subset of its properties
-    def analytics_called_with_args(self, fn, name, **kwargs):
-        for call_args, call_kwargs in fn.call_args_list:
-            event_name = call_args[0]
-            if event_name == name:
-                assert all(call_kwargs.get(key, None) == val for key, val in kwargs.items())
-                return True
-        return False
-
     @contextmanager
-    def api_gateway_proxy_stubbed(self):
+    def api_gateway_proxy_stubbed(self) -> Iterator[None]:
         """Mocks a fake api gateway proxy that redirects via Client objects"""
 
         def proxy_raw_request(
             method: str,
             url: str,
             headers: Mapping[str, str],
-            params: Mapping[str, str] | None,
             data: Any,
             **kwds: Any,
         ) -> requests.Response:
@@ -760,12 +753,14 @@ class APITestCaseMixin:
             extra: Mapping[str, Any] = {
                 f"HTTP_{k.replace('-', '_').upper()}": v for k, v in headers.items()
             }
-            if params:
-                url += "?" + urlencode(params)
-            with assume_test_silo_mode(SiloMode.REGION):
+            with assume_test_silo_mode(SiloMode.CELL):
                 resp = getattr(client, method.lower())(
                     url, b"".join(data), headers["Content-Type"], **extra
                 )
+            # The proxy streams this response via `iter_content()`, which reads
+            # from `.raw`. A Django test client response has no such stream, so
+            # `.raw` must be a real byte stream or streaming breaks here while
+            # still working against a live socket in production.
             response = requests.Response()
             response.status_code = resp.status_code
             response.headers = CaseInsensitiveDict(resp.headers)
@@ -784,6 +779,7 @@ class APITestCase(BaseTestCase, BaseAPITestCase, APITestCaseMixin):
     # We need Django to flush all databases.
     databases: set[str] | str = "__all__"
 
+    client_class = EAPClient
     method = "get"
 
 
@@ -791,40 +787,50 @@ class APITransactionTestCase(BaseTestCase, BaseAPITransactionTestCase, APITestCa
     # We need Django to flush all databases.
     databases: set[str] | str = "__all__"
 
+    client_class = EAPClient
     method = "get"
 
 
 class TwoFactorAPITestCase(APITestCase):
     @cached_property
-    def path_2fa(self):
+    def path_2fa(self) -> str:
         return reverse("sentry-account-settings-security")
 
-    def enable_org_2fa(self, organization):
-        organization.flags.require_2fa = True
-        organization.save()
+    def enable_org_2fa(self, organization: Organization) -> None:
+        with assume_test_silo_mode(SiloMode.CELL):
+            organization.flags.require_2fa = True
+            organization.save()
 
-    def api_enable_org_2fa(self, organization, user):
+    def api_enable_org_2fa(self, organization: Organization, user: User) -> Response:
         self.login_as(user)
         url = reverse(
             "sentry-api-0-organization-details",
             kwargs={"organization_id_or_slug": organization.slug},
         )
-        return self.client.put(url, data={"require2FA": True})
+        response: Response = self.client.put(url, data={"require2FA": True})
+        return response
 
-    def api_disable_org_2fa(self, organization, user):
+    def api_disable_org_2fa(self, organization: Organization, user: User) -> Response:
         url = reverse(
             "sentry-api-0-organization-details",
             kwargs={"organization_id_or_slug": organization.slug},
         )
-        return self.client.put(url, data={"require2FA": False})
+        response: Response = self.client.put(url, data={"require2FA": False})
+        return response
 
-    def assert_can_enable_org_2fa(self, organization, user, status_code=200):
+    def assert_can_enable_org_2fa(
+        self, organization: Organization, user: User, status_code: int = 200
+    ) -> None:
         self.__helper_enable_organization_2fa(organization, user, status_code)
 
-    def assert_cannot_enable_org_2fa(self, organization, user, status_code, err_msg=None):
+    def assert_cannot_enable_org_2fa(
+        self, organization: Organization, user: User, status_code: int, err_msg: str | None = None
+    ) -> None:
         self.__helper_enable_organization_2fa(organization, user, status_code, err_msg)
 
-    def __helper_enable_organization_2fa(self, organization, user, status_code, err_msg=None):
+    def __helper_enable_organization_2fa(
+        self, organization: Organization, user: User, status_code: int, err_msg: str | None = None
+    ) -> None:
         response = self.api_enable_org_2fa(organization, user)
         assert response.status_code == status_code
         if err_msg:
@@ -836,7 +842,9 @@ class TwoFactorAPITestCase(APITestCase):
         else:
             assert not organization.flags.require_2fa
 
-    def add_2fa_users_to_org(self, organization, num_of_users=10, num_with_2fa=5):
+    def add_2fa_users_to_org(
+        self, organization: Organization, num_of_users: int = 10, num_with_2fa: int = 5
+    ) -> list[str]:
         non_compliant_members = []
         for num in range(0, num_of_users):
             user = self.create_user("foo_%s@example.com" % num)
@@ -851,62 +859,43 @@ class TwoFactorAPITestCase(APITestCase):
 
 class AuthProviderTestCase(TestCase):
     provider: type[Provider] = DummyProvider
-    provider_name = "dummy"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         # TestCase automatically sets up dummy provider
-        if self.provider_name != "dummy" or self.provider != DummyProvider:
-            auth.register(self.provider_name, self.provider)
-            self.addCleanup(auth.unregister, self.provider_name, self.provider)
+        if self.provider != DummyProvider:
+            auth.register(self.provider)
+            self.addCleanup(auth.unregister, self.provider)
 
 
 class RuleTestCase(TestCase):
     @property
-    def rule_cls(self):
+    def rule_cls(self) -> type[EventAction]:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    def get_event(self):
+    def get_event(self) -> Event:
         return self.event
 
-    def get_rule(self, **kwargs):
+    def get_group_event(self) -> GroupEvent:
+        group = self.event.group
+        assert group is not None
+        return GroupEvent.from_event(self.event, group)
+
+    def get_rule(self, **kwargs: Any) -> EventAction:
         kwargs.setdefault("project", self.project)
         kwargs.setdefault("data", {})
         return self.rule_cls(**kwargs)
 
-    def get_state(self, **kwargs):
-        from sentry.rules import EventState
-
-        kwargs.setdefault("is_new", True)
-        kwargs.setdefault("is_regression", True)
-        kwargs.setdefault("is_new_group_environment", True)
-        kwargs.setdefault("has_reappeared", True)
-        kwargs.setdefault("has_escalated", False)
-        return EventState(**kwargs)
-
-    def assertPasses(self, rule, event=None, **kwargs):
-        if event is None:
-            event = self.event
-        state = self.get_state(**kwargs)
-        assert rule.passes(event, state) is True
-
-    def assertDoesNotPass(self, rule, event=None, **kwargs):
-        if event is None:
-            event = self.event
-        state = self.get_state(**kwargs)
-        assert rule.passes(event, state) is False
-
 
 class DRFPermissionTestCase(TestCase):
-    def make_request(self, *arg, **kwargs) -> Request:
+    def make_request(self, *arg: Any, **kwargs: Any) -> Request:
         """
         Override the return type of make_request b/c DRF permission classes
         expect a DRF request (go figure)
         """
-        drf_request: Request = super().make_request(*arg, **kwargs)  # type: ignore[assignment]
-        return drf_request
+        return super().make_request(*arg, **kwargs)  # type: ignore[return-value]
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.superuser = self.create_user(is_superuser=True, is_staff=False)
         self.staff_user = self.create_user(is_staff=True, is_superuser=False)
         self.superuser_request = self.make_request(user=self.superuser, is_superuser=True)
@@ -914,7 +903,7 @@ class DRFPermissionTestCase(TestCase):
 
 
 class PermissionTestCase(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.owner = self.create_user(is_superuser=False)
         self.organization = self.create_organization(
@@ -923,45 +912,49 @@ class PermissionTestCase(TestCase):
         )
         self.team = self.create_team(organization=self.organization)
 
-    def assert_can_access(self, user, path, method="GET", **kwargs):
+    def assert_can_access(
+        self, user: User, path: str, method: str = "GET", **kwargs: Any
+    ) -> Response:
         self.login_as(user, superuser=user.is_superuser)
-        resp = getattr(self.client, method.lower())(path, **kwargs)
+        resp: Response = getattr(self.client, method.lower())(path, **kwargs)
         assert resp.status_code >= 200 and resp.status_code < 300
         return resp
 
-    def assert_cannot_access(self, user, path, method="GET", **kwargs):
+    def assert_cannot_access(
+        self, user: User, path: str, method: str = "GET", **kwargs: Any
+    ) -> None:
         self.login_as(user, superuser=user.is_superuser)
         resp = getattr(self.client, method.lower())(path, **kwargs)
         assert resp.status_code >= 300
 
-    def assert_member_can_access(self, path, **kwargs):
+    def assert_member_can_access(self, path: str, **kwargs: Any) -> Response:
         return self.assert_role_can_access(path, "member", **kwargs)
 
-    def assert_manager_can_access(self, path, **kwargs):
+    def assert_manager_can_access(self, path: str, **kwargs: Any) -> Response:
         return self.assert_role_can_access(path, "manager", **kwargs)
 
-    def assert_member_cannot_access(self, path, **kwargs):
+    def assert_member_cannot_access(self, path: str, **kwargs: Any) -> None:
         return self.assert_role_cannot_access(path, "member", **kwargs)
 
-    def assert_team_admin_cannot_access(self, path, **kwargs):
+    def assert_team_admin_cannot_access(self, path: str, **kwargs: Any) -> None:
         return self.assert_role_cannot_access(path, "admin", **kwargs)
 
-    def assert_teamless_admin_cannot_access(self, path, **kwargs):
+    def assert_teamless_admin_cannot_access(self, path: str, **kwargs: Any) -> None:
         user = self.create_user(is_superuser=False)
         self.create_member(user=user, organization=self.organization, role="admin", teams=[])
 
         self.assert_cannot_access(user, path, **kwargs)
 
-    def assert_owner_can_access(self, path, **kwargs):
+    def assert_owner_can_access(self, path: str, **kwargs: Any) -> Response:
         return self.assert_role_can_access(path, "owner", **kwargs)
 
-    def assert_role_can_access(self, path, role, **kwargs):
+    def assert_role_can_access(self, path: str, role: str, **kwargs: Any) -> Response:
         user = self.create_user(is_superuser=False)
         self.create_member(user=user, organization=self.organization, role=role, teams=[self.team])
 
         return self.assert_can_access(user, path, **kwargs)
 
-    def assert_role_cannot_access(self, path, role, **kwargs):
+    def assert_role_cannot_access(self, path: str, role: str, **kwargs: Any) -> None:
         user = self.create_user(is_superuser=False)
         self.create_member(user=user, organization=self.organization, role=role, teams=[self.team])
 
@@ -971,34 +964,11 @@ class PermissionTestCase(TestCase):
 @requires_snuba
 class PluginTestCase(TestCase):
     @property
-    def plugin(self):
+    def plugin(self) -> object:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
-
-        # Old plugins, plugin is a class, new plugins, it's an instance
-        # New plugins don't need to be registered
-        if inspect.isclass(self.plugin):
-            plugins.register(self.plugin)
-            self.addCleanup(plugins.unregister, self.plugin)
-
-    def assertAppInstalled(self, name, path):
-        for ep in importlib.metadata.distribution("sentry").entry_points:
-            if ep.group == "sentry.apps" and ep.name == name:
-                assert ep.value == path
-                return
-        else:
-            self.fail(f"Missing app from entry_points: {name!r}")
-
-    def assertPluginInstalled(self, name, plugin):
-        path = type(plugin).__module__ + ":" + type(plugin).__name__
-        for ep in importlib.metadata.distribution("sentry").entry_points:
-            if ep.group == "sentry.plugins" and ep.name == name:
-                assert ep.value == path
-                return
-        else:
-            self.fail(f"Missing plugin from entry_points: {name!r}")
 
 
 class CliTestCase(TestCase):
@@ -1007,12 +977,12 @@ class CliTestCase(TestCase):
         return CliRunner()
 
     @property
-    def command(self):
+    def command(self) -> click.Command:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    default_args = []
+    default_args: list[str] = []
 
-    def invoke(self, *args, **kwargs):
+    def invoke(self, *args: Any, **kwargs: Any) -> Result:
         args += tuple(self.default_args)
         return self.runner.invoke(self.command, args, obj={}, **kwargs)
 
@@ -1025,37 +995,39 @@ class AcceptanceTestCase(TransactionTestCase):
     browser: Browser
 
     @pytest.fixture(autouse=True)
-    def _setup_today(self):
+    def _setup_today(self) -> Iterator[None]:
         with mock.patch(
             "django.utils.timezone.now",
             return_value=(datetime(2013, 5, 18, 15, 13, 58, 132928, tzinfo=UTC)),
         ):
             yield
 
-    def wait_for_loading(self):
+    def wait_for_loading(self) -> None:
         # NOTE: [data-test-id="loading-placeholder"] is not used here as
         # some dashboards have placeholders that never complete.
         self.browser.wait_until_not('[data-test-id="events-request-loading"]')
         self.browser.wait_until_not('[data-test-id="loading-indicator"]')
         self.browser.wait_until_not(".loading")
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         # Avoid tests finishing before their API calls have finished.
         # NOTE: This is not fool-proof, it requires loading indicators to be
         # used when API requests are made.
         self.wait_for_loading()
         super().tearDown()
 
-    def save_cookie(self, name, value, **params):
+    def save_cookie(self, name: str, value: str, **params: Any) -> None:
         self.browser.save_cookie(name=name, value=value, **params)
 
-    def save_session(self):
+    def save_session(self) -> None:
         self.session.save()
-        self.save_cookie(name=settings.SESSION_COOKIE_NAME, value=self.session.session_key)
+        assert self.session.session_key is not None
+        session_key = self.session.session_key
+        self.save_cookie(name=settings.SESSION_COOKIE_NAME, value=session_key)
         # Forward session cookie to django client.
-        self.client.cookies[settings.SESSION_COOKIE_NAME] = self.session.session_key
+        self.client.cookies[settings.SESSION_COOKIE_NAME] = session_key
 
-    def dismiss_assistant(self, which=None):
+    def dismiss_assistant(self, which: str | Iterable[str] | None = None) -> None:
         if which is None:
             which = ("issue", "issue_stream")
         if isinstance(which, str):
@@ -1072,16 +1044,16 @@ class AcceptanceTestCase(TransactionTestCase):
 
 class IntegrationTestCase(TestCase):
     @property
-    def provider(self):
+    def provider(self) -> type[IntegrationProvider]:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    def setUp(self):
+    def setUp(self) -> None:
         from sentry.integrations.pipeline import IntegrationPipeline
 
         super().setUp()
 
         self.organization = self.create_organization(name="foo", owner=self.user)
-        with assume_test_silo_mode(SiloMode.REGION):
+        with assume_test_silo_mode(SiloMode.CELL):
             rpc_organization = serialize_rpc_organization(self.organization)
 
         self.login_as(self.user)
@@ -1093,14 +1065,6 @@ class IntegrationTestCase(TestCase):
             provider_key=self.provider.key,
         )
 
-        self.init_path = reverse(
-            "sentry-organization-integrations-setup",
-            kwargs={
-                "organization_slug": self.organization.slug,
-                "provider_id": self.provider.key,
-            },
-        )
-
         self.setup_path = reverse(
             "sentry-extension-setup", kwargs={"provider_id": self.provider.key}
         )
@@ -1109,8 +1073,8 @@ class IntegrationTestCase(TestCase):
         self.pipeline.initialize()
         self.save_session()
 
-    def assertDialogSuccess(self, resp):
-        assert b'window.opener.postMessage({"success":true' in resp.content
+    def assertDialogSuccess(self, resp: HttpResponseBase) -> None:
+        assert b'window.opener.postMessage({"success":true' in cast(HttpResponse, resp).content
 
 
 @pytest.mark.snuba
@@ -1124,27 +1088,34 @@ class SnubaTestCase(BaseTestCase):
 
     # We need Django to flush all databases.
     databases: set[str] | str = "__all__"
+    reset_snuba_data: bool = True
 
-    def setUp(self):
-        super().setUp()
+    def setUp(self) -> None:
+        parent_setup = getattr(super(), "setUp", None)
+        if parent_setup is not None:
+            parent_setup()
         self.init_snuba()
 
     @pytest.fixture(autouse=True)
-    def initialize(self, reset_snuba, call_snuba):
+    def initialize(
+        self, request: pytest.FixtureRequest, call_snuba: Callable[[str], requests.Response]
+    ) -> None:
+        if self.reset_snuba_data:
+            request.getfixturevalue("reset_snuba")
         self.call_snuba = call_snuba
 
-    def create_project(self, **kwargs) -> Project:
+    def create_project(self, **kwargs: Any) -> Project:
         if "flags" not in kwargs:
             # We insert events directly into snuba in tests, so we need to set has_transactions to True so the
             # application knows that events have been sent
             kwargs["flags"] = Project.flags.has_transactions
         return super().create_project(**kwargs)
 
-    def init_snuba(self):
+    def init_snuba(self) -> None:
         self.snuba_eventstream = SnubaEventStream()
         self.snuba_tagstore = SnubaTagStorage()
 
-    def store_event(self, *args, **kwargs):
+    def store_event(self, *args: Any, **kwargs: Any) -> Event:
         """
         Simulates storing an event for testing.
 
@@ -1168,7 +1139,7 @@ class SnubaTestCase(BaseTestCase):
                     self.store_group(group)
             return stored_event
 
-    def wait_for_event_count(self, project_id, total, attempts=2):
+    def wait_for_event_count(self, project_id: int, total: int, attempts: int = 2) -> None:
         """
         Wait until the event count reaches the provided value or until attempts is reached.
 
@@ -1191,11 +1162,11 @@ class SnubaTestCase(BaseTestCase):
             attempt += 1
             time.sleep(0.05)
         if attempt == attempts:
-            assert (
-                False
-            ), f"Could not ensure that {total} event(s) were persisted within {attempt} attempt(s). Event count is instead currently {last_events_seen}."
+            assert False, (
+                f"Could not ensure that {total} event(s) were persisted within {attempt} attempt(s). Event count is instead currently {last_events_seen}."
+            )
 
-    def build_session(self, **kwargs):
+    def build_session(self, **kwargs: Any) -> dict[str, Any]:
         session = {
             "session_id": str(uuid4()),
             "distinct_id": str(uuid4()),
@@ -1222,7 +1193,7 @@ class SnubaTestCase(BaseTestCase):
         session.update(kwargs)
         return session
 
-    def store_group(self, group):
+    def store_group(self, group: Group) -> None:
         data = [self.__wrap_group(group)]
         assert (
             _snuba_pool.urlopen(
@@ -1234,41 +1205,114 @@ class SnubaTestCase(BaseTestCase):
             == 200
         )
 
-    def store_span(self, span, is_eap=False):
-        span["ingest_in_eap"] = is_eap
+    def store_span(self, span: dict[str, Any]) -> None:
+        self.store_spans([span])
+
+    def store_spans(self, spans: Sequence[dict[str, Any]]) -> None:
+        files = {}
+        for i, span in enumerate(spans):
+            trace_item = span_to_trace_item(span)
+            files[f"item_{i}"] = trace_item.SerializeToString()
         assert (
             requests.post(
-                settings.SENTRY_SNUBA + f"/tests/entities/{'eap_' if is_eap else ''}spans/insert",
-                data=json.dumps([span]),
+                settings.SENTRY_SNUBA + EAP_ITEMS_INSERT_ENDPOINT, files=files, timeout=30
             ).status_code
             == 200
         )
 
-    def store_spans(self, spans, is_eap=False):
-        for span in spans:
-            span["ingest_in_eap"] = is_eap
-        assert (
-            requests.post(
-                settings.SENTRY_SNUBA + f"/tests/entities/{'eap_' if is_eap else ''}spans/insert",
-                data=json.dumps(spans),
-            ).status_code
-            == 200
-        )
+    def produce_and_store_eap_items(
+        self, producer_mock_path: str, produce_fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> list[TraceItem]:
+        """
+        Calls produce_fn while intercepting the Kafka produce call at
+        producer_mock_path, then inserts the captured TraceItems into Snuba
+        via the synchronous HTTP endpoint so they're immediately queryable.
 
-    def store_issues(self, issues):
+        Use this instead of calling EAP producers directly in tests, since
+        SingletonProducer only flushes on process exit.
+        """
+        codec = get_topic_codec(Topic.SNUBA_ITEMS)
+
+        payloads: list[bytes] = []
+
+        def capture(topic: Any, payload: Any) -> None:
+            payloads.append(payload.value)
+
+        with mock.patch(producer_mock_path, side_effect=capture):
+            produce_fn(*args, **kwargs)
+
+        trace_items = []
+        for raw in payloads:
+            item = TraceItem()
+            item.CopyFrom(codec.decode(raw))
+            trace_items.append(item)
+
+        self.store_eap_items(trace_items)
+        return trace_items
+
+    def store_events_to_snuba_and_eap(
+        self,
+        fingerprint: str,
+        count: int = 1,
+        timestamp: float | None = None,
+        trace_id: str | None = None,
+        message: str | None = None,
+        project_id: int | None = None,
+        extra_event_data: dict[str, Any] | None = None,
+    ) -> list[Event]:
+        """
+        Store occurrences in both legacy Snuba and EAP via the production dual-write path.
+        """
+        events: list[Event] = []
+        with self.options({"eventstream.eap_forwarding_rate": 1.0}):
+            for _ in range(count):
+                data: dict[str, Any] = {
+                    "message": message or f"error in {fingerprint}",
+                    "fingerprint": [fingerprint],
+                    "event_id": uuid4().hex,
+                    "contexts": {"trace": {"trace_id": trace_id or uuid4().hex}},
+                }
+                if timestamp is not None:
+                    data["timestamp"] = timestamp
+                if extra_event_data:
+                    data.update(extra_event_data)
+                event = self.store_event(
+                    data=data,
+                    project_id=project_id or self.project.id,
+                    assert_no_errors=False,
+                )
+                events.append(event)
+        return events
+
+    def store_eap_items(self, items: Sequence[TraceItem]) -> None:
+        files = {f"eap_items_{i}": item.SerializeToString() for i, item in enumerate(items)}
+        response = requests.post(
+            settings.SENTRY_SNUBA + EAP_ITEMS_INSERT_ENDPOINT, files=files, timeout=30
+        )
+        assert response.status_code == 200
+        # Reverse the ids since these are stored in little endian in
+        # ClickHouse and end up reversed. This helps if we want to compare
+        # these inserted items to results returned from EAP.
+        for item in items:
+            item.item_id = item.item_id[::-1]
+
+    def store_issues(self, issues: Sequence[Mapping[str, Any]]) -> None:
         assert (
             requests.post(
                 settings.SENTRY_SNUBA + "/tests/entities/search_issues/insert",
                 data=json.dumps(issues),
+                timeout=30,
             ).status_code
             == 200
         )
 
-    def to_snuba_time_format(self, datetime_value):
+    def to_snuba_time_format(self, datetime_value: datetime | None) -> str | None:
+        if datetime_value is None:
+            return None
         date_format = "%Y-%m-%d %H:%M:%S%z"
         return datetime_value.strftime(date_format)
 
-    def __wrap_group(self, group):
+    def __wrap_group(self, group: Group) -> dict[str, Any]:
         return {
             "event": "change",
             "kind": "insert",
@@ -1317,23 +1361,30 @@ class SnubaTestCase(BaseTestCase):
             ],
         }
 
-    def snuba_insert(self, events):
+    def snuba_insert(
+        self,
+        events: (
+            Mapping[str, Any]
+            | Sequence[Mapping[str, Any]]
+            | tuple[int, str, Mapping[str, Any], Mapping[str, Any]]
+        ),
+    ) -> None:
         "Write a (wrapped) event (or events) to Snuba."
 
-        if not isinstance(events, list):
-            events = [events]
+        events_to_insert = [events] if not isinstance(events, list) else events
 
         assert (
             requests.post(
                 settings.SENTRY_SNUBA + "/tests/entities/events/insert",
-                data=json.dumps(events),
+                data=json.dumps(events_to_insert),
+                timeout=30,
             ).status_code
             == 200
         )
 
 
 class BaseSpansTestCase(SnubaTestCase):
-    def _random_span_id(self):
+    def _random_span_id(self) -> str:
         random_number = random.randint(0, 100000000)
         return hex(random_number)[2:]
 
@@ -1346,21 +1397,36 @@ class BaseSpansTestCase(SnubaTestCase):
         parent_span_id: str | None = None,
         profile_id: str | None = None,
         transaction: str | None = None,
+        name: str | None = None,
         duration: int = 10,
         exclusive_time: int = 5,
-        tags: Mapping[str, Any] | None = None,
+        tags: dict[str, str] | None = None,
         measurements: Mapping[str, int | float] | None = None,
         timestamp: datetime | None = None,
         sdk_name: str | None = None,
         op: str | None = None,
         status: str | None = None,
+        environment: str | None = None,
         organization_id: int = 1,
-        is_eap: bool = False,
-    ):
+    ) -> None:
         if span_id is None:
             span_id = self._random_span_id()
         if timestamp is None:
             timestamp = timezone.now()
+
+        transaction = transaction or "/hello"
+
+        sentry_tags = {"transaction": transaction}
+        if sdk_name is not None:
+            sentry_tags["sdk.name"] = sdk_name
+        if op is not None:
+            sentry_tags["op"] = op
+        if status is not None:
+            sentry_tags["status"] = status
+        if environment is not None:
+            sentry_tags["environment"] = environment
+        if name is not None:
+            sentry_tags["name"] = name
 
         payload = {
             "project_id": project_id,
@@ -1371,11 +1437,15 @@ class BaseSpansTestCase(SnubaTestCase):
             "start_timestamp_precise": timestamp.timestamp(),
             "end_timestamp_precise": timestamp.timestamp() + duration / 1000,
             "exclusive_time_ms": int(exclusive_time),
+            "description": transaction,
             "is_segment": True,
             "received": timezone.now().timestamp(),
             "start_timestamp_ms": int(timestamp.timestamp() * 1000),
-            "sentry_tags": {"transaction": transaction or "/hello"},
+            "sentry_tags": sentry_tags,
             "retention_days": 90,
+            "downsampled_retention_days": 90,
+            "exclusive_time": exclusive_time,
+            "op": op or "http",
         }
 
         if tags:
@@ -1391,14 +1461,8 @@ class BaseSpansTestCase(SnubaTestCase):
             }
         if parent_span_id:
             payload["parent_span_id"] = parent_span_id
-        if sdk_name is not None:
-            payload["sentry_tags"]["sdk.name"] = sdk_name
-        if op is not None:
-            payload["sentry_tags"]["op"] = op
-        if status is not None:
-            payload["sentry_tags"]["status"] = status
 
-        self.store_span(payload, is_eap=is_eap)
+        self.store_span(payload)
 
     def store_indexed_span(
         self,
@@ -1412,19 +1476,27 @@ class BaseSpansTestCase(SnubaTestCase):
         op: str | None = None,
         duration: int = 10,
         exclusive_time: int = 5,
-        tags: Mapping[str, Any] | None = None,
+        tags: dict[str, str] | None = None,
         measurements: Mapping[str, int | float] | None = None,
         timestamp: datetime | None = None,
         store_only_summary: bool = False,
         group: str = "00",
         category: str | None = None,
         organization_id: int = 1,
-        is_eap: bool = False,
-    ):
+    ) -> None:
         if span_id is None:
             span_id = self._random_span_id()
         if timestamp is None:
             timestamp = timezone.now()
+
+        sentry_tags = {
+            "transaction": transaction or "/hello",
+            "op": op or "http",
+            "group": group,
+        }
+
+        if category is not None:
+            sentry_tags["category"] = category
 
         payload = {
             "project_id": project_id,
@@ -1438,14 +1510,12 @@ class BaseSpansTestCase(SnubaTestCase):
             "start_timestamp_ms": int(timestamp.timestamp() * 1000),
             "start_timestamp_precise": timestamp.timestamp(),
             "end_timestamp_precise": timestamp.timestamp() + duration / 1000,
-            "sentry_tags": {
-                "transaction": transaction or "/hello",
-                "op": op or "http",
-                "group": group,
-            },
+            "sentry_tags": sentry_tags,
             "retention_days": 90,
+            "downsampled_retention_days": 90,
+            "exclusive_time": exclusive_time,
+            "op": op or "http",
         }
-
         if tags:
             payload["tags"] = tags
         if measurements:
@@ -1459,13 +1529,11 @@ class BaseSpansTestCase(SnubaTestCase):
             payload["profile_id"] = profile_id
         if parent_span_id:
             payload["parent_span_id"] = parent_span_id
-        if category is not None:
-            payload["sentry_tags"]["category"] = category
 
         # We want to give the caller the possibility to store only a summary since the database does not deduplicate
         # on the span_id which makes the assumptions of a unique span_id in the database invalid.
         if not store_only_summary:
-            self.store_span(payload, is_eap=is_eap)
+            self.store_span(payload)
 
 
 class BaseMetricsTestCase(SnubaTestCase):
@@ -1478,7 +1546,7 @@ class BaseMetricsTestCase(SnubaTestCase):
 
     snuba_endpoint = "/tests/entities/{entity}/insert"
 
-    def store_session(self, session):
+    def store_session(self, session: dict[str, Any]) -> None:
         """Mimic relays behavior of always emitting a metric for a started session,
         and emitting an additional one if the session is fatal
         https://github.com/getsentry/relay/blob/e3c064e213281c36bde5d2b6f3032c6d36e22520/relay-server/src/actors/envelopes.rs#L357
@@ -1497,7 +1565,7 @@ class BaseMetricsTestCase(SnubaTestCase):
         # This check is not yet reflected in relay, see https://getsentry.atlassian.net/browse/INGEST-464
         user_is_nil = user is None or user == "00000000-0000-0000-0000-000000000000"
 
-        def push(mri: str, tags, value):
+        def push(mri: str, tags: Mapping[str, str], value: Any) -> None:
             self.store_metric(
                 org_id,
                 project_id,
@@ -1526,7 +1594,7 @@ class BaseMetricsTestCase(SnubaTestCase):
         elif not user_is_nil:
             push(SessionMRI.RAW_USER.value, {}, user)
 
-        if status in ("abnormal", "crashed"):  # fatal
+        if status in ("abnormal", "unhandled", "crashed"):  # fatal
             push(SessionMRI.RAW_SESSION.value, {"session.status": status}, +1)
             if not user_is_nil:
                 push(SessionMRI.RAW_USER.value, {"session.status": status}, user)
@@ -1539,7 +1607,7 @@ class BaseMetricsTestCase(SnubaTestCase):
                     session["duration"],
                 )
 
-    def bulk_store_sessions(self, sessions):
+    def bulk_store_sessions(self, sessions: Sequence[dict[str, Any]]) -> None:
         for session in sessions:
             self.store_session(session)
 
@@ -1556,12 +1624,15 @@ class BaseMetricsTestCase(SnubaTestCase):
         sampling_weight: int | None = None,
     ) -> None:
         parsed = parse_mri(mri)
+        assert parsed is not None
         metric_type = parsed.entity
         use_case_id = UseCaseID(parsed.namespace)
+        if use_case_id is not UseCaseID.SESSIONS:
+            return
 
         mapping_meta = {}
 
-        def metric_id(key: str):
+        def metric_id(key: str) -> int:
             assert isinstance(key, str)
             res = indexer.record(
                 use_case_id=use_case_id,
@@ -1572,7 +1643,7 @@ class BaseMetricsTestCase(SnubaTestCase):
             mapping_meta[str(res)] = key
             return res
 
-        def tag_key(name):
+        def tag_key(name: str) -> str:
             assert isinstance(name, str)
             res = indexer.record(
                 use_case_id=use_case_id,
@@ -1583,11 +1654,8 @@ class BaseMetricsTestCase(SnubaTestCase):
             mapping_meta[str(res)] = name
             return str(res)
 
-        def tag_value(name):
+        def tag_value(name: str) -> int:
             assert isinstance(name, str)
-
-            if METRIC_PATH_MAPPING[use_case_id] == UseCaseKey.PERFORMANCE:
-                return name
 
             res = indexer.record(
                 use_case_id=use_case_id,
@@ -1629,7 +1697,7 @@ class BaseMetricsTestCase(SnubaTestCase):
             # making up a sentry_received_timestamp, but it should be sometime
             # after the timestamp of the event
             "sentry_received_timestamp": timestamp + 10,
-            "version": 2 if METRIC_PATH_MAPPING[use_case_id] == UseCaseKey.PERFORMANCE else 1,
+            "version": 1,
         }
 
         msg["mapping_meta"] = {}
@@ -1641,22 +1709,16 @@ class BaseMetricsTestCase(SnubaTestCase):
         if sampling_weight:
             msg["sampling_weight"] = sampling_weight
 
-        if METRIC_PATH_MAPPING[use_case_id] == UseCaseKey.PERFORMANCE:
-            entity = f"generic_metrics_{cls.ENTITY_SHORTHANDS[metric_type]}s"
-        else:
-            entity = f"metrics_{cls.ENTITY_SHORTHANDS[metric_type]}s"
+        entity = f"metrics_{cls.ENTITY_SHORTHANDS[metric_type]}s"
 
         cls.__send_buckets([msg], entity)
 
     @classmethod
-    def __send_buckets(cls, buckets, entity):
+    def __send_buckets(cls, buckets: Sequence[dict[str, Any]], entity: str) -> None:
         # DO NOT USE THIS METHOD IN YOUR TESTS, use store_metric instead. we
         # need to be able to make changes to the indexer's output protocol
         # without having to update a million tests
-        if entity.startswith("generic_"):
-            codec = get_topic_codec(Topic.SNUBA_GENERIC_METRICS)
-        else:
-            codec = get_topic_codec(Topic.SNUBA_METRICS)
+        codec = get_topic_codec(Topic.SNUBA_METRICS)
 
         for bucket in buckets:
             codec.validate(bucket)
@@ -1665,6 +1727,7 @@ class BaseMetricsTestCase(SnubaTestCase):
             requests.post(
                 settings.SENTRY_SNUBA + cls.snuba_endpoint.format(entity=entity),
                 data=json.dumps(buckets),
+                timeout=30,
             ).status_code
             == 200
         )
@@ -1684,7 +1747,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
     )
 
     @property
-    def now(self):
+    def now(self) -> datetime:
         """
         Returns the current time instance that will be used throughout the tests of the metrics layer.
 
@@ -1705,7 +1768,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
         minutes_before_now: int = 0,
         seconds_before_now: int = 0,
         aggregation_option: AggregationOption | None = None,
-    ):
+    ) -> None:
         # We subtract one second in order to account for right non-inclusivity in the query. If we wouldn't do this
         # some data won't be returned (this applies only if we use self.now() in the "end" bound of the query).
         #
@@ -1779,7 +1842,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
         minutes_before_now: int = 0,
         seconds_before_now: int = 0,
         aggregation_option: AggregationOption | None = None,
-    ):
+    ) -> None:
         self._store_metric(
             mri=name,
             tags=tags,
@@ -1805,7 +1868,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
         hours_before_now: int = 0,
         minutes_before_now: int = 0,
         seconds_before_now: int = 0,
-    ):
+    ) -> None:
         self._store_metric(
             mri=name,
             tags=tags,
@@ -1831,7 +1894,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
         minutes_before_now: int = 0,
         seconds_before_now: int = 0,
         aggregation_option: AggregationOption | None = None,
-    ):
+    ) -> None:
         self._store_metric(
             mri=name,
             tags=tags,
@@ -1849,7 +1912,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
         self,
         select: Sequence[MetricField],
         project_ids: Sequence[int] | None = None,
-        where: Sequence[BooleanCondition | Condition | MetricConditionField] | None = None,
+        where: (Sequence[BooleanCondition | Condition | MetricConditionField] | None) = None,
         having: ConditionGroup | None = None,
         groupby: Sequence[MetricGroupByField] | None = None,
         orderby: Sequence[MetricOrderByField] | None = None,
@@ -1859,7 +1922,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
         include_series: bool = True,
         before_now: str | None = None,
         granularity: str | None = None,
-    ):
+    ) -> DeprecatingMetricsQuery:
         # TODO: fix this method which gets the range after now instead of before now.
         (start, end, granularity_in_seconds) = get_date_range(
             {"statsPeriod": before_now, "interval": granularity}
@@ -1867,7 +1930,7 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
 
         return DeprecatingMetricsQuery(
             org_id=self.organization.id,
-            project_ids=[self.project.id] + (project_ids if project_ids is not None else []),
+            project_ids=[self.project.id, *(project_ids or ())],
             select=select,
             start=start,
             end=end,
@@ -1884,6 +1947,9 @@ class BaseMetricsLayerTestCase(BaseMetricsTestCase):
 
 
 class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
+    features: dict[str, bool] = {}
+    url: str = ""
+
     TYPE_MAP = {
         "metrics_distributions": "distribution",
         "metrics_sets": "set",
@@ -1927,24 +1993,24 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
         "messaging.message.receive.latency": "metrics_gauges",
     }
     ON_DEMAND_KEY_MAP = {
-        "c": TransactionMetricKey.COUNT_ON_DEMAND.value,
-        "d": TransactionMetricKey.DIST_ON_DEMAND.value,
-        "s": TransactionMetricKey.SET_ON_DEMAND.value,
+        "c": SpanMetricKey.COUNT_ON_DEMAND.value,
+        "d": SpanMetricKey.DIST_ON_DEMAND.value,
+        "s": SpanMetricKey.SET_ON_DEMAND.value,
     }
     ON_DEMAND_MRI_MAP = {
-        "c": TransactionMRI.COUNT_ON_DEMAND.value,
-        "d": TransactionMRI.DIST_ON_DEMAND.value,
-        "s": TransactionMRI.SET_ON_DEMAND.value,
+        "c": SpanMRI.COUNT_ON_DEMAND.value,
+        "d": SpanMRI.DIST_ON_DEMAND.value,
+        "s": SpanMRI.SET_ON_DEMAND.value,
     }
     ON_DEMAND_ENTITY_MAP = {
         "c": EntityKey.MetricsCounters.value,
         "d": EntityKey.MetricsDistributions.value,
         "s": EntityKey.MetricsSets.value,
     }
-    METRIC_STRINGS = []
+    METRIC_STRINGS: list[str] = []
     DEFAULT_METRIC_TIMESTAMP = datetime(2015, 1, 1, 10, 15, 0, tzinfo=UTC)
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.min_ago = before_now(minutes=1)
         self.two_min_ago = before_now(minutes=2)
@@ -1957,10 +2023,10 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
         """
         with self.feature(features or self.features):
             ret = self.client.get(self.url, data=data, format="json")
-            assert isinstance(ret, Response), ret
+            assert is_drf_response(ret)
             return ret
 
-    def _index_metric_strings(self):
+    def _index_metric_strings(self) -> None:
         strings = [
             "transaction",
             "environment",
@@ -2004,9 +2070,8 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
         if project is None:
             project = self.project.id
 
-        if not isinstance(value, list):
-            value = [value]
-        for subvalue in value:
+        values = value if isinstance(value, list) else [value]
+        for subvalue in values:
             self.store_metric(
                 org_id,
                 project,
@@ -2026,7 +2091,8 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
     ) -> None:
         """Convert on-demand metric and store it.
 
-        For sets, value needs to be a unique identifier while for counters it is a count."""
+        For sets, value needs to be a unique identifier while for counters it is a count.
+        """
         relay_metric_spec = spec.to_metric_spec(self.project)
         metric_spec_tags = relay_metric_spec["tags"] or [] if relay_metric_spec else []
         tags = {i["key"]: i.get("value") or i.get("field") for i in metric_spec_tags}
@@ -2041,7 +2107,7 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
             metric=self.ON_DEMAND_KEY_MAP[metric_type],
             internal_metric=self.ON_DEMAND_MRI_MAP[metric_type],
             entity=self.ON_DEMAND_ENTITY_MAP[metric_type],
-            tags=tags,
+            tags=cast(dict[str, str], tags),
             timestamp=timestamp,
         )
 
@@ -2055,9 +2121,8 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
         timestamp: datetime | None = None,
         project: int | None = None,
         use_case_id: UseCaseID = UseCaseID.SPANS,
-    ):
+    ) -> None:
         internal_metric = SPAN_METRICS_MAP[metric] if internal_metric is None else internal_metric
-        entity = self.ENTITY_MAP[metric] if entity is None else entity
         org_id = self.organization.id
 
         if tags is None:
@@ -2071,9 +2136,8 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
         if project is None:
             project = self.project.id
 
-        if not isinstance(value, list):
-            value = [value]
-        for subvalue in value:
+        values = value if isinstance(value, list) else [value]
+        for subvalue in values:
             self.store_metric(
                 org_id,
                 project,
@@ -2085,12 +2149,12 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
 
     def wait_for_metric_count(
         self,
-        project,
-        total,
-        metric="transaction.duration",
-        mri=TransactionMRI.DURATION.value,
-        attempts=2,
-    ):
+        project: Project,
+        total: int,
+        metric: str = "transaction.count_per_root_project",
+        mri: str = TransactionMRI.COUNT_PER_ROOT_PROJECT.value,
+        attempts: int = 2,
+    ) -> None:
         attempt = 0
         metrics_query = self.build_metrics_query(
             before_now="1d",
@@ -2116,18 +2180,23 @@ class MetricsEnhancedPerformanceTestCase(BaseMetricsLayerTestCase, TestCase):
             time.sleep(0.05)
 
         if attempt == attempts:
-            assert (
-                False
-            ), f"Could not ensure that {total} metric(s) were persisted within {attempt} attempt(s)."
+            assert False, (
+                f"Could not ensure that {total} metric(s) were persisted within {attempt} attempt(s)."
+            )
 
 
 class BaseIncidentsTest(SnubaTestCase):
-    def create_event(self, timestamp, fingerprint=None, user=None):
+    def create_event(
+        self,
+        timestamp: datetime,
+        fingerprint: str | None = None,
+        user: dict[str, Any] | None = None,
+    ) -> Event:
         event_id = uuid4().hex
         if fingerprint is None:
             fingerprint = event_id
 
-        data = {
+        data: dict[str, Any] = {
             "event_id": event_id,
             "fingerprint": [fingerprint],
             "timestamp": timestamp.isoformat(),
@@ -2141,18 +2210,21 @@ class BaseIncidentsTest(SnubaTestCase):
         return self.store_event(data=data, project_id=self.project.id)
 
     @cached_property
-    def now(self):
+    def now(self) -> datetime:
         return timezone.now().replace(minute=0, second=0, microsecond=0)
 
 
 @pytest.mark.snuba
 @requires_snuba
 class OutcomesSnubaTest(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
-        assert requests.post(settings.SENTRY_SNUBA + "/tests/outcomes/drop").status_code == 200
+        assert (
+            requests.post(settings.SENTRY_SNUBA + "/tests/outcomes/drop", timeout=30).status_code
+            == 200
+        )
 
-    def store_outcomes(self, outcome, num_times=1):
+    def store_outcomes(self, outcome: dict[str, Any], num_times: int = 1) -> None:
         outcomes = []
         for _ in range(num_times):
             outcome_copy = outcome.copy()
@@ -2163,6 +2235,7 @@ class OutcomesSnubaTest(TestCase):
             requests.post(
                 settings.SENTRY_SNUBA + "/tests/entities/outcomes/insert",
                 data=json.dumps(outcomes),
+                timeout=30,
             ).status_code
             == 200
         )
@@ -2177,14 +2250,15 @@ class ProfilesSnubaTestCase(
 ):
     def store_functions(
         self,
-        functions,
-        project,
-        transaction=None,
-        extras=None,
-        timestamp=None,
-    ):
+        functions: Sequence[dict[str, Any]],
+        project: Project,
+        transaction: dict[str, Any] | None = None,
+        extras: dict[str, Any] | None = None,
+        timestamp: datetime | None = None,
+    ) -> dict[str, Any]:
         if transaction is None:
             transaction = load_data("transaction", timestamp=timestamp or before_now(minutes=10))
+        assert transaction is not None
 
         profile_context = transaction.setdefault("contexts", {}).setdefault("profile", {})
         if profile_context.get("profile_id") is None:
@@ -2193,7 +2267,7 @@ class ProfilesSnubaTestCase(
 
         self.store_event(transaction, project_id=project.id)
 
-        timestamp = transaction["timestamp"]
+        receipt_timestamp = transaction["timestamp"]
         functions = [
             {
                 **function,
@@ -2212,7 +2286,7 @@ class ProfilesSnubaTestCase(
             "project_id": project.id,
             "received": int(timezone.now().timestamp()),
             "retention_days": 90,
-            "timestamp": int(timestamp),
+            "timestamp": int(receipt_timestamp),
             "transaction_name": transaction["transaction"],
             "materialization_version": 1,
         }
@@ -2223,6 +2297,7 @@ class ProfilesSnubaTestCase(
         response = requests.post(
             settings.SENTRY_SNUBA + "/tests/entities/functions/insert",
             json=[functions_payload],
+            timeout=30,
         )
         assert response.status_code == 200
 
@@ -2233,12 +2308,12 @@ class ProfilesSnubaTestCase(
 
     def store_functions_chunk(
         self,
-        functions,
-        project,
-        profiler_id=None,
-        extras=None,
-        timestamp=None,
-    ):
+        functions: Sequence[dict[str, Any]],
+        project: Project,
+        profiler_id: str | None = None,
+        extras: dict[str, Any] | None = None,
+        timestamp: datetime | None = None,
+    ) -> dict[str, Any]:
         if profiler_id is None:
             profiler_id = uuid4().hex
 
@@ -2254,14 +2329,14 @@ class ProfilesSnubaTestCase(
             for function in functions
         ]
 
-        timestamp = (timestamp or timezone.now()).timestamp()
+        timestamp_ts = (timestamp or timezone.now()).timestamp()
 
         max_duration = max(
             duration for function in functions for duration in function["self_times_ns"]
         )
 
-        start = timestamp
-        end = timestamp + max_duration / 1e9
+        start = timestamp_ts
+        end = timestamp_ts + max_duration / 1e9
 
         functions_payload = {
             "functions": functions,
@@ -2269,9 +2344,9 @@ class ProfilesSnubaTestCase(
             "transaction_name": "",
             "profile_id": profiler_id,
             "project_id": project.id,
-            "received": int(timestamp),
+            "received": int(timestamp_ts),
             "retention_days": 90,
-            "timestamp": int(timestamp),
+            "timestamp": int(timestamp_ts),
             "start_timestamp": start,
             "end_timestamp": end,
             "profiling_type": "continuous",
@@ -2283,6 +2358,7 @@ class ProfilesSnubaTestCase(
         response = requests.post(
             settings.SENTRY_SNUBA + "/tests/entities/functions/insert",
             json=[functions_payload],
+            timeout=30,
         )
         assert response.status_code == 200
 
@@ -2292,7 +2368,7 @@ class ProfilesSnubaTestCase(
             "functions": functions,
         }
 
-    def function_fingerprint(self, function):
+    def function_fingerprint(self, function: dict[str, Any]) -> int:
         # this is a different hashing algorithm than is used by vroom
         # but it's not a big deal
         hasher = hashlib.md5()
@@ -2304,23 +2380,17 @@ class ProfilesSnubaTestCase(
         hasher.update(function["function"].encode())
         return int(hasher.hexdigest()[:8], 16)
 
-    def store_span(self, span, is_eap=False):
-        span["ingest_in_eap"] = is_eap
-        assert (
-            requests.post(
-                settings.SENTRY_SNUBA + f"/tests/entities/{'eap_' if is_eap else ''}spans/insert",
-                data=json.dumps([span]),
-            ).status_code
-            == 200
-        )
+    def store_span(self, span: dict[str, Any]) -> None:
+        self.store_spans([span])
 
-    def store_spans(self, spans, is_eap=False):
-        for span in spans:
-            span["ingest_in_eap"] = is_eap
+    def store_spans(self, spans: Sequence[dict[str, Any]]) -> None:
+        files = {}
+        for i, span in enumerate(spans):
+            trace_item = span_to_trace_item(span)
+            files[f"item_{i}"] = trace_item.SerializeToString()
         assert (
             requests.post(
-                settings.SENTRY_SNUBA + f"/tests/entities/{'eap_' if is_eap else ''}spans/insert",
-                data=json.dumps(spans),
+                settings.SENTRY_SNUBA + EAP_ITEMS_INSERT_ENDPOINT, files=files, timeout=30
             ).status_code
             == 200
         )
@@ -2329,17 +2399,22 @@ class ProfilesSnubaTestCase(
 @pytest.mark.snuba
 @requires_snuba
 class ReplaysSnubaTestCase(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
-        assert requests.post(settings.SENTRY_SNUBA + "/tests/replays/drop").status_code == 200
+        assert (
+            requests.post(settings.SENTRY_SNUBA + "/tests/replays/drop", timeout=30).status_code
+            == 200
+        )
 
-    def store_replays(self, replay):
+    def store_replays(self, replay: dict[str, Any]) -> None:
         response = requests.post(
-            settings.SENTRY_SNUBA + "/tests/entities/replays/insert", json=[replay]
+            settings.SENTRY_SNUBA + "/tests/entities/replays/insert", json=[replay], timeout=30
         )
         assert response.status_code == 200
 
-    def mock_event_links(self, timestamp, project_id, level, replay_id, event_id):
+    def mock_event_links(
+        self, timestamp: datetime, project_id: int, level: str, replay_id: str, event_id: str
+    ) -> EventLinkKafkaMessage:
         event = self.store_event(
             data={
                 "timestamp": int(timestamp.timestamp()),
@@ -2357,34 +2432,70 @@ class ReplaysSnubaTestCase(TestCase):
 @requires_snuba
 @pytest.mark.usefixtures("reset_snuba")
 class UptimeCheckSnubaTestCase(TestCase):
-    def store_uptime_check(self, uptime_check):
+    def store_uptime_check(self, uptime_check: dict[str, Any]) -> None:
         response = requests.post(
-            settings.SENTRY_SNUBA + "/tests/entities/uptime_checks/insert", json=[uptime_check]
+            settings.SENTRY_SNUBA + "/tests/entities/uptime_checks/insert",
+            json=[uptime_check],
+            timeout=30,
         )
         assert response.status_code == 200
 
-    def store_snuba_uptime_check(self, subscription_id: str | None, check_status: str):
-        scheduled_time = datetime.now() - timedelta(minutes=5)
-        timestamp = scheduled_time + timedelta(seconds=1)
-        http_status = 200 if check_status == "success" else random.choice([408, 500, 502, 503, 504])
+    def store_snuba_uptime_check(
+        self,
+        subscription_id: str | None,
+        check_status: CheckStatus,
+        check_id: UUID | None = None,
+        incident_status: IncidentStatus | None = None,
+        scheduled_check_time: datetime | None = None,
+        http_status: int | None | NotSet = NOT_SET,
+        actual_check_time: datetime | None = None,
+        duration_ms: int | None = None,
+        check_status_reason: CheckStatusReason | None = None,
+        region: str = "default",
+        environment: str = "production",
+        trace_id: UUID | None = None,
+    ) -> None:
+        if scheduled_check_time is None:
+            scheduled_check_time = datetime.now() - timedelta(minutes=5)
+        if incident_status is None:
+            incident_status = IncidentStatus.NO_INCIDENT
+        if check_id is None:
+            check_id = uuid.uuid4()
+        if trace_id is None:
+            trace_id = uuid.uuid4()
+
+        if check_status == "failure" and check_status_reason is None:
+            check_status_reason = {"type": "failure", "description": "Mock failure"}
+
+        if not actual_check_time:
+            actual_check_time = scheduled_check_time + timedelta(seconds=1)
+
+        if duration_ms is None:
+            duration_ms = random.randint(1, 1000)
+
+        http_status = default_if_not_set(
+            (200 if check_status == "success" else random.choice([408, 500, 502, 503, 504])),
+            http_status,
+        )
 
         self.store_uptime_check(
             {
                 "organization_id": self.organization.id,
                 "project_id": self.project.id,
                 "retention_days": 30,
-                "region": f"region_{random.randint(1, 3)}",
-                "environment": "production",
+                "region": region,
+                "environment": environment,
                 "subscription_id": subscription_id,
-                "guid": str(uuid.uuid4()),
-                "scheduled_check_time_ms": int(scheduled_time.timestamp() * 1000),
-                "actual_check_time_ms": int(timestamp.timestamp() * 1000),
-                "duration_ms": random.randint(1, 1000),
+                "guid": str(check_id),
+                "scheduled_check_time_ms": int(scheduled_check_time.timestamp() * 1000),
+                "actual_check_time_ms": int(actual_check_time.timestamp() * 1000),
+                "duration_ms": duration_ms,
                 "status": check_status,
-                "status_reason": None,
-                "trace_id": str(uuid.uuid4()),
+                "status_reason": check_status_reason,
+                "trace_id": str(trace_id),
+                "incident_status": incident_status.value,
                 "request_info": {
-                    "status_code": http_status,
+                    "http_status_code": http_status,
                 },
             }
         )
@@ -2392,7 +2503,7 @@ class UptimeCheckSnubaTestCase(TestCase):
 
 # AcceptanceTestCase and TestCase are mutually exclusive base classses
 class ReplaysAcceptanceTestCase(AcceptanceTestCase, SnubaTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.now = datetime.now(UTC)
         super().setUp()
         self.drop_replays()
@@ -2400,15 +2511,18 @@ class ReplaysAcceptanceTestCase(AcceptanceTestCase, SnubaTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def drop_replays(self):
-        assert requests.post(settings.SENTRY_SNUBA + "/tests/replays/drop").status_code == 200
-
-    def store_replays(self, replays):
+    def drop_replays(self) -> None:
         assert (
-            len(replays) >= 2
-        ), "You need to store at least 2 replay events for the replay to be considered valid"
+            requests.post(settings.SENTRY_SNUBA + "/tests/replays/drop", timeout=30).status_code
+            == 200
+        )
+
+    def store_replays(self, replays: Sequence[dict[str, Any]]) -> None:
+        assert len(replays) >= 2, (
+            "You need to store at least 2 replay events for the replay to be considered valid"
+        )
         response = requests.post(
-            settings.SENTRY_SNUBA + "/tests/entities/replays/insert", json=replays
+            settings.SENTRY_SNUBA + "/tests/entities/replays/insert", json=replays, timeout=30
         )
         assert response.status_code == 200
 
@@ -2417,7 +2531,7 @@ class ReplaysAcceptanceTestCase(AcceptanceTestCase, SnubaTestCase):
         replay_id: str,
         project_id: int,
         segment_id: int,
-        segment,
+        segment: dict[str, Any],
     ) -> None:
         f = File.objects.create(name="rr:{segment_id}", type="replay.recording")
         f.putfile(BytesIO(compress(dumps_htmlsafe(segment).encode())))
@@ -2430,26 +2544,28 @@ class ReplaysAcceptanceTestCase(AcceptanceTestCase, SnubaTestCase):
 
 
 class IntegrationRepositoryTestCase(APITestCase):
-    def setUp(self):
+    provider_name: str = ""
+
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(self.user)
 
     @pytest.fixture(autouse=True)
-    def responses_context(self):
+    def responses_context(self) -> Iterator[None]:
         with responses.mock:
             yield
 
-    def add_create_repository_responses(self, repository_config):
+    def add_create_repository_responses(self, repository_config: Mapping[str, Any]) -> None:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    @assume_test_silo_mode(SiloMode.REGION)
+    @assume_test_silo_mode(SiloMode.CELL)
     def create_repository(
         self,
-        repository_config,
-        integration_id,
-        organization_slug=None,
-        add_responses=True,
-    ):
+        repository_config: Mapping[str, Any],
+        integration_id: int | None,
+        organization_slug: str | None = None,
+        add_responses: bool = True,
+    ) -> Response:
         if add_responses:
             self.add_create_repository_responses(repository_config)
         if not integration_id:
@@ -2464,7 +2580,7 @@ class IntegrationRepositoryTestCase(APITestCase):
                 "identifier": repository_config["id"],
             }
 
-        response = self.client.post(
+        response: Response = self.client.post(
             path=reverse(
                 "sentry-api-0-organization-repositories",
                 args=[organization_slug or self.organization.slug],
@@ -2473,13 +2589,13 @@ class IntegrationRepositoryTestCase(APITestCase):
         )
         return response
 
-    def assert_error_message(self, response, error_type, error_message):
+    def assert_error_message(self, response: Response, error_type: str, error_message: str) -> None:
         assert response.data["error_type"] == error_type
         assert error_message in response.data["errors"]["__all__"]
 
 
 class ReleaseCommitPatchTest(APITestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         user = self.create_user(is_staff=False, is_superuser=False)
         self.org = self.create_organization()
         self.org.save()
@@ -2491,24 +2607,28 @@ class ReleaseCommitPatchTest(APITestCase):
         self.login_as(user=user)
 
     @cached_property
-    def url(self):
+    def url(self) -> str:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    def assert_commit(self, commit, repo_id, key, author_id, message):
+    def assert_commit(
+        self, commit: Commit, repo_id: int, key: str, author_id: int, message: str
+    ) -> None:
         assert commit.organization_id == self.org.id
         assert commit.repository_id == repo_id
         assert commit.key == key
         assert commit.author_id == author_id
         assert commit.message == message
 
-    def assert_file_change(self, file_change, type, filename, commit_id):
+    def assert_file_change(
+        self, file_change: CommitFileChange, type: str, filename: str, commit_id: int
+    ) -> None:
         assert file_change.type == type
         assert file_change.filename == filename
         assert file_change.commit_id == commit_id
 
 
 class SetRefsTestCase(APITestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.user = self.create_user(is_staff=False, is_superuser=False)
         self.org = self.create_organization()
@@ -2521,7 +2641,13 @@ class SetRefsTestCase(APITestCase):
         self.group = self.create_group(project=self.project)
         self.repo = Repository.objects.create(organization_id=self.org.id, name="test/repo")
 
-    def assert_fetch_commits(self, mock_fetch_commit, prev_release_id, release_id, refs):
+    def assert_fetch_commits(
+        self,
+        mock_fetch_commit: mock.Mock,
+        prev_release_id: int | None,
+        release_id: int,
+        refs: Sequence[dict[str, Any]],
+    ) -> None:
         assert len(mock_fetch_commit.method_calls) == 1
         kwargs = mock_fetch_commit.method_calls[0][2]["kwargs"]
         assert kwargs == {
@@ -2531,7 +2657,9 @@ class SetRefsTestCase(APITestCase):
             "user_id": self.user.id,
         }
 
-    def assert_head_commit(self, head_commit, commit_key, release_id=None):
+    def assert_head_commit(
+        self, head_commit: ReleaseHeadCommit, commit_key: str, release_id: int | None = None
+    ) -> None:
         assert self.org.id == head_commit.organization_id
         assert self.repo.id == head_commit.repository_id
         if release_id:
@@ -2540,7 +2668,7 @@ class SetRefsTestCase(APITestCase):
             assert self.release.id == head_commit.release_id
         self.assert_commit(head_commit.commit, commit_key)
 
-    def assert_commit(self, commit, key):
+    def assert_commit(self, commit: Commit, key: str) -> None:
         assert self.org.id == commit.organization_id
         assert self.repo.id == commit.repository_id
         assert commit.key == key
@@ -2556,7 +2684,7 @@ class _QueryDict(TypedDict):
 
 
 class OrganizationDashboardWidgetTestCase(APITestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(self.user)
         self.dashboard = Dashboard.objects.create(
@@ -2589,11 +2717,14 @@ class OrganizationDashboardWidgetTestCase(APITestCase):
             "conditions": "has:geo.country_code",
         }
 
-    def do_request(self, method, url, data=None):
+    def do_request(self, method: str, url: str, data: dict[str, Any] | None = None) -> Response:
         func = getattr(self.client, method)
-        return func(url, data=data)
+        response: Response = func(url, data=data)
+        return response
 
-    def assert_serialized_widget_query(self, data, widget_data_source):
+    def assert_serialized_widget_query(
+        self, data: dict[str, Any], widget_data_source: DashboardWidgetQuery
+    ) -> None:
         if "id" in data:
             assert data["id"] == str(widget_data_source.id)
         if "name" in data:
@@ -2613,10 +2744,12 @@ class OrganizationDashboardWidgetTestCase(APITestCase):
         if "selectedAggregate" in data:
             assert data["selectedAggregate"] == widget_data_source.selected_aggregate
 
-    def get_widgets(self, dashboard_id):
-        return DashboardWidget.objects.filter(dashboard_id=dashboard_id).order_by("order")
+    def get_widgets(self, dashboard_id: int) -> QuerySet[DashboardWidget]:
+        return DashboardWidget.objects.filter(dashboard_id=dashboard_id).order_by("order", "id")
 
-    def assert_serialized_widget(self, data, expected_widget):
+    def assert_serialized_widget(
+        self, data: dict[str, Any], expected_widget: DashboardWidget
+    ) -> None:
         if "id" in data:
             assert data["id"] == str(expected_widget.id)
         if "title" in data:
@@ -2634,7 +2767,7 @@ class OrganizationDashboardWidgetTestCase(APITestCase):
         if "datasetSource" in data:
             assert data["datasetSource"] == DATASET_SOURCES[expected_widget.dataset_source]
 
-    def create_user_member_role(self):
+    def create_user_member_role(self) -> None:
         self.user = self.create_user(is_superuser=False)
         self.create_member(
             user=self.user,
@@ -2653,56 +2786,86 @@ class TestMigrations(TransactionTestCase):
     Note that when running these tests locally you will need to use the `--migrations` flag
     """
 
-    @property
-    def app(self):
-        return "sentry"
+    app = "sentry"
+    connection = "default"
+    # Every test method reruns the whole migration, so set this only when the cases can't
+    # share one run.
+    allow_multiple_tests = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        tests = TestLoader().getTestCaseNames(cls)
+        if len(tests) > 1 and not cls.allow_multiple_tests:
+            raise TypeError(
+                f"{cls.__name__} has {len(tests)} test methods, and each one reruns the migration. "
+                "Seed every case in setup_before_migration and check them in one test, using "
+                "self.subTest() to keep cases separate. Set allow_multiple_tests = True if they "
+                "really can't share a run."
+            )
 
     @property
-    def migrate_from(self):
+    def migrate_from(self) -> str:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
     @property
-    def migrate_to(self):
+    def migrate_to(self) -> str:
         raise NotImplementedError(f"implement for {type(self).__module__}.{type(self).__name__}")
 
-    @property
-    def connection(self):
-        return "default"
+    current_migration: list[tuple[str, str]] = []
+    _project_state_cache: ProjectState | None = None
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        conn = connections[cls.connection]
+        executor = MigrationExecutor(conn)
+        matching_migrations = [m for m in executor.loader.applied_migrations if m[0] == cls.app]
+        cls.current_migration = [max(matching_migrations)]
+
+    def setUp(self) -> None:
         super().setUp()
 
         migrate_from = [(self.app, self.migrate_from)]
         migrate_to = [(self.app, self.migrate_to)]
 
-        connection = connections[self.connection]
+        conn = connections[self.connection]
 
         self.setup_initial_state()
 
-        executor = MigrationExecutor(connection)
-        matching_migrations = [m for m in executor.loader.applied_migrations if m[0] == self.app]
-        self.current_migration = [max(matching_migrations)]
-        old_apps = executor.loader.project_state(migrate_from).apps
+        executor = MigrationExecutor(conn)
 
         # Reverse to the original migration
-        executor.migrate(migrate_from)
+        # XXX: We don't pass project state here, since Django doesn't use it when rolling back migrations.
+        self._project_state_cache = executor.migrate(migrate_from)
 
-        self.setup_before_migration(old_apps)
+        # Reuse the states `migrate` returns rather than rebuilding them from the whole
+        # migration history with `loader.project_state()`, which takes several seconds.
+        # These reflect what's applied in the database, so they also include migrations in
+        # other apps that stay applied, even if the target doesn't depend on them. The graph
+        # state only follows the target's dependencies. See
+        # `ExecutorStateTest` in tests/sentry/new_migrations/test_migrations.py.
+        self.setup_before_migration(self._project_state_cache.apps)
 
-        # Run the migration to test
-        executor = MigrationExecutor(connection)
-        executor.loader.build_graph()  # reload.
-        executor.migrate(migrate_to)
+        # A fresh executor loads the graph and applied migrations in its constructor.
+        # Run the migration to test without rebuilding the same graph a second time.
+        executor = MigrationExecutor(conn)
+        self._project_state_cache = executor.migrate(migrate_to, state=self._project_state_cache)
 
-        self.apps = executor.loader.project_state(migrate_to).apps
+        self.apps = self._project_state_cache.apps
 
-    def tearDown(self):
-        super().tearDown()
-        executor = MigrationExecutor(connection)
-        executor.loader.build_graph()  # reload.
-        executor.migrate(self.current_migration)
+    def tearDown(self) -> None:
+        super().tearDownClass()
+        executor = MigrationExecutor(connections[self.connection])
+        self._project_state_cache = executor.migrate(
+            self.current_migration, state=self._project_state_cache
+        )
 
-    def setup_initial_state(self):
+    @classmethod
+    def tearDownClass(cls) -> None:
+        super().tearDownClass()
+        cls._project_state_cache = None
+
+    def setup_initial_state(self) -> None:
         # Add code here that will run before we roll back the database to the `migrate_from`
         # migration. This can be useful to allow us to use the various `self.create_*` convenience
         # methods.
@@ -2710,7 +2873,7 @@ class TestMigrations(TransactionTestCase):
         # database operations are required.
         pass
 
-    def setup_before_migration(self, apps):
+    def setup_before_migration(self, apps: StateApps) -> None:
         # Add code here to run after we have rolled the database back to the `migrate_from`
         # migration. This code must use `apps` to create any database models, and not directly
         # access Django models.
@@ -2721,7 +2884,7 @@ class TestMigrations(TransactionTestCase):
 class SCIMTestCase(APITestCase):
     provider = "dummy"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         with assume_test_silo_mode(SiloMode.CONTROL):
             self.auth_provider_inst = AuthProviderModel(
@@ -2738,15 +2901,20 @@ class SCIMTestCase(APITestCase):
 class SCIMAzureTestCase(SCIMTestCase):
     provider = ACTIVE_DIRECTORY_PROVIDER_NAME
 
-    def setUp(self):
-        auth.register(ACTIVE_DIRECTORY_PROVIDER_NAME, DummyProvider)
-        super().setUp()
-        self.addCleanup(auth.unregister, ACTIVE_DIRECTORY_PROVIDER_NAME, DummyProvider)
+    @pytest.fixture(autouse=True)
+    def _use_dummy_provider_for_ad_provider(self) -> Generator[None]:
+        with mock.patch.object(auth.manager, "get", return_value=DummyProvider()):
+            yield
 
 
 class ActivityTestCase(TestCase):
+    org: Organization
+    project2: Project
+
     @assume_test_silo_mode(SiloMode.CONTROL)
-    def another_user(self, email_string, team=None, alt_email_string=None):
+    def another_user(
+        self, email_string: str, team: Team | None = None, alt_email_string: str | None = None
+    ) -> User:
         user = self.create_user(email_string)
         if alt_email_string:
             UserEmail.objects.create(email=alt_email_string, user=user)
@@ -2761,7 +2929,14 @@ class ActivityTestCase(TestCase):
 
         return user
 
-    def another_commit(self, order, name, user, repository, alt_email_string=None):
+    def another_commit(
+        self,
+        order: int,
+        name: str,
+        user: User,
+        repository: Repository,
+        alt_email_string: str | None = None,
+    ) -> Commit:
         commit = Commit.objects.create(
             key=name * 40,
             repository_id=repository.id,
@@ -2781,7 +2956,7 @@ class ActivityTestCase(TestCase):
 
         return commit
 
-    def another_release(self, name):
+    def another_release(self, name: str) -> tuple[Release, Deploy]:
         release = Release.objects.create(
             version=name * 40,
             organization_id=self.project.organization_id,
@@ -2806,10 +2981,10 @@ class ActivityTestCase(TestCase):
 
 class SlackActivityNotificationTest(ActivityTestCase):
     @cached_property
-    def adapter(self):
+    def adapter(self) -> MailAdapter:
         return mail_adapter
 
-    def setUp(self):
+    def setUp(self) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             base_params = {
                 "user_id": self.user.id,
@@ -2838,12 +3013,12 @@ class SlackActivityNotificationTest(ActivityTestCase):
         self.short_id = self.group.qualified_short_id
 
     @pytest.fixture(autouse=True)
-    def responses_context(self):
+    def responses_context(self) -> Iterator[None]:
         with responses.mock:
             yield
 
     @pytest.fixture(autouse=True)
-    def mock_chat_postMessage(self):
+    def mock_chat_postMessage(self) -> Iterator[None]:
         with mock.patch(
             "slack_sdk.web.client.WebClient.chat_postMessage",
             return_value=SlackResponse(
@@ -2860,15 +3035,16 @@ class SlackActivityNotificationTest(ActivityTestCase):
 
     def assert_performance_issue_blocks_with_culprit_blocks(
         self,
-        blocks,
+        blocks: Sequence[dict[str, Any]],
         org: Organization,
         project_slug: str,
-        group,
-        referrer,
+        group: Group,
+        referrer: str,
         alert_type: FineTuningAPIKey = FineTuningAPIKey.WORKFLOW,
-        issue_link_extra_params=None,
-    ):
+        issue_link_extra_params: str | None = None,
+    ) -> None:
         notification_uuid = self.get_notification_uuid(blocks[1]["text"]["text"])
+
         issue_link = f"http://testserver/organizations/{org.slug}/issues/{group.id}/?referrer={referrer}&notification_uuid={notification_uuid}"
         if issue_link_extra_params is not None:
             issue_link += issue_link_extra_params
@@ -2890,15 +3066,15 @@ class SlackActivityNotificationTest(ActivityTestCase):
 
     def assert_generic_issue_blocks(
         self,
-        blocks,
+        blocks: Sequence[dict[str, Any]],
         org: Organization,
         project_slug: str,
-        group,
-        referrer,
-        alert_type="workflow",
-        issue_link_extra_params=None,
-        with_culprit=False,
-    ):
+        group: Group,
+        referrer: str,
+        alert_type: FineTuningAPIKey | str = "workflow",
+        issue_link_extra_params: str | None = None,
+        with_culprit: bool = False,
+    ) -> None:
         notification_uuid = self.get_notification_uuid(blocks[1]["text"]["text"])
         issue_link = f"http://testserver/organizations/{org.slug}/issues/{group.id}/?referrer={referrer}&notification_uuid={notification_uuid}"
         if issue_link_extra_params is not None:
@@ -2907,6 +3083,7 @@ class SlackActivityNotificationTest(ActivityTestCase):
             blocks[1]["text"]["text"]
             == f":red_circle: <{issue_link}|*{TEST_ISSUE_OCCURRENCE.issue_title}*>"
         )
+
         if with_culprit:
             assert blocks[2]["elements"][0]["text"] == "raven.tasks.run_a_test"
             evidence_index = 3
@@ -2920,13 +3097,13 @@ class SlackActivityNotificationTest(ActivityTestCase):
 
         optional_org_id = f"&organizationId={org.id}" if alert_page_needs_org_id(alert_type) else ""
         assert (
-            blocks[-2]["elements"][0]["text"]
+            blocks[-1]["elements"][0]["text"]
             == f"{project_slug} | <http://testserver/settings/account/notifications/{alert_type}/?referrer={referrer}-user&notification_uuid={notification_uuid}{optional_org_id}|Notification Settings>"
         )
 
 
 class MSTeamsActivityNotificationTest(ActivityTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             base_params = {
                 "user_id": self.user.id,
@@ -2978,8 +3155,8 @@ class MetricsAPIBaseTestCase(BaseMetricsLayerTestCase, APITestCase):
         hours_before_now: int = 0,
         minutes_before_now: int = 0,
         seconds_before_now: int = 0,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         # We perform also here the same - 1 seconds transformation as in the _store_metric() method.
         kwargs["started"] = self.adjust_timestamp(
             self.now
@@ -2995,7 +3172,7 @@ class MetricsAPIBaseTestCase(BaseMetricsLayerTestCase, APITestCase):
 
 
 class OrganizationMetricsIntegrationTestCase(MetricsAPIBaseTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
         now = int(time.time())
@@ -3043,14 +3220,13 @@ class OrganizationMetricsIntegrationTestCase(MetricsAPIBaseTestCase):
 
 
 class MonitorTestCase(APITestCase):
-    def _create_monitor(self, **kwargs):
+    def _create_monitor(self, **kwargs: Any) -> Monitor:
         if "owner_user_id" not in kwargs:
             kwargs["owner_user_id"] = self.user.id
 
         return Monitor.objects.create(
             organization_id=self.organization.id,
             project_id=self.project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule": "* * * * *",
                 "schedule_type": ScheduleType.CRONTAB,
@@ -3060,7 +3236,9 @@ class MonitorTestCase(APITestCase):
             **kwargs,
         )
 
-    def _create_monitor_environment(self, monitor, name="production", **kwargs):
+    def _create_monitor_environment(
+        self, monitor: Monitor, name: str = "production", **kwargs: Any
+    ) -> MonitorEnvironment:
         environment = Environment.get_or_create(project=self.project, name=name)
 
         monitorenvironment_defaults = {
@@ -3074,7 +3252,7 @@ class MonitorTestCase(APITestCase):
             **monitorenvironment_defaults,
         )
 
-    def _create_issue_alert_rule(self, monitor, exclude_slug_filter=False):
+    def _create_issue_alert_rule(self, monitor: Monitor) -> Rule:
         conditions = [
             {
                 "id": "sentry.rules.conditions.first_seen_event.FirstSeenEventCondition",
@@ -3083,15 +3261,14 @@ class MonitorTestCase(APITestCase):
                 "id": "sentry.rules.conditions.regression_event.RegressionEventCondition",
             },
         ]
-        if not exclude_slug_filter:
-            conditions.append(
-                {
-                    "id": "sentry.rules.filters.tagged_event.TaggedEventFilter",
-                    "key": "monitor.slug",
-                    "match": "eq",
-                    "value": monitor.slug,
-                },
-            )
+        conditions.append(
+            {
+                "id": "sentry.rules.filters.tagged_event.TaggedEventFilter",
+                "key": "monitor.slug",
+                "match": "eq",
+                "value": monitor.slug,
+            },
+        )
         actions = [
             {
                 "id": "sentry.mail.actions.NotifyEmailAction",
@@ -3100,17 +3277,17 @@ class MonitorTestCase(APITestCase):
                 "uuid": str(uuid4()),
             },
         ]
-        rule = ProjectRuleCreator(
-            name="New Cool Rule",
+        rule = self.create_project_rule(
             project=self.project,
-            conditions=conditions,
+            name="New Cool Rule",
+            condition_data=conditions,
             filter_match="all",
             action_match="any",
-            actions=actions,
+            action_data=actions,
             frequency=5,
-            environment=self.environment.id,
-        ).run()
-        rule.update(source=RuleSource.CRON_MONITOR)
+            environment_id=self.environment.id,
+            source=RuleSource.CRON_MONITOR,
+        )
 
         config = monitor.config
         config["alert_rule_id"] = rule.id
@@ -3127,10 +3304,10 @@ class MonitorIngestTestCase(MonitorTestCase):
     """
 
     @property
-    def token_auth_headers(self):
+    def token_auth_headers(self) -> dict[str, str]:
         return {"HTTP_AUTHORIZATION": f"Bearer {self.token.token}"}
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         # DSN based auth
         self.project_key = self.create_project_key()
@@ -3147,45 +3324,45 @@ class MonitorIngestTestCase(MonitorTestCase):
 
 
 class UptimeTestCaseMixin:
-    def setUp(self):
-        super().setUp()
-        self.mock_resolve_hostname_ctx = mock.patch(
+    addCleanup: Callable[..., None]
+
+    def setUp(self) -> None:
+        parent_setup = getattr(super(), "setUp", None)
+        if parent_setup is not None:
+            parent_setup()
+        patcher = mock.patch(
             "sentry.uptime.rdap.query.resolve_hostname", return_value="192.168.0.1"
         )
-        self.mock_resolve_rdap_provider_ctx = mock.patch(
-            "sentry.uptime.rdap.query.resolve_rdap_provider",
-            return_value="https://fake.com/",
+        self.mock_resolve_hostname = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        patcher = mock.patch(
+            "sentry.uptime.rdap.query.resolve_rdap_provider", return_value="https://fake.com/"
         )
-        self.mock_requests_get_ctx = mock.patch("sentry.uptime.rdap.query.requests.get")
-        self.mock_resolve_hostname = self.mock_resolve_hostname_ctx.__enter__()
-        self.mock_resolve_rdap_provider = self.mock_resolve_rdap_provider_ctx.__enter__()
-        self.mock_requests_get = self.mock_requests_get_ctx.__enter__()
+        self.mock_resolve_rdap_provider = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        patcher = mock.patch("sentry.uptime.rdap.query.requests.get")
+        self.mock_requests_get = patcher.start()
         self.mock_requests_get.return_value.json.return_value = {"entities": [{"handle": "hi"}]}
+        self.addCleanup(patcher.stop)
 
-    def tearDown(self):
-        super().tearDown()
-        self.mock_resolve_hostname_ctx.__exit__(None, None, None)
-        self.mock_resolve_rdap_provider_ctx.__exit__(None, None, None)
-        self.mock_requests_get_ctx.__exit__(None, None, None)
-
-
-class UptimeTestCase(UptimeTestCaseMixin, TestCase):
     def create_uptime_result(
         self,
         subscription_id: str | None = None,
+        guid: str | None = None,
         status: CheckStatus = CHECKSTATUS_FAILURE,
         scheduled_check_time: datetime | None = None,
         uptime_region: str | None = "us-west",
     ) -> CheckResult:
         if subscription_id is None:
             subscription_id = uuid.uuid4().hex
+        if guid is None:
+            guid = uuid.uuid4().hex
         if scheduled_check_time is None:
             scheduled_check_time = datetime.now().replace(microsecond=0)
-        optional_fields = {}
-        if uptime_region is not None:
-            optional_fields["region"] = uptime_region
-        return {
-            "guid": uuid.uuid4().hex,
+        result: CheckResult = {
+            "guid": guid,
             "subscription_id": subscription_id,
             "status": status,
             "status_reason": {
@@ -3198,8 +3375,15 @@ class UptimeTestCase(UptimeTestCaseMixin, TestCase):
             "actual_check_time_ms": int(datetime.now().replace(microsecond=0).timestamp() * 1000),
             "duration_ms": 100,
             "request_info": {"request_type": REQUESTTYPE_HEAD, "http_status_code": 500},
-            **optional_fields,
+            "assertion_failure_data": MOCK_ASSERTION_FAILURE_DATA,
         }
+        if uptime_region is not None:
+            result["region"] = uptime_region
+        return result
+
+
+class UptimeTestCase(UptimeTestCaseMixin, TestCase):
+    pass
 
 
 class IntegratedApiTestCase(BaseTestCase):
@@ -3208,6 +3392,8 @@ class IntegratedApiTestCase(BaseTestCase):
 
 
 class SpanTestCase(BaseTestCase):
+    ten_mins_ago: datetime
+
     # Some base data for create_span
     base_span: dict[str, Any] = {
         "is_segment": False,
@@ -3223,7 +3409,7 @@ class SpanTestCase(BaseTestCase):
         timestamp: datetime | None = None,
         duration: timedelta | None = None,
         **kwargs: Any,
-    ) -> dict[str | int, Any]:
+    ) -> dict[str, Any]:
         if timestamp is None:
             timestamp = self.ten_mins_ago
 
@@ -3243,7 +3429,9 @@ class SpanTestCase(BaseTestCase):
                 microseconds=start_timestamp.microsecond % 1000
             )
 
-        return load_data(platform, timestamp=timestamp, start_timestamp=start_timestamp, **kwargs)
+        data = load_data(platform, timestamp=timestamp, start_timestamp=start_timestamp, **kwargs)
+        assert data is not None
+        return data
 
     def create_span(
         self,
@@ -3259,11 +3447,18 @@ class SpanTestCase(BaseTestCase):
             organization = self.organization
         if project is None:
             project = self.project
+
+        # assumes the span will be stored,
+        # so mark the project has sent a transaction/span
+        if not project.flags.has_transactions:
+            project.flags.has_transactions = True
+            project.save()
+
         if start_ts is None:
             start_ts = datetime.now() - timedelta(minutes=1)
         if extra_data is None:
             extra_data = {}
-        span = self.base_span.copy()
+        span = copy.deepcopy(self.base_span)
         # Load some defaults
         span.update(
             {
@@ -3283,7 +3478,7 @@ class SpanTestCase(BaseTestCase):
                 "timestamp": int(start_ts.timestamp() * 1000),
                 "received": start_ts.timestamp(),
                 "duration_ms": duration,
-                "exclusive_time_ms": duration,
+                "exclusive_time_ms": float(duration),
             }
         )
         # Load any specific custom data
@@ -3291,13 +3486,423 @@ class SpanTestCase(BaseTestCase):
         # coerce to string
         for tag, value in dict(span["tags"]).items():
             span["tags"][tag] = str(value)
+        if "sentry_tags" not in span:
+            span["sentry_tags"] = {}
+        span["sentry_tags"].update({"sdk.name": "sentry.test.sdk", "sdk.version": "1.0"})
         if measurements:
             span["measurements"] = measurements
         return span
 
 
+class _OptionalOurLogData(TypedDict, total=False):
+    body: str
+    trace_id: str
+    replay_id: str
+    severity_text: str
+    severity_number: int
+    trace_flags: int
+    item_id: int
+
+
+def scalar_to_any_value(value: Any) -> AnyValue:
+    if isinstance(value, str):
+        return AnyValue(string_value=value)
+    if isinstance(value, bool):
+        return AnyValue(bool_value=value)
+    if isinstance(value, int):
+        return AnyValue(int_value=value)
+    if isinstance(value, float):
+        return AnyValue(double_value=value)
+    if isinstance(value, dict):
+        return AnyValue(**value)
+    raise Exception(f"cannot convert {value} of type {type(value)} to AnyValue")
+
+
+def span_to_trace_item(span: dict[str, Any]) -> TraceItem:
+    client_sample_rate = 1.0
+    server_sample_rate = 1.0
+    attributes = {}
+
+    for field in {"tags", "data"}:
+        for k, v in span.get(field, {}).items():
+            if v is None:
+                continue
+            attributes[k] = scalar_to_any_value(v)
+
+    for k, v in span.get("sentry_tags", {}).items():
+        if v is None:
+            continue
+        if k == "description":
+            k = "normalized_description"
+
+        attributes[f"sentry.{k}"] = scalar_to_any_value(v)
+
+    for k, v in span.get("measurements", {}).items():
+        if v is None or v["value"] is None:
+            continue
+        if k == "client_sample_rate":
+            client_sample_rate = v["value"]
+        elif k == "server_sample_rate":
+            server_sample_rate = v["value"]
+        else:
+            attributes[k] = scalar_to_any_value(float(v["value"]))
+
+    if "description" in span and span["description"] is not None:
+        description = scalar_to_any_value(span["description"])
+        attributes["sentry.raw_description"] = description
+
+    for field in {
+        "duration_ms",
+        "end_timestamp_precise",
+        "event_id",
+        "exclusive_time_ms",
+        "is_segment",
+        "parent_span_id",
+        "profile_id",
+        "received",
+        "segment_id",
+        "start_timestamp_precise",
+    }:
+        if field in span and span[field] is not None:
+            value = scalar_to_any_value(span[field])
+            attributes[f"sentry.{field}"] = value
+
+    timestamp = Timestamp()
+
+    timestamp.FromMilliseconds(span["start_timestamp_ms"])
+
+    if "gen_ai.conversation.id" in span.get("data", {}) and "ai_conversation_id" not in span:
+        assert False, "gen_ai.conversation.id is deprecated.  Use the newer indexed one instead."
+    return TraceItem(
+        organization_id=span["organization_id"],
+        project_id=span["project_id"],
+        item_type=TraceItemType.TRACE_ITEM_TYPE_SPAN,
+        conversation_id=span.get("ai_conversation_id", ""),
+        timestamp=timestamp,
+        trace_id=span["trace_id"],
+        item_id=hex_to_item_id(span["span_id"]),
+        received=timestamp,
+        retention_days=90,
+        attributes=attributes,
+        client_sample_rate=client_sample_rate,
+        server_sample_rate=server_sample_rate,
+    )
+
+
+class TraceItemTestCase:
+    def random_item_id(self, item_id: str | None = None) -> UUID:
+        if item_id is None:
+            return uuid4()
+        # There's some flipping of bytes when ingesting the item id
+        # this ensures that the final item we get back is what we send
+        return UUID(bytes=bytes(reversed(UUID(item_id).bytes)))
+
+
+class OurLogTestCase(BaseTestCase, TraceItemTestCase):
+    def create_ourlog(
+        self,
+        extra_data: _OptionalOurLogData | None = None,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        timestamp: datetime | None = None,
+        attributes: dict[str, Any] | None = None,
+        log_id: str | None = None,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+        if project is None:
+            project = self.project
+
+        # assumes the log will be stored,
+        # so mark the project has sent a log
+        if not project.flags.has_logs:
+            project.flags.has_logs = True
+            project.save()
+
+        if timestamp is None:
+            timestamp = datetime.now() - timedelta(minutes=1)
+        if attributes is None:
+            attributes = {}
+        if extra_data is None:
+            extra_data = {}
+
+        item_id = self.random_item_id(log_id)
+
+        trace_id = extra_data.pop("trace_id", uuid4().hex)
+
+        # Set defaults for required fields if not in extra_data
+        if "body" not in extra_data:
+            extra_data["body"] = "hello world!"
+        if "severity_text" not in extra_data:
+            extra_data["severity_text"] = "INFO"
+        if "severity_number" not in extra_data:
+            extra_data["severity_number"] = 0
+
+        attributes_proto = {}
+
+        for k, v in attributes.items():
+            attributes_proto[k] = scalar_to_any_value(v)
+
+        for k, v in extra_data.items():
+            attributes_proto[f"sentry.{k}"] = scalar_to_any_value(v)
+
+        timestamp_proto = Timestamp()
+
+        timestamp_proto.FromDatetime(timestamp)
+
+        if (
+            "sentry.observed_timestamp_nanos" not in extra_data
+            and "sentry.observed_timestamp_nanos" not in attributes
+        ):
+            attributes_proto["sentry.observed_timestamp_nanos"] = AnyValue(
+                int_value=int(timestamp.timestamp() * 1e9)
+            )
+        if "sentry.timestamp_precise" not in attributes:
+            attributes_proto["sentry.timestamp_precise"] = AnyValue(
+                int_value=int(timestamp.timestamp() * 1e9)
+            )
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_LOG,
+            timestamp=timestamp_proto,
+            trace_id=trace_id,
+            item_id=item_id.bytes,
+            received=timestamp_proto,
+            retention_days=90,
+            attributes=attributes_proto,
+        )
+
+
+class OccurrenceTestCase(BaseTestCase, TraceItemTestCase):
+    def create_eap_occurrence(
+        self,
+        *,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        group_id: int | None = None,
+        event_id: str | None = None,
+        trace_id: str | None = None,
+        timestamp: datetime | None = None,
+        level: str = "error",
+        environment: str | None = None,
+        title: str = "some error",
+        transaction: str | None = None,
+        issue_occurrence_id: str | None = None,
+        tags: dict[str, list[str] | str] | None = None,
+        attributes: dict[str, Any] | None = None,
+        retention_days: int = 90,
+        client_sample_rate: float = 1.0,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+        if project is None:
+            project = self.project
+        if timestamp is None:
+            timestamp = datetime.now() - timedelta(minutes=1)
+        if event_id is None:
+            event_id = uuid4().hex
+        if trace_id is None:
+            trace_id = uuid4().hex
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        data: dict[str, Any] = {
+            "level": level,
+            "title": title,
+        }
+        preprocessed: dict[str, Any] = {}
+        if group_id is not None:
+            preprocessed["group_id"] = group_id
+        if issue_occurrence_id is not None:
+            preprocessed["issue_occurrence_id"] = issue_occurrence_id
+        if environment is not None:
+            data["environment"] = environment
+        if transaction is not None:
+            data["transaction"] = transaction
+        if attributes:
+            data.update(attributes)
+        if tags is not None:
+            data["tags"] = tags.items()
+
+        attr_data = _gather_attribute_data_from_event_data(data, preprocessed=preprocessed)
+        attributes_proto = _encode_attribute_data(attr_data)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TRACE_ITEM_TYPE_OCCURRENCE,
+            timestamp=timestamp_proto,
+            trace_id=trace_id,
+            item_id=hex_to_item_id(event_id),
+            received=timestamp_proto,
+            retention_days=retention_days,
+            attributes=attributes_proto,
+            client_sample_rate=client_sample_rate,
+        )
+
+
+class TraceMetricsTestCase(BaseTestCase, TraceItemTestCase):
+    def create_trace_metric(
+        self,
+        metric_name: str,
+        metric_value: float,
+        metric_type: Literal["counter", "distribution", "gauge"],
+        metric_unit: str | None = None,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        timestamp: datetime | None = None,
+        trace_id: str | None = None,
+        attributes: dict[str, Any] | None = None,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+            assert organization is not None
+
+        if project is None:
+            project = self.project
+            assert project is not None
+
+        # assumes the trace metric will be stored,
+        # so mark the project has sent a trace metric
+        if not project.flags.has_trace_metrics:
+            project.flags.has_trace_metrics = True
+            project.save()
+
+        if timestamp is None:
+            timestamp = datetime.now() - timedelta(minutes=1)
+            assert timestamp is not None
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        item_id = self.random_item_id()
+
+        attributes_proto = {
+            "sentry.metric_name": AnyValue(string_value=metric_name),
+            "sentry.metric_type": AnyValue(string_value=metric_type),
+            "sentry.value": AnyValue(double_value=metric_value),
+            f"sentry._internal.cooccuring.name.{metric_name}": AnyValue(bool_value=True),
+        }
+
+        if metric_unit is not None:
+            attributes_proto["sentry.metric_unit"] = AnyValue(string_value=metric_unit)
+
+        if attributes:
+            for k, v in attributes.items():
+                attributes_proto[k] = scalar_to_any_value(v)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_METRIC,
+            timestamp=timestamp_proto,
+            trace_id=trace_id or uuid4().hex,
+            item_id=item_id.bytes,
+            received=timestamp_proto,
+            retention_days=90,
+            attributes=attributes_proto,
+        )
+
+
+class ProfileFunctionsTestCase(BaseTestCase, TraceItemTestCase):
+    def create_profile_function(
+        self,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        timestamp: datetime | None = None,
+        trace_id: str | None = None,
+        attributes: dict[str, Any] | None = None,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+            assert organization is not None
+
+        if project is None:
+            project = self.project
+            assert project is not None
+
+        if timestamp is None:
+            timestamp = datetime.now() - timedelta(minutes=1)
+            assert timestamp is not None
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        item_id = self.random_item_id()
+
+        attributes_proto = {}
+
+        if attributes:
+            for k, v in attributes.items():
+                attributes_proto[k] = scalar_to_any_value(v)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_PROFILE_FUNCTION,
+            timestamp=timestamp_proto,
+            trace_id=trace_id or uuid4().hex,
+            item_id=item_id.bytes,
+            received=timestamp_proto,
+            retention_days=90,
+            attributes=attributes_proto,
+        )
+
+
+class TraceAttachmentTestCase(BaseTestCase, TraceItemTestCase):
+    def create_trace_attachment(
+        self,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        timestamp: datetime | None = None,
+        trace_id: str | None = None,
+        attributes: dict[str, Any] | None = None,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+            assert organization is not None
+
+        if project is None:
+            project = self.project
+            assert project is not None
+
+        if timestamp is None:
+            timestamp = datetime.now() - timedelta(minutes=1)
+            assert timestamp is not None
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        item_id = self.random_item_id()
+
+        attributes_proto = {}
+
+        if attributes:
+            for k, v in attributes.items():
+                attributes_proto[k] = scalar_to_any_value(v)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_ATTACHMENT,
+            timestamp=timestamp_proto,
+            trace_id=trace_id or uuid4().hex,
+            item_id=item_id.bytes,
+            received=timestamp_proto,
+            retention_days=90,
+            attributes=attributes_proto,
+        )
+
+
 class TraceTestCase(SpanTestCase):
-    def setUp(self):
+    FEATURES: list[str] = []
+    gen1_project: Project
+    store_spans: Callable[[Sequence[dict[str, Any]]], None]
+
+    def setUp(self) -> None:
         self.day_ago = before_now(days=1).replace(hour=10, minute=0, second=0, microsecond=0)
         self.root_span_ids = [uuid4().hex[:16] for _ in range(3)]
         self.trace_id = uuid4().hex
@@ -3333,6 +3938,7 @@ class TraceTestCase(SpanTestCase):
             timestamp=end,
             start_timestamp=start,
         )
+        assert data is not None
         data["transaction"] = transaction
         data["contexts"]["trace"]["parent_span_id"] = parent_span_id
         data["contexts"]["profile"] = {"profile_id": uuid4().hex}
@@ -3382,17 +3988,24 @@ class TraceTestCase(SpanTestCase):
                 ),
             ):
                 event = self.store_event(data, project_id=project_id, **store_event_kwargs)
+                spans_to_store = []
                 for span in data["spans"]:
                     if span:
-                        span.update({"event_id": event.event_id})
-                        self.store_span(
+                        span.update(
+                            {
+                                "segment_id": event.event_id[:16],
+                                "event_id": event.event_id,
+                            }
+                        )
+                        spans_to_store.append(
                             self.create_span(
                                 span,
                                 start_ts=datetime.fromtimestamp(span["start_timestamp"]),
                                 duration=int(span["timestamp"] - span["start_timestamp"]) * 1000,
                             )
                         )
-                self.store_span(self.convert_event_data_to_span(event))
+                spans_to_store.append(self.convert_event_data_to_span(event))
+                self.store_spans(spans_to_store)
                 return event
 
     def convert_event_data_to_span(self, event: Event) -> dict[str, Any]:
@@ -3408,21 +4021,33 @@ class TraceTestCase(SpanTestCase):
                 "span_id": trace_context["span_id"],
                 "parent_span_id": trace_context.get("parent_span_id", "0" * 12),
                 "description": event.data["transaction"],
-                "segment_id": uuid4().hex[:16],
+                "segment_id": event.event_id[:16],
                 "group_raw": uuid4().hex[:16],
                 "profile_id": uuid4().hex,
                 "is_segment": True,
                 # Multiply by 1000 cause it needs to be ms
                 "start_timestamp_ms": int(start_ts * 1000),
                 "timestamp": int(start_ts * 1000),
+                "start_timestamp_precise": start_ts,
+                "end_timestamp_precise": end_ts,
                 "received": start_ts,
-                "duration_ms": int(end_ts - start_ts),
+                "duration_ms": int((end_ts - start_ts) * 1000),
             }
         )
         if "parent_span_id" in trace_context:
             span_data["parent_span_id"] = trace_context["parent_span_id"]
         else:
             del span_data["parent_span_id"]
+
+        if "sentry_tags" not in span_data:
+            span_data["sentry_tags"] = {}
+
+        span_data["measurements"] = event.data["measurements"]
+
+        span_data["sentry_tags"]["op"] = event.data["contexts"]["trace"]["op"]
+        span_data["sentry_tags"]["transaction"] = event.data["transaction"]
+        span_data["sentry_tags"]["sdk.name"] = event.data["sdk"]["name"]
+        span_data["sentry_tags"]["sdk.version"] = event.data["sdk"]["version"]
 
         return span_data
 
@@ -3437,6 +4062,7 @@ class TraceTestCase(SpanTestCase):
             "javascript",
             timestamp=start,
         )
+        assert error_data is not None
         error_data["contexts"]["trace"] = {
             "type": "trace",
             "trace_id": self.trace_id,
@@ -3467,4 +4093,422 @@ class TraceTestCase(SpanTestCase):
                 "message": "this is a log message",
             },
             project_id=self.gen1_project.id,
+        )
+
+
+class ReplayBreadcrumbType(Enum):
+    CLICK = "click"
+    DEAD_CLICK = "dead_click"
+    RAGE_CLICK = "rage_click"
+    ERROR = "error"
+    WARNING = "warning"
+    INFO = "info"
+
+
+@pytest.mark.snuba
+@requires_snuba
+@pytest.mark.usefixtures("reset_snuba")
+class ReplayEAPTestCase(BaseTestCase):
+    def create_eap_replay_breadcrumb(
+        self,
+        *,
+        project: Project,
+        replay_id: str,
+        segment_id: int,
+        breadcrumb_type: ReplayBreadcrumbType,
+        timestamp: datetime | None = None,
+        organization: Organization | None = None,
+        trace_id: str | None = None,
+        retention_days: int = 30,
+        **attributes: Any,
+    ) -> TraceItem:
+        """Create single EAP replay breadcrumb TraceItem."""
+        from datetime import datetime
+        from uuid import uuid4
+
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from sentry_protos.snuba.v1.request_common_pb2 import TraceItemType
+        from sentry_protos.snuba.v1.trace_item_pb2 import TraceItem
+
+        if organization is None:
+            organization = self.organization
+        if timestamp is None:
+            timestamp = datetime.now(UTC)
+        if trace_id is None:
+            trace_id = replay_id
+
+        if breadcrumb_type == ReplayBreadcrumbType.CLICK:
+            category = "ui.click"
+            click_is_dead = 0
+            click_is_rage = 0
+        elif breadcrumb_type == ReplayBreadcrumbType.DEAD_CLICK:
+            category = "ui.click"
+            click_is_dead = 1
+            click_is_rage = 0
+        elif breadcrumb_type == ReplayBreadcrumbType.RAGE_CLICK:
+            category = "ui.click"
+            click_is_dead = 1
+            click_is_rage = 1
+        elif breadcrumb_type == ReplayBreadcrumbType.ERROR:
+            category = "error"
+            click_is_dead = None
+            click_is_rage = None
+        elif breadcrumb_type == ReplayBreadcrumbType.WARNING:
+            category = "warning"
+            click_is_dead = None
+            click_is_rage = None
+        elif breadcrumb_type == ReplayBreadcrumbType.INFO:
+            category = "info"
+            click_is_dead = None
+            click_is_rage = None
+        else:
+            raise ValueError(f"Unknown breadcrumb type: {breadcrumb_type}")
+
+        breadcrumb_data = {
+            "replay_id": replay_id,
+            "segment_id": segment_id,
+            "category": category,
+        }
+
+        if category == "ui.click":
+            breadcrumb_data["click_is_dead"] = click_is_dead
+            breadcrumb_data["click_is_rage"] = click_is_rage
+
+        breadcrumb_data.update(attributes)
+
+        attributes_proto = {}
+        for k, v in breadcrumb_data.items():
+            if v is not None:
+                attributes_proto[k] = scalar_to_any_value(v)
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_REPLAY,
+            timestamp=timestamp_proto,
+            trace_id=trace_id,
+            item_id=uuid4().bytes,
+            received=timestamp_proto,
+            retention_days=retention_days,
+            attributes=attributes_proto,
+            client_sample_rate=1.0,
+            server_sample_rate=1.0,
+        )
+
+    def create_replay_breadcrumb(
+        self,
+        *,
+        project: Project,
+        replay_id: str,
+        segment_id: int,
+        breadcrumb_type: ReplayBreadcrumbType,
+        timestamp: datetime | None = None,
+        organization: Organization | None = None,
+        trace_id: str | None = None,
+        retention_days: int = 30,
+        **attributes: Any,
+    ) -> TraceItem:
+        """create_eap_replay_breadcrumb is wrong so making another create event that's tested against what we see in
+        production. can also check `src/sentry/replays/usecases/ingest/event_parser.py` for these names too"""
+
+        if organization is None:
+            organization = self.organization
+        if timestamp is None:
+            timestamp = datetime.now(UTC)
+        if trace_id is None:
+            trace_id = replay_id
+
+        if breadcrumb_type == ReplayBreadcrumbType.CLICK:
+            category = "ui.click"
+            click_is_dead = 0
+            click_is_rage = 0
+        elif breadcrumb_type == ReplayBreadcrumbType.DEAD_CLICK:
+            category = "ui.click"
+            click_is_dead = 1
+            click_is_rage = 0
+        elif breadcrumb_type == ReplayBreadcrumbType.RAGE_CLICK:
+            category = "ui.click"
+            click_is_dead = 1
+            click_is_rage = 1
+        elif breadcrumb_type == ReplayBreadcrumbType.ERROR:
+            category = "error"
+            click_is_dead = None
+            click_is_rage = None
+        elif breadcrumb_type == ReplayBreadcrumbType.WARNING:
+            category = "warning"
+            click_is_dead = None
+            click_is_rage = None
+        elif breadcrumb_type == ReplayBreadcrumbType.INFO:
+            category = "info"
+            click_is_dead = None
+            click_is_rage = None
+        else:
+            raise ValueError(f"Unknown breadcrumb type: {breadcrumb_type}")
+
+        breadcrumb_data = {
+            "replay_id": replay_id,
+            "segment_id": segment_id,
+            "category": category,
+        }
+
+        if category == "ui.click":
+            breadcrumb_data["is_dead"] = click_is_dead
+            breadcrumb_data["is_rage"] = click_is_rage
+
+        breadcrumb_data.update(attributes)
+
+        attributes_proto = {}
+        for k, v in breadcrumb_data.items():
+            if v is not None:
+                attributes_proto[k] = scalar_to_any_value(v)
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_REPLAY,
+            timestamp=timestamp_proto,
+            trace_id=trace_id,
+            item_id=uuid4().bytes,
+            received=timestamp_proto,
+            retention_days=retention_days,
+            attributes=attributes_proto,
+            client_sample_rate=1.0,
+            server_sample_rate=1.0,
+        )
+
+
+class UptimeResultEAPTestCase(BaseTestCase):
+    """Test case for creating and storing EAP uptime results."""
+
+    def create_eap_uptime_result(
+        self,
+        *,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        scheduled_check_time: datetime | None = None,
+        trace_id: str | None = None,
+        guid: str | None = None,
+        subscription_id: str | None = None,
+        check_id: str | None = None,
+        check_status: str = "success",
+        incident_status: IncidentStatus | None = None,
+        region: str = "default",
+        http_status_code: int = 200,
+        request_type: str = "GET",
+        request_url: str = "https://example.com",
+        original_url: str | None = None,
+        request_sequence: int = 0,
+        check_duration_us: int | None = 150000,
+        request_duration_us: int | None = 125000,
+        dns_lookup_duration_us: int | None = None,
+        tcp_connection_duration_us: int | None = None,
+        tls_handshake_duration_us: int | None = None,
+        time_to_first_byte_duration_us: int | None = None,
+        send_request_duration_us: int | None = None,
+        receive_response_duration_us: int | None = None,
+        request_body_size_bytes: int | None = None,
+        assertion_failure_data: dict[str, Any] | None = None,
+        response_body_size_bytes: int | None = None,
+        status_reason_type: str | None = None,
+        status_reason_description: str | None = None,
+        span_id: str | None = None,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+        if project is None:
+            project = self.project
+        if scheduled_check_time is None:
+            scheduled_check_time = datetime.now(UTC) - timedelta(minutes=1)
+        if trace_id is None:
+            trace_id = uuid4().hex
+        if guid is None:
+            guid = uuid4().hex
+        if subscription_id is None:
+            subscription_id = f"sub-{uuid4().hex[:8]}"
+        if span_id is None:
+            span_id = uuid4().hex[:16]
+
+        attributes_data = {
+            "guid": guid,
+            "subscription_id": subscription_id,
+            "check_status": check_status,
+            "region": region,
+            "http_status_code": http_status_code,
+            "request_type": request_type,
+            "request_url": request_url,
+            "request_sequence": request_sequence,
+            "check_duration_us": check_duration_us,
+            "request_duration_us": request_duration_us,
+            "span_id": span_id,
+            "assertion_failure_data": assertion_failure_data,
+        }
+
+        if check_id is not None:
+            attributes_data["check_id"] = check_id
+
+        optional_fields = {
+            "dns_lookup_duration_us": dns_lookup_duration_us,
+            "tcp_connection_duration_us": tcp_connection_duration_us,
+            "tls_handshake_duration_us": tls_handshake_duration_us,
+            "time_to_first_byte_duration_us": time_to_first_byte_duration_us,
+            "send_request_duration_us": send_request_duration_us,
+            "receive_response_duration_us": receive_response_duration_us,
+            "request_body_size_bytes": request_body_size_bytes,
+            "response_body_size_bytes": response_body_size_bytes,
+        }
+        for field, value in optional_fields.items():
+            if value is not None:
+                attributes_data[field] = value
+
+        if status_reason_type is not None:
+            attributes_data["status_reason_type"] = status_reason_type
+        if status_reason_description is not None:
+            attributes_data["status_reason_description"] = status_reason_description
+
+        if assertion_failure_data is not None:
+            attributes_data["assertion_failure_data"] = json.dumps(assertion_failure_data)
+        if incident_status is not None:
+            attributes_data["incident_status"] = incident_status.value
+
+        if original_url is None:
+            original_url = request_url
+        attributes_data["original_url"] = original_url
+
+        attributes_proto = {}
+        for k, v in attributes_data.items():
+            if v is not None:
+                attributes_proto[k] = scalar_to_any_value(v)
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(scheduled_check_time)
+
+        attributes_proto["scheduled_check_time_us"] = AnyValue(
+            int_value=int(scheduled_check_time.timestamp() * 1_000_000)
+        )
+        attributes_proto["actual_check_time_us"] = AnyValue(
+            int_value=int(scheduled_check_time.timestamp() * 1_000_000) + 5000
+        )
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_UPTIME_RESULT,
+            timestamp=timestamp_proto,
+            trace_id=trace_id,
+            item_id=uuid4().bytes,
+            received=timestamp_proto,
+            retention_days=90,
+            attributes=attributes_proto,
+        )
+
+
+class ProcessingErrorTestCase(BaseTestCase):
+    """Test case for creating and storing EAP processing error items."""
+
+    def create_processing_error(
+        self,
+        *,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        timestamp: datetime | None = None,
+        trace_id: str | None = None,
+        event_id: str | None = None,
+        error_type: str = "js_no_source",
+        symbolicator_type: str | None = None,
+        release: str | None = None,
+        environment: str | None = None,
+        platform: str = "javascript",
+        sdk_name: str | None = None,
+        sdk_version: str | None = None,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+        if project is None:
+            project = self.project
+        if timestamp is None:
+            timestamp = datetime.now(UTC) - timedelta(minutes=1)
+        if trace_id is None:
+            trace_id = uuid4().hex
+        if event_id is None:
+            event_id = uuid4().hex
+
+        attributes_data: dict[str, str | int] = {
+            "event_id": event_id,
+            "error_type": error_type,
+        }
+
+        if symbolicator_type is not None:
+            attributes_data["symbolicator_type"] = symbolicator_type
+        if release is not None:
+            attributes_data["release"] = release
+        if environment is not None:
+            attributes_data["environment"] = environment
+        if platform is not None:
+            attributes_data["platform"] = platform
+        if sdk_name is not None:
+            attributes_data["sdk_name"] = sdk_name
+        if sdk_version is not None:
+            attributes_data["sdk_version"] = sdk_version
+
+        attributes_proto = {}
+        for k, v in attributes_data.items():
+            if v is not None:
+                attributes_proto[k] = scalar_to_any_value(v)
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_PROCESSING_ERROR,
+            timestamp=timestamp_proto,
+            trace_id=trace_id,
+            item_id=uuid4().bytes,
+            received=timestamp_proto,
+            retention_days=90,
+            attributes=attributes_proto,
+        )
+
+
+class EnrichmentAttributesTestCase(BaseTestCase):
+    def create_enrichment_attributes(
+        self,
+        attributes: Mapping[str, str | int | float | bool],
+        *,
+        organization: Organization | None = None,
+        project: Project | None = None,
+        timestamp: datetime | None = None,
+        trace_id: str | None = None,
+    ) -> TraceItem:
+        if organization is None:
+            organization = self.organization
+        if project is None:
+            project = self.project
+        if timestamp is None:
+            timestamp = datetime.now(UTC) - timedelta(minutes=1)
+        if trace_id is None:
+            trace_id = uuid4().hex
+
+        timestamp_proto = Timestamp()
+        timestamp_proto.FromDatetime(timestamp)
+
+        return TraceItem(
+            organization_id=organization.id,
+            project_id=project.id,
+            item_type=TraceItemType.TRACE_ITEM_TYPE_ENRICHMENT_ATTRIBUTES,
+            timestamp=timestamp_proto,
+            trace_id=trace_id,
+            item_id=uuid4().bytes,
+            received=timestamp_proto,
+            retention_days=90,
+            attributes={key: scalar_to_any_value(value) for key, value in attributes.items()},
+            client_sample_rate=1.0,
+            server_sample_rate=1.0,
         )

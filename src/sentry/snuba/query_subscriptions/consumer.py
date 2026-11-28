@@ -6,6 +6,7 @@ import sentry_sdk
 from dateutil.parser import parse as parse_date
 from sentry_kafka_schemas.codecs import Codec, ValidationError
 from sentry_kafka_schemas.schema_types.events_subscription_results_v1 import SubscriptionResult
+from sentry_sdk import traces
 
 from sentry.incidents.utils.types import QuerySubscriptionUpdate
 from sentry.snuba.dataset import EntityKey
@@ -95,6 +96,7 @@ def handle_message(
             )
             return
         scope.set_tag("query_subscription_id", contents["subscription_id"])
+        scope.set_attribute("query_subscription_id", contents["subscription_id"])
 
         try:
             with metrics.timer(
@@ -152,26 +154,30 @@ def handle_message(
             return
 
         sentry_sdk.set_tag("project_id", subscription.project_id)
+        sentry_sdk.set_attribute("project_id", subscription.project_id)
         sentry_sdk.set_tag("query_subscription_id", contents["subscription_id"])
+        sentry_sdk.set_attribute("query_subscription_id", contents["subscription_id"])
 
         callback = subscriber_registry[subscription.type]
         with (
-            sentry_sdk.start_span(op="process_message") as span,
+            traces.start_span(
+                name="process_message", attributes={"sentry.op": "process_message"}
+            ) as span,
             metrics.timer(
                 "snuba_query_subscriber.callback.duration",
                 instance=subscription.type,
                 tags={"dataset": dataset},
             ),
         ):
-            span.set_data("payload", contents)
-            span.set_data("subscription_dataset", subscription.snuba_query.dataset)
-            span.set_data("subscription_query", subscription.snuba_query.query)
-            span.set_data("subscription_aggregation", subscription.snuba_query.aggregate)
-            span.set_data("subscription_time_window", subscription.snuba_query.time_window)
-            span.set_data("subscription_resolution", subscription.snuba_query.resolution)
-            span.set_data("message_offset", message_offset)
-            span.set_data("message_partition", message_partition)
-            span.set_data("message_value", message_value)
+            span.set_attribute("payload", repr(contents))
+            span.set_attribute("subscription_dataset", subscription.snuba_query.dataset)
+            span.set_attribute("subscription_query", subscription.snuba_query.query)
+            span.set_attribute("subscription_aggregation", subscription.snuba_query.aggregate)
+            span.set_attribute("subscription_time_window", subscription.snuba_query.time_window)
+            span.set_attribute("subscription_resolution", subscription.snuba_query.resolution)
+            span.set_attribute("message_offset", message_offset)
+            span.set_attribute("message_partition", message_partition)
+            span.set_attribute("message_value", repr(message_value))
 
             callback(contents, subscription)
 

@@ -1,37 +1,69 @@
-import {Fragment, useCallback, useMemo, useState} from 'react';
-import styled from '@emotion/styled';
+import {Fragment, useEffect, useMemo, useState} from 'react';
+import {IconAdd} from '@sentry/icons/add';
+import {useDebouncedValue} from '@tanstack/react-pacer';
+import {PlatformIcon} from 'platformicons';
+import {z} from 'zod';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import OrganizationAvatar from 'sentry/components/avatar/organizationAvatar';
-import {Button} from 'sentry/components/button';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import IdBadge from 'sentry/components/idBadge';
+import {OrganizationAvatar} from '@sentry/scraps/avatar';
+import {MenuComponents} from '@sentry/scraps/compactSelect';
+import {defaultFormOptions, useScrapsForm, useStore} from '@sentry/scraps/form';
+import {Flex, Grid, Stack} from '@sentry/scraps/layout';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {Heading, Text} from '@sentry/scraps/text';
+
+import {IdBadge} from 'sentry/components/idBadge';
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
-import Input from 'sentry/components/input';
 import {canCreateProject} from 'sentry/components/projects/canCreateProject';
-import {IconAdd} from 'sentry/icons';
+import {createablePlatforms} from 'sentry/data/platformPickerCategories';
+import {allPlatforms as platforms} from 'sentry/data/platforms';
 import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import {space} from 'sentry/styles/space';
-import type {Organization} from 'sentry/types/organization';
-import {useDebouncedValue} from 'sentry/utils/useDebouncedValue';
+import {ConfigStore} from 'sentry/stores/configStore';
+import type {OrganizationSummary} from 'sentry/types/organization';
+import {RequestError} from 'sentry/utils/requestError/requestError';
+import {useLocation} from 'sentry/utils/useLocation';
 import {useCompactSelectOptionsCache} from 'sentry/views/insights/common/utils/useCompactSelectOptionsCache';
-import {ProjectLoadingError} from 'sentry/views/setupWizard/projectLoadingError';
-import type {OrganizationWithRegion} from 'sentry/views/setupWizard/types';
-import {useCreateProjectFromWizard} from 'sentry/views/setupWizard/utils/useCreateProjectFromWizard';
-import {useOrganizationDetails} from 'sentry/views/setupWizard/utils/useOrganizationDetails';
-import {useOrganizationProjects} from 'sentry/views/setupWizard/utils/useOrganizationProjects';
-import {useOrganizationTeams} from 'sentry/views/setupWizard/utils/useOrganizationTeams';
-import {useUpdateWizardCache} from 'sentry/views/setupWizard/utils/useUpdateWizardCache';
-import {WaitingForWizardToConnect} from 'sentry/views/setupWizard/waitingForWizardToConnect';
+
+import {useCreateProjectFromWizard} from './utils/useCreateProjectFromWizard';
+import {useOrganizationDetails} from './utils/useOrganizationDetails';
+import {useOrganizationProjects} from './utils/useOrganizationProjects';
+import {useOrganizationTeams} from './utils/useOrganizationTeams';
+import {useUpdateWizardCache} from './utils/useUpdateWizardCache';
+import {ProjectLoadingError} from './projectLoadingError';
+import type {OrganizationSummaryWithLocality} from './types';
+import {WaitingForWizardToConnect} from './waitingForWizardToConnect';
 
 const CREATE_PROJECT_VALUE = 'create-new-project';
 
-const urlParams = new URLSearchParams(location.search);
-const platformParam = urlParams.get('project_platform');
-const orgSlugParam = urlParams.get('org_slug');
+type WizardFormValues = {
+  newProjectName: string;
+  newProjectPlatform: string | null;
+  newProjectTeam: string | null;
+  organizationId: string | null;
+  projectId: string | null;
+};
 
-function getInitialOrgId(organizations: Organization[]) {
+const wizardSchema = z.object({
+  organizationId: z
+    .string()
+    .nullable()
+    .refine(value => value !== null, t('Select an organization')),
+  projectId: z
+    .string()
+    .nullable()
+    .refine(value => value !== null, t('Select a project')),
+  newProjectName: z.string(),
+  newProjectPlatform: z.string().nullable(),
+  newProjectTeam: z.string().nullable(),
+});
+
+function getOrgDisplayName(organization: OrganizationSummary) {
+  return organization.name || organization.slug;
+}
+
+function getInitialOrgId(
+  organizations: OrganizationSummary[],
+  orgSlugParam: string | null
+) {
   if (organizations.length === 1) {
     return organizations[0]!.id;
   }
@@ -54,23 +86,68 @@ function getInitialOrgId(organizations: Organization[]) {
 
 export function WizardProjectSelection({
   hash,
-  organizations = [],
+  organizations,
 }: {
   hash: string;
-  organizations: OrganizationWithRegion[];
+  organizations: OrganizationSummaryWithLocality[];
 }) {
+  const {query} = useLocation();
+  const platformParam =
+    typeof query.project_platform === 'string' ? query.project_platform : null;
+  const orgSlugParam = typeof query.org_slug === 'string' ? query.org_slug : null;
   const [search, setSearch] = useState('');
 
-  const debouncedSearch = useDebouncedValue(search, 300);
+  const [debouncedSearch] = useDebouncedValue(search, {wait: 300});
   const isSearchStale = search !== debouncedSearch;
-  const [selectedOrgId, setSelectedOrgId] = useState<string | null>(() =>
-    getInitialOrgId(organizations)
-  );
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const isCreateProjectSelected = selectedProjectId === CREATE_PROJECT_VALUE;
+  const updateWizardCacheMutation = useUpdateWizardCache(hash);
+  const createProjectMutation = useCreateProjectFromWizard();
 
-  const [newProjectName, setNewProjectName] = useState(platformParam || '');
-  const [newProjectTeam, setNewProjectTeam] = useState<string | null>(null);
+  const defaultValues: WizardFormValues = {
+    organizationId: getInitialOrgId(organizations, orgSlugParam),
+    projectId: null,
+    newProjectName: platformParam || '',
+    newProjectPlatform: platformParam || null,
+    newProjectTeam: null,
+  };
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues,
+    validators: {onDynamic: wizardSchema},
+    onSubmit: async ({value}) => {
+      const parsedValue = wizardSchema.parse(value);
+      const organization = organizations.find(
+        org => org.id === parsedValue.organizationId
+      );
+      if (!organization) {
+        return;
+      }
+
+      let projectId = parsedValue.projectId;
+      if (projectId === CREATE_PROJECT_VALUE) {
+        const project = await createProjectMutation
+          .mutateAsync({
+            organization,
+            team: parsedValue.newProjectTeam,
+            name: parsedValue.newProjectName,
+            platform: parsedValue.newProjectPlatform || platformParam || 'other',
+          })
+          .catch(() => null);
+
+        if (!project) {
+          return;
+        }
+
+        projectId = project.id;
+      }
+
+      await updateWizardCacheMutation
+        .mutateAsync({organizationId: organization.id, projectId})
+        .catch(() => {});
+    },
+  });
+  const selectedOrgId = useStore(form.store, state => state.values.organizationId);
+  const selectedProjectId = useStore(form.store, state => state.values.projectId);
+  const isCreateProjectSelected = selectedProjectId === CREATE_PROJECT_VALUE;
 
   const selectedOrg = useMemo(
     () => organizations.find(org => org.id === selectedOrgId),
@@ -79,23 +156,32 @@ export function WizardProjectSelection({
 
   const orgDetailsRequest = useOrganizationDetails({organization: selectedOrg});
   const teamsRequest = useOrganizationTeams({organization: selectedOrg});
+
+  const accessTeams = useMemo(() => {
+    return teamsRequest.data?.filter(team => team.access.includes('team:admin'));
+  }, [teamsRequest.data]);
+
+  const selectableTeams = useMemo(() => {
+    if (orgDetailsRequest.data?.access.includes('org:admin')) {
+      return teamsRequest.data;
+    }
+    return accessTeams;
+  }, [orgDetailsRequest.data, teamsRequest.data, accessTeams]);
+
   const orgProjectsRequest = useOrganizationProjects({
     organization: selectedOrg,
     query: debouncedSearch,
   });
 
+  const canCreateTeam = orgDetailsRequest.data?.access.includes('project:admin') ?? false;
+  const isOrgMemberWithNoAccess = (accessTeams ?? []).length === 0 && !canCreateTeam;
+  const canUserCreateProject = orgDetailsRequest.data
+    ? canCreateProject(orgDetailsRequest.data, selectableTeams)
+    : false;
+  const hasSelectableTeams = (selectableTeams ?? []).length > 0;
   const isCreationEnabled =
-    orgDetailsRequest.data &&
-    canCreateProject(orgDetailsRequest.data) &&
-    teamsRequest.data &&
-    teamsRequest.data.length > 0 &&
-    platformParam;
+    canUserCreateProject && (isOrgMemberWithNoAccess || hasSelectableTeams);
 
-  const updateWizardCacheMutation = useUpdateWizardCache(hash);
-  const createProjectMutation = useCreateProjectFromWizard();
-
-  const isPending =
-    updateWizardCacheMutation.isPending || createProjectMutation.isPending;
   const isSuccess = isCreateProjectSelected
     ? updateWizardCacheMutation.isSuccess && createProjectMutation.isSuccess
     : updateWizardCacheMutation.isSuccess;
@@ -105,7 +191,7 @@ export function WizardProjectSelection({
       organizations
         .map(org => ({
           value: org.id,
-          label: org.name || org.slug,
+          label: getOrgDisplayName(org),
           leadingItems: <OrganizationAvatar size={16} organization={org} />,
         }))
         .toSorted((a: any, b: any) => a.label.localeCompare(b.label)),
@@ -116,7 +202,7 @@ export function WizardProjectSelection({
     () =>
       (orgProjectsRequest.data || []).map(project => ({
         value: project.id,
-        label: project.name,
+        label: project.slug,
         leadingItems: <ProjectBadge avatarSize={16} project={project} hideName />,
         project,
       })),
@@ -125,6 +211,37 @@ export function WizardProjectSelection({
 
   const {options: cachedProjectOptions, clear: clearProjectOptions} =
     useCompactSelectOptionsCache(projectOptions);
+
+  const platformOptions = useMemo(
+    () =>
+      platforms
+        .filter(platform => createablePlatforms.has(platform.id))
+        .map(platform => ({
+          value: platform.id,
+          label: platform.name,
+          leadingItems: <PlatformIcon platform={platform.id} size={16} alt="" />,
+          searchKey: platform.name,
+        })),
+    []
+  );
+
+  // Set the selected project to the first option if there is only one
+  useEffect(() => {
+    // We need to check the cached options as they hold all options that were fetched for the org
+    // and not just the options that match the search query
+    const firstProjectOption = cachedProjectOptions.at(0);
+    if (cachedProjectOptions.length === 1 && firstProjectOption) {
+      form.setFieldValue('projectId', firstProjectOption.value);
+    }
+  }, [cachedProjectOptions, form]);
+
+  // Set the selected team to the first team if there is only one
+  useEffect(() => {
+    if (selectableTeams?.length === 1) {
+      const teamSlug = selectableTeams[0]!.slug;
+      form.setFieldValue('newProjectTeam', teamSlug);
+    }
+  }, [form, selectableTeams]);
 
   // As the cache hook sorts the options by value, we need to sort them afterwards
   const sortedProjectOptions = useMemo(
@@ -143,62 +260,6 @@ export function WizardProjectSelection({
     [selectedProjectId, sortedProjectOptions]
   );
 
-  const selectedTeam = useMemo(
-    () => teamsRequest.data?.find(team => team.slug === newProjectTeam),
-    [newProjectTeam, teamsRequest]
-  );
-
-  const isProjectSelected = isCreateProjectSelected
-    ? newProjectName && newProjectTeam
-    : selectedProject;
-
-  const isFormValid = selectedOrg && isProjectSelected;
-
-  const handleSubmit = useCallback(
-    async (event: React.FormEvent) => {
-      event.preventDefault();
-      if (!isFormValid || !selectedOrg || !selectedProjectId) {
-        return;
-      }
-
-      let projectId = selectedProjectId;
-      try {
-        if (isCreateProjectSelected) {
-          const project = await createProjectMutation.mutateAsync({
-            organization: selectedOrg,
-            team: newProjectTeam!,
-            name: newProjectName,
-            platform: platformParam || 'other',
-          });
-
-          projectId = project.id;
-        }
-      } catch {
-        addErrorMessage('Failed to create project! Please try again');
-        return;
-      }
-
-      try {
-        await updateWizardCacheMutation.mutateAsync({
-          organizationId: selectedOrg.id,
-          projectId,
-        });
-      } catch {
-        addErrorMessage(t('Something went wrong! Please try again.'));
-      }
-    },
-    [
-      isFormValid,
-      selectedOrg,
-      selectedProjectId,
-      isCreateProjectSelected,
-      createProjectMutation,
-      newProjectTeam,
-      newProjectName,
-      updateWizardCacheMutation,
-    ]
-  );
-
   if (isSuccess) {
     return <WaitingForWizardToConnect hash={hash} organizations={organizations} />;
   }
@@ -211,182 +272,233 @@ export function WizardProjectSelection({
     emptyMessage = t('No projects matching search');
   }
 
-  return (
-    <StyledForm onSubmit={handleSubmit}>
-      <Heading>{t('Select your Sentry project')}</Heading>
-      <FieldWrapper>
-        <label>{t('Organization')}</label>
-        <StyledCompactSelect
-          autoFocus
-          value={selectedOrgId as string}
-          searchable
-          options={orgOptions}
-          triggerProps={{
-            icon: selectedOrg ? (
-              <OrganizationAvatar size={16} organization={selectedOrg} />
-            ) : null,
-          }}
-          triggerLabel={
-            selectedOrg?.name ||
-            selectedOrg?.slug || (
-              <SelectPlaceholder>{t('Select an organization')}</SelectPlaceholder>
-            )
-          }
-          onChange={({value}) => {
-            if (value !== selectedOrgId) {
-              setSelectedOrgId(value as string);
-              setSelectedProjectId(null);
-              clearProjectOptions();
-            }
-          }}
-        />
-      </FieldWrapper>
-      <FieldWrapper>
-        <label>{t('Project')}</label>
-        {orgProjectsRequest.error ? (
-          <ProjectLoadingError
-            error={orgProjectsRequest.error}
-            onRetry={orgProjectsRequest.refetch}
+  const platformField = (
+    <form.AppField
+      name="newProjectPlatform"
+      validators={{
+        onDynamic: z
+          .string()
+          .nullable()
+          .refine(value => value !== null, t('Select a platform')),
+      }}
+    >
+      {field => {
+        const selectedPlatform = field.state.value;
+        return (
+          <field.Layout.Stack label={t('Platform')} required>
+            <field.CompactSelect
+              value={field.state.value}
+              search
+              options={platformOptions}
+              trigger={triggerProps => (
+                <OverlayTrigger.Button
+                  {...triggerProps}
+                  icon={
+                    selectedPlatform ? (
+                      <PlatformIcon platform={selectedPlatform} size={16} alt="" />
+                    ) : null
+                  }
+                >
+                  {selectedPlatform
+                    ? (platforms.find(p => p.id === selectedPlatform)?.name ??
+                      selectedPlatform)
+                    : t('Select a platform')}
+                </OverlayTrigger.Button>
+              )}
+              onChange={field.handleChange}
+            />
+          </field.Layout.Stack>
+        );
+      }}
+    </form.AppField>
+  );
+
+  const projectNameField = (
+    <form.AppField
+      name="newProjectName"
+      validators={{onDynamic: z.string().min(1, t('Enter a project slug'))}}
+    >
+      {field => (
+        <field.Layout.Stack label={t('Project Slug')} required>
+          <field.Input
+            value={field.state.value}
+            onChange={field.handleChange}
+            placeholder={t('Enter a project slug')}
           />
-        ) : (
-          <StyledCompactSelect
-            // Remount the component when the org changes to reset the component state
-            key={selectedOrgId}
-            onSearch={setSearch}
-            onClose={() => setSearch('')}
-            disabled={!selectedOrgId}
-            value={selectedProjectId as string}
-            searchable
-            options={sortedProjectOptions}
-            triggerProps={{
-              icon: isCreateProjectSelected ? (
-                <IconAdd isCircled />
-              ) : selectedProject ? (
-                <ProjectBadge avatarSize={16} project={selectedProject} hideName />
-              ) : null,
-            }}
-            triggerLabel={
-              isCreateProjectSelected
-                ? t('Create Project')
-                : selectedProject?.name || (
-                    <SelectPlaceholder>{t('Select a project')}</SelectPlaceholder>
-                  )
-            }
-            onChange={({value}) => {
-              setSelectedProjectId(value as string);
-            }}
-            emptyMessage={emptyMessage}
-            menuFooter={
-              isCreationEnabled
-                ? ({closeOverlay}) => (
-                    <AlignRight>
-                      <Button
-                        size="xs"
-                        onClick={() => {
-                          setSelectedProjectId(CREATE_PROJECT_VALUE);
-                          closeOverlay();
-                        }}
-                        icon={<IconAdd isCircled />}
-                      >
-                        {t('Create Project')}
-                      </Button>
-                    </AlignRight>
-                  )
-                : undefined
-            }
-          />
-        )}
-      </FieldWrapper>
-      {isCreateProjectSelected && (
-        <Fragment>
-          <Columns>
-            <FieldWrapper>
-              <label>{t('Project Name')}</label>
-              <Input
-                value={newProjectName}
-                onChange={event => setNewProjectName(event.target.value)}
-                placeholder={t('Enter a project name')}
-              />
-            </FieldWrapper>
-            <FieldWrapper>
-              <label>{t('Team')}</label>
-              <StyledCompactSelect
-                value={newProjectTeam as string}
-                options={
-                  teamsRequest.data?.map(team => ({
-                    value: team.slug,
-                    label: `#${team.slug}`,
-                    leadingItems: <IdBadge team={team} hideName />,
-                    searchKey: team.slug,
-                  })) || []
-                }
-                triggerLabel={selectedTeam ? `#${selectedTeam.slug}` : t('Select a team')}
-                triggerProps={{
-                  icon: selectedTeam ? (
-                    <IdBadge avatarSize={16} team={selectedTeam} hideName />
-                  ) : null,
-                }}
-                onChange={({value}) => {
-                  setNewProjectTeam(value as string);
-                }}
-              />
-            </FieldWrapper>
-          </Columns>
-        </Fragment>
+        </field.Layout.Stack>
       )}
-      <SubmitButton disabled={!isFormValid || isPending} priority="primary" type="submit">
-        {t('Continue')}
-      </SubmitButton>
-    </StyledForm>
+    </form.AppField>
+  );
+
+  return (
+    <form.AppForm form={form}>
+      <Stack gap="xl">
+        <Heading as="h5" size="xl">
+          {t('Select your Sentry project')}
+        </Heading>
+        <form.AppField name="organizationId">
+          {field => (
+            <field.Layout.Stack label={t('Organization')} required>
+              <field.CompactSelect
+                autoFocus
+                value={field.state.value}
+                search
+                options={orgOptions}
+                trigger={triggerProps => (
+                  <OverlayTrigger.Button
+                    {...triggerProps}
+                    icon={
+                      selectedOrg ? (
+                        <OrganizationAvatar size={16} organization={selectedOrg} />
+                      ) : null
+                    }
+                  >
+                    {selectedOrg ? (
+                      getOrgDisplayName(selectedOrg)
+                    ) : (
+                      <Text ellipsis variant="muted" bold={false} align="left">
+                        {t('Select an organization')}
+                      </Text>
+                    )}
+                  </OverlayTrigger.Button>
+                )}
+                onChange={value => {
+                  if (value !== selectedOrgId) {
+                    field.handleChange(value);
+                    form.setFieldValue('projectId', null);
+                    clearProjectOptions();
+                  }
+                }}
+              />
+            </field.Layout.Stack>
+          )}
+        </form.AppField>
+        <form.AppField name="projectId">
+          {field => (
+            <field.Layout.Stack label={t('Project')} required>
+              {orgProjectsRequest.error instanceof RequestError ? (
+                <ProjectLoadingError
+                  error={orgProjectsRequest.error}
+                  onRetry={orgProjectsRequest.refetch}
+                />
+              ) : (
+                <field.CompactSelect
+                  // Remount the component when the org changes to reset the component state
+                  key={selectedOrgId}
+                  search={{onChange: setSearch}}
+                  onClose={() => setSearch('')}
+                  disabled={!selectedOrgId}
+                  value={field.state.value}
+                  options={sortedProjectOptions}
+                  trigger={triggerProps => (
+                    <OverlayTrigger.Button
+                      {...triggerProps}
+                      icon={
+                        isCreateProjectSelected ? (
+                          <IconAdd />
+                        ) : selectedProject ? (
+                          <ProjectBadge
+                            avatarSize={16}
+                            project={selectedProject}
+                            hideName
+                          />
+                        ) : null
+                      }
+                    >
+                      {isCreateProjectSelected
+                        ? t('Create Project')
+                        : selectedProject?.slug || (
+                            <Text ellipsis variant="muted" bold={false} align="left">
+                              {t('Select a project')}
+                            </Text>
+                          )}
+                    </OverlayTrigger.Button>
+                  )}
+                  onChange={field.handleChange}
+                  emptyMessage={emptyMessage}
+                  menuFooter={
+                    isCreationEnabled
+                      ? ({closeOverlay}) => (
+                          <MenuComponents.CTAButton
+                            onClick={() => {
+                              field.handleChange(CREATE_PROJECT_VALUE);
+                              closeOverlay();
+                            }}
+                            icon={<IconAdd />}
+                          >
+                            {t('Create Project')}
+                          </MenuComponents.CTAButton>
+                        )
+                      : undefined
+                  }
+                />
+              )}
+            </field.Layout.Stack>
+          )}
+        </form.AppField>
+        {isCreateProjectSelected &&
+          (isOrgMemberWithNoAccess ? (
+            <Fragment>
+              {!platformParam && platformField}
+              {projectNameField}
+            </Fragment>
+          ) : (
+            <Fragment>
+              {!platformParam && platformField}
+              <Grid columns={{zero: '1fr', sm: '1fr 1fr'}} gap="xl">
+                {projectNameField}
+                <form.AppField
+                  name="newProjectTeam"
+                  validators={{
+                    onDynamic: z
+                      .string()
+                      .nullable()
+                      .refine(value => value !== null, t('Select a team')),
+                  }}
+                >
+                  {field => {
+                    const selectedTeam = selectableTeams?.find(
+                      team => team.slug === field.state.value
+                    );
+                    return (
+                      <field.Layout.Stack label={t('Team')} required>
+                        <field.CompactSelect
+                          value={field.state.value}
+                          options={
+                            selectableTeams?.map(team => ({
+                              value: team.slug,
+                              label: `#${team.slug}`,
+                              leadingItems: <IdBadge team={team} hideName />,
+                              searchKey: team.slug,
+                            })) || []
+                          }
+                          trigger={triggerProps => (
+                            <OverlayTrigger.Button
+                              {...triggerProps}
+                              icon={
+                                selectedTeam ? (
+                                  <IdBadge avatarSize={16} team={selectedTeam} hideName />
+                                ) : null
+                              }
+                            >
+                              {selectedTeam
+                                ? `#${selectedTeam.slug}`
+                                : t('Select a team')}
+                            </OverlayTrigger.Button>
+                          )}
+                          onChange={field.handleChange}
+                        />
+                      </field.Layout.Stack>
+                    );
+                  }}
+                </form.AppField>
+              </Grid>
+            </Fragment>
+          ))}
+        <Flex justify="end" borderTop="secondary" paddingTop="xl">
+          <form.SubmitButton>{t('Continue')}</form.SubmitButton>
+        </Flex>
+      </Stack>
+    </form.AppForm>
   );
 }
-
-const StyledForm = styled('form')`
-  display: flex;
-  flex-direction: column;
-  gap: ${space(2)};
-`;
-
-const Heading = styled('h5')`
-  margin-bottom: ${space(0.5)};
-`;
-
-const FieldWrapper = styled('div')`
-  display: flex;
-  flex-direction: column;
-  gap: ${space(0.5)};
-`;
-
-const Columns = styled('div')`
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: ${space(2)};
-
-  @media (max-width: ${p => p.theme.breakpoints.xsmall}) {
-    grid-template-columns: 1fr;
-  }
-`;
-
-const StyledCompactSelect = styled(CompactSelect)`
-  width: 100%;
-
-  & > button {
-    width: 100%;
-  }
-`;
-
-const AlignRight = styled('div')`
-  display: flex;
-  justify-content: flex-end;
-`;
-
-const SelectPlaceholder = styled('span')`
-  ${p => p.theme.overflowEllipsis}
-  color: ${p => p.theme.subText};
-  font-weight: normal;
-  text-align: left;
-`;
-
-const SubmitButton = styled(Button)`
-  margin-top: ${space(1)};
-`;

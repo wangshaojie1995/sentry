@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 from django.test.client import RequestFactory
 from django.urls import reverse
@@ -9,7 +11,7 @@ pytestmark = pytest.mark.sentry_metrics
 
 
 class OrganizationSessionsDocsTest(APIDocsTestCase, SnubaTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
 
         self.organization = self.create_organization(owner=self.user, name="foo")
@@ -22,8 +24,8 @@ class OrganizationSessionsDocsTest(APIDocsTestCase, SnubaTestCase):
 
         self.login_as(user=self.user)
 
-    def test_get(self):
-        query = {
+    def test_get(self) -> None:
+        query: dict[str, Any] = {
             "project": [self.project.id],
             "statsPeriod": "30d",
             "field": ["sum(session)"],

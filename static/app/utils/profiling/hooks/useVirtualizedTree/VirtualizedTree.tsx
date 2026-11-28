@@ -1,5 +1,4 @@
-import type {TreeLike} from 'sentry/utils/profiling/hooks/useVirtualizedTree/useVirtualizedTree';
-
+import type {TreeLike} from './useVirtualizedTree';
 import {VirtualizedTreeNode} from './VirtualizedTreeNode';
 
 export class VirtualizedTree<T extends TreeLike> {
@@ -34,7 +33,7 @@ export class VirtualizedTree<T extends TreeLike> {
     ) {
       const shouldUseExpandedSet = expandedNodes && expandedNodes.size > 0;
 
-      const treeNode = new VirtualizedTreeNode<T>(
+      const treeNode = new VirtualizedTreeNode(
         node,
         parent,
         depth,
@@ -45,8 +44,8 @@ export class VirtualizedTree<T extends TreeLike> {
       // If the node should be skipped, then we don't add it to the tree and descend
       // into its children without incrementing the depth.
       if (parent && skipFn(treeNode) && node.children) {
-        for (let i = 0; i < node.children.length; i++) {
-          toTreeNode(node.children[i] as T, treeNode, parent.children, depth);
+        for (const child of node.children) {
+          toTreeNode(child as T, treeNode, parent.children, depth);
         }
         return;
       }
@@ -56,14 +55,14 @@ export class VirtualizedTree<T extends TreeLike> {
       }
 
       if (node.children) {
-        for (let i = 0; i < node.children.length; i++) {
-          toTreeNode(node.children[i] as T, treeNode, treeNode.children, depth + 1);
+        for (const child of node.children) {
+          toTreeNode(child as T, treeNode, treeNode.children, depth + 1);
         }
       }
     }
 
-    for (let i = 0; i < items.length; i++) {
-      toTreeNode(items[i]!, null, roots, 0);
+    for (const item of items) {
+      toTreeNode(item, null, roots, 0);
     }
 
     return new VirtualizedTree<T>(roots, undefined);
@@ -82,13 +81,13 @@ export class VirtualizedTree<T extends TreeLike> {
         return;
       }
 
-      for (let i = 0; i < node.children.length; i++) {
-        visit(node.children[i]!);
+      for (const child of node.children) {
+        visit(child);
       }
     }
 
-    for (let i = 0; i < nodes.length; i++) {
-      visit(nodes[i]!);
+    for (const node of nodes) {
+      visit(node);
     }
 
     return list;
@@ -104,8 +103,8 @@ export class VirtualizedTree<T extends TreeLike> {
         return candidate;
       }
 
-      for (let i = 0; i < candidate.children.length; i++) {
-        queue.push(candidate.children[i]!);
+      for (const child of candidate.children) {
+        queue.push(child);
       }
     }
 
@@ -125,7 +124,7 @@ export class VirtualizedTree<T extends TreeLike> {
       return;
     }
 
-    let path: VirtualizedTreeNode<T> | null = node.parent;
+    let path = node.parent;
     while (path && !path.expanded) {
       this.expandNode(path, true);
       path = path.parent;
@@ -165,14 +164,14 @@ export class VirtualizedTree<T extends TreeLike> {
 
     function visit(node: VirtualizedTreeNode<T>) {
       const sortedChildren = node.children.sort(sortFn);
-      for (let i = 0; i < sortedChildren.length; i++) {
-        visit(sortedChildren[i]!);
+      for (const sortedChild of sortedChildren) {
+        visit(sortedChild);
       }
     }
 
     const sortedRoots = this.roots.sort(sortFn);
-    for (let i = 0; i < sortedRoots.length; i++) {
-      visit(sortedRoots[i]!);
+    for (const sortedRoot of sortedRoots) {
+      visit(sortedRoot);
     }
 
     this.flattened = VirtualizedTree.toExpandedList(this.roots);
@@ -186,13 +185,13 @@ export class VirtualizedTree<T extends TreeLike> {
         expandedNodes.add(node.node);
       }
 
-      for (let i = 0; i < node.children.length; i++) {
-        visit(node.children[i]!);
+      for (const child of node.children) {
+        visit(child);
       }
     }
 
-    for (let i = 0; i < this.roots.length; i++) {
-      visit(this.roots[i]!);
+    for (const root of this.roots) {
+      visit(root);
     }
 
     return expandedNodes;

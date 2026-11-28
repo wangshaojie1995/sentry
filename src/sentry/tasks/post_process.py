@@ -1,33 +1,41 @@
 from __future__ import annotations
 
+import functools
 import logging
+import random
 import uuid
-from collections.abc import MutableMapping, Sequence
+from collections.abc import Sequence
 from datetime import datetime
 from time import time
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, TypedDict
 
 import sentry_sdk
 from django.conf import settings
 from django.db.models.signals import post_save
 from django.utils import timezone
 from google.api_core.exceptions import ServiceUnavailable
+from sentry_sdk import traces
 
-from sentry import features, options, projectoptions
-from sentry.exceptions import PluginError
+from sentry import features, nodestore, options, projectoptions
+from sentry.constants import ObjectStatus
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.issues.grouptype import GroupCategory
 from sentry.issues.issue_occurrence import IssueOccurrence
-from sentry.killswitches import killswitch_matches_context
+from sentry.killswitches import (
+    get_killswitch_value,
+    killswitch_matches_context,
+    value_matches,
+)
 from sentry.replays.lib.event_linking import transform_event_for_linking_payload
-from sentry.replays.lib.kafka import initialize_replays_publisher
-from sentry.sentry_metrics.client import generic_metrics_backend
-from sentry.sentry_metrics.use_case_id_registry import UseCaseID
+from sentry.replays.lib.kafka import publish_replay_event
 from sentry.signals import event_processed, issue_unignored
 from sentry.silo.base import SiloMode
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import ingest_errors_postprocess_tasks
 from sentry.types.group import GroupSubStatus
 from sentry.utils import json, metrics
 from sentry.utils.cache import cache
+from sentry.utils.event import track_event_since_received
 from sentry.utils.event_frames import get_sdk_name
 from sentry.utils.locking import UnableToAcquireLock
 from sentry.utils.locking.backends import LockBackend
@@ -37,19 +45,21 @@ from sentry.utils.safe import get_path, safe_execute
 from sentry.utils.sdk import bind_organization_context, set_current_event_project
 from sentry.utils.sdk_crashes.sdk_crash_detection_config import build_sdk_crash_detection_configs
 from sentry.utils.services import build_instance_from_options_of_type
-from sentry.workflow_engine.types import WorkflowJob
+from sentry.utils.validators import normalize_event_id
+from sentry.viewer_context import Actor, ActorType, ViewerContext, viewer_context_scope
 
 if TYPE_CHECKING:
-    from sentry.eventstore.models import Event, GroupEvent
     from sentry.eventstream.base import GroupState
+    from sentry.issues.ownership.grammar import Rule
     from sentry.models.group import Group
     from sentry.models.groupinbox import InboxReasonDetails
     from sentry.models.project import Project
     from sentry.models.team import Team
-    from sentry.ownership.grammar import Rule
+    from sentry.services.eventstore.models import Event, GroupEvent
     from sentry.users.services.user import RpcUser
 
 logger = logging.getLogger(__name__)
+
 
 locks = LockManager(
     build_instance_from_options_of_type(
@@ -57,8 +67,19 @@ locks = LockManager(
     )
 )
 
+
 ISSUE_OWNERS_PER_PROJECT_PER_MIN_RATELIMIT = 50
 HIGHER_ISSUE_OWNERS_PER_PROJECT_PER_MIN_RATELIMIT = 200
+COMMIT_CONTEXT_INTEGRATION_PROVIDERS = [
+    IntegrationProviderSlug.GITHUB.value,
+    IntegrationProviderSlug.GITLAB.value,
+    IntegrationProviderSlug.GITHUB_ENTERPRISE.value,
+    IntegrationProviderSlug.PERFORCE.value,
+]
+# Keep project mapping changes responsive without querying on every event.
+COMMIT_CONTEXT_PROJECT_CACHE_TIMEOUT = 300
+# Match the previous integration-status cache window for this path.
+COMMIT_CONTEXT_ORG_INTEGRATION_CACHE_TIMEOUT = 14400
 
 
 class PostProcessJob(TypedDict, total=False):
@@ -66,24 +87,12 @@ class PostProcessJob(TypedDict, total=False):
     group_state: GroupState
     is_reprocessed: bool
     has_reappeared: bool
-    has_alert: bool
+    # True when an issue transitions to the ESCALATING substatus for any reason.
     has_escalated: bool
+    halt_post_process: bool
 
 
-def _get_service_hooks(project_id):
-    from sentry.sentry_apps.models.servicehook import ServiceHook
-
-    cache_key = f"servicehooks:1:{project_id}"
-    result = cache.get(cache_key)
-
-    if result is None:
-        hooks = ServiceHook.objects.filter(servicehookproject__project_id=project_id)
-        result = [(h.id, h.events) for h in hooks]
-        cache.set(cache_key, result, 60)
-    return result
-
-
-def _should_send_error_created_hooks(project):
+def _should_send_error_created_hooks(project: Project) -> bool:
     from sentry.models.organization import Organization
     from sentry.sentry_apps.models.servicehook import ServiceHook
 
@@ -105,33 +114,34 @@ def _should_send_error_created_hooks(project):
         cache_value = 1 if result else 0
         cache.set(cache_key, cache_value, 60)
 
-    return result
+    # We cache either 0 or 1; cast to bool is purely for typing.
+    return bool(result)
 
 
-def should_write_event_stats(event: Event | GroupEvent):
+def should_write_event_stats(event: Event | GroupEvent) -> bool:
     # For now, we only want to write these stats for error events. If we start writing them for
     # other event types we'll throw off existing stats and potentially cause various alerts to fire.
     # We might decide to write these stats for other event types later, either under different keys
     # or with differentiating tags.
-    return (
+    return bool(
         event.group
         and event.group.issue_category == GroupCategory.ERROR
         and event.group.platform is not None
     )
 
 
-def format_event_platform(event: Event | GroupEvent):
+def format_event_platform(event: Event | GroupEvent) -> str | None:
     if not event.group:
         logger.error(
             "Group not found on event during formatting", extra={"event_id": event.event_id}
         )
-        return
+        return None
     if not event.group.platform:
         logger.error(
             "Platform not found on group during formatting",
             extra={"event_id": event.event_id, "group_id": event.group.id},
         )
-        return
+        return None
     platform = event.group.platform
     return platform.split("-", 1)[0].split("_", 1)[0]
 
@@ -143,23 +153,7 @@ def _capture_event_stats(event: Event) -> None:
     platform = format_event_platform(event)
     tags = {"platform": platform}
     metrics.incr("events.processed", tags={"platform": platform}, skip_internal=False)
-    metrics.incr(f"events.processed.{platform}", skip_internal=False)
     metrics.distribution("events.size.data", event.size, tags=tags, unit="byte")
-
-
-def _update_escalating_metrics(event: Event) -> None:
-    """
-    Update metrics for escalating issues when an event is processed.
-    """
-    generic_metrics_backend.counter(
-        UseCaseID.ESCALATING_ISSUES,
-        org_id=event.project.organization_id,
-        project_id=event.project.id,
-        metric_name="event_ingested",
-        value=1,
-        tags={"group": str(event.group_id)},
-        unit=None,
-    )
 
 
 def _capture_group_stats(job: PostProcessJob) -> None:
@@ -178,8 +172,10 @@ def _capture_group_stats(job: PostProcessJob) -> None:
     metrics.incr("events.unique", tags={"platform": platform}, skip_internal=False)
 
 
-@sentry_sdk.trace
-def should_issue_owners_ratelimit(project_id: int, group_id: int, organization_id: int | None):
+@traces.trace
+def should_issue_owners_ratelimit(
+    project_id: int, group_id: int, organization_id: int | None
+) -> bool:
     """
     Make sure that we do not accept more groups than the enforced_limit at the project level.
     """
@@ -208,8 +204,26 @@ def should_issue_owners_ratelimit(project_id: int, group_id: int, organization_i
 
 
 @metrics.wraps("post_process.handle_owner_assignment")
-@sentry_sdk.trace
-def handle_owner_assignment(job):
+@traces.trace
+def handle_owner_assignment(job: PostProcessJob) -> None:
+    """
+    The handle_owner_assignment task attempts to find issue owners for a group.
+    We call `ProjectOwnership.get_issue_owners` to find issue owners, and then
+    `handle_group_owners` to store them.
+
+    Before doing any work, we first do a few checks:
+
+    - If the issue has an assignee, we skip the task, as
+    if the issue is assigned, we do not need to do this logic.
+    - We check if we've attempted to find an issue owner in the last day.
+      - We cache the result of this check so we're not checking every issue event.
+    - We then check that the project has not gone over its rate limit for ownership evaluation.
+    - We also have a killswitch to disable this logic for a project, in case for whatever reason a
+      project is causing problems with the queue.
+
+    These checks are to protect the queue from being overwhelmed by one project, and also to prevent
+    one project to spam our Source code manager's (github, etc.) APIs.
+    """
     if job["is_reprocessed"]:
         return
 
@@ -219,45 +233,62 @@ def handle_owner_assignment(job):
         ASSIGNEE_EXISTS_KEY,
         ISSUE_OWNERS_DEBOUNCE_DURATION,
         ISSUE_OWNERS_DEBOUNCE_KEY,
+        GroupOwner,
     )
     from sentry.models.projectownership import ProjectOwnership
 
     event = job["event"]
     project, group = event.project, event.group
-    # We want to debounce owner assignment when:
-    # - GroupOwner of type Ownership Rule || CodeOwner exist with TTL 1 day
-    # - we tried to calculate and could not find issue owners with TTL 1 day
-    # - an Assignee has been set with TTL of infinite
+
+    assignee_key = ASSIGNEE_EXISTS_KEY(group.id)
+    assignee_cache_value = cache.get(assignee_key)
+
+    # Debounce assignee existence check if ownership rules haven't changed since the last time assignee was checked
+    assignee_exists = None
+    if assignee_cache_value is not None:
+        # Cache stores (value, timestamp) tuple for timestamp-based invalidation
+        cached_assignee_exists, assignee_debounce_time = assignee_cache_value
+        ownership_changed_at = GroupOwner.get_project_ownership_version(project.id)
+        if ownership_changed_at is None or ownership_changed_at < assignee_debounce_time:
+            assignee_exists = cached_assignee_exists
+
+    if assignee_exists is None:
+        assignee_exists = group.assignee_set.exists()
+        cache.set(
+            assignee_key,
+            (assignee_exists, timezone.now().timestamp()),
+            (ASSIGNEE_EXISTS_DURATION if assignee_exists else ASSIGNEE_DOES_NOT_EXIST_DURATION),
+        )
+
+    if assignee_exists:
+        metrics.incr("sentry.task.post_process.handle_owner_assignment.assignee_exists")
+        return
+
+    issue_owners_key = ISSUE_OWNERS_DEBOUNCE_KEY(group.id)
+    issue_owners_debounce_time = cache.get(issue_owners_key)
+
+    # Debounce if ownership rules haven't changed since the last evaluation of issue owners
+    if issue_owners_debounce_time is not None:
+        ownership_changed_at = GroupOwner.get_project_ownership_version(project.id)
+        if ownership_changed_at is None or ownership_changed_at < issue_owners_debounce_time:
+            metrics.incr("sentry.tasks.post_process.handle_owner_assignment.debounce")
+            return
 
     if should_issue_owners_ratelimit(
         project_id=project.id,
         group_id=group.id,
         organization_id=event.project.organization_id,
     ):
+        if random.random() < 0.01:
+            logger.warning(
+                "handle_owner_assignment.ratelimited",
+                extra={
+                    "organization_id": event.project.organization_id,
+                    "project_id": project.id,
+                    "group_id": group.id,
+                },
+            )
         metrics.incr("sentry.task.post_process.handle_owner_assignment.ratelimited")
-        return
-
-    # Is the issue already assigned to a team or user?
-    assignee_key = ASSIGNEE_EXISTS_KEY(group.id)
-    assignees_exists = cache.get(assignee_key)
-    if assignees_exists is None:
-        assignees_exists = group.assignee_set.exists()
-        # Cache for 1 day if it's assigned. We don't need to move that fast.
-        cache.set(
-            assignee_key,
-            assignees_exists,
-            (ASSIGNEE_EXISTS_DURATION if assignees_exists else ASSIGNEE_DOES_NOT_EXIST_DURATION),
-        )
-
-    if assignees_exists:
-        metrics.incr("sentry.task.post_process.handle_owner_assignment.assignee_exists")
-        return
-
-    issue_owners_key = ISSUE_OWNERS_DEBOUNCE_KEY(group.id)
-    debounce_issue_owners = cache.get(issue_owners_key)
-
-    if debounce_issue_owners:
-        metrics.incr("sentry.tasks.post_process.handle_owner_assignment.debounce")
         return
 
     if killswitch_matches_context(
@@ -271,10 +302,9 @@ def handle_owner_assignment(job):
         handle_invalid_group_owners(group)
     else:
         issue_owners = ProjectOwnership.get_issue_owners(project.id, event.data)
-        # Cache for 1 day after we calculated. We don't need to move that fast.
         cache.set(
             issue_owners_key,
-            True,
+            timezone.now().timestamp(),
             ISSUE_OWNERS_DEBOUNCE_DURATION,
         )
 
@@ -287,8 +317,8 @@ def handle_owner_assignment(job):
         handle_invalid_group_owners(group)
 
 
-@sentry_sdk.trace
-def handle_invalid_group_owners(group):
+@traces.trace
+def handle_invalid_group_owners(group: Group) -> None:
     from sentry.models.groupowner import GroupOwner, GroupOwnerType
 
     invalid_group_owners = GroupOwner.objects.filter(
@@ -303,12 +333,12 @@ def handle_invalid_group_owners(group):
         )
 
 
-@sentry_sdk.trace
+@traces.trace
 def handle_group_owners(
     project: Project,
     group: Group,
     issue_owners: Sequence[tuple[Rule, Sequence[Team | RpcUser], str]],
-):
+) -> None:
     """
     Stores group owners generated by `ProjectOwnership.get_issue_owners` in the
     `GroupOwner` model, and handles any diffing/changes of which owners we're keeping.
@@ -329,14 +359,17 @@ def handle_group_owners(
     try:
         logger.info("handle_group_owners.start", extra=logging_params)
         with (
-            sentry_sdk.start_span(op="post_process.handle_group_owners"),
+            traces.start_span(
+                name="post_process.handle_group_owners",
+                attributes={"sentry.op": "post_process.handle_group_owners"},
+            ),
             lock.acquire(),
         ):
             current_group_owners = GroupOwner.objects.filter(
                 group=group,
                 type__in=[GroupOwnerType.OWNERSHIP_RULE.value, GroupOwnerType.CODEOWNERS.value],
             )
-            new_owners: dict = {}
+            new_owners: dict[tuple[type, int | None, str], list[Rule]] = {}
             for rule, owners, source in issue_owners:
                 for owner in owners:
                     # Can potentially have multiple rules pointing to the same owner
@@ -428,26 +461,61 @@ def handle_group_owners(
         pass
 
 
-def update_existing_attachments(job):
+def update_existing_attachments(job: PostProcessJob) -> None:
     """
     Attaches the group_id to all event attachments that were either:
 
     1) ingested prior to the event via the standalone attachment endpoint.
     2) part of a different group before reprocessing started.
+    3) part of a group that was created via `save_issue_occurrence`.
+
+    Also makes a second attempt at promoting pending attachments.
     """
+    from sentry.event_manager import save_pending_attachments
     from sentry.models.eventattachment import EventAttachment
 
     event = job["event"]
 
-    EventAttachment.objects.filter(project_id=event.project_id, event_id=event.event_id).update(
+    # Update attachments from reprocessed events or feedback events,
+    # which get their group ID after `save_generic_events`.
+    EventAttachment.objects.filter(project_id=event.project_id, event_id=event.event_id).exclude(
         group_id=event.group_id
-    )
+    ).update(group_id=event.group_id)
+
+    # `process_individual_attachment` decides whether an attachment is "pending" by asking
+    # eventstore -- i.e. Snuba -- whether the event exists yet. Snuba lags, so an
+    # attachment arriving in the seconds right after its event still looks orphaned and
+    # gets parked in `PendingEventAttachment`. If that happens *after* the promotion pass
+    # in `EventManager.save_error_events`, nobody promotes the row and it expires.
+    #
+    # Retrying here narrows that window a lot, because post-processing is dispatched
+    # through the same eventstream that feeds Snuba: by the time we run, the attachment
+    # consumer can usually see the event and never takes the pending path at all.
+    #
+    # It does NOT close the window. An attachment can still be parked after this runs, and
+    # it will be dropped when `PENDING_ATTACHMENT_TTL` expires, which records an
+    # INVALID(missing_event) outcome. What that costs is the attachment, not the
+    # customer's money: `save_pending_attachments` only emits the ACCEPTED outcome on
+    # promotion, so an attachment we lose is one we never billed for.
+    # Closing it properly needs a periodic sweep over pending rows that re-checks
+    # eventstore once Snuba has certainly caught up.
+    #
+    # NOTE: guarded on `is_reprocessed` to match the call in `save_error_events`.
+    if not job["is_reprocessed"] and event.group_id is not None:
+        safe_execute(
+            save_pending_attachments,
+            project=event.project,
+            event_id=event.event_id,
+            group_id=event.group_id,
+            source="post_process",
+        )
 
 
-def fetch_buffered_group_stats(group):
+def fetch_buffered_group_stats(group: Group) -> None:
     """
-    Fetches buffered increments to `times_seen` for this group and adds them to the current
-    `times_seen`.
+    Populates `times_seen_pending` with the number of buffered increments to `times_seen`
+    for this group. `times_seen_with_pending` can subsequently be used as the total times seen,
+    including the pending buffer updates.
     """
     from sentry import buffer
     from sentry.models.group import Group
@@ -470,83 +538,61 @@ def should_retry_fetch(attempt: int, e: Exception) -> bool:
 fetch_retry_policy = ConditionalRetryPolicy(should_retry_fetch, exponential_delay(1.00))
 
 
-def should_update_escalating_metrics(event: Event) -> bool:
-    return (
-        features.has("organizations:escalating-metrics-backend", event.project.organization)
-        and event.group is not None
-        and event.group.issue_type.should_detect_escalation()
-    )
-
-
 @instrumented_task(
-    name="sentry.tasks.post_process.post_process_group",
-    time_limit=120,
-    soft_time_limit=110,
-    silo_mode=SiloMode.REGION,
+    name="sentry.issues.tasks.post_process.post_process_group",
+    namespace=ingest_errors_postprocess_tasks,
+    processing_deadline_duration=120,
+    silo_mode=SiloMode.CELL,
 )
 def post_process_group(
-    is_new,
-    is_regression,
-    is_new_group_environment,
-    cache_key,
-    group_id=None,
+    is_new: bool,
+    is_regression: bool | None,
+    is_new_group_environment: bool,
+    cache_key: str | None = None,
+    group_id: int | None = None,
     occurrence_id: str | None = None,
     *,
     project_id: int,
+    event_id: str | None = None,
     eventstream_type: str | None = None,
-    **kwargs,
-):
+    **kwargs: Any,
+) -> None:
     """
     Fires post processing hooks for a group.
     """
     from sentry.utils import snuba
 
     with snuba.options_override({"consistent": True}):
-        from sentry import eventstore
-        from sentry.eventstore.processing import event_processing_store
         from sentry.issues.occurrence_consumer import EventLookupError
+        from sentry.models.event import EventDict
         from sentry.models.organization import Organization
         from sentry.models.project import Project
         from sentry.reprocessing2 import is_reprocessed_event
+        from sentry.services import eventstore
+        from sentry.services.eventstore.models import Event
 
         if occurrence_id is None:
-            # We use the data being present/missing in the processing store
-            # to ensure that we don't duplicate work should the forwarding consumers
-            # need to rewind history.
-            data = event_processing_store.get(cache_key)
-            if not data:
-
-                logger.info(
-                    "post_process.skipped",
-                    extra={"cache_key": cache_key, "reason": "missing_cache"},
-                )
-                return
-            with metrics.timer("tasks.post_process.delete_event_cache"):
-                event_processing_store.delete_by_key(cache_key)
-            occurrence = None
-            event = process_event(data, group_id)
+            # Reprocessing keeps the event ID but assigns a new group. Allow that
+            # group's post-processing to run even while the original lock exists.
+            lock_key = f"ppg:{project_id}:{event_id}:{group_id}-once"
+            lock_name = "post_process_event_once"
         else:
-            # Note: We attempt to acquire the lock here, but we don't release it and instead just
-            # rely on the ttl. The goal here is to make sure we only ever run post process group
-            # at most once per occurrence. Even though we don't use retries on the task, this is
-            # still necessary since the consumer that sends these might reprocess a batch.
-            # TODO: It might be better to instead set a value that we delete here, similar to what
-            # we do with `event_processing_store`. If we could do this *before* the occurrence ends
-            # up in Kafka (IE via the api that will sit in front of it), then we could guarantee at
-            # most once running of post process group.
-            lock = locks.get(
-                f"ppg:{occurrence_id}-once",
-                duration=600,
-                name="post_process_w_o",
-            )
+            lock_key = f"ppg:{occurrence_id}-once"
+            lock_name = "post_process_w_o"
 
-            try:
-                lock.acquire()
-            except Exception:
-                # If we fail to acquire the lock, we've already run post process group for this
-                # occurrence
-                return
+        # Note: We attempt to acquire the lock here, but we don't release it and instead just
+        # rely on the ttl. The goal here is to make sure we only ever run post process group
+        # at most once per event. Even though we don't use retries on the task, this is
+        # still necessary since the consumer that sends these might reprocess a batch.
+        lock = locks.get(lock_key, duration=600, name=lock_name)
+        try:
+            lock.acquire()
+        except UnableToAcquireLock:
+            # If we fail to acquire the lock, we've already run post process group
+            return
 
+        occurrence = None
+        if occurrence_id is not None:
             occurrence = (
                 IssueOccurrence.fetch(occurrence_id, project_id=project_id) if project_id else None
             )
@@ -556,31 +602,48 @@ def post_process_group(
                     extra={"occurrence_id": occurrence_id, "project_id": project_id},
                 )
                 return
-            # Issue platform events don't use `event_processing_store`. Fetch from eventstore
-            # instead.
+            event_id = occurrence.event_id
 
-            def get_event_raise_exception() -> Event:
-                assert occurrence is not None
+        assert event_id is not None
+
+        def get_event_raise_exception() -> Event:
+            retrieved = None
+            if occurrence_id is not None:
                 retrieved = eventstore.backend.get_event_by_id(
                     project_id,
-                    occurrence.event_id,
+                    event_id,
                     group_id=group_id,
                     skip_transaction_groupevent=True,
                     occurrence_id=occurrence_id,
                 )
-                if retrieved is None:
-                    raise EventLookupError(
-                        f"failed to retrieve event(project_id={project_id}, event_id={occurrence.event_id}, group_id={group_id}) from eventstore"
-                    )
-                return retrieved
+            elif normalized_id := normalize_event_id(event_id):
+                event = Event(project_id=project_id, event_id=normalized_id, group_id=group_id)
+                if data := nodestore.backend.get(event.data.id):
+                    # Ingestion already normalized the payload, and the task provides
+                    # the group ID, so this load does not need Snuba or renormalization.
+                    event.data.bind_data(EventDict(data, skip_renormalization=True))
+                    retrieved = event
+            if retrieved is None:
+                raise EventLookupError(
+                    f"failed to retrieve event(project_id={project_id}, event_id={event_id}, group_id={group_id})"
+                )
+            return retrieved
 
-            event = fetch_retry_policy(get_event_raise_exception)
+        event = fetch_retry_policy(get_event_raise_exception)
+
+        track_event_since_received(
+            step="start_post_process",
+            event_data=event.data,
+        )
 
         set_current_event_project(event.project_id)
 
         # Re-bind Project and Org since we're reading the Event object
         # from cache which may contain stale parent models.
-        with sentry_sdk.start_span(op="tasks.post_process_group.project_get_from_cache"):
+        with traces.start_span(
+            name="tasks.post_process_group.project_get_from_cache",
+            attributes={"sentry.op": "tasks.post_process_group.project_get_from_cache"},
+        ):
             try:
                 event.project = Project.objects.get_from_cache(id=event.project_id)
             except Project.DoesNotExist:
@@ -591,65 +654,68 @@ def post_process_group(
                 Organization.objects.get_from_cache(id=event.project.organization_id),
             )
 
-        is_reprocessed = is_reprocessed_event(event.data)
-        sentry_sdk.set_tag("is_reprocessed", is_reprocessed)
-
-        metric_tags = {}
-        if group_id:
-            group_state: GroupState = {
-                "id": group_id,
-                "is_new": is_new,
-                "is_regression": is_regression,
-                "is_new_group_environment": is_new_group_environment,
-            }
-
-            group_event = update_event_group(event, group_state)
-            bind_organization_context(event.project.organization)
-            _capture_event_stats(event)
-            if should_update_escalating_metrics(event):
-                _update_escalating_metrics(event)
-
-            group_event.occurrence = occurrence
-
-            run_post_process_job(
-                {
-                    "event": group_event,
-                    "group_state": group_state,
-                    "is_reprocessed": is_reprocessed,
-                    "has_reappeared": bool(not group_state["is_new"]),
-                    "has_alert": False,
-                    "has_escalated": False,
-                }
+        with viewer_context_scope(
+            ViewerContext(
+                actor=Actor(type=ActorType.SYSTEM),
+                organization_id=event.project.organization_id,
+                project_id=event.project_id,
             )
-            metric_tags["occurrence_type"] = group_event.group.issue_type.slug
+        ):
+            is_reprocessed = is_reprocessed_event(event.data)
+            sentry_sdk.set_tag("is_reprocessed", is_reprocessed)
+            sentry_sdk.set_attribute("is_reprocessed", is_reprocessed)
 
-        if not is_reprocessed:
-            received_at = event.data.get("received")
-            saved_at = event.data.get("nodestore_insert")
-            post_processed_at = time()
+            metric_tags = {}
+            if group_id:
+                group_state: GroupState = {
+                    "id": group_id,
+                    "is_new": is_new,
+                    "is_regression": bool(is_regression),
+                    "is_new_group_environment": is_new_group_environment,
+                }
 
-            if saved_at:
-                metrics.timing(
-                    "events.saved_to_post_processed",
-                    post_processed_at - saved_at,
-                    instance=event.data["platform"],
-                    tags=metric_tags,
+                group_event = update_event_group(event, group_state)
+                bind_organization_context(event.project.organization)
+                _capture_event_stats(event)
+
+                group_event.occurrence = occurrence
+
+                run_post_process_job(
+                    {
+                        "event": group_event,
+                        "group_state": group_state,
+                        "is_reprocessed": is_reprocessed,
+                        "has_reappeared": bool(not group_state["is_new"]),
+                        "has_escalated": kwargs.get("has_escalated", False),
+                    }
                 )
-            else:
-                metrics.incr("events.missing_nodestore_insert", tags=metric_tags)
+                metric_tags["occurrence_type"] = group_event.group.issue_type.slug
 
-            if received_at:
+            track_event_since_received(
+                step="end_post_process",
+                event_data=event.data,
+                tags=metric_tags,
+            )
+
+            save_event_start = event.data.get("save_event_start")
+            if save_event_start is not None:
+                # Measures latency from save_event start to post-processing completion.
                 metrics.timing(
-                    "events.time-to-post-process",
-                    post_processed_at - received_at,
-                    instance=event.data["platform"],
-                    tags=metric_tags,
+                    "events.save_to_post_process",
+                    time() - save_event_start,
+                    instance=event.data.get("platform") or None,
+                    tags={
+                        **metric_tags,
+                        "reprocessing": "true" if is_reprocessed else "false",
+                        "type": event.data.get("type"),
+                    },
                 )
-            else:
-                metrics.incr("events.missing_received", tags=metric_tags)
 
 
 def run_post_process_job(job: PostProcessJob) -> None:
+    from sentry.issues.action_log.publish import action_context_scope
+    from sentry.issues.action_log.types import ActionSource
+
     group_event = job["event"]
     issue_category = group_event.group.issue_category if group_event.group else None
     issue_category_metric = issue_category.name.lower() if issue_category else None
@@ -657,16 +723,47 @@ def run_post_process_job(job: PostProcessJob) -> None:
     if group_event.group and not group_event.group.issue_type.allow_post_process_group(
         group_event.group.organization
     ):
+        metrics.incr(
+            "post_process.skipped_feature_disabled",
+            tags={"issue_type": group_event.group.issue_type.slug},
+        )
         return
 
     if issue_category in GROUP_CATEGORY_POST_PROCESS_PIPELINE:
-        # specific pipelines for issue types
         pipeline = GROUP_CATEGORY_POST_PROCESS_PIPELINE[issue_category]
     else:
-        # pipeline for generic issues
         pipeline = GENERIC_POST_PROCESS_PIPELINE
 
+    # Read the killswitch once per job instead of once per step: the error
+    # pipeline has 25 steps, and killswitch_matches_context would redo the
+    # options.get() and normalize_value() on every one of them.
+    disabled_steps = get_killswitch_value("post_process.disable-pipeline-steps")
+    killswitch_context = (
+        {
+            "project_id": group_event.project_id,
+            "organization_id": group_event.project.organization_id,
+            "issue_category": issue_category_metric,
+        }
+        if disabled_steps
+        else None
+    )
+
     for pipeline_step in pipeline:
+        if killswitch_context is not None and value_matches(
+            "post_process.disable-pipeline-steps",
+            disabled_steps,
+            {"pipeline_step": pipeline_step.__name__, **killswitch_context},
+            emit_metrics=False,
+        ):
+            metrics.incr(
+                "sentry.tasks.post_process.post_process_group.killswitched",
+                tags={
+                    "issue_category": issue_category_metric,
+                    "pipeline": pipeline_step.__name__,
+                },
+            )
+            continue
+
         try:
             with (
                 metrics.timer(
@@ -677,7 +774,11 @@ def run_post_process_job(job: PostProcessJob) -> None:
                         "is_reprocessed": job["is_reprocessed"],
                     },
                 ),
-                sentry_sdk.start_span(op=f"tasks.post_process_group.{pipeline_step.__name__}"),
+                traces.start_span(
+                    name=f"tasks.post_process_group.{pipeline_step.__name__}",
+                    attributes={"sentry.op": f"tasks.post_process_group.{pipeline_step.__name__}"},
+                ),
+                action_context_scope(ActionSource.SYSTEM),
             ):
                 pipeline_step(job)
         except Exception:
@@ -701,20 +802,15 @@ def run_post_process_job(job: PostProcessJob) -> None:
                     "pipeline": pipeline_step.__name__,
                 },
             )
-
-
-def process_event(data: MutableMapping[str, Any], group_id: int | None) -> Event:
-    from sentry.eventstore.models import Event
-    from sentry.models.event import EventDict
-
-    event = Event(
-        project_id=data["project"], event_id=data["event_id"], group_id=group_id, data=data
-    )
-
-    # Re-bind node data to avoid renormalization. We only want to
-    # renormalize when loading old data from the database.
-    event.data = EventDict(event.data, skip_renormalization=True)  # type: ignore[assignment]  # python/mypy#3004
-    return event
+            if job.get("halt_post_process"):
+                metrics.incr(
+                    "sentry.tasks.post_process.post_process_group.halted",
+                    tags={
+                        "issue_category": issue_category_metric,
+                        "pipeline": pipeline_step.__name__,
+                    },
+                )
+                break
 
 
 def update_event_group(event: Event, group_state: GroupState) -> GroupEvent:
@@ -732,7 +828,10 @@ def update_event_group(event: Event, group_state: GroupState) -> GroupEvent:
     # We fetch buffered updates to group aggregates here and populate them on the Group. This
     # helps us avoid problems with processing group ignores and alert rules that rely on these
     # stats.
-    with sentry_sdk.start_span(op="tasks.post_process_group.fetch_buffered_group_stats"):
+    with traces.start_span(
+        name="tasks.post_process_group.fetch_buffered_group_stats",
+        attributes={"sentry.op": "tasks.post_process_group.fetch_buffered_group_stats"},
+    ):
         fetch_buffered_group_stats(rebound_group)
 
     rebound_group.project = event.project
@@ -750,7 +849,10 @@ def process_inbox_adds(job: PostProcessJob) -> None:
     from sentry.models.group import GroupStatus
     from sentry.types.group import GroupSubStatus
 
-    with sentry_sdk.start_span(op="tasks.post_process_group.add_group_to_inbox"):
+    with traces.start_span(
+        name="tasks.post_process_group.add_group_to_inbox",
+        attributes={"sentry.op": "tasks.post_process_group.add_group_to_inbox"},
+    ):
         event = job["event"]
         is_reprocessed = job["is_reprocessed"]
         is_new = job["group_state"]["is_new"]
@@ -782,17 +884,38 @@ def process_inbox_adds(job: PostProcessJob) -> None:
                 add_group_to_inbox(event.group, GroupInboxReason.REGRESSION)
 
 
+def _noop_malicious_issue_detection_hook(job: PostProcessJob) -> bool:
+    return False
+
+
+_malicious_issue_detection_hook: Callable[[PostProcessJob], bool] = (
+    _noop_malicious_issue_detection_hook
+)
+
+
+def set_malicious_issue_detection_hook(hook: Callable[[PostProcessJob], bool]) -> None:
+    global _malicious_issue_detection_hook
+    _malicious_issue_detection_hook = hook
+
+
+def process_malicious_issue_detection(job: PostProcessJob) -> None:
+    if _malicious_issue_detection_hook(job):
+        job["halt_post_process"] = True
+
+
 def process_snoozes(job: PostProcessJob) -> None:
     """
-    Set has_reappeared to True if the group is transitioning from "resolved" to "unresolved",
-    otherwise set to False.
+    Set has_reappeared to True if the group is transitioning from "resolved" to "unresolved" and
+    set has_escalated to True if the group is transitioning from "archived until escalating" to
+    "escalating" (forecast-based) or from "archived until condition met" to "escalating"
+    (count/user-count-based snooze expiry), otherwise set to False.
     """
     # we process snoozes before rules as it might create a regression
     # but not if it's new because you can't immediately snooze a new group
     if job["is_reprocessed"] or not job["has_reappeared"]:
         return
 
-    from sentry.issues.escalating import is_escalating, manage_issue_states
+    from sentry.issues.escalating.escalating import is_escalating, manage_issue_states
     from sentry.models.group import GroupStatus
     from sentry.models.groupinbox import GroupInboxReason
     from sentry.models.groupsnooze import GroupSnooze
@@ -823,8 +946,7 @@ def process_snoozes(job: PostProcessJob) -> None:
             manage_issue_states(
                 group, GroupInboxReason.ESCALATING, event, activity_data={"forecast": forecast}
             )
-
-            job["has_reappeared"] = True
+            job["has_escalated"] = True
         return
 
     with metrics.timer("post_process.process_snoozes.duration"):
@@ -859,7 +981,11 @@ def process_snoozes(job: PostProcessJob) -> None:
 
         if not snooze_condition_still_applies:
             snooze_details: InboxReasonDetails = {
-                "until": snooze.until,
+                "until": (
+                    snooze.until.replace(microsecond=0).isoformat()
+                    if snooze.until is not None
+                    else None
+                ),
                 "count": snooze.count,
                 "window": snooze.window,
                 "user_count": snooze.user_count,
@@ -884,6 +1010,8 @@ def process_snoozes(job: PostProcessJob) -> None:
                 sender="process_snoozes",
             )
 
+            if reason == GroupInboxReason.ESCALATING:
+                job["has_escalated"] = True
             job["has_reappeared"] = True
             return
 
@@ -892,7 +1020,7 @@ def process_snoozes(job: PostProcessJob) -> None:
 
 
 def process_replay_link(job: PostProcessJob) -> None:
-    def _get_replay_id(event):
+    def _get_replay_id(event: GroupEvent) -> str | None:
         # replay ids can either come as a context, or a tag.
         # right now they come as a context on non-js events,
         # and javascript transaction (through DSC context)
@@ -921,80 +1049,58 @@ def process_replay_link(job: PostProcessJob) -> None:
 
     metrics.incr("post_process.process_replay_link.id_exists")
 
-    publisher = initialize_replays_publisher(is_async=True)
     try:
         kafka_payload = transform_event_for_linking_payload(replay_id, group_event)
     except ValueError:
         metrics.incr("post_process.process_replay_link.id_invalid")
     else:
-        publisher.publish(
-            "ingest-replay-events",
+        publish_replay_event(
             json.dumps(kafka_payload),
         )
 
 
 def process_workflow_engine(job: PostProcessJob) -> None:
+    """
+    Invoke the workflow_engine to process workflows given the job.
+    """
     if job["is_reprocessed"]:
         return
 
-    # TODO - Add a rollout flag check here, if it's not enabled, call process_rules
-    # If the flag is enabled, use the code below
-    from sentry.workflow_engine.processors.workflow import process_workflows
+    metrics.incr("workflow_engine.issue_platform.payload.received.occurrence")
 
-    # PostProcessJob event is optional, WorkflowJob event is required
+    from sentry.workflow_engine.tasks.workflows import process_workflows_event
+
     if "event" not in job:
-        logger.error("Missing event to create WorkflowJob", extra={"job": job})
+        logger.error("Missing event to schedule workflow task", extra={"job": job})
+        return
+
+    if not job["event"].group.is_unresolved():
         return
 
     try:
-        workflow_job = WorkflowJob({**job})  # type: ignore[typeddict-item]
+        process_workflows_event.apply_async(
+            kwargs=dict(
+                event_id=job["event"].event_id,
+                occurrence_id=job["event"].occurrence_id,
+                group_id=job["event"].group_id,
+                group_state=job["group_state"],
+                has_reappeared=job["has_reappeared"],
+                has_escalated=job["has_escalated"],
+                start_timestamp_seconds=time(),
+            ),
+            headers={"sentry-propagate-traces": False},
+        )
     except Exception:
-        logger.exception("Could not create WorkflowJob", extra={"job": job})
+        logger.exception("Could not process workflow task", extra={"job": job})
         return
-
-    with sentry_sdk.start_span(op="tasks.post_process_group.workflow_engine.process_workflow"):
-        process_workflows(workflow_job)
-
-
-def process_rules(job: PostProcessJob) -> None:
-    if job["is_reprocessed"]:
-        return
-
-    from sentry.rules.processing.processor import RuleProcessor
-
-    group_event = job["event"]
-    is_new = job["group_state"]["is_new"]
-    is_regression = job["group_state"]["is_regression"]
-    is_new_group_environment = job["group_state"]["is_new_group_environment"]
-    has_reappeared = job["has_reappeared"]
-    has_escalated = job["has_escalated"]
-
-    has_alert = False
-
-    rp = RuleProcessor(
-        group_event,
-        is_new,
-        is_regression,
-        is_new_group_environment,
-        has_reappeared,
-        has_escalated,
-    )
-    with sentry_sdk.start_span(op="tasks.post_process_group.rule_processor_callbacks"):
-        # TODO(dcramer): ideally this would fanout, but serializing giant
-        # objects back and forth isn't super efficient
-        for callback, futures in rp.apply():
-            has_alert = True
-            safe_execute(callback, group_event, futures)
-
-    job["has_alert"] = has_alert
-    return
 
 
 def process_code_mappings(job: PostProcessJob) -> None:
     if job["is_reprocessed"]:
         return
 
-    from sentry.issues.auto_source_code_config.constants import SUPPORTED_LANGUAGES
+    from sentry.issues.auto_source_code_config.stacktraces import get_frames_to_process
+    from sentry.issues.auto_source_code_config.utils.platform import supported_platform
     from sentry.tasks.auto_source_code_config import auto_source_code_config
 
     try:
@@ -1002,8 +1108,12 @@ def process_code_mappings(job: PostProcessJob) -> None:
         project = event.project
         group_id = event.group_id
 
-        # Supported platforms
-        if event.data.get("platform") not in SUPPORTED_LANGUAGES:
+        platform = event.data.get("platform", "not_available")
+        if not supported_platform(platform):
+            return
+
+        frames_to_process = get_frames_to_process(event.data, platform)
+        if not frames_to_process:
             return
 
         # To limit the overall number of tasks, only process one issue per project per hour. In
@@ -1023,6 +1133,52 @@ def process_code_mappings(job: PostProcessJob) -> None:
         logger.exception("Failed to process automatic source code config")
 
 
+def _project_has_usable_code_mapping(project: Project) -> bool:
+    from sentry.integrations.models.repository_project_path_config import (
+        RepositoryProjectPathConfig,
+    )
+    from sentry.integrations.services.integration import integration_service
+
+    cache_key = f"commit-context-code-mapping:{project.id}"
+    cached_result = cache.get(cache_key)
+    if cached_result is not None:
+        return bool(cached_result)
+
+    integration_cache_key = f"commit-context-active-scm-integration-ids:{project.organization_id}"
+    integration_ids = cache.get(integration_cache_key)
+    if integration_ids is None:
+        # Integration eligibility is shared by every project in the organization.
+        integration_ids = [
+            integration.id
+            for integration in integration_service.get_integrations(
+                organization_id=project.organization_id,
+                providers=COMMIT_CONTEXT_INTEGRATION_PROVIDERS,
+                status=ObjectStatus.ACTIVE,
+                org_integration_status=ObjectStatus.ACTIVE,
+            )
+        ]
+        cache.set(
+            integration_cache_key,
+            integration_ids,
+            COMMIT_CONTEXT_ORG_INTEGRATION_CACHE_TIMEOUT,
+        )
+
+    # Code mappings and repositories are project-scoped even though integrations are not.
+    has_usable_code_mapping = (
+        bool(integration_ids)
+        and RepositoryProjectPathConfig.objects.filter(
+            integration_id__in=integration_ids,
+            organization_integration_id__isnull=False,
+            organization_id=project.organization_id,
+            project_repository__project_id=project.id,
+            project_repository__repository__organization_id=project.organization_id,
+            project_repository__repository__status=ObjectStatus.ACTIVE,
+        ).exists()
+    )
+    cache.set(cache_key, has_usable_code_mapping, COMMIT_CONTEXT_PROJECT_CACHE_TIMEOUT)
+    return has_usable_code_mapping
+
+
 def process_commits(job: PostProcessJob) -> None:
     if job["is_reprocessed"]:
         return
@@ -1031,6 +1187,7 @@ def process_commits(job: PostProcessJob) -> None:
     from sentry.tasks.commit_context import process_commit_context
     from sentry.tasks.groupowner import DEBOUNCE_CACHE_KEY as SUSPECT_COMMITS_DEBOUNCE_CACHE_KEY
     from sentry.tasks.groupowner import process_suspect_commits
+    from sentry.utils.committers import get_frame_paths
 
     event = job["event"]
 
@@ -1041,6 +1198,22 @@ def process_commits(job: PostProcessJob) -> None:
             name="post_process_w_o",
         )
         with lock.acquire():
+            # Git blame can create the Commit row it finds, so it does not require imported commits.
+            if _project_has_usable_code_mapping(event.project):
+                if not job["group_state"]["is_new"]:
+                    return
+
+                process_commit_context.delay(
+                    event_id=event.event_id,
+                    event_platform=event.platform or "",
+                    event_frames=get_frame_paths(event),
+                    group_id=event.group_id,
+                    project_id=event.project_id,
+                    sdk_name=get_sdk_name(event.data),
+                )
+                return
+
+            # The release-based fallback still depends on commits already stored in Sentry.
             has_commit_key = f"w-o:{event.project.organization_id}-h-c"
             org_has_commit = cache.get(has_commit_key)
             if org_has_commit is None:
@@ -1049,52 +1222,21 @@ def process_commits(job: PostProcessJob) -> None:
                 ).exists()
                 cache.set(has_commit_key, org_has_commit, 3600)
 
-            if org_has_commit:
-                from sentry.utils.committers import get_frame_paths
+            if not org_has_commit:
+                return
 
-                event_frames = get_frame_paths(event)
-                sdk_name = get_sdk_name(event.data)
-
-                integration_cache_key = (
-                    f"commit-context-scm-integration:{event.project.organization_id}"
-                )
-                has_integrations = cache.get(integration_cache_key)
-                if has_integrations is None:
-                    from sentry.integrations.services.integration import integration_service
-
-                    org_integrations = integration_service.get_organization_integrations(
-                        organization_id=event.project.organization_id,
-                        providers=["github", "gitlab", "github_enterprise"],
-                    )
-                    has_integrations = len(org_integrations) > 0
-                    # Cache the integrations check for 4 hours
-                    cache.set(integration_cache_key, has_integrations, 14400)
-
-                if has_integrations:
-                    if not job["group_state"]["is_new"]:
-                        return
-
-                    process_commit_context.delay(
-                        event_id=event.event_id,
-                        event_platform=event.platform,
-                        event_frames=event_frames,
-                        group_id=event.group_id,
-                        project_id=event.project_id,
-                        sdk_name=sdk_name,
-                    )
-                else:
-                    cache_key = SUSPECT_COMMITS_DEBOUNCE_CACHE_KEY(event.group_id)
-                    if cache.get(cache_key):
-                        metrics.incr("sentry.tasks.process_suspect_commits.debounce")
-                        return
-                    process_suspect_commits.delay(
-                        event_id=event.event_id,
-                        event_platform=event.platform,
-                        event_frames=event_frames,
-                        group_id=event.group_id,
-                        project_id=event.project_id,
-                        sdk_name=sdk_name,
-                    )
+            cache_key = SUSPECT_COMMITS_DEBOUNCE_CACHE_KEY(event.group_id)
+            if cache.get(cache_key):
+                metrics.incr("sentry.tasks.process_suspect_commits.debounce")
+                return
+            process_suspect_commits.delay(
+                event_id=event.event_id,
+                event_platform=event.platform,
+                event_frames=get_frame_paths(event),
+                group_id=event.group_id,
+                project_id=event.project_id,
+                sdk_name=get_sdk_name(event.data),
+            )
     except UnableToAcquireLock:
         pass
 
@@ -1106,43 +1248,24 @@ def handle_auto_assignment(job: PostProcessJob) -> None:
     from sentry.models.projectownership import ProjectOwnership
 
     event = job["event"]
-    try:
-        ProjectOwnership.handle_auto_assignment(
-            project_id=event.project_id,
-            organization_id=event.project.organization_id,
-            event=event,
-            logging_extra={
-                "event_id": event.event_id,
-                "group_id": str(event.group_id),
-                "project_id": str(event.project_id),
-                "organization_id": event.project.organization_id,
-                "source": "post_process",
-            },
-        )
-    except Exception:
-        logger.exception("Failed to set auto-assignment")
-
-
-def process_service_hooks(job: PostProcessJob) -> None:
-    if job["is_reprocessed"]:
-        return
-
-    from sentry.sentry_apps.tasks.service_hooks import process_service_hook
-
-    event, has_alert = job["event"], job["has_alert"]
-
-    if features.has("projects:servicehooks", project=event.project):
-        allowed_events = {"event.created"}
-        if has_alert:
-            allowed_events.add("event.alert")
-
-        if allowed_events:
-            for servicehook_id, events in _get_service_hooks(project_id=event.project_id):
-                if any(e in allowed_events for e in events):
-                    process_service_hook.delay(servicehook_id=servicehook_id, event=event)
+    ProjectOwnership.handle_auto_assignment(
+        project_id=event.project_id,
+        organization_id=event.project.organization_id,
+        event=event,
+        logging_extra={
+            "event_id": event.event_id,
+            "group_id": str(event.group_id),
+            "project_id": str(event.project_id),
+            "organization_id": event.project.organization_id,
+            "source": "post_process",
+        },
+    )
 
 
 def process_resource_change_bounds(job: PostProcessJob) -> None:
+    if not should_process_resource_change_bounds(job):
+        return
+
     if job["is_reprocessed"]:
         return
 
@@ -1160,45 +1283,92 @@ def process_resource_change_bounds(job: PostProcessJob) -> None:
         )
     if is_new:
         process_resource_change_bound.delay(
-            action="created", sender="Group", instance_id=event.group_id
+            action="created", sender="Group", instance_id=str(event.group_id)
         )
 
 
-def process_plugins(job: PostProcessJob) -> None:
+def should_process_resource_change_bounds(job: PostProcessJob) -> bool:
+    group_category = job["event"].group.issue_category
+
+    unsupported_group_categories = [
+        GroupCategory(category)
+        for category in options.get("sentry-apps.unsupported-webhook-categories")
+    ]
+    if group_category in unsupported_group_categories:
+        return False
+
+    return True
+
+
+def process_data_forwarding(job: PostProcessJob) -> None:
     if job["is_reprocessed"]:
         return
 
-    from sentry.plugins.base import plugins
+    event = job["event"]
 
-    event, is_new, is_regression = (
-        job["event"],
-        job["group_state"]["is_new"],
-        job["group_state"]["is_regression"],
-    )
+    if not features.has("organizations:data-forwarding", event.project.organization):
+        return
 
-    for plugin in plugins.for_project(event.project):
-        plugin_post_process_group(
-            plugin_slug=plugin.slug, event=event, is_new=is_new, is_regresion=is_regression
+    from sentry.integrations.data_forwarding import FORWARDER_REGISTRY
+    from sentry.integrations.data_forwarding.base import BaseDataForwarder
+    from sentry.integrations.models.data_forwarder_project import DataForwarderProject
+
+    cache_key = f"data-forwarder-projects:{event.project_id}"
+    data_forwarder_projects = cache.get(cache_key)
+
+    if data_forwarder_projects is None:
+        data_forwarder_projects = list(
+            DataForwarderProject.objects.filter(
+                project_id=event.project_id,
+                is_enabled=True,
+                data_forwarder__is_enabled=True,
+            ).select_related("data_forwarder")
         )
+        cache.set(
+            cache_key, data_forwarder_projects, options.get("data-forwarding.project-cache-ttl")
+        )
+
+    for data_forwarder_project in data_forwarder_projects:
+        provider = data_forwarder_project.data_forwarder.provider
+        try:
+            # GroupEvent is compatible with Event for all operations forwarders need
+            forwarder: type[BaseDataForwarder] = FORWARDER_REGISTRY[provider]
+            forwarder().post_process(event, data_forwarder_project)
+            metrics.incr(
+                "data_forwarding.post_process",
+                tags={"provider": provider},
+            )
+        except Exception:
+            metrics.incr(
+                "data_forwarding.post_process.error",
+                tags={"provider": provider},
+            )
+            logger.exception(
+                "data_forwarding.post_process.error",
+                extra={"provider": provider, "project_id": event.project_id},
+            )
 
 
 def process_similarity(job: PostProcessJob) -> None:
+    from sentry.seer.similarity.utils import project_uses_seer_similarity
+
     if not options.get("sentry.similarity.indexing.enabled"):
         return
-    if job["is_reprocessed"] or job["event"].group.project.get_option(
-        "sentry:similarity_backfill_completed"
-    ):
+    if job["is_reprocessed"] or project_uses_seer_similarity(job["event"].group.project):
         return
 
     from sentry import similarity
 
     event = job["event"]
 
-    with sentry_sdk.start_span(op="tasks.post_process_group.similarity"):
+    with traces.start_span(
+        name="tasks.post_process_group.similarity",
+        attributes={"sentry.op": "tasks.post_process_group.similarity"},
+    ):
         safe_execute(similarity.record, event.project, [event])
 
 
-def fire_error_processed(job: PostProcessJob):
+def fire_error_processed(job: PostProcessJob) -> None:
     if job["is_reprocessed"]:
         return
     event = job["event"]
@@ -1210,7 +1380,30 @@ def fire_error_processed(job: PostProcessJob):
     )
 
 
-def sdk_crash_monitoring(job: PostProcessJob):
+def process_processing_errors_eap(job: PostProcessJob) -> None:
+    if job["is_reprocessed"]:
+        return
+
+    event = job["event"]
+
+    processing_errors = get_path(event.data, "errors", filter=True, default=[])
+    if not processing_errors:
+        return
+
+    from sentry.processing_errors.eap.producer import produce_processing_errors_to_eap
+
+    produce_processing_errors_to_eap(
+        event.project, event.data, processing_errors, group_id=event.group_id, title=event.title
+    )
+
+
+def process_processing_issue_detection(job: PostProcessJob) -> None:
+    from sentry.processing_errors.detection import detect_processing_issues
+
+    detect_processing_issues(job)
+
+
+def sdk_crash_monitoring(job: PostProcessJob) -> None:
     from sentry.utils.sdk_crashes.sdk_crash_detection import sdk_crash_detection
 
     if job["is_reprocessed"]:
@@ -1221,38 +1414,29 @@ def sdk_crash_monitoring(job: PostProcessJob):
     if not features.has("organizations:sdk-crash-detection", event.project.organization):
         return
 
-    with sentry_sdk.start_span(op="post_process.build_sdk_crash_config"):
+    with traces.start_span(
+        name="post_process.build_sdk_crash_config",
+        attributes={"sentry.op": "post_process.build_sdk_crash_config"},
+    ):
         configs = build_sdk_crash_detection_configs()
         if not configs or len(configs) == 0:
             return None
 
-    with sentry_sdk.start_span(op="post_process.detect_sdk_crash"):
+    with traces.start_span(
+        name="post_process.detect_sdk_crash",
+        attributes={"sentry.op": "post_process.detect_sdk_crash"},
+    ):
         sdk_crash_detection.detect_sdk_crash(event=event, configs=configs)
 
 
-def plugin_post_process_group(plugin_slug, event, **kwargs):
-    """
-    Fires post processing hooks for a group.
-    """
-    set_current_event_project(event.project_id)
-
-    from sentry.plugins.base import plugins
-
-    plugin = plugins.get(plugin_slug)
-    try:
-        plugin.post_process(
-            event=event,
-            group=event.group,
-            **kwargs,
-        )
-    except PluginError as e:
-        logger.info("post_process.process_error_ignored", extra={"exception": e})
-    except Exception as e:
-        logger.exception("post_process.process_error", extra={"exception": e})
-
-
-def feedback_filter_decorator(func):
-    def wrapper(job):
+def feedback_filter_decorator(
+    func: Callable[[PostProcessJob], None],
+) -> Callable[[PostProcessJob], None]:
+    # wraps() keeps the wrapped step's name, which run_post_process_job uses for
+    # metric tags, span names and the post_process.disable-pipeline-steps
+    # killswitch. Without it every feedback step reports as "wrapper".
+    @functools.wraps(func)
+    def wrapper(job: PostProcessJob) -> None:
         if not should_postprocess_feedback(job):
             return
         return func(job)
@@ -1261,20 +1445,21 @@ def feedback_filter_decorator(func):
 
 
 def should_postprocess_feedback(job: PostProcessJob) -> bool:
-    from sentry.feedback.usecases.create_feedback import FeedbackCreationSource
+    from sentry.feedback.lib.utils import FeedbackCreationSource
 
     event = job["event"]
 
     if not hasattr(event, "occurrence") or event.occurrence is None:
         return False
 
-    if event.occurrence.evidence_data.get("is_spam") is True and features.has(
-        "organizations:user-feedback-spam-filter-actions", job["event"].project.organization
-    ):
+    if event.occurrence.evidence_data.get("is_spam") is True:
         metrics.incr("feedback.spam-detection-actions.dont-send-notification")
         return False
 
     feedback_source = event.occurrence.evidence_data.get("source")
+    if feedback_source is None:
+        logger.error("Feedback source is missing, skipped alert processing")
+        return False
 
     if feedback_source in FeedbackCreationSource.new_feedback_category_values():
         return True
@@ -1299,86 +1484,44 @@ def should_postprocess_feedback(job: PostProcessJob) -> bool:
     return False
 
 
-def check_has_high_priority_alerts(job: PostProcessJob) -> None:
-    """
-    Determine if we should fire a task to check if the new issue
-    threshold has been met to enable high priority alerts.
-    """
-    try:
-        event = job["event"]
-        if event.project.flags.has_high_priority_alerts:
-            return
-
-        from sentry.tasks.check_new_issue_threshold_met import (
-            check_new_issue_threshold_met,
-            new_issue_threshold_key,
-        )
-
-        # If the new issue volume has already been checked today, don't recalculate regardless of the value
-        project_key = new_issue_threshold_key(event.project_id)
-        threshold_met = cache.get(project_key)
-        if threshold_met is not None:
-            return
-
-        try:
-            lock = locks.get(project_key, duration=10)
-            with lock.acquire():
-                # If the threshold has already been calculated today, don't recalculate regardless of the value
-                task_scheduled = cache.get(project_key)
-                if task_scheduled is not None:
-                    return
-
-                check_new_issue_threshold_met.delay(event.project.id)
-
-                # Add the key to cache for 24 hours
-                cache.set(project_key, True, 60 * 60 * 24)
-        except UnableToAcquireLock:
-            pass
-    except Exception as e:
-        logger.warning(
-            "Failed to check new issue threshold met",
-            repr(e),
-            extra={"project_id": event.project_id},
-        )
-
-
 def link_event_to_user_report(job: PostProcessJob) -> None:
-    from sentry.feedback.usecases.create_feedback import FeedbackCreationSource, shim_to_feedback
+    from sentry.feedback.lib.utils import FeedbackCreationSource
+    from sentry.feedback.usecases.ingest.shim_to_feedback import shim_to_feedback
     from sentry.models.userreport import UserReport
 
     event = job["event"]
     project = event.project
     group = event.group
 
-    if (
-        features.has(
-            "organizations:user-feedback-event-link-ingestion-changes", project.organization
-        )
-        and not job["is_reprocessed"]
-    ):
+    if not job["is_reprocessed"]:
         metrics.incr("event_manager.save._update_user_reports_with_event_link")
         event = job["event"]
         project = event.project
         user_reports_without_group = UserReport.objects.filter(
-            project_id=project.id,
-            event_id=event.event_id,
-            group_id__isnull=True,
-            environment_id__isnull=True,
+            project_id=project.id, event_id=event.event_id, group_id__isnull=True
         )
+        # Almost no events have a user report, so skip the update and environment lookup.
+        # Reports saved after this read are linked later by the update_user_reports task.
+        if not user_reports_without_group:
+            return
         for report in user_reports_without_group:
-            shim_to_feedback(
-                {
-                    "name": report.name,
-                    "email": report.email,
-                    "comments": report.comments,
-                    "event_id": report.event_id,
-                    "level": "error",
-                },
-                event,
-                project,
-                FeedbackCreationSource.USER_REPORT_ENVELOPE,
-            )
-            metrics.incr("event_manager.save._update_user_reports_with_event_link.shim_to_feedback")
+            if report.environment_id is None:
+                shim_to_feedback(
+                    {
+                        "name": report.name,
+                        "email": report.email,
+                        "comments": report.comments,
+                        "event_id": report.event_id,
+                        "level": "error",
+                    },
+                    event,
+                    project,
+                    FeedbackCreationSource.USER_REPORT_ENVELOPE,
+                )
+                metrics.incr(
+                    "event_manager.save._update_user_reports_with_event_link.shim_to_feedback"
+                )
+        # If environment is set, this report was already shimmed from new feedback.
 
         user_reports_updated = user_reports_without_group.update(
             group_id=group.id, environment_id=event.get_environment().id
@@ -1397,7 +1540,7 @@ MAX_NEW_ESCALATION_AGE_HOURS = 24
 MIN_EVENTS_FOR_NEW_ESCALATION = 10
 
 
-def detect_new_escalation(job: PostProcessJob):
+def detect_new_escalation(job: PostProcessJob) -> None:
     """
     Detects whether a new issue is escalating. New issues are issues less than
     MAX_NEW_ESCALATION_AGE_HOURS hours old.
@@ -1405,7 +1548,7 @@ def detect_new_escalation(job: PostProcessJob):
     If we detect that the group has escalated, set has_escalated to True in the
     job.
     """
-    from sentry.issues.issue_velocity import get_latest_threshold
+    from sentry.issues.escalating.issue_velocity import get_latest_threshold
     from sentry.issues.priority import PriorityChangeReason, auto_update_priority
     from sentry.models.activity import Activity
     from sentry.models.group import GroupStatus
@@ -1416,7 +1559,7 @@ def detect_new_escalation(job: PostProcessJob):
     group = job["event"].group
     if not group:
         return
-    extra = {
+    extra: dict[str, object] = {
         "org_id": group.organization.id,
         "project_id": job["event"].project.id,
         "group_id": group.id,
@@ -1469,16 +1612,16 @@ def detect_new_escalation(job: PostProcessJob):
         return
 
 
-def detect_base_urls_for_uptime(job: PostProcessJob):
-    from sentry.uptime.detectors.detector import detect_base_url_for_project
+def detect_base_urls_for_uptime(job: PostProcessJob) -> None:
+    from sentry.uptime.autodetect.detector import autodetect_base_url_for_project
 
     url = get_path(job["event"].data, "request", "url")
-    detect_base_url_for_project(job["event"].project, url)
+    autodetect_base_url_for_project(job["event"].project, url)
 
 
 def check_if_flags_sent(job: PostProcessJob) -> None:
-    from sentry.models.project import Project
     from sentry.signals import first_flag_received
+    from sentry.utils.projectflags import set_project_flag_and_signal
 
     event = job["event"]
     project = event.project
@@ -1487,24 +1630,105 @@ def check_if_flags_sent(job: PostProcessJob) -> None:
     if flag_context:
         metrics.incr("feature_flags.event_has_flags_context")
         metrics.distribution("feature_flags.num_flags_sent", len(flag_context))
-        if not project.flags.has_flags:
-            first_flag_received.send_robust(project=project, sender=Project)
+        set_project_flag_and_signal(project, "has_flags", first_flag_received)
 
 
-GROUP_CATEGORY_POST_PROCESS_PIPELINE = {
+def kick_off_seer_automation(job: PostProcessJob) -> None:
+    # Only run for new issues.
+    if not job["group_state"]["is_new"]:
+        return
+
+    from sentry.seer.autofix.issue_summary import (
+        get_issue_summary_cache_key,
+        get_issue_summary_lock_key,
+    )
+    from sentry.seer.autofix.trigger import get_default_seer_automation_skip_reason
+    from sentry.seer.autofix.utils import is_seer_seat_or_token_billed_enabled
+    from sentry.tasks.seer.autofix import (
+        generate_issue_summary_only,
+        generate_summary_and_run_automation,
+    )
+
+    event = job["event"]
+    group = event.group
+
+    if is_seer_seat_or_token_billed_enabled(group.organization):
+        if group.seer_fixability_score is not None:
+            return
+        # Issues created in last 5 minutes only. This can be removed once this is live past 1 week.
+        # We don't want to backfill old issues since that will overwhelm Seer.
+        if (timezone.now() - group.first_seen).total_seconds() > 300:
+            return
+        # Generate issue summary and fixability score if not cached.
+        # Agentic Triage handles automations for seat-based and token-billed orgs but still needs these.
+        cache_key = get_issue_summary_cache_key(group.id)
+        if cache.get(cache_key) is None:
+            lock_key, lock_name = get_issue_summary_lock_key(group.id)
+            lock = locks.get(lock_key, duration=1, name=lock_name)
+            if not lock.locked():
+                generate_issue_summary_only.delay(group.id)
+        return
+
+    skip_reason = get_default_seer_automation_skip_reason(group, locks)
+    if skip_reason is not None:
+        metrics.incr("seer.automation.filtered", tags={"reason": skip_reason, "tier": "default"})
+        return
+
+    generate_summary_and_run_automation.delay(group.id, trigger_path="old_seer_automation")
+
+
+def kick_off_lightweight_rca_cluster(job: PostProcessJob) -> None:
+    from sentry.tasks.seer.lightweight_rca_cluster import trigger_lightweight_rca_cluster_task
+
+    if not job["group_state"]["is_new"]:
+        return
+
+    event = job["event"]
+    group = event.group
+
+    if not features.has(
+        "organizations:supergroups-lightweight-rca-clustering-write", group.organization
+    ):
+        return
+
+    trigger_lightweight_rca_cluster_task.delay(group.id, event_id=event.event_id)
+
+
+def _noop_siem_security_log_hook(job: PostProcessJob) -> None:
+    pass
+
+
+# No-op in sentry; getsentry overrides via set_siem_security_log_hook. Resolved
+# at call time so the override needs no changes to the pipelines below.
+_siem_security_log_hook: Callable[[PostProcessJob], None] = _noop_siem_security_log_hook
+
+
+def set_siem_security_log_hook(hook: Callable[[PostProcessJob], None]) -> None:
+    global _siem_security_log_hook
+    _siem_security_log_hook = hook
+
+
+def process_siem_security_logging(job: PostProcessJob) -> None:
+    _siem_security_log_hook(job)
+
+
+GROUP_CATEGORY_POST_PROCESS_PIPELINE: dict[
+    GroupCategory, list[Callable[[PostProcessJob], None]]
+] = {
     GroupCategory.ERROR: [
         _capture_group_stats,
         process_snoozes,
         process_inbox_adds,
-        check_has_high_priority_alerts,
+        process_malicious_issue_detection,
         detect_new_escalation,
         process_commits,
         handle_owner_assignment,
         handle_auto_assignment,
-        process_rules,
-        process_service_hooks,
+        kick_off_seer_automation,
+        kick_off_lightweight_rca_cluster,
+        process_workflow_engine,
         process_resource_change_bounds,
-        process_plugins,
+        process_data_forwarding,
         process_code_mappings,
         process_similarity,
         update_existing_attachments,
@@ -1514,19 +1738,24 @@ GROUP_CATEGORY_POST_PROCESS_PIPELINE = {
         link_event_to_user_report,
         detect_base_urls_for_uptime,
         check_if_flags_sent,
+        process_processing_errors_eap,
+        process_processing_issue_detection,
+        process_siem_security_logging,
     ],
     GroupCategory.FEEDBACK: [
+        update_existing_attachments,
         feedback_filter_decorator(process_snoozes),
         feedback_filter_decorator(process_inbox_adds),
-        feedback_filter_decorator(process_rules),
-    ],
-    GroupCategory.METRIC_ALERT: [
-        process_workflow_engine,
+        feedback_filter_decorator(process_workflow_engine),
+        feedback_filter_decorator(process_resource_change_bounds),
     ],
 }
 
-GENERIC_POST_PROCESS_PIPELINE = [
+GENERIC_POST_PROCESS_PIPELINE: list[Callable[[PostProcessJob], None]] = [
     process_snoozes,
     process_inbox_adds,
-    process_rules,
+    kick_off_seer_automation,
+    process_workflow_engine,
+    process_resource_change_bounds,
+    process_data_forwarding,
 ]

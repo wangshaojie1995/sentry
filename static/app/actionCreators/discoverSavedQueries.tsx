@@ -1,26 +1,9 @@
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
+import {toast} from '@sentry/scraps/toast';
+
 import {Client} from 'sentry/api';
 import {t} from 'sentry/locale';
 import type {NewQuery, SavedQuery} from 'sentry/types/organization';
-
-export function fetchSavedQueries(
-  api: Client,
-  orgId: string,
-  query: string = ''
-): Promise<SavedQuery[]> {
-  const promise: Promise<SavedQuery[]> = api.requestPromise(
-    `/organizations/${orgId}/discover/saved/`,
-    {
-      method: 'GET',
-      query: {query: `version:2 ${query}`.trim()},
-    }
-  );
-
-  promise.catch(() => {
-    addErrorMessage(t('Unable to load saved queries'));
-  });
-  return promise;
-}
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
 
 export function fetchSavedQuery(
   api: Client,
@@ -28,14 +11,14 @@ export function fetchSavedQuery(
   queryId: string
 ): Promise<SavedQuery> {
   const promise: Promise<SavedQuery> = api.requestPromise(
-    `/organizations/${orgId}/discover/saved/${queryId}/`,
-    {
-      method: 'GET',
-    }
+    getApiUrl('/organizations/$organizationIdOrSlug/discover/saved/$queryId/', {
+      path: {organizationIdOrSlug: orgId, queryId},
+    }),
+    {method: 'GET'}
   );
 
   promise.catch(() => {
-    addErrorMessage(t('Unable to load saved query'));
+    toast.error(t('Unable to load saved query'));
   });
   return promise;
 }
@@ -46,15 +29,14 @@ export function createSavedQuery(
   query: NewQuery
 ): Promise<SavedQuery> {
   const promise: Promise<SavedQuery> = api.requestPromise(
-    `/organizations/${orgId}/discover/saved/`,
-    {
-      method: 'POST',
-      data: query,
-    }
+    getApiUrl('/organizations/$organizationIdOrSlug/discover/saved/', {
+      path: {organizationIdOrSlug: orgId},
+    }),
+    {method: 'POST', data: query}
   );
 
   promise.catch(() => {
-    addErrorMessage(t('Unable to create your saved query'));
+    toast.error(t('Unable to create your saved query'));
   });
   return promise;
 }
@@ -65,15 +47,14 @@ export function updateSavedQuery(
   query: NewQuery
 ): Promise<SavedQuery> {
   const promise: Promise<SavedQuery> = api.requestPromise(
-    `/organizations/${orgId}/discover/saved/${query.id}/`,
-    {
-      method: 'PUT',
-      data: query,
-    }
+    getApiUrl('/organizations/$organizationIdOrSlug/discover/saved/$queryId/', {
+      path: {organizationIdOrSlug: orgId, queryId: String(query.id)},
+    }),
+    {method: 'PUT', data: query}
   );
 
   promise.catch(() => {
-    addErrorMessage(t('Unable to update your saved query'));
+    toast.error(t('Unable to update your saved query'));
   });
   return promise;
 }
@@ -85,10 +66,10 @@ export function updateSavedQueryVisit(
   // Create a new client so the request is not cancelled
   const api = new Client();
   const promise = api.requestPromise(
-    `/organizations/${orgId}/discover/saved/${queryId}/visit/`,
-    {
-      method: 'POST',
-    }
+    getApiUrl('/organizations/$organizationIdOrSlug/discover/saved/$queryId/visit/', {
+      path: {organizationIdOrSlug: orgId, queryId: String(queryId)},
+    }),
+    {method: 'POST'}
   );
 
   return promise;
@@ -100,12 +81,14 @@ export function deleteSavedQuery(
   queryId: string
 ): Promise<void> {
   const promise: Promise<void> = api.requestPromise(
-    `/organizations/${orgId}/discover/saved/${queryId}/`,
+    getApiUrl('/organizations/$organizationIdOrSlug/discover/saved/$queryId/', {
+      path: {organizationIdOrSlug: orgId, queryId},
+    }),
     {method: 'DELETE'}
   );
 
   promise.catch(() => {
-    addErrorMessage(t('Unable to delete the saved query'));
+    toast.error(t('Unable to delete the saved query'));
   });
   return promise;
 }

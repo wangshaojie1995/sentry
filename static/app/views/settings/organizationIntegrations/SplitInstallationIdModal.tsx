@@ -1,14 +1,12 @@
 import {useCallback, useEffect, useRef} from 'react';
 import styled from '@emotion/styled';
 
-import {addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {Button} from 'sentry/components/button';
-import TextCopyInput from 'sentry/components/textCopyInput';
+import {Button} from '@sentry/scraps/button';
+import {toast} from '@sentry/scraps/toast';
 
-type Props = {
-  closeModal: () => void;
-  installationId: string;
-};
+import {TextCopyInput} from 'sentry/components/textCopyInput';
+
+type Props = {closeModal: () => void; installationId: string};
 
 /**
  * This component is a hack for Split.
@@ -29,16 +27,16 @@ export function SplitInstallationIdModal(props: Props) {
     await navigator.clipboard.writeText(props.installationId);
   }, [props.installationId]);
 
-  const handleContinue = useCallback(() => {
+  const handleContinue = () => {
     onCopy();
-    addSuccessMessage('Copied to clipboard');
+    toast.success('Copied to clipboard');
 
     window.clearTimeout(openAdminIntegrationTimeoutRef.current);
 
     openAdminIntegrationTimeoutRef.current = window.setTimeout(() => {
       window.open('https://app.split.io/org/admin/integrations');
     }, 2000);
-  }, [onCopy]);
+  };
 
   // no need to translate this temporary component
   return (
@@ -54,7 +52,7 @@ export function SplitInstallationIdModal(props: Props) {
         <Button size="sm" onClick={props.closeModal}>
           Close
         </Button>
-        <Button size="sm" priority="primary" onClick={handleContinue}>
+        <Button size="sm" variant="primary" onClick={handleContinue}>
           Copy and Open Link
         </Button>
       </ButtonHolder>

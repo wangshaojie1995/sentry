@@ -1,15 +1,17 @@
 import {useCallback, useMemo} from 'react';
 import styled from '@emotion/styled';
 
-import TeamAvatar from 'sentry/components/avatar/teamAvatar';
-import type {MultipleSelectProps} from 'sentry/components/compactSelect';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import type {TeamSelection} from 'sentry/components/performance/teamKeyTransactionsManager';
+import {TeamAvatar} from '@sentry/scraps/avatar';
+import type {MultipleSelectProps} from '@sentry/scraps/compactSelect';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+
 import {t} from 'sentry/locale';
 import type {Organization, Team} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {MAX_TEAM_KEY_TRANSACTIONS} from 'sentry/utils/performance/constants';
+
+import type {TeamSelection} from './teamKeyTransactionsManager';
 
 type TeamKeyTransactionProps = Omit<
   MultipleSelectProps<string>,
@@ -24,7 +26,7 @@ type TeamKeyTransactionProps = Omit<
   transactionName: string;
 };
 
-function TeamKeyTransaction({
+export function TeamKeyTransaction({
   keyedTeams,
   teams,
   project,
@@ -116,7 +118,7 @@ function TeamKeyTransaction({
         value={value}
         onChange={handleChange}
         options={options}
-        searchable={options.length > 8}
+        search={options.length > 8}
         {...props}
       />
     </Wrapper>
@@ -130,5 +132,3 @@ const Wrapper = styled('div')`
     margin: 0;
   }
 `;
-
-export default TeamKeyTransaction;

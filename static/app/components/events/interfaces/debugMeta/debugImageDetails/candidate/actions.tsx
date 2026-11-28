@@ -1,15 +1,19 @@
-import Access from 'sentry/components/acl/access';
+import {IconDelete} from '@sentry/icons/delete';
+import {IconDownload} from '@sentry/icons/download';
+
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {Grid} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {Access} from 'sentry/components/acl/access';
 import {useRole} from 'sentry/components/acl/useRole';
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import Confirm from 'sentry/components/confirm';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconDelete, IconDownload} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import type {ImageCandidate} from 'sentry/types/debugImage';
 import {CandidateDownloadStatus} from 'sentry/types/debugImage';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
+import {resolveHostname} from 'sentry/utils/api/resolveHostname';
 
 const noPermissionToDownloadDebugFilesInfo = t(
   'You do not have permission to download debug files'
@@ -22,7 +26,6 @@ const noPermissionToDeleteDebugFilesInfo = t(
 const debugFileDeleteConfirmationInfo = t('Are you sure you wish to delete this file?');
 
 type Props = {
-  baseUrl: string;
   candidate: ImageCandidate;
   isInternalSource: boolean;
   onDelete: (debugFileId: string) => void;
@@ -30,11 +33,10 @@ type Props = {
   projSlug: Project['slug'];
 };
 
-function Actions({
+export function Actions({
   candidate,
   organization,
   isInternalSource,
-  baseUrl,
   projSlug,
   onDelete,
 }: Props) {
@@ -47,12 +49,14 @@ function Actions({
   }
 
   const deleted = status === CandidateDownloadStatus.DELETED;
-  const downloadUrl = `${baseUrl}/projects/${organization.slug}/${projSlug}/files/dsyms/?id=${debugFileId}`;
+  const downloadUrl = resolveHostname(
+    `/api/0/projects/${organization.slug}/${projSlug}/files/dsyms/?id=${debugFileId}`
+  );
 
   const actions = (
     <Access access={['project:write']}>
       {({hasAccess}) => (
-        <ButtonBar gap={1}>
+        <Grid flow="column" align="center" gap="md">
           <Tooltip disabled={hasRole} title={noPermissionToDownloadDebugFilesInfo}>
             <LinkButton
               size="xs"
@@ -71,7 +75,7 @@ function Actions({
               disabled={!hasAccess}
             >
               <Button
-                priority="danger"
+                variant="danger"
                 icon={<IconDelete />}
                 size="xs"
                 disabled={!hasAccess}
@@ -79,7 +83,7 @@ function Actions({
               />
             </Confirm>
           </Tooltip>
-        </ButtonBar>
+        </Grid>
       )}
     </Access>
   );
@@ -94,5 +98,3 @@ function Actions({
     </Tooltip>
   );
 }
-
-export default Actions;

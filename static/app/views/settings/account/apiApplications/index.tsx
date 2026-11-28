@@ -1,45 +1,53 @@
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  addSuccessMessage,
-} from 'sentry/actionCreators/indicator';
-import {Button} from 'sentry/components/button';
-import EmptyMessage from 'sentry/components/emptyMessage';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {IconAdd} from 'sentry/icons';
+import {useState} from 'react';
+import {IconAdd} from '@sentry/icons/add';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+
+import {Button} from '@sentry/scraps/button';
+import {Grid} from '@sentry/scraps/layout';
+import {useModal} from '@sentry/scraps/modal';
+import {type ModalRenderProps} from '@sentry/scraps/modal';
+import type {TableColumnConfig} from '@sentry/scraps/table';
+import {toast} from '@sentry/scraps/toast';
+
+import {RadioGroup} from 'sentry/components/forms/controls/radioGroup';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
 import type {ApiApplication} from 'sentry/types/user';
-import {setApiQueryData, useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import Row from 'sentry/views/settings/account/apiApplications/row';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {isDemoModeActive} from 'sentry/utils/demoMode';
+import {useApi} from 'sentry/utils/useApi';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+
+import {Row} from './row';
 
 const ROUTE_PREFIX = '/settings/account/api/';
 
-type Props = RouteComponentProps<{}, {}>;
+const applicationsOptions = apiOptions.as<ApiApplication[]>()('/api-applications/', {
+  staleTime: 0,
+});
 
-function ApiApplications({router}: Props) {
+export default function ApiApplications() {
+  const {openModal} = useModal();
+
   const api = useApi();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
 
-  const ENDPOINT = '/api-applications/';
+  const ENDPOINT = getApiUrl('/api-applications/');
 
   const {
-    data: appList,
-    isPending,
+    data: appList = [],
+    isLoading,
     isError,
     refetch,
-  } = useApiQuery<ApiApplication[]>([ENDPOINT], {
-    staleTime: 0,
-  });
+  } = useQuery({...applicationsOptions, enabled: !isDemoModeActive()});
 
-  if (isPending) {
+  if (isLoading) {
     return <LoadingIndicator />;
   }
 
@@ -47,60 +55,153 @@ function ApiApplications({router}: Props) {
     return <LoadingError onRetry={refetch} />;
   }
 
-  const handleCreateApplication = async () => {
-    addLoadingMessage();
+  const createApplication = async (isPublic: boolean) => {
+    toast.loading(t('Saving changes...'));
 
     try {
-      const app = await api.requestPromise(ENDPOINT, {
-        method: 'POST',
-      });
+      const app = await api.requestPromise(ENDPOINT, {method: 'POST', data: {isPublic}});
 
-      addSuccessMessage(t('Created a new API Application'));
-      router.push(`${ROUTE_PREFIX}applications/${app.id}/`);
+      toast.success(t('Created a new API Application'));
+      navigate(`${ROUTE_PREFIX}applications/${app.id}/`);
     } catch {
-      addErrorMessage(t('Unable to remove application. Please try again.'));
+      toast.error(t('Unable to create application. Please try again.'));
     }
   };
 
+  const handleCreateApplication = () => {
+    openModal(({Body, Header, Footer, closeModal}) => (
+      <CreateApplicationModal
+        Body={Body}
+        Header={Header}
+        Footer={Footer}
+        closeModal={closeModal}
+        onSubmit={(isPublic: boolean) => {
+          closeModal();
+          createApplication(isPublic);
+        }}
+      />
+    ));
+  };
+
   const handleRemoveApplication = (app: ApiApplication) => {
-    setApiQueryData<any>(queryClient, [ENDPOINT], (oldAppList: any) =>
-      oldAppList.filter((a: any) => a.id !== app.id)
+    queryClient.setQueryData(applicationsOptions.queryKey, response =>
+      response
+        ? {...response, json: response.json.filter(a => a.id !== app.id)}
+        : response
     );
   };
 
   const isEmpty = appList.length === 0;
 
+  const action = (
+    <Button
+      variant="primary"
+      size="sm"
+      onClick={handleCreateApplication}
+      icon={<IconAdd />}
+      aria-label={t('Create New Application')}
+    >
+      {t('Create New Application')}
+    </Button>
+  );
+
   return (
     <SentryDocumentTitle title={t('API Applications')}>
-      <SettingsPageHeader
-        title="API Applications"
-        action={
-          <Button
-            priority="primary"
-            size="sm"
-            onClick={handleCreateApplication}
-            icon={<IconAdd isCircled />}
-          >
-            {t('Create New Application')}
-          </Button>
+      <SettingsPageHeader title="API Applications" action={action} />
+
+      <SimpleTable
+        columns={APPLICATION_COLUMNS}
+        header={
+          <SimpleTable.HeaderRow>
+            <SimpleTable.HeaderCell>{t('Application Name')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>{t('Age')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell />
+          </SimpleTable.HeaderRow>
         }
-      />
-
-      <Panel>
-        <PanelHeader>{t('Application Name')}</PanelHeader>
-
-        <PanelBody>
-          {!isEmpty ? (
-            appList.map(app => (
-              <Row key={app.id} app={app} onRemove={handleRemoveApplication} />
-            ))
-          ) : (
-            <EmptyMessage>{t("You haven't created any applications yet.")}</EmptyMessage>
-          )}
-        </PanelBody>
-      </Panel>
+      >
+        {isEmpty ? (
+          <SimpleTable.Empty data-test-id="empty-message">
+            {t("You haven't created any applications yet.")}
+          </SimpleTable.Empty>
+        ) : (
+          appList.map(app => (
+            <Row key={app.id} app={app} onRemove={handleRemoveApplication} />
+          ))
+        )}
+      </SimpleTable>
     </SentryDocumentTitle>
   );
 }
 
-export default ApiApplications;
+const APPLICATION_COLUMNS: TableColumnConfig[] = [
+  {key: 'name', width: {zero: 'minmax(0, 1fr)', xl: 'minmax(220px, 1fr)'}},
+  {key: 'age', visible: {xl: true}, width: 'minmax(100px, 160px)'},
+  {key: 'actions', width: 'max-content'},
+];
+
+interface CreateApplicationModalProps {
+  Body: ModalRenderProps['Body'];
+  Footer: ModalRenderProps['Footer'];
+  Header: ModalRenderProps['Header'];
+  closeModal: ModalRenderProps['closeModal'];
+  onSubmit: (isPublic: boolean) => void;
+}
+
+function CreateApplicationModal({
+  Header,
+  Body,
+  Footer,
+  closeModal,
+  onSubmit,
+}: CreateApplicationModalProps) {
+  const [clientType, setClientType] = useState<'confidential' | 'public'>('confidential');
+
+  return (
+    <form
+      onSubmit={e => {
+        e.preventDefault();
+        onSubmit(clientType === 'public');
+      }}
+    >
+      <Header closeButton>
+        <h4>{t('Create New Application')}</h4>
+      </Header>
+      <Body>
+        <p>
+          {t(
+            'Choose the type of OAuth application based on how it will authenticate with Sentry.'
+          )}
+        </p>
+        <RadioGroup
+          label={t('Client Type')}
+          value={clientType}
+          onChange={value => setClientType(value)}
+          choices={[
+            [
+              'confidential',
+              t('Confidential'),
+              t(
+                'For server-side applications that can securely store a client secret. Uses client credentials for authentication.'
+              ),
+            ],
+            [
+              'public',
+              t('Public'),
+              t(
+                'For CLIs, native apps, or SPAs that cannot securely store secrets. Uses PKCE, device authorization, and refresh token rotation for security.'
+              ),
+            ],
+          ]}
+        />
+      </Body>
+      <Footer>
+        <Grid flow="column" align="center" gap="sm">
+          <Button onClick={closeModal}>{t('Cancel')}</Button>
+          <Button variant="primary" type="submit">
+            {t('Create Application')}
+          </Button>
+        </Grid>
+      </Footer>
+    </form>
+  );
+}

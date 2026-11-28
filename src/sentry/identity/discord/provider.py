@@ -1,11 +1,16 @@
-from typing import Any
+from collections.abc import Callable, Sequence
 
-from sentry.auth.provider import Provider
+from sentry.identity.base import Provider
+from sentry.identity.pipeline import IdentityPipeline
+from sentry.integrations.types import IntegrationProviderSlug
+from sentry.pipeline.views.base import PipelineView
 
 
 class DiscordIdentityProvider(Provider):
-    key = "discord"
+    key = IntegrationProviderSlug.DISCORD.value
     name = "Discord"
 
-    def __init__(self, **config: Any) -> None:
-        super().__init__("discord", **config)
+    def get_pipeline_views(
+        self,
+    ) -> Sequence[PipelineView[IdentityPipeline] | Callable[[], PipelineView[IdentityPipeline]]]:
+        return []

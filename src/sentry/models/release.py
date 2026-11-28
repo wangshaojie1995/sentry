@@ -2,36 +2,40 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
-from typing import ClassVar, Literal, TypedDict
+from collections.abc import Mapping, MutableMapping, Sequence
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, cast, overload
 
 import orjson
-import sentry_sdk
+from django.contrib.postgres.fields.array import ArrayField
 from django.db import IntegrityError, models, router
-from django.db.models import Case, F, Func, Sum, When
+from django.db.models import Case, Exists, F, Func, OuterRef, Q, QuerySet, Sum, When
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _
 from sentry_relay.exceptions import RelayError
 from sentry_relay.processing import parse_release
+from sentry_sdk import traces
 
 from sentry.backup.scopes import RelocationScope
 from sentry.constants import BAD_RELEASE_CHARS, COMMIT_RANGE_DELIMITER
 from sentry.db.models import (
-    ArrayField,
     BoundedBigIntegerField,
     BoundedPositiveIntegerField,
     FlexibleForeignKey,
-    JSONField,
     Model,
-    region_silo_model,
+    cell_silo_model,
     sane_repr,
 )
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
+from sentry.db.models.fields.jsonfield import LegacyTextJSONField
 from sentry.db.models.indexes import IndexWithPostgresNameLimits
 from sentry.db.models.manager.base import BaseManager
 from sentry.models.artifactbundle import ArtifactBundle
+from sentry.models.commit import Commit
 from sentry.models.commitauthor import CommitAuthor
+from sentry.models.metric_tags import DATA_ACCESS_TAG, DataAccessTagValues
 from sentry.models.releases.constants import (
     DB_VERSION_LENGTH,
     ERR_RELEASE_HEALTH_DATA,
@@ -39,7 +43,12 @@ from sentry.models.releases.constants import (
 )
 from sentry.models.releases.exceptions import UnsafeReleaseDeletion
 from sentry.models.releases.release_project import ReleaseProject
-from sentry.models.releases.util import ReleaseQuerySet, SemverFilter, SemverVersion
+from sentry.models.releases.util import (
+    ReleaseQuerySet,
+    SemverFilter,
+    SemverVersion,
+    release_order_date,
+)
 from sentry.utils import metrics
 from sentry.utils.cache import cache
 from sentry.utils.db import atomic_transaction
@@ -48,6 +57,10 @@ from sentry.utils.numbers import validate_bigint
 
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from sentry.models.distribution import Distribution
+    from sentry.models.project import Project
+
 
 class _CommitDataKwargs(TypedDict, total=False):
     author: CommitAuthor
@@ -55,12 +68,15 @@ class _CommitDataKwargs(TypedDict, total=False):
     date_added: str
 
 
+ReleaseStatusName = Literal["open", "archived"]
+
+
 class ReleaseStatus:
     OPEN = 0
     ARCHIVED = 1
 
     @classmethod
-    def from_string(cls, value):
+    def from_string(cls, value: str) -> int:
         if value == "open":
             return cls.OPEN
         elif value == "archived":
@@ -69,7 +85,7 @@ class ReleaseStatus:
             raise ValueError(repr(value))
 
     @classmethod
-    def to_string(cls, value):
+    def to_string(cls, value: int | None) -> ReleaseStatusName:
         # XXX(markus): Since the column is nullable we need to handle `null` here.
         # However `null | undefined` in request payloads means "don't change
         # status of release". This is why `from_string` does not consider
@@ -92,11 +108,36 @@ def _get_cache_key(project_id: int, group_id: int, first: bool) -> str:
 
 
 class ReleaseModelManager(BaseManager["Release"]):
+    def get_next_release(
+        self, project: Project, current_release: Release, *, use_finalized_order: bool
+    ) -> Release:
+        """Find the first release after the resolution's existing date-based anchor."""
+        current_date = release_order_date(
+            current_release.date_added,
+            current_release.date_released,
+            use_finalized_order=use_finalized_order,
+        )
+        date_field = "release_order" if use_finalized_order else "date_added"
+        return (
+            self.filter(projects=project, organization_id=project.organization_id)
+            .filter(Q(status=ReleaseStatus.OPEN) | Q(status__isnull=True))
+            .alias(release_order=Coalesce("date_released", "date_added"))
+            .filter(
+                Q(**{f"{date_field}__gt": current_date})
+                | Q(**{date_field: current_date}, id__gt=current_release.id)
+            )
+            .order_by("release_order", "id")[:1]
+            .get()
+        )
+
     def get_queryset(self) -> ReleaseQuerySet:
         return ReleaseQuerySet(self.model, using=self._db)
 
-    def annotate_prerelease_column(self):
+    def annotate_prerelease_column(self) -> ReleaseQuerySet:
         return self.get_queryset().annotate_prerelease_column()
+
+    def annotate_build_code_column(self) -> ReleaseQuerySet:
+        return self.get_queryset().annotate_build_code_column()
 
     def filter_to_semver(self) -> ReleaseQuerySet:
         return self.get_queryset().filter_to_semver()
@@ -108,7 +149,7 @@ class ReleaseModelManager(BaseManager["Release"]):
         build: str,
         project_ids: Sequence[int] | None = None,
         negated: bool = False,
-    ) -> models.QuerySet:
+    ) -> ReleaseQuerySet:
         return self.get_queryset().filter_by_semver_build(
             organization_id,
             operator,
@@ -122,39 +163,60 @@ class ReleaseModelManager(BaseManager["Release"]):
         organization_id: int,
         semver_filter: SemverFilter,
         project_ids: Sequence[int] | None = None,
-    ) -> models.QuerySet:
+    ) -> ReleaseQuerySet:
         return self.get_queryset().filter_by_semver(organization_id, semver_filter, project_ids)
 
     def filter_by_stage(
         self,
         organization_id: int,
         operator: str,
-        value,
+        value: str | list[str],
         project_ids: Sequence[int] | None = None,
-        environments: list[str] | None = None,
-    ) -> models.QuerySet:
+        environments: Sequence[str | int] | None = None,
+    ) -> ReleaseQuerySet:
         return self.get_queryset().filter_by_stage(
             organization_id, operator, value, project_ids, environments
         )
 
-    def order_by_recent(self):
+    def filter_by_environment(
+        self,
+        value: str | Sequence[str],
+        project_ids: Sequence[int],
+        *,
+        lookup: str = "in",
+        negated: bool = False,
+    ) -> ReleaseQuerySet:
+        return self.get_queryset().filter_by_environment(
+            value, project_ids, lookup=lookup, negated=negated
+        )
+
+    def order_by_recent(self) -> ReleaseQuerySet:
         return self.get_queryset().order_by_recent()
 
-    def _get_group_release_version(self, group_id: int, orderby: str) -> str:
+    def _get_group_release_version(
+        self, group_id: int, environment_names: list[str] | None, orderby: str
+    ) -> str:
         from sentry.models.grouprelease import GroupRelease
 
+        group_releases = GroupRelease.objects.filter(group_id=group_id)
+
+        if environment_names:
+            group_releases = group_releases.filter(environment__in=environment_names)
+
         # Using `id__in()` because there is no foreign key relationship.
-        return self.get(
-            id__in=GroupRelease.objects.filter(group_id=group_id)
-            .order_by(orderby)
-            .values("release_id")[:1]
-        ).version
+        return self.get(id__in=group_releases.order_by(orderby).values("release_id")[:1]).version
 
     def get_group_release_version(
-        self, project_id: int, group_id: int, first: bool = True, use_cache: bool = True
+        self,
+        project_id: int,
+        group_id: int,
+        environment_names: list[str] | None,
+        first: bool = True,
+        use_cache: bool = True,
     ) -> str | None:
-        cache_key = _get_cache_key(project_id, group_id, first)
+        use_cache = use_cache and not environment_names
 
+        cache_key = _get_cache_key(project_id, group_id, first)
         release_version: Literal[False] | str | None = cache.get(cache_key) if use_cache else None
         if release_version is False:
             # We've cached the fact that no rows exist.
@@ -164,16 +226,20 @@ class ReleaseModelManager(BaseManager["Release"]):
             # Cache miss or not use_cache.
             orderby = "first_seen" if first else "-last_seen"
             try:
-                release_version = self._get_group_release_version(group_id, orderby)
+                release_version = self._get_group_release_version(
+                    group_id, environment_names, orderby
+                )
             except Release.DoesNotExist:
                 release_version = False
-            cache.set(cache_key, release_version, 3600)
+
+            if not environment_names:
+                cache.set(cache_key, release_version, 3600)
 
         # Convert the False back into a None.
         return release_version or None
 
 
-@region_silo_model
+@cell_silo_model
 class Release(Model):
     """
     A release is generally created when a new version is pushed into a
@@ -201,23 +267,21 @@ class Release(Model):
     # ref might be the branch name being released
     ref = models.CharField(max_length=DB_VERSION_LENGTH, null=True, blank=True)
     url = models.URLField(null=True, blank=True)
-    date_added = models.DateTimeField(default=timezone.now)
+    date_added = models.DateTimeField(default=timezone.now, db_index=True)
     # DEPRECATED - not available in UI or editable from API
     date_started = models.DateTimeField(null=True, blank=True)
     date_released = models.DateTimeField(null=True, blank=True)
     # arbitrary data recorded with the release
-    data = JSONField(default={})
-    # Deprecated, in favor of ReleaseProject new_groups field
-    new_groups = BoundedPositiveIntegerField(default=0)
+    data = LegacyTextJSONField(default=dict)
     # generally the release manager, or the person initiating the process
     owner_id = HybridCloudForeignKey("sentry.User", on_delete="SET_NULL", null=True, blank=True)
 
     # materialized stats
     commit_count = BoundedPositiveIntegerField(null=True, default=0)
     last_commit_id = BoundedBigIntegerField(null=True)
-    authors = ArrayField(null=True)
+    authors = ArrayField(models.TextField(), default=list, null=True)
     total_deploys = BoundedPositiveIntegerField(null=True, default=0)
-    last_deploy_id = BoundedPositiveIntegerField(null=True)
+    last_deploy_id = BoundedBigIntegerField(null=True)
 
     # Denormalized semver columns. These will be filled if `version` matches at least
     # part of our more permissive model of semver:
@@ -281,11 +345,27 @@ class Release(Model):
             models.Index(fields=("organization", "build_number")),
             models.Index(fields=("organization", "date_added")),
             models.Index(fields=("organization", "status")),
+            IndexWithPostgresNameLimits(
+                fields=["id", "organization"],
+                name="sentry_release_id_organization_id",
+            ),
         ]
 
     __repr__ = sane_repr("organization_id", "version")
 
     SEMVER_COLS = ["major", "minor", "patch", "revision", "prerelease_case", "prerelease"]
+
+    SEMVER_COLS_WITH_BUILD_CODE = [
+        "major",
+        "minor",
+        "patch",
+        "revision",
+        "prerelease_case",
+        "prerelease",
+        "build_code_case",
+        "build_number",
+        "build_code",
+    ]
 
     def __eq__(self, other: object) -> bool:
         """Make sure that specialized releases are only comparable to the same
@@ -299,12 +379,12 @@ class Release(Model):
             and self._for_project_id == other._for_project_id
         )
 
-    def __hash__(self):
+    def __hash__(self) -> int:
         # https://code.djangoproject.com/ticket/30333
         return super().__hash__()
 
     @staticmethod
-    def is_valid_version(value):
+    def is_valid_version(value: str | None) -> bool:
         if value is None:
             return False
 
@@ -319,10 +399,10 @@ class Release(Model):
         )
 
     @property
-    def is_semver_release(self):
-        return self.package is not None
+    def is_semver_release(self) -> bool:
+        return bool(self.package is not None)
 
-    def get_previous_release(self, project):
+    def get_previous_release(self, project: Project) -> ReleaseProject | None:
         """Get the release prior to this one. None if none exists"""
         return (
             ReleaseProject.objects.filter(project=project, release__date_added__lt=self.date_added)
@@ -331,7 +411,7 @@ class Release(Model):
         )
 
     @staticmethod
-    def is_semver_version(version):
+    def is_semver_version(version: str) -> bool:
         """
         Method that checks if a version follows semantic versioning
         """
@@ -351,7 +431,9 @@ class Release(Model):
             return False
 
     @staticmethod
-    def is_release_newer_or_equal(org_id, release, other_release):
+    def is_release_newer_or_equal(
+        org_id: int, release: str | None, other_release: str | None
+    ) -> bool:
         if release is None:
             return False
 
@@ -387,18 +469,18 @@ class Release(Model):
         )
 
     @classmethod
-    def get_cache_key(cls, organization_id, version):
+    def get_cache_key(cls, organization_id: int, version: str | None) -> str:
         return f"release:3:{organization_id}:{md5_text(version).hexdigest()}"
 
     @classmethod
-    def get_lock_key(cls, organization_id, release_id):
+    def get_lock_key(cls, organization_id: int, release_id: int) -> str:
         return f"releasecommits:{organization_id}:{release_id}"
 
     @classmethod
-    def get(cls, project, version):
+    def get(cls, project: Project, version: str | None) -> Release | None:
         cache_key = cls.get_cache_key(project.organization_id, version)
 
-        release = cache.get(cache_key)
+        release: Release | int | None = cache.get(cache_key)
         if release is None:
             try:
                 release = cls.objects.get(
@@ -409,17 +491,71 @@ class Release(Model):
             cache.set(cache_key, release, 300)
 
         if release == -1:
-            return
+            return None
 
-        return release
+        return cast("Release | None", release)
+
+    @overload
+    @classmethod
+    def get_or_create(
+        cls,
+        project: Project,
+        version: str,
+        date_added: datetime | None = None,
+        *,
+        create: Literal[True] = True,
+        metrics_tags: MutableMapping[str, str | int | float | None] | None = None,
+    ) -> Release: ...
+
+    @overload
+    @classmethod
+    def get_or_create(
+        cls,
+        project: Project,
+        version: str,
+        date_added: datetime | None = None,
+        *,
+        create: Literal[False],
+        metrics_tags: MutableMapping[str, str | int | float | None] | None = None,
+    ) -> Release | None: ...
+
+    @overload
+    @classmethod
+    def get_or_create(
+        cls,
+        project: Project,
+        version: str,
+        date_added: datetime | None = None,
+        *,
+        create: bool,
+        metrics_tags: MutableMapping[str, str | int | float | None] | None = None,
+    ) -> Release | None: ...
 
     @classmethod
-    def get_or_create(cls, project, version, date_added=None):
-        with metrics.timer("models.release.get_or_create") as metric_tags:
-            return cls._get_or_create_impl(project, version, date_added, metric_tags)
+    def get_or_create(
+        cls,
+        project: Project,
+        version: str,
+        date_added: datetime | None = None,
+        *,
+        create: bool = True,
+        metrics_tags: MutableMapping[str, str | int | float | None] | None = None,
+    ) -> Release | None:
+        with metrics.timer("models.release.get_or_create") as timer_tags:
+            release = cls._get_or_create_impl(project, version, date_added, timer_tags, create)
+            if metrics_tags is not None:
+                metrics_tags.update(timer_tags)
+            return release
 
     @classmethod
-    def _get_or_create_impl(cls, project, version, date_added, metric_tags):
+    def _get_or_create_impl(
+        cls,
+        project: Project,
+        version: str,
+        date_added: datetime | None,
+        metric_tags: MutableMapping[str, str | int | float | None],
+        create: bool = True,
+    ) -> Release | None:
         from sentry.models.project import Project
 
         if date_added is None:
@@ -432,6 +568,7 @@ class Release(Model):
         if release in (None, -1):
             # TODO(dcramer): if the cache result is -1 we could attempt a
             # default create here instead of default get
+            created = False
             project_version = (f"{project.slug}-{version}")[:DB_VERSION_LENGTH]
             releases = list(
                 cls.objects.filter(
@@ -447,6 +584,27 @@ class Release(Model):
                 except IndexError:
                     release = releases[0]
                 metric_tags["created"] = "false"
+            elif not create:
+                # Auto-creation is disabled. Associate with an existing org-wide
+                # release if one exists (e.g. created via the CLI or another project)
+                # by linking it to this project, but never create a new release from
+                # telemetry. Don't cache a miss so a release created later is found
+                # next time.
+                metric_tags["created"] = "false"
+                release = cls.objects.filter(
+                    organization_id=project.organization_id,
+                    version__in=[version, project_version],
+                ).first()  # noqa: S035
+                if release is None:
+                    metric_tags["cache_hit"] = "false"
+                    metric_tags[DATA_ACCESS_TAG] = DataAccessTagValues.DB_READ.value
+                    return None
+
+                # NOTE: `add_project` creates a ReleaseProject instance
+                release.add_project(project)
+                if not project.flags.has_releases:
+                    project.flags.has_releases = True
+                    project.update(flags=F("flags").bitor(Project.flags.has_releases))
             else:
                 try:
                     with atomic_transaction(using=router.db_for_write(cls)):
@@ -457,6 +615,7 @@ class Release(Model):
                             total_deploys=0,
                         )
 
+                    created = True
                     metric_tags["created"] = "true"
                 except IntegrityError:
                     metric_tags["created"] = "false"
@@ -474,13 +633,19 @@ class Release(Model):
             # the new "latest release" for this project
             cache.set(cache_key, release, 3600)
             metric_tags["cache_hit"] = "false"
+            metric_tags[DATA_ACCESS_TAG] = (
+                DataAccessTagValues.DB_CREATE.value
+                if created
+                else DataAccessTagValues.DB_READ.value
+            )
         else:
             metric_tags["cache_hit"] = "true"
+            metric_tags[DATA_ACCESS_TAG] = DataAccessTagValues.CACHE_HIT.value
 
         return release
 
     @cached_property
-    def version_info(self):
+    def version_info(self) -> dict[str, Any] | None:
         try:
             return parse_release(self.version, json_loads=orjson.loads)
         except RelayError:
@@ -488,7 +653,7 @@ class Release(Model):
             return None
 
     @classmethod
-    def merge(cls, to_release, from_releases):
+    def merge(cls, to_release: Release, from_releases: Sequence[Release]) -> None:
         # The following models reference release:
         # ReleaseCommit.release
         # ReleaseEnvironment.release_id
@@ -518,6 +683,7 @@ class Release(Model):
         )
         for release in from_releases:
             for model in model_list:
+                update_kwargs: dict[str, int | Release]
                 if hasattr(model, "release"):
                     update_kwargs = {"release": to_release}
                 else:
@@ -537,7 +703,7 @@ class Release(Model):
 
             release.delete()
 
-    def add_dist(self, name, date_added=None):
+    def add_dist(self, name: str, date_added: datetime | None = None) -> Distribution:
         from sentry.models.distribution import Distribution
 
         if date_added is None:
@@ -548,7 +714,7 @@ class Release(Model):
             defaults={"date_added": date_added, "organization_id": self.organization_id},
         )[0]
 
-    def add_project(self, project):
+    def add_project(self, project: Project) -> tuple[ReleaseProject | None, bool]:
         """
         Add a project to this release.
 
@@ -568,7 +734,7 @@ class Release(Model):
 
         return obj, created
 
-    def handle_commit_ranges(self, refs):
+    def handle_commit_ranges(self, refs: list[dict[str, Any]]) -> None:
         """
         Takes commit refs of the form:
         [
@@ -583,26 +749,17 @@ class Release(Model):
             if COMMIT_RANGE_DELIMITER in ref["commit"]:
                 ref["previousCommit"], ref["commit"] = ref["commit"].split(COMMIT_RANGE_DELIMITER)
 
-    def set_refs(self, refs, user_id, fetch=False):
-        with sentry_sdk.start_span(op="set_refs"):
+    def set_refs(
+        self,
+        refs: list[dict[str, Any]],
+        user_id: int | None,
+        fetch: bool = False,
+    ) -> None:
+        with traces.start_span(name="set_refs", attributes={"sentry.op": "set_refs"}):
             from sentry.api.exceptions import InvalidRepository
-            from sentry.models.commit import Commit
             from sentry.models.releaseheadcommit import ReleaseHeadCommit
             from sentry.models.repository import Repository
             from sentry.tasks.commits import fetch_commits
-
-            # TODO: this does the wrong thing unless you are on the most
-            # recent release.  Add a timestamp compare?
-            prev_release = (
-                type(self)
-                .objects.filter(
-                    organization_id=self.organization_id, projects__in=self.projects.all()
-                )
-                .extra(select={"sort": "COALESCE(date_released, date_added)"})
-                .exclude(version=self.version)
-                .order_by("-sort")
-                .first()
-            )
 
             names = {r["repository"] for r in refs}
             repos = list(
@@ -622,13 +779,14 @@ class Release(Model):
                     organization_id=self.organization_id, repository_id=repo.id, key=ref["commit"]
                 )[0]
                 # update head commit for repo/release if exists
-                ReleaseHeadCommit.objects.create_or_update(
+                ReleaseHeadCommit.objects.update_or_create(
                     organization_id=self.organization_id,
                     repository_id=repo.id,
                     release=self,
-                    values={"commit": commit},
+                    defaults={"commit": commit},
                 )
             if fetch:
+                prev_release = get_previous_release(self)
                 fetch_commits.apply_async(
                     kwargs={
                         "release_id": self.id,
@@ -638,20 +796,23 @@ class Release(Model):
                     }
                 )
 
-    @sentry_sdk.trace
-    def set_commits(self, commit_list):
+    @traces.trace
+    def set_commits(self, commit_list: list[Any]) -> None:
         """
         Bind a list of commits to this release.
 
         This will clear any existing commit log and replace it with the given
         commits.
         """
-        sentry_sdk.set_measurement("release.set_commits", len(commit_list))
+        span = traces.get_current_span()
+        if span:
+            span.set_attribute("release.set_commits", len(commit_list))
+
         from sentry.models.releases.set_commits import set_commits
 
         set_commits(self, commit_list)
 
-    def safe_delete(self):
+    def safe_delete(self) -> None:
         """Deletes a release if possible or raises a `UnsafeReleaseDeletion`
         exception.
         """
@@ -683,7 +844,7 @@ class Release(Model):
             releasefile.delete()
         self.delete()
 
-    def count_artifacts(self):
+    def count_artifacts(self) -> int:
         """Sum the artifact_counts of all release files.
 
         An artifact count of NULL is interpreted as 1.
@@ -691,14 +852,18 @@ class Release(Model):
         counts = get_artifact_counts([self.id])
         return counts.get(self.id, 0)
 
-    def count_artifacts_in_artifact_bundles(self, project_ids: Sequence[int]):
+    def count_artifacts_in_artifact_bundles(
+        self, project_ids: Sequence[int]
+    ) -> tuple[str, object] | None:
         """
         Counts the number of artifacts in the artifact bundles associated with this release and a set of projects.
         """
         qs = (
             ArtifactBundle.objects.filter(
-                organization_id=self.organization.id,
+                organization_id=self.organization_id,
+                releaseartifactbundle__organization_id=self.organization_id,
                 releaseartifactbundle__release_name=self.version,
+                projectartifactbundle__organization_id=self.organization_id,
                 projectartifactbundle__project_id__in=project_ids,
             )
             .annotate(count=Sum(Func(F("artifact_count"), 1, function="COALESCE")))
@@ -712,15 +877,15 @@ class Release(Model):
 
         return qs[0]
 
-    def clear_commits(self):
+    def clear_commits(self) -> None:
         """
         Delete all release-specific commit data associated to this release. We will not delete the Commit model values because other releases may use these commits.
         """
-        with sentry_sdk.start_span(op="clear_commits"):
+        with traces.start_span(name="clear_commits", attributes={"sentry.op": "clear_commits"}):
             from sentry.models.releasecommit import ReleaseCommit
             from sentry.models.releaseheadcommit import ReleaseHeadCommit
 
-            ReleaseHeadCommit.objects.get(
+            ReleaseHeadCommit.objects.filter(
                 organization_id=self.organization_id, release=self
             ).delete()
             ReleaseCommit.objects.filter(
@@ -731,6 +896,96 @@ class Release(Model):
             self.commit_count = 0
             self.last_commit_id = None
             self.save()
+
+    @classmethod
+    def get_unused_filter(cls, cutoff_date: datetime) -> Q:
+        """
+        Returns a Q object that filters for unused releases.
+        This is the inverse of what makes a release "in use".
+
+        Note: This filter does NOT check for health data since that requires
+        external API calls. Health data check should be done separately.
+        """
+        from django.db.models import Exists, OuterRef
+
+        from sentry.models.deploy import Deploy
+        from sentry.models.distribution import Distribution
+        from sentry.models.group import Group
+        from sentry.models.groupenvironment import GroupEnvironment
+        from sentry.models.grouphistory import GroupHistory
+        from sentry.models.grouprelease import GroupRelease
+        from sentry.models.groupresolution import GroupResolution
+        from sentry.models.latestreporeleaseenvironment import LatestRepoReleaseEnvironment
+        from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
+
+        # Subquery for checking if any Group has this release as first_release
+        group_first_release_exists = Exists(Group.objects.filter(first_release=OuterRef("id")))
+
+        # Subquery for checking if LatestRepoReleaseEnvironment exists
+        latest_repo_exists = Exists(
+            LatestRepoReleaseEnvironment.objects.filter(release_id=OuterRef("id"))
+        )
+
+        # Subquery for checking if ReleaseProjectEnvironment has recent activity
+        recent_activity_exists = Exists(
+            ReleaseProjectEnvironment.objects.filter(
+                release_id=OuterRef("id"), last_seen__gte=cutoff_date
+            )
+        )
+
+        # Subquery for checking if there are recent deploys (within 90 days)
+        recent_deploys_exist = Exists(
+            Deploy.objects.filter(release_id=OuterRef("id"), date_finished__gte=cutoff_date)
+        )
+
+        # Subquery for checking if there are recent distributions (within 90 days)
+        recent_distributions_exist = Exists(
+            Distribution.objects.filter(release_id=OuterRef("id"), date_added__gte=cutoff_date)
+        )
+
+        # Subquery for checking if there are recent group releases (within 90 days)
+        recent_group_releases_exist = Exists(
+            GroupRelease.objects.filter(release_id=OuterRef("id"), last_seen__gte=cutoff_date)
+        )
+
+        # Check ALL GroupResolutions (not just recent) - needed by GroupResolution.has_resolution()
+        # Deleting releases with GroupResolutions breaks regression detection for resolved issues.
+        group_resolutions_exist = Exists(GroupResolution.objects.filter(release_id=OuterRef("id")))
+
+        # Subquery for checking if GroupEnvironment has this release as first_release
+        group_environment_first_release_exists = Exists(
+            GroupEnvironment.objects.filter(first_release_id=OuterRef("id"))
+        )
+
+        # Subquery for checking if GroupHistory references this release
+        group_history_exists = Exists(GroupHistory.objects.filter(release_id=OuterRef("id")))
+
+        # Define what makes a release "in use" (should be kept)
+        keep_conditions = (
+            # Recently added releases
+            Q(date_added__gte=cutoff_date)
+            # Releases referenced as first_release by groups
+            | group_first_release_exists
+            # Releases referenced as first_release by group environments
+            | group_environment_first_release_exists
+            # Releases referenced by group history
+            | group_history_exists
+            # Releases with any group resolutions (keeps resolution tracking intact)
+            | group_resolutions_exist
+            # Releases with recent distributions (only recent ones, old ones can be cleaned up)
+            | recent_distributions_exist
+            # Releases with recent deploys (only recent ones, old ones can be cleaned up)
+            | recent_deploys_exist
+            # Releases with recent group releases (only recent ones, old ones can be cleaned up)
+            | recent_group_releases_exist
+            # Releases with LatestRepoReleaseEnvironment
+            | latest_repo_exists
+            # Releases with recent activity
+            | recent_activity_exists
+        )
+
+        # Return the inverse - we want releases that DON'T meet any keep conditions
+        return cast(Q, ~keep_conditions)
 
 
 def get_artifact_counts(release_ids: list[int]) -> Mapping[int, int]:
@@ -746,7 +1001,9 @@ def get_artifact_counts(release_ids: list[int]) -> Mapping[int, int]:
     return dict(qs)
 
 
-def follows_semver_versioning_scheme(org_id, project_id, release_version=None):
+def follows_semver_versioning_scheme(
+    org_id: int, project_id: int, release_version: str | None = None
+) -> bool:
     """
     Checks if we should follow semantic versioning scheme for ordering based on
     1. Latest ten releases of the project_id passed in all follow semver
@@ -805,4 +1062,67 @@ def follows_semver_versioning_scheme(org_id, project_id, release_version=None):
     # Check release_version that is passed is semver compliant
     if release_version:
         follows_semver = follows_semver and Release.is_semver_version(release_version)
-    return follows_semver
+    return bool(follows_semver)
+
+
+def get_previous_release(release: Release) -> Release | None:
+    # NOTE: Keeping the below todo. Just optimizing the query.
+    #
+    # TODO: this does the wrong thing unless you are on the most
+    # recent release.  Add a timestamp compare?
+    return (
+        Release.objects.filter(organization_id=release.organization_id)
+        .filter(
+            Exists(
+                ReleaseProject.objects.filter(
+                    release=OuterRef("pk"),
+                    project_id__in=ReleaseProject.objects.filter(release=release).values_list(
+                        "project_id", flat=True
+                    ),
+                )
+            )
+        )
+        .extra(select={"sort": "COALESCE(date_released, date_added)"})
+        .exclude(version=release.version)
+        .order_by("-sort")
+        .first()
+    )
+
+
+def filter_releases_by_projects(
+    queryset: QuerySet[Release], project_ids: Sequence[int]
+) -> QuerySet[Release]:
+    """Return releases belonging to a project."""
+    if not project_ids:
+        return queryset
+
+    return queryset.filter(
+        Exists(
+            ReleaseProject.objects.filter(
+                release=OuterRef("pk"),
+                project_id__in=project_ids,
+            )
+        )
+    )
+
+
+def filter_releases_by_environments(
+    queryset: QuerySet[Release],
+    project_ids: Sequence[int],
+    environment_ids: Sequence[int],
+) -> QuerySet[Release]:
+    """Return a release queryset filtered by environments."""
+    from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
+
+    if not environment_ids:
+        return queryset
+
+    return queryset.filter(
+        Exists(
+            ReleaseProjectEnvironment.objects.filter(
+                release=OuterRef("pk"),
+                environment_id__in=environment_ids,
+                project_id__in=project_ids,
+            )
+        )
+    )

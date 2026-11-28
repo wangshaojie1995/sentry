@@ -4,19 +4,18 @@ import {ReplayRecordFixture} from 'sentry-fixture/replayRecord';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import BreadcrumbItem from 'sentry/components/replays/breadcrumbs/breadcrumbItem';
-import hydrateBreadcrumbs from 'sentry/utils/replays/hydrateBreadcrumbs';
+import {hydrateBreadcrumbs} from 'sentry/utils/replays/hydrateBreadcrumbs';
+
+import {BreadcrumbItem} from './breadcrumbItem';
 
 const [MOCK_FRAME] = hydrateBreadcrumbs(ReplayRecordFixture(), [
-  ReplayClickFrameFixture({
-    timestamp: new Date('2024/06/21'),
-  }),
+  ReplayClickFrameFixture({timestamp: new Date('2024/06/21')}),
 ]);
 
-describe('BreadcrumbItem', function () {
+describe('BreadcrumbItem', () => {
   const organization = OrganizationFixture();
 
-  it('displays the breadcrumb item', async function () {
+  it('displays the breadcrumb item', async () => {
     const mockClick = jest.fn();
     const mockMouseEnter = jest.fn();
     const mockMouseLeave = jest.fn();
@@ -28,6 +27,9 @@ describe('BreadcrumbItem', function () {
         onClick={mockClick}
         onInspectorExpanded={() => {}}
         startTimestampMs={MOCK_FRAME!.timestampMs}
+        allowShowSnippet={false}
+        onShowSnippet={() => {}}
+        showSnippet={false}
       />,
       {organization}
     );

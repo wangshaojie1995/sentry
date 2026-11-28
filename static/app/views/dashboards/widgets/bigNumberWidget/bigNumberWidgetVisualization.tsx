@@ -1,57 +1,79 @@
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
+import {Container} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import type {Polarity} from 'sentry/components/percentChange';
-import {Tooltip} from 'sentry/components/tooltip';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
 import type {MetaType} from 'sentry/utils/discover/eventView';
 import {getFieldRenderer} from 'sentry/utils/discover/fieldRenderers';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {AutoSizedText} from 'sentry/views/dashboards/widgetCard/autoSizedText';
-import {DifferenceToPreviousPeriodValue} from 'sentry/views/dashboards/widgets/bigNumberWidget/differenceToPreviousPeriodValue';
+import {NON_FINITE_NUMBER_MESSAGE} from 'sentry/views/dashboards/widgets/common/settings';
 import type {
-  Meta,
-  TableData,
+  TabularRow,
+  TabularValueType,
+  TabularValueUnit,
   Thresholds,
 } from 'sentry/views/dashboards/widgets/common/types';
+import {useLLMContext} from 'sentry/views/seerExplorer/contexts/llmContext';
+import {registerLLMContext} from 'sentry/views/seerExplorer/contexts/registerLLMContext';
 
-import {X_GUTTER, Y_GUTTER} from '../common/settings';
-
+import {DifferenceToPreviousPeriodValue} from './differenceToPreviousPeriodValue';
+import {DEEMPHASIS_VARIANT, LOADING_PLACEHOLDER} from './settings';
 import {ThresholdsIndicator} from './thresholdsIndicator';
 
-export interface BigNumberWidgetVisualizationProps {
+type BigNumberWidgetVisualizationProps = {
   field: string;
   value: number | string;
   maximumValue?: number;
-  meta?: Meta;
   preferredPolarity?: Polarity;
   previousPeriodValue?: number | string;
   thresholds?: Thresholds;
-}
+  type?: TabularValueType;
+  unit?: TabularValueUnit;
+};
 
-export function BigNumberWidgetVisualization(props: BigNumberWidgetVisualizationProps) {
+function BigNumberWidgetVisualizationInner(props: BigNumberWidgetVisualizationProps) {
   const {
     field,
     value,
     previousPeriodValue,
     maximumValue = Number.MAX_VALUE,
     preferredPolarity,
-    meta,
+    type,
+    unit,
   } = props;
 
+  // Push parsed display values into the LLM context tree for Seer Explorer.
+  // These are already computed by the parent — no raw data involved.
+  useLLMContext({field, value, type, unit, thresholds: props.thresholds});
+
+  const theme = useTheme();
+
+  if ((typeof value === 'number' && !Number.isFinite(value)) || Number.isNaN(value)) {
+    throw new Error(NON_FINITE_NUMBER_MESSAGE);
+  }
+
   const location = useLocation();
+  const navigate = useNavigate();
   const organization = useOrganization();
 
-  // TODO: meta as MetaType is a white lie. `MetaType` doesn't know that types can be null, but they can!
-  const fieldRenderer = meta
-    ? getFieldRenderer(field, meta as MetaType, false)
-    : (renderableValue: any) => renderableValue.toString();
+  // Create old-school renderer meta, so we can pass it to field renderers
+  const rendererMeta: MetaType = {fields: {[field]: type ?? undefined}};
 
-  const unit = meta?.units?.[field];
-  const type = meta?.fields?.[field];
+  if (unit) {
+    rendererMeta.units = {[field]: unit};
+  }
+
+  const fieldRenderer = getFieldRenderer(field, rendererMeta, false);
 
   const baggage = {
     location,
+    navigate,
     organization,
     unit: unit ?? undefined, // TODO: Field formatters think units can't be null but they can
   };
@@ -61,12 +83,7 @@ export function BigNumberWidgetVisualization(props: BigNumberWidgetVisualization
     return (
       <Wrapper>
         <NumberAndDifferenceContainer>
-          {fieldRenderer(
-            {
-              [field]: value,
-            },
-            baggage
-          )}
+          {fieldRenderer({[field]: value}, {...baggage, theme})}
         </NumberAndDifferenceContainer>
       </Wrapper>
     );
@@ -78,14 +95,14 @@ export function BigNumberWidgetVisualization(props: BigNumberWidgetVisualization
   return (
     <Wrapper>
       <NumberAndDifferenceContainer>
-        {defined(props.thresholds?.max_values.max1) &&
+        {defined(props.thresholds?.max_values?.max1) &&
           defined(props.thresholds?.max_values.max2) && (
             <ThresholdsIndicator
               preferredPolarity={props.preferredPolarity}
               thresholds={{
                 unit: props.thresholds.unit ?? undefined,
                 max_values: {
-                  max1: props.thresholds.max_values.max1,
+                  max1: props.thresholds.max_values?.max1,
                   max2: props.thresholds.max_values.max2,
                 },
               }}
@@ -98,18 +115,12 @@ export function BigNumberWidgetVisualization(props: BigNumberWidgetVisualization
         <NumberContainerOverride>
           <Tooltip
             title={value}
-            isHoverable
             delay={0}
             disabled={doesValueHitMaximum}
             containerDisplayMode="inline-flex"
           >
             {doesValueHitMaximum ? '>' : ''}
-            {fieldRenderer(
-              {
-                [field]: clampedValue,
-              },
-              baggage
-            )}
+            {fieldRenderer({[field]: clampedValue}, {...baggage, theme})}
           </Tooltip>
         </NumberContainerOverride>
 
@@ -123,8 +134,8 @@ export function BigNumberWidgetVisualization(props: BigNumberWidgetVisualization
               previousPeriodValue={previousPeriodValue}
               field={field}
               preferredPolarity={preferredPolarity}
-              renderer={(previousDatum: TableData[number]) =>
-                fieldRenderer(previousDatum, baggage)
+              renderer={(previousDatum: TabularRow) =>
+                fieldRenderer(previousDatum, {...baggage, theme})
               }
             />
           )}
@@ -135,17 +146,22 @@ export function BigNumberWidgetVisualization(props: BigNumberWidgetVisualization
 
 function Wrapper({children}: any) {
   return (
-    <AutoResizeParent>
-      <AutoSizedText>{children}</AutoSizedText>
-    </AutoResizeParent>
+    <Container flexGrow={1} width="100%" height="100%" position="relative">
+      <AutoResizeParent>
+        <AutoSizedText>{children}</AutoSizedText>
+      </AutoResizeParent>
+    </Container>
   );
 }
 
+// Takes up 100% of the parent. If within flex context, grows to fill.
+// Otherwise, takes up 100% horizontally and vertically
+
 const AutoResizeParent = styled('div')`
   position: absolute;
-  inset: ${Y_GUTTER} ${X_GUTTER} ${Y_GUTTER} ${X_GUTTER};
+  inset: 0;
 
-  color: ${p => p.theme.headingColor};
+  color: ${p => p.theme.tokens.content.primary};
 
   container-type: size;
   container-name: auto-resize-parent;
@@ -171,3 +187,17 @@ const NumberContainerOverride = styled('div')`
     white-space: nowrap;
   }
 `;
+
+const LoadingPlaceholder = styled('span')`
+  color: ${p => p.theme.tokens.content[DEEMPHASIS_VARIANT]};
+  font-size: ${p => p.theme.font.size.lg};
+`;
+
+export const BigNumberWidgetVisualization = Object.assign(
+  registerLLMContext('chart', BigNumberWidgetVisualizationInner),
+  {
+    LoadingPlaceholder() {
+      return <LoadingPlaceholder>{LOADING_PLACEHOLDER}</LoadingPlaceholder>;
+    },
+  }
+);

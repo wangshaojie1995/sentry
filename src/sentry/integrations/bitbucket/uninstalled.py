@@ -1,5 +1,5 @@
 from django.http.request import HttpRequest
-from django.http.response import HttpResponseBase
+from django.http.response import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -11,6 +11,7 @@ from sentry.constants import ObjectStatus
 from sentry.integrations.models.integration import Integration
 from sentry.integrations.services.integration import integration_service
 from sentry.integrations.services.repository import repository_service
+from sentry.integrations.types import IntegrationProviderSlug
 from sentry.integrations.utils.atlassian_connect import (
     AtlassianConnectValidationError,
     get_integration_from_jwt,
@@ -19,7 +20,7 @@ from sentry.integrations.utils.atlassian_connect import (
 
 @control_silo_endpoint
 class BitbucketUninstalledEndpoint(Endpoint):
-    owner = ApiOwner.INTEGRATIONS
+    owner = ApiOwner.CODING_WORKFLOWS
     publish_status = {
         "POST": ApiPublishStatus.PRIVATE,
     }
@@ -27,10 +28,10 @@ class BitbucketUninstalledEndpoint(Endpoint):
     permission_classes = ()
 
     @csrf_exempt
-    def dispatch(self, request: HttpRequest, *args, **kwargs) -> HttpResponseBase:
+    def dispatch(self, request: HttpRequest, *args: object, **kwargs: object) -> HttpResponse:
         return super().dispatch(request, *args, **kwargs)
 
-    def post(self, request: Request, *args, **kwargs) -> Response:
+    def post(self, request: Request, *args: object, **kwargs: object) -> Response:
         try:
             token = request.META["HTTP_AUTHORIZATION"].split(" ", 1)[1]
         except (KeyError, IndexError):
@@ -38,7 +39,11 @@ class BitbucketUninstalledEndpoint(Endpoint):
 
         try:
             rpc_integration = get_integration_from_jwt(
-                token, request.path, "bitbucket", request.GET, method="POST"
+                token,
+                request.path,
+                IntegrationProviderSlug.BITBUCKET.value,
+                request.GET,
+                method="POST",
             )
         except AtlassianConnectValidationError:
             return self.respond(status=400)

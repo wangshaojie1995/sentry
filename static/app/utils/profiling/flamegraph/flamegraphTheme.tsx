@@ -1,4 +1,5 @@
-import {CHART_PALETTE} from 'sentry/constants/chartPalette';
+import type {Theme} from '@emotion/react';
+
 import {
   makeColorMapByApplicationFrame,
   makeColorMapByFrequency,
@@ -9,21 +10,18 @@ import {
   makeColorMapBySystemVsApplicationFrame,
   makeStackToColor,
 } from 'sentry/utils/profiling/colors/utils';
-import type {FlamegraphColorCodings} from 'sentry/utils/profiling/flamegraph/flamegraphStateProvider/reducers/flamegraphPreferences';
 import type {FlamegraphFrame} from 'sentry/utils/profiling/flamegraphFrame';
 import type {Frame} from 'sentry/utils/profiling/frame';
 import {hexToColorChannels} from 'sentry/utils/profiling/gl/utils';
-import {darkTheme, lightTheme} from 'sentry/utils/theme';
+import {makeColorBucketTheme} from 'sentry/utils/profiling/speedscope';
 
-import {makeColorBucketTheme} from '../speedscope';
+import type {FlamegraphColorCodings} from './flamegraphStateProvider/reducers/flamegraphPreferences';
 
 const MONOSPACE_FONT = `ui-monospace, Menlo, Monaco, 'Cascadia Mono', 'Segoe UI Mono', 'Roboto Mono',
 'Oxygen Mono', 'Ubuntu Monospace', 'Source Code Pro', 'Fira Mono', 'Droid Sans Mono',
 'Courier New', monospace`;
 
-const FRAME_FONT = lightTheme.text.familyMono;
-
-// Luma chroma hue settings
+// Luma chroma settings
 export interface LCH {
   C_0: number;
   C_d: number;
@@ -61,7 +59,7 @@ export interface FlamegraphTheme {
     FRAME_SYSTEM_COLOR: ColorChannels;
     GRID_FRAME_BACKGROUND_COLOR: string;
     GRID_LINE_COLOR: string;
-    HIGHLIGHTED_LABEL_COLOR: ColorChannels;
+    HIGHLIGHTED_LABEL_COLOR: string;
     HOVERED_FRAME_BORDER_COLOR: string;
     LABEL_FONT_COLOR: string;
     MEMORY_CHART_COLORS: ColorChannels[];
@@ -77,22 +75,17 @@ export interface FlamegraphTheme {
     SPAN_FRAME_BORDER: string;
     SPAN_FRAME_LINE_PATTERN: string;
     SPAN_FRAME_LINE_PATTERN_BACKGROUND: string;
-    STACK_TO_COLOR: (
+    UI_FRAME_COLOR_FROZEN: ColorChannels;
+    UI_FRAME_COLOR_SLOW: ColorChannels;
+    stackToColor: (
       frames: readonly FlamegraphFrame[],
       colorMapFn: ColorMapFn,
       colorBucketFn: FlamegraphTheme['COLORS']['COLOR_BUCKET'],
       theme: FlamegraphTheme
-    ) => {
-      colorBuffer: number[];
-      colorMap: Map<Frame['key'], ColorChannels>;
-    };
-    UI_FRAME_COLOR_FROZEN: [number, number, number, number];
-    UI_FRAME_COLOR_SLOW: [number, number, number, number];
+    ) => {colorBuffer: number[]; colorMap: Map<Frame['key'], ColorChannels>};
   };
-  FONTS: {
-    FONT: string;
-    FRAME_FONT: string;
-  };
+  FONTS: {FONT: string; FRAME_FONT: string};
+  LCH: LCH;
   SIZES: {
     AGGREGATE_FLAMEGRAPH_DEPTH_OFFSET: number;
     BAR_FONT_SIZE: number;
@@ -123,36 +116,6 @@ export interface FlamegraphTheme {
   };
 }
 
-// Luma chroma hue settings for light theme
-export const LCH_LIGHT = {
-  C_0: 0.25,
-  C_d: 0.2,
-  L_0: 0.8,
-  L_d: 0.15,
-};
-
-// Luma chroma hue settings for dark theme
-export const LCH_DARK = {
-  C_0: 0.2,
-  C_d: 0.1,
-  L_0: 0.2,
-  L_d: 0.1,
-};
-
-const SPAN_LCH_LIGHT = {
-  C_0: 0.3,
-  C_d: 0.25,
-  L_0: 0.8,
-  L_d: 0.15,
-};
-
-const SPANS_LCH_DARK = {
-  C_0: 0.3,
-  C_d: 0.15,
-  L_0: 0.2,
-  L_d: 0.1,
-};
-
 const SIZES: FlamegraphTheme['SIZES'] = {
   AGGREGATE_FLAMEGRAPH_DEPTH_OFFSET: 4,
   BAR_FONT_SIZE: 11,
@@ -182,115 +145,192 @@ const SIZES: FlamegraphTheme['SIZES'] = {
   CHART_PX_PADDING: 30,
 };
 
-const FONTS: FlamegraphTheme['FONTS'] = {
-  FONT: MONOSPACE_FONT,
-  FRAME_FONT,
+function makeFlamegraphFonts(theme: Theme): FlamegraphTheme['FONTS'] {
+  return {FONT: MONOSPACE_FONT, FRAME_FONT: theme.font.family.mono};
+}
+
+const LCH_LIGHT = {C_0: 0.35, C_d: 0.3, L_0: 0.8, L_d: 0.15};
+
+const SPAN_LCH_LIGHT = {C_0: 0.3, C_d: 0.25, L_0: 0.8, L_d: 0.15};
+
+export const makeLightFlamegraphTheme = (theme: Theme): FlamegraphTheme => {
+  const chartColors = theme.chart.getColorPalette(12);
+
+  return {
+    LCH: LCH_LIGHT,
+    SIZES: {...SIZES, TIMELINE_LABEL_HEIGHT: 26},
+    FONTS: makeFlamegraphFonts(theme),
+    COLORS: {
+      COLOR_BUCKET: makeColorBucketTheme(LCH_LIGHT),
+      SPAN_COLOR_BUCKET: makeColorBucketTheme(SPAN_LCH_LIGHT, 140, 220),
+      COLOR_MAPS: {
+        'by symbol name': makeColorMapBySymbolName,
+        'by system frame': makeColorMapBySystemFrame,
+        'by application frame': makeColorMapByApplicationFrame,
+        'by library': makeColorMapByLibrary,
+        'by recursion': makeColorMapByRecursion,
+        'by frequency': makeColorMapByFrequency,
+        'by system vs application frame': makeColorMapBySystemVsApplicationFrame,
+      },
+
+      // Charts
+      CPU_CHART_COLORS: chartColors.map(c => hexToColorChannels(c, 0.8)),
+      MEMORY_CHART_COLORS: [
+        hexToColorChannels(theme.tokens.background.warning.vibrant, 1),
+        hexToColorChannels(theme.tokens.background.danger.vibrant, 1),
+      ],
+      UI_FRAME_COLOR_SLOW: hexToColorChannels(theme.colors.yellow300, 1),
+      UI_FRAME_COLOR_FROZEN: hexToColorChannels(
+        theme.tokens.background.danger.vibrant,
+        1
+      ),
+      BATTERY_CHART_COLORS: [
+        hexToColorChannels(theme.tokens.background.accent.vibrant, 1),
+      ],
+
+      // Preset colors
+      FRAME_APPLICATION_COLOR: hexToColorChannels(
+        theme.tokens.background.accent.vibrant,
+        0.4
+      ),
+      FRAME_SYSTEM_COLOR: hexToColorChannels(theme.tokens.background.danger.vibrant, 0.3),
+      DIFFERENTIAL_DECREASE: hexToColorChannels(
+        theme.tokens.background.accent.vibrant,
+        0.6
+      ),
+      DIFFERENTIAL_INCREASE: hexToColorChannels(
+        theme.tokens.background.danger.vibrant,
+        0.4
+      ),
+      SAMPLE_TICK_COLOR: hexToColorChannels(theme.tokens.background.danger.vibrant, 0.5),
+
+      // Cursors and labels
+      LABEL_FONT_COLOR: theme.tokens.content.primary,
+      BAR_LABEL_FONT_COLOR: theme.tokens.content.primary,
+      CHART_CURSOR_INDICATOR: theme.tokens.content.secondary,
+      CHART_LABEL_COLOR: theme.tokens.content.secondary,
+      CURSOR_CROSSHAIR: theme.tokens.border.primary,
+
+      // Special states
+      FOCUSED_FRAME_BORDER_COLOR: theme.tokens.focus.default,
+      HIGHLIGHTED_LABEL_COLOR: 'rgba(240, 240, 0, 1)',
+      HOVERED_FRAME_BORDER_COLOR: theme.tokens.border.transparent.neutral.vibrant,
+      SELECTED_FRAME_BORDER_COLOR: theme.tokens.graphics.accent.vibrant,
+
+      // Search results
+      SEARCH_RESULT_FRAME_COLOR: 'vec4(0.99, 0.70, 0.35, 1.0)',
+      SEARCH_RESULT_SPAN_COLOR: '#fdb359',
+
+      // Patterns
+      SPAN_FRAME_LINE_PATTERN_BACKGROUND:
+        theme.tokens.background.transparent.neutral.muted,
+      SPAN_FRAME_LINE_PATTERN: theme.tokens.border.transparent.neutral.moderate,
+
+      // Fallbacks
+      SPAN_FALLBACK_COLOR: [0, 0, 0, 0.1],
+      FRAME_FALLBACK_COLOR: [0.5, 0.5, 0.6, 0.1],
+
+      // Layout colors
+      GRID_LINE_COLOR: theme.tokens.border.transparent.neutral.muted,
+      GRID_FRAME_BACKGROUND_COLOR: theme.tokens.background.secondary,
+
+      MINIMAP_POSITION_OVERLAY_BORDER_COLOR:
+        theme.tokens.border.transparent.neutral.moderate,
+      MINIMAP_POSITION_OVERLAY_COLOR: theme.tokens.background.transparent.neutral.muted,
+
+      SPAN_FRAME_BORDER: theme.tokens.background.transparent.neutral.muted,
+      stackToColor: makeStackToColor([0, 0, 0, 0.035]),
+    },
+  };
 };
 
-export const LightFlamegraphTheme: FlamegraphTheme = {
-  SIZES,
-  COLORS: {
-    BAR_LABEL_FONT_COLOR: '#000',
-    BATTERY_CHART_COLORS: [[0.4, 0.56, 0.9, 0.65]],
-    COLOR_BUCKET: makeColorBucketTheme(LCH_LIGHT),
-    SPAN_COLOR_BUCKET: makeColorBucketTheme(SPAN_LCH_LIGHT, 140, 220),
-    COLOR_MAPS: {
-      'by symbol name': makeColorMapBySymbolName,
-      'by system frame': makeColorMapBySystemFrame,
-      'by application frame': makeColorMapByApplicationFrame,
-      'by library': makeColorMapByLibrary,
-      'by recursion': makeColorMapByRecursion,
-      'by frequency': makeColorMapByFrequency,
-      'by system vs application frame': makeColorMapBySystemVsApplicationFrame,
-    },
-    CPU_CHART_COLORS: CHART_PALETTE[12].map(c => hexToColorChannels(c, 0.8)),
-    MEMORY_CHART_COLORS: [
-      hexToColorChannels(CHART_PALETTE[4][2], 0.8),
-      hexToColorChannels(CHART_PALETTE[4][3], 0.8),
-    ],
-    CHART_CURSOR_INDICATOR: 'rgba(31,35,58,.75)',
-    CHART_LABEL_COLOR: 'rgba(31,35,58,.75)',
-    CURSOR_CROSSHAIR: '#bbbbbb',
-    DIFFERENTIAL_DECREASE: [0.309, 0.2558, 0.78],
-    DIFFERENTIAL_INCREASE: [0.84, 0.3, 0.33],
-    FOCUSED_FRAME_BORDER_COLOR: lightTheme.focus,
-    FRAME_FALLBACK_COLOR: [0.5, 0.5, 0.6, 0.1],
-    FRAME_APPLICATION_COLOR: [0.1, 0.1, 0.8, 0.2],
-    FRAME_SYSTEM_COLOR: [0.7, 0.1, 0.1, 0.2],
-    SPAN_FALLBACK_COLOR: [0, 0, 0, 0.1],
-    GRID_FRAME_BACKGROUND_COLOR: 'rgb(250, 249, 251, 1)', // theme.backgroundSecondary
-    GRID_LINE_COLOR: '#e5e7eb',
-    HIGHLIGHTED_LABEL_COLOR: [240, 240, 0, 1],
-    HOVERED_FRAME_BORDER_COLOR: 'rgba(0, 0, 0, 0.8)',
-    LABEL_FONT_COLOR: '#1f233a',
-    MINIMAP_POSITION_OVERLAY_BORDER_COLOR: 'rgba(0,0,0, 0.2)',
-    MINIMAP_POSITION_OVERLAY_COLOR: 'rgba(0,0,0,0.1)',
-    SAMPLE_TICK_COLOR: [255, 0, 0, 0.5],
-    // Yellow 200
-    UI_FRAME_COLOR_SLOW: [0.96, 0.69, 0.0, 0.55],
-    // Red 200 but stronger opacity
-    UI_FRAME_COLOR_FROZEN: [0.96, 0.329, 0.349, 0.8],
-    SEARCH_RESULT_FRAME_COLOR: 'vec4(0.99, 0.70, 0.35, 1.0)',
-    SEARCH_RESULT_SPAN_COLOR: '#fdb359',
-    SELECTED_FRAME_BORDER_COLOR: lightTheme.blue400,
-    SPAN_FRAME_LINE_PATTERN: '#dedae3',
-    SPAN_FRAME_LINE_PATTERN_BACKGROUND: '#f4f2f7',
-    SPAN_FRAME_BORDER: 'rgba(200, 200, 200, 1)',
-    STACK_TO_COLOR: makeStackToColor([0, 0, 0, 0.035]),
-  },
-  FONTS,
-};
+const LCH_DARK = {C_0: 0.35, C_d: 0.25, L_0: 0.25, L_d: 0.15};
 
-export const DarkFlamegraphTheme: FlamegraphTheme = {
-  SIZES,
-  COLORS: {
-    BAR_LABEL_FONT_COLOR: 'rgb(255 255 255 / 80%)',
-    BATTERY_CHART_COLORS: [[0.4, 0.56, 0.9, 0.5]],
-    COLOR_BUCKET: makeColorBucketTheme(LCH_DARK),
-    SPAN_COLOR_BUCKET: makeColorBucketTheme(SPANS_LCH_DARK, 140, 220),
-    COLOR_MAPS: {
-      'by symbol name': makeColorMapBySymbolName,
-      'by system frame': makeColorMapBySystemFrame,
-      'by application frame': makeColorMapByApplicationFrame,
-      'by library': makeColorMapByLibrary,
-      'by recursion': makeColorMapByRecursion,
-      'by frequency': makeColorMapByFrequency,
-      'by system vs application frame': makeColorMapBySystemVsApplicationFrame,
+const SPANS_LCH_DARK = {C_0: 0.4, C_d: 0.25, L_0: 0.3, L_d: 0.2};
+
+export const makeDarkFlamegraphTheme = (theme: Theme): FlamegraphTheme => {
+  const chartColors = theme.chart.getColorPalette(12);
+  return {
+    LCH: LCH_DARK,
+    SIZES: {...SIZES, TIMELINE_LABEL_HEIGHT: 26},
+    FONTS: makeFlamegraphFonts(theme),
+    COLORS: {
+      COLOR_BUCKET: makeColorBucketTheme(LCH_DARK),
+      SPAN_COLOR_BUCKET: makeColorBucketTheme(SPANS_LCH_DARK, 140, 220),
+      COLOR_MAPS: {
+        'by symbol name': makeColorMapBySymbolName,
+        'by system frame': makeColorMapBySystemFrame,
+        'by application frame': makeColorMapByApplicationFrame,
+        'by library': makeColorMapByLibrary,
+        'by recursion': makeColorMapByRecursion,
+        'by frequency': makeColorMapByFrequency,
+        'by system vs application frame': makeColorMapBySystemVsApplicationFrame,
+      },
+
+      // Charts
+      CPU_CHART_COLORS: chartColors.map(c => hexToColorChannels(c, 0.8)),
+      MEMORY_CHART_COLORS: [
+        hexToColorChannels(theme.tokens.background.warning.vibrant, 1),
+        hexToColorChannels(theme.tokens.background.danger.vibrant, 1),
+      ],
+      UI_FRAME_COLOR_SLOW: hexToColorChannels(theme.colors.yellow300, 1),
+      UI_FRAME_COLOR_FROZEN: hexToColorChannels(
+        theme.tokens.background.danger.vibrant,
+        1
+      ),
+      BATTERY_CHART_COLORS: [
+        hexToColorChannels(theme.tokens.background.accent.vibrant, 1),
+      ],
+
+      // Preset colors
+      FRAME_APPLICATION_COLOR: hexToColorChannels(
+        theme.tokens.background.accent.vibrant,
+        0.6
+      ),
+      FRAME_SYSTEM_COLOR: hexToColorChannels(theme.tokens.background.danger.vibrant, 0.5),
+      DIFFERENTIAL_DECREASE: hexToColorChannels(
+        theme.tokens.background.accent.vibrant,
+        0.6
+      ),
+      DIFFERENTIAL_INCREASE: hexToColorChannels(
+        theme.tokens.background.danger.vibrant,
+        0.4
+      ),
+      SAMPLE_TICK_COLOR: hexToColorChannels(theme.tokens.background.danger.vibrant, 0.5),
+
+      // Cursors and labels
+      LABEL_FONT_COLOR: theme.tokens.content.primary,
+      BAR_LABEL_FONT_COLOR: theme.tokens.content.primary,
+      CHART_CURSOR_INDICATOR: theme.tokens.content.secondary,
+      CHART_LABEL_COLOR: theme.tokens.content.secondary,
+      CURSOR_CROSSHAIR: theme.tokens.border.primary,
+
+      // Special states
+      FOCUSED_FRAME_BORDER_COLOR: theme.tokens.focus.default,
+      HIGHLIGHTED_LABEL_COLOR: theme.tokens.background.warning.vibrant,
+      HOVERED_FRAME_BORDER_COLOR: theme.colors.gray400,
+      SELECTED_FRAME_BORDER_COLOR: theme.tokens.graphics.accent.vibrant,
+
+      // Search results
+      SEARCH_RESULT_FRAME_COLOR: 'vec4(0.99, 0.70, 0.35, 1.0)',
+      SEARCH_RESULT_SPAN_COLOR: '#fdb359',
+
+      // Patterns
+      SPAN_FRAME_LINE_PATTERN: theme.colors.gray200,
+      SPAN_FRAME_LINE_PATTERN_BACKGROUND: theme.colors.gray100,
+
+      // Fallbacks
+      FRAME_FALLBACK_COLOR: [0.5, 0.5, 0.5, 0.4],
+      SPAN_FALLBACK_COLOR: [1, 1, 1, 0.3],
+
+      // Layout colors
+      GRID_LINE_COLOR: theme.colors.surface200,
+      GRID_FRAME_BACKGROUND_COLOR: theme.tokens.background.secondary,
+      MINIMAP_POSITION_OVERLAY_BORDER_COLOR: theme.colors.gray300,
+      MINIMAP_POSITION_OVERLAY_COLOR: theme.colors.gray200,
+
+      SPAN_FRAME_BORDER: theme.colors.gray300,
+      stackToColor: makeStackToColor([1, 1, 1, 0.18]),
     },
-    CPU_CHART_COLORS: CHART_PALETTE[12].map(c => hexToColorChannels(c, 0.8)),
-    MEMORY_CHART_COLORS: [
-      hexToColorChannels(CHART_PALETTE[4][2], 0.5),
-      hexToColorChannels(CHART_PALETTE[4][3], 0.5),
-    ],
-    CHART_CURSOR_INDICATOR: 'rgba(255, 255, 255, 0.5)',
-    CHART_LABEL_COLOR: 'rgba(255, 255, 255, 0.5)',
-    CURSOR_CROSSHAIR: '#828285',
-    DIFFERENTIAL_DECREASE: [0.309, 0.2058, 0.98],
-    DIFFERENTIAL_INCREASE: [0.98, 0.2058, 0.4381],
-    FOCUSED_FRAME_BORDER_COLOR: darkTheme.focus,
-    FRAME_FALLBACK_COLOR: [0.5, 0.5, 0.5, 0.4],
-    FRAME_APPLICATION_COLOR: [0.1, 0.1, 0.5, 0.4],
-    FRAME_SYSTEM_COLOR: [0.6, 0.15, 0.25, 0.3],
-    SPAN_FALLBACK_COLOR: [1, 1, 1, 0.3],
-    GRID_FRAME_BACKGROUND_COLOR: 'rgb(26, 20, 31,1)',
-    GRID_LINE_COLOR: '#222227',
-    HIGHLIGHTED_LABEL_COLOR: [136, 50, 0, 1],
-    HOVERED_FRAME_BORDER_COLOR: 'rgba(255, 255, 255, 0.8)',
-    LABEL_FONT_COLOR: 'rgba(255, 255, 255, 0.8)',
-    MINIMAP_POSITION_OVERLAY_BORDER_COLOR: 'rgba(255,255,255, 0.35)',
-    MINIMAP_POSITION_OVERLAY_COLOR: 'rgba(255,255,255,0.1)',
-    SAMPLE_TICK_COLOR: [255, 0, 0, 0.5],
-    // Yellow 200
-    UI_FRAME_COLOR_SLOW: [0.96, 0.69, 0.0, 0.6],
-    // Red 200 but stronger opacity
-    UI_FRAME_COLOR_FROZEN: [0.96, 0.329, 0.349, 0.5],
-    SEARCH_RESULT_FRAME_COLOR: 'vec4(0.99, 0.70, 0.35, 0.7)',
-    SPAN_FRAME_LINE_PATTERN: '#594b66',
-    SPAN_FRAME_LINE_PATTERN_BACKGROUND: '#1a1724',
-    SELECTED_FRAME_BORDER_COLOR: lightTheme.blue400,
-    SEARCH_RESULT_SPAN_COLOR: '#b9834a',
-    SPAN_FRAME_BORDER: '#57575b',
-    STACK_TO_COLOR: makeStackToColor([1, 1, 1, 0.1]),
-  },
-  FONTS,
+  };
 };

@@ -1,48 +1,76 @@
-import {useState} from 'react';
-import {createBrowserRouter, RouterProvider} from 'react-router-dom';
-import {wrapCreateBrowserRouterV6} from '@sentry/react';
-import {ReactQueryDevtools} from '@tanstack/react-query-devtools';
+import {lazy, Suspense, useEffect, useState} from 'react';
+import {createBrowserRouter} from 'react-router';
+import {RouterProvider} from 'react-router/dom';
+import {wrapCreateBrowserRouter} from '@sentry/react';
+import {MotionConfig} from 'framer-motion';
 
-import DemoHeader from 'sentry/components/demo/demoHeader';
-import {OnboardingContextProvider} from 'sentry/components/onboarding/onboardingContext';
-import {ThemeAndStyleProvider} from 'sentry/components/themeAndStyleProvider';
-import {USE_REACT_QUERY_DEVTOOL} from 'sentry/constants';
-import {routes} from 'sentry/routes';
-import {DANGEROUS_SET_REACT_ROUTER_6_HISTORY} from 'sentry/utils/browserHistory';
-import {
-  DEFAULT_QUERY_CLIENT_CONFIG,
-  QueryClient,
-  QueryClientProvider,
-} from 'sentry/utils/queryClient';
+import {CommandPaletteProvider} from './components/commandPalette/ui/cmdk';
+import {FrontendVersionProvider} from './components/frontendVersionContext';
+import {DocumentTitleManager} from './components/sentryDocumentTitle/documentTitleManager';
+import {ThemeAndStyleProvider} from './components/themeAndStyleProvider';
+import {SENTRY_RELEASE_VERSION} from './constants/sdk';
+import {NuqsAdapter} from './router/nuqsAdapter';
+import {preload} from './router/preload';
+import {RouteConfigProvider} from './router/routeConfigContext';
+import {routes} from './router/routes';
+import {ServiceWorkerProvider} from './serviceWorker/client/serviceWorkerContext';
+import {useColorscheme} from './utils/useColorscheme';
+import {createReactRouter3Navigate} from './utils/useNavigate';
+import {setApiNavigate} from './api';
+import {AppQueryClientProvider} from './appQueryClient';
+import {USE_TANSTACK_DEVTOOL} from './constants';
 
-import {buildReactRouter6Routes} from './utils/reactRouter6Compat/router';
-
-const queryClient = new QueryClient(DEFAULT_QUERY_CLIENT_CONFIG);
+// Keep the production check at the import site so DefinePlugin can remove the
+// dynamic import from Rspack's production module graph.
+const SentryTanStackDevtools =
+  process.env.NODE_ENV !== 'production' && USE_TANSTACK_DEVTOOL
+    ? lazy(() =>
+        import('sentry/components/tanstackDevtools').then(module => ({
+          default: module.SentryTanStackDevtools,
+        }))
+      )
+    : null;
 
 function buildRouter() {
-  const sentryCreateBrowserRouter = wrapCreateBrowserRouterV6(createBrowserRouter);
-  const router = sentryCreateBrowserRouter(buildReactRouter6Routes(routes()));
-  DANGEROUS_SET_REACT_ROUTER_6_HISTORY(router);
+  const sentryCreateBrowserRouter = wrapCreateBrowserRouter(createBrowserRouter);
+  const router = sentryCreateBrowserRouter(routes());
+  setApiNavigate(createReactRouter3Navigate(router));
 
   return router;
 }
 
-function Main() {
+export function Main() {
   const [router] = useState(buildRouter);
+  useColorscheme();
+
+  useEffect(() => {
+    preload(router.routes, window.location.pathname);
+  }, [router.routes]);
 
   return (
-    <ThemeAndStyleProvider>
-      <QueryClientProvider client={queryClient}>
-        <OnboardingContextProvider>
-          <DemoHeader />
-          <RouterProvider router={router} />
-        </OnboardingContextProvider>
-        {USE_REACT_QUERY_DEVTOOL && (
-          <ReactQueryDevtools initialIsOpen={false} buttonPosition="bottom-left" />
-        )}
-      </QueryClientProvider>
-    </ThemeAndStyleProvider>
+    <MotionConfig reducedMotion="user">
+      <AppQueryClientProvider>
+        <DocumentTitleManager>
+          <FrontendVersionProvider releaseVersion={SENTRY_RELEASE_VERSION ?? null}>
+            <ServiceWorkerProvider>
+              <ThemeAndStyleProvider>
+                <NuqsAdapter defaultOptions={{shallow: false}}>
+                  <CommandPaletteProvider>
+                    <RouteConfigProvider value={router.routes}>
+                      <RouterProvider router={router} useTransitions={false} />
+                    </RouteConfigProvider>
+                  </CommandPaletteProvider>
+                </NuqsAdapter>
+                {SentryTanStackDevtools ? (
+                  <Suspense fallback={null}>
+                    <SentryTanStackDevtools />
+                  </Suspense>
+                ) : null}
+              </ThemeAndStyleProvider>
+            </ServiceWorkerProvider>
+          </FrontendVersionProvider>
+        </DocumentTitleManager>
+      </AppQueryClientProvider>
+    </MotionConfig>
   );
 }
-
-export default Main;

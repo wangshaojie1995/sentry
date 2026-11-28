@@ -1,6 +1,6 @@
 import {EventEntryFixture} from 'sentry-fixture/eventEntry';
 
-import {type Entry, EntryType} from 'sentry/types/event';
+import {EntryType, type Entry} from 'sentry/types/event';
 
 export function Entries123Target(): Entry[] {
   return [
@@ -473,20 +473,8 @@ export function Entries123Target(): Entry[] {
             },
             id: 0,
           },
-          {
-            current: false,
-            crashed: false,
-            id: 1,
-            name: '',
-            state: 'BLOCKED',
-          },
-          {
-            current: false,
-            crashed: false,
-            id: 2,
-            state: 'WAITING',
-            name: '',
-          },
+          {current: false, crashed: false, id: 1, name: '', state: 'BLOCKED'},
+          {current: false, crashed: false, id: 2, state: 'WAITING', name: ''},
           {
             current: false,
             crashed: false,
@@ -494,27 +482,9 @@ export function Entries123Target(): Entry[] {
             state: 'WAITING',
             name: 'com.apple.uikit.eventfetch-thread',
           },
-          {
-            current: false,
-            crashed: false,
-            id: 4,
-            state: 'WAITING',
-            name: '',
-          },
-          {
-            current: false,
-            crashed: false,
-            id: 5,
-            state: 'WAITING',
-            name: '',
-          },
-          {
-            current: false,
-            crashed: false,
-            id: 6,
-            state: 'WAITING',
-            name: '',
-          },
+          {current: false, crashed: false, id: 4, state: 'WAITING', name: ''},
+          {current: false, crashed: false, id: 5, state: 'WAITING', name: ''},
+          {current: false, crashed: false, id: 6, state: 'WAITING', name: ''},
           {
             current: false,
             crashed: false,

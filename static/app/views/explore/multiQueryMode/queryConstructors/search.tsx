@@ -1,31 +1,43 @@
-import {EAPSpanSearchQueryBuilder} from 'sentry/components/performance/spanSearchQueryBuilder';
-import {t} from 'sentry/locale';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {useSpanTags} from 'sentry/views/explore/contexts/spanTagsContext';
-import {
-  Section,
-  SectionHeader,
-  SectionLabel,
-} from 'sentry/views/explore/multiQueryMode/queryConstructors/styles';
+import {Tooltip} from '@sentry/scraps/tooltip';
 
-export function SearchBarSection() {
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {useSpanSearchQueryBuilderProps} from 'sentry/components/performance/spanSearchQueryBuilder';
+import type {CaseInsensitive} from 'sentry/components/searchQueryBuilder/hooks';
+import {t} from 'sentry/locale';
+import {TraceItemSearchQueryBuilder} from 'sentry/views/explore/components/traceItemSearchQueryBuilder';
+import {
+  useUpdateQueryAtIndex,
+  type ReadableExploreQueryParts,
+} from 'sentry/views/explore/multiQueryMode/locationUtils';
+
+import {Section, SectionHeader, SectionLabel} from './styles';
+
+type Props = {index: number; query: ReadableExploreQueryParts};
+
+export function SearchBarSection({query, index}: Props) {
   const {selection} = usePageFilters();
-  const numberTags = useSpanTags('number');
-  const stringTags = useSpanTags('string');
+
+  const updateQuerySearch = useUpdateQueryAtIndex(index);
+
+  const {spanSearchQueryBuilderProps} = useSpanSearchQueryBuilderProps({
+    projects: selection.projects,
+    initialQuery: query.query ?? '',
+    onSearch: value => updateQuerySearch({query: value}),
+    searchSource: 'explore',
+    caseInsensitive: query.caseInsensitive === '1',
+    onCaseInsensitiveClick: (value: CaseInsensitive) => {
+      updateQuerySearch({caseInsensitive: value ? '1' : '0'});
+    },
+  });
 
   return (
-    <Section data-test-id="section-filter">
+    <Section data-test-id={`section-filter-${index}`}>
       <SectionHeader>
-        <SectionLabel underlined={false}>{t('Filter')}</SectionLabel>
+        <Tooltip title={t('Key attributes you would like to narrow results down to')}>
+          <SectionLabel>{t('Filter')}</SectionLabel>
+        </Tooltip>
       </SectionHeader>
-      <EAPSpanSearchQueryBuilder
-        projects={selection.projects}
-        initialQuery={''}
-        onSearch={() => {}}
-        searchSource="explore"
-        numberTags={numberTags}
-        stringTags={stringTags}
-      />
+      <TraceItemSearchQueryBuilder {...spanSearchQueryBuilderProps} />
     </Section>
   );
 }

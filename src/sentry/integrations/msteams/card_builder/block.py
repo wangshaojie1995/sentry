@@ -10,6 +10,10 @@ from sentry.utils.http import absolute_uri
 
 SENTRY_ICON_URL = "images/sentry-glyph-black.png"
 
+CURRENT_CARD_VERSION = "1.5"
+
+ADAPTIVE_CARD_SCHEMA_URL = "https://adaptivecards.io/schemas/adaptive-card.json"
+
 # NOTE: The classes below need to inherit from `str` as well to be serialized correctly.
 # `TextSize.SMALL` has to serialized to `Small`, if not inheriting from `str` it would be
 # serialized into something like `<TextSize.SMALL: 'Small'>`.
@@ -95,6 +99,7 @@ class _ImageBlockNotRequired(TypedDict, total=False):
     size: ImageSize
     height: str
     width: str
+    altText: str
 
 
 class ImageBlock(_ImageBlockNotRequired):
@@ -115,6 +120,11 @@ class ColumnBlock(_ColumnBlockNotRequired):
     width: ColumnWidth | str
 
 
+class CodeBlock(TypedDict):
+    type: Literal["CodeBlock"]
+    codeSnippet: str
+
+
 class ColumnSetBlock(TypedDict):
     type: Literal["ColumnSet"]
     columns: list[ColumnBlock]
@@ -127,11 +137,11 @@ class ContainerBlock(TypedDict):
 
 class InputChoice(TypedDict):
     title: str
-    value: object
+    value: str
 
 
 class _InputChoiceSetBlockNotRequired(TypedDict, total=False):
-    value: object
+    value: str
 
 
 class InputChoiceSetBlock(_InputChoiceSetBlockNotRequired):
@@ -142,7 +152,13 @@ class InputChoiceSetBlock(_InputChoiceSetBlockNotRequired):
 
 ItemBlock: TypeAlias = str | TextBlock | ImageBlock
 Block: TypeAlias = (
-    ActionSet | TextBlock | ImageBlock | ColumnSetBlock | ContainerBlock | InputChoiceSetBlock
+    ActionSet
+    | TextBlock
+    | ImageBlock
+    | ColumnSetBlock
+    | ContainerBlock
+    | InputChoiceSetBlock
+    | CodeBlock
 )
 
 
@@ -165,6 +181,13 @@ def create_text_block(text: str | None, **kwargs: Unpack[_TextBlockNotRequired])
         "type": "TextBlock",
         "text": escape_markdown_special_chars(text) if text else "",
         **kwargs,
+    }
+
+
+def create_code_block(text: str) -> CodeBlock:
+    return {
+        "type": "CodeBlock",
+        "codeSnippet": escape_markdown_special_chars(text),
     }
 
 
@@ -217,7 +240,7 @@ def create_container_block(*items: Block) -> ContainerBlock:
 
 
 def create_input_choice_set_block(
-    id: str, choices: Sequence[tuple[str, object]], default_choice: object
+    id: str, choices: Sequence[tuple[str, str]], default_choice: str | None
 ) -> InputChoiceSetBlock:
     default_choice_arg: _InputChoiceSetBlockNotRequired
     default_choice_arg = {"value": default_choice} if default_choice else {}

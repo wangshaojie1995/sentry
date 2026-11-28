@@ -1,11 +1,9 @@
 import type {GroupStatus} from 'sentry/types/group';
 import type {CommonGroupAnalyticsData} from 'sentry/utils/events';
-import type {Tab} from 'sentry/views/issueDetails/types';
 
-type RuleViewed = {
-  alert_type: 'issue' | 'metric';
-  project_id: string;
-};
+import type {ProjectCreationVariant} from './projectCreationAnalyticsEvents';
+
+type RuleViewed = {alert_type: 'issue' | 'metric'; project_id: string};
 
 interface IssueDetailsWithAlert extends CommonGroupAnalyticsData {
   project_id: number;
@@ -32,6 +30,7 @@ export type BaseEventAnalyticsParams = {
   has_source_maps: boolean;
   has_trace: boolean;
   is_symbolicated: boolean;
+  num_breadcrumbs: number;
   num_commits: number;
   num_event_tags: number;
   num_in_app_stack_frames: number;
@@ -53,48 +52,24 @@ export type BaseEventAnalyticsParams = {
   is_sample_event?: boolean;
   mobile?: boolean;
   release_user_agent?: string;
-  sdk_name?: string;
-  sdk_version?: string;
+  sdk_name?: string | null;
+  sdk_version?: string | null;
 };
 
-type BaseTour = {
-  duration: number;
-  step: number;
-};
+type BaseTour = {duration: number; step: number};
 
 type ReleasesTour = BaseTour & {project_id: string};
 
 export type TeamInsightsEventParameters = {
-  'alert_builder.filter': {query: string; session_id?: string};
-  'alert_builder.noisy_warning_agreed': {};
-  'alert_builder.noisy_warning_viewed': {};
-  'alert_details.viewed': {alert_id: number};
-  'alert_rule_details.viewed': {alert: string; has_chartcuterie: string; rule_id: number};
-  'alert_rules.viewed': {sort: string};
-  'alert_stream.viewed': {};
-  'alert_wizard.option_selected': {alert_type: string};
-  'edit_alert_rule.add_row': {
-    name: string;
-    project_id: string;
-    type: string;
-  };
-  'edit_alert_rule.delete_row': {
-    name: string;
-    project_id: string;
-    type: string;
-  };
-  'edit_alert_rule.incompatible_rule': {};
-  'edit_alert_rule.notification_test': {success: boolean};
   'edit_alert_rule.viewed': RuleViewed;
-  'issue_alert_rule_details.edit_clicked': {rule_id: number};
   'issue_details.action_clicked': IssueDetailsWithAlert & {
     action_type:
       | 'deleted'
-      | 'mark_reviewed'
       | 'bookmarked'
       | 'subscribed'
       | 'shared'
       | 'discarded'
+      | 'add_inbound_filter'
       | 'open_in_discover'
       | 'assign'
       | GroupStatus;
@@ -104,24 +79,15 @@ export type TeamInsightsEventParameters = {
     assigned_suggestion_reason?: string;
     assigned_type?: string;
   };
-  'issue_details.attachment_tab.screenshot_modal_deleted': {};
-  'issue_details.attachment_tab.screenshot_modal_download': {};
-  'issue_details.attachment_tab.screenshot_modal_opened': {};
-  'issue_details.attachment_tab.screenshot_title_clicked': {};
+  'issue_details.attachment_tab.screenshot_modal_deleted': Record<string, unknown>;
+  'issue_details.attachment_tab.screenshot_modal_download': Record<string, unknown>;
+  'issue_details.attachment_tab.screenshot_modal_opened': Record<string, unknown>;
   'issue_details.event_json_clicked': {group_id: number; streamline: boolean};
-  'issue_details.event_navigation_clicked': {button: string; project_id: number};
-  'issue_details.issue_tab.screenshot_dropdown_deleted': {};
-  'issue_details.issue_tab.screenshot_dropdown_download': {};
-  'issue_details.issue_tab.screenshot_modal_deleted': {};
-  'issue_details.issue_tab.screenshot_modal_download': {};
-  'issue_details.issue_tab.screenshot_modal_opened': {};
-  'issue_details.issue_tab.trace_timeline_clicked': {
-    event_id: string;
-    group_id: string;
-  };
-  'issue_details.issue_tab.trace_timeline_more_events_clicked': {
-    num_hidden: number;
-  };
+  'issue_details.issue_tab.screenshot_dropdown_deleted': Record<string, unknown>;
+  'issue_details.issue_tab.screenshot_dropdown_download': Record<string, unknown>;
+  'issue_details.issue_tab.screenshot_modal_deleted': Record<string, unknown>;
+  'issue_details.issue_tab.screenshot_modal_download': Record<string, unknown>;
+  'issue_details.issue_tab.screenshot_modal_opened': Record<string, unknown>;
   'issue_details.merged_tab.unmerge_clicked': {
     /**
      * comma separated list of event ids that were unmerged
@@ -134,6 +100,17 @@ export type TeamInsightsEventParameters = {
     group_id: string | undefined;
     resource: string;
   };
+  'issue_details.seer_opened': {
+    autofix_exists: boolean;
+    autofix_step_type: string | null;
+    group_id: string;
+    has_coded_solution: boolean;
+    has_pr: boolean;
+    has_root_cause: boolean;
+    has_solution: boolean;
+    has_streamlined_ui: boolean;
+    has_summary: boolean;
+  };
   'issue_details.suspect_commits.commit_clicked': IssueDetailsWithAlert & {
     has_pull_request: boolean;
     suspect_commit_calculation: string;
@@ -144,59 +121,48 @@ export type TeamInsightsEventParameters = {
     suspect_commit_calculation: string;
     suspect_commit_index: number;
   };
-  'issue_details.tab_changed': IssueDetailsWithAlert & {
-    tab: Tab;
+  'issue_inbox.resolve_clicked': IssueDetailsWithAlert & {
+    action_type: GroupStatus;
+    org_streamline_only: boolean | undefined;
+    action_status_details?: string;
+    action_substatus?: string;
   };
   'issue_stream.updated_empty_state_viewed': {platform: string};
   'project_creation_page.created': {
     issue_alert: 'Default' | 'Custom' | 'No Rule';
+    notification_rule_created: boolean;
     platform: string;
     project_id: string;
-    rule_ids: string[];
+    workflow_ids: string[];
+    // 'legacy' from CreateProject, 'scm' from the SCM wizard. Both variants
+    // populate the same payload; only this discriminator differs.
+    variant?: ProjectCreationVariant;
   };
   'project_detail.change_chart': {chart_index: number; metric: string};
-  'project_detail.open_anr_issues': {};
-  'project_detail.open_discover': {};
-  'project_detail.open_issues': {};
+  'project_detail.open_anr_issues': Record<string, unknown>;
+  'project_detail.open_discover': Record<string, unknown>;
+  'project_detail.open_issues': Record<string, unknown>;
   'project_detail.performance_tour.advance': BaseTour;
   'project_detail.performance_tour.close': BaseTour;
   'project_detail.releases_tour.advance': ReleasesTour;
   'project_detail.releases_tour.close': ReleasesTour;
   'release_detail.pagination': {direction: string};
-  'releases_list.click_add_release_health': {
-    project_id: number;
+  'releases_list.click_add_release_health': {project_id: number};
+  'suspect_commit.feedback_submitted': {
+    choice_selected: boolean;
+    group_owner_id: number;
+    user_id: string;
   };
-  trace_timeline_clicked: {
-    area: string;
-    event_id: string;
-    group_id: string;
-  };
-  trace_timeline_more_events_clicked: {
-    area: string;
-    num_hidden: number;
-  };
+  trace_timeline_clicked: {area: string; event_id: string; group_id: string};
+  trace_timeline_more_events_clicked: {area: string; num_hidden: number};
 };
 
-export type TeamInsightsEventKey = keyof TeamInsightsEventParameters;
+type TeamInsightsEventKey = keyof TeamInsightsEventParameters;
 
 export const workflowEventMap: Record<TeamInsightsEventKey, string | null> = {
-  'alert_builder.filter': 'Alert Builder: Filter',
-  'alert_builder.noisy_warning_viewed': 'Alert Builder: Noisy Warning Viewed',
-  'alert_builder.noisy_warning_agreed': 'Alert Builder: Noisy Warning Agreed',
-  'alert_details.viewed': 'Alert Details: Viewed',
-  'alert_rule_details.viewed': 'Alert Rule Details: Viewed',
-  'alert_rules.viewed': 'Alert Rules: Viewed',
-  'alert_stream.viewed': 'Alert Stream: Viewed',
-  'alert_wizard.option_selected': 'Alert Wizard: Option Selected',
-  'edit_alert_rule.add_row': 'Edit Alert Rule: Add Row',
-  'edit_alert_rule.delete_row': 'Edit Alert Rule: Delete Row',
   'edit_alert_rule.viewed': 'Edit Alert Rule: Viewed',
-  'edit_alert_rule.incompatible_rule': 'Edit Alert Rule: Incompatible Rule',
-  'edit_alert_rule.notification_test': 'Edit Alert Rule: Notification Test',
-  'issue_alert_rule_details.edit_clicked': 'Issue Alert Rule Details: Edit Clicked',
   'issue_details.action_clicked': 'Issue Details: Action Clicked',
-  'issue_details.attachment_tab.screenshot_title_clicked':
-    'Attachment Tab: Screenshot title clicked',
+  'issue_inbox.resolve_clicked': 'Issue Inbox: Resolve Action Clicked',
   'issue_details.attachment_tab.screenshot_modal_deleted':
     'Attachment Tab: Screenshot deleted from modal',
   'issue_details.attachment_tab.screenshot_modal_download':
@@ -204,7 +170,6 @@ export const workflowEventMap: Record<TeamInsightsEventKey, string | null> = {
   'issue_details.attachment_tab.screenshot_modal_opened':
     'Attachment Tab: Screenshot modal opened',
   'issue_details.event_json_clicked': 'Issue Details: Event JSON Clicked',
-  'issue_details.event_navigation_clicked': 'Issue Details: Event Navigation Clicked',
   'issue_details.issue_tab.screenshot_dropdown_deleted':
     'Issue Details: Screenshot deleted from dropdown',
   'issue_details.issue_tab.screenshot_dropdown_download':
@@ -215,17 +180,13 @@ export const workflowEventMap: Record<TeamInsightsEventKey, string | null> = {
     'Issue Details: Screenshot downloaded from modal',
   'issue_details.issue_tab.screenshot_modal_opened':
     'Issue Details: Screenshot modal opened',
-  'issue_details.issue_tab.trace_timeline_clicked':
-    'Issue Details: Trace Timeline Clicked',
-  'issue_details.issue_tab.trace_timeline_more_events_clicked':
-    'Issue Details: Trace Timeline More Events Clicked',
   'issue_details.resources_link_clicked': 'Issue Details: Resources Link Clicked',
+  'issue_details.seer_opened': 'Issue Details: Seer Opened',
   'issue_details.suspect_commits.commit_clicked': 'Issue Details: Suspect Commit Clicked',
   'issue_details.suspect_commits.pull_request_clicked':
     'Issue Details: Suspect Pull Request Clicked',
   'issue_details.suspect_commits.missing_user':
     'Issue Details: Suspect Commits Missing User',
-  'issue_details.tab_changed': 'Issue Details: Tab Changed',
   'issue_details.merged_tab.unmerge_clicked': 'Issue Details: Unmerge Clicked',
   'issue_stream.updated_empty_state_viewed': 'Issue Stream: Updated Empty State Viewed',
   'project_creation_page.created': 'Project Create: Project Created',
@@ -241,4 +202,5 @@ export const workflowEventMap: Record<TeamInsightsEventKey, string | null> = {
   'releases_list.click_add_release_health': 'Releases List: Click Add Release Health',
   trace_timeline_clicked: 'Trace Timeline Clicked',
   trace_timeline_more_events_clicked: 'Trace Timeline More Events Clicked',
+  'suspect_commit.feedback_submitted': 'Suspect Commit Feedback Submitted',
 };

@@ -16,9 +16,14 @@ import type {
   SessionFieldWithOperation,
 } from 'sentry/types/organization';
 import {SessionStatus} from 'sentry/types/organization';
-import {defined, percent} from 'sentry/utils';
-import {getCrashFreePercent, getSessionStatusPercent} from 'sentry/views/releases/utils';
-import {sessionTerm} from 'sentry/views/releases/utils/sessionTerm';
+import {percent} from 'sentry/utils';
+import {
+  getCrashFreePercent,
+  getSessionStatusPercent,
+} from 'sentry/views/explore/releases/utils';
+import {sessionTerm} from 'sentry/views/explore/releases/utils/sessionTerm';
+
+import {defined} from './defined';
 
 /**
  * If the time window is less than or equal 10, seconds will be displayed on the graphs
@@ -49,25 +54,12 @@ export function getCrashFreeRate(
   return defined(crashedRate) ? getCrashFreePercent(100 - crashedRate) : null;
 }
 
-export function getSeriesAverage(
-  groups: SessionApiResponse['groups'] = [],
-  field: SessionFieldWithOperation
-) {
-  const totalCount = getCount(groups, field);
-
-  const dataPoints = groups.filter(group => !!group.totals[field]).length;
-
-  return !defined(totalCount) || dataPoints === null || totalCount === 0
-    ? null
-    : totalCount / dataPoints;
-}
-
 export function getSeriesSum(
   groups: SessionApiResponse['groups'] = [],
   field: SessionFieldWithOperation,
   intervals: SessionApiResponse['intervals'] = []
 ) {
-  const dataPointsSums: number[] = Array(intervals.length).fill(0);
+  const dataPointsSums = Array.from<number>({length: intervals.length}).fill(0);
   const groupSeries = groups.map(group => group.series[field]);
 
   groupSeries.forEach(series => {
@@ -119,10 +111,7 @@ export function getCrashFreeRateSeries(
         return null;
       }
 
-      return {
-        name: interval,
-        value: getCrashFreePercent(100 - crashedSessionsPercent),
-      };
+      return {name: interval, value: getCrashFreePercent(100 - crashedSessionsPercent)};
     })
   );
 }
@@ -153,10 +142,7 @@ export function getSessionStatusRateSeries(
         return null;
       }
 
-      return {
-        name: interval,
-        value: getSessionStatusPercent(statusSessionsPercent),
-      };
+      return {name: interval, value: getSessionStatusPercent(statusSessionsPercent)};
     })
   );
 }
@@ -179,10 +165,7 @@ export function getAdoptionSeries(
 
     const intervalAdoption = percent(intervalReleaseSessions, intervalTotalSessions);
 
-    return {
-      name: interval,
-      value: Math.round(intervalAdoption),
-    };
+    return {name: interval, value: Math.round(intervalAdoption)};
   });
 }
 
@@ -198,78 +181,53 @@ export function getCountSeries(
 }
 
 export function initSessionsChart(theme: Theme) {
-  const colors = theme.charts.getColorPalette(14) ?? [];
+  const colors = theme.chart.getColorPalette(15);
   return {
     [SessionStatus.HEALTHY]: {
       seriesName: sessionTerm.healthy,
       data: [],
-      color: theme.green300,
-      areaStyle: {
-        color: theme.green300,
-        opacity: 1,
-      },
-      lineStyle: {
-        opacity: 0,
-        width: 0.4,
-      },
+      color: theme.colors.green400,
+      areaStyle: {color: theme.colors.green400, opacity: 1},
+      lineStyle: {opacity: 0, width: 0.4},
     },
     [SessionStatus.ERRORED]: {
       seriesName: sessionTerm.errored,
       data: [],
-      color: colors[12]!,
-      areaStyle: {
-        color: colors[12]!,
-        opacity: 1,
-      },
-      lineStyle: {
-        opacity: 0,
-        width: 0.4,
-      },
+      color: colors[12],
+      areaStyle: {color: colors[12], opacity: 1},
+      lineStyle: {opacity: 0, width: 0.4},
+    },
+    [SessionStatus.UNHANDLED]: {
+      seriesName: sessionTerm.unhandled,
+      data: [],
+      color: colors[13],
+      areaStyle: {color: colors[13], opacity: 1},
+      lineStyle: {opacity: 0, width: 0.4},
     },
     [SessionStatus.ABNORMAL]: {
       seriesName: sessionTerm.abnormal,
       data: [],
-      color: colors[15]!,
-      areaStyle: {
-        color: colors[15]!,
-        opacity: 1,
-      },
-      lineStyle: {
-        opacity: 0,
-        width: 0.4,
-      },
+      color: colors[15],
+      areaStyle: {color: colors[15], opacity: 1},
+      lineStyle: {opacity: 0, width: 0.4},
     },
     [SessionStatus.CRASHED]: {
       seriesName: sessionTerm.crashed,
       data: [],
-      color: theme.red300,
-      areaStyle: {
-        color: theme.red300,
-        opacity: 1,
-      },
-      lineStyle: {
-        opacity: 0,
-        width: 0.4,
-      },
+      color: theme.colors.red400,
+      areaStyle: {color: theme.colors.red400, opacity: 1},
+      lineStyle: {opacity: 0, width: 0.4},
     },
   };
 }
 
-type GetSessionsIntervalOptions = {
-  dailyInterval?: boolean;
-  highFidelity?: boolean;
-};
+type GetSessionsIntervalOptions = {dailyInterval?: boolean};
 
 export function getSessionsInterval(
   datetimeObj: DateTimeObject,
-  {highFidelity, dailyInterval}: GetSessionsIntervalOptions = {}
+  {dailyInterval}: GetSessionsIntervalOptions = {}
 ) {
   const diffInMinutes = getDiffInMinutes(datetimeObj);
-
-  if (moment(datetimeObj.start).isSameOrBefore(moment().subtract(30, 'days'))) {
-    // we cannot use sub-hour session resolution on buckets older than 30 days
-    highFidelity = false;
-  }
 
   if (dailyInterval === true && diffInMinutes > TWENTY_FOUR_HOURS) {
     return '1d';
@@ -287,22 +245,23 @@ export function getSessionsInterval(
     return '1h';
   }
 
-  // limit on backend for sub-hour session resolution is set to six hours
-  if (highFidelity) {
-    if (diffInMinutes <= MINUTES_THRESHOLD_TO_DISPLAY_SECONDS) {
-      // This only works for metrics-based session stats.
-      // Backend will silently replace with '1m' for session-based stats.
-      return '10s';
-    }
-
-    if (diffInMinutes <= 30) {
-      return '1m';
-    }
-
-    return '5m';
+  // we cannot use sub-hour session resolution on buckets older than 30 days
+  if (moment(datetimeObj.start).isSameOrBefore(moment().subtract(30, 'days'))) {
+    return '1h';
   }
 
-  return '1h';
+  // limit on backend for sub-hour session resolution is set to six hours
+  if (diffInMinutes <= MINUTES_THRESHOLD_TO_DISPLAY_SECONDS) {
+    // This only works for metrics-based session stats.
+    // Backend will silently replace with '1m' for session-based stats.
+    return '10s';
+  }
+
+  if (diffInMinutes <= 30) {
+    return '1m';
+  }
+
+  return '5m';
 }
 
 // Sessions API can only round intervals to the closest hour - this is especially problematic when using sub-hour resolution.

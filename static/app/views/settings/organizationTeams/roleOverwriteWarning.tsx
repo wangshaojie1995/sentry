@@ -1,6 +1,9 @@
-import PanelAlert from 'sentry/components/panels/panelAlert';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconInfo} from 'sentry/icons';
+import {IconInfo} from '@sentry/icons/info';
+
+import {Alert} from '@sentry/scraps/alert';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {PanelAlert} from 'sentry/components/panels/panelAlert';
 import {tct} from 'sentry/locale';
 import type {OrgRole, TeamRole} from 'sentry/types/organization';
 
@@ -19,7 +22,7 @@ export function RoleOverwriteIcon(props: Props) {
 
   return (
     <Tooltip title={getOverwriteString(props)}>
-      <IconInfo size="sm" color="gray300" />
+      <IconInfo size="sm" variant="muted" />
     </Tooltip>
   );
 }
@@ -31,9 +34,22 @@ export function RoleOverwritePanelAlert(props: Props) {
   }
 
   return (
-    <PanelAlert data-test-id="alert-role-overwrite">
+    <PanelAlert data-test-id="alert-role-overwrite" variant="info">
       {getOverwriteString(props)}
     </PanelAlert>
+  );
+}
+
+export function RoleOverwriteAlert(props: Props) {
+  const hasOverride = hasOrgRoleOverwrite(props);
+  if (!hasOverride) {
+    return null;
+  }
+
+  return (
+    <Alert data-test-id="alert-role-overwrite" variant="info">
+      {getOverwriteString(props)}
+    </Alert>
   );
 }
 
@@ -51,7 +67,7 @@ export function hasOrgRoleOverwrite(props: Props) {
 /**
  * Standardize string so situations where org-level vs team-level roles is easier to recognize
  */
-export function getOverwriteString(props: Props) {
+function getOverwriteString(props: Props) {
   const {orgRole, orgRoleList, teamRoleList, isSelf} = props;
   const orgRoleObj = orgRoleList.find(r => r.id === orgRole);
   const teamRoleObj = teamRoleList.find(r => r.id === orgRoleObj?.minimumTeamRole);
@@ -70,5 +86,3 @@ export function getOverwriteString(props: Props) {
     }
   );
 }
-
-export default RoleOverwriteIcon;

@@ -1,9 +1,8 @@
-import TagStore from 'sentry/stores/tagStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
+import {useStore} from 'zustand';
+
+import {TagStore} from 'sentry/stores/tagStore';
 import type {TagCollection} from 'sentry/types/group';
 
-function useTags(): TagCollection {
-  return useLegacyStore(TagStore);
+export function useTags(): TagCollection {
+  return useStore(TagStore);
 }
-
-export default useTags;

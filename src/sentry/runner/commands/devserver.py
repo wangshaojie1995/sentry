@@ -1,24 +1,29 @@
 from __future__ import annotations
 
-import re
+import multiprocessing
+import os
+import shlex
+import signal
+import sys
 import threading
+import time
+import traceback
+from collections import defaultdict
 from collections.abc import MutableSequence, Sequence
-from typing import NoReturn
+from pathlib import Path
+from typing import IO, NoReturn
 
 import click
+import sentry_sdk
+from confluent_kafka import KafkaException
+from confluent_kafka.admin import AdminClient
+from sentry_kafka_schemas import list_topics
+from sentry_sdk import traces
 
 from sentry.runner.commands.devservices import get_docker_client
-from sentry.runner.decorators import configuration, log_options
-
-_DEV_METRICS_INDEXER_ARGS = [
-    # We don't really need more than 1 process.
-    "--processes",
-    "1",
-    # Avoid Offset out of range errors.
-    "--auto-offset-reset",
-    "latest",
-    "--no-strict-offset-reset",
-]
+from sentry.runner.decorators import log_options, settings_configuration
+from sentry.utils.batching_kafka_consumer import create_topics
+from sentry.utils.kafka_config import get_kafka_admin_cluster_options, get_topic_definition
 
 # NOTE: These do NOT start automatically. Add your daemon to the `daemons` list
 # in `devserver()` like so:
@@ -27,19 +32,10 @@ _DEV_METRICS_INDEXER_ARGS = [
 # If you are looking to add a kafka consumer, please do not create a new click
 # subcommand. Instead, use sentry.consumers.
 _DEFAULT_DAEMONS = {
-    "worker": ["sentry", "run", "worker", "-c", "1", "--autoreload"],
-    "celery-beat": ["sentry", "run", "cron", "--autoreload"],
     "server": ["sentry", "run", "web"],
     "taskworker": ["sentry", "run", "taskworker"],
+    "taskworker-scheduler": ["sentry", "run", "taskworker-scheduler"],
 }
-
-_SUBSCRIPTION_RESULTS_CONSUMERS = [
-    "events-subscription-results",
-    "transactions-subscription-results",
-    "generic-metrics-subscription-results",
-    "metrics-subscription-results",
-    "eap-spans-subscription-results",
-]
 
 
 def add_daemon(name: str, command: list[str]) -> None:
@@ -51,8 +47,79 @@ def add_daemon(name: str, command: list[str]) -> None:
     _DEFAULT_DAEMONS[name] = command
 
 
+# The eventstream backends whose `requires_post_process_forwarder()` is True.
+# Asking the backend would import models, which the devserver doesn't load.
+_POST_PROCESS_FORWARDER_EVENTSTREAMS = frozenset(
+    (
+        "sentry.eventstream.kafka.KafkaEventStream",
+        "sentry.eventstream.kafka.backend.KafkaEventStream",
+    )
+)
+
+
 def _get_daemon(name: str) -> tuple[str, list[str]]:
     return name, _DEFAULT_DAEMONS[name]
+
+
+def _get_taskworker_daemon(reload: bool) -> tuple[str, list[str]]:
+    name, command = _get_daemon("taskworker")
+    if reload:
+        command = [*command, "--autoreload"]
+    return name, command
+
+
+_KAFKA_TIMEOUT_SECONDS = 60
+
+
+def _wait_for_kafka(cluster: str, output: IO[str]) -> None:
+    conf = get_kafka_admin_cluster_options(cluster)
+    servers = conf["bootstrap.servers"]
+    deadline = time.monotonic() + _KAFKA_TIMEOUT_SECONDS
+    waiting = False
+    # A client that can't reach Kafka backs off for up to 10s, so probe with a
+    # fresh client until Kafka answers. log_level 0 replaces the connect error
+    # that librdkafka logs on every attempt with one waiting line.
+    while True:
+        try:
+            AdminClient({**conf, "log_level": 0}).list_topics(timeout=1)
+            return
+        except KafkaException as e:
+            if not waiting:
+                click.echo(f"waiting for kafka at {servers}", file=output)
+                waiting = True
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Kafka at {servers} didn't answer within {_KAFKA_TIMEOUT_SECONDS}s"
+                ) from e
+            time.sleep(0.5)
+
+
+def _create_kafka_topics_or_stop(topics_ready: Path, output: IO[str], devserver_pid: int) -> None:
+    """
+    Wait for Kafka, create every topic, then create `topics_ready`, which the
+    consumers wait for before they subscribe. Runs in the background so the web
+    doesn't wait for Kafka. A failure stops the devserver.
+    """
+    try:
+        topics_by_cluster: defaultdict[str, list[str]] = defaultdict(list)
+        for topic in list_topics():
+            topic_defn = get_topic_definition(topic)
+            topics_by_cluster[topic_defn["cluster"]].append(topic_defn["real_topic_name"])
+
+        for cluster, topic_names in topics_by_cluster.items():
+            _wait_for_kafka(cluster, output)
+            create_topics(cluster, topic_names)
+
+        topics_ready.touch()
+    except Exception:
+        traceback.print_exc(file=output)
+        os.kill(devserver_pid, signal.SIGTERM)
+
+
+def _after_kafka_topics(topics_ready: Path, command: str) -> str:
+    # honcho runs each command with `sh`. A consumer that subscribes before its
+    # topic exists crashes with UNKNOWN_TOPIC_OR_PART, which stops everything.
+    return f"until [ -e {shlex.quote(str(topics_ready))} ]; do sleep 0.2; done; exec {command}"
 
 
 @click.command()
@@ -65,16 +132,6 @@ def _get_daemon(name: str) -> tuple[str, list[str]]:
     "--watchers/--no-watchers",
     default=True,
     help="Watch static files and recompile on changes.",
-)
-@click.option(
-    "--workers/--no-workers",
-    default=False,
-    help="Run celery workers (excluding celerybeat).",
-)
-@click.option(
-    "--celery-beat/--no-celery-beat",
-    default=False,
-    help="Run celerybeat workers.",
 )
 @click.option(
     "--ingest/--no-ingest",
@@ -140,9 +197,20 @@ def _get_daemon(name: str) -> tuple[str, list[str]]:
     help="The silo mode to run this devserver instance in. Choices are control, region, none",
 )
 @click.option(
-    "--taskworker/--no-taskworker",
+    "--apigw/--no-apigw",
     default=False,
-    help="Run kafka-based task workers",
+    required=False,
+    help="Use api-gateway service to proxy requests.",
+)
+@click.option(
+    "--workers/--no-workers",
+    default=False,
+    help="Run a taskworker instance with 1 child process.",
+)
+@click.option(
+    "--task-scheduler/--no-task-scheduler",
+    default=False,
+    help="Run task scheduler for periodically scheduled tasks.",
 )
 @click.argument(
     "bind",
@@ -152,12 +220,12 @@ def _get_daemon(name: str) -> tuple[str, list[str]]:
     required=False,
 )
 @log_options()  # needs this decorator to be typed
-@configuration  # needs this decorator to be typed
+@settings_configuration  # needs this decorator to be typed
+@click.pass_context
 def devserver(
+    ctx: click.Context,
     reload: bool,
     watchers: bool,
-    workers: bool,
-    celery_beat: bool,
     ingest: bool,
     occurrence_ingest: bool,
     experimental_spa: bool,
@@ -170,366 +238,385 @@ def devserver(
     client_hostname: str,
     ngrok: str | None,
     silo: str | None,
-    taskworker: bool,
+    apigw: bool,
+    workers: bool,
+    task_scheduler: bool,
 ) -> NoReturn:
     "Starts a lightweight web server for development."
-    if bind is None:
-        bind = "127.0.0.1:8000"
+    sentry_sdk.init(
+        dsn=os.environ.get("SENTRY_DEVSERVICES_DSN", ""),
+        traces_sample_rate=1.0,
+        trace_lifecycle="stream",
+    )
+    traces.new_trace()
+    with traces.start_span(
+        name="sentry.devserver", attributes={"sentry.op": "command"}, parent_span=None
+    ):
+        passed_options = {
+            p.name: ctx.params[p.name]
+            for p in ctx.command.params
+            if p.name is not None
+            and ctx.get_parameter_source(p.name) == click.core.ParameterSource.COMMANDLINE
+        }
 
-    if ":" in bind:
-        host, port_s = bind.split(":", 1)
-        port = int(port_s)
-    else:
-        raise SystemExit(f"expected <host>:<port>, got {bind}")
+        for option_name, option_value in passed_options.items():
+            sentry_sdk.set_tag(f"devserver.{option_name}", option_value)
+            sentry_sdk.set_attribute(f"devserver.{option_name}", option_value)
 
-    # In a siloed environment we can't use localhost because cookies
-    # cannot be shared across subdomains of localhost
-    if silo and client_hostname == "localhost":
-        click.echo(
-            "WARNING: You had a client_hostname of `localhost` but are using silo modes. "
-            "Switching to dev.getsentry.net as the client hostname"
-        )
-        client_hostname = "dev.getsentry.net"
-    # We run webpack on the control server, not the regions.
-    if silo == "region" and watchers:
-        click.echo("WARNING: You have silo=region and webpack enabled. Disabling webpack.")
-        watchers = False
+        if bind is None:
+            bind = "127.0.0.1:8000"
 
-    import os
-
-    os.environ["SENTRY_ENVIRONMENT"] = environment
-    # NODE_ENV *must* use production for any prod-like environment as third party libraries look
-    # for this magic constant
-    os.environ["NODE_ENV"] = "production" if environment.startswith("prod") else environment
-
-    # Configure URL prefixes for customer-domains.
-    client_host = f"{client_hostname}:{port}"
-    os.environ["SENTRY_SYSTEM_URL_PREFIX"] = f"http://{client_host}"
-    os.environ["SENTRY_SYSTEM_BASE_HOSTNAME"] = client_host
-    os.environ["SENTRY_ORGANIZATION_BASE_HOSTNAME"] = f"{{slug}}.{client_host}"
-    os.environ["SENTRY_ORGANIZATION_URL_TEMPLATE"] = "http://{hostname}"
-    if ngrok:
-        os.environ["SENTRY_DEVSERVER_NGROK"] = ngrok
-
-    from django.conf import settings
-
-    from sentry.services.http import SentryHTTPServer
-
-    uwsgi_overrides: dict[str, int | bool | str | None] = {
-        "protocol": "http",
-        "uwsgi-socket": None,
-        "http-keepalive": True,
-        # Make sure we reload really quickly for local dev in case it
-        # doesn't want to shut down nicely on it's own, NO MERCY
-        "worker-reload-mercy": 2,
-        # We need stdin to support pdb in devserver
-        "honour-stdin": True,
-        # accept ridiculously large files
-        "limit-post": 1 << 30,
-        # do something with chunked
-        "http-chunked-input": True,
-        "thunder-lock": False,
-        "timeout": 600,
-        "harakiri": 600,
-        "workers": 1 if debug_server else 2,
-    }
-
-    if reload:
-        uwsgi_overrides["py-autoreload"] = 1
-
-    daemons: MutableSequence[tuple[str, Sequence[str]]] = []
-    kafka_consumers: set[str] = set()
-    containers: set[str] = set()
-    with get_docker_client() as docker:
-        containers = {c.name for c in docker.containers.list(filters={"status": "running"})}
-
-    if experimental_spa:
-        os.environ["SENTRY_UI_DEV_ONLY"] = "1"
-        if not watchers:
-            click.secho(
-                "Using experimental SPA mode without watchers enabled has no effect",
-                err=True,
-                fg="yellow",
-            )
-
-    # Configure ports based on options and environment vars
-    # If present, webpack is given the 'bind' address as it proxies
-    # requests to the server instances.
-    # When we're running multiple servers control + region servers are offset
-    # from webpack and each other.
-    ports = {
-        "webpack": port,
-        "server": port + 1,
-        "region.server": port + 10,
-    }
-    if not watchers:
-        ports["server"] = ports["webpack"]
-        ports.pop("webpack")
-
-    # Set ports to environment variables so that child processes can read them
-    os.environ["SENTRY_BACKEND_PORT"] = str(ports.get("server"))
-    if silo == "region":
-        os.environ["SENTRY_BACKEND_PORT"] = str(ports.get("region.server"))
-
-    server_port = os.environ["SENTRY_BACKEND_PORT"]
-
-    # We proxy all requests through webpacks devserver on the configured port.
-    # The backend is served on port+1 and is proxied via the webpack
-    # configuration.
-    if watchers:
-        daemons += settings.SENTRY_WATCHERS
-        os.environ["FORCE_WEBPACK_DEV_SERVER"] = "1"
-        os.environ["SENTRY_WEBPACK_PROXY_HOST"] = str(host)
-        os.environ["SENTRY_WEBPACK_PROXY_PORT"] = str(ports["webpack"])
-
-        # webpack and/or typescript is causing memory issues
-        os.environ["NODE_OPTIONS"] = (
-            os.environ.get("NODE_OPTIONS", "") + " --max-old-space-size=4096"
-        ).lstrip()
-
-    os.environ["SENTRY_USE_RELAY"] = "1" if settings.SENTRY_USE_RELAY else ""
-
-    if ingest and not workers:
-        click.echo("--ingest was provided, implicitly enabling --workers")
-        workers = True
-
-    if taskworker:
-        daemons.append(_get_daemon("taskworker"))
-
-    if workers and not celery_beat:
-        click.secho(
-            "If you want to run periodic tasks from celery (celerybeat), you need to also pass --celery-beat.",
-            fg="yellow",
-        )
-
-    if celery_beat and silo != "control":
-        daemons.append(_get_daemon("celery-beat"))
-
-    if workers and silo != "control":
-        kafka_consumers.update(settings.DEVSERVER_START_KAFKA_CONSUMERS)
-
-        if settings.CELERY_ALWAYS_EAGER:
-            raise click.ClickException(
-                "Disable CELERY_ALWAYS_EAGER in your settings file to spawn workers."
-            )
-
-        daemons.append(_get_daemon("worker"))
-
-        from sentry import eventstream
-
-        if eventstream.backend.requires_post_process_forwarder():
-            kafka_consumers.add("post-process-forwarder-errors")
-            kafka_consumers.add("post-process-forwarder-transactions")
-            kafka_consumers.add("post-process-forwarder-issue-platform")
-
-        daemons.extend([_get_daemon(name) for name in settings.SENTRY_EXTRA_WORKERS])
-
-        if settings.SENTRY_DEV_PROCESS_SUBSCRIPTIONS:
-            kafka_consumers.update(_SUBSCRIPTION_RESULTS_CONSUMERS)
-
-        if settings.SENTRY_USE_METRICS_DEV and settings.SENTRY_USE_RELAY:
-            kafka_consumers.add("ingest-metrics")
-            kafka_consumers.add("ingest-generic-metrics")
-            kafka_consumers.add("billing-metrics-consumer")
-
-        if settings.SENTRY_USE_UPTIME:
-            kafka_consumers.add("uptime-results")
-            kafka_consumers.add("uptime-configs")
-
-        if settings.SENTRY_USE_RELAY:
-            # TODO: Remove this once we have a better way to check if relay is running for new devservices
-            if "relay-relay-1" not in containers:
-                daemons += [("relay", ["sentry", "devservices", "attach", "relay"])]
-
-            kafka_consumers.add("ingest-events")
-            kafka_consumers.add("ingest-attachments")
-            kafka_consumers.add("ingest-transactions")
-            kafka_consumers.add("ingest-monitors")
-            kafka_consumers.add("ingest-feedback-events")
-
-            kafka_consumers.add("monitors-clock-tick")
-            kafka_consumers.add("monitors-clock-tasks")
-            kafka_consumers.add("monitors-incident-occurrences")
-
-            if settings.SENTRY_USE_PROFILING:
-                kafka_consumers.add("ingest-profiles")
-
-            if settings.SENTRY_USE_SPANS_BUFFER:
-                kafka_consumers.add("process-spans")
-                kafka_consumers.add("ingest-occurrences")
-                kafka_consumers.add("detect-performance-issues")
-
-        if occurrence_ingest:
-            kafka_consumers.add("ingest-occurrences")
-
-    # Create all topics if the Kafka eventstream is selected
-    if kafka_consumers:
-        use_old_devservices = os.environ.get("USE_OLD_DEVSERVICES") == "1"
-        valid_kafka_container_names = ["kafka-kafka-1", "sentry_kafka"]
-        kafka_container_name = "sentry_kafka" if use_old_devservices else "kafka-kafka-1"
-        kafka_container_warning_message = (
-            f"""
-Devserver is configured to work with `sentry devservices`. Looks like the `{kafka_container_name}` container is not running.
-Please run `sentry devservices up kafka` to start it."""
-            if use_old_devservices
-            else f"""
-Devserver is configured to work with the revamped devservices. Looks like the `{kafka_container_name}` container is not running.
-Please run `devservices up` to start it."""
-        )
-        if not any(name in containers for name in valid_kafka_container_names):
-            raise click.ClickException(
-                f"""
-Devserver is configured to start some kafka consumers, but Kafka
-don't seem to be running.
-
-The following consumers were intended to be started: {kafka_consumers}
-
-Make sure you have:
-
-    SENTRY_USE_RELAY = True
-
-or:
-
-    SENTRY_EVENTSTREAM = "sentry.eventstream.kafka.KafkaEventStream"
-
-{kafka_container_warning_message}
-
-Alternatively, run without --workers.
-        """
-            )
-
-        from sentry.conf.types.kafka_definition import Topic
-        from sentry.utils.batching_kafka_consumer import create_topics
-        from sentry.utils.kafka_config import get_topic_definition
-
-        for topic in Topic:
-            topic_defn = get_topic_definition(topic)
-            create_topics(topic_defn["cluster"], [topic_defn["real_topic_name"]])
-
-        if dev_consumer:
-            daemons.append(
-                ("dev-consumer", ["sentry", "run", "dev-consumer"] + list(kafka_consumers))
-            )
+        if ":" in bind:
+            host, port_s = bind.split(":", 1)
+            port = int(port_s)
         else:
-            for name in kafka_consumers:
-                daemons.append(
-                    (
-                        name,
-                        [
-                            "sentry",
-                            "run",
-                            "consumer",
-                            name,
-                            "--consumer-group=sentry-consumer",
-                            "--auto-offset-reset=latest",
-                            "--no-strict-offset-reset",
-                        ],
-                    )
+            raise SystemExit(f"expected <host>:<port>, got {bind}")
+
+        # In a siloed environment we can't use localhost because cookies
+        # cannot be shared across subdomains of localhost
+        if silo and client_hostname == "localhost":
+            click.echo(
+                "WARNING: You had a client_hostname of `localhost` but are using silo modes. "
+                "Switching to dev.getsentry.net as the client hostname"
+            )
+            client_hostname = "dev.getsentry.net"
+        # We run webpack on the control server, not the regions.
+        if silo == "region" and watchers:
+            click.echo("WARNING: You have silo=region and webpack enabled. Disabling webpack.")
+            watchers = False
+
+        os.environ["SENTRY_ENVIRONMENT"] = environment
+        # NODE_ENV *must* use production for any prod-like environment as third party libraries look
+        # for this magic constant
+        os.environ["NODE_ENV"] = "production" if environment.startswith("prod") else environment
+
+        # Configure URL prefixes for customer-domains.
+        client_host = f"{client_hostname}:{port}"
+        os.environ["SENTRY_SYSTEM_URL_PREFIX"] = f"http://{client_host}"
+        os.environ["SENTRY_SYSTEM_BASE_HOSTNAME"] = client_host
+        os.environ["SENTRY_ORGANIZATION_BASE_HOSTNAME"] = f"{{slug}}.{client_host}"
+        os.environ["SENTRY_ORGANIZATION_URL_TEMPLATE"] = "http://{hostname}"
+        if ngrok:
+            os.environ["SENTRY_DEVSERVER_NGROK"] = ngrok
+
+        from django.conf import settings
+
+        from sentry.services.http import SentryHTTPServer
+
+        server_overrides: dict[str, int | bool | str | None] = {
+            # Make sure we reload really quickly for local dev in case it
+            # doesn't want to shut down nicely on it's own, NO MERCY
+            "workers-kill-timeout": 3,
+            "workers": 1 if debug_server else 2,
+        }
+
+        if reload:
+            server_overrides["reload"] = True
+            server_overrides["reload-ignore-worker-failure"] = True
+
+        daemons: MutableSequence[tuple[str, Sequence[str]]] = []
+        kafka_consumers: set[str] = set()
+        containers: set[str] = set()
+        with get_docker_client() as docker:
+            containers = {c.name for c in docker.containers.list(filters={"status": "running"})}
+
+        if experimental_spa:
+            os.environ["SENTRY_UI_DEV_ONLY"] = "1"
+            if not watchers:
+                click.secho(
+                    "Using experimental SPA mode without watchers enabled has no effect",
+                    err=True,
+                    fg="yellow",
                 )
 
-    # A better log-format for local dev when running through honcho,
-    # but if there aren't any other daemons, we don't want to override.
-    if daemons:
-        uwsgi_overrides["log-format"] = "%(method) %(status) %(uri) %(proto) %(size)"
-    else:
-        uwsgi_overrides["log-format"] = "[%(ltime)] %(method) %(status) %(uri) %(proto) %(size)"
-
-    # Prevent logging of requests to specified endpoints.
-    #
-    # TODO: According to the docs, the final `log-drain` value is evaluated as a regex (and indeed,
-    # joining the options with `|` works), but no amount of escaping, not escaping, escaping the
-    # escaping, using raw strings, or any combo thereof seems to actually work if you include a
-    # regex pattern string in the list. Docs are here:
-    # https://uwsgi-docs.readthedocs.io/en/latest/Options.html?highlight=log-format#log-drain
-    if settings.DEVSERVER_REQUEST_LOG_EXCLUDES:
-        filters = settings.DEVSERVER_REQUEST_LOG_EXCLUDES
-        filter_pattern = "|".join(map(lambda s: re.escape(s), filters))
-        uwsgi_overrides["log-drain"] = filter_pattern
-
-    server_port = os.environ["SENTRY_BACKEND_PORT"]
-
-    if silo == "region":
-        os.environ["SENTRY_SILO_DEVSERVER"] = "1"
-        os.environ["SENTRY_SILO_MODE"] = "REGION"
-        os.environ["SENTRY_REGION"] = "us"
-        os.environ["SENTRY_REGION_SILO_PORT"] = str(server_port)
-        os.environ["SENTRY_CONTROL_SILO_PORT"] = str(ports["server"] + 1)
-        os.environ["SENTRY_DEVSERVER_BIND"] = f"127.0.0.1:{server_port}"
-        os.environ["UWSGI_HTTP_SOCKET"] = f"127.0.0.1:{ports['region.server']}"
-        os.environ["UWSGI_WORKERS"] = "8"
-        os.environ["UWSGI_THREADS"] = "2"
-
-    server = SentryHTTPServer(
-        host=host,
-        port=int(server_port),
-        extra_options=uwsgi_overrides,
-        debug=debug_server,
-    )
-
-    # If we don't need any other daemons, just launch a normal uwsgi webserver
-    # and avoid dealing with subprocesses
-    if not daemons and not silo:
-        server.run()
-
-    import sys
-    from subprocess import list2cmdline
-
-    from honcho.manager import Manager
-
-    os.environ["PYTHONUNBUFFERED"] = "true"
-
-    if debug_server:
-        threading.Thread(target=server.run).start()
-    else:
-        # Make sure that the environment is prepared before honcho takes over
-        # This sets all the appropriate uwsgi env vars, etc
-        server.prepare_environment()
-
-        if silo != "control":
-            daemons += [_get_daemon("server")]
-
-    cwd = os.path.realpath(os.path.join(settings.PROJECT_ROOT, os.pardir, os.pardir))
-
-    from sentry.runner.formatting import get_honcho_printer
-
-    honcho_printer = get_honcho_printer(prefix=prefix, pretty=pretty)
-
-    manager = Manager(honcho_printer)
-    for name, cmd in daemons:
-        quiet = bool(
-            name not in (settings.DEVSERVER_LOGS_ALLOWLIST or ())
-            and settings.DEVSERVER_LOGS_ALLOWLIST
-        )
-        manager.add_process(name, list2cmdline(cmd), quiet=quiet, cwd=cwd)
-
-    if silo == "control":
-        control_environ = {
-            "SENTRY_SILO_DEVSERVER": "1",
-            "SENTRY_SILO_MODE": "CONTROL",
-            "SENTRY_REGION": "",
-            "SENTRY_CONTROL_SILO_PORT": server_port,
-            "SENTRY_REGION_SILO_PORT": str(ports["region.server"]),
-            "SENTRY_DEVSERVER_BIND": f"127.0.0.1:{server_port}",
-            "UWSGI_HTTP_SOCKET": f"127.0.0.1:{ports['server']}",
-            "UWSGI_WORKERS": "8",
-            "UWSGI_THREADS": "2",
+        # Configure ports based on options and environment vars
+        # If present, webpack is given the 'bind' address as it proxies
+        # requests to the server instances.
+        # When we're running multiple servers control + region servers are offset
+        # from webpack and each other.
+        ports = {
+            "webpack": port,
+            "server": port + 1,
+            "region.server": port + 10,
         }
-        merged_env = os.environ.copy()
-        merged_env.update(control_environ)
-        control_services = ["server"]
-        if workers:
-            control_services.append("worker")
-        if celery_beat:
-            control_services.append("celery-beat")
+        if not watchers:
+            ports["server"] = ports["webpack"]
+            ports.pop("webpack")
 
-        for service in control_services:
-            name, cmd = _get_daemon(service)
-            name = f"control.{name}"
+        # Set ports to environment variables so that child processes can read them
+        os.environ["SENTRY_BACKEND_PORT"] = str(ports.get("server"))
+        if silo == "region":
+            os.environ["SENTRY_BACKEND_PORT"] = str(ports.get("region.server"))
+
+        server_port = os.environ["SENTRY_BACKEND_PORT"]
+
+        # We proxy all requests through webpacks devserver on the configured port.
+        # The backend is served on port+1 and is proxied via the webpack
+        # configuration.
+        if watchers:
+            daemons += settings.SENTRY_WATCHERS
+            os.environ["FORCE_WEBPACK_DEV_SERVER"] = "1"
+            os.environ["SENTRY_WEBPACK_PROXY_HOST"] = str(host)
+            os.environ["SENTRY_WEBPACK_PROXY_PORT"] = str(ports["webpack"])
+
+            # webpack and/or typescript is causing memory issues
+            os.environ["NODE_OPTIONS"] = (
+                os.environ.get("NODE_OPTIONS", "") + " --max-old-space-size=4096"
+            ).lstrip()
+
+        os.environ["SENTRY_USE_RELAY"] = "1" if settings.SENTRY_USE_RELAY else ""
+
+        if ingest and not workers:
+            if silo == "control":
+                # The control silo starts no ingest consumers, so --ingest only adds
+                # a taskworker. That worker fails region tasks with AvailabilityError.
+                click.echo("--ingest has no effect on the control silo, ignoring")
+            else:
+                click.echo("--ingest was provided, implicitly enabling --workers")
+                workers = True
+
+        if task_scheduler and silo != "control":
+            daemons.append(_get_daemon("taskworker-scheduler"))
+
+        if workers and silo != "control":
+            kafka_consumers.update(settings.DEVSERVER_START_KAFKA_CONSUMERS)
+
+            if settings.TASKWORKER_ALWAYS_EAGER:
+                raise click.ClickException(
+                    "Disable TASKWORKER_ALWAYS_EAGER in your settings file to spawn workers."
+                )
+
+            daemons.append(_get_taskworker_daemon(reload))
+
+            if settings.SENTRY_EVENTSTREAM in _POST_PROCESS_FORWARDER_EVENTSTREAMS:
+                kafka_consumers.add("post-process-forwarder-errors")
+                kafka_consumers.add("post-process-forwarder-transactions")
+                kafka_consumers.add("post-process-forwarder-issue-platform")
+
+            daemons.extend([_get_daemon(name) for name in settings.SENTRY_EXTRA_WORKERS])
+
+            if settings.SENTRY_USE_METRICS_DEV and settings.SENTRY_USE_RELAY:
+                kafka_consumers.add("ingest-metrics")
+
+            if settings.SENTRY_USE_UPTIME:
+                kafka_consumers.add("uptime-results")
+
+            if settings.SENTRY_USE_RELAY:
+                kafka_consumers.add("ingest-events")
+                kafka_consumers.add("ingest-attachments")
+                kafka_consumers.add("ingest-transactions")
+                kafka_consumers.add("ingest-monitors")
+                kafka_consumers.add("ingest-feedback-events")
+
+                kafka_consumers.add("monitors-clock-tick")
+                kafka_consumers.add("monitors-clock-tasks")
+                kafka_consumers.add("monitors-incident-occurrences")
+
+                # ingest-profiles is now handled by taskbroker passthrough mode
+                # via devservices (STREAM-1041)
+
+                if settings.SENTRY_USE_SPANS_BUFFER:
+                    kafka_consumers.add("process-spans")
+                    kafka_consumers.add("ingest-occurrences")
+
+            if occurrence_ingest:
+                kafka_consumers.add("ingest-occurrences")
+
+        kafka_container_name = "kafka-kafka-1"
+        kafka_is_running = kafka_container_name in containers
+
+        # Set up Kafka consumers if they are configured
+        consumer_daemons: list[tuple[str, Sequence[str]]] = []
+        if kafka_consumers:
+            kafka_container_warning_message = f"""
+    Devserver is configured to work with devservices. Looks like the `{kafka_container_name}` container is not running.
+    Please run `devservices up` to start it."""
+            if not kafka_is_running:
+                raise click.ClickException(
+                    f"""
+    Devserver is configured to start some kafka consumers, but Kafka
+    doesn't seem to be running.
+
+    The following consumers were intended to be started: {kafka_consumers}
+
+    Make sure you have:
+
+        SENTRY_USE_RELAY = True
+
+    or:
+
+        SENTRY_EVENTSTREAM = "sentry.eventstream.kafka.KafkaEventStream"
+
+    {kafka_container_warning_message}
+
+    Alternatively, run without --workers.
+            """
+                )
+
+            if dev_consumer:
+                consumer_daemons.append(
+                    (
+                        "dev-consumer",
+                        ["sentry", "run", "dev-consumer"] + list(kafka_consumers),
+                    )
+                )
+            else:
+                for name in kafka_consumers:
+                    consumer_daemons.append(
+                        (
+                            name,
+                            [
+                                "sentry",
+                                "run",
+                                "consumer",
+                                name,
+                                "--consumer-group=sentry-consumer",
+                                "--auto-offset-reset=latest",
+                                "--no-strict-offset-reset",
+                            ],
+                        )
+                    )
+
+        # A better log-format for local dev when running through honcho,
+        # but if there aren't any other daemons, we don't want to override.
+        if daemons or consumer_daemons:
+            server_overrides["log-format"] = "%(method)s %(status)d %(path)s %(proto)s"
+        else:
+            server_overrides["log-format"] = "[%(time)s] %(method)s %(status)d %(path)s %(proto)s"
+
+        server_port = os.environ["SENTRY_BACKEND_PORT"]
+
+        if silo == "region":
+            os.environ["SENTRY_SILO_DEVSERVER"] = "1"
+            os.environ["SENTRY_SILO_MODE"] = "REGION"
+            os.environ["SENTRY_REGION"] = "us"
+            os.environ["SENTRY_REGION_SILO_PORT"] = str(server_port)
+            os.environ["SENTRY_CONTROL_SILO_PORT"] = str(ports["server"] + 1)
+            os.environ["SENTRY_DEVSERVER_BIND"] = f"127.0.0.1:{server_port}"
+            os.environ["SENTRY_GRANIAN_WORKERS"] = "2"
+            server_port = str(ports["region.server"])
+
+        cwd = os.path.realpath(os.path.join(settings.PROJECT_ROOT, os.pardir, os.pardir))
+        topics_ready = Path(cwd, ".artifacts", "devserver-kafka-topics-ready")
+        topics_ready.parent.mkdir(parents=True, exist_ok=True)
+        topics_ready.unlink(missing_ok=True)
+
+        serve_in_process = not daemons and not consumer_daemons and not silo
+        if serve_in_process and kafka_is_running:
+            # A process, not a thread: Granian forks its workers, and a fork
+            # must not copy live Kafka client threads.
+            multiprocessing.get_context("fork").Process(
+                target=_create_kafka_topics_or_stop,
+                args=(topics_ready, sys.stderr, os.getpid()),
+                daemon=True,
+            ).start()
+
+        if debug_server or serve_in_process:
+            from sentry.runner import configure
+
+            # The web server runs in this process, so it needs the whole app.
+            configure()
+
+        server = SentryHTTPServer(
+            host=host,
+            port=int(server_port),
+            extra_options=server_overrides,
+            debug=debug_server,
+        )
+
+        # If we don't need any other daemons, just launch a normal webserver
+        # and avoid dealing with subprocesses
+        if serve_in_process:
+            server.run()
+            sys.exit()
+
+        from subprocess import list2cmdline
+
+        from honcho.manager import Manager
+
+        os.environ["PYTHONUNBUFFERED"] = "true"
+
+        if debug_server:
+            threading.Thread(target=server.run).start()
+        else:
+            # Make sure that the environment is prepared before honcho takes over
+            # This sets all the appropriate env vars, etc
+            skip_validation = "SENTRY_SKIP_BACKEND_VALIDATION" in os.environ
+            server.prepare_environment()
+            if not skip_validation:
+                # This process only loaded settings, so the children validate the backends.
+                del os.environ["SENTRY_SKIP_BACKEND_VALIDATION"]
+            os.environ["SENTRY_GRANIAN_PORT"] = str(server_port)
+            if reload:
+                os.environ["SENTRY_GRANIAN_RELOAD"] = "1"
+
+            if silo != "control":
+                daemons += [_get_daemon("server")]
+
+        from sentry.runner.formatting import TeeStream, get_honcho_printer
+
+        log_path = Path(
+            os.environ.get("SENTRY_DEV_LOG_FILE", os.path.join(cwd, ".artifacts", "dev.log"))
+        )
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_path, "w", encoding="utf-8")
+
+        output = TeeStream(sys.stdout, log_file)
+        honcho_printer = get_honcho_printer(prefix=prefix, pretty=pretty, output=output)
+
+        manager = Manager(honcho_printer)
+        commands = [(name, list2cmdline(cmd)) for name, cmd in daemons] + [
+            (name, _after_kafka_topics(topics_ready, list2cmdline(cmd)))
+            for name, cmd in consumer_daemons
+        ]
+        for name, command in commands:
             quiet = bool(
                 name not in (settings.DEVSERVER_LOGS_ALLOWLIST or ())
                 and settings.DEVSERVER_LOGS_ALLOWLIST
             )
-            manager.add_process(name, list2cmdline(cmd), quiet=quiet, cwd=cwd, env=merged_env)
+            manager.add_process(name, command, quiet=quiet, cwd=cwd)
 
-    manager.loop()
-    sys.exit(manager.returncode)
+        if silo == "control":
+            control_environ = {
+                "SENTRY_SILO_DEVSERVER": "1",
+                "SENTRY_SILO_MODE": "CONTROL",
+                "SENTRY_REGION": "",
+                "SENTRY_CONTROL_SILO_PORT": server_port,
+                "SENTRY_REGION_SILO_PORT": str(ports["region.server"]),
+                "SENTRY_DEVSERVER_BIND": f"127.0.0.1:{server_port}",
+                "SENTRY_GRANIAN_PORT": str(ports["server"]),
+                "SENTRY_GRANIAN_WORKERS": "2",
+            }
+            if apigw:
+                control_environ["SENTRY_CONTROL_SILO_PORT"] = str(int(server_port) + 1)
+                control_environ["SENTRY_DEVSERVER_BIND"] = f"127.0.0.1:{int(server_port) + 1}"
+                control_environ["SENTRY_GRANIAN_PORT"] = str(ports["server"] + 1)
+
+            merged_env = os.environ.copy()
+            merged_env.update(control_environ)
+            control_services = ["server"]
+            if workers:
+                control_services.append("taskworker")
+            if task_scheduler:
+                control_services.append("taskworker-scheduler")
+
+            for service in control_services:
+                if service == "taskworker":
+                    name, cmd = _get_taskworker_daemon(reload)
+                else:
+                    name, cmd = _get_daemon(service)
+                name = f"control.{name}"
+                quiet = bool(
+                    name not in (settings.DEVSERVER_LOGS_ALLOWLIST or ())
+                    and settings.DEVSERVER_LOGS_ALLOWLIST
+                )
+                manager.add_process(name, list2cmdline(cmd), quiet=quiet, cwd=cwd, env=merged_env)
+
+        if kafka_is_running:
+            threading.Thread(
+                target=_create_kafka_topics_or_stop,
+                args=(topics_ready, output, os.getpid()),
+                daemon=True,
+            ).start()
+        manager.loop()
+        sys.exit(manager.returncode)

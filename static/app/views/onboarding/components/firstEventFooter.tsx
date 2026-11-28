@@ -1,187 +1,151 @@
-import {useCallback} from 'react';
 import styled from '@emotion/styled';
+import {IconCheckmark} from '@sentry/icons/checkmark';
+import {useQuery} from '@tanstack/react-query';
 import type {Variants} from 'framer-motion';
 import {motion} from 'framer-motion';
 
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import Link from 'sentry/components/links/link';
-import {IconCheckmark} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import pulsingIndicatorStyles from 'sentry/styles/pulsingIndicator';
-import {space} from 'sentry/styles/space';
-import type {OnboardingRecentCreatedProject} from 'sentry/types/onboarding';
-import type {Organization} from 'sentry/types/organization';
-import {trackAnalytics} from 'sentry/utils/analytics';
-import testableTransition from 'sentry/utils/testableTransition';
-import CreateSampleEventButton from 'sentry/views/onboarding/createSampleEventButton';
-import {useOnboardingSidebar} from 'sentry/views/onboarding/useOnboardingSidebar';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Container, Flex, Grid, type GridProps} from '@sentry/scraps/layout';
 
-import GenericFooter from './genericFooter';
+import {CreateSampleEventButton} from 'sentry/components/onboarding/createSampleEventButton';
+import {useOnboardingContext} from 'sentry/components/onboarding/onboardingContext';
+import {PeekingBug} from 'sentry/components/peekingBug/peekingBug';
+import {t} from 'sentry/locale';
+import {pulsingIndicatorStyles} from 'sentry/styles/pulsingIndicator';
+import type {Group} from 'sentry/types/group';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {findFirstIssue} from 'sentry/utils/useEventWaiter';
+import {ONBOARDING_ENTER, ONBOARDING_STAGGER} from 'sentry/views/onboarding/animations';
+
+import {GridFooter} from './genericFooter';
 
 interface FirstEventFooterProps {
-  isLast: boolean;
   onClickSetupLater: () => void;
   organization: Organization;
-  project: OnboardingRecentCreatedProject;
+  project: Project;
+  leading?: React.ReactNode;
 }
 
-export default function FirstEventFooter({
+export function FirstEventFooter({
   organization,
   project,
   onClickSetupLater,
-  isLast,
+  leading,
 }: FirstEventFooterProps) {
-  const {activateSidebar} = useOnboardingSidebar();
+  const {discardOnboardingSession} = useOnboardingContext();
+  const {data: issues} = useQuery({
+    ...apiOptions.as<Group[]>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/issues/',
+      {
+        path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: project.slug},
+        staleTime: Infinity,
+      }
+    ),
 
-  const source = 'targeted_onboarding_first_event_footer';
+    enabled: !!project.firstEvent,
+  });
 
-  const getSecondaryCta = useCallback(() => {
-    // if hasn't sent first event, allow skiping.
-    // if last, no secondary cta
-    if (!project?.firstError && !isLast) {
-      return <Button onClick={onClickSetupLater}>{t('Next Platform')}</Button>;
-    }
-    return null;
-  }, [project?.firstError, isLast, onClickSetupLater]);
-
-  const getPrimaryCta = useCallback(() => {
-    // if hasn't sent first event, allow creation of sample error
-    if (!project?.firstError) {
-      return (
-        <CreateSampleEventButton
-          project={project}
-          source="targeted-onboarding"
-          priority="primary"
-        >
-          {t('View Sample Error')}
-        </CreateSampleEventButton>
-      );
-    }
-    return (
-      <LinkButton
-        onClick={() =>
-          trackAnalytics('growth.onboarding_take_to_error', {
-            organization: project.organization,
-            platform: project.platform,
-          })
-        }
-        to={`/organizations/${organization.slug}/issues/${
-          project?.firstIssue && 'id' in project.firstIssue
-            ? `${project.firstIssue.id}/`
-            : ''
-        }?referrer=onboarding-first-event-footer`}
-        priority="primary"
-      >
-        {t('Take me to my error')}
-      </LinkButton>
-    );
-  }, [project, organization.slug]);
+  const firstIssue =
+    project.firstEvent && issues ? findFirstIssue(issues, project.firstEvent) : undefined;
 
   return (
     <GridFooter>
-      <SkipOnboardingLink
-        onClick={() => {
-          trackAnalytics('growth.onboarding_clicked_skip', {
-            organization,
-            source,
-          });
-          activateSidebar();
-        }}
-        to={`/organizations/${organization.slug}/issues/?referrer=onboarding-first-event-footer-skip`}
-      >
-        {t('Skip Onboarding')}
-      </SkipOnboardingLink>
-      <StatusWrapper
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        variants={{
-          initial: {opacity: 0, y: -10},
-          animate: {
-            opacity: 1,
-            y: 0,
-            transition: testableTransition({
-              when: 'beforeChildren',
-              staggerChildren: 0.35,
-            }),
-          },
-          exit: {opacity: 0, y: 10},
-        }}
-      >
-        {project?.firstError ? (
-          <IconCheckmark isCircled color="green400" />
-        ) : (
-          <WaitingIndicator
-            variants={indicatorAnimation}
-            transition={testableTransition()}
-          />
+      <Flex align="center">{leading}</Flex>
+      <Flex align="center" justify="center">
+        {flexProps => (
+          <motion.div
+            {...flexProps}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            {...ONBOARDING_STAGGER}
+          >
+            {project.firstEvent ? (
+              <IconCheckmark variant="success" />
+            ) : (
+              <WaitingIndicator variants={indicatorAnimation} />
+            )}
+            <AnimatedText
+              errorReceived={!!project.firstEvent}
+              variants={indicatorAnimation}
+            >
+              {project.firstEvent ? t('Error Received') : t('Waiting for error')}
+            </AnimatedText>
+          </motion.div>
         )}
-        <AnimatedText
-          errorReceived={project?.firstError}
-          variants={indicatorAnimation}
-          transition={testableTransition()}
-        >
-          {project?.firstError ? t('Error Received') : t('Waiting for error')}
-        </AnimatedText>
-      </StatusWrapper>
-      <OnboardingButtonBar gap={2}>
-        {getSecondaryCta()}
-        {getPrimaryCta()}
+      </Flex>
+      <OnboardingButtonBar>
+        {/* if hasn't sent first event, allow leaving without giving up on setup */}
+        {project.firstEvent ? null : (
+          // Phones lack the width for two actions; the header Skip covers them.
+          <Container display={{zero: 'none', xs: 'block'}}>
+            <Button variant="transparent" onClick={onClickSetupLater}>
+              {t('Set up later')}
+            </Button>
+          </Container>
+        )}
+        {/* if hasn't sent first event, allow creation of sample error */}
+        {project.firstEvent ? (
+          <PeekingBug>
+            <LinkButton
+              onClick={event => {
+                trackAnalytics('onboarding.scm_take_to_error_clicked', {
+                  organization,
+                  platform: project.platform,
+                });
+                // A modified click opens the issue in a new tab and leaves this
+                // tab in onboarding, so only a plain click ends the session.
+                if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) {
+                  return;
+                }
+                discardOnboardingSession();
+              }}
+              to={
+                firstIssue
+                  ? `/organizations/${organization.slug}/issues/${firstIssue.id}/?referrer=onboarding-first-event-footer`
+                  : `/organizations/${organization.slug}/issues/?project=${project.id}&referrer=onboarding-first-event-footer`
+              }
+              variant="primary"
+            >
+              {t('Take me to my error')}
+            </LinkButton>
+          </PeekingBug>
+        ) : (
+          <PeekingBug>
+            <CreateSampleEventButton
+              project={project}
+              source="targeted-onboarding"
+              variant="primary"
+              hasScmOnboarding
+            >
+              {t('View Sample Error')}
+            </CreateSampleEventButton>
+          </PeekingBug>
+        )}
       </OnboardingButtonBar>
     </GridFooter>
   );
 }
 
-const OnboardingButtonBar = styled(ButtonBar)`
-  margin: ${space(2)} ${space(4)};
-  justify-self: end;
-  margin-left: auto;
-`;
+function OnboardingButtonBar(props: GridProps) {
+  return <Grid flow="column" align="center" gap="xl" justifySelf="end" {...props} />;
+}
 
 const AnimatedText = styled(motion.div, {
   shouldForwardProp: prop => prop !== 'errorReceived',
 })<{errorReceived: boolean}>`
-  margin-left: ${space(1)};
-  color: ${p => (p.errorReceived ? p.theme.successText : p.theme.pink400)};
+  margin-left: ${p => p.theme.space.md};
+  font-size: ${p => p.theme.font.size.md};
+  color: ${p =>
+    p.errorReceived ? p.theme.tokens.content.success : p.theme.colors.pink500};
 `;
 
-const indicatorAnimation: Variants = {
-  initial: {opacity: 0, y: -10},
-  animate: {opacity: 1, y: 0},
-  exit: {opacity: 0, y: 10},
-};
+const indicatorAnimation: Variants = ONBOARDING_ENTER.variants;
 
 const WaitingIndicator = styled(motion.div)`
   ${pulsingIndicatorStyles};
-  background-color: ${p => p.theme.pink300};
-`;
-
-const StatusWrapper = styled(motion.div)`
-  display: flex;
-  align-items: center;
-  font-size: ${p => p.theme.fontSizeMedium};
-  justify-content: center;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: none;
-  }
-`;
-
-const SkipOnboardingLink = styled(Link)`
-  margin: auto ${space(4)};
-  white-space: nowrap;
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: none;
-  }
-`;
-
-const GridFooter = styled(GenericFooter)`
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    display: flex;
-    flex-direction: row;
-    justify-content: end;
-  }
+  background-color: ${p => p.theme.colors.pink400};
 `;

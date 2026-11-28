@@ -18,11 +18,19 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "123", "quoted": false}
+              "value": {
+                "type": "valueText",
+                "value": "123",
+                "quoted": false
+              }
             },
             {
               "separator": ", ",
-              "value": {"type": "valueText", "value": "456", "quoted": false}
+              "value": {
+                "type": "valueText",
+                "value": "456",
+                "quoted": false
+              }
             }
           ]
         }
@@ -31,4 +39,3 @@
     ]
   }
 ]
-

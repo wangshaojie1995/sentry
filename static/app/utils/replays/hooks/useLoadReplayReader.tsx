@@ -1,17 +1,16 @@
 import {useMemo} from 'react';
 
 import type {Group} from 'sentry/types/group';
-import useReplayData from 'sentry/utils/replays/hooks/useReplayData';
-import ReplayReader from 'sentry/utils/replays/replayReader';
-import useOrganization from 'sentry/utils/useOrganization';
+import {parseEventTimestampMs} from 'sentry/utils/date/eventTimestampMs';
+import {ReplayReader} from 'sentry/utils/replays/replayReader';
+
+import {useReplayData} from './useReplayData';
 
 type Props = {
   orgSlug: string;
   replaySlug: string;
-  clipWindow?: {
-    endTimestampMs: number;
-    startTimestampMs: number;
-  };
+  clipWindow?: {endTimestampMs: number; startTimestampMs: number};
+  eventTimestampMs?: number;
   group?: Group;
 };
 
@@ -20,18 +19,25 @@ interface ReplayReaderResult extends ReturnType<typeof useReplayData> {
   replayId: string;
 }
 
-export default function useLoadReplayReader({
+export function useLoadReplayReader({
   orgSlug,
   replaySlug,
   clipWindow,
+  eventTimestampMs,
   group,
 }: Props): ReplayReaderResult {
   const replayId = parseReplayId(replaySlug);
 
-  const {attachments, errors, replayRecord, fetching, ...replayData} = useReplayData({
-    orgSlug,
-    replayId,
-  });
+  const {
+    attachments,
+    errors,
+    feedbackEvents,
+    replayRecord,
+    status,
+    isError,
+    isPending,
+    ...replayData
+  } = useReplayData({orgSlug, replayId});
 
   // get first error matching our group
   const firstMatchingError = useMemo(
@@ -42,7 +48,7 @@ export default function useLoadReplayReader({
   // if we don't have a clip window, we'll use the error time to create a clip window
   const memoizedClipWindow = useMemo(() => {
     const errorTime = firstMatchingError
-      ? new Date(firstMatchingError.timestamp)
+      ? parseEventTimestampMs(firstMatchingError.timestamp_ms)
       : undefined;
 
     return (
@@ -54,29 +60,39 @@ export default function useLoadReplayReader({
     );
   }, [clipWindow, firstMatchingError]);
 
-  const featureFlags = useOrganization().features;
-
-  const replay = useMemo(
-    () =>
-      ReplayReader.factory({
-        attachments,
-        clipWindow: memoizedClipWindow,
-        errors,
-        featureFlags,
-        fetching,
-        replayRecord,
-      }),
-    [attachments, memoizedClipWindow, errors, featureFlags, fetching, replayRecord]
-  );
+  const replay = useMemo(() => {
+    return replayRecord?.is_archived
+      ? null
+      : ReplayReader.factory({
+          attachments,
+          clipWindow: memoizedClipWindow,
+          errors,
+          feedbackEvents,
+          fetching: isPending,
+          replayRecord,
+          eventTimestampMs,
+        });
+  }, [
+    attachments,
+    memoizedClipWindow,
+    errors,
+    feedbackEvents,
+    isPending,
+    replayRecord,
+    eventTimestampMs,
+  ]);
 
   return {
     ...replayData,
     attachments,
     errors,
-    fetching,
+    feedbackEvents,
+    isError,
+    isPending,
     replay,
     replayId,
     replayRecord,
+    status,
   };
 }
 

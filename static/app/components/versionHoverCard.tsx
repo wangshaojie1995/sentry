@@ -1,42 +1,121 @@
 import {useMemo} from 'react';
 import styled from '@emotion/styled';
+import {useQuery} from '@tanstack/react-query';
 
-import AvatarList from 'sentry/components/avatar/avatarList';
-import Tag from 'sentry/components/badge/tag';
-import {LinkButton} from 'sentry/components/button';
-import {Flex} from 'sentry/components/container/flex';
-import {CopyToClipboardButton} from 'sentry/components/copyToClipboardButton';
-import {DateTime} from 'sentry/components/dateTime';
-import {Hovercard} from 'sentry/components/hovercard';
-import LastCommit from 'sentry/components/lastCommit';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import TimeSince from 'sentry/components/timeSince';
-import Version from 'sentry/components/version';
+import {AvatarList} from '@sentry/scraps/avatar';
+import {Tag} from '@sentry/scraps/badge';
+import {LinkButton} from '@sentry/scraps/button';
+import {CopyToClipboardButton} from '@sentry/scraps/clipboard';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {Flex, Stack} from '@sentry/scraps/layout';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Actor} from 'sentry/types/core';
 import type {Organization} from 'sentry/types/organization';
+import type {Deploy, Release} from 'sentry/types/release';
 import type {User} from 'sentry/types/user';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
+import {deploysApiOptions} from 'sentry/utils/deploysApiOptions';
 import {uniqueId} from 'sentry/utils/guid';
-import {useDeploys} from 'sentry/utils/useDeploys';
-import {useRelease} from 'sentry/utils/useRelease';
+import {releaseApiOptions} from 'sentry/utils/releaseApiOptions';
 import {useRepositories} from 'sentry/utils/useRepositories';
 import {parseVersion} from 'sentry/utils/versions/parseVersion';
 
-interface Props extends React.ComponentProps<typeof Hovercard> {
+import {Hovercard} from './hovercard';
+import {LastCommit} from './lastCommit';
+import {LoadingError} from './loadingError';
+import {LoadingIndicator} from './loadingIndicator';
+import {TimeSince} from './timeSince';
+import {Version} from './version';
+
+interface BodyProps {
   organization: Organization;
   projectSlug: string;
   releaseVersion: string;
 }
 
-function VersionHoverCard({
-  organization,
-  projectSlug,
+function VersionHoverCardDetails({
+  authors,
+  deploys,
+  release,
   releaseVersion,
-  ...hovercardProps
-}: Props) {
+}: {
+  authors: Array<Actor | User> | undefined;
+  deploys: Deploy[] | undefined;
+  release: Release | undefined;
+  releaseVersion: string;
+}) {
+  if (release === undefined || !defined(deploys)) {
+    return null;
+  }
+
+  const parsedVersion = parseVersion(releaseVersion);
+  const recentDeploysByEnvironment = deploys
+    .toSorted(
+      // Sorted by most recent deploy first
+      (a, b) => new Date(b.dateFinished).getTime() - new Date(a.dateFinished).getTime()
+    )
+    .slice(0, 3);
+
+  return (
+    <Stack gap="xl">
+      <Flex gap="xl" justify="between">
+        <div>
+          <h6>{t('New Issues')}</h6>
+          <CountSince>{release.newGroups}</CountSince>
+        </div>
+        <div>
+          <h6 style={{textAlign: 'right'}}>{t('Date Created')}</h6>
+          <DateTime date={release.dateCreated} />
+        </div>
+      </Flex>
+      {parsedVersion?.package && (
+        <Stack gap="xl" justify="between">
+          {parsedVersion.package && (
+            <div>
+              <h6>{t('Package')}</h6>
+              <div>{parsedVersion.package}</div>
+            </div>
+          )}
+          {release.commitCount > 0 ? (
+            <div>
+              <h6>
+                {release.commitCount}{' '}
+                {release.commitCount === 1 ? t('commit ') : t('commits ')} {t('by ')}{' '}
+                {release.authors.length}{' '}
+                {release.authors.length === 1 ? t('author') : t('authors')}{' '}
+              </h6>
+              <Flex paddingLeft="xs">
+                <AvatarList
+                  users={authors}
+                  avatarSize={25}
+                  tooltipOptions={{container: 'body'} as any}
+                  typeAvatars="authors"
+                />
+              </Flex>
+            </div>
+          ) : null}
+        </Stack>
+      )}
+      {release.lastCommit && <LastCommit commit={release.lastCommit} />}
+      {deploys.length > 0 && (
+        <Stack gap="xs">
+          <h6>{t('Deploys')}</h6>
+          {recentDeploysByEnvironment.map(deploy => {
+            return (
+              <Flex key={deploy.id} align="center" gap="md" justify="between">
+                <Tag variant="info">{deploy.environment}</Tag>
+                {deploy.dateFinished && <StyledTimeSince date={deploy.dateFinished} />}
+              </Flex>
+            );
+          })}
+        </Stack>
+      )}
+    </Stack>
+  );
+}
+
+function VersionHoverCardBody({organization, releaseVersion, projectSlug}: BodyProps) {
   const {
     data: repositories,
     isPending: isRepositoriesLoading,
@@ -46,151 +125,86 @@ function VersionHoverCard({
     data: release,
     isPending: isReleaseLoading,
     isError: isReleaseError,
-  } = useRelease({
-    orgSlug: organization.slug,
-    projectSlug,
-    releaseVersion,
-  });
+  } = useQuery(
+    releaseApiOptions({orgSlug: organization.slug, projectSlug, releaseVersion})
+  );
   const {
     data: deploys,
     isPending: isDeploysLoading,
     isError: isDeploysError,
-  } = useDeploys({
-    orgSlug: organization.slug,
-    releaseVersion,
-  });
+  } = useQuery(deploysApiOptions({orgSlug: organization.slug, releaseVersion}));
 
-  function getRepoLink() {
-    const orgSlug = organization.slug;
-    return {
-      header: null,
-      body: (
-        <ConnectRepo>
-          <h5>{t('Releases are better with commit data!')}</h5>
-          <p>
-            {t(
-              'Connect a repository to see commit info, files changed, and authors involved in future releases.'
-            )}
-          </p>
-          <LinkButton to={`/organizations/${orgSlug}/repos/`} priority="primary">
-            {t('Connect a repository')}
-          </LinkButton>
-        </ConnectRepo>
-      ),
-    };
-  }
+  const repoLink = (
+    <ConnectRepo>
+      <h5>{t('Releases are better with commit data!')}</h5>
+      <p>
+        {t(
+          'Connect a repository to see commit info, files changed, and authors involved in future releases.'
+        )}
+      </p>
+      <LinkButton to={`/settings/${organization.slug}/repos/`} variant="primary">
+        {t('Connect a repository')}
+      </LinkButton>
+    </ConnectRepo>
+  );
 
   const authors = useMemo(
     () =>
       release?.authors.map<Actor | User>(author =>
         // Add a unique id if missing
-        ({
-          ...author,
-          type: 'user',
-          id: 'id' in author ? author.id : uniqueId(),
-        })
+        ({...author, type: 'user', id: 'id' in author ? author.id : uniqueId()})
       ),
     [release?.authors]
   );
 
-  function getBody() {
-    if (release === undefined || !defined(deploys)) {
-      return {header: null, body: null};
-    }
-
-    const parsedVersion = parseVersion(releaseVersion);
-    const recentDeploysByEnvironment = deploys
-      .toSorted(
-        // Sorted by most recent deploy first
-        (a, b) => new Date(b.dateFinished).getTime() - new Date(a.dateFinished).getTime()
-      )
-      .slice(0, 3);
-
-    return {
-      header: <VersionHoverHeader releaseVersion={releaseVersion} />,
-      body: (
-        <Flex column gap={space(2)}>
-          <Flex gap={space(2)} justify="space-between">
-            <div>
-              <h6>{t('New Issues')}</h6>
-              <CountSince>{release.newGroups}</CountSince>
-            </div>
-            <div>
-              <h6 style={{textAlign: 'right'}}>{t('Date Created')}</h6>
-              <DateTime date={release.dateCreated} seconds={false} />
-            </div>
-          </Flex>
-          {parsedVersion?.package && (
-            <Flex gap={space(2)} justify="space-between">
-              {parsedVersion.package && (
-                <div>
-                  <h6>{t('Package')}</h6>
-                  <div>{parsedVersion.package}</div>
-                </div>
-              )}
-              <div>
-                <h6 style={{textAlign: parsedVersion.package ? 'right' : undefined}}>
-                  {release.commitCount}{' '}
-                  {release.commitCount !== 1 ? t('commits ') : t('commit ')} {t('by ')}{' '}
-                  {release.authors.length}{' '}
-                  {release.authors.length !== 1 ? t('authors') : t('author')}{' '}
-                </h6>
-                <AvatarList
-                  users={authors}
-                  avatarSize={25}
-                  tooltipOptions={{container: 'body'} as any}
-                  typeAvatars="authors"
-                />
-              </div>
-            </Flex>
-          )}
-          {release.lastCommit && <LastCommit commit={release.lastCommit} />}
-          {deploys.length > 0 && (
-            <Flex column gap={space(0.5)}>
-              <h6>{t('Deploys')}</h6>
-              {recentDeploysByEnvironment.map(deploy => {
-                return (
-                  <Flex
-                    key={deploy.id}
-                    align="center"
-                    gap={space(1)}
-                    justify="space-between"
-                  >
-                    <Tag type="highlight" textMaxWidth={150}>
-                      {deploy.environment}
-                    </Tag>
-                    {deploy.dateFinished && (
-                      <StyledTimeSince date={deploy.dateFinished} />
-                    )}
-                  </Flex>
-                );
-              })}
-            </Flex>
-          )}
-        </Flex>
-      ),
-    };
-  }
-
-  let header: React.ReactNode = null;
-  let body: React.ReactNode = null;
-
-  const loading = !!(isDeploysLoading || isReleaseLoading || isRepositoriesLoading);
+  const loading = isDeploysLoading || isReleaseLoading || isRepositoriesLoading;
   const error = isDeploysError ?? isReleaseError ?? isRepositoriesError;
   const hasRepos = repositories && repositories.length > 0;
 
   if (loading) {
-    body = <LoadingIndicator mini />;
-  } else if (error) {
-    body = <LoadingError />;
-  } else {
-    const renderObj: {body: React.ReactNode; header: React.ReactNode} =
-      hasRepos && release ? getBody() : getRepoLink();
-    header = renderObj.header;
-    body = renderObj.body;
+    return (
+      <Flex justify="center">
+        <LoadingIndicator mini />
+      </Flex>
+    );
+  }
+  if (error) {
+    return <LoadingError />;
   }
 
-  return <Hovercard {...hovercardProps} header={header} body={body} />;
+  return hasRepos && release ? (
+    <VersionHoverCardDetails
+      authors={authors}
+      deploys={deploys}
+      release={release}
+      releaseVersion={releaseVersion}
+    />
+  ) : (
+    repoLink
+  );
+}
+
+interface Props extends React.ComponentProps<typeof Hovercard>, BodyProps {}
+
+export function VersionHoverCard({
+  organization,
+  projectSlug,
+  releaseVersion,
+  ...hovercardProps
+}: Props) {
+  return (
+    <Hovercard
+      {...hovercardProps}
+      header={<VersionHoverHeader releaseVersion={releaseVersion} />}
+      body={
+        <VersionHoverCardBody
+          organization={organization}
+          projectSlug={projectSlug}
+          releaseVersion={releaseVersion}
+        />
+      }
+    />
+  );
 }
 
 interface VersionHoverHeaderProps {
@@ -199,46 +213,37 @@ interface VersionHoverHeaderProps {
 
 function VersionHoverHeader({releaseVersion}: VersionHoverHeaderProps) {
   return (
-    <Flex align="center" gap={space(0.5)}>
+    <Flex align="center" gap="xs">
       {t('Release:')}
-      <VersionWrapper>
+      <Flex justify="end" align="center" gap="xs">
         <StyledVersion version={releaseVersion} truncate anchor={false} />
         <CopyToClipboardButton
-          borderless
-          iconSize="xs"
+          variant="transparent"
           size="zero"
           text={releaseVersion}
+          aria-label={t('Copy release version to clipboard')}
         />
-      </VersionWrapper>
+      </Flex>
     </Flex>
   );
 }
 
-export default VersionHoverCard;
-
 const ConnectRepo = styled('div')`
-  padding: ${space(2)};
+  padding: ${p => p.theme.space.xl};
   text-align: center;
 `;
 
 const StyledTimeSince = styled(TimeSince)`
-  color: ${p => p.theme.gray300};
-  font-size: ${p => p.theme.fontSizeSmall};
-`;
-
-const VersionWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  gap: ${space(0.5)};
-  justify-content: flex-end;
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;
 
 const StyledVersion = styled(Version)`
   max-width: 190px;
-  font-weight: ${p => p.theme.fontWeightNormal};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
 `;
 
 const CountSince = styled('div')`
-  color: ${p => p.theme.headingColor};
-  font-size: ${p => p.theme.headerFontSize};
+  color: ${p => p.theme.tokens.content.primary};
+  font-size: ${p => p.theme.font.size.xl};
 `;

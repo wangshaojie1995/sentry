@@ -3,28 +3,31 @@ import {GroupFixture} from 'sentry-fixture/group';
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import IssueReplayCount from 'sentry/components/group/issueReplayCount';
-import useReplayCountForIssues from 'sentry/utils/replayCount/useReplayCountForIssues';
+import {useReplayCountForIssues} from 'sentry/utils/replayCount/useReplayCountForIssues';
+
+import {IssueReplayCount} from './issueReplayCount';
 
 jest.mock('sentry/utils/replayCount/useReplayCountForIssues');
 
 function mockCount(count: undefined | number) {
   const getReplayCountForIssue = jest.fn().mockReturnValue(count);
-  jest.mocked(useReplayCountForIssues).mockReturnValue({
-    getReplayCountForIssue,
-    getReplayCountForIssues: jest.fn(),
-    issueHasReplay: jest.fn(),
-    issuesHaveReplay: jest.fn(),
-  });
+  jest
+    .mocked(useReplayCountForIssues)
+    .mockReturnValue({
+      getReplayCountForIssue,
+      getReplayCountForIssues: jest.fn(),
+      issueHasReplay: jest.fn(),
+      issuesHaveReplay: jest.fn(),
+    });
   return getReplayCountForIssue;
 }
 
-describe('IssueReplayCount', function () {
+describe('IssueReplayCount', () => {
   const groupId = '3363325111';
   const group = GroupFixture({id: groupId});
-  const {organization, router} = initializeOrg();
+  const {organization} = initializeOrg();
 
-  it('does not render when a group has undefined count', async function () {
+  it('does not render when a group has undefined count', async () => {
     const mockGetReplayCountForIssue = mockCount(undefined);
 
     const {container} = render(<IssueReplayCount group={group} />);
@@ -36,7 +39,7 @@ describe('IssueReplayCount', function () {
     expect(mockGetReplayCountForIssue).toHaveBeenCalledWith(groupId, 'error');
   });
 
-  it('does not render when a group has a count of zero', async function () {
+  it('does not render when a group has a count of zero', async () => {
     const mockGetReplayCountForIssue = mockCount(0);
 
     const {container} = render(<IssueReplayCount group={group} />);
@@ -48,12 +51,10 @@ describe('IssueReplayCount', function () {
     expect(mockGetReplayCountForIssue).toHaveBeenCalledWith(groupId, 'error');
   });
 
-  it('renders the correct replay count', async function () {
+  it('renders the correct replay count', async () => {
     const mockGetReplayCountForIssue = mockCount(2);
 
-    const {container} = render(<IssueReplayCount group={group} />, {
-      router,
-    });
+    const {container} = render(<IssueReplayCount group={group} />);
 
     await waitFor(() => {
       expect(container).not.toBeEmptyDOMElement();

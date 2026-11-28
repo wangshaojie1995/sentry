@@ -1,57 +1,70 @@
+import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import ProjectAvatar from 'sentry/components/avatar/projectAvatar';
-import {Flex} from 'sentry/components/container/flex';
-import ShortId from 'sentry/components/group/inboxBadges/shortId';
-import Link from 'sentry/components/links/link';
-import TimeSince from 'sentry/components/timeSince';
-import {EmptyCell} from 'sentry/components/workflowEngine/gridCell/emptyCell';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Group} from 'sentry/types/group';
+import {ProjectAvatar} from '@sentry/scraps/avatar';
+import {Grid} from '@sentry/scraps/layout';
+import {Link} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
 
-export type IssueCellProps = {
-  disabled?: boolean;
-  group?: Group;
-};
+import {TimeSince} from 'sentry/components/timeSince';
+import {tct} from 'sentry/locale';
+import type {SimpleGroup} from 'sentry/types/group';
+import {getMessage, getTitle} from 'sentry/utils/events';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-export function IssueCell({group, disabled = false}: IssueCellProps) {
+import {EmptyCell} from './emptyCell';
+
+type IssueCellProps = {group: SimpleGroup | null; className?: string};
+
+export function IssueCell({group, className}: IssueCellProps) {
+  const organization = useOrganization();
+
   if (!group) {
     return <EmptyCell />;
   }
-  return (
-    <IssueWrapper to={'/issues/' + group.id} disabled={disabled}>
-      <ShortId
-        shortId={group.shortId}
-        avatar={<ProjectAvatar project={group.project} />}
-      />
 
-      <LastSeenWrapper gap={space(0.5)}>
-        {t('Last seen')}
-        <TimeSince
-          date={group.lastSeen}
-          liveUpdateInterval={'second'}
-          unitStyle="short"
-          disabledAbsoluteTooltip
-        />
-      </LastSeenWrapper>
+  const {title} = getTitle(group);
+  const message = getMessage(group);
+
+  return (
+    <IssueWrapper
+      to={`/organizations/${organization.slug}/issues/${group.id}/`}
+      className={className}
+    >
+      <Grid gap="xs" columns="auto 1fr">
+        <ProjectAvatar project={group.project} />
+        <Text data-group-title ellipsis>
+          {title}
+          {message ? `: ${message}` : ''}
+        </Text>
+      </Grid>
+      <Text variant="muted">
+        {tct('Last seen [time]', {
+          time: (
+            <TimeSince
+              date={group.lastSeen}
+              liveUpdateInterval="second"
+              unitStyle="short"
+              disabledAbsoluteTooltip
+            />
+          ),
+        })}
+      </Text>
     </IssueWrapper>
   );
 }
 
-const IssueWrapper = styled(Link)<{disabled: boolean}>`
-  color: ${p => (p.disabled ? p.theme.disabled : p.theme.textColor)};
-  font-size: ${p => p.theme.fontSizeMedium};
+const IssueWrapper = styled(Link)`
+  display: flex;
+  flex-direction: column;
+  gap: ${p => p.theme.space.sm};
+  flex: 1;
+  color: ${p => p.theme.tokens.content.secondary};
 
-  ${p =>
-    !p.disabled &&
-    `
-    &:hover {
-      color: ${p.theme.textColor};
+  ${p => css`
+    &:hover [data-group-title] {
+      color: ${p.theme.tokens.content.primary};
+      text-decoration: underline;
     }
   `}
-`;
-
-const LastSeenWrapper = styled(Flex)`
-  color: ${p => p.theme.subText};
 `;

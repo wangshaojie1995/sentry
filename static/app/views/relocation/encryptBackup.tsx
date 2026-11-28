@@ -1,13 +1,13 @@
+import {IconTerminal} from '@sentry/icons/terminal';
 import {motion} from 'framer-motion';
 
-import {IconTerminal} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import testableTransition from 'sentry/utils/testableTransition';
-import ContinueButton from 'sentry/views/relocation/components/continueButton';
-import RelocationCodeBlock from 'sentry/views/relocation/components/relocationCodeBlock';
-import StepHeading from 'sentry/views/relocation/components/stepHeading';
-import Wrapper from 'sentry/views/relocation/components/wrapper';
+import {CodeBlock} from '@sentry/scraps/codeBlock';
 
+import {t} from 'sentry/locale';
+
+import {ContinueButton} from './components/continueButton';
+import {StepHeading} from './components/stepHeading';
+import {Wrapper} from './components/wrapper';
 import type {StepProps} from './types';
 
 export function EncryptBackup(props: StepProps) {
@@ -19,7 +19,6 @@ export function EncryptBackup(props: StepProps) {
         {t('Create an encrypted backup of your current self-hosted instance')}
       </StepHeading>
       <motion.div
-        transition={testableTransition()}
         variants={{
           initial: {y: 30, opacity: 0},
           animate: {y: 0, opacity: 1},
@@ -33,7 +32,7 @@ export function EncryptBackup(props: StepProps) {
           <mark>self-hosted</mark>
           {t('install when you execute it.')}
         </p>
-        <RelocationCodeBlock
+        <CodeBlock
           dark
           language="bash"
           filename="TERMINAL"
@@ -41,7 +40,7 @@ export function EncryptBackup(props: StepProps) {
           hideCopyButton={false}
         >
           {code}
-        </RelocationCodeBlock>
+        </CodeBlock>
         <p className="encrypt-help">
           <b>{t('Understanding the command:')}</b>
         </p>
@@ -75,10 +74,8 @@ export function EncryptBackup(props: StepProps) {
             {t('for this command.')}
           </i>
         </p>
-        <ContinueButton priority="primary" onClick={() => props.onComplete()} />
+        <ContinueButton variant="primary" onClick={() => props.onComplete()} />
       </motion.div>
     </Wrapper>
   );
 }
-
-export default EncryptBackup;

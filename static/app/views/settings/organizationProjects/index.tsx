@@ -1,97 +1,75 @@
-import {Fragment, useMemo, useRef} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
-import debounce from 'lodash/debounce';
+import {useDebouncedCallback} from '@tanstack/react-pacer';
+import {keepPreviousData, useQuery} from '@tanstack/react-query';
+import {parseAsString, useQueryStates} from 'nuqs';
 
-import EmptyMessage from 'sentry/components/emptyMessage';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Pagination from 'sentry/components/pagination';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import PanelItem from 'sentry/components/panels/panelItem';
-import Placeholder from 'sentry/components/placeholder';
-import SearchBar from 'sentry/components/searchBar';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {Container, Flex} from '@sentry/scraps/layout';
+import {Pagination} from '@sentry/scraps/pagination';
+
+import {EmptyMessage} from 'sentry/components/emptyMessage';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
+import {PanelItem} from 'sentry/components/panels/panelItem';
+import {SearchBar} from 'sentry/components/searchBar';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {DEFAULT_DEBOUNCE_DURATION} from 'sentry/constants';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Project} from 'sentry/types/project';
-import {browserHistory} from 'sentry/utils/browserHistory';
+import type {Project, ProjectStats} from 'sentry/types/project';
+import {apiOptions, selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {getPaginationProps} from 'sentry/utils/pagination';
 import {sortProjects} from 'sentry/utils/project/sortProjects';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import {decodeScalar} from 'sentry/utils/queryString';
-import routeTitleGen from 'sentry/utils/routeTitle';
-import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import ProjectListItem from 'sentry/views/settings/components/settingsProjectItem';
-import CreateProjectButton from 'sentry/views/settings/organizationProjects/createProjectButton';
+import {routeTitleGen} from 'sentry/utils/routeTitle';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {ProjectItem} from 'sentry/views/settings/components/settingsProjectItem';
 
-import ProjectStatsGraph from './projectStatsGraph';
+import {CreateProjectButton} from './createProjectButton';
+import {ProjectStatsGraph} from './projectStatsGraph';
 
 const ITEMS_PER_PAGE = 50;
-
-type ProjectStats = Record<string, Required<Project['stats']>>;
+type ProjectListItem = Project & {stats?: ProjectStats};
 
 function OrganizationProjects() {
   const organization = useOrganization();
+  const [{query, cursor}, setSearchParams] = useQueryStates({
+    query: parseAsString.withDefault(''),
+    cursor: parseAsString,
+  });
 
-  const location = useLocation();
-  const query = decodeScalar(location.query.query, '');
-
-  const time = useRef(new Date().getTime());
   const {
-    data: projectList,
-    getResponseHeader,
+    data: projectListResponse,
     isPending,
     isError,
-  } = useApiQuery<Project[]>(
-    [
-      `/organizations/${organization.slug}/projects/`,
+  } = useQuery({
+    ...apiOptions.as<ProjectListItem[]>()(
+      '/organizations/$organizationIdOrSlug/projects/',
       {
+        path: {organizationIdOrSlug: organization.slug},
         query: {
-          ...location.query,
           query,
+          cursor: cursor ?? undefined,
           per_page: ITEMS_PER_PAGE,
+          statsPeriod: '24h',
+          collapse: ['latestDeploys', 'unusedFeatures'],
         },
-      },
-    ],
-    {staleTime: 0}
-  );
+        staleTime: 0,
+      }
+    ),
+    select: selectJsonWithHeaders,
+    placeholderData: keepPreviousData,
+  });
 
-  const {data: projectStats, isPending: isLoadingStats} = useApiQuery<ProjectStats>(
-    [
-      `/organizations/${organization.slug}/stats/`,
-      {
-        query: {
-          projectID: projectList?.map(p => p.id),
-          since: time.current / 1000 - 3600 * 24,
-          stat: 'generated',
-          group: 'project',
-        },
-      },
-    ],
-    {
-      staleTime: 60_000,
-      enabled: !!projectList,
-    }
-  );
-
-  const projectListPageLinks = getResponseHeader?.('Link');
+  const projectList = projectListResponse?.json;
+  const projectListPageLinks = projectListResponse?.headers.Link;
   const action = <CreateProjectButton />;
 
-  const debouncedSearch = useMemo(
-    () =>
-      debounce(
-        (searchQuery: string) =>
-          browserHistory.replace({
-            pathname: location.pathname,
-            query: {...location.query, query: searchQuery, cursor: undefined},
-          }),
-        DEFAULT_DEBOUNCE_DURATION
-      ),
-    [location.pathname, location.query]
+  const onSearch = useDebouncedCallback(
+    (searchQuery: string) => setSearchParams({query: searchQuery, cursor: null}),
+    {wait: DEFAULT_DEBOUNCE_DURATION}
   );
 
   return (
@@ -99,13 +77,21 @@ function OrganizationProjects() {
       <SentryDocumentTitle
         title={routeTitleGen(t('Projects'), organization.slug, false)}
       />
-      <SettingsPageHeader title="Projects" action={action} />
+      <SettingsPageHeader title="Projects" />
       <SearchWrapper>
-        <SearchBar
-          placeholder={t('Search Projects')}
-          onChange={debouncedSearch}
-          query={query}
-        />
+        <Flex align="center" gap="md">
+          <Container flex={1}>
+            {containerProps => (
+              <SearchBar
+                {...containerProps}
+                placeholder={t('Search Projects')}
+                onChange={onSearch}
+                query={query}
+              />
+            )}
+          </Container>
+          {action}
+        </Flex>
       </SearchWrapper>
       <Panel>
         <PanelHeader>{t('Projects')}</PanelHeader>
@@ -116,26 +102,26 @@ function OrganizationProjects() {
             sortProjects(projectList).map(project => (
               <GridPanelItem key={project.id}>
                 <ProjectListItemWrapper>
-                  <ProjectListItem project={project} organization={organization} />
+                  <ProjectItem project={project} organization={organization} />
                 </ProjectListItemWrapper>
                 <ProjectStatsGraphWrapper>
-                  {isLoadingStats && <Placeholder height="25px" />}
-                  {projectStats && (
-                    <ProjectStatsGraph
-                      key={project.id}
-                      project={project}
-                      stats={projectStats[project.id]}
-                    />
-                  )}
+                  <ProjectStatsGraph stats={project.stats} />
                 </ProjectStatsGraphWrapper>
               </GridPanelItem>
             ))}
-          {projectList && projectList.length === 0 && (
+          {projectList?.length === 0 && (
             <EmptyMessage>{t('No projects found.')}</EmptyMessage>
           )}
         </PanelBody>
       </Panel>
-      {projectListPageLinks && <Pagination pageLinks={projectListPageLinks} />}
+      {projectListPageLinks && (
+        <Pagination
+          {...getPaginationProps(projectListPageLinks)}
+          onCursor={nextCursor =>
+            setSearchParams({cursor: nextCursor ?? null}, {history: 'push'})
+          }
+        />
+      )}
     </Fragment>
   );
 }
@@ -143,7 +129,7 @@ function OrganizationProjects() {
 export default OrganizationProjects;
 
 const SearchWrapper = styled('div')`
-  margin-bottom: ${space(2)};
+  margin-bottom: ${p => p.theme.space.xl};
 `;
 
 const GridPanelItem = styled(PanelItem)`
@@ -153,12 +139,12 @@ const GridPanelItem = styled(PanelItem)`
 `;
 
 const ProjectListItemWrapper = styled('div')`
-  padding: ${space(2)};
+  padding: ${p => p.theme.space.xl};
   flex: 1;
 `;
 
 const ProjectStatsGraphWrapper = styled('div')`
-  padding: ${space(2)};
+  padding: ${p => p.theme.space.xl};
   width: 25%;
-  margin-left: ${space(2)};
+  margin-left: ${p => p.theme.space.xl};
 `;

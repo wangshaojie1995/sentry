@@ -1,18 +1,14 @@
-import type {EventSpanData} from 'sentry/views/performance/transactionSummary/transactionReplays/useReplaysFromTransaction';
-import type {ReplayListRecord} from 'sentry/views/replays/types';
+import type {ReplayListRecord} from 'sentry/views/explore/replays/types';
 
-type Opts = {
-  events: EventSpanData[];
-  replays: undefined | ReplayListRecord[];
-};
+import type {EventSpanData} from './useReplaysFromTransaction';
 
-export type ReplayListRecordWithTx = ReplayListRecord & {
-  txEvent: {[x: string]: any};
-};
+type Opts = {events: EventSpanData[]; replays: undefined | ReplayListRecord[]};
+
+export type ReplayListRecordWithTx = ReplayListRecord & {txEvent: Record<string, any>};
 
 type Return = undefined | ReplayListRecordWithTx[];
 
-function useReplaysWithTxData({events, replays}: Opts): Return {
+export function useReplaysWithTxData({events, replays}: Opts): Return {
   const replaysWithTx = replays?.map<ReplayListRecordWithTx>(replay => {
     const slowestEvent = events.reduce((slowest, event) => {
       if (event.replayId !== replay.id) {
@@ -28,13 +24,8 @@ function useReplaysWithTxData({events, replays}: Opts): Return {
         : slowest;
     }, {});
 
-    return {
-      ...replay,
-      txEvent: slowestEvent ?? {},
-    };
+    return {...replay, txEvent: slowestEvent ?? {}};
   });
 
   return replaysWithTx;
 }
-
-export default useReplaysWithTxData;

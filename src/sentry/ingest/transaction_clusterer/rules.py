@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 
 import sentry_sdk
+from sentry_sdk import traces
 
 from sentry.ingest.transaction_clusterer import ClustererNamespace
 from sentry.ingest.transaction_clusterer.datasource.redis import get_redis_client
@@ -53,6 +54,10 @@ class RedisRuleStore:
         data = client.hgetall(key)
         return {rule: int(timestamp) for rule, timestamp in data.items()}
 
+    def read_sorted(self, project: Project) -> list[tuple[ReplacementRule, int]]:
+        rule_set = self.read(project)
+        return _sort(rule_set)
+
     def write(self, project: Project, rules: RuleSet) -> None:
         client = get_redis_client()
         key = self._get_rules_key(project)
@@ -61,7 +66,8 @@ class RedisRuleStore:
             # to be consistent with other stores, clear previous hash entries:
             p.delete(key)
             if len(rules) > 0:
-                p.hmset(name=key, mapping=rules)  # type: ignore[arg-type]
+                p.hmset(name=key, mapping=rules)
+                p.expire(key, TRANSACTION_NAME_RULE_TTL_SECS)
             p.execute()
 
     def update_rule(self, project: Project, rule: str, last_used: int) -> None:
@@ -74,7 +80,10 @@ class RedisRuleStore:
         # There is no atomic "overwrite if exists" for hashes, so fetch keys first:
         existing_rules = client.hkeys(key)
         if rule in existing_rules:
-            client.hset(key, rule, last_used)
+            with client.pipeline() as p:
+                p.hset(key, rule, last_used)
+                p.expire(key, TRANSACTION_NAME_RULE_TTL_SECS)
+                p.execute()
 
 
 class ProjectOptionRuleStore:
@@ -92,14 +101,10 @@ class ProjectOptionRuleStore:
         self.last_read = rules
         return rules
 
-    def _sort(self, rules: RuleSet) -> list[tuple[ReplacementRule, int]]:
-        """Sort rules by number of slashes, i.e. depth of the rule"""
-        return sorted(rules.items(), key=lambda p: p[0].count("/"), reverse=True)
-
     def write(self, project: Project, rules: RuleSet) -> None:
         """Writes the rules to project options, sorted by depth."""
         # we make sure the database stores lists such that they are json round trippable
-        converted_rules = [list(tup) for tup in self._sort(rules)]
+        converted_rules = [list(tup) for tup in _sort(rules)]
 
         # Track the number of rules per project.
         metrics.distribution(self._tracker, len(converted_rules))
@@ -145,8 +150,10 @@ class CompositeRuleStore:
         sorted_rules = [rule for rule in sorted_rules if rule[1] >= last_seen_deadline]
 
         if self.MERGE_MAX_RULES < len(rules):
-            sentry_sdk.set_measurement("discarded_rules", len(rules) - self.MERGE_MAX_RULES)
-            sentry_sdk.Scope.get_isolation_scope().set_context(
+            span = traces.get_current_span()
+            if span:
+                span.set_attribute("discarded_rules", len(rules) - self.MERGE_MAX_RULES)
+            sentry_sdk.get_isolation_scope().set_context(
                 "clustering_rules_max",
                 {
                     "num_existing_rules": len(rules),
@@ -154,7 +161,17 @@ class CompositeRuleStore:
                     "discarded_rules": sorted_rules[self.MERGE_MAX_RULES :],
                 },
             )
+            sentry_sdk.get_isolation_scope().set_attribute(
+                "clustering_rules_max.num_existing_rules", len(rules)
+            )
+            sentry_sdk.get_isolation_scope().set_attribute(
+                "clustering_rules_max.max_amount", self.MERGE_MAX_RULES
+            )
+            sentry_sdk.get_isolation_scope().set_attribute(
+                "clustering_rules_max.discarded_rules", repr(sorted_rules[self.MERGE_MAX_RULES :])
+            )
             sentry_sdk.set_tag("namespace", self._namespace.value.name)
+            sentry_sdk.set_attribute("namespace", self._namespace.value.name)
             sentry_sdk.capture_message("Clusterer discarded rules", level="warning")
             sorted_rules = sorted_rules[: self.MERGE_MAX_RULES]
 
@@ -176,6 +193,11 @@ def _now() -> int:
     return int(datetime.now(timezone.utc).timestamp())
 
 
+def _sort(rules: RuleSet) -> list[tuple[ReplacementRule, int]]:
+    """Sort rules by number of slashes, i.e. depth of the rule"""
+    return sorted(rules.items(), key=lambda p: p[0].count("/"), reverse=True)
+
+
 def get_rules(namespace: ClustererNamespace, project: Project) -> RuleSet:
     """Get rules from project options."""
     return ProjectOptionRuleStore(namespace).read(project)
@@ -194,7 +216,7 @@ def get_sorted_rules(
     The rules are fetched from project options rather than redis, because
     project options is the more persistent store.
 
-    The rules are ordered by specifity, meaning that rules that go deeper
+    The rules are ordered by specificity, meaning that rules that go deeper
     into the URL tree occur first.
     """
     return ProjectOptionRuleStore(namespace).read_sorted(project)

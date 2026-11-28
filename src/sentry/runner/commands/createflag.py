@@ -1,9 +1,11 @@
+import dataclasses
 from datetime import date
+from typing import Any
 
 import click
+import yaml
+from sentry_options import condition_operators
 
-from flagpole import Feature, Segment
-from flagpole.conditions import ConditionBase, ConditionOperatorKind, condition_from_dict
 from sentry.runner.decorators import configuration
 
 valid_scopes = ["organizations", "projects"]
@@ -18,11 +20,48 @@ hardcoded_condition_properties = {
     "user_email",
 }
 
+
+@dataclasses.dataclass(frozen=True)
+class Condition:
+    property: str
+    value: Any
+    operator: str
+
+
+@dataclasses.dataclass
+class Segment:
+    name: str
+    conditions: list[Condition] = dataclasses.field(default_factory=list)
+    rollout: int = 100
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnerInfo:
+    team: str
+    email: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Feature:
+    name: str
+    owner: OwnerInfo
+    created_at: str
+    segments: list[Segment] = dataclasses.field(default_factory=list)
+    enabled: bool = True
+
+    def to_yaml_str(self) -> str:
+        config = dataclasses.asdict(self)
+        name = config.pop("name")
+        # Indent one level so the output pastes under `options:` in flagpole.yaml.
+        dump = yaml.dump({"dummy": {name: config}})
+        return "\n".join(dump.split("\n")[1:])
+
+
 feature_scopes_choices = click.Choice(valid_scopes)
-condition_type_choices = click.Choice([op.value for op in ConditionOperatorKind])
+condition_type_choices = click.Choice(condition_operators())
 
 
-def condition_wizard(display_sample_condition_properties: bool = False) -> ConditionBase:
+def condition_wizard(display_sample_condition_properties: bool = False) -> Condition:
     if display_sample_condition_properties:
         click.echo("Here are some example condition properties available:\n")
         for property_name in hardcoded_condition_properties:
@@ -32,15 +71,12 @@ def condition_wizard(display_sample_condition_properties: bool = False) -> Condi
     property_name = click.prompt("Context property name", type=str)
     operator_kind = click.prompt("Operator type", type=condition_type_choices, show_choices=True)
 
-    value: str | list[str] = ""
-    if operator_kind in {ConditionOperatorKind.IN, ConditionOperatorKind.NOT_IN}:
-        value = []
-    condition = {
-        "property": property_name,
-        "operator": operator_kind,
-        "value": value,
-    }
-    return condition_from_dict(condition)
+    list_operators = {"in", "not_in", "matches", "not_matches"}
+    return Condition(
+        property=property_name,
+        operator=operator_kind,
+        value=[] if operator_kind in list_operators else "",
+    )
 
 
 def segment_wizard() -> list[Segment]:
@@ -127,7 +163,7 @@ def createflag(
             segments = segment_wizard()
         feature = Feature(
             name=f"feature.{scope}:{name}",
-            owner=owner,
+            owner=OwnerInfo(team=owner),
             segments=segments,
             created_at=date.today().isoformat(),
         )
@@ -137,3 +173,77 @@ def createflag(
     click.echo("")
     click.echo("=== GENERATED YAML ===\n")
     click.echo(feature.to_yaml_str())
+
+
+@click.command()
+@click.option("--slug", default=None, help="Slug of the GroupType")
+@click.option("--owner", default=None, help="The team name or email address of the feature owner.")
+@configuration
+def createissueflag(
+    slug: str | None,
+    owner: str | None,
+) -> None:
+    """Create a new Flagpole feature flag."""
+    from sentry.issues.grouptype import registry
+
+    try:
+        if not slug:
+            slug = click.prompt("GroupType slug", type=str)
+
+        assert slug, "Feature must have a non-empty string for 'slug'"
+        group_type = registry.get_by_slug(slug)
+        assert group_type, (
+            f"Invalid GroupType slug. Valid grouptypes: {[gt.slug for gt in registry.all()]}"
+        )
+
+        if not owner:
+            entered_owner = click.prompt("Owner (team name or email address)", type=str)
+            owner = entered_owner.strip()
+
+        assert owner, "Feature must have a non-empty string for 'owner'"
+
+        segments = [
+            Segment(
+                name="LA",
+                rollout=0,
+                conditions=[
+                    Condition(
+                        property="organization_slug",
+                        value=["sentry", "sentry-eu", "sentry-sdks", "sentry-st"],
+                        operator="in",
+                    )
+                ],
+            ),
+            Segment(
+                name="EA",
+                rollout=0,
+                conditions=[
+                    Condition(
+                        property="organization_is-early-adopter",
+                        value=True,
+                        operator="equals",
+                    )
+                ],
+            ),
+            Segment(
+                name="GA",
+                rollout=0,
+            ),
+        ]
+
+        click.echo("")
+        click.echo("=== GENERATED YAML ===\n")
+        for feature_name in [
+            *group_type.build_visible_feature_name(),
+            group_type.build_ingest_feature_name(),
+            group_type.build_post_process_group_feature_name(),
+        ]:
+            feature = Feature(
+                name=f"feature.{feature_name}",
+                owner=OwnerInfo(team=owner),
+                segments=segments,
+                created_at=date.today().isoformat(),
+            )
+            click.echo(feature.to_yaml_str())
+    except Exception as err:
+        raise click.ClickException(f"{err}")

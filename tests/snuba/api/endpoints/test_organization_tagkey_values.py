@@ -2,9 +2,12 @@ import datetime
 import uuid
 from datetime import timedelta, timezone
 from functools import cached_property
+from typing import Any
 
 from django.urls import reverse
+from rest_framework.response import Response
 
+from sentry.models.project import Project
 from sentry.replays.testutils import mock_replay
 from sentry.search.events.constants import RELEASE_ALIAS, SEMVER_ALIAS
 from sentry.snuba.dataset import Dataset
@@ -17,7 +20,7 @@ from tests.sentry.issues.test_utils import OccurrenceTestMixin
 class OrganizationTagKeyTestCase(APITestCase, SnubaTestCase):
     endpoint = "sentry-api-0-organization-tagkey-values"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.min_ago = before_now(minutes=1)
         self.day_ago = before_now(days=1)
@@ -27,20 +30,20 @@ class OrganizationTagKeyTestCase(APITestCase, SnubaTestCase):
         self.create_member(organization=self.org, user=user, teams=[self.team])
         self.login_as(user=user)
 
-    def get_response(self, key, **kwargs):
+    def get_response(self, key: str, **kwargs: Any) -> Response:
         return super().get_response(self.org.slug, key, **kwargs)
 
-    def run_test(self, key, expected, **kwargs):
+    def run_test(self, key: str, expected: list[tuple[object, ...]], **kwargs: Any) -> None:
         response = self.get_success_response(key, **kwargs)
         assert [(val["value"], val["count"]) for val in response.data] == expected
 
     @cached_property
-    def project(self):
+    def project(self) -> Project:
         return self.create_project(organization=self.org, teams=[self.team])
 
 
 class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
-    def test_simple(self):
+    def test_simple(self) -> None:
         self.store_event(
             data={"timestamp": self.day_ago.isoformat(), "tags": {"fruit": "apple"}},
             project_id=self.project.id,
@@ -66,7 +69,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
         assert response.status_code == 200, response.content
         self.run_test("fruit", expected=[("orange", 2), ("apple", 1)])
 
-    def test_env(self):
+    def test_env(self) -> None:
         env2 = self.create_environment()
         self.store_event(
             data={"timestamp": self.day_ago.isoformat(), "tags": {"fruit": "apple"}},
@@ -98,7 +101,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             expected=[("apple", 1)],
         )
 
-    def test_env_with_order_by_count(self):
+    def test_env_with_order_by_count(self) -> None:
         # this set of tags has count 5 and but very old
         for minute in range(1, 6):
             self.store_event(
@@ -134,7 +137,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             sort="-count",
         )
 
-    def test_invalid_sort_field(self):
+    def test_invalid_sort_field(self) -> None:
         self.store_event(
             data={"timestamp": self.day_ago.isoformat(), "tags": {"fruit": "apple"}},
             project_id=self.project.id,
@@ -145,7 +148,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             "detail": "Invalid sort parameter. Please use one of: -last_seen or -count"
         }
 
-    def test_semver_with_env(self):
+    def test_semver_with_env(self) -> None:
         env = self.create_environment(name="dev", project=self.project)
         env1 = self.create_environment(name="prod", project=self.project)
 
@@ -160,12 +163,12 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             SEMVER_ALIAS, qs_params={"query": "1.", "environment": [env1.name]}, expected=[]
         )
 
-    def test_bad_key(self):
+    def test_bad_key(self) -> None:
         response = self.get_response("fr uit")
         assert response.status_code == 400, response.content
         assert response.data == {"detail": 'Invalid tag key format for "fr uit"'}
 
-    def test_snuba_column(self):
+    def test_snuba_column(self) -> None:
         self.store_event(
             data={"timestamp": self.day_ago.isoformat(), "user": {"email": "foo@example.com"}},
             project_id=self.project.id,
@@ -193,7 +196,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             expected=[("baz@example.com", 2), ("bar@example.com", 1), ("foo@example.com", 1)],
         )
 
-    def test_release(self):
+    def test_release(self) -> None:
         self.store_event(
             data={"timestamp": self.day_ago.isoformat(), "tags": {"sentry:release": "3.1.2"}},
             project_id=self.project.id,
@@ -215,7 +218,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
         )
         self.run_test("release", expected=[("5.1.2", 1), ("4.1.2", 1), ("3.1.2", 2)])
 
-    def test_user_tag(self):
+    def test_user_tag(self) -> None:
         self.store_event(
             data={"tags": {"sentry:user": "1"}, "timestamp": self.day_ago.isoformat()},
             project_id=self.project.id,
@@ -234,7 +237,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
         )
         self.run_test("user", expected=[("3", 1), ("2", 1), ("1", 2)])
 
-    def test_project_id(self):
+    def test_project_id(self) -> None:
         other_org = self.create_organization()
         other_project = self.create_project(organization=other_org)
         self.store_event(data={"timestamp": self.day_ago.isoformat()}, project_id=self.project.id)
@@ -242,7 +245,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
         self.store_event(data={"timestamp": self.day_ago.isoformat()}, project_id=other_project.id)
         self.run_test("project.id", expected=[])
 
-    def test_project_name(self):
+    def test_project_name(self) -> None:
         other_org = self.create_organization()
         other_project = self.create_project(organization=other_org)
         self.store_event(data={"timestamp": self.day_ago.isoformat()}, project_id=self.project.id)
@@ -259,7 +262,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             "project", qs_params={"includeTransactions": "1"}, expected=[(self.project.slug, 2)]
         )
 
-    def test_project_name_with_query(self):
+    def test_project_name_with_query(self) -> None:
         other_project = self.create_project(organization=self.org, name="test1")
         other_project2 = self.create_project(organization=self.org, name="test2")
         self.create_project(organization=self.org, name="test3")
@@ -288,17 +291,17 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
         )
         self.run_test("project", qs_params={"includeTransactions": "1", "query": "z"}, expected=[])
 
-    def test_array_column(self):
+    def test_array_column(self) -> None:
         for i in range(3):
             self.store_event(
                 data={"timestamp": self.day_ago.isoformat()}, project_id=self.project.id
             )
         self.run_test("error.type", expected=[])
 
-    def test_no_projects(self):
+    def test_no_projects(self) -> None:
         self.run_test("fruit", expected=[])
 
-    def test_disabled_tag_keys(self):
+    def test_disabled_tag_keys(self) -> None:
         self.store_event(
             data={"timestamp": self.day_ago.isoformat(), "tags": {"fruit": "apple"}},
             project_id=self.project.id,
@@ -310,7 +313,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
         self.run_test("time", expected=[])
         self.run_test("time", qs_params={"query": "z"}, expected=[])
 
-    def test_group_id_tag(self):
+    def test_group_id_tag(self) -> None:
         self.store_event(
             data={
                 "timestamp": (self.day_ago - timedelta(minutes=1)).isoformat(),
@@ -320,7 +323,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
         )
         self.run_test("group_id", expected=[("not-a-group-id-but-a-string", 1)])
 
-    def test_user_display(self):
+    def test_user_display(self) -> None:
         self.store_event(
             data={
                 "timestamp": (self.day_ago - timedelta(minutes=1)).isoformat(),
@@ -366,7 +369,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             "user.display", qs_params={"includeTransactions": "1", "query": "bar"}, expected=[]
         )
 
-    def test_semver(self):
+    def test_semver(self) -> None:
         self.create_release(version="test@1.0.0.0")
         self.create_release(version="test@2.0.0.0")
         self.run_test(SEMVER_ALIAS, expected=[("2.0.0.0", None), ("1.0.0.0", None)])
@@ -376,7 +379,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             SEMVER_ALIAS, query="test", expected=[("test@2.0.0.0", None), ("test@1.0.0.0", None)]
         )
 
-    def test_release_filter_for_all_releases(self):
+    def test_release_filter_for_all_releases(self) -> None:
         self.create_release(version="aaa@1.0")
         self.create_release(version="aab@1.0")
         self.create_release(version="aba@1.0")
@@ -415,7 +418,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             expected=[("aba@1.0", None)],
         )
 
-    def test_release_filter_for_all_releases_with_env_and_project_filters(self):
+    def test_release_filter_for_all_releases_with_env_and_project_filters(self) -> None:
         proj2 = self.create_project()
 
         env1 = self.create_environment(name="dev", project=self.project)
@@ -459,7 +462,7 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             expected=[("aaa@1.0", None), ("aba@1.0", None)],
         )
 
-    def test_simple_flags(self):
+    def test_simple_flags(self) -> None:
         self.store_event(
             data={
                 "contexts": {"flags": {"values": [{"flag": "abc", "result": True}]}},
@@ -475,24 +478,23 @@ class OrganizationTagKeyValuesTest(OrganizationTagKeyTestCase):
             project_id=self.project.id,
         )
 
-        with self.feature({"organizations:feature-flag-autocomplete": True}):
-            url = reverse(
-                "sentry-api-0-organization-tagkey-values",
-                kwargs={"organization_id_or_slug": self.org.slug, "key": "abc"},
-            )
-            response = self.client.get(url + "?useFlagsBackend=1")
-            assert response.status_code == 200
-            assert len(response.data) == 2
+        url = reverse(
+            "sentry-api-0-organization-tagkey-values",
+            kwargs={"organization_id_or_slug": self.org.slug, "key": "abc"},
+        )
+        response = self.client.get(url + "?useFlagsBackend=1")
+        assert response.status_code == 200
+        assert len(response.data) == 2
 
-            results = sorted(response.data, key=lambda i: i["value"])
-            assert results[0]["value"] == "false"
-            assert results[1]["value"] == "true"
-            assert results[0]["count"] == 1
-            assert results[1]["count"] == 1
+        results = sorted(response.data, key=lambda i: i["value"])
+        assert results[0]["value"] == "false"
+        assert results[1]["value"] == "true"
+        assert results[0]["count"] == 1
+        assert results[1]["count"] == 1
 
 
 class TransactionTagKeyValues(OrganizationTagKeyTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         data = load_data("transaction", timestamp=before_now(minutes=1))
         data.update(
@@ -503,11 +505,14 @@ class TransactionTagKeyValues(OrganizationTagKeyTestCase):
         )
         self.store_event(data, project_id=self.project.id)
         self.transaction = data.copy()
+        # Compute both timestamps from the same base to get an exact 5000ms duration
+        end_time = before_now(seconds=30)
+        start_time = end_time - timedelta(seconds=5)
         self.transaction.update(
             {
                 "transaction": "/city_by_code/",
-                "timestamp": before_now(seconds=30).isoformat(),
-                "start_timestamp": before_now(seconds=35).isoformat(),
+                "timestamp": end_time.isoformat(),
+                "start_timestamp": start_time.isoformat(),
             }
         )
         self.transaction["contexts"]["trace"].update(
@@ -524,24 +529,24 @@ class TransactionTagKeyValues(OrganizationTagKeyTestCase):
             project_id=self.project.id,
         )
 
-    def run_test(self, key, expected, **kwargs):
+    def run_test(self, key: str, expected: list[tuple[object, ...]], **kwargs: Any) -> None:
         # all tests here require that we search in transactions so make that the default here
         qs_params = kwargs.get("qs_params", {})
         qs_params["includeTransactions"] = "1"
         kwargs["qs_params"] = qs_params
         super().run_test(key, expected, **kwargs)
 
-    def test_status(self):
-        self.run_test("transaction.status", expected=[("unknown", 1), ("ok", 1)])
+    def test_status(self) -> None:
+        self.run_test("transaction.status", expected=[("internal_error", 1), ("ok", 1)])
         self.run_test(
             "transaction.status",
             qs_params={"query": "o"},
-            expected=[("unknown", 1), ("ok", 1)],
+            expected=[("internal_error", 1), ("ok", 1)],
         )
-        self.run_test("transaction.status", qs_params={"query": "ow"}, expected=[("unknown", 1)])
+        self.run_test("transaction.status", qs_params={"query": "ow"}, expected=[])
         self.run_test("transaction.status", qs_params={"query": "does-not-exist"}, expected=[])
 
-    def test_op(self):
+    def test_op(self) -> None:
         self.run_test("transaction.op", expected=[("bar.server", 1), ("http.server", 1)])
         self.run_test(
             "transaction.op",
@@ -550,24 +555,24 @@ class TransactionTagKeyValues(OrganizationTagKeyTestCase):
         )
         self.run_test("transaction.op", qs_params={"query": "bar"}, expected=[("bar.server", 1)])
 
-    def test_duration(self):
+    def test_duration(self) -> None:
         self.run_test("transaction.duration", expected=[("5000", 1), ("3000", 1)])
         self.run_test("transaction.duration", qs_params={"query": "5001"}, expected=[("5000", 1)])
         self.run_test("transaction.duration", qs_params={"query": "50"}, expected=[])
 
-    def test_measurements(self):
+    def test_measurements(self) -> None:
         self.run_test("measurements.lcp", expected=[("2500.0", 2)])
         self.run_test("measurements.lcp", qs_params={"query": "2501"}, expected=[("2500.0", 2)])
         self.run_test("measurements.lcp", qs_params={"query": "25"}, expected=[])
         self.run_test("measurements.foo", expected=[])
 
-    def test_span_ops_breakdowns(self):
+    def test_span_ops_breakdowns(self) -> None:
         self.run_test("spans.http", expected=[("1500.0", 2)])
         self.run_test("spans.http", qs_params={"query": "1501"}, expected=[("1500.0", 2)])
         self.run_test("spans.http", qs_params={"query": "15"}, expected=[])
         self.run_test("spans.bar", expected=[])
 
-    def test_transaction_title(self):
+    def test_transaction_title(self) -> None:
         self.run_test("transaction", expected=[("/city_by_code/", 1), ("/country_by_code/", 1)])
         self.run_test(
             "transaction",
@@ -576,7 +581,7 @@ class TransactionTagKeyValues(OrganizationTagKeyTestCase):
         )
         self.run_test("transaction", qs_params={"query": "city"}, expected=[("/city_by_code/", 1)])
 
-    def test_invalid_keys(self):
+    def test_invalid_keys(self) -> None:
         self.run_test("trace.parent_span", expected=[])
         self.run_test("trace.span", expected=[])
         self.run_test("trace", expected=[])
@@ -584,7 +589,7 @@ class TransactionTagKeyValues(OrganizationTagKeyTestCase):
         self.run_test("profile_id", expected=[])
         self.run_test("replay_id", expected=[])
 
-    def test_boolean_fields(self):
+    def test_boolean_fields(self) -> None:
         self.run_test("error.handled", expected=[("true", None), ("false", None)])
         self.run_test("error.unhandled", expected=[("true", None), ("false", None)])
         self.run_test("error.main_thread", expected=[("true", None), ("false", None)])
@@ -592,7 +597,7 @@ class TransactionTagKeyValues(OrganizationTagKeyTestCase):
 
 
 class ReplayOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, ReplaysSnubaTestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         replay1_id = uuid.uuid4().hex
         replay2_id = uuid.uuid4().hex
@@ -684,27 +689,29 @@ class ReplayOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, ReplaysSnub
             )
         )
 
-    def get_replays_response(self, key, kwargs):
+    def get_replays_response(self, key: str, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         qs_params = kwargs.get("qs_params", {})
         qs_params["includeReplays"] = "1"
         kwargs["qs_params"] = qs_params
         response = self.get_success_response(key, **kwargs)
         return sorted(response.data, key=lambda x: x["value"])
 
-    def run_test(self, key, expected, **kwargs):
+    def run_test(self, key: str, expected: list[tuple[object, ...]], **kwargs: Any) -> None:
         # all tests here require that we search in replays so make that the default here
 
         res = self.get_replays_response(key, kwargs)
 
         assert [(val["value"], val["count"]) for val in res] == expected
 
-    def run_test_and_check_seen(self, key, expected, **kwargs):
+    def run_test_and_check_seen(
+        self, key: str, expected: list[tuple[object, ...]], **kwargs: Any
+    ) -> None:
         res = self.get_replays_response(key, kwargs)
         assert [
             (val["value"], val["count"], val["firstSeen"], val["lastSeen"]) for val in res
         ] == expected
 
-    def test_replays_tags_values(self):
+    def test_replays_tags_values(self) -> None:
         # 3 orange values were mocked, but we only return 2 because two of them
         # were in the same replay
         self.run_test("fruit", expected=[("apple", 1), ("orange", 2)])
@@ -768,7 +775,7 @@ class ReplayOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, ReplaysSnub
             ],
         )
 
-    def test_replays_tags_values_query(self):
+    def test_replays_tags_values_query(self) -> None:
         # requests may pass in a "query" param to filter the return values with a substring
 
         # custom tag
@@ -813,7 +820,16 @@ class ReplayOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, ReplaysSnub
         self.run_test("device.brand", expected=[("Samsung", 1)], qs_params={"query": "S"})
         self.run_test("device.family", expected=[], qs_params={"query": "$$$"})
 
-    def test_replays_tags_values_query_case_insensitive(self):
+    def test_replays_tags_values_ipv6(self) -> None:
+        self.store_replays(
+            mock_replay(
+                self.r4_seq1_timestamp, self.project.id, uuid.uuid4().hex, ipv4="2001:db8::1"
+            )
+        )
+        self.run_test("user.ip", expected=[("10.0.0.1", 1), ("127.0.0.1", 3), ("2001:db8::1", 1)])
+        self.run_test("user.ip", expected=[("2001:db8::1", 1)], qs_params={"query": "db8"})
+
+    def test_replays_tags_values_query_case_insensitive(self) -> None:
         # custom tag
         self.run_test("fruit", expected=[("orange", 2)], qs_params={"query": "OrA"})
 
@@ -825,8 +841,7 @@ class ReplayOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, ReplaysSnub
             qs_params={"query": "D"},
         )
 
-    def test_schema(self):
-
+    def test_schema(self) -> None:
         res = self.get_replays_response("fruit", {})
 
         assert sorted(res[0].keys()) == [
@@ -840,17 +855,19 @@ class ReplayOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, ReplaysSnub
 
 
 class DatasetParamOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, OccurrenceTestMixin):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
 
-    def run_dataset_test(self, key, expected, dataset: Dataset, **kwargs):
+    def run_dataset_test(
+        self, key: str, expected: list[tuple[object, ...]], dataset: Dataset, **kwargs: Any
+    ) -> None:
         # all tests here require that we search in transactions so make that the default here
         qs_params = kwargs.get("qs_params", {})
         qs_params["dataset"] = dataset.value
         kwargs["qs_params"] = qs_params
         super().run_test(key, expected, **kwargs)
 
-    def test_dataset_events(self):
+    def test_dataset_events(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -900,7 +917,7 @@ class DatasetParamOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, Occur
             dataset=Dataset.IssuePlatform,
         )
 
-    def test_dataset_issue_platform(self):
+    def test_dataset_issue_platform(self) -> None:
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -939,7 +956,7 @@ class DatasetParamOrganizationTagKeyValuesTest(OrganizationTagKeyTestCase, Occur
             dataset=Dataset.Discover,
         )
 
-    def test_dataset_discover(self):
+    def test_dataset_discover(self) -> None:
         event = load_data("transaction")
         event["tags"].extend([["fake_fruit", "tomato"]])
         event.update(

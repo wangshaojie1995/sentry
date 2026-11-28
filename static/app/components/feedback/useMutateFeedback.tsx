@@ -1,13 +1,15 @@
 import {useCallback} from 'react';
+import {useMutation, type MutateOptions} from '@tanstack/react-query';
 
-import useFeedbackCache from 'sentry/components/feedback/useFeedbackCache';
-import useFeedbackQueryKeys from 'sentry/components/feedback/useFeedbackQueryKeys';
 import type {Actor} from 'sentry/types/core';
 import type {GroupStatus} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
-import type {MutateOptions} from 'sentry/utils/queryClient';
-import {fetchMutation, useMutation} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
+import {parseQueryKey} from 'sentry/utils/api/apiQueryKey';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+
+import {useFeedbackApiOptions} from './useFeedbackApiOptions';
+import {useFeedbackCache} from './useFeedbackCache';
 
 type TFeedbackIds = 'all' | string[];
 type TPayload =
@@ -17,7 +19,6 @@ type TPayload =
 type TData = unknown;
 type TError = unknown;
 type TVariables = [TFeedbackIds, TPayload];
-type TContext = unknown;
 
 interface Props {
   feedbackIds: TFeedbackIds;
@@ -25,36 +26,35 @@ interface Props {
   projectIds: string[];
 }
 
-export default function useMutateFeedback({
-  feedbackIds,
-  organization,
-  projectIds,
-}: Props) {
-  const api = useApi({
-    persistInFlight: false,
-  });
-  const {listQueryKey} = useFeedbackQueryKeys();
+export function useMutateFeedback({feedbackIds, organization, projectIds}: Props) {
+  const {listApiOptions} = useFeedbackApiOptions();
   const {updateCached, invalidateCached} = useFeedbackCache();
 
-  const mutation = useMutation<TData, TError, TVariables, TContext>({
+  const {mutate} = useMutation<TData, TError, TVariables>({
     onMutate: ([ids, payload]) => {
       updateCached(ids, payload);
     },
     mutationFn: ([ids, payload]) => {
       const isSingleId = ids !== 'all' && ids.length === 1;
       const url = isSingleId
-        ? `/organizations/${organization.slug}/issues/${ids[0]}/`
-        : `/organizations/${organization.slug}/issues/`;
+        ? getApiUrl('/organizations/$organizationIdOrSlug/issues/$issueId/', {
+            path: {organizationIdOrSlug: organization.slug, issueId: String(ids[0])},
+          })
+        : getApiUrl('/organizations/$organizationIdOrSlug/issues/', {
+            path: {organizationIdOrSlug: organization.slug},
+          });
 
       // TODO: it would be excellent if `PUT /issues/` could return the same data
-      // as `GET /issues/` when query params are set. IE: it should expand inbox & owners
+      // as `GET /issues/` when query params are set, including suggested owners.
       // Then we could push new data into the cache instead of re-fetching it again
+
+      const listQueryKeyOptions = parseQueryKey(listApiOptions.queryKey).options;
       const options = isSingleId
         ? {}
         : ids === 'all'
-          ? listQueryKey?.[1]!
+          ? listQueryKeyOptions
           : {query: {id: ids, project: projectIds}};
-      return fetchMutation(api)(['PUT', url, options, payload]);
+      return fetchMutation({method: 'PUT', url, options, data: payload});
     },
     onSettled: (_resp, _error, [ids, _payload]) => {
       invalidateCached(ids);
@@ -63,24 +63,18 @@ export default function useMutateFeedback({
   });
 
   const markAsRead = useCallback(
-    (hasSeen: boolean, options?: MutateOptions<TData, TError, TVariables, TContext>) => {
-      mutation.mutate([feedbackIds, {hasSeen}], options);
+    (hasSeen: boolean, options?: MutateOptions<TData, TError, TVariables>) => {
+      mutate([feedbackIds, {hasSeen}], options);
     },
-    [mutation, feedbackIds]
+    [mutate, feedbackIds]
   );
 
   const resolve = useCallback(
-    (
-      status: GroupStatus,
-      options?: MutateOptions<TData, TError, TVariables, TContext>
-    ) => {
-      mutation.mutate([feedbackIds, {status}], options);
+    (status: GroupStatus, options?: MutateOptions<TData, TError, TVariables>) => {
+      mutate([feedbackIds, {status}], options);
     },
-    [mutation, feedbackIds]
+    [mutate, feedbackIds]
   );
 
-  return {
-    markAsRead,
-    resolve,
-  };
+  return {markAsRead, resolve};
 }

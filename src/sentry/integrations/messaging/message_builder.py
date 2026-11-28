@@ -4,19 +4,18 @@ from collections.abc import Iterable, Sequence
 from typing import Any, Literal, TypedDict
 
 from sentry import features
-from sentry.eventstore.models import Event, GroupEvent
-from sentry.integrations.slack.message_builder.types import LEVEL_TO_COLOR, SLACK_URL_FORMAT
+from sentry.integrations.messaging.types import LEVEL_TO_COLOR
 from sentry.integrations.types import EXTERNAL_PROVIDERS, ExternalProviders
-from sentry.issues.grouptype import GroupCategory
 from sentry.models.environment import Environment
 from sentry.models.group import Group
 from sentry.models.project import Project
-from sentry.models.rule import Rule
 from sentry.models.team import Team
 from sentry.notifications.notifications.base import BaseNotification
 from sentry.notifications.notifications.rules import AlertRuleNotification
+from sentry.notifications.types import NotificationOrigin
+from sentry.notifications.utils.rules import get_workflow_url
+from sentry.services.eventstore.models import Event, GroupEvent
 from sentry.users.services.user import RpcUser
-from sentry.utils.http import absolute_uri
 
 
 class _SlackText(TypedDict):
@@ -70,11 +69,14 @@ def build_attachment_title(obj: Group | Event | GroupEvent) -> str:
     ev_type = obj.get_event_type()
     title = obj.title
 
-    if ev_type == "error" and "type" in ev_metadata:
-        title = ev_metadata["type"]
+    if ev_type == "error":
+        # A synthetic exception's type is a platform label, not the identity of what went wrong,
+        # so it makes a poor title.
+        if "type" in ev_metadata and not ev_metadata.get("synthetic"):
+            title = ev_metadata["type"]
 
     elif ev_type == "csp":
-        title = f'{ev_metadata["directive"]} - {ev_metadata["uri"]}'
+        title = f"{ev_metadata['directive']} - {ev_metadata['uri']}"
     else:
         if isinstance(obj, GroupEvent):
             if obj.occurrence is not None:
@@ -93,36 +95,36 @@ def build_attachment_title(obj: Group | Event | GroupEvent) -> str:
     return title
 
 
+def fetch_environment_name(rule_env: int) -> str | None:
+    try:
+        env = Environment.objects.get(id=rule_env)
+    except Environment.DoesNotExist:
+        return None
+    else:
+        return env.name
+
+
 def get_title_link(
     group: Group,
     event: Event | GroupEvent | None,
     link_to_event: bool,
     issue_details: bool,
     notification: BaseNotification | None,
-    provider: ExternalProviders = ExternalProviders.SLACK,
-    rule_id: int | None = None,
+    provider: ExternalProviders,
+    workflow_id: int | None = None,
+    environment_id: int | None = None,
     notification_uuid: str | None = None,
 ) -> str:
     other_params = {}
     # add in rule id if we have it
-    if rule_id:
-        try:
-            rule = Rule.objects.get(id=rule_id)
-        except Rule.DoesNotExist:
-            rule_env = None
-        else:
-            rule_env = rule.environment_id
-
-        if rule_env is not None:
-            try:
-                env = Environment.objects.get(id=rule_env)
-            except Environment.DoesNotExist:
-                pass
-            else:
-                other_params["environment"] = env.name
-
-        other_params["alert_rule_id"] = str(rule_id)
+    if workflow_id:
+        if (
+            environment_id is not None
+            and (environment_name := fetch_environment_name(environment_id)) is not None
+        ):
+            other_params["environment"] = environment_name
         # hard code for issue alerts
+        other_params["workflow_id"] = str(workflow_id)
         other_params["alert_type"] = "issue"
 
     if event and link_to_event:
@@ -134,8 +136,10 @@ def get_title_link(
     elif issue_details and notification:
         referrer = notification.get_referrer(provider)
         notification_uuid = notification.notification_uuid
+        event_id = getattr(notification, "regression_event_id", None)
         url = group.get_absolute_url(
-            params={"referrer": referrer, "notification_uuid": notification_uuid, **other_params}
+            params={"referrer": referrer, "notification_uuid": notification_uuid, **other_params},
+            event_id=event_id,
         )
     elif notification_uuid:
         url = group.get_absolute_url(
@@ -173,45 +177,33 @@ def build_attachment_text(group: Group, event: Event | GroupEvent | None = None)
 
 
 def build_attachment_replay_link(
-    group: Group, event: Event | GroupEvent | None = None, url_format: str = SLACK_URL_FORMAT
+    group: Group, url_format: str, event: Event | GroupEvent | None = None
 ) -> str | None:
     has_replay = features.has("organizations:session-replay", group.organization)
-    has_slack_links = features.has(
-        "organizations:session-replay-slack-new-issue", group.organization
-    )
-    if has_replay and has_slack_links and group.has_replays():
+    if has_replay and group.has_replays():
         referrer = EXTERNAL_PROVIDERS[ExternalProviders.SLACK]
-        replay_url = f"{group.get_absolute_url()}replays/?referrer={referrer}"
+        replay_url = group.get_absolute_replays_url(params={"referrer": referrer})
 
-        return f"{url_format.format(text='View Replays', url=absolute_uri(replay_url))}"
+        return f"{url_format.format(text='View Replays', url=replay_url)}"
 
     return None
-
-
-def build_rule_url(rule: Any, group: Group, project: Project) -> str:
-    org_slug = group.organization.slug
-    project_slug = project.slug
-    rule_url = f"/organizations/{org_slug}/alerts/rules/{project_slug}/{rule.id}/details/"
-
-    return absolute_uri(rule_url)
 
 
 def build_footer(
     group: Group,
     project: Project,
-    rules: Sequence[Rule] | None = None,
-    url_format: str = SLACK_URL_FORMAT,
+    url_format: str,
+    rules: Sequence[NotificationOrigin] | None = None,
 ) -> str:
     footer = f"{group.qualified_short_id}"
     if rules:
-        rule_url = build_rule_url(rules[0], group, project)
+        origin = rules[0]
         # If this notification is triggered via the "Send Test Notification"
-        # button then the label is not defined, but the url works.
-        text = rules[0].label if rules[0].label else "Test Alert"
-        footer += f" via {url_format.format(text=text, url=rule_url)}"
-
-        if url_format == SLACK_URL_FORMAT:
-            footer = url_format.format(text=text, url=rule_url)
+        # button then the label is not defined.
+        text = origin.label if origin.label else "Test Alert"
+        workflow_url = get_workflow_url(origin, group.organization.slug)
+        linked_text = url_format.format(text=text, url=workflow_url) if workflow_url else text
+        footer += f" via {linked_text}"
 
         if len(rules) > 1:
             footer += f" (+{len(rules) - 1} other)"
@@ -240,9 +232,5 @@ def get_color(
             color = event_for_tags.occurrence.level
         if color and color in LEVEL_TO_COLOR.keys():
             return color
-    if group.issue_category == GroupCategory.PERFORMANCE:
-        # XXX(CEO): this shouldn't be needed long term, but due to a race condition
-        # the group's latest event is not found and we end up with no event_for_tags here for perf issues
-        return "info"
 
     return "error"

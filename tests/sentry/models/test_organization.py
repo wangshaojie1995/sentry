@@ -6,18 +6,20 @@ from django.core import mail
 from django.db import models
 
 from sentry import audit_log
-from sentry.api.endpoints.organization_details import (
+from sentry.auth.authenticators.totp import TotpInterface
+from sentry.auth.services.auth import AuthenticatedToken
+from sentry.core.endpoints.organization_details import (
     flag_has_changed,
     has_changed,
     old_value,
     update_tracked_data,
 )
-from sentry.auth.authenticators.totp import TotpInterface
-from sentry.auth.services.auth import AuthenticatedToken
 from sentry.deletions.tasks.hybrid_cloud import (
     schedule_hybrid_cloud_foreign_key_jobs,
     schedule_hybrid_cloud_foreign_key_jobs_control,
 )
+from sentry.hybridcloud.models.outbox import CellOutbox
+from sentry.hybridcloud.outbox.category import OutboxCategory, OutboxScope
 from sentry.models.apikey import ApiKey
 from sentry.models.auditlogentry import AuditLogEntry
 from sentry.models.options.organization_option import OrganizationOption
@@ -36,7 +38,7 @@ from sentry.users.models.user_option import UserOption
 
 
 class OrganizationTest(TestCase, HybridCloudTestMixin):
-    def test_slugify_on_new_orgs(self):
+    def test_slugify_on_new_orgs(self) -> None:
         org = Organization.objects.create(name="name", slug="---downtown_canada---")
         assert org.slug == "downtown-canada"
 
@@ -49,7 +51,7 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
         org = Organization.objects.create(name="---foo_bar---")
         assert org.slug == "foo-bar"
 
-    def test_slugify_long_org_names(self):
+    def test_slugify_long_org_names(self) -> None:
         # Org name is longer than allowed org slug, and should be trimmed when slugified.
         org = Organization.objects.create(name="Stove, Electrical, and Catering Stuff")
         assert org.slug == "stove-electrical-and-catering"
@@ -60,17 +62,17 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
         assert len(org2.slug) > len("stove-electrical-and-cateri-")
         assert org.slug != org2.slug
 
-    def test_get_default_owner(self):
+    def test_get_default_owner(self) -> None:
         user = self.create_user("foo@example.com")
         org = self.create_organization(owner=user)
         assert org.get_default_owner().id == user.id
 
-    def test_default_owner_id(self):
+    def test_default_owner_id(self) -> None:
         user = self.create_user("foo@example.com")
         org = self.create_organization(owner=user)
         assert org.default_owner_id == user.id
 
-    def test_default_owner_id_no_owner(self):
+    def test_default_owner_id_no_owner(self) -> None:
         org = self.create_organization()
         assert org.default_owner_id is None
 
@@ -80,7 +82,7 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
         side_effect=Organization.get_members_with_org_roles,
         autospec=True,
     )
-    def test_default_owner_id_cached(self, mock_get_owners):
+    def test_default_owner_id_cached(self, mock_get_owners: mock.MagicMock) -> None:
         user = self.create_user("foo@example.com")
         org = self.create_organization(owner=user)
         assert org.default_owner_id == user.id
@@ -88,7 +90,7 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
         assert org.default_owner_id == user.id
         assert mock_get_owners.call_count == 1
 
-    def test_flags_have_changed(self):
+    def test_flags_have_changed(self) -> None:
         org = self.create_organization()
         update_tracked_data(org)
         org.flags.allow_joinleave = True  # Only flag that defaults to True
@@ -106,7 +108,7 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
         assert flag_has_changed(org, "prevent_superuser_access")
         assert flag_has_changed(org, "disable_member_invite")
 
-    def test_has_changed(self):
+    def test_has_changed(self) -> None:
         org = self.create_organization()
         update_tracked_data(org)
 
@@ -120,22 +122,6 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
         update_tracked_data(o)
         o.value = True
         assert has_changed(o, "value") is True
-
-        OrganizationOption.objects.create(
-            organization=org, key="sentry:account-rate-limit", value=0
-        )
-        p = OrganizationOption.objects.get(organization=org, key="sentry:account-rate-limit")
-        update_tracked_data(p)
-        p.value = 50000
-        assert has_changed(p, "value") is True
-
-        OrganizationOption.objects.create(
-            organization=org, key="sentry:project-rate-limit", value=85
-        )
-        r = OrganizationOption.objects.get(organization=org, key="sentry:project-rate-limit")
-        update_tracked_data(r)
-        r.value = 85
-        assert has_changed(r, "value") is False
 
         OrganizationOption.objects.create(organization=org, key="sentry:sensitive_fields", value=[])
         s = OrganizationOption.objects.get(organization=org, key="sentry:sensitive_fields")
@@ -159,19 +145,19 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
         p.value = 10
         assert has_changed(p, "value") is True
 
-    def test_name_hasnt_changed_on_init(self):
+    def test_name_hasnt_changed_on_init(self) -> None:
         inst = Organization(id=1, name="bar")
         update_tracked_data(inst)
         self.assertFalse(has_changed(inst, "name"))
 
-    def test_name_has_changes_before_save(self):
+    def test_name_has_changes_before_save(self) -> None:
         inst = Organization(id=1, name="bar")
         update_tracked_data(inst)
         inst.name = "baz"
         self.assertTrue(has_changed(inst, "name"))
         self.assertEqual(old_value(inst, "name"), "bar")
 
-    def test_name_hasnt_changed_after_save(self):
+    def test_name_hasnt_changed_after_save(self) -> None:
         inst = Organization(id=1, name="bar")
         update_tracked_data(inst)
         inst.name = "baz"
@@ -183,19 +169,21 @@ class OrganizationTest(TestCase, HybridCloudTestMixin):
 
 
 class Require2fa(TestCase, HybridCloudTestMixin):
-    def setUp(self):
+    def setUp(self) -> None:
         self.owner = self.create_user("foo@example.com")
         with assume_test_silo_mode(SiloMode.CONTROL):
             TotpInterface().enroll(self.owner)
         self.org = self.create_organization(owner=self.owner)
         self.request = self.make_request(user=self.owner)
 
-    def _create_user(self, has_email=True):
+    def _create_user(self, has_email: bool = True) -> User:
         if not has_email:
             return self.create_user("")
         return self.create_user()
 
-    def _create_user_and_member(self, has_2fa=False, has_user_email=True):
+    def _create_user_and_member(
+        self, has_2fa: bool = False, has_user_email: bool = True
+    ) -> tuple[User, OrganizationMember]:
         user = self._create_user(has_email=has_user_email)
         if has_2fa:
             with assume_test_silo_mode(SiloMode.CONTROL):
@@ -203,7 +191,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
         member = self.create_member(organization=self.org, user=user)
         return user, member
 
-    def is_organization_member(self, user_id, member_id):
+    def is_organization_member(self, user_id: int, member_id: int) -> None:
         member = OrganizationMember.objects.get(id=member_id)
 
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -212,7 +200,9 @@ class Require2fa(TestCase, HybridCloudTestMixin):
         assert not member.email
         assert member.user_id == user.id
 
-    def is_pending_organization_member(self, user_id, member_id, was_booted=True):
+    def is_pending_organization_member(
+        self, user_id: int | None, member_id: int, was_booted: bool = True
+    ) -> None:
         member = OrganizationMember.objects.get(id=member_id)
         if user_id:
             with assume_test_silo_mode(SiloMode.CONTROL):
@@ -226,7 +216,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
             assert member.token is None
             assert member.token_expires_at is None
 
-    def test_handle_2fa_required__compliant_and_non_compliant_members(self):
+    def test_handle_2fa_required__compliant_and_non_compliant_members(self) -> None:
         compliant_user, compliant_member = self._create_user_and_member(has_2fa=True)
         non_compliant_user, non_compliant_member = self._create_user_and_member()
 
@@ -259,7 +249,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
         assert audit_logs[0].data["email"] == non_compliant_user.email
         assert audit_logs[0].target_user_id == non_compliant_user.id
 
-    def test_handle_2fa_required__compliant_members(self):
+    def test_handle_2fa_required__compliant_members(self) -> None:
         compliant = []
         for num in range(0, 4):
             user, member = self._create_user_and_member(has_2fa=True)
@@ -280,7 +270,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
                 actor=self.owner,
             ).exists()
 
-    def test_handle_2fa_required__non_compliant_members(self):
+    def test_handle_2fa_required__non_compliant_members(self) -> None:
         non_compliant = []
         for num in range(0, 4):
             user, member = self._create_user_and_member()
@@ -306,7 +296,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
                 actor=self.owner,
             ).count() == len(non_compliant)
 
-    def test_handle_2fa_required__pending_member__ok(self):
+    def test_handle_2fa_required__pending_member__ok(self) -> None:
         member = self.create_member(organization=self.org, email="bob@zombo.com")
         assert not member.user_id
 
@@ -323,8 +313,8 @@ class Require2fa(TestCase, HybridCloudTestMixin):
                 actor=self.owner,
             ).exists()
 
-    @mock.patch("sentry.tasks.auth.logger")
-    def test_handle_2fa_required__no_email__warning(self, auth_log):
+    @mock.patch("sentry.tasks.auth.auth.logger")
+    def test_handle_2fa_required__no_email__warning(self, auth_log: mock.MagicMock) -> None:
         user, member = self._create_user_and_member(has_user_email=False)
 
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -343,8 +333,8 @@ class Require2fa(TestCase, HybridCloudTestMixin):
             extra={"organization_id": self.org.id, "user_id": user.id, "member_id": member.id},
         )
 
-    @mock.patch("sentry.tasks.auth.logger")
-    def test_handle_2fa_required__no_actor_and_api_key__ok(self, auth_log):
+    @mock.patch("sentry.tasks.auth.auth.logger")
+    def test_handle_2fa_required__no_actor_and_api_key__ok(self, auth_log: mock.MagicMock) -> None:
         user, member = self._create_user_and_member()
 
         self.assert_org_member_mapping(org_member=member)
@@ -379,8 +369,8 @@ class Require2fa(TestCase, HybridCloudTestMixin):
                 == 1
             )
 
-    @mock.patch("sentry.tasks.auth.logger")
-    def test_handle_2fa_required__no_ip_address__ok(self, auth_log):
+    @mock.patch("sentry.tasks.auth.auth.logger")
+    def test_handle_2fa_required__no_ip_address__ok(self, auth_log: mock.MagicMock) -> None:
         user, member = self._create_user_and_member()
         self.assert_org_member_mapping(org_member=member)
 
@@ -409,12 +399,12 @@ class Require2fa(TestCase, HybridCloudTestMixin):
                 == 1
             )
 
-    def test_get_audit_log_data(self):
+    def test_get_audit_log_data(self) -> None:
         org = self.create_organization()
         result = org.get_audit_log_data()
         assert result["flags"] == int(org.flags)
 
-    def test_absolute_url_no_customer_domain(self):
+    def test_absolute_url_no_customer_domain(self) -> None:
         org = self.create_organization(owner=self.user, slug="acme")
         url = org.absolute_url("/organizations/acme/restore/")
         assert url == "http://testserver/organizations/acme/restore/"
@@ -423,7 +413,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
         assert url == "http://testserver/organizations/acme/issues/?project=123#ref"
 
     @with_feature("system:multi-region")
-    def test_absolute_url_with_customer_domain(self):
+    def test_absolute_url_with_customer_domain(self) -> None:
         org = self.create_organization(owner=self.user, slug="acme")
         url = org.absolute_url("/organizations/acme/restore/")
         assert url == "http://acme.testserver/restore/"
@@ -434,7 +424,37 @@ class Require2fa(TestCase, HybridCloudTestMixin):
         url = org.absolute_url("/organizations/acme/issues/", query="?project=123", fragment="#ref")
         assert url == "http://acme.testserver/issues/?project=123#ref"
 
-    def test_get_bulk_owner_profiles(self):
+    def test_absolute_api_url(self) -> None:
+        org = self.create_organization(owner=self.user, slug="acme")
+        url = org.absolute_api_url("/restore/")
+        assert url == "http://testserver/api/0/organizations/acme/restore/"
+
+        url = org.absolute_api_url("/issues/", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+    def test_absolute_api_url_mising_slashes(self) -> None:
+        org = self.create_organization(owner=self.user, slug="acme")
+        url = org.absolute_api_url("restore")
+        assert url == "http://testserver/api/0/organizations/acme/restore/"
+
+        url = org.absolute_api_url("/issues", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+        url = org.absolute_api_url("issues/", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+    def test_absolute_api_url_extraneous_slashes(self) -> None:
+        org = self.create_organization(owner=self.user, slug="acme")
+        url = org.absolute_api_url("/////restore/////")
+        assert url == "http://testserver/api/0/organizations/acme/restore/"
+
+        url = org.absolute_api_url("////issues", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+        url = org.absolute_api_url("issues////", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+    def test_get_bulk_owner_profiles(self) -> None:
         u1, u2, u3 = (self.create_user() for _ in range(3))
         o1, o2, o3 = (self.create_organization(owner=u) for u in (u1, u2, u3))
         o2.get_default_owner()  # populate _default_owner
@@ -449,8 +469,33 @@ class Require2fa(TestCase, HybridCloudTestMixin):
         assert bulk_owner_profiles[o2.id].email == u2.email
 
 
+class OrganizationAsyncReplicationTest(TestCase):
+    OPTION = "hybridcloud.outbox.organization_async_replication.enabled"
+
+    def _pending(self, org: Organization) -> bool:
+        """Whether the org's outbox row is still waiting to drain."""
+        return CellOutbox.objects.filter(
+            shard_scope=OutboxScope.ORGANIZATION_SCOPE,
+            shard_identifier=org.id,
+            category=OutboxCategory.ORGANIZATION_UPDATE,
+            object_identifier=org.id,
+        ).exists()
+
+    def test_option_off_keeps_sync(self) -> None:
+        org = self.create_organization()
+        with self.captureOnCommitCallbacks(execute=True):
+            org.update(name="renamed")
+        assert not self._pending(org)
+
+    def test_updates_are_async(self) -> None:
+        org = self.create_organization()
+        with self.options({self.OPTION: True}), self.captureOnCommitCallbacks(execute=True):
+            org.update(name="renamed")
+        assert self._pending(org)
+
+
 class OrganizationDeletionTest(TestCase):
-    def add_org_notification_settings(self, org: Organization, user: User):
+    def add_org_notification_settings(self, org: Organization, user: User) -> None:
         with assume_test_silo_mode(SiloMode.CONTROL):
             args = {
                 "scope_type": "organization",
@@ -462,7 +507,7 @@ class OrganizationDeletionTest(TestCase):
             NotificationSettingOption.objects.create(**args)
             NotificationSettingProvider.objects.create(**args, provider="slack")
 
-    def test_hybrid_cloud_deletion(self):
+    def test_hybrid_cloud_deletion(self) -> None:
         org = self.create_organization()
         user = self.create_user()
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -486,7 +531,7 @@ class OrganizationDeletionTest(TestCase):
             assert UserOption.objects.filter(organization_id=org_id).exists()
 
         # Run cascades in the region, and then in control
-        with self.tasks(), assume_test_silo_mode(SiloMode.REGION):
+        with self.tasks(), assume_test_silo_mode(SiloMode.CELL):
             schedule_hybrid_cloud_foreign_key_jobs()
         with self.tasks(), assume_test_silo_mode(SiloMode.CONTROL):
             schedule_hybrid_cloud_foreign_key_jobs_control()

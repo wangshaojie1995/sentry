@@ -8,46 +8,110 @@ from datetime import timedelta
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar
 
-import sentry_sdk
 from django.apps import apps
+from django.db.models import Q
+from django.utils.functional import classproperty
 from redis.client import StrictRedis
-from rediscluster import RedisCluster
+from sentry_redis_tools.clients import RedisCluster
+from sentry_sdk import traces
 
 from sentry import features
 from sentry.features.base import OrganizationFeature
 from sentry.ratelimits.sliding_windows import Quota
 from sentry.types.group import PriorityLevel
 from sentry.utils import metrics
+from sentry.utils.registry import NoRegistrationExistsError
+from sentry.workflow_engine.endpoints.utils.detector_filters import get_detector_type_filters
+from sentry.workflow_engine.registry import detector_settings_registry
+from sentry.workflow_engine.types import DetectorSettings
 
 if TYPE_CHECKING:
     from sentry.models.organization import Organization
     from sentry.models.project import Project
-    from sentry.workflow_engine.endpoints.validators.base import BaseGroupTypeDetectorValidator
-    from sentry.workflow_engine.handlers.detector import DetectorHandler
 
 logger = logging.getLogger(__name__)
 
 
 class GroupCategory(IntEnum):
     ERROR = 1
+    """
+    Deprecated
+    Will be broken out into METRIC, DB_QUERY, HTTP_CLIENT, FRONTEND, MOBILE
+    """
     PERFORMANCE = 2
     PROFILE = 3  # deprecated, merging with PERFORMANCE
+    """
+    Deprecated
+    Cron types will move to the OUTAGE category
+    """
     CRON = 4
+    """
+    Deprecated
+    Replay types will move to the FRONTEND category
+    """
     REPLAY = 5
     FEEDBACK = 6
+    """
+    Deprecated
+    Uptime types will move to the OUTAGE category
+    """
     UPTIME = 7
+    """
+    Deprecated
+    Metric alert types will move to the METRIC category
+    """
     METRIC_ALERT = 8
+    TEST_NOTIFICATION = 9
 
+    # New issue categories
+    OUTAGE = 10
+    METRIC = 11
+    DB_QUERY = 12
+    HTTP_CLIENT = 13
+    FRONTEND = 14
+    MOBILE = 15
+
+    AI_DETECTED = 16
+
+    """
+    Issues detected from analysis of uploaded artifacts. This covers
+    both issues detected in a single build (e.g. not 16kb page ready)
+    and those detected between builds (e.g. binary size regression).
+    """
+    PREPROD = 17
+
+    """
+    Issues detected from SDK/tooling configuration problems,
+    such as missing or broken source maps.
+    """
+    CONFIGURATION = 19
+
+
+# Categories that replaced GroupCategory.PERFORMANCE for span-evidence performance issue types
+PERFORMANCE_ISSUE_CATEGORIES = frozenset(
+    {
+        GroupCategory.DB_QUERY,
+        GroupCategory.FRONTEND,
+        GroupCategory.MOBILE,
+        GroupCategory.HTTP_CLIENT,
+    }
+)
 
 GROUP_CATEGORIES_CUSTOM_EMAIL = (
     GroupCategory.ERROR,
-    GroupCategory.PERFORMANCE,
     GroupCategory.FEEDBACK,
+    *PERFORMANCE_ISSUE_CATEGORIES,
 )
 # GroupCategories which have customized email templates. If not included here, will fall back to a generic template.
 
 DEFAULT_IGNORE_LIMIT: int = 3
 DEFAULT_EXPIRY_TIME: timedelta = timedelta(hours=24)
+
+
+class InvalidGroupTypeError(ValueError):
+    def __init__(self, group_type_id: int) -> None:
+        super().__init__(f"No group type with the id {group_type_id} is registered.")
+        self.group_type_id = group_type_id
 
 
 @dataclass()
@@ -71,27 +135,34 @@ class GroupTypeRegistry:
     def get_visible(
         self, organization: Organization, actor: Any | None = None
     ) -> list[type[GroupType]]:
-        with sentry_sdk.start_span(op="GroupTypeRegistry.get_visible") as span:
+        with traces.start_span(
+            name="GroupTypeRegistry.get_visible",
+            attributes={"sentry.op": "GroupTypeRegistry.get_visible"},
+        ) as span:
             released = [gt for gt in self.all() if gt.released]
-            feature_to_grouptype = {
-                gt.build_visible_feature_name(): gt for gt in self.all() if not gt.released
-            }
+            feature_to_grouptype: dict[str, type[GroupType]] = {}
+            for gt in self.all():
+                if not gt.released:
+                    for fname in gt.build_visible_feature_name():
+                        feature_to_grouptype[fname] = gt
             batch_features = features.batch_has(
                 list(feature_to_grouptype.keys()), actor=actor, organization=organization
             )
-            enabled = []
+            enabled: list[type[GroupType]] = []
             if batch_features:
                 feature_results = batch_features.get(f"organization:{organization.id}", {})
-                enabled = [
-                    feature_to_grouptype[feature]
-                    for feature, active in feature_results.items()
-                    if active
-                ]
-            span.set_tag("organization_id", organization.id)
-            span.set_tag("has_batch_features", batch_features is not None)
-            span.set_tag("released", released)
-            span.set_tag("enabled", enabled)
-            span.set_data("feature_to_grouptype", feature_to_grouptype)
+                seen: set[int] = set()
+                for feature, active in feature_results.items():
+                    if active:
+                        gt = feature_to_grouptype[feature]
+                        if gt.type_id not in seen:
+                            seen.add(gt.type_id)
+                            enabled.append(gt)
+            span.set_attribute("organization_id", organization.id)
+            span.set_attribute("has_batch_features", batch_features is not None)
+            span.set_attribute("released", repr(released))
+            span.set_attribute("enabled", repr(enabled))
+            span.set_attribute("feature_to_grouptype", repr(feature_to_grouptype))
             return released + enabled
 
     def get_all_group_type_ids(self) -> set[int]:
@@ -107,8 +178,12 @@ class GroupTypeRegistry:
 
     def get_by_type_id(self, id_: int) -> type[GroupType]:
         if id_ not in self._registry:
-            raise ValueError(f"No group type with the id {id_} is registered.")
+            raise InvalidGroupTypeError(id_)
         return self._registry[id_]
+
+    def get_detector_type_filters(self) -> Q:
+        """Compatibility wrapper for detector filters registered independently of issue types."""
+        return get_detector_type_filters()
 
 
 registry = GroupTypeRegistry()
@@ -149,47 +224,63 @@ class NotificationConfig:
     )  # TODO(cathy): view monitor button for crons. "text": "", "url": ""
 
 
-@dataclass(frozen=True)
 class GroupType:
-    type_id: int
-    slug: str
-    description: str
-    category: int
-    noise_config: NoiseConfig | None = None
-    default_priority: int = PriorityLevel.MEDIUM
+    type_id: ClassVar[int]
+    slug: ClassVar[str]
+    description: ClassVar[str]
+    category: ClassVar[int]
+    # Allows delayed creation of issues for this group type until the issue is seen `noise_config.ignore_limit` times.
+    # Then a new issue is created, ignoring past events.
+    noise_config: ClassVar[NoiseConfig | None] = None
+    default_priority: ClassVar[int] = PriorityLevel.MEDIUM
     # If True this group type should be released everywhere. If False, fall back to features to
-    # decide if this is released.
-    released: bool = False
+    # decide if this is released. Add to HIDDEN_ISSUE_TYPES as well to prevent Events from this Group
+    # being displayed on frontend.
+    released: ClassVar[bool] = False
     # If False this group is excluded from default searches, when there are no filters on issue.category or issue.type.
-    in_default_search: bool = True
+    in_default_search: ClassVar[bool] = True
 
     # Allow automatic resolution of an issue type, using the project-level option.
-    enable_auto_resolve: bool = True
+    enable_auto_resolve: ClassVar[bool] = True
     # Allow escalation forecasts and detection
-    enable_escalation_detection: bool = True
+    enable_escalation_detection: ClassVar[bool] = True
     # Quota around many of these issue types can be created per project in a given time window
-    creation_quota: Quota = Quota(3600, 60, 5)  # default 5 per hour, sliding window of 60 seconds
-    notification_config: NotificationConfig = NotificationConfig()
-    detector_handler: type[DetectorHandler] | None = None
-    detector_validator: type[BaseGroupTypeDetectorValidator] | None = None
+    creation_quota: ClassVar[Quota] = Quota(
+        3600, 60, 5
+    )  # default 5 per hour, sliding window of 60 seconds
+    notification_config: ClassVar[NotificationConfig] = NotificationConfig()
     # Controls whether status change (i.e. resolved, regressed) workflow notifications are enabled.
     # Defaults to true to maintain the default workflow notification behavior as it exists for error group types.
-    enable_status_change_workflow_notifications: bool = True
-    detector_config_schema: ClassVar[dict[str, Any]] = {}
+    enable_status_change_workflow_notifications: ClassVar[bool] = True
+    # Controls whether _all_ workflow notification types are enabled (e.g. assignment).
+    # Useful when the group type is still in development
+    enable_workflow_notifications: ClassVar[bool] = True
+
+    # Controls whether users are able to manually update the group's priority.
+    enable_user_status_and_priority_changes: ClassVar[bool] = True
+
+    # Controls whether Seer automation is always triggered for this group type.
+    always_trigger_seer_automation: ClassVar[bool] = False
+
+    @classproperty
+    def detector_settings(cls) -> type[DetectorSettings] | None:
+        try:
+            return detector_settings_registry.get(cls.slug)
+        except NoRegistrationExistsError:
+            return None
 
     def __init_subclass__(cls: type[GroupType], **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        valid_categories = [category.value for category in GroupCategory]
+        if cls.category not in valid_categories:
+            raise ValueError(f"Category must be one of {valid_categories} from GroupCategory.")
         registry.add(cls)
 
         if not cls.released:
-            features.add(cls.build_visible_feature_name(), OrganizationFeature, True)
-            features.add(cls.build_ingest_feature_name(), OrganizationFeature)
-            features.add(cls.build_post_process_group_feature_name(), OrganizationFeature)
-
-    def __post_init__(self) -> None:
-        valid_categories = [category.value for category in GroupCategory]
-        if self.category not in valid_categories:
-            raise ValueError(f"Category must be one of {valid_categories} from GroupCategory.")
+            for fname in cls.build_visible_feature_name():
+                features.add(fname, OrganizationFeature, True, api_expose=True)
+            features.add(cls.build_ingest_feature_name(), OrganizationFeature, True)
+            features.add(cls.build_post_process_group_feature_name(), OrganizationFeature, True)
 
     @classmethod
     def allow_ingest(cls, organization: Organization) -> bool:
@@ -218,11 +309,11 @@ class GroupType:
 
     @classmethod
     def build_base_feature_name(cls) -> str:
-        return f"organizations:{cls.build_feature_name_slug()}"
+        return f"organizations:issue-{cls.build_feature_name_slug()}"
 
     @classmethod
-    def build_visible_feature_name(cls) -> str:
-        return f"{cls.build_base_feature_name()}-visible"
+    def build_visible_feature_name(cls) -> list[str]:
+        return [f"{cls.build_base_feature_name()}-visible"]
 
     @classmethod
     def build_ingest_feature_name(cls) -> str:
@@ -253,73 +344,82 @@ def get_group_type_by_type_id(id: int) -> type[GroupType]:
     return registry.get_by_type_id(id)
 
 
-# used as an additional superclass for Performance GroupType defaults
-class PerformanceGroupTypeDefaults:
-    noise_config = NoiseConfig()
-
-
 class ReplayGroupTypeDefaults:
-    notification_config = NotificationConfig(context=[])
+    notification_config: ClassVar[NotificationConfig] = NotificationConfig(context=[])
 
 
 @dataclass(frozen=True)
-class PerformanceSlowDBQueryGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceSlowDBQueryGroupType(GroupType):
     type_id = 1001
     slug = "performance_slow_db_query"
     description = "Slow DB Query"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.DB_QUERY.value
     noise_config = NoiseConfig(ignore_limit=100)
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceRenderBlockingAssetSpanGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceRenderBlockingAssetSpanGroupType(GroupType):
     type_id = 1004
     slug = "performance_render_blocking_asset_span"
     description = "Large Render Blocking Asset"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.FRONTEND.value
+    noise_config = NoiseConfig()
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceNPlusOneGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceNPlusOneGroupType(GroupType):
     type_id = 1006
     slug = "performance_n_plus_one_db_queries"
     description = "N+1 Query"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.DB_QUERY.value
+    noise_config = NoiseConfig()
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceConsecutiveDBQueriesGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceNPlusOneExperimentalGroupType(GroupType):
+    type_id = 1906
+    slug = "performance_n_plus_one_db_queries_experimental"
+    description = "N+1 Query (Experimental)"
+    category = GroupCategory.DB_QUERY.value
+    noise_config = NoiseConfig()
+    default_priority = PriorityLevel.LOW
+    released = True
+
+
+@dataclass(frozen=True)
+class PerformanceConsecutiveDBQueriesGroupType(GroupType):
     type_id = 1007
     slug = "performance_consecutive_db_queries"
     description = "Consecutive DB Queries"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.DB_QUERY.value
     noise_config = NoiseConfig(ignore_limit=15)
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceFileIOMainThreadGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceFileIOMainThreadGroupType(GroupType):
     type_id = 1008
     slug = "performance_file_io_main_thread"
     description = "File IO on Main Thread"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.MOBILE.value
+    noise_config = NoiseConfig()
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceConsecutiveHTTPQueriesGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceConsecutiveHTTPQueriesGroupType(GroupType):
     type_id = 1009
     slug = "performance_consecutive_http"
     description = "Consecutive HTTP"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.HTTP_CLIENT.value
     noise_config = NoiseConfig(ignore_limit=5)
     default_priority = PriorityLevel.LOW
     released = True
@@ -330,73 +430,93 @@ class PerformanceNPlusOneAPICallsGroupType(GroupType):
     type_id = 1010
     slug = "performance_n_plus_one_api_calls"
     description = "N+1 API Call"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.HTTP_CLIENT.value
+    noise_config = NoiseConfig()
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceMNPlusOneDBQueriesGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceNPlusOneAPICallsExperimentalGroupType(GroupType):
+    type_id = 1910
+    slug = "performance_n_plus_one_api_calls_experimental"
+    description = "N+1 API Call (Experimental)"
+    category = GroupCategory.HTTP_CLIENT.value
+    noise_config = NoiseConfig()
+    default_priority = PriorityLevel.LOW
+    released = True
+
+
+@dataclass(frozen=True)
+class PerformanceMNPlusOneDBQueriesGroupType(GroupType):
+    """
+    This group type is only used for fingerprinting MN+1 DB Performance Issues.
+    No field other than `type_id` are referenced, so changes will not have an affect.
+    The MN+1 detector uses the PerformanceNPlusOneGroupType, so reference that GroupType instead.
+    """
+
     type_id = 1011
     slug = "performance_m_n_plus_one_db_queries"
     description = "MN+1 Query"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.DB_QUERY.value
+    noise_config = NoiseConfig()
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceUncompressedAssetsGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceMNPlusOneDBQueriesExperimentalGroupType(GroupType):
+    type_id = 1911
+    slug = "performance_m_n_plus_one_db_queries_experimental"
+    description = "MN+1 Query (Experimental)"
+    category = GroupCategory.DB_QUERY.value
+    noise_config = NoiseConfig()
+    default_priority = PriorityLevel.LOW
+    released = False
+
+
+@dataclass(frozen=True)
+class PerformanceUncompressedAssetsGroupType(GroupType):
     type_id = 1012
     slug = "performance_uncompressed_assets"
     description = "Uncompressed Asset"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.FRONTEND.value
     noise_config = NoiseConfig(ignore_limit=100)
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceDBMainThreadGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceDBMainThreadGroupType(GroupType):
     type_id = 1013
     slug = "performance_db_main_thread"
     description = "DB on Main Thread"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.MOBILE.value
+    noise_config = NoiseConfig()
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceLargeHTTPPayloadGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceLargeHTTPPayloadGroupType(GroupType):
     type_id = 1015
     slug = "performance_large_http_payload"
     description = "Large HTTP payload"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.HTTP_CLIENT.value
+    noise_config = NoiseConfig()
     default_priority = PriorityLevel.LOW
     released = True
 
 
 @dataclass(frozen=True)
-class PerformanceHTTPOverheadGroupType(PerformanceGroupTypeDefaults, GroupType):
+class PerformanceHTTPOverheadGroupType(GroupType):
     type_id = 1016
     slug = "performance_http_overhead"
     description = "HTTP/1.1 Overhead"
     noise_config = NoiseConfig(ignore_limit=20)
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.HTTP_CLIENT.value
     default_priority = PriorityLevel.LOW
-
-
-# experimental
-@dataclass(frozen=True)
-class PerformanceDurationRegressionGroupType(GroupType):
-    type_id = 1017
-    slug = "performance_duration_regression"
-    description = "Transaction Duration Regression (Experimental)"
-    category = GroupCategory.PERFORMANCE.value
-    enable_auto_resolve = False
-    enable_escalation_detection = False
-    default_priority = PriorityLevel.LOW
-    notification_config = NotificationConfig(context=[NotificationContextField.APPROX_START_TIME])
+    released = True
 
 
 @dataclass(frozen=True)
@@ -404,7 +524,7 @@ class PerformanceP95EndpointRegressionGroupType(GroupType):
     type_id = 1018
     slug = "performance_p95_endpoint_regression"
     description = "Endpoint Regression"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.METRIC.value
     enable_auto_resolve = False
     enable_escalation_detection = False
     default_priority = PriorityLevel.MEDIUM
@@ -418,10 +538,36 @@ class PerformanceStreamedSpansGroupTypeExperimental(GroupType):
     type_id = 1019
     slug = "performance_streamed_spans_exp"
     description = "Streamed Spans (Experimental)"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.METRIC.value
     enable_auto_resolve = False
     enable_escalation_detection = False
     default_priority = PriorityLevel.LOW
+
+
+# Experimental Group Type for Query Injection Vulnerability
+@dataclass(frozen=True)
+class DBQueryInjectionVulnerabilityGroupType(GroupType):
+    type_id = 1020
+    slug = "db_query_injection_vulnerability"
+    description = "Potential Database Query Injection Vulnerability"
+    category = GroupCategory.DB_QUERY.value
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+    noise_config = NoiseConfig(ignore_limit=5)
+    default_priority = PriorityLevel.MEDIUM
+
+
+@dataclass(frozen=True)
+class QueryInjectionVulnerabilityGroupType(GroupType):
+    type_id = 1021
+    slug = "query_injection_vulnerability"
+    description = "Potential Query Injection Vulnerability"
+    category = GroupCategory.DB_QUERY.value
+    released = True
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+    noise_config = NoiseConfig(ignore_limit=10)
+    default_priority = PriorityLevel.MEDIUM
 
 
 # 2000 was ProfileBlockingFunctionMainThreadType
@@ -430,8 +576,9 @@ class ProfileFileIOGroupType(GroupType):
     type_id = 2001
     slug = "profile_file_io_main_thread"
     description = "File I/O on Main Thread"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.MOBILE.value
     default_priority = PriorityLevel.LOW
+    released = True
 
 
 @dataclass(frozen=True)
@@ -439,8 +586,9 @@ class ProfileImageDecodeGroupType(GroupType):
     type_id = 2002
     slug = "profile_image_decode_main_thread"
     description = "Image Decoding on Main Thread"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.MOBILE.value
     default_priority = PriorityLevel.LOW
+    released = True
 
 
 @dataclass(frozen=True)
@@ -448,27 +596,9 @@ class ProfileJSONDecodeType(GroupType):
     type_id = 2003
     slug = "profile_json_decode_main_thread"
     description = "JSON Decoding on Main Thread"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.MOBILE.value
     default_priority = PriorityLevel.LOW
-
-
-@dataclass(frozen=True)
-class ProfileCoreDataExperimentalType(GroupType):
-    type_id = 2004
-    slug = "profile_core_data_main_exp"
-    description = "Core Data on Main Thread"
-    category = GroupCategory.PERFORMANCE.value
-    default_priority = PriorityLevel.LOW
-
-
-# 2005 was ProfileRegexExperimentalType
-@dataclass(frozen=True)
-class ProfileViewIsSlowExperimentalType(GroupType):
-    type_id = 2006
-    slug = "profile_view_is_slow_experimental"
-    description = "View Render/Layout/Update is slow"
-    category = GroupCategory.PERFORMANCE.value
-    default_priority = PriorityLevel.LOW
+    released = True
 
 
 @dataclass(frozen=True)
@@ -476,17 +606,8 @@ class ProfileRegexType(GroupType):
     type_id = 2007
     slug = "profile_regex_main_thread"
     description = "Regex on Main Thread"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.MOBILE.value
     released = True
-    default_priority = PriorityLevel.LOW
-
-
-@dataclass(frozen=True)
-class ProfileFrameDropExperimentalType(GroupType):
-    type_id = 2008
-    slug = "profile_frame_drop_experimental"
-    description = "Frame Drop"
-    category = GroupCategory.PERFORMANCE.value
     default_priority = PriorityLevel.LOW
 
 
@@ -495,21 +616,10 @@ class ProfileFrameDropType(GroupType):
     type_id = 2009
     slug = "profile_frame_drop"
     description = "Frame Drop"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.MOBILE.value
     noise_config = NoiseConfig(ignore_limit=2000)
     released = True
     default_priority = PriorityLevel.LOW
-
-
-@dataclass(frozen=True)
-class ProfileFunctionRegressionExperimentalType(GroupType):
-    type_id = 2010
-    slug = "profile_function_regression_exp"
-    description = "Function Duration Regression (Experimental)"
-    category = GroupCategory.PERFORMANCE.value
-    enable_auto_resolve = False
-    default_priority = PriorityLevel.LOW
-    notification_config = NotificationConfig(context=[NotificationContextField.APPROX_START_TIME])
 
 
 @dataclass(frozen=True)
@@ -517,7 +627,7 @@ class ProfileFunctionRegressionType(GroupType):
     type_id = 2011
     slug = "profile_function_regression"
     description = "Function Regression"
-    category = GroupCategory.PERFORMANCE.value
+    category = GroupCategory.METRIC.value
     enable_auto_resolve = False
     released = True
     default_priority = PriorityLevel.MEDIUM
@@ -525,42 +635,99 @@ class ProfileFunctionRegressionType(GroupType):
 
 
 @dataclass(frozen=True)
-class MonitorIncidentType(GroupType):
-    type_id = 4001
-    slug = "monitor_check_in_failure"
-    description = "Crons Monitor Failed"
-    category = GroupCategory.CRON.value
-    released = True
-    creation_quota = Quota(3600, 60, 60_000)  # 60,000 per hour, sliding window of 60 seconds
-    default_priority = PriorityLevel.HIGH
-    notification_config = NotificationConfig(context=[])
-
-
-# XXX(epurkhiser): We renamed this group type but we keep the alias since we
-# store group type in pickles
-MonitorCheckInFailure = MonitorIncidentType
-
-
-@dataclass(frozen=True)
-class MonitorCheckInTimeout(MonitorIncidentType):
-    # This is deprecated, only kept around for it's type_id
-    type_id = 4002
-
-
-@dataclass(frozen=True)
-class MonitorCheckInMissed(MonitorIncidentType):
-    # This is deprecated, only kept around for it's type_id
-    type_id = 4003
-
-
-@dataclass(frozen=True)
-class ReplayDeadClickType(ReplayGroupTypeDefaults, GroupType):
-    # This is not currently used
-    type_id = 5001
-    slug = "replay_click_dead"
-    description = "Dead Click Detected"
-    category = GroupCategory.REPLAY.value
+class LLMDetectedExperimentalGroupType(GroupType):
+    type_id = 3501
+    slug = "llm_detected_experimental"
+    description = "LLM Detected Issue"
+    category = GroupCategory.AI_DETECTED.value
     default_priority = PriorityLevel.MEDIUM
+    released = False
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+
+
+@dataclass(frozen=True)
+class LLMDetectedExperimentalGroupTypeV2(GroupType):
+    type_id = 3502
+    slug = "llm_detected_experimental_v2"
+    description = "LLM Detected Issue"
+    category = GroupCategory.AI_DETECTED.value
+    default_priority = PriorityLevel.MEDIUM
+    released = True
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+
+
+@dataclass(frozen=True)
+class AIDetectedHTTPGroupType(GroupType):
+    type_id = 3503
+    slug = "ai_detected_http"
+    description = "AI Detected HTTP Issue"
+    category = GroupCategory.HTTP_CLIENT.value
+    default_priority = PriorityLevel.MEDIUM
+    released = False
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+
+
+@dataclass(frozen=True)
+class AIDetectedDBGroupType(GroupType):
+    type_id = 3504
+    slug = "ai_detected_db"
+    description = "AI Detected Database Issue"
+    category = GroupCategory.DB_QUERY.value
+    default_priority = PriorityLevel.MEDIUM
+    released = False
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+
+
+@dataclass(frozen=True)
+class AIDetectedRuntimePerformanceGroupType(GroupType):
+    type_id = 3505
+    slug = "ai_detected_runtime_performance"
+    description = "AI Detected Runtime Performance Issue"
+    category = GroupCategory.AI_DETECTED.value
+    default_priority = PriorityLevel.MEDIUM
+    released = False
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+
+
+@dataclass(frozen=True)
+class AIDetectedSecurityGroupType(GroupType):
+    type_id = 3506
+    slug = "ai_detected_security"
+    description = "AI Detected Security Issue"
+    category = GroupCategory.AI_DETECTED.value
+    default_priority = PriorityLevel.MEDIUM
+    released = False
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+
+
+@dataclass(frozen=True)
+class AIDetectedCodeHealthGroupType(GroupType):
+    type_id = 3507
+    slug = "ai_detected_code_health"
+    description = "AI Detected Code Health Issue"
+    category = GroupCategory.AI_DETECTED.value
+    default_priority = PriorityLevel.MEDIUM
+    released = False
+    enable_auto_resolve = False
+    enable_escalation_detection = False
+
+
+@dataclass(frozen=True)
+class AIDetectedGeneralGroupType(GroupType):
+    type_id = 3508
+    slug = "ai_detected_general"
+    description = "AI Detected Issue"
+    category = GroupCategory.AI_DETECTED.value
+    default_priority = PriorityLevel.MEDIUM
+    released = False
+    enable_auto_resolve = False
+    enable_escalation_detection = False
 
 
 @dataclass(frozen=True)
@@ -568,7 +735,7 @@ class ReplayRageClickType(ReplayGroupTypeDefaults, GroupType):
     type_id = 5002
     slug = "replay_click_rage"
     description = "Rage Click Detected"
-    category = GroupCategory.REPLAY.value
+    category = GroupCategory.FRONTEND.value
     default_priority = PriorityLevel.MEDIUM
     notification_config = NotificationConfig()
     released = True
@@ -579,7 +746,7 @@ class ReplayHydrationErrorType(ReplayGroupTypeDefaults, GroupType):
     type_id = 5003
     slug = "replay_hydration_error"
     description = "Hydration Error Detected"
-    category = GroupCategory.REPLAY.value
+    category = GroupCategory.FRONTEND.value
     default_priority = PriorityLevel.MEDIUM
     notification_config = NotificationConfig()
     released = True
@@ -594,47 +761,43 @@ class FeedbackGroup(GroupType):
     creation_quota = Quota(3600, 60, 1000)  # 1000 per hour, sliding window of 60 seconds
     default_priority = PriorityLevel.MEDIUM
     notification_config = NotificationConfig(context=[])
-    released = True
     in_default_search = False  # hide from issues stream
     released = True
-
-
-@dataclass(frozen=True)
-class UptimeDomainCheckFailure(GroupType):
-    type_id = 7001
-    slug = "uptime_domain_failure"
-    description = "Uptime Domain Monitor Failure"
-    category = GroupCategory.UPTIME.value
-    creation_quota = Quota(3600, 60, 1000)  # 1000 per hour, sliding window of 60 seconds
-    default_priority = PriorityLevel.HIGH
     enable_auto_resolve = False
     enable_escalation_detection = False
 
 
 @dataclass(frozen=True)
-class MetricIssuePOC(GroupType):
-    type_id = 8002
-    slug = "metric_issue_poc"
-    description = "Metric Issue POC"
-    category = GroupCategory.METRIC_ALERT.value
-    default_priority = PriorityLevel.HIGH
+class WebVitalsGroup(GroupType):  # TODO: Rename to WebVitalsGroupType
+    type_id = 10001
+    slug = "web_vitals"
+    description = "Web Vitals"
+    category = GroupCategory.FRONTEND.value
     enable_auto_resolve = False
     enable_escalation_detection = False
     enable_status_change_workflow_notifications = False
+    enable_workflow_notifications = False
+    # Web Vital issues are always triggered for the purpose of using autofix
+    always_trigger_seer_automation = True
+    released = True
 
 
 def should_create_group(
     grouptype: type[GroupType],
-    client: RedisCluster | StrictRedis,
+    client: RedisCluster[str] | StrictRedis[str],
     grouphash: str,
     project: Project,
 ) -> bool:
-    key = f"grouphash:{grouphash}:{project.id}"
-    times_seen = client.incr(key)
     noise_config = grouptype.noise_config
 
     if not noise_config:
         return True
+
+    key = f"grouphash:{grouphash}:{project.id}"
+    pipe = client.pipeline()
+    pipe.incr(key)
+    pipe.expire(key, noise_config.expiry_seconds)
+    times_seen = pipe.execute()[0]
 
     over_threshold = times_seen >= noise_config.ignore_limit
 
@@ -648,10 +811,9 @@ def should_create_group(
     )
 
     if over_threshold:
-        client.delete(grouphash)
+        client.delete(key)
         return True
     else:
-        client.expire(key, noise_config.expiry_seconds)
         return False
 
 

@@ -1,23 +1,32 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {UserFixture} from 'sentry-fixture/user';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
-import {act, render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
+import {
+  render,
+  renderGlobalModal,
+  screen,
+  userEvent,
+  waitFor,
+} from 'sentry-test/reactTestingLibrary';
 
-import * as indicatorActions from 'sentry/actionCreators/indicator';
-import Indicators from 'sentry/components/indicators';
-import * as RegionUtils from 'sentry/utils/regions';
-import OrganizationSettingsForm from 'sentry/views/settings/organizationGeneralSettings/organizationSettingsForm';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+import * as RegionUtils from 'sentry/utils/cells';
 
-jest.mock('sentry/actionCreators/indicator');
-jest.mock('sentry/utils/regions');
+import {OrganizationSettingsForm} from './organizationSettingsForm';
 
-describe('OrganizationSettingsForm', function () {
-  const {organization, routerProps} = initializeOrg();
+jest.mock('sentry/utils/cells');
+
+describe('OrganizationSettingsForm', () => {
+  const organization = OrganizationFixture();
   let putMock: jest.Mock;
   const onSave = jest.fn();
 
-  beforeEach(function () {
+  beforeEach(() => {
+    jest.mocked(RegionUtils.getLocalities).mockReturnValue([]);
     MockApiClient.clearMockResponses();
+    OrganizationStore.onUpdate(organization, {replace: true});
+    jest.mocked(RegionUtils.getLocalities).mockReturnValue([]);
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/auth-provider/`,
       method: 'GET',
@@ -25,84 +34,67 @@ describe('OrganizationSettingsForm', function () {
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/integrations/?provider_key=github`,
       method: 'GET',
-      body: {
-        providers: [{canAdd: true}],
-      },
+      body: {providers: [{canAdd: true}]},
+    });
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/members/',
+      body: [{user: UserFixture()}],
     });
     onSave.mockReset();
   });
 
-  it('can change a form field', async function () {
+  afterEach(() => {
+    ConfigStore.set('isSelfHosted', false);
+  });
+
+  it('can change a form field', async () => {
     putMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/`,
       method: 'PUT',
-      body: organization,
+      body: {...organization, name: 'New Name'},
     });
 
     render(
-      <OrganizationSettingsForm
-        {...routerProps}
-        initialData={OrganizationFixture()}
-        onSave={onSave}
-      />
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />
     );
 
-    render(<Indicators />);
-
     const input = screen.getByRole('textbox', {name: 'Display Name'});
-
-    const saveOnBlur = jest.spyOn(indicatorActions, 'saveOnBlurUndoMessage');
 
     await userEvent.clear(input);
     await userEvent.type(input, 'New Name');
     await userEvent.tab();
 
-    expect(putMock).toHaveBeenCalledWith(
-      `/organizations/${organization.slug}/`,
-      expect.objectContaining({
-        method: 'PUT',
-        data: {
-          name: 'New Name',
-        },
-      })
-    );
-
-    expect(saveOnBlur).toHaveBeenCalledWith(
-      {
-        new: 'New Name',
-        old: 'Organization Name',
-      },
-      expect.anything(),
-      'name'
-    );
-
-    const model = saveOnBlur.mock.calls[0]![1];
-
-    // Test "undo" call undo directly
-    expect(model.getValue('name')).toBe('New Name');
-    act(() => {
-      model.undo();
+    await waitFor(() => {
+      expect(putMock).toHaveBeenCalledWith(
+        `/organizations/${organization.slug}/`,
+        expect.objectContaining({method: 'PUT', data: {name: 'New Name'}})
+      );
     });
-    expect(model.getValue('name')).toBe('Organization Name');
-
-    // `saveOnBlurUndoMessage` saves the new field, so reimplement this
-    act(() => {
-      model.saveField('name', 'Organization Name');
-    });
-
-    // Initial data should be updated to original name
-    await waitFor(() => expect(model.initialData.name).toBe('Organization Name'));
-
-    putMock.mockReset();
-
-    // Blurring the name field again should NOT trigger a save
-    await userEvent.click(input);
-    await userEvent.tab();
-
-    expect(putMock).not.toHaveBeenCalled();
   });
 
-  it('can change slug', async function () {
+  it('hides slug alert and save/cancel until slug is modified', async () => {
+    render(
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />
+    );
+
+    expect(screen.queryByRole('button', {name: 'Save'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: 'Cancel'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', {name: 'Learn more'})).not.toBeInTheDocument();
+
+    const input = screen.getByRole('textbox', {name: 'Organization Slug'});
+    await userEvent.type(input, '-changed');
+
+    expect(screen.getByRole('button', {name: 'Save'})).toBeInTheDocument();
+    expect(screen.getByRole('button', {name: 'Cancel'})).toBeInTheDocument();
+    expect(screen.getByRole('link', {name: 'Learn more'})).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', {name: 'Cancel'}));
+
+    expect(screen.queryByRole('button', {name: 'Save'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: 'Cancel'})).not.toBeInTheDocument();
+  });
+
+  it('can change slug', async () => {
     putMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/`,
       method: 'PUT',
@@ -110,11 +102,7 @@ describe('OrganizationSettingsForm', function () {
     });
 
     render(
-      <OrganizationSettingsForm
-        {...routerProps}
-        initialData={OrganizationFixture()}
-        onSave={onSave}
-      />
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />
     );
 
     const input = screen.getByRole('textbox', {name: 'Organization Slug'});
@@ -129,105 +117,381 @@ describe('OrganizationSettingsForm', function () {
 
     expect(putMock).toHaveBeenCalledWith(
       '/organizations/org-slug/',
-      expect.objectContaining({
-        data: {
-          slug: 'new-slug',
-        },
-      })
+      expect.objectContaining({data: {slug: 'new-slug'}})
     );
   });
 
-  it('can enable codecov', async function () {
+  it('hides Save/Cancel after successful slug change', async () => {
     putMock = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/`,
       method: 'PUT',
-      body: {...organization, codecovAccess: true},
+      body: {...organization, slug: 'new-slug'},
     });
 
     render(
-      <OrganizationSettingsForm
-        {...routerProps}
-        initialData={OrganizationFixture({codecovAccess: false})}
-        onSave={onSave}
-      />,
-      {
-        organization: {
-          ...organization,
-          features: ['codecov-integration'],
-        },
-      }
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />
     );
 
-    await userEvent.click(
-      screen.getByRole('checkbox', {name: /Enable Code Coverage Insights/})
-    );
+    const input = screen.getByRole('textbox', {name: 'Organization Slug'});
+    await userEvent.clear(input);
+    await userEvent.type(input, 'new-slug');
 
-    expect(putMock).toHaveBeenCalledWith(
-      '/organizations/org-slug/',
-      expect.objectContaining({
-        data: {
-          codecovAccess: true,
-        },
-      })
-    );
+    expect(screen.getByRole('button', {name: 'Save'})).toBeInTheDocument();
+    expect(screen.getByRole('button', {name: 'Cancel'})).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', {name: 'Save'}));
+
+    await waitFor(() => {
+      expect(putMock).toHaveBeenCalled();
+    });
+
+    // After successful save, form.reset() syncs defaults so the form is pristine again
+    await waitFor(() => {
+      expect(screen.queryByRole('button', {name: 'Save'})).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', {name: 'Cancel'})).not.toBeInTheDocument();
   });
 
-  it('can toggle hideAiFeatures setting', async function () {
-    putMock = MockApiClient.addMockResponse({
+  it('shows field error when slug is already taken', async () => {
+    MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/`,
       method: 'PUT',
-      body: {...organization, hideAiFeatures: true},
+      statusCode: 400,
+      body: {slug: ['The slug "taken" is in use by another organization.']},
     });
 
     render(
-      <OrganizationSettingsForm
-        {...routerProps}
-        initialData={OrganizationFixture({hideAiFeatures: false})}
-        onSave={onSave}
-      />,
-      {
-        organization: {
-          ...organization,
-          features: ['autofix'],
-        },
-      }
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />
     );
 
-    await userEvent.click(screen.getByRole('checkbox', {name: 'Hide AI Features'}));
+    const input = screen.getByRole('textbox', {name: 'Organization Slug'});
+    await userEvent.clear(input);
+    await userEvent.type(input, 'taken');
+    await userEvent.click(screen.getByRole('button', {name: 'Save'}));
 
-    expect(putMock).toHaveBeenCalledWith(
-      '/organizations/org-slug/',
-      expect.objectContaining({
-        data: {
-          hideAiFeatures: true,
-        },
-      })
-    );
+    expect(
+      await screen.findByText('The slug "taken" is in use by another organization.')
+    ).toBeInTheDocument();
   });
 
-  it('disables hideAiFeatures toggle and shows tooltip for DE region', function () {
+  it('can enable "Show Generative AI Features"', async () => {
+    // initialData.hideAiFeatures = false (default) → switch starts OFF
+    render(
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+      {organization}
+    );
+    const mock = MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/`,
+      method: 'PUT',
+    });
+
+    const checkbox = screen.getByRole('checkbox', {name: 'Show Generative AI Features'});
+
+    expect(checkbox).not.toBeChecked();
+
+    // Click to enable: form value → true, API receives hideAiFeatures: !true = false
+    await userEvent.click(checkbox);
+
+    await waitFor(() => {
+      expect(mock).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({data: {hideAiFeatures: false}})
+      );
+    });
+  });
+
+  it('can disable "Show Generative AI Features"', async () => {
+    // initialData.hideAiFeatures = true → switch starts ON
+    render(
+      <OrganizationSettingsForm
+        initialData={OrganizationFixture({hideAiFeatures: true})}
+        onSave={onSave}
+      />,
+      {organization}
+    );
+    const mock = MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/`,
+      method: 'PUT',
+    });
+
+    const checkbox = screen.getByRole('checkbox', {name: 'Show Generative AI Features'});
+
+    expect(checkbox).toBeChecked();
+
+    // Click to disable: form value → false, API receives hideAiFeatures: !false = true
+    await userEvent.click(checkbox);
+
+    await waitFor(() => {
+      expect(mock).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({data: {hideAiFeatures: true}})
+      );
+    });
+  });
+
+  it('shows hideAiFeatures toggle for DE region', () => {
     // Mock the region util to return DE region
-    jest.mocked(RegionUtils.getRegionDataFromOrganization).mockImplementation(() => ({
-      name: 'de',
-      displayName: 'Europe (Frankfurt)',
-      url: 'https://sentry.de.example.com',
-    }));
+    jest
+      .mocked(RegionUtils.getLocalityDataFromOrganization)
+      .mockImplementation(() => ({
+        name: 'de',
+        displayName: 'Europe (Frankfurt)',
+        url: 'https://sentry.de.example.com',
+        label: '🇪🇺 Europe (Frankfurt)',
+      }));
 
     render(
-      <OrganizationSettingsForm
-        {...routerProps}
-        initialData={OrganizationFixture()}
-        onSave={onSave}
-      />,
-      {
-        organization: {
-          ...organization,
-          features: ['autofix'],
-        },
-      }
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+      {organization: {...organization, features: ['autofix']}}
     );
 
-    const toggle = screen.getByRole('checkbox', {name: 'Hide AI Features'});
-    expect(toggle).toBeDisabled();
+    const toggle = screen.getByRole('checkbox', {name: 'Show Generative AI Features'});
+    expect(toggle).toBeEnabled();
+  });
+
+  it('disables "Show Generative AI Features" toggle when self-hosted', () => {
+    ConfigStore.set('isSelfHosted', true);
+    render(
+      <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+      {organization}
+    );
+
+    const checkbox = screen.getByRole('checkbox', {name: 'Show Generative AI Features'});
+
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).not.toBeChecked();
+  });
+
+  describe('Replay access', () => {
+    it('renders restrict replay access toggle', () => {
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />
+      );
+      expect(
+        screen.getByRole('checkbox', {name: 'Restrict Replay Access'})
+      ).toBeInTheDocument();
+    });
+
+    it('does not render replay access members field when hasGranularReplayPermissions is false', () => {
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {
+          organization: {
+            ...organization,
+
+            hasGranularReplayPermissions: false,
+          },
+        }
+      );
+      expect(
+        screen.getByRole('checkbox', {name: 'Restrict Replay Access'})
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('textbox', {name: 'Replay Access Members'})
+      ).not.toBeInTheDocument();
+    });
+
+    it('renders replay access members field when hasGranularReplayPermissions is true', () => {
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {
+          organization: {
+            ...organization,
+
+            hasGranularReplayPermissions: true,
+          },
+        }
+      );
+      expect(
+        screen.getByRole('textbox', {name: 'Replay Access Members'})
+      ).toBeInTheDocument();
+    });
+
+    it('disables replay access members field if user does not have org:write access', () => {
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {
+          organization: {
+            ...organization,
+            access: [],
+
+            hasGranularReplayPermissions: true,
+          },
+        }
+      );
+      expect(screen.getByRole('textbox', {name: 'Replay Access Members'})).toBeDisabled();
+    });
+
+    it('saves when Restrict Replay Access toggle is enabled', async () => {
+      const replayPutMock = MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/`,
+        method: 'PUT',
+        body: {...organization, hasGranularReplayPermissions: true},
+      });
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {
+          organization: {
+            ...organization,
+
+            hasGranularReplayPermissions: false,
+          },
+        }
+      );
+
+      await userEvent.click(
+        screen.getByRole('checkbox', {name: 'Restrict Replay Access'})
+      );
+
+      await waitFor(() => {
+        expect(replayPutMock).toHaveBeenCalledWith(
+          `/organizations/${organization.slug}/`,
+          expect.objectContaining({data: {hasGranularReplayPermissions: true}})
+        );
+      });
+    });
+
+    it('shows confirmation and saves when Restrict Replay Access toggle is disabled', async () => {
+      renderGlobalModal();
+      const replayPutMock = MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/`,
+        method: 'PUT',
+        body: {...organization, hasGranularReplayPermissions: false},
+      });
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {
+          organization: {
+            ...organization,
+
+            hasGranularReplayPermissions: true,
+          },
+        }
+      );
+
+      await userEvent.click(
+        screen.getByRole('checkbox', {name: 'Restrict Replay Access'})
+      );
+
+      await screen.findByText(
+        'This will allow all members of your organization to access replay data. Do you want to continue?'
+      );
+      await userEvent.click(screen.getByRole('button', {name: 'Confirm'}));
+
+      await waitFor(() => {
+        expect(replayPutMock).toHaveBeenCalledWith(
+          `/organizations/${organization.slug}/`,
+          expect.objectContaining({data: {hasGranularReplayPermissions: false}})
+        );
+      });
+    });
+
+    it('saves replayAccessMembers when a member is selected', async () => {
+      const replayPutMock = MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/`,
+        method: 'PUT',
+        body: {...organization, replayAccessMembers: [1]},
+      });
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {
+          organization: {
+            ...organization,
+
+            hasGranularReplayPermissions: true,
+          },
+        }
+      );
+
+      await userEvent.click(screen.getByRole('textbox', {name: 'Replay Access Members'}));
+      await userEvent.click(
+        await screen.findByRole('menuitemcheckbox', {name: 'Foo Bar'})
+      );
+      await userEvent.keyboard('{Escape}');
+      await userEvent.tab();
+
+      await waitFor(() => {
+        expect(replayPutMock).toHaveBeenCalledWith(
+          `/organizations/${organization.slug}/`,
+          expect.objectContaining({data: {replayAccessMembers: [1]}})
+        );
+      });
+    });
+
+    it('lists every organization member when the user shares no projects with them', async () => {
+      MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/users/`,
+        body: [],
+      });
+      MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/members/`,
+        body: [{user: UserFixture({id: '2', name: 'Teamless Member'})}],
+      });
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {organization: {...organization, hasGranularReplayPermissions: true}}
+      );
+
+      await userEvent.click(screen.getByRole('textbox', {name: 'Replay Access Members'}));
+
+      expect(
+        await screen.findByRole('menuitemcheckbox', {name: 'Teamless Member'})
+      ).toBeInTheDocument();
+    });
+
+    it('labels an already selected member when they are missing from the default member list', async () => {
+      MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/members/`,
+        body: [{user: UserFixture({id: '404', name: 'Paged Out Member'})}],
+        match: [MockApiClient.matchQuery({query: 'user.id:404'})],
+      });
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {
+          organization: {
+            ...organization,
+            hasGranularReplayPermissions: true,
+            replayAccessMembers: [404],
+          },
+        }
+      );
+
+      expect(await screen.findByText('Paged Out Member')).toBeInTheDocument();
+    });
+
+    it('keeps a newly selected member labeled when the search term changes', async () => {
+      const alice = UserFixture({id: '5', name: 'Alice Nguyen'});
+      const bob = UserFixture({id: '6', name: 'Bob Okafor'});
+      MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/members/`,
+        body: [{user: alice}, {user: bob}],
+      });
+      MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/members/`,
+        body: [{user: bob}],
+        match: [MockApiClient.matchQuery({query: 'bob'})],
+      });
+      MockApiClient.addMockResponse({
+        url: `/organizations/${organization.slug}/members/`,
+        body: [{user: alice}],
+        match: [MockApiClient.matchQuery({query: 'user.id:5'})],
+      });
+      render(
+        <OrganizationSettingsForm initialData={OrganizationFixture()} onSave={onSave} />,
+        {organization: {...organization, hasGranularReplayPermissions: true}}
+      );
+
+      await userEvent.click(screen.getByRole('textbox', {name: 'Replay Access Members'}));
+      await userEvent.click(
+        await screen.findByRole('menuitemcheckbox', {name: 'Alice Nguyen'})
+      );
+      await userEvent.type(
+        screen.getByRole('textbox', {name: 'Replay Access Members'}),
+        'bob'
+      );
+      await screen.findByRole('menuitemcheckbox', {name: 'Bob Okafor'});
+
+      expect(screen.getByText('Alice Nguyen')).toBeInTheDocument();
+    });
   });
 });

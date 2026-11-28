@@ -1,3 +1,9 @@
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from types import ModuleType
+
 from click import echo
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
@@ -13,7 +19,7 @@ from sentry.models.projectkey import ProjectKey
 from sentry.models.team import Team
 from sentry.services.organization import organization_provisioning_service
 from sentry.signals import post_upgrade, project_created
-from sentry.silo.base import SiloMode, region_silo_function
+from sentry.silo.base import SiloMode, cell_silo_function
 from sentry.users.services.user.service import user_service
 from sentry.utils.db import handle_db_failure
 from sentry.utils.env import in_test_environment
@@ -26,10 +32,31 @@ SELECT setval('sentry_project_id_seq', (
 """
 DEFAULT_SENTRY_PROJECT_ID = 1
 
+_default_project_key_creation_enabled = ContextVar(
+    "default_project_key_creation_enabled", default=True
+)
 
-def create_default_projects(**kwds):
+
+@contextmanager
+def disable_default_project_key_creation() -> Iterator[None]:
+    token = _default_project_key_creation_enabled.set(False)
+    try:
+        yield
+    finally:
+        _default_project_key_creation_enabled.reset(token)
+
+
+def create_default_projects(**kwds: object) -> None:
     if not (in_test_environment() or is_self_hosted() or settings.DEBUG):
         # No op in production SaaS environments.
+        return
+
+    # Temporary patch to stop getsentry migrations-drift ci from timing out
+    # because something in create_default_project triggers taskworkers which
+    # spin for 5m waiting for kafka which isn't up.
+    # (Only postgres+redis is needed for running migrations.)
+    # We still want post_save hooks to run, just not in this specific case.
+    if os.environ.get("SENTRY_NO_CREATE_DEFAULT_PROJECT") == "1":
         return
 
     create_default_project(
@@ -48,10 +75,12 @@ def create_default_projects(**kwds):
         )
 
 
-@region_silo_function
-def create_default_project(id, name, slug, verbosity=2, **kwargs):
+@cell_silo_function
+def create_default_project(
+    id: int, name: str, slug: str, verbosity: int = 2, **kwargs: object
+) -> Project | None:
     if Project.objects.filter(id=id).exists():
-        return
+        return None
 
     user = user_service.get_first_superuser()
 
@@ -74,7 +103,7 @@ def create_default_project(id, name, slug, verbosity=2, **kwargs):
         )
         project.add_team(team)
 
-        project_created.send(
+        project_created.send_robust(
             project=project,
             user=user or AnonymousUser(),
             default_rules=True,
@@ -102,7 +131,12 @@ def create_default_project(id, name, slug, verbosity=2, **kwargs):
     return project
 
 
-def create_keys_for_project(instance, created, app=None, **kwargs):
+def create_keys_for_project(
+    instance: Project, created: bool, app: ModuleType | None = None, **kwargs: object
+) -> None:
+    if not _default_project_key_creation_enabled.get():
+        return
+
     if app and app.__name__ != "sentry.models":
         return
 
@@ -117,7 +151,9 @@ def create_keys_for_project(instance, created, app=None, **kwargs):
     )
 
 
-def freeze_option_epoch_for_project(instance, created, app=None, **kwargs):
+def freeze_option_epoch_for_project(
+    instance: Project, created: bool, app: ModuleType | None = None, **kwargs: object
+) -> None:
     if app and app.__name__ != "sentry.models":
         return
 

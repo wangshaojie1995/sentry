@@ -1,22 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any
-
-from django.conf import settings
+from django.contrib.postgres.fields.array import ArrayField
 from django.db import models
 from django.utils import timezone
 
 from sentry.backup.mixins import OverwritableConfigMixin
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import ArrayField, control_silo_model, sane_repr
+from sentry.db.models import control_silo_model, sane_repr
 from sentry.db.models.fields.foreignkey import FlexibleForeignKey
 from sentry.hybridcloud.models.outbox import ControlOutboxBase
 from sentry.hybridcloud.outbox.base import ControlOutboxProducingModel
 from sentry.hybridcloud.outbox.category import OutboxCategory
-from sentry.signals import post_upgrade
-from sentry.silo.base import SiloMode
-from sentry.types.region import find_all_region_names
+from sentry.types.cell import find_all_cell_names
 
 MAX_USER_ROLE_NAME_LENGTH = 32
 
@@ -30,11 +25,14 @@ class UserRole(OverwritableConfigMixin, ControlOutboxProducingModel):
     __relocation_scope__ = RelocationScope.Config
     __relocation_custom_ordinal__ = ["name"]
 
+    # outbox settings
+    default_flush = False
+
     date_updated = models.DateTimeField(default=timezone.now)
     date_added = models.DateTimeField(default=timezone.now, null=True)
 
     name = models.CharField(max_length=MAX_USER_ROLE_NAME_LENGTH, unique=True)
-    permissions: models.Field[Sequence[str], list[str]] = ArrayField()
+    permissions = ArrayField(models.TextField(), default=list)
     users = models.ManyToManyField("sentry.User", through="sentry.UserRoleUser")
 
     class Meta:
@@ -44,12 +42,12 @@ class UserRole(OverwritableConfigMixin, ControlOutboxProducingModel):
     __repr__ = sane_repr("name", "permissions")
 
     def outboxes_for_update(self, shard_identifier: int | None = None) -> list[ControlOutboxBase]:
-        regions = list(find_all_region_names())
+        cells = list(find_all_cell_names())
         return [
             outbox
             for user_id in self.users.values_list("id", flat=True)
             for outbox in OutboxCategory.USER_UPDATE.as_control_outboxes(
-                region_names=regions,
+                cell_names=cells,
                 shard_identifier=user_id,
                 object_identifier=user_id,
             )
@@ -66,10 +64,13 @@ class UserRoleUser(ControlOutboxProducingModel):
     user = FlexibleForeignKey("sentry.User")
     role = FlexibleForeignKey("sentry.UserRole")
 
+    # outbox settings
+    default_flush = False
+
     def outboxes_for_update(self, shard_identifier: int | None = None) -> list[ControlOutboxBase]:
-        regions = list(find_all_region_names())
+        cells = list(find_all_cell_names())
         return OutboxCategory.USER_UPDATE.as_control_outboxes(
-            region_names=regions,
+            cell_names=cells,
             shard_identifier=self.user_id,
             object_identifier=self.user_id,
         )
@@ -79,21 +80,3 @@ class UserRoleUser(ControlOutboxProducingModel):
         db_table = "sentry_userrole_users"
 
     __repr__ = sane_repr("user", "role")
-
-
-# this must be idempotent because it executes on every upgrade
-def manage_default_super_admin_role(**kwargs: Any) -> None:
-    role, _ = UserRole.objects.get_or_create(
-        name="Super Admin", defaults={"permissions": settings.SENTRY_USER_PERMISSIONS}
-    )
-    if role.permissions != settings.SENTRY_USER_PERMISSIONS:
-        role.permissions = settings.SENTRY_USER_PERMISSIONS
-        role.save(update_fields=["permissions"])
-
-
-post_upgrade.connect(
-    manage_default_super_admin_role,
-    dispatch_uid="manage_default_super_admin_role",
-    weak=False,
-    sender=SiloMode.MONOLITH,
-)

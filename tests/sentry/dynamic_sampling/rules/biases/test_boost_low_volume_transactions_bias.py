@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 from sentry.dynamic_sampling import RESERVED_IDS, RuleType
@@ -6,7 +7,12 @@ from sentry.dynamic_sampling.rules.biases.boost_low_volume_transactions_bias imp
 )
 
 
-def _create_mocks():
+def _create_mocks() -> tuple[
+    MagicMock,
+    Callable[[int, int, float], tuple[dict[str, float], float]],
+    dict[str, float],
+    float,
+]:
     proj_id = 22
     org_id = 23
 
@@ -20,25 +26,27 @@ def _create_mocks():
     explicit_rates = {"t1": 0.1, "t2": 0.2}
     implicit_rate = 0.01
 
-    def get_transactions_resampling_rates(org_id, proj_id, default_rate):
-        if org_id == org.id and proj_id == proj.id:
+    def get_transaction_sample_rates(
+        org_id: int, project_id: int, default_rate: float
+    ) -> tuple[dict[str, float], float]:
+        if org_id == org.id and project_id == proj.id:
             return explicit_rates, implicit_rate
         return {}, default_rate
 
-    return proj, get_transactions_resampling_rates, explicit_rates, implicit_rate
+    return proj, get_transaction_sample_rates, explicit_rates, implicit_rate
 
 
 @patch(
-    "sentry.dynamic_sampling.rules.biases.boost_low_volume_transactions_bias.get_transactions_resampling_rates"
+    "sentry.dynamic_sampling.rules.biases.boost_low_volume_transactions_bias.get_transaction_sample_rates"
 )
-def test_transaction_boost_known_projects(get_transactions_resampling_rates):
+def test_transaction_boost_known_projects(get_transaction_sample_rates: MagicMock) -> None:
     """
     Test that when there is information available about project transactions it
     generates rules for boosting low volume transactions
     """
     project, fake_get_trans_res_rates, explicit_rates, implicit_rate = _create_mocks()
     rate = 0.2
-    get_transactions_resampling_rates.side_effect = fake_get_trans_res_rates
+    get_transaction_sample_rates.side_effect = fake_get_trans_res_rates
 
     # the raw rates
     t1_rate = explicit_rates["t1"]
@@ -96,13 +104,17 @@ def test_transaction_boost_known_projects(get_transactions_resampling_rates):
     assert rules == expected
 
 
-def test_transaction_boost_unknown_projects():
+@patch(
+    "sentry.dynamic_sampling.rules.biases.boost_low_volume_transactions_bias.get_transaction_sample_rates"
+)
+def test_transaction_boost_unknown_projects(get_transaction_sample_rates: MagicMock) -> None:
     """
     Tests that when there is no information available for the project transactions
     it returns an empty set of rules.
     """
-    project, fake_get_trans_res_rates, _explicit_rates, _implicit_rate = _create_mocks()
+    project, _fake_get_trans_res_rates, _explicit_rates, _implicit_rate = _create_mocks()
     rate = 0.2
+    get_transaction_sample_rates.return_value = ({}, rate)
 
     rules = BoostLowVolumeTransactionsBias().generate_rules(project=project, base_sample_rate=rate)
     assert rules == []

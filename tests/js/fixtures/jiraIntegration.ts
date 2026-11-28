@@ -13,17 +13,11 @@ export function JiraIntegrationFixture(
       key: 'jira',
       canAdd: true,
       features: [],
-      aspects: {
-        alerts: [
-          {
-            type: 'warning',
-            text: 'This is a an alert example',
-          },
-        ],
-      },
+      aspects: {alerts: [{variant: 'warning', text: 'This is a an alert example'}]},
       canDisable: false,
       slug: '',
     },
+    scopes: null,
     accountType: '',
     gracePeriodEnd: '',
     organizationIntegrationStatus: 'active',

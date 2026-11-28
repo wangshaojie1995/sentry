@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Sequence
-from datetime import datetime
-from typing import Any
+from collections.abc import Generator, Mapping, Sequence
+from datetime import datetime, timedelta
+from typing import Any, Literal
 
 from snuba_sdk import (
     Column,
@@ -21,16 +21,24 @@ from snuba_sdk import (
 from snuba_sdk.expressions import Expression
 from snuba_sdk.orderby import Direction, OrderBy
 
-from sentry.api.event_search import ParenExpression, SearchConfig, SearchFilter
+from sentry import options
+from sentry.api.event_search import ParenExpression, QueryToken, SearchConfig, SearchFilter
+from sentry.api.exceptions import BadRequest
 from sentry.models.organization import Organization
 from sentry.replays.lib.query import all_values_for_tag_key
 from sentry.replays.usecases.query import (
     PREFERRED_SOURCE,
+    VIEWED_BY_DENYLIST_MSG,
     Paginators,
+    QueryResponse,
     execute_query,
     make_full_aggregation_query,
     query_using_optimized_search,
 )
+from sentry.replays.usecases.query.conditions.ip_address import IP_ADDRESS_TEXT
+from sentry.search.events.types import SnubaParams
+from sentry.snuba.utils import get_dataset
+from sentry.types.actor import Actor
 from sentry.utils.snuba import raw_snql_query
 
 MAX_PAGE_SIZE = 100
@@ -41,8 +49,36 @@ ELIGIBLE_SUBQUERY_SORTS = {"started_at", "browser.name", "os.name"}
 
 
 # Compatibility function for getsentry code.
-def query_replays_collection(*args, **kwargs):
-    return query_replays_collection_paginated(*args, **kwargs).response
+def query_replays_collection(
+    project_ids: list[int],
+    start: datetime,
+    end: datetime,
+    environment: list[str],
+    fields: list[str],
+    sort: str | None,
+    limit: int,
+    offset: int,
+    search_filters: Sequence[QueryToken],
+    preferred_source: PREFERRED_SOURCE,
+    organization: Organization | None = None,
+    actor: Actor | None = None,
+    referrer: str | None = None,
+) -> list[Any]:
+    return query_replays_collection_paginated(
+        project_ids=project_ids,
+        start=start,
+        end=end,
+        environment=environment,
+        fields=fields,
+        sort=sort,
+        limit=limit,
+        offset=offset,
+        search_filters=search_filters,
+        preferred_source=preferred_source,
+        organization=organization,
+        actor=actor,
+        referrer=referrer,
+    ).response
 
 
 def query_replays_collection_paginated(
@@ -54,11 +90,12 @@ def query_replays_collection_paginated(
     sort: str | None,
     limit: int,
     offset: int,
-    search_filters: Sequence[SearchFilter],
+    search_filters: Sequence[QueryToken],
     preferred_source: PREFERRED_SOURCE,
     organization: Organization | None = None,
-    actor: Any | None = None,
-):
+    actor: Actor | None = None,
+    referrer: str | None = None,
+) -> QueryResponse:
     """Query aggregated replay collection."""
     paginators = Paginators(limit, offset)
 
@@ -74,6 +111,7 @@ def query_replays_collection_paginated(
         period_stop=end,
         request_user_id=actor.id if actor else None,
         preferred_source=preferred_source,
+        referrer=referrer,
     )
 
 
@@ -84,7 +122,7 @@ def query_replay_instance(
     end: datetime,
     organization: Organization | None = None,
     request_user_id: int | None = None,
-):
+) -> list[object]:
     """Query aggregated replay instance."""
     if isinstance(project_id, list):
         project_ids = project_id
@@ -105,6 +143,76 @@ def query_replay_instance(
     )["data"]
 
 
+def query_replay_id_by_prefix(
+    project_ids: list[int],
+    replay_id_prefix: str,
+    start: datetime,
+    end: datetime,
+    organization: Organization | None = None,
+) -> str | None:
+    """
+    Using a string prefix, query for a full replay ID in the given time range and project list, returning the first matching ID.
+    Date range is chunked into 14 day intervals, newest to oldest, to avoid timeouts.
+
+    TODO: This query ignores the replay_id column index and can do large scans. At the moment it's only used for the Seer Agent replay details tool.
+    This is a good candidate for optimization, which can be done with a materialized string column for the first 8 chars, and a secondary index.
+    Alternatively we can try more consistent ways of passing the full ID to the agent.
+    """
+
+    if len(replay_id_prefix) < 8 or len(replay_id_prefix) >= 32:
+        # Enforce length of 8-31 characters.
+        return None
+
+    # Enforce valid hex chars.
+    replay_id_prefix = replay_id_prefix.lower()
+    try:
+        int(replay_id_prefix, 16)
+    except ValueError:
+        return None
+
+    window_size = timedelta(days=14)
+    window_end = end
+    while window_end > start:
+        window_start = max(window_end - window_size, start)
+
+        query = Query(
+            match=Entity("replays"),
+            select=[Column("replay_id"), Column("timestamp")],
+            where=[
+                Condition(Column("project_id"), Op.IN, project_ids),
+                Condition(
+                    Function(
+                        "startsWith",
+                        parameters=[
+                            Function("toString", parameters=[Column("replay_id")]),
+                            replay_id_prefix,
+                        ],
+                    ),
+                    Op.EQ,
+                    1,
+                ),
+                Condition(Column("timestamp"), Op.GTE, window_start),
+                Condition(Column("timestamp"), Op.LT, window_end),
+            ],
+            orderby=[OrderBy(Column("timestamp"), Direction.DESC)],
+            granularity=Granularity(3600),
+            limit=Limit(1),
+        )
+
+        snuba_response = execute_query(
+            query=query,
+            tenant_id={"organization_id": organization.id} if organization else {},
+            referrer="replays.query.short_id_details_query",
+        )["data"]
+
+        if snuba_response:
+            return str(snuba_response[0]["replay_id"])
+
+        window_end = window_start
+
+    return None
+
+
 def query_replay_viewed_by_ids(
     project_id: int | list[int],
     replay_id: str,
@@ -118,6 +226,10 @@ def query_replay_viewed_by_ids(
         project_ids = project_id
     else:
         project_ids = [project_id]
+
+    for project_id in project_ids:
+        if project_id in options.get("replay.viewed-by.project-denylist"):
+            raise BadRequest(message=VIEWED_BY_DENYLIST_MSG)
 
     return execute_query(
         query=make_full_aggregation_query(
@@ -139,7 +251,7 @@ def query_replays_count(
     end: datetime,
     replay_ids: list[str],
     tenant_ids: dict[str, Any],
-):
+) -> Mapping[str, Any]:
     snuba_request = Request(
         dataset="replays",
         app_id="replay-backend-web",
@@ -194,7 +306,7 @@ def query_replays_dataset_tagkey_values(
     tag_key: str,
     tag_substr_query: str | None,
     tenant_ids: dict[str, Any] | None,
-):
+) -> Mapping[str, Any]:
     """
     Query replay tagkey values. Like our other tag functionality, aggregates do not work here.
     This function is used by the tagstore backend, which expects a `tag_value` key in each result object.
@@ -225,7 +337,10 @@ def query_replays_dataset_tagkey_values(
     if tag_substr_query:
         where.append(
             Condition(
-                Function("positionCaseInsensitive", parameters=[grouped_column, tag_substr_query]),
+                Function(
+                    "positionCaseInsensitive",
+                    parameters=[grouped_column, tag_substr_query],
+                ),
                 Op.NEQ,
                 0,
             )
@@ -262,7 +377,9 @@ def query_replays_dataset_tagkey_values(
         tenant_ids=tenant_ids,
     )
     return raw_snql_query(
-        snuba_request, referrer="replays.query.query_replays_dataset_tagkey_values", use_cache=True
+        snuba_request,
+        referrer="replays.query.query_replays_dataset_tagkey_values",
+        use_cache=True,
     )
 
 
@@ -273,7 +390,10 @@ def anyIfNonZeroIP(
 ) -> Function:
     return Function(
         "anyIf",
-        parameters=[Column(column_name), Function("greater", parameters=[Column(column_name), 0])],
+        parameters=[
+            Column(column_name),
+            Function("greater", parameters=[Column(column_name), 0]),
+        ],
         alias=alias or column_name if aliased else None,
     )
 
@@ -293,12 +413,13 @@ def anyIf(
     )
 
 
-def _sorted_aggregated_urls(agg_urls_column, alias):
+def _sorted_aggregated_urls(agg_urls_column: Expression, alias: str | None) -> Expression:
     mapped_urls = Function(
         "arrayMap",
         parameters=[
             Lambda(
-                ["url_tuple"], Function("tupleElement", parameters=[Identifier("url_tuple"), 2])
+                ["url_tuple"],
+                Function("tupleElement", parameters=[Identifier("url_tuple"), 2]),
             ),
             agg_urls_column,
         ],
@@ -307,7 +428,8 @@ def _sorted_aggregated_urls(agg_urls_column, alias):
         "arrayMap",
         parameters=[
             Lambda(
-                ["url_tuple"], Function("tupleElement", parameters=[Identifier("url_tuple"), 1])
+                ["url_tuple"],
+                Function("tupleElement", parameters=[Identifier("url_tuple"), 1]),
             ),
             agg_urls_column,
         ],
@@ -343,8 +465,11 @@ replay_url_parser_config = SearchConfig(
         "activity",
         "count_warnings",
         "count_infos",
+        "count_traces",
+        "count_screens",
     },
     duration_keys={"duration"},
+    boolean_keys={"is_archived"},
 )
 
 
@@ -377,7 +502,7 @@ def _strip_uuid_dashes(
     input_value: Expression,
     alias: str | None = None,
     aliased: bool = True,
-):
+) -> Expression:
     return Function(
         "replaceAll",
         parameters=[Function("toString", parameters=[input_value]), "-", ""],
@@ -385,7 +510,7 @@ def _strip_uuid_dashes(
     )
 
 
-def _activity_score():
+def _activity_score() -> Expression:
     #  taken from frontend calculation:
     #  score = (count_errors * 25 + pagesVisited * 5 ) / 10;
     #  score = Math.floor(Math.min(10, Math.max(1, score)));
@@ -430,7 +555,7 @@ def _activity_score():
     )
 
 
-def _collect_event_ids(alias, ids_type_list):
+def _collect_event_ids(alias: str, ids_type_list: Sequence[str]) -> Expression:
     id_types_to_aggregate = []
     for id_type in ids_type_list:
         id_types_to_aggregate.append(_filter_empty_uuids(id_type))
@@ -440,7 +565,11 @@ def _collect_event_ids(alias, ids_type_list):
         parameters=[
             Lambda(
                 ["error_id_no_dashes"],
-                _strip_uuid_dashes("error_id_no_dashes", Identifier("error_id_no_dashes")),
+                _strip_uuid_dashes(
+                    "error_id_no_dashes",
+                    Identifier("error_id_no_dashes"),
+                    aliased=False,
+                ),
             ),
             Function("flatten", [id_types_to_aggregate]),
         ],
@@ -448,8 +577,8 @@ def _collect_event_ids(alias, ids_type_list):
     )
 
 
-def _collect_new_errors():
-    def _collect_non_empty_error_and_fatals():
+def _collect_new_errors() -> Expression:
+    def _collect_non_empty_error_and_fatals() -> list[Expression]:
         return [
             _filter_empty_uuids("error_id"),
             _filter_empty_uuids("fatal_id"),
@@ -485,8 +614,8 @@ def _collect_new_errors():
     )
 
 
-def _filter_empty_uuids(column_name):
-    def _empty_uuids_lambda():
+def _filter_empty_uuids(column_name: str) -> Expression:
+    def _empty_uuids_lambda() -> Lambda:
         return Lambda(
             ["id"],
             Function(
@@ -536,6 +665,7 @@ FIELD_QUERY_ALIAS_MAP: dict[str, list[str]] = {
     "duration": ["duration", "started_at", "finished_at"],
     "urls": ["urls_sorted", "agg_urls"],
     "url": ["urls_sorted", "agg_urls"],
+    "segment_names": ["segment_names"],
     "count_errors": ["count_errors"],
     "count_urls": ["count_urls"],
     "count_segments": ["count_segments"],
@@ -548,12 +678,21 @@ FIELD_QUERY_ALIAS_MAP: dict[str, list[str]] = {
     "browser": ["browser_name", "browser_version"],
     "device": ["device_name", "device_brand", "device_family", "device_model"],
     "sdk": ["sdk_name", "sdk_version"],
+    "ota_updates": [
+        "ota_updates_channel",
+        "ota_updates_runtime_version",
+        "ota_updates_update_id",
+    ],
     "tags": ["tk", "tv"],
     # Nested fields.  Useful for selecting searchable fields.
     "user.id": ["user_id"],
     "user.email": ["user_email"],
     "user.username": ["user_username"],
     "user.ip": ["user_ip"],
+    "user.geo.city": ["user_geo_city"],
+    "user.geo.country_code": ["user_geo_country_code"],
+    "user.geo.region": ["user_geo_region"],
+    "user.geo.subdivision": ["user_geo_subdivision"],
     "os.name": ["os_name"],
     "os.version": ["os_version"],
     "browser.name": ["browser_name"],
@@ -564,6 +703,9 @@ FIELD_QUERY_ALIAS_MAP: dict[str, list[str]] = {
     "device.model": ["device_model"],
     "sdk.name": ["sdk_name"],
     "sdk.version": ["sdk_version"],
+    "ota_updates.channel": ["ota_updates_channel"],
+    "ota_updates.runtime_version": ["ota_updates_runtime_version"],
+    "ota_updates.update_id": ["ota_updates_update_id"],
     # Click actions
     "click.alt": ["click.alt"],
     "click.label": ["click.aria_label"],
@@ -598,6 +740,12 @@ FIELD_QUERY_ALIAS_MAP: dict[str, list[str]] = {
         "click.title",
         "click.component_name",
     ],
+    # Tap actions
+    "tap.message": ["tap.message"],
+    "tap.class": ["tap.view_class"],
+    "tap.id": ["tap.view_id"],
+    "tap.selector": ["tap.message", "tap.view_class", "tap.view_id"],
+    "taps": ["tap.message", "tap.view_class", "tap.view_id"],
     "warning_id": ["warning_ids"],
     "info_id": ["info_ids"],
     "warning_ids": ["warning_ids"],
@@ -605,7 +753,8 @@ FIELD_QUERY_ALIAS_MAP: dict[str, list[str]] = {
     "count_warnings": ["count_warnings"],
     "count_infos": ["count_infos"],
     "viewed_by_ids": ["viewed_by_ids"],
-    "has_viewed": ["viewed_by_ids"],
+    # queried through compute_has_viewed, which is a function of viewed_by_ids and request_user_id.
+    "has_viewed": [],
 }
 
 
@@ -616,7 +765,10 @@ QUERY_ALIAS_COLUMN_MAP = {
     "replay_id": Column("replay_id"),
     "agg_project_id": Function(
         "anyIf",
-        parameters=[Column("project_id"), Function("equals", parameters=[Column("segment_id"), 0])],
+        parameters=[
+            Column("project_id"),
+            Function("equals", parameters=[Column("segment_id"), 0]),
+        ],
         alias="agg_project_id",
     ),
     "trace_ids": Function(
@@ -648,6 +800,11 @@ QUERY_ALIAS_COLUMN_MAP = {
         "groupArray",
         parameters=[Function("tuple", parameters=[Column("segment_id"), Column("urls")])],
         alias="agg_urls",
+    ),
+    "segment_names": Function(
+        "groupUniqArrayArray",
+        parameters=[Column("segment_names")],
+        alias="segment_names",
     ),
     "count_segments": Function("count", parameters=[Column("segment_id")], alias="count_segments"),
     "count_urls": Function(
@@ -702,10 +859,22 @@ QUERY_ALIAS_COLUMN_MAP = {
     "user_email": anyIf(column_name="user_email"),
     "user_username": anyIf(column_name="user_name", alias="user_username"),
     "user_ip": Function(
-        "IPv4NumToString",
-        parameters=[anyIfNonZeroIP(column_name="ip_address_v4", aliased=False)],
+        "coalesce",
+        parameters=[
+            Function(
+                "IPv4NumToString",
+                parameters=[anyIfNonZeroIP(column_name="ip_address_v4", aliased=False)],
+            ),
+            # Not anyIfNonZeroIP: ClickHouse can't compare IPv6 with 0, and any() already skips
+            # the NULLs that ingestion writes when a row has no IPv6 address.
+            Function("IPv6NumToString", parameters=[Function("any", [Column("ip_address_v6")])]),
+        ],
         alias="user_ip",
     ),
+    "user_geo_city": anyIf(column_name="user_geo_city"),
+    "user_geo_country_code": anyIf(column_name="user_geo_country_code"),
+    "user_geo_region": anyIf(column_name="user_geo_region"),
+    "user_geo_subdivision": anyIf(column_name="user_geo_subdivision"),
     "os_name": anyIf(column_name="os_name"),
     "os_version": anyIf(column_name="os_version"),
     "browser_name": anyIf(column_name="browser_name"),
@@ -716,6 +885,9 @@ QUERY_ALIAS_COLUMN_MAP = {
     "device_model": anyIf(column_name="device_model"),
     "sdk_name": anyIf(column_name="sdk_name"),
     "sdk_version": anyIf(column_name="sdk_version"),
+    "ota_updates_channel": anyIf(column_name="ota_updates_channel"),
+    "ota_updates_runtime_version": anyIf(column_name="ota_updates_runtime_version"),
+    "ota_updates_update_id": anyIf(column_name="ota_updates_update_id"),
     "tk": Function("groupArrayArray", parameters=[Column("tags.key")], alias="tk"),
     "tv": Function("groupArrayArray", parameters=[Column("tags.value")], alias="tv"),
     "click.alt": Function("groupArray", parameters=[Column("click_alt")], alias="click_alt"),
@@ -737,7 +909,9 @@ QUERY_ALIAS_COLUMN_MAP = {
     "click.text": Function("groupArray", parameters=[Column("click_text")], alias="click_text"),
     "click.title": Function("groupArray", parameters=[Column("click_title")], alias="click_title"),
     "click.component_name": Function(
-        "groupArray", parameters=[Column("click_component_name")], alias="click_component_name"
+        "groupArray",
+        parameters=[Column("click_component_name")],
+        alias="click_component_name",
     ),
     "error_ids": _collect_new_errors(),
     "warning_ids": _collect_event_ids("warning_ids", ["warning_id"]),
@@ -778,10 +952,7 @@ TAG_QUERY_ALIAS_COLUMN_MAP = {
     "user.id": Column("user_id"),
     "user.username": Column("user_name"),
     "user.email": Column("user_email"),
-    "user.ip": Function(
-        "IPv4NumToString",
-        parameters=[Column("ip_address_v4")],
-    ),
+    "user.ip": IP_ADDRESS_TEXT,
     "sdk.name": Column("sdk_name"),
     "sdk.version": Column("sdk_version"),
     "os.name": Column("os_name"),
@@ -817,13 +988,15 @@ def collect_aliases(fields: list[str]) -> list[str]:
 
 
 def select_from_fields(fields: list[str], user_id: int | None) -> list[Column | Function]:
-    """Return a list of columns to select."""
+    """Return a list of selections from the requested fields. If no fields are requested, return all."""
+    if not fields:
+        return list(QUERY_ALIAS_COLUMN_MAP.values()) + [compute_has_viewed(user_id)]
+
     selection = []
     for alias in collect_aliases(fields):
-        if alias == "has_viewed":
-            selection.append(compute_has_viewed(user_id))
-        else:
-            selection.append(QUERY_ALIAS_COLUMN_MAP[alias])
+        selection.append(QUERY_ALIAS_COLUMN_MAP[alias])
+    if "has_viewed" in fields:
+        selection.append(compute_has_viewed(user_id))
 
     return selection
 
@@ -854,3 +1027,55 @@ def compute_has_viewed(viewed_by_id: int | None) -> Function:
         ],
         alias="has_viewed",
     )
+
+
+def query_trace_connected_events(
+    dataset_label: Literal["errors", "issuePlatform", "discover"],
+    selected_columns: list[str],
+    query: str | None,
+    snuba_params: SnubaParams,
+    equations: list[str] | None = None,
+    orderby: list[str] | None = None,
+    offset: int = 0,
+    limit: int = 10,
+    referrer: str = "api.replay.details-page",
+) -> dict[str, Any]:
+    """
+    Query for trace-connected events, with a reusable query configuration for replays.
+
+    Args:
+        dataset: The Snuba dataset to query against
+        selected_columns: List of columns to select
+        query: Optional query string
+        snuba_params: Snuba parameters including project IDs, time range, etc.
+        equations: Optional list of equations
+        orderby: Optional ordering specification
+        offset: Pagination offset
+        limit: Pagination limit
+        referrer: Referrer string for tracking
+
+    Returns:
+        Query result from the dataset
+    """
+    query_details = {
+        "selected_columns": selected_columns,
+        "query": query,
+        "snuba_params": snuba_params,
+        "equations": equations,
+        "orderby": orderby,
+        "offset": offset,
+        "limit": limit,
+        "referrer": referrer,
+        "auto_fields": True,
+        "auto_aggregations": True,
+        "use_aggregate_conditions": True,
+        "allow_metric_aggregates": False,
+        "transform_alias_to_input_format": True,
+    }
+
+    dataset = get_dataset(dataset_label)
+
+    if dataset is None:
+        raise ValueError(f"Unknown dataset: {dataset_label}")
+
+    return dataset.query(**query_details)

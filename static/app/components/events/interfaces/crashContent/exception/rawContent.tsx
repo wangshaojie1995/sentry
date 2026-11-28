@@ -1,190 +1,118 @@
-import {Component, Fragment} from 'react';
-import styled from '@emotion/styled';
+import {Fragment} from 'react';
+import {useQuery} from '@tanstack/react-query';
 
-import type {Client} from 'sentry/api';
-import {LinkButton} from 'sentry/components/button';
-import ClippedBox from 'sentry/components/clippedBox';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {t} from 'sentry/locale';
+import {ClippedBox} from 'sentry/components/clippedBox';
+import {displayRawContent as rawStacktraceContent} from 'sentry/components/events/interfaces/crashContent/stackTrace/rawContent';
+import {LoadingError} from 'sentry/components/loadingError';
+import {Placeholder} from 'sentry/components/placeholder';
 import type {Event, ExceptionType} from 'sentry/types/event';
-import type {Organization} from 'sentry/types/organization';
-import type {PlatformKey, Project} from 'sentry/types/project';
-import withApi from 'sentry/utils/withApi';
-import withOrganization from 'sentry/utils/withOrganization';
+import type {PlatformKey} from 'sentry/types/platform';
+import type {Project} from 'sentry/types/project';
+import {stripAnsi} from 'sentry/utils/ansiEscapeCodes';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import rawStacktraceContent from '../stackTrace/rawContent';
-
-type Props = {
-  api: Client;
+interface Props {
   eventId: Event['id'];
+  platform: PlatformKey | undefined;
   projectSlug: Project['slug'];
+  threadId: number | undefined;
   type: 'original' | 'minified';
-  // XXX: Organization is NOT available for Shared Issues!
-  organization?: Organization;
-  platform?: PlatformKey;
-} & Pick<ExceptionType, 'values'>;
-
-type State = {
-  crashReport: string;
-  error: boolean;
-  loading: boolean;
-};
-
-class RawContent extends Component<Props, State> {
-  state: State = {
-    loading: false,
-    error: false,
-    crashReport: '',
-  };
-
-  componentDidMount() {
-    if (this.isNative()) {
-      this.fetchAppleCrashReport();
-    }
-  }
-
-  componentDidUpdate(prevProps: Props) {
-    if (this.isNative() && this.props.type !== prevProps.type) {
-      this.fetchAppleCrashReport();
-    }
-  }
-
-  isNative() {
-    const {platform} = this.props;
-    return (
-      platform === 'cocoa' || platform === 'native' || platform === 'nintendo-switch'
-    );
-  }
-
-  getAppleCrashReportEndpoint(organization: Organization) {
-    const {type, projectSlug, eventId} = this.props;
-
-    const minified = type === 'minified';
-    return `/projects/${organization.slug}/${projectSlug}/events/${eventId}/apple-crash-report?minified=${minified}`;
-  }
-
-  getContent(isNative: boolean, exc: any) {
-    const {type} = this.props;
-
-    const output = {
-      downloadButton: null,
-      content: exc.stacktrace
-        ? rawStacktraceContent(
-            type === 'original' ? exc.stacktrace : exc.rawStacktrace,
-            this.props.platform,
-            exc
-          )
-        : null,
-    };
-
-    if (!isNative) {
-      return output;
-    }
-
-    const {loading, error, crashReport} = this.state;
-
-    if (loading) {
-      return {
-        ...output,
-        content: <LoadingIndicator />,
-      };
-    }
-
-    if (error) {
-      return {
-        ...output,
-        content: <LoadingError />,
-      };
-    }
-
-    if (!loading && !!crashReport) {
-      const {api, organization} = this.props;
-      let downloadButton: React.ReactElement | null = null;
-
-      if (organization) {
-        const appleCrashReportEndpoint = this.getAppleCrashReportEndpoint(organization);
-
-        downloadButton = (
-          <DownloadBtnWrapper>
-            <LinkButton
-              size="xs"
-              href={`${api.baseUrl}${appleCrashReportEndpoint}&download=1`}
-            >
-              {t('Download')}
-            </LinkButton>
-          </DownloadBtnWrapper>
-        );
-      }
-
-      return {
-        downloadButton,
-        content: <ClippedBox clipHeight={250}>{crashReport}</ClippedBox>,
-      };
-    }
-
-    return output;
-  }
-
-  async fetchAppleCrashReport() {
-    const {api, organization} = this.props;
-
-    // Shared issues do not have access to organization
-    if (!organization) {
-      return;
-    }
-
-    this.setState({
-      loading: true,
-      error: false,
-      crashReport: '',
-    });
-
-    try {
-      const data = await api.requestPromise(
-        this.getAppleCrashReportEndpoint(organization),
-        {headers: {Accept: '*/*; charset=utf-8'}}
-      );
-      this.setState({
-        error: false,
-        loading: false,
-        crashReport: data,
-      });
-    } catch {
-      this.setState({error: true, loading: false});
-    }
-  }
-
-  render() {
-    const {values} = this.props;
-    const isNative = this.isNative();
-
-    if (!values) {
-      return null;
-    }
-
-    return (
-      <Fragment>
-        {values.map((exc, excIdx) => {
-          const {downloadButton, content} = this.getContent(isNative, exc);
-          if (!downloadButton && !content) {
-            return null;
-          }
-          return (
-            <div key={excIdx} data-test-id="raw-stack-trace">
-              <pre className="traceback plain">{content}</pre>
-            </div>
-          );
-        })}
-      </Fragment>
-    );
-  }
+  values: ExceptionType['values'];
 }
 
-export default withApi(withOrganization(RawContent));
+const appleCrashReportPlatforms: PlatformKey[] = [
+  'native',
+  'cocoa',
+  'nintendo-switch',
+  'playstation',
+  'xbox',
+];
 
-const DownloadBtnWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-`;
+export function RawContent({
+  eventId,
+  projectSlug,
+  type,
+  platform,
+  values,
+  threadId,
+}: Props) {
+  const organization = useOrganization();
+
+  const isNative = !!platform && appleCrashReportPlatforms.includes(platform);
+
+  const {
+    data: crashReport,
+    isPending,
+    isError,
+  } = useQuery({
+    ...apiOptions.as<string>()(
+      // Note that this endpoint does not have a trailing slash for some reason
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/apple-crash-report',
+      {
+        path: {
+          organizationIdOrSlug: organization.slug,
+          projectIdOrSlug: projectSlug,
+          eventId,
+        },
+        query: {
+          minified: String(type === 'minified'),
+          ...(threadId !== undefined && {thread_id: String(threadId)}),
+        },
+        headers: {Accept: '*/*; charset=utf-8'},
+        staleTime: Infinity,
+      }
+    ),
+    enabled: isNative,
+  });
+
+  if (isPending && isNative) {
+    return <Placeholder height="270px" />;
+  }
+
+  if (isError) {
+    return <LoadingError />;
+  }
+
+  if (!values) {
+    return null;
+  }
+
+  return (
+    <Fragment>
+      {values.map((exc, excIdx) => {
+        if (!isNative) {
+          const exceptionValue =
+            type === 'original' ? exc.value : exc.rawValue || exc.value;
+          const exceptionType = type === 'original' ? exc.type : exc.rawType || exc.type;
+
+          const nonNativeContent = exc.stacktrace ? (
+            rawStacktraceContent({
+              data: type === 'original' ? exc.stacktrace : exc.rawStacktrace,
+              platform,
+              exception: exc,
+              isMinified: type === 'minified',
+            })
+          ) : (
+            <div>
+              {exceptionType}: {exceptionValue && stripAnsi(exceptionValue)}
+            </div>
+          );
+          return (
+            <div key={excIdx} data-test-id="raw-stack-trace">
+              <pre className="traceback plain">{nonNativeContent}</pre>
+            </div>
+          );
+        }
+
+        return (
+          <div key={excIdx} data-test-id="raw-stack-trace">
+            <pre className="traceback plain">
+              <ClippedBox clipHeight={250}>{crashReport}</ClippedBox>
+            </pre>
+          </div>
+        );
+      })}
+    </Fragment>
+  );
+}

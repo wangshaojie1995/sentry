@@ -1,26 +1,17 @@
-import useRouteAnalyticsParams from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
-import useProjects from 'sentry/utils/useProjects';
-import withOrganization from 'sentry/utils/withOrganization';
+import {useRouteAnalyticsParams} from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
+import {useParams} from 'sentry/utils/useParams';
+import {useProjects} from 'sentry/utils/useProjects';
 
-import ProjectDetail from './projectDetail';
+import {ProjectDetail} from './projectDetail';
 
-function ProjectDetailContainer(
-  props: Omit<
-    React.ComponentProps<typeof ProjectDetail>,
-    'projects' | 'loadingProjects' | 'selection'
-  >
-) {
+export default function ProjectDetailContainer() {
+  const params = useParams<{projectId: string}>();
   const {projects} = useProjects();
-  const project = projects.find(p => p.slug === props.params.projectId);
-  useRouteAnalyticsParams(
-    project
-      ? {
-          project_id: project.id,
-          project_platform: project.platform,
-        }
-      : {}
-  );
-  return <ProjectDetail {...props} />;
-}
+  const project = projects.find(p => p.slug === params.projectId);
 
-export default withOrganization(ProjectDetailContainer);
+  useRouteAnalyticsParams(
+    project ? {project_id: project.id, project_platform: project.platform} : {}
+  );
+
+  return <ProjectDetail />;
+}

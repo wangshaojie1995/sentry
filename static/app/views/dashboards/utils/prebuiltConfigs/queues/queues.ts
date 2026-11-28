@@ -1,0 +1,87 @@
+import {t} from 'sentry/locale';
+import {FieldKind} from 'sentry/utils/fields';
+import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
+import type {
+  PrebuiltDashboard,
+  PrebuiltWidget,
+} from 'sentry/views/dashboards/utils/prebuiltConfigs';
+import {TABLE_MIN_HEIGHT} from 'sentry/views/dashboards/utils/prebuiltConfigs/settings';
+import {spaceWidgetsEquallyOnRow} from 'sentry/views/dashboards/utils/prebuiltConfigs/utils/spaceWidgetsEquallyOnRow';
+import {ModuleName, SpanFields} from 'sentry/views/insights/types';
+
+import {QUEUE_CHARTS} from './queueCharts';
+import {DASHBOARD_DESCRIPTION, DASHBOARD_TITLE} from './settings';
+
+const FIRST_ROW_WIDGETS = spaceWidgetsEquallyOnRow([...QUEUE_CHARTS], 0);
+
+const DESTINATION_TABLE: PrebuiltWidget = {
+  id: 'destination-table',
+  title: t('Destinations'),
+  displayType: DisplayType.TABLE,
+  widgetType: WidgetType.SPANS,
+  interval: '5m',
+  queries: [
+    {
+      name: '',
+      fields: [
+        SpanFields.MESSAGING_MESSAGE_DESTINATION_NAME,
+        `avg(${SpanFields.MESSAGING_MESSAGE_RECEIVE_LATENCY})`,
+        `equation|avg_if(\`${SpanFields.SPAN_OP}:queue.process\`,${SpanFields.SPAN_DURATION})`,
+        `equation|1 - (count_if(\`${SpanFields.TRACE_STATUS}:ok\`) / count(${SpanFields.SPAN_DURATION}))`,
+        `equation|count_if(\`${SpanFields.SPAN_OP}:queue.publish\`)`,
+        `equation|count_if(\`${SpanFields.SPAN_OP}:queue.process\`)`,
+        `sum(${SpanFields.SPAN_DURATION})`,
+      ],
+      columns: [SpanFields.MESSAGING_MESSAGE_DESTINATION_NAME],
+      aggregates: [
+        `avg(${SpanFields.MESSAGING_MESSAGE_RECEIVE_LATENCY})`,
+        `equation|avg_if(\`${SpanFields.SPAN_OP}:queue.process\`,${SpanFields.SPAN_DURATION})`,
+        `equation|1 - (count_if(\`${SpanFields.TRACE_STATUS}:ok\`) / count(${SpanFields.SPAN_DURATION}))`,
+        `equation|count_if(\`${SpanFields.SPAN_OP}:queue.publish\`)`,
+        `equation|count_if(\`${SpanFields.SPAN_OP}:queue.process\`)`,
+        `sum(${SpanFields.SPAN_DURATION})`,
+      ],
+      fieldAliases: [
+        t('Destination'),
+        t('Avg time in queue'),
+        t('Avg processing time'),
+        t('Error rate'),
+        t('Published'),
+        t('Processed'),
+        t('Time spent'),
+      ],
+      linkedDashboards: [
+        {
+          dashboardId: '-1',
+          field: SpanFields.MESSAGING_MESSAGE_DESTINATION_NAME,
+          staticDashboardId: 27,
+        },
+      ],
+      conditions: `${SpanFields.SPAN_OP}:[queue.publish, queue.process]`,
+      orderby: `-sum(${SpanFields.SPAN_DURATION})`,
+    },
+  ],
+  layout: {x: 0, y: 3, w: 6, h: 6, minH: TABLE_MIN_HEIGHT},
+};
+
+export const QUEUES_PREBUILT_CONFIG: PrebuiltDashboard = {
+  dateCreated: '',
+  projects: [],
+  title: DASHBOARD_TITLE,
+  description: DASHBOARD_DESCRIPTION,
+  filters: {
+    globalFilter: [
+      {
+        dataset: WidgetType.SPANS,
+        tag: {
+          key: SpanFields.MESSAGING_MESSAGE_DESTINATION_NAME,
+          name: SpanFields.MESSAGING_MESSAGE_DESTINATION_NAME,
+          kind: FieldKind.TAG,
+        },
+        value: '',
+      },
+    ],
+  },
+  widgets: [...FIRST_ROW_WIDGETS, DESTINATION_TABLE],
+  onboarding: {type: 'module', moduleName: ModuleName.QUEUE},
+};

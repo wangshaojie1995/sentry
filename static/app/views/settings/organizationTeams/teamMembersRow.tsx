@@ -1,15 +1,17 @@
-import styled from '@emotion/styled';
+import {IconSubtract} from '@sentry/icons/subtract';
 
-import {Button} from 'sentry/components/button';
-import IdBadge from 'sentry/components/idBadge';
-import PanelItem from 'sentry/components/panels/panelItem';
-import TeamRoleSelect from 'sentry/components/teamRoleSelect';
-import {IconSubtract} from 'sentry/icons';
+import {Tag} from '@sentry/scraps/badge';
+import {Button} from '@sentry/scraps/button';
+import {Container} from '@sentry/scraps/layout';
+
+import {IdBadge} from 'sentry/components/idBadge';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {TeamRoleSelect} from 'sentry/components/teamRoleSelect';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization, Team, TeamMember} from 'sentry/types/organization';
 import type {User} from 'sentry/types/user';
-import {getButtonHelpText} from 'sentry/views/settings/organizationTeams/utils';
+
+import {getButtonHelpText} from './utils';
 
 interface Props {
   hasWriteAccess: boolean;
@@ -21,7 +23,7 @@ interface Props {
   user: User;
 }
 
-function TeamMembersRow({
+export function TeamMembersRow({
   organization,
   team,
   member,
@@ -33,28 +35,36 @@ function TeamMembersRow({
   const isSelf = user.email === member.email;
 
   return (
-    <TeamRolesPanelItem key={member.id}>
-      <div>
-        <IdBadge avatarSize={36} member={member} />
-      </div>
-      <RoleSelectWrapper>
-        <TeamRoleSelect
-          disabled={isSelf || !hasWriteAccess}
-          organization={organization}
-          team={team}
-          member={member}
-          onChangeTeamRole={newRole => updateMemberRole({memberId: member.id, newRole})}
-        />
-      </RoleSelectWrapper>
-      <div>
+    <SimpleTable.Row>
+      <SimpleTable.RowCell gap="md">
+        <Container minWidth={0}>
+          <IdBadge avatarSize={36} member={member} />
+        </Container>
+        {member.pending ? <Tag variant="muted">{t('Pending')}</Tag> : null}
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell>
+        <Container flex="1" minWidth={0}>
+          <TeamRoleSelect
+            disabled={isSelf || !hasWriteAccess}
+            organization={organization}
+            team={team}
+            member={member}
+            onChangeTeamRole={newRole => updateMemberRole({memberId: member.id, newRole})}
+            keepMenuInViewport
+            menuPortalTarget={document.body}
+          />
+        </Container>
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell justify="end">
         <RemoveButton
           hasWriteAccess={hasWriteAccess}
           isSelf={isSelf}
           onClick={() => removeMember({memberId: member.id})}
+          team={team}
           member={member}
         />
-      </div>
-    </TeamRolesPanelItem>
+      </SimpleTable.RowCell>
+    </SimpleTable.Row>
   );
 }
 
@@ -63,8 +73,9 @@ function RemoveButton(props: {
   isSelf: boolean;
   member: TeamMember;
   onClick: () => void;
+  team: Team;
 }) {
-  const {member, hasWriteAccess, isSelf, onClick} = props;
+  const {member, hasWriteAccess, isSelf, onClick, team} = props;
 
   const canRemoveMember = hasWriteAccess || isSelf;
   if (!canRemoveMember) {
@@ -72,16 +83,18 @@ function RemoveButton(props: {
       <Button
         size="xs"
         disabled
-        icon={<IconSubtract isCircled />}
+        icon={<IconSubtract />}
         aria-label={t('Remove')}
-        title={t('You do not have permission to remove a member from this team.')}
+        tooltipProps={{
+          title: t('You do not have permission to remove a member from this team.'),
+        }}
       >
         {t('Remove')}
       </Button>
     );
   }
 
-  const isIdpProvisioned = member.flags['idp:provisioned'];
+  const isIdpProvisioned = team.flags['idp:provisioned'];
   const buttonHelpText = getButtonHelpText(isIdpProvisioned);
 
   const buttonRemoveText = isSelf ? t('Leave') : t('Remove');
@@ -90,39 +103,12 @@ function RemoveButton(props: {
       data-test-id={`button-remove-${member.id}`}
       size="xs"
       disabled={!canRemoveMember || isIdpProvisioned}
-      icon={<IconSubtract isCircled />}
+      icon={<IconSubtract />}
       onClick={onClick}
       aria-label={buttonRemoveText}
-      title={buttonHelpText}
+      tooltipProps={{title: buttonHelpText}}
     >
       {buttonRemoveText}
     </Button>
   );
 }
-
-const RoleSelectWrapper = styled('div')`
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-
-  > div:first-child {
-    flex-grow: 1;
-  }
-`;
-
-export const GRID_TEMPLATE = `
-  display: grid;
-  grid-template-columns: minmax(100px, 1fr) 200px 150px;
-  gap: ${space(1)};
-`;
-
-const TeamRolesPanelItem = styled(PanelItem)`
-  ${GRID_TEMPLATE};
-  align-items: center;
-
-  > div:last-child {
-    margin-left: auto;
-  }
-`;
-
-export default TeamMembersRow;

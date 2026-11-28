@@ -4,15 +4,15 @@ import logging
 from collections import namedtuple
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self
+from datetime import datetime
+from typing import TYPE_CHECKING, Self, cast
 
 from django.db import models
-from django.db.models import Case, F, Func, Q, Subquery, Value, When
+from django.db.models import Case, Exists, F, Func, OuterRef, Q, Subquery, Value, When
 from django.db.models.signals import pre_save
 from sentry_relay.exceptions import RelayError
 from sentry_relay.processing import parse_release
 
-from sentry.db.models import ArrayField
 from sentry.db.models.manager.base_query_set import BaseQuerySet
 from sentry.exceptions import InvalidSearchQuery
 from sentry.models.releases.release_project import ReleaseProject
@@ -22,6 +22,13 @@ if TYPE_CHECKING:
     from sentry.models.release import Release  # noqa: F401
 
 logger = logging.getLogger(__name__)
+
+
+def release_order_date(
+    date_added: datetime, date_released: datetime | None, *, use_finalized_order: bool
+) -> datetime:
+    """Prefer the finalized date when finalized release ordering is enabled."""
+    return (date_released or date_added) if use_finalized_order else date_added
 
 
 class SemverVersion(
@@ -39,7 +46,7 @@ class SemverFilter:
 
 
 class ReleaseQuerySet(BaseQuerySet["Release"]):
-    def annotate_prerelease_column(self):
+    def annotate_prerelease_column(self) -> Self:
         """
         Adds a `prerelease_case` column to the queryset which is used to properly sort
         by prerelease. We treat an empty (but not null) prerelease as higher than any
@@ -48,6 +55,23 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
         return self.annotate(
             prerelease_case=Case(
                 When(prerelease="", then=1), default=0, output_field=models.IntegerField()
+            )
+        )
+
+    def annotate_build_code_column(self) -> Self:
+        """
+        Adds a `build_code_case` column to the queryset which is used to properly sort
+        by build code to match compare_version behavior:
+        - Alphanumeric builds (NULL build_number, non-NULL build_code): case=2 (highest)
+        - Numeric builds (non-NULL build_number): case=1 (middle)
+        - No build metadata (NULL build_number, NULL build_code): case=0 (lowest)
+        """
+        return self.annotate(
+            build_code_case=Case(
+                When(build_number__isnull=True, build_code__isnull=False, then=2),
+                When(build_number__isnull=False, then=1),
+                default=0,
+                output_field=models.IntegerField(),
             )
         )
 
@@ -133,7 +157,9 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
             )
             cols = self.model.SEMVER_COLS[: len(semver_filter.version_parts)]
             qs = qs.annotate(
-                semver=Func(*(F(col) for col in cols), function="ROW", output_field=ArrayField())
+                semver=Func(
+                    *(F(col) for col in cols), function="ROW", output_field=models.JSONField()
+                )
             )
             qs = getattr(qs, query_func)(**{f"semver__{semver_filter.operator}": filter_func})
         return qs
@@ -142,17 +168,18 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
         self,
         organization_id: int,
         operator: str,
-        value,
+        value: str | list[str],
         project_ids: Sequence[int] | None = None,
-        environments: list[str] | None = None,
+        environments: Sequence[str | int] | None = None,
     ) -> Self:
         from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment, ReleaseStages
         from sentry.search.events.filter import to_list
 
         if not environments or len(environments) != 1:
             raise InvalidSearchQuery("Choose a single environment to filter by release stage.")
+        environment = environments[0]
 
-        filters = {
+        filters: dict[str, Q] = {
             ReleaseStages.ADOPTED: Q(adopted__isnull=False, unadopted__isnull=True),
             ReleaseStages.REPLACED: Q(adopted__isnull=False, unadopted__isnull=False),
             ReleaseStages.LOW_ADOPTION: Q(adopted__isnull=True, unadopted__isnull=True),
@@ -169,6 +196,16 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
             release__organization_id=organization_id,
         ).select_related("release")
 
+        # Tag value autocomplete passes environment ids; search filters pass names.
+        if isinstance(environment, int):
+            rpes = rpes.filter(environment_id=environment)
+        elif isinstance(environment, str):
+            rpes = rpes.filter(environment__name=environment)
+        else:
+            raise TypeError(
+                f"Expected an environment name or id, got {type(environment).__name__}."
+            )
+
         if project_ids:
             rpes = rpes.filter(project_id__in=project_ids)
 
@@ -183,11 +220,45 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
         qs = self.filter(id__in=Subquery(rpes.filter(query).values_list("release_id", flat=True)))
         return qs
 
+    def filter_by_environment(
+        self,
+        value: str | Sequence[str],
+        project_ids: Sequence[int],
+        *,
+        lookup: str = "in",
+        negated: bool = False,
+    ) -> Self:
+        """
+        Filter releases by environment name using an EXISTS subquery, avoiding
+        duplicate rows when a release appears in the same environment across
+        multiple projects.
+
+        ``lookup`` controls the match type: ``"in"`` for exact, or one of
+        ``"icontains"`` / ``"istartswith"`` / ``"iendswith"`` for wildcards.
+        """
+        from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
+
+        if lookup == "in":
+            env_filter: dict[str, object] = {
+                "environment__name__in": [value] if isinstance(value, str) else list(value)
+            }
+        else:
+            env_filter = {f"environment__name__{lookup}": value}
+
+        exists_subquery = Exists(
+            ReleaseProjectEnvironment.objects.filter(
+                release=OuterRef("pk"),
+                project_id__in=project_ids,
+                **env_filter,
+            )
+        )
+        return self.filter(~exists_subquery if negated else exists_subquery)
+
     def order_by_recent(self) -> Self:
         return self.order_by("-date_added", "-id")
 
     @staticmethod
-    def massage_semver_cols_into_release_object_data(kwargs):
+    def massage_semver_cols_into_release_object_data(kwargs: dict[str, object]) -> None:
         """
         Helper function that takes kwargs as an argument and massages into it the release semver
         columns (if possible)
@@ -196,7 +267,7 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
         """
         if "version" in kwargs:
             try:
-                version_info = parse_release(kwargs["version"])
+                version_info = parse_release(cast(str, kwargs["version"]))
                 package = version_info.get("package")
                 version_parsed = version_info.get("version_parsed")
 
@@ -224,7 +295,7 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
                 pass
 
     @staticmethod
-    def _convert_build_code_to_build_number(build_code):
+    def _convert_build_code_to_build_number(build_code: str | None) -> int | None:
         """
         Helper function that takes the build_code and checks if that build code can be parsed into
         a 64 bit integer
@@ -244,7 +315,7 @@ class ReleaseQuerySet(BaseQuerySet["Release"]):
         return build_number
 
 
-def parse_semver_pre_save(instance, **kwargs):
+def parse_semver_pre_save(instance: Release, **kwargs: object) -> None:
     if instance.id:
         return
     ReleaseQuerySet.massage_semver_cols_into_release_object_data(instance.__dict__)

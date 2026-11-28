@@ -3,43 +3,37 @@ import {render, screen} from 'sentry-test/reactTestingLibrary';
 
 import ProjectSecurityHeaders from 'sentry/views/settings/projectSecurityHeaders';
 
-describe('ProjectSecurityHeaders', function () {
+describe('ProjectSecurityHeaders', () => {
   const {organization, project} = initializeOrg();
   const keysUrl = `/projects/${organization.slug}/${project.slug}/keys/`;
 
-  beforeEach(function () {
+  const initialRouterConfig = {
+    location: {
+      pathname: `/settings/${organization.slug}/projects/${project.slug}/settings/security-headers/`,
+    },
+    route: '/settings/:orgId/projects/:projectId/settings/security-headers/',
+  };
+
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
-    MockApiClient.addMockResponse({
-      url: keysUrl,
-      method: 'GET',
-      body: [],
-    });
+    MockApiClient.addMockResponse({url: keysUrl, method: 'GET', body: []});
   });
 
-  it('renders', async function () {
-    render(<ProjectSecurityHeaders />, {
-      organization,
-    });
+  it('renders', async () => {
+    render(<ProjectSecurityHeaders />, {organization, initialRouterConfig});
 
-    // Renders the loading indication initially
-    expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
-
-    // Heading
-    expect(
-      await screen.findByText('Security Header Reports', {selector: 'h4'})
-    ).toBeInTheDocument();
+    // Panel heading
+    expect(await screen.findByText('Additional Configuration')).toBeInTheDocument();
   });
 
-  it('renders loading error', async function () {
+  it('renders loading error', async () => {
     MockApiClient.addMockResponse({
       url: keysUrl,
       method: 'GET',
       statusCode: 400,
       body: {},
     });
-    render(<ProjectSecurityHeaders />, {
-      organization,
-    });
+    render(<ProjectSecurityHeaders />, {organization, initialRouterConfig});
 
     expect(
       await screen.findByText('There was an error loading data.')

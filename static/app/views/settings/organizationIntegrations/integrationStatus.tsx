@@ -1,35 +1,37 @@
-import {useTheme} from '@emotion/react';
+import {useTheme, type Theme} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import CircleIndicator from 'sentry/components/circleIndicator';
-import {space} from 'sentry/styles/space';
+import {Flex} from '@sentry/scraps/layout';
+
+import {CircleIndicator} from 'sentry/components/circleIndicator';
 import type {IntegrationInstallationStatus} from 'sentry/types/integrations';
 
-import {COLORS} from './constants';
+import {DISABLED, INSTALLED, NOT_INSTALLED, PENDING, PENDING_DELETION} from './constants';
 
-type StatusProps = {
-  status: IntegrationInstallationStatus;
-};
+const LEARN_MORE = 'Learn More';
+const COLORS = {
+  [INSTALLED]: 'success',
+  [NOT_INSTALLED]: 'secondary',
+  [DISABLED]: 'warning',
+  [PENDING_DELETION]: 'secondary',
+  [PENDING]: 'promotion',
+  [LEARN_MORE]: 'primary',
+} as const satisfies Record<string, keyof Theme['tokens']['content']>;
 
-const StatusWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-`;
+type StatusProps = {status: IntegrationInstallationStatus};
 
-const IntegrationStatus = styled(({status, ...p}: StatusProps) => {
+export const IntegrationStatus = styled(({status, ...p}: StatusProps) => {
   const theme = useTheme();
 
   return (
-    <StatusWrapper>
-      <CircleIndicator size={6} color={theme[COLORS[status]]} />
+    <Flex align="center">
+      <CircleIndicator size={6} color={theme.tokens.content[COLORS[status]]} />
       <div {...p}>{status}</div>
-    </StatusWrapper>
+    </Flex>
   );
 })`
-  color: ${p => p.theme[COLORS[p.status]]};
-  margin-left: ${space(0.5)};
+  color: ${p => p.theme.tokens.content[COLORS[p.status]]};
+  margin-left: ${p => p.theme.space.xs};
   font-weight: light;
-  margin-right: ${space(0.75)};
+  margin-right: ${p => p.theme.space.sm};
 `;
-
-export default IntegrationStatus;

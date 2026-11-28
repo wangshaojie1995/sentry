@@ -27,6 +27,16 @@ def get_old_json_components(filename: str) -> Any:
 
 OPENAPI_TAGS = [
     {
+        "name": "Investigations",
+        "description": "Private endpoints for investigation notebooks and agent workflows. Requires the organizations:investigations feature and open organization membership. Notebook and workflow versions are independent optimistic concurrency tokens.",
+        "x-display-description": True,
+    },
+    {
+        "name": "Notebooks",
+        "description": "Endpoints for notebooks, which people and Seer agents write. Requires the organizations:investigations feature and open organization membership. A notebook's version is an optimistic concurrency token.",
+        "x-display-description": True,
+    },
+    {
         "name": "Teams",
         "description": "Endpoints for teams",
         "x-display-description": False,
@@ -85,7 +95,7 @@ OPENAPI_TAGS = [
     {
         "name": "SCIM",
         "x-sidebar-name": "SCIM",
-        "description": "System for Cross-Domain Identity Management ([SCIM](http://www.simplecloud.info/)) is a standard implemented by Identity Providers and applications in order to facilitate federated identity management. Through these APIs you can add and delete members as well as teams. Sentry SaaS customers must be on a Business Plan with SAML2 Enabled. SCIM uses a bearer token for authentication that is created when SCIM is enabled. For how to enable SCIM, see our docs [here](/product/accounts/sso/#scim-provisioning).\n Sentry's SCIM API does not currently support syncing passwords, or setting any User attributes other than `active`.",
+        "description": "System for Cross-Domain Identity Management ([SCIM](http://www.simplecloud.info/)) is a standard implemented by Identity Providers and applications in order to facilitate federated identity management. Through these APIs you can add and delete members as well as teams, and look up which SCIM features, resource types, and schemas Sentry supports. Sentry SaaS customers must be on a Business Plan with SAML2 Enabled. SCIM uses a bearer token for authentication that is created when SCIM is enabled. For how to enable SCIM, see our docs [here](/organization/authentication/sso/#scim-provisioning).\n Sentry's SCIM API does not currently support syncing passwords, or setting any User attributes other than `active`.",
         "x-display-description": True,
         "externalDocs": {
             "description": "Found an error? Let us know.",
@@ -98,6 +108,16 @@ OPENAPI_TAGS = [
         "name": "Discover",
         "x-sidebar-name": "Discover & Performance",
         "description": "Discover and Performance allow you to slice and dice your Error and Transaction events",
+        "x-display-description": True,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/integration-platform/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Explore",
+        "x-sidebar-name": "Explore",
+        "description": "Explore allow you to slice and dice your events",
         "x-display-description": True,
         "externalDocs": {
             "description": "Found an error? Let us know.",
@@ -135,13 +155,23 @@ OPENAPI_TAGS = [
         },
     },
     {
-        "name": "Alerts",
-        "x-sidebar-name": "Alerts & Notifications",
-        "description": "Endpoints for Alerts and Notifications",
+        "name": "Spike Protection",
+        "x-sidebar-name": "Spike Protection Notifications",
+        "description": "Endpoints for Spike Protection Notifications",
         "x-display-description": False,
         "externalDocs": {
             "description": "Found an error? Let us know.",
             "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/integration-platform/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Monitors",
+        "x-sidebar-name": "Monitors & Alerts",
+        "description": "Endpoints for Monitors and Alerts",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/monitors/&template=api_error_template.md",
         },
     },
     {
@@ -172,6 +202,51 @@ OPENAPI_TAGS = [
         "externalDocs": {
             "description": "Found an error? Let us know.",
             "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/integration-platform/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Seer",
+        "description": "Endpoints for Seer features",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/seer/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Mobile Builds",
+        "description": "Endpoints for mobile build analysis",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/organizations/preprodartifacts/size-analysis/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Snapshots",
+        "description": "Endpoints for snapshot testing",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/snapshots/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Profiling",
+        "description": "Endpoints for retrieving profiling data, flamegraphs, and profile chunks",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/profiling/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Flags",
+        "description": "Endpoints for retrieving feature flag change logs",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/flags/&template=api_error_template.md",
         },
     },
 ]

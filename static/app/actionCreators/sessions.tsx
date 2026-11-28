@@ -1,18 +1,17 @@
-import type {Client} from 'sentry/api';
 import {getInterval} from 'sentry/components/charts/utils';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
 import type {DateString} from 'sentry/types/core';
 import type {Organization, SessionApiResponse} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
 
-export type DoSessionsRequestOptions = {
+type DoSessionsRequestOptions = {
   field: string[];
   orgSlug: Organization['slug'];
   cursor?: string;
   end?: DateString;
   environment?: readonly string[];
   groupBy?: string[];
-  includeAllArgs?: boolean;
   includeSeries?: boolean;
   includeTotals?: boolean;
   interval?: string;
@@ -26,27 +25,23 @@ export type DoSessionsRequestOptions = {
   statsPeriodStart?: string;
 };
 
-export const doSessionsRequest = (
-  api: Client,
-  {
-    field,
-    orgSlug,
-    cursor,
-    environment,
-    groupBy,
-    interval,
-    project,
-    orderBy,
-    query,
-    includeAllArgs = false,
-    includeSeries,
-    includeTotals,
-    statsPeriodStart,
-    statsPeriodEnd,
-    limit,
-    ...dateTime
-  }: DoSessionsRequestOptions
-): Promise<SessionApiResponse> => {
+export function sessionsApiOptions({
+  field,
+  orgSlug,
+  cursor,
+  environment,
+  groupBy,
+  interval,
+  project,
+  orderBy,
+  query,
+  includeSeries,
+  includeTotals,
+  statsPeriodStart,
+  statsPeriodEnd,
+  limit,
+  ...dateTime
+}: DoSessionsRequestOptions) {
   const {start, end, statsPeriod} = normalizeDateTimeParams(dateTime, {
     allowEmptyPeriod: true,
   });
@@ -72,8 +67,8 @@ export const doSessionsRequest = (
     }).filter(([, value]) => defined(value) && value !== '')
   );
 
-  return api.requestPromise(`/organizations/${orgSlug}/sessions/`, {
-    includeAllArgs,
-    query: urlQuery,
-  });
-};
+  return apiOptions.as<SessionApiResponse>()(
+    '/organizations/$organizationIdOrSlug/sessions/',
+    {path: {organizationIdOrSlug: orgSlug}, query: urlQuery, staleTime: 0}
+  );
+}

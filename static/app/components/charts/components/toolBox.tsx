@@ -6,22 +6,13 @@ function getFeatures({
 }: ToolboxComponentOption['feature'] = {}): ToolboxComponentOption['feature'] {
   return {
     ...(dataZoom
-      ? {
-          dataZoom: {
-            yAxisIndex: 'none',
-            title: {
-              zoom: 'zoom',
-              back: 'undo',
-            },
-            ...dataZoom,
-          },
-        }
+      ? {dataZoom: {yAxisIndex: 'none', title: {zoom: 'zoom', back: 'undo'}, ...dataZoom}}
       : {}),
     ...features,
   };
 }
 
-export default function ToolBox(
+export function getToolBox(
   options: ToolboxComponentOption,
   features: ToolboxComponentOption['feature']
 ): ToolboxComponentOption {

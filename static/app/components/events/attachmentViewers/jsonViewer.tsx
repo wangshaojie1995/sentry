@@ -1,29 +1,41 @@
 import styled from '@emotion/styled';
+import {useQuery} from '@tanstack/react-query';
 
-import PreviewPanelItem from 'sentry/components/events/attachmentViewers/previewPanelItem';
-import type {ViewerProps} from 'sentry/components/events/attachmentViewers/utils';
-import {getAttachmentUrl} from 'sentry/components/events/attachmentViewers/utils';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {Flex} from '@sentry/scraps/layout';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {JsonEventData} from 'sentry/components/structuredEventData/jsonEventData';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
 
-export default function JsonViewer(props: ViewerProps) {
-  const query = useApiQuery(
-    [getAttachmentUrl(props), {headers: {Accept: '*/*; charset=utf-8'}}],
-    {
-      staleTime: Infinity,
-      retry: false,
-    }
-  );
+import {PreviewPanelItem} from './previewPanelItem';
+import type {ViewerProps} from './utils';
+
+export function JsonViewer(props: ViewerProps) {
+  const query = useQuery({
+    ...apiOptions.as<Record<PropertyKey, unknown> | string>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/attachments/$attachmentId/',
+      {
+        path: {
+          organizationIdOrSlug: props.orgSlug,
+          projectIdOrSlug: props.projectSlug,
+          eventId: props.eventId,
+          attachmentId: props.attachment.id,
+        },
+        headers: {Accept: '*/*; charset=utf-8'},
+        query: {download: true},
+        staleTime: Infinity,
+      }
+    ),
+    retry: false,
+  });
 
   if (query.isPending) {
     return (
-      <LoadingContainer>
+      <Flex align="center" padding="md">
         <LoadingIndicator mini />
-      </LoadingContainer>
+      </Flex>
     );
   }
 
@@ -37,28 +49,26 @@ export default function JsonViewer(props: ViewerProps) {
     return null;
   }
 
-  let json: any;
-  try {
-    /**
-     * The api might return a string or an object depending on headers and filename.
-     */
-    json = typeof query.data === 'object' ? query.data : JSON.parse(query.data as string);
-  } catch (e) {
-    json = null;
-  }
-
   return (
     <PreviewPanelItem>
-      <StyledJsonData data={json} maxDefaultDepth={4} />
+      <StyledJsonData data={parseAttachmentJson(query.data)} maxDefaultDepth={4} />
     </PreviewPanelItem>
   );
 }
 
-const LoadingContainer = styled('div')`
-  display: flex;
-  align-items: center;
-  padding: ${space(1)};
-`;
+/**
+ * The api might return a string or an object depending on headers and filename.
+ */
+function parseAttachmentJson(data: Record<PropertyKey, unknown> | string): unknown {
+  if (typeof data === 'object') {
+    return data;
+  }
+  try {
+    return JSON.parse(data);
+  } catch {
+    return null;
+  }
+}
 
 const StyledJsonData = styled(JsonEventData)`
   margin-bottom: 0;

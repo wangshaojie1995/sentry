@@ -3,12 +3,16 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from django.utils.datastructures import OrderedSet
 
-from sentry import analytics
+from sentry import analytics, options
+from sentry.analytics.events.integration_commit_context_all_frames import (
+    IntegrationsFailedToFetchCommitContextAllFrames,
+    IntegrationsSuccessfullyFetchedCommitContextAllFrames,
+)
 from sentry.constants import ObjectStatus
 from sentry.integrations.base import IntegrationInstallation
 from sentry.integrations.models.repository_project_path_config import RepositoryProjectPathConfig
@@ -23,12 +27,16 @@ from sentry.issues.auto_source_code_config.code_mapping import (
 )
 from sentry.models.commit import Commit
 from sentry.models.commitauthor import CommitAuthor
+from sentry.models.organization import Organization
 from sentry.shared_integrations.exceptions import ApiError
 from sentry.utils import metrics
 from sentry.utils.committers import get_stacktrace_path_from_event_frame
 from sentry.utils.event_frames import EventFrame
 
 logger = logging.getLogger("sentry.tasks.process_commit_context")
+
+
+MAX_COMMIT_AGE_DAYS = 60
 
 
 def find_commit_context_for_event_all_frames(
@@ -38,11 +46,13 @@ def find_commit_context_for_event_all_frames(
     project_id: int,
     platform: str,
     sdk_name: str | None,
-    extra: Mapping[str, Any],
+    commit_date_max: datetime,
+    extra: dict[str, Any],
 ) -> tuple[FileBlameInfo | None, IntegrationInstallation | None]:
     """
     Given a list of event frames and code mappings, finds the most recent commit.
     Will also emit analytics events for success or failure.
+    This is the logic behind SuspectCommitStrategy.SCM_BASED
     """
     valid_frames = list(
         OrderedSet(
@@ -63,6 +73,7 @@ def find_commit_context_for_event_all_frames(
         platform=platform,
         sdk_name=sdk_name,
         extra=extra,
+        organization=Organization.objects.get(id=organization_id),
     )
 
     file_blames, integration_to_install_mapping = _get_blames_from_all_integrations(
@@ -72,13 +83,28 @@ def find_commit_context_for_event_all_frames(
         extra=extra,
     )
 
-    most_recent_blame = max(file_blames, key=lambda blame: blame.commit.committedDate, default=None)
-    # Only return suspect commits that are less than a year old
-    selected_blame = (
-        most_recent_blame
-        if most_recent_blame and is_date_less_than_year(most_recent_blame.commit.committedDate)
-        else None
-    )
+    if organization_id in options.get("demo-org-ids") and file_blames:
+        selected_blame = max(file_blames, key=lambda blame: blame.commit.committedDate)
+        has_too_old_blames = False
+        has_too_recent_blames = False
+    else:
+        # We want the most recent commit within MAX_COMMIT_AGE_DAYS before commit_date_max
+        earliest_valid_date = commit_date_max - timedelta(days=MAX_COMMIT_AGE_DAYS)
+        selected_blame = None
+        selected_date = earliest_valid_date
+        has_too_old_blames = False
+        has_too_recent_blames = False
+        for blame in file_blames:
+            commit_date = blame.commit.committedDate
+            # Track outside-of-window commits for analytics
+            if commit_date < earliest_valid_date:
+                has_too_old_blames = True
+            elif commit_date > commit_date_max:
+                has_too_recent_blames = True
+            # Select the most recent valid commit in the window
+            if selected_date < commit_date < commit_date_max:
+                selected_blame = blame
+                selected_date = commit_date
 
     selected_install, selected_provider = (
         integration_to_install_mapping[selected_blame.code_mapping.organization_integration_id]
@@ -88,7 +114,6 @@ def find_commit_context_for_event_all_frames(
 
     _record_commit_context_all_frames_analytics(
         selected_blame=selected_blame,
-        most_recent_blame=most_recent_blame,
         organization_id=organization_id,
         project_id=project_id,
         extra=extra,
@@ -98,13 +123,11 @@ def find_commit_context_for_event_all_frames(
         selected_provider=selected_provider,
         platform=platform,
         sdk_name=sdk_name,
+        has_too_old_blames=has_too_old_blames,
+        has_too_recent_blames=has_too_recent_blames,
     )
 
-    return (selected_blame, selected_install)
-
-
-def is_date_less_than_year(date: datetime) -> bool:
-    return date > datetime.now(tz=timezone.utc) - timedelta(days=365)
+    return selected_blame, selected_install
 
 
 def get_or_create_commit_from_blame(
@@ -115,14 +138,12 @@ def get_or_create_commit_from_blame(
     If not, create it.
     """
     try:
-        commit: Commit = Commit.objects.get(
+        commit = Commit.objects.get(
             repository_id=blame.repo.id,
             key=blame.commit.commitId,
         )
         if commit.message == "":
-            commit.message = blame.commit.commitMessage
-            commit.save()
-
+            commit.update(message=blame.commit.commitMessage)
         return commit
     except Commit.DoesNotExist:
         logger.info(
@@ -171,13 +192,14 @@ def _generate_integration_to_files_mapping(
     platform: str,
     sdk_name: str | None,
     extra: Mapping[str, Any],
-) -> tuple[dict[str, list[SourceLineInfo]], int]:
+    organization: Organization,
+) -> tuple[dict[int, list[SourceLineInfo]], int]:
     """
     Because a single stack trace can be mapped to multiple integrations,
     this function is used to separate files into each integration so that
     we can later call get_commit_context_all_frames on each integration.
     """
-    integration_to_files_mapping: dict[str, list[SourceLineInfo]] = {}
+    integration_to_files_mapping: dict[int, list[SourceLineInfo]] = {}
     num_successfully_mapped_frames = 0
 
     for frame in frames:
@@ -195,19 +217,13 @@ def _generate_integration_to_files_mapping(
                 continue
 
             src_path = convert_stacktrace_frame_path_to_source_path(
-                frame=frame, platform=platform, sdk_name=sdk_name, code_mapping=code_mapping
+                frame=frame,
+                platform=platform,
+                sdk_name=sdk_name,
+                code_mapping=code_mapping,
             )
 
             if not src_path:
-                logger.info(
-                    "process_commit_context_all_frames.code_mapping_stack_root_mismatch",
-                    extra={
-                        **extra,
-                        "code_mapping_id": code_mapping.id,
-                        "stacktrace_path": stacktrace_path,
-                        "stack_root": code_mapping.stack_root,
-                    },
-                )
                 continue
 
             if "\\" in src_path or '"' in src_path:
@@ -241,7 +257,7 @@ def _generate_integration_to_files_mapping(
                     lineno=frame.lineno,
                     path=src_path,
                     ref=code_mapping.default_branch or "master",
-                    repo=code_mapping.repository,
+                    repo=code_mapping.project_repository.repository,
                     code_mapping=code_mapping,
                 )
             )
@@ -251,18 +267,18 @@ def _generate_integration_to_files_mapping(
 
 
 def _get_blames_from_all_integrations(
-    integration_to_files_mapping: dict[str, list[SourceLineInfo]],
+    integration_to_files_mapping: dict[int, list[SourceLineInfo]],
     organization_id: int,
     project_id: int,
-    extra: Mapping[str, Any],
-) -> tuple[list[FileBlameInfo], dict[str, tuple[IntegrationInstallation, str]]]:
+    extra: dict[str, Any],
+) -> tuple[list[FileBlameInfo], dict[int, tuple[IntegrationInstallation, str]]]:
     """
     Calls get_commit_context_all_frames for each integration, using the file
     list provided for the integration ID, and returns a combined list of
     file blames.
     """
     file_blames: list[FileBlameInfo] = []
-    integration_to_install_mapping: dict[str, tuple[IntegrationInstallation, str]] = {}
+    integration_to_install_mapping: dict[int, tuple[IntegrationInstallation, str]] = {}
 
     for integration_organization_id, files in integration_to_files_mapping.items():
         # find active integrations, otherwise integration proxy will not send request
@@ -304,19 +320,19 @@ def _get_blames_from_all_integrations(
                     )
                 else:
                     if e.code == 429:
-                        logger.exception(
+                        logger.warning(
                             "process_commit_context_all_frames.get_commit_context_all_frames.rate_limit",
                             extra={**log_info, "error_message": e.text},
                         )
                     else:
-                        logger.exception(
+                        logger.warning(
                             "process_commit_context_all_frames.get_commit_context_all_frames.api_error",
                             extra={**log_info, "code": e.code, "error_message": e.text},
                         )
                     # Rate limit and other API errors should be raised to the task to trigger a retry
                     raise
             except Exception:
-                logger.exception(
+                logger.warning(
                     "process_commit_context_all_frames.get_commit_context_all_frames.unknown_error",
                     extra=log_info,
                 )
@@ -326,7 +342,6 @@ def _get_blames_from_all_integrations(
 
 def _record_commit_context_all_frames_analytics(
     selected_blame: FileBlameInfo | None,
-    most_recent_blame: FileBlameInfo | None,
     organization_id: int,
     project_id: int,
     extra: Mapping[str, Any],
@@ -336,11 +351,14 @@ def _record_commit_context_all_frames_analytics(
     selected_provider: str | None,
     platform: str,
     sdk_name: str | None,
-):
+    has_too_old_blames: bool,
+    has_too_recent_blames: bool,
+) -> None:
     if not selected_blame:
         reason = _get_failure_reason(
             num_successfully_mapped_frames=num_successfully_mapped_frames,
-            has_old_blames=most_recent_blame is not None and not selected_blame,
+            has_too_old_blames=has_too_old_blames,
+            has_too_recent_blames=has_too_recent_blames,
         )
         metrics.incr(
             "tasks.process_commit_context_all_frames.aborted",
@@ -356,16 +374,17 @@ def _record_commit_context_all_frames_analytics(
             },
         )
         analytics.record(
-            "integrations.failed_to_fetch_commit_context_all_frames",
-            organization_id=organization_id,
-            project_id=project_id,
-            group_id=extra["group"],
-            event_id=extra["event"],
-            num_frames=len(frames),
-            num_successfully_mapped_frames=num_successfully_mapped_frames,
-            reason=reason,
+            IntegrationsFailedToFetchCommitContextAllFrames(
+                organization_id=organization_id,
+                project_id=project_id,
+                group_id=extra["group"],
+                event_id=extra["event"],
+                num_frames=len(frames),
+                num_successfully_mapped_frames=num_successfully_mapped_frames,
+                reason=reason,
+            )
         )
-        return
+        return None
 
     unique_commit_ids = {blame.commit.commitId for blame in file_blames}
     unique_author_emails = {blame.commit.commitAuthorEmail for blame in file_blames}
@@ -386,24 +405,33 @@ def _record_commit_context_all_frames_analytics(
     )
 
     analytics.record(
-        "integrations.successfully_fetched_commit_context_all_frames",
-        organization_id=organization_id,
-        project_id=project_id,
-        group_id=extra["group"],
-        event_id=extra["event"],
-        num_frames=len(frames),
-        num_unique_commits=len(unique_commit_ids),
-        num_unique_commit_authors=len(unique_author_emails),
-        num_successfully_mapped_frames=num_successfully_mapped_frames,
-        selected_frame_index=selected_frame_index,
-        selected_provider=selected_provider,
-        selected_code_mapping_id=selected_blame.code_mapping.id,
+        IntegrationsSuccessfullyFetchedCommitContextAllFrames(
+            organization_id=organization_id,
+            project_id=project_id,
+            group_id=extra["group"],
+            event_id=extra["event"],
+            num_frames=len(frames),
+            num_unique_commits=len(unique_commit_ids),
+            num_unique_commit_authors=len(unique_author_emails),
+            num_successfully_mapped_frames=num_successfully_mapped_frames,
+            selected_frame_index=selected_frame_index,
+            selected_provider=selected_provider,
+            selected_code_mapping_id=selected_blame.code_mapping.id,
+        )
     )
 
 
-def _get_failure_reason(num_successfully_mapped_frames: int, has_old_blames: bool):
+def _get_failure_reason(
+    num_successfully_mapped_frames: int,
+    has_too_old_blames: bool,
+    has_too_recent_blames: bool,
+) -> str:
     if num_successfully_mapped_frames < 1:
         return "no_successful_code_mapping"
-    if has_old_blames:
-        return "commit_too_old"
-    return "no_commit_found"
+    if has_too_old_blames and has_too_recent_blames:
+        return "no_valid_commits"
+    if has_too_recent_blames:
+        return "commits_too_recent"
+    if has_too_old_blames:
+        return "commits_too_old"
+    return "no_commits_found"

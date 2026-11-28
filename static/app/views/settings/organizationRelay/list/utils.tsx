@@ -7,7 +7,7 @@ export function getRelaysByPublicKey(relays: Relay[], relayActivities: RelayActi
   return relays.reduce<RelaysByPublickey>((relaysByPublicKey, relay) => {
     const {name, description, created, publicKey} = relay;
 
-    if (!relaysByPublicKey.hasOwnProperty(publicKey)) {
+    if (!Object.hasOwn(relaysByPublicKey, publicKey)) {
       relaysByPublicKey[publicKey] = {name, description, created, activities: []};
     }
 
@@ -19,11 +19,4 @@ export function getRelaysByPublicKey(relays: Relay[], relayActivities: RelayActi
 
     return relaysByPublicKey;
   }, {});
-}
-
-/**
- * Returns a short publicKey with only 20 characters
- */
-export function getShortPublicKey(publicKey: Relay['publicKey']) {
-  return publicKey.substring(0, 20);
 }

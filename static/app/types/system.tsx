@@ -1,45 +1,19 @@
-import type {Theme} from '@emotion/react';
-import type {FocusTrap} from 'focus-trap';
-
-import type {ApiResult} from 'sentry/api';
-import type {exportedGlobals} from 'sentry/bootstrap/exportGlobals';
-
-import type {ParntershipAgreementType} from './hooks';
+import type {ApiResult} from './api';
+import type {ParntershipAgreementType} from './overrides';
 import type {User} from './user';
 
-export enum SentryInitRenderReactComponent {
-  INDICATORS = 'Indicators',
-  SETUP_WIZARD = 'SetupWizard',
-  SYSTEM_ALERTS = 'SystemAlerts',
-  U2F_SIGN = 'U2fSign',
-  SU_STAFF_ACCESS_FORM = 'SuperuserStaffAccessForm',
-}
+export type PreloadRequestName = 'organization' | 'projects' | 'teams';
 
-export type OnSentryInitConfiguration =
-  | {
-      element: string;
-      input: string;
-      name: 'passwordStrength';
-    }
-  | {
-      component: SentryInitRenderReactComponent;
-      container: string;
-      name: 'renderReact';
-      props?: Record<string, any>;
-    }
-  | {
-      name: 'onReady';
-      onReady: (globals: typeof exportedGlobals) => void;
-    };
+export interface PreloadRequestResult {
+  durationMs: number;
+  outcome: 'success' | 'error';
+  error?: unknown;
+  errorName?: string;
+  status?: number;
+}
 
 declare global {
   interface Window {
-    /**
-     * Primary entrypoint for rendering the sentry app. This is typically
-     * called in the django templates, or in the case of the EXPERIMENTAL_SPA,
-     * after config hydration.
-     */
-    SentryRenderApp: () => void;
     /**
      * Used to close tooltips for testing purposes.
      */
@@ -51,54 +25,17 @@ declare global {
     __initialData: Config;
 
     /**
-     * This allows our server-rendered templates to push configuration that should be
-     * run after we render our main application.
-     *
-     * An example of this is dynamically importing the `passwordStrength` module only
-     * on the organization login page.
-     */
-    __onSentryInit:
-      | OnSentryInitConfiguration[]
-      | {
-          push: (config: OnSentryInitConfiguration) => void;
-        };
-
-    /**
      * Used to open tooltips for testing purposes.
      */
     __openAllTooltips: () => void;
     /**
-     * Pipeline
-     */
-    __pipelineInitialData: PipelineInitialData;
-    /**
      * Assets public location
      */
     __sentryGlobalStaticPrefix: string;
-    /**
-     * Is populated with promises/strings of commonly used data.
-     */
-    __sentry_preload: {
-      orgSlug?: string;
-      organization?: Promise<ApiResult>;
-      organization_fallback?: Promise<ApiResult>;
-      projects?: Promise<ApiResult>;
-      projects_fallback?: Promise<ApiResult>;
-      teams?: Promise<ApiResult>;
-      teams_fallback?: Promise<ApiResult>;
-    };
 
-    // typing currently used for demo add on
-    // TODO: improve typing
-    SentryApp?: {
-      ConfigStore: any;
-      HookStore: any;
-      Modal: any;
-      getModalPortal: () => HTMLElement;
-      modalFocusTrap?: {
-        current?: FocusTrap;
-      };
-    };
+    /** Query parameters supplied by the demo sandbox. */
+    SandboxData?: {extraQueryString?: string};
+
     /**
      * Is the UI running as dev-ui proxy.
      * Used by webpack-devserver + html-webpack
@@ -108,6 +45,25 @@ declare global {
      * Sentrys version string
      */
     __SENTRY__VERSION?: string;
+    /**
+     * Is populated with promises/strings of commonly used data.
+     */
+    __sentry_preload?: {
+      orgSlug?: string;
+      organization?: Promise<ApiResult>;
+      organization_fallback?: Promise<ApiResult>;
+      projects?: Promise<ApiResult>;
+      projects_fallback?: Promise<ApiResult>;
+      teams?: Promise<ApiResult>;
+      teams_fallback?: Promise<ApiResult>;
+    };
+    /**
+     * Outcomes of the requests in `__sentry_preload`, recorded before the SDK
+     * is initialized so they can be reported as metrics afterwards.
+     */
+    __sentry_preload_results?: Partial<
+      Record<PreloadRequestName, Promise<PreloadRequestResult>>
+    >;
     /**
      * Set to true if adblock could be installed.
      * See sentry/js/ads.js for how this global is disabled.
@@ -127,12 +83,24 @@ declare global {
      */
     superUserCookieName?: string;
   }
+  interface FocusOptions {
+    /**
+     * https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/focus#focusvisible
+     */
+    focusVisible?: boolean;
+  }
 }
 
-export interface Region {
+export interface Cell {
+  locality_url: string;
+  name: string;
+}
+export interface Locality {
   name: string;
   url: string;
 }
+// Deprecated - Use Locality instead
+export interface Region extends Locality {}
 interface CustomerDomain {
   organizationUrl: string | undefined;
   sentryUrl: string;
@@ -140,6 +108,7 @@ interface CustomerDomain {
 }
 export interface Config {
   apmSampling: number;
+  cells: Cell[];
   csrfCookieName: string;
   customerDomain: CustomerDomain | null;
   demoMode: boolean;
@@ -149,10 +118,7 @@ export interface Config {
   enableAnalytics: boolean;
   features: Set<string>;
   gravatarBaseUrl: string;
-  initialTrace: {
-    baggage: string;
-    sentry_trace: string;
-  };
+  initialTrace: {baggage: string; sentry_trace: string};
   invitesEnabled: boolean;
   isAuthenticated: boolean;
 
@@ -168,28 +134,31 @@ export interface Config {
     sentryUrl: string;
     superuserUrl?: string;
   };
-  // A list of regions that the user has membership in.
-  memberRegions: Region[];
+  // The list of localities (formerly regions) that are available
+  localities: Locality[];
   /**
    * This comes from django (django.contrib.messages)
    */
-  messages: Array<{level: keyof Theme['alert']; message: string}>;
+  messages: Array<{
+    // Default django message level tags. See client config in ./src/sentry/web/client_config.py
+    level: 'debug' | 'info' | 'success' | 'warning' | 'error';
+    message: string;
+  }>;
   needsUpgrade: boolean;
   privacyUrl: string | null;
-  // The list of regions the user has has access to.
-  regions: Region[];
   sentryConfig: {
     allowUrls: string[];
     dsn: string;
     release: string;
     tracePropagationTargets: string[];
     environment?: string;
-    profilesSampleRate?: number;
+    profileSessionSampleRate?: number;
   };
   // sentryMode intends to supersede isSelfHosted,
   // so we can differentiate between "SELF_HOSTED", "SINGLE_TENANT", and "SAAS".
   sentryMode: 'SELF_HOSTED' | 'SINGLE_TENANT' | 'SAAS';
   shouldPreloadData: boolean;
+  signupLocalities: string[];
   singleOrganization: boolean;
   superUserCookieDomain: string | null;
   superUserCookieName: string;
@@ -203,37 +172,17 @@ export interface Config {
    * @deprecated
    */
   user: User;
-  userIdentity: {
-    email: string;
-    id: string;
-    ip_address: string;
-    isStaff: boolean;
-  };
+  userIdentity: {email: string; id: string; ip_address: string; isStaff: boolean};
   validateSUForm: boolean;
-  version: {
-    build: string;
-    current: string;
-    latest: string;
-    upgradeAvailable: boolean;
-  };
+  version: {build: string; current: string; latest: string; upgradeAvailable: boolean};
+  intercomAppId?: string;
   partnershipAgreementPrompt?: {
     agreements: ParntershipAgreementType[];
     partnerDisplayName: string;
   } | null;
-  relocationConfig?: {
-    selectableRegions: string[];
-  };
   shouldShowBeaconConsentPrompt?: boolean;
-  statuspage?: {
-    api_host: string;
-    id: string;
-  };
+  statuspage?: {api_host: string; id: string};
 }
-
-export type PipelineInitialData = {
-  name: string;
-  props: Record<string, any>;
-};
 
 export interface Broadcast {
   dateCreated: string;
@@ -257,7 +206,7 @@ export interface Broadcast {
    * Category of the broadcast.
    * Synced with https://github.com/getsentry/sentry/blob/master/src/sentry/models/broadcast.py#L14
    */
-  category?: 'announcement' | 'feature' | 'blog' | 'event' | 'video';
+  category?: 'announcement' | 'feature' | 'blog' | 'event' | 'video' | 'sdk_update';
   /**
    * The text for the CTA link at the bottom of the panel item
    */
@@ -335,7 +284,7 @@ export type StatusPageServiceStatus =
   | 'major_outage'
   | 'partial_outage';
 
-export interface StatusPageIncidentComponent {
+interface StatusPageIncidentComponent {
   /**
    * ISO 8601 component creation time
    */
@@ -360,7 +309,7 @@ export interface StatusPageIncidentComponent {
   updated_at: string;
 }
 
-export interface StatusPageAffectedComponent {
+interface StatusPageAffectedComponent {
   code: StatusPageComponent;
   name: string;
   new_status: StatusPageServiceStatus;
@@ -368,10 +317,6 @@ export interface StatusPageAffectedComponent {
 }
 
 export interface StatusPageIncidentUpdate {
-  /**
-   * Components affected by the update
-   */
-  affected_components: StatusPageAffectedComponent[];
   /**
    * Message to display for this update
    */
@@ -400,6 +345,10 @@ export interface StatusPageIncidentUpdate {
    * ISO Update update time
    */
   updated_at: string;
+  /**
+   * Components affected by the update
+   */
+  affected_components?: StatusPageAffectedComponent[];
 }
 
 // See: https://doers.statuspage.io/api/v2/incidents/
@@ -457,8 +406,3 @@ export interface StatuspageIncident {
    */
   updated_at: string | undefined;
 }
-
-export type PromptActivity = {
-  dismissedTime?: number;
-  snoozedTime?: number;
-};

@@ -1,16 +1,20 @@
 import {Fragment, useEffect, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
+import {useQuery} from '@tanstack/react-query';
+import {useQueryState} from 'nuqs';
 
-import ClippedBox from 'sentry/components/clippedBox';
-import {CodeSnippet} from 'sentry/components/codeSnippet';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {space} from 'sentry/styles/space';
-import {SQLishFormatter} from 'sentry/utils/sqlish/SQLishFormatter';
+import {CodeBlock} from '@sentry/scraps/codeBlock';
+import {Flex} from '@sentry/scraps/layout';
+
+import {ClippedBox} from 'sentry/components/clippedBox';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {getAttributeValue} from 'sentry/utils/fields/getAttributeValue';
+import {releaseApiOptions} from 'sentry/utils/releaseApiOptions';
+import {SQLishFormatter} from 'sentry/utils/sqlish';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import {useLocation} from 'sentry/utils/useLocation';
-import {useNavigate} from 'sentry/utils/useNavigate';
-import {useSpansIndexed} from 'sentry/views/insights/common/queries/useDiscover';
-import {useFullSpanFromTrace} from 'sentry/views/insights/common/queries/useFullSpanFromTrace';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
+import {useSpans} from 'sentry/views/insights/common/queries/useDiscover';
 import {
   MissingFrame,
   StackTraceMiniFrame,
@@ -20,92 +24,111 @@ import {
   isValidJson,
   prettyPrintJsonString,
 } from 'sentry/views/insights/database/utils/jsonUtils';
-import type {SpanIndexedFieldTypes} from 'sentry/views/insights/types';
-import {SpanIndexedField} from 'sentry/views/insights/types';
+import type {SpanResponse} from 'sentry/views/insights/types';
+import {SpanFields} from 'sentry/views/insights/types';
 
 interface Props {
-  groupId: SpanIndexedFieldTypes[SpanIndexedField.SPAN_GROUP];
-  op: SpanIndexedFieldTypes[SpanIndexedField.SPAN_OP];
+  spanId: SpanResponse[SpanFields.ID];
   preliminaryDescription?: string;
-}
-
-export function SpanDescription(props: Props) {
-  const {op, preliminaryDescription} = props;
-
-  if (op.startsWith('db')) {
-    return <DatabaseSpanDescription {...props} />;
-  }
-
-  return <WordBreak>{preliminaryDescription ?? ''}</WordBreak>;
+  shouldClipHeight?: boolean;
+  showBorder?: boolean;
 }
 
 const formatter = new SQLishFormatter();
 
 export function DatabaseSpanDescription({
-  groupId,
+  spanId,
   preliminaryDescription,
-}: Omit<Props, 'op'>) {
-  const navigate = useNavigate();
-  const location = useLocation();
+  showBorder = true,
+  shouldClipHeight = true,
+}: Props) {
+  const {projects} = useProjects();
+  const organization = useOrganization();
 
-  const {data: indexedSpans, isFetching: areIndexedSpansLoading} = useSpansIndexed(
+  const {data: indexedSpans, isFetching: areIndexedSpansLoading} = useSpans(
     {
-      search: MutableSearch.fromQueryObject({'span.group': groupId}),
+      search: MutableSearch.fromQueryObject({id: spanId}),
+      enabled: Boolean(spanId),
       limit: 1,
       fields: [
-        SpanIndexedField.PROJECT_ID,
-        SpanIndexedField.TRANSACTION_ID,
-        SpanIndexedField.SPAN_DESCRIPTION,
+        SpanFields.PROJECT_ID,
+        SpanFields.SPAN_DESCRIPTION,
+        SpanFields.DB_SYSTEM_NAME,
+        SpanFields.CODE_FILE_PATH,
+        SpanFields.CODE_LINE_NUMBER,
+        SpanFields.CODE_FUNCTION,
+        SpanFields.SDK_NAME,
+        SpanFields.SDK_VERSION,
+        SpanFields.RELEASE,
+        SpanFields.PLATFORM,
       ],
     },
-    'api.starfish.span-description'
+    'api.insights.span-description'
   );
   const indexedSpan = indexedSpans?.[0];
 
-  // NOTE: We only need this for `span.data`! If this info existed in indexed spans, we could skip it
-  const {data: rawSpan, isFetching: isRawSpanLoading} = useFullSpanFromTrace(
-    groupId,
-    [INDEXED_SPAN_SORT],
-    Boolean(indexedSpan)
-  );
+  const project = projects.find(p => p.id === indexedSpan?.['project.id']?.toString());
+
+  const {data: release} = useQuery({
+    ...releaseApiOptions({
+      orgSlug: organization.slug,
+      projectSlug: project?.slug ?? '',
+      releaseVersion: indexedSpan?.release ?? '',
+    }),
+    enabled: indexedSpan?.release !== undefined,
+  });
+
+  const sdk =
+    indexedSpan?.['sdk.name'] && indexedSpan?.['sdk.version']
+      ? {name: indexedSpan?.['sdk.name'], version: indexedSpan?.['sdk.version']}
+      : undefined;
+
+  const event = {platform: indexedSpan?.platform, release, sdk};
 
   // isExpanded is a query param that is meant to be accessed only when clicking on the
   // "View full query" button from the hover tooltip. It is removed from the query params
   // on the initial load so the value is not persisted through the link
-  const [isExpanded] = useState<boolean>(() => Boolean(location.query.isExpanded));
+  const [isExpandedParam, setIsExpandedParam] = useQueryState('isExpanded');
+  const [isExpanded] = useState<boolean>(() => Boolean(isExpandedParam));
   useEffect(() => {
-    navigate(
-      {...location, query: {...location.query, isExpanded: undefined}},
-      {replace: true}
-    );
-    // Skip the `location` dependency because it will cause this effect to trigger infinitely, since
-    // `navigate` will update the location within this effect
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navigate]);
+    setIsExpandedParam(null);
+  }, [setIsExpandedParam]);
 
-  const system = rawSpan?.data?.['db.system'];
+  const system = getAttributeValue(
+    indexedSpan ?? {},
+    SpanFields.DB_SYSTEM_NAME,
+    'string'
+  );
+  const codeFilepath = getAttributeValue(
+    indexedSpan ?? {},
+    SpanFields.CODE_FILE_PATH,
+    'string'
+  );
+  const codeLineNumber = getAttributeValue(
+    indexedSpan ?? {},
+    SpanFields.CODE_LINE_NUMBER,
+    'number'
+  );
+  const codeLineno = codeLineNumber === undefined ? undefined : Number(codeLineNumber);
+  const codeFunction = getAttributeValue(
+    indexedSpan ?? {},
+    SpanFields.CODE_FUNCTION,
+    'string'
+  );
 
   const formattedDescription = useMemo(() => {
-    const rawDescription =
-      rawSpan?.description || indexedSpan?.['span.description'] || preliminaryDescription;
+    const rawDescription = indexedSpan?.['span.description'] || preliminaryDescription;
 
     if (system === SupportedDatabaseSystem.MONGODB) {
       let bestDescription = '';
 
-      if (
-        rawSpan?.sentry_tags?.description &&
-        isValidJson(rawSpan.sentry_tags.description)
-      ) {
-        bestDescription = rawSpan.sentry_tags.description;
-      } else if (preliminaryDescription && isValidJson(preliminaryDescription)) {
+      if (preliminaryDescription && isValidJson(preliminaryDescription)) {
         bestDescription = preliminaryDescription;
       } else if (
         indexedSpan?.['span.description'] &&
         isValidJson(indexedSpan?.['span.description'])
       ) {
         bestDescription = indexedSpan?.['span.description'];
-      } else if (rawSpan?.description && isValidJson(rawSpan.description)) {
-        bestDescription = rawSpan?.description;
       } else {
         return rawDescription ?? 'N/A';
       }
@@ -114,33 +137,33 @@ export function DatabaseSpanDescription({
     }
 
     return formatter.toString(rawDescription ?? '');
-  }, [preliminaryDescription, rawSpan, indexedSpan, system]);
+  }, [preliminaryDescription, indexedSpan, system]);
 
   return (
-    <Frame>
-      {areIndexedSpansLoading || isRawSpanLoading ? (
-        <WithPadding>
+    <Frame showBorder={showBorder}>
+      {areIndexedSpansLoading ? (
+        <Flex padding="md xl">
           <LoadingIndicator mini />
-        </WithPadding>
+        </Flex>
       ) : (
-        <QueryClippedBox clipHeight={500} isExpanded={isExpanded}>
-          <CodeSnippet language={system === 'mongodb' ? 'json' : 'sql'} isRounded={false}>
+        <QueryWrapper
+          clipHeight={500}
+          isExpanded={isExpanded}
+          shouldClipHeight={shouldClipHeight}
+        >
+          <CodeBlock language={system === 'mongodb' ? 'json' : 'sql'} isRounded={false}>
             {formattedDescription ?? ''}
-          </CodeSnippet>
-        </QueryClippedBox>
+          </CodeBlock>
+        </QueryWrapper>
       )}
 
-      {!areIndexedSpansLoading && !isRawSpanLoading && (
+      {!areIndexedSpansLoading && (
         <Fragment>
-          {rawSpan?.data?.['code.filepath'] ? (
+          {codeFilepath ? (
             <StackTraceMiniFrame
-              projectId={indexedSpan?.project_id?.toString()}
-              eventId={indexedSpan?.['transaction.id']}
-              frame={{
-                filename: rawSpan?.data?.['code.filepath'],
-                lineNo: rawSpan?.data?.['code.lineno'],
-                function: rawSpan?.data?.['code.function'],
-              }}
+              projectId={indexedSpan?.['project.id']?.toString()}
+              event={event}
+              frame={{filename: codeFilepath, lineNo: codeLineno, function: codeFunction}}
             />
           ) : (
             <MissingFrame system={system} />
@@ -151,34 +174,26 @@ export function DatabaseSpanDescription({
   );
 }
 
-function QueryClippedBox(props: any) {
-  const {isExpanded, children} = props;
+function QueryWrapper(props: any) {
+  const {isExpanded, children, shouldClipHeight} = props;
+
+  if (!shouldClipHeight) {
+    return <StyledFullBox>{children}</StyledFullBox>;
+  }
 
   if (isExpanded) {
     return children;
   }
-
   return <StyledClippedBox {...props} />;
 }
 
-const INDEXED_SPAN_SORT = {
-  field: 'span.self_time',
-  kind: 'desc' as const,
-};
-
-export const Frame = styled('div')`
-  border: solid 1px ${p => p.theme.border};
-  border-radius: ${p => p.theme.borderRadius};
-  overflow: hidden;
-`;
-
-const WithPadding = styled('div')`
+const Frame = styled('div')<{showBorder: boolean}>`
   display: flex;
-  padding: ${space(1)} ${space(2)};
-`;
-
-const WordBreak = styled('div')`
-  word-break: break-word;
+  flex-direction: column;
+  height: 100%;
+  border: ${p => (p.showBorder ? `solid 1px ${p.theme.tokens.border.primary}` : 'none')};
+  border-radius: ${p => (p.showBorder ? p.theme.radius.md : '0')};
+  overflow: hidden;
 `;
 
 const StyledClippedBox = styled(ClippedBox)`
@@ -187,4 +202,10 @@ const StyledClippedBox = styled(ClippedBox)`
   > div > div {
     z-index: 1;
   }
+`;
+
+const StyledFullBox = styled('div')`
+  padding: 0;
+  height: 100%;
+  overflow-y: auto;
 `;

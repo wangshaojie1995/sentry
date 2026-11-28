@@ -1,47 +1,64 @@
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
+import {useQuery} from '@tanstack/react-query';
+import {parseAsString, useQueryState} from 'nuqs';
+
+import {Stack} from '@sentry/scraps/layout';
+import type {CursorHandler} from '@sentry/scraps/pagination';
+import {Pagination} from '@sentry/scraps/pagination';
+import {toast} from '@sentry/scraps/toast';
+
 import {
+  projectTeamsApiOptions,
   useAddTeamToProject,
-  useFetchProjectTeams,
   useRemoveTeamFromProject,
 } from 'sentry/actionCreators/projects';
 import {hasEveryAccess} from 'sentry/components/acl/access';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import TeamStore from 'sentry/stores/teamStore';
-import type {Organization} from 'sentry/types/organization';
-import type {Project} from 'sentry/types/project';
-import routeTitleGen from 'sentry/utils/routeTitle';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import TeamSelectForProject from 'sentry/views/settings/components/teamSelect/teamSelectForProject';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
-import PermissionAlert from 'sentry/views/settings/project/permissionAlert';
+import {TeamStore} from 'sentry/stores/teamStore';
+import {selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {getPaginationProps} from 'sentry/utils/pagination';
+import {routeTitleGen} from 'sentry/utils/routeTitle';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {TeamSelect as TeamSelectForProject} from 'sentry/views/settings/components/teamSelect/teamSelectForProject';
 
-type ProjectTeamsProps = {
-  organization: Organization;
-  project: Project;
-};
+import {ProjectPermissionAlert} from './projectPermissionAlert';
+import {useProjectSettingsOutlet} from './projectSettingsLayout';
 
-export function ProjectTeams({organization, project}: ProjectTeamsProps) {
-  const {
-    data: projectTeams,
-    isPending,
-    isError,
-  } = useFetchProjectTeams({orgSlug: organization.slug, projectSlug: project.slug});
+export default function ProjectTeams() {
+  const organization = useOrganization();
+  const {project} = useProjectSettingsOutlet();
+  const [cursorParam, setCursorParam] = useQueryState('cursor', parseAsString);
+  const cursor = cursorParam || undefined;
+
+  const {data, isPending, isError} = useQuery({
+    ...projectTeamsApiOptions({
+      orgSlug: organization.slug,
+      projectSlug: project.slug,
+      cursor,
+    }),
+    select: selectJsonWithHeaders,
+  });
+  const projectTeams = data?.json;
+
   const handleAddTeamToProject = useAddTeamToProject({
     orgSlug: organization.slug,
     projectSlug: project.slug,
+    cursor,
   });
+
   const handleRemoveTeamFromProject = useRemoveTeamFromProject({
     orgSlug: organization.slug,
     projectSlug: project.slug,
+    cursor,
   });
 
-  const canCreateTeam =
-    organization.access.includes('org:write') &&
-    organization.access.includes('team:write') &&
-    organization.access.includes('project:write');
+  const handleCursor: CursorHandler = resultsCursor => {
+    setCursorParam(resultsCursor ?? null, {history: 'push'});
+  };
+
   const hasWriteAccess = hasEveryAccess(['project:write'], {organization, project});
 
   if (isError) {
@@ -55,22 +72,27 @@ export function ProjectTeams({organization, project}: ProjectTeamsProps) {
   return (
     <SentryDocumentTitle title={routeTitleGen(t('Project Teams'), project.slug, false)}>
       <div>
-        <SettingsPageHeader title={t('Project Teams for %s', project.slug)} />
-        <TextBlock>
-          {t(
-            'These teams and their members have access to this project. They can be assigned to issues and alerts created in it.'
-          )}
-        </TextBlock>
-        <TextBlock>
-          {t(
-            'Team Admins can grant other teams access to this project. However, they cannot revoke access unless they are admins for the other teams too.'
-          )}
-        </TextBlock>
-        <PermissionAlert project={project} />
+        <SettingsPageHeader
+          title={t('Project Teams for %s', project.slug)}
+          subtitle={
+            <Stack gap="md">
+              <div>
+                {t(
+                  'These teams and their members have access to this project. They can be assigned to issues and alerts created in it.'
+                )}
+              </div>
+              <div>
+                {t(
+                  'Team Admins can grant other teams access to this project. However, they cannot revoke access unless they are admins for the other teams too.'
+                )}
+              </div>
+            </Stack>
+          }
+        />
+        <ProjectPermissionAlert project={project} />
 
         <TeamSelectForProject
           disabled={!hasWriteAccess}
-          canCreateTeam={canCreateTeam}
           organization={organization}
           project={project}
           selectedTeams={projectTeams ?? []}
@@ -78,7 +100,7 @@ export function ProjectTeams({organization, project}: ProjectTeamsProps) {
             const team = TeamStore.getBySlug(teamSlug);
 
             if (!team) {
-              addErrorMessage(tct('Unable to find "[teamSlug]"', {teamSlug}));
+              toast.error(tct('Unable to find "[teamSlug]"', {teamSlug}));
               return;
             }
 
@@ -87,9 +109,8 @@ export function ProjectTeams({organization, project}: ProjectTeamsProps) {
           onRemoveTeam={handleRemoveTeamFromProject}
           onCreateTeam={handleAddTeamToProject}
         />
+        <Pagination {...getPaginationProps(data?.headers.Link)} onCursor={handleCursor} />
       </div>
     </SentryDocumentTitle>
   );
 }
-
-export default ProjectTeams;

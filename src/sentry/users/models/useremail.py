@@ -25,7 +25,7 @@ from sentry.hybridcloud.models.outbox import ControlOutboxBase
 from sentry.hybridcloud.outbox.base import ControlOutboxProducingModel
 from sentry.hybridcloud.outbox.category import OutboxCategory
 from sentry.organizations.services.organization.model import RpcOrganization
-from sentry.types.region import find_regions_for_user
+from sentry.types.cell import find_cells_for_user
 from sentry.users.services.user.model import RpcUser
 from sentry.utils.security import get_secure_token
 
@@ -55,11 +55,13 @@ class UserEmailManager(BaseManager["UserEmail"]):
 @control_silo_model
 class UserEmail(ControlOutboxProducingModel):
     __relocation_scope__ = RelocationScope.User
-    __relocation_dependencies__ = {"sentry.Email"}
     __relocation_custom_ordinal__ = ["user", "email"]
 
+    # outbox settings
+    default_flush = False
+
     user = FlexibleForeignKey(settings.AUTH_USER_MODEL, related_name="emails")
-    email = models.EmailField(_("email address"), max_length=75)
+    email = models.EmailField(_("email address"), max_length=200)
     validation_hash = models.CharField(max_length=32, default=get_secure_token)
     date_hash_added = models.DateTimeField(default=timezone.now)
     is_verified = models.BooleanField(
@@ -78,11 +80,11 @@ class UserEmail(ControlOutboxProducingModel):
     __repr__ = sane_repr("user_id", "email")
 
     def outboxes_for_update(self, shard_identifier: int | None = None) -> list[ControlOutboxBase]:
-        regions = find_regions_for_user(self.user_id)
+        cells = find_cells_for_user(self.user_id)
         return [
             outbox
             for outbox in OutboxCategory.USER_UPDATE.as_control_outboxes(
-                region_names=regions,
+                cell_names=cells,
                 shard_identifier=self.user_id,
                 object_identifier=self.user_id,
             )

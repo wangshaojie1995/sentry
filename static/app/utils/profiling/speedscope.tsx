@@ -25,11 +25,8 @@
 
 import {mat3, vec2} from 'gl-matrix';
 
-import {clamp} from 'sentry/utils/profiling/colors/utils';
-
+import {clamp} from './colors/clamp';
 import type {ColorChannels, LCH} from './flamegraph/flamegraphTheme';
-import type {TrimTextCenter} from './gl/utils';
-import {ELLIPSIS} from './gl/utils';
 
 export class Rect {
   origin: vec2;
@@ -45,14 +42,14 @@ export class Rect {
   }
 
   isValid(): boolean {
-    return this.toMatrix().every(n => !isNaN(n));
+    return [...this.toMatrix()].every(n => !Number.isNaN(n));
   }
 
   isEmpty(): boolean {
     return this.width === 0 && this.height === 0;
   }
 
-  static Empty(): Rect {
+  static empty(): Rect {
     return new Rect(0, 0, 0, 0);
   }
 
@@ -132,7 +129,7 @@ export class Rect {
     const {width: w, height: h, x, y} = this;
     // it's easier to display a matrix as a 3x3 array. WebGl matrices are row first and not column first
     // https://webglfundamentals.org/webgl/lessons/webgl-matrix-vs-math.html
-    // prettier-ignore
+    // oxfmt-ignore
     return mat3.fromValues(w, 0, 0, 0, h, 0, x, y, 1);
   }
 
@@ -299,14 +296,15 @@ export class Rect {
   }
 }
 
+const BINARY_SEARCH_PRECISION = 1;
+
 export function findRangeBinarySearch(
   {low, high}: {high: number; low: number},
   fn: (val: number) => number,
-  target: number,
-  precision = 1
+  target: number
 ): [number, number] {
   while (true) {
-    if (high - low <= precision) {
+    if (high - low <= BINARY_SEARCH_PRECISION) {
       return [low, high];
     }
 
@@ -319,9 +317,9 @@ export function findRangeBinarySearch(
   }
 }
 
-export const fract = (x: number): number => x - Math.floor(x);
-export const triangle = (x: number): number => 2.0 * Math.abs(fract(x) - 0.5) - 1.0;
-export function fromLumaChromaHue(L: number, C: number, H: number): ColorChannels {
+const fract = (x: number): number => x - Math.floor(x);
+const triangle = (x: number): number => 2 * Math.abs(fract(x) - 0.5) - 1;
+function fromLumaChromaHue(L: number, C: number, H: number): ColorChannels {
   const hPrime = H / 60;
   const X = C * (1 - Math.abs((hPrime % 2) - 1));
   const [R1, G1, B1] =
@@ -338,7 +336,7 @@ export function fromLumaChromaHue(L: number, C: number, H: number): ColorChannel
               : [C, 0, X];
 
   const m = L - (0.35 * R1 + 0.35 * G1 + 0.35 * B1);
-  return [clamp(R1 + m, 0, 1), clamp(G1 + m, 0, 1), clamp(B1 + m, 0, 1.0)];
+  return [clamp(R1 + m, 0, 1), clamp(G1 + m, 0, 1), clamp(B1 + m, 0, 1)];
 }
 
 // Modified to allow only a part of the spectrum
@@ -348,38 +346,12 @@ export function makeColorBucketTheme(
   offset = 0
 ): (t: number) => ColorChannels {
   return t => {
-    const x = triangle(30.0 * t);
+    const x = triangle(30 * t);
     const tx = 0.9 * t;
     const H = spectrum < 360 ? offset + spectrum * tx : spectrum * tx;
     const C = lch.C_0 + lch.C_d * x;
     const L = lch.L_0 - lch.L_d * x;
     return fromLumaChromaHue(L, C, H);
-  };
-}
-
-export function trimTextCenter(text: string, low: number): TrimTextCenter {
-  if (low >= text.length) {
-    return {
-      text,
-      start: 0,
-      end: 0,
-      length: 0,
-    };
-  }
-
-  const prefixLength = Math.floor(low / 2);
-  // Use 1 character less than the low value to account for ellipsis and favor displaying the prefix
-  const postfixLength = low - prefixLength - 1;
-
-  const start = prefixLength;
-  const end = Math.floor(text.length - postfixLength + ELLIPSIS.length);
-  const trimText = `${text.substring(0, start)}${ELLIPSIS}${text.substring(end)}`;
-
-  return {
-    text: trimText,
-    start,
-    end,
-    length: end - start,
   };
 }
 

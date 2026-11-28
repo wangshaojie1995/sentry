@@ -5,7 +5,7 @@ export interface ParsedHeader {
 }
 type Result = Record<string, ParsedHeader>;
 
-export default function parseLinkHeader(header: string | null): Result {
+export function parseLinkHeader(header: string | null): Result {
   if (header === null || header === '') {
     return {};
   }
@@ -15,20 +15,14 @@ export default function parseLinkHeader(header: string | null): Result {
 
   headerValues.forEach(val => {
     const match =
-      /<([^>]+)>; rel="([^"]+)"(?:; results="([^"]+)")?(?:; cursor="([^"]+)")?/g.exec(
-        val
-      );
+      /<([^>]+)>; rel="([^"]+)"(?:; results="([^"]+)")?(?:; cursor="([^"]+)")?/.exec(val);
     if (!match) {
       return;
     }
     const [, href, rel, results, cursor] = match;
     const hasResults = results === 'true' ? true : results === 'false' ? false : null;
 
-    links[rel!] = {
-      href: href!,
-      results: hasResults,
-      cursor: cursor!,
-    };
+    links[rel!] = {href: href!, results: hasResults, cursor: cursor!};
   });
 
   return links;

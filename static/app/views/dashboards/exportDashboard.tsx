@@ -1,18 +1,16 @@
 import cloneDeep from 'lodash/cloneDeep';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
+import {toast} from '@sentry/scraps/toast';
+
+import {downloadObjectAsJson} from 'sentry/utils/downloadObjectAsJson';
 
 import type {DashboardDetails} from './types';
 
 type ExcludedProperties = 'createdBy' | 'dateCreated' | 'id' | 'dashboardId' | 'widgetId';
 
-async function exportDashboard() {
+export async function exportDashboard() {
   try {
-    const structure = {
-      base_url: null,
-      dashboard_id: null,
-      org_slug: null,
-    };
+    const structure = {base_url: null, dashboard_id: null, org_slug: null};
 
     const params = getAPIParams(structure);
     const apiUrl = `https://${params.base_url}/api/0/organizations/${params.org_slug}/dashboards/${params.dashboard_id}/`;
@@ -23,7 +21,7 @@ async function exportDashboard() {
 
     downloadObjectAsJson(normalized, cleanTitle(normalized.title));
   } catch (error) {
-    addErrorMessage(
+    toast.error(
       'Could not export dashboard. Please wait or try again with a different dashboard'
     );
   }
@@ -143,23 +141,9 @@ function getPropertyStructure(property: any) {
   return structure;
 }
 
-function downloadObjectAsJson(exportObj: any, exportName: any) {
-  const dataStr = `data:text/json;charset=utf-8,${encodeURIComponent(
-    JSON.stringify(exportObj)
-  )}`;
-  const downloadAnchorNode = document.createElement('a');
-  downloadAnchorNode.setAttribute('href', dataStr);
-  downloadAnchorNode.setAttribute('download', `${exportName}.json`);
-  document.body.appendChild(downloadAnchorNode); // required for firefox
-  downloadAnchorNode.click();
-  downloadAnchorNode.remove();
-}
-
 function cleanTitle(title: any) {
   const regex = /[^a-z0-9]/gi;
   const formattedTitle = title.replace(regex, '-');
   const date = new Date();
   return `${formattedTitle}-${date.toISOString()}`;
 }
-
-export default exportDashboard;

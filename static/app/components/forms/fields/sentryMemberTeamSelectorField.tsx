@@ -1,17 +1,16 @@
-import {useContext, useMemo} from 'react';
+import {useMemo} from 'react';
 
+import {useFormField} from 'sentry/components/workflowEngine/form/useFormField';
 import {t} from 'sentry/locale';
 import {useOwnerOptions} from 'sentry/utils/useOwnerOptions';
 import {useOwners} from 'sentry/utils/useOwners';
 
-import FormContext from '../formContext';
-
 // XXX(epurkhiser): This is wrong, it should not be inheriting these props
 import type {SelectFieldProps} from './selectField';
-import SelectField from './selectField';
+import {SelectField} from './selectField';
 
 // projects can be passed as a direct prop as well
-export interface RenderFieldProps extends SelectFieldProps<any> {
+interface RenderFieldProps extends SelectFieldProps<any> {
   avatarSize?: number;
   /**
    * Ensures the only selectable teams are members of the given project.
@@ -24,15 +23,13 @@ export interface RenderFieldProps extends SelectFieldProps<any> {
   valueIsSlug?: boolean;
 }
 
-function SentryMemberTeamSelectorField({
+export function SentryMemberTeamSelectorField({
   avatarSize = 20,
   placeholder = t('Choose Teams and Members'),
   memberOfProjectSlugs,
   ...props
 }: RenderFieldProps) {
-  const {form} = useContext(FormContext);
-  const {multiple} = props;
-  const fieldValue = form?.getValue<string[] | null>(props.name, multiple ? [] : null);
+  const fieldValue = useFormField<string[] | null>(props.name);
 
   // Coerce value to always be a list of items
   const currentValue = useMemo(
@@ -55,7 +52,7 @@ function SentryMemberTeamSelectorField({
     <SelectField
       placeholder={placeholder}
       allowClear
-      onInputChange={(value: any) => {
+      onInputChange={value => {
         onMemberSearch(value);
         onTeamSearch(value);
       }}
@@ -65,5 +62,3 @@ function SentryMemberTeamSelectorField({
     />
   );
 }
-
-export default SentryMemberTeamSelectorField;

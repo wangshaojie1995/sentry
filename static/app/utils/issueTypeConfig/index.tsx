@@ -1,20 +1,25 @@
 import {t} from 'sentry/locale';
 import {IssueCategory, IssueType} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
-import cronConfig from 'sentry/utils/issueTypeConfig/cronConfig';
-import {
-  errorConfig,
-  getErrorHelpResource,
-} from 'sentry/utils/issueTypeConfig/errorConfig';
-import metricIssueConfig from 'sentry/utils/issueTypeConfig/metricIssueConfig';
-import performanceConfig from 'sentry/utils/issueTypeConfig/performanceConfig';
-import replayConfig from 'sentry/utils/issueTypeConfig/replayConfig';
-import type {
-  IssueCategoryConfigMapping,
-  IssueTypeConfig,
-} from 'sentry/utils/issueTypeConfig/types';
-import uptimeConfig from 'sentry/utils/issueTypeConfig/uptimeConfig';
 import {Tab} from 'sentry/views/issueDetails/types';
+
+import {aiDetectedConfig} from './aiDetectedConfig';
+import {configurationIssuesConfig} from './configurationIssuesConfig';
+import {cronConfig} from './cronConfig';
+import {dbQueryConfig} from './dbQueryConfig';
+import {errorConfig, getErrorHelpResource} from './errorConfig';
+import {feedbackConfig} from './feedbackConfig';
+import {frontendConfig} from './frontendConfig';
+import {httpClientConfig} from './httpClientConfig';
+import {metricConfig} from './metricConfig';
+import {metricIssueConfig} from './metricIssueConfig';
+import {mobileConfig} from './mobileConfig';
+import {outageConfig} from './outageConfig';
+import {performanceConfig} from './performanceConfig';
+import {preprodConfig} from './preprodConfig';
+import {replayConfig} from './replayConfig';
+import type {IssueCategoryConfigMapping, IssueTypeConfig} from './types';
+import {uptimeConfig} from './uptimeConfig';
 
 type Config = Record<IssueCategory, IssueCategoryConfigMapping>;
 
@@ -29,7 +34,7 @@ type GetConfigForIssueTypeParams = {eventOccurrenceType: number} | IssueCategory
 const BASE_CONFIG: IssueTypeConfig = {
   actions: {
     archiveUntilOccurrence: {enabled: true},
-    delete: {enabled: false},
+    delete: {enabled: true},
     deleteAndDiscard: {enabled: false},
     merge: {enabled: false},
     ignore: {enabled: false},
@@ -37,32 +42,34 @@ const BASE_CONFIG: IssueTypeConfig = {
     resolveInRelease: {enabled: true},
     share: {enabled: false},
   },
+  defaultTimePeriod: {sinceFirstSeen: true},
   header: {
-    filterBar: {enabled: true, fixedEnvironment: false},
+    filterBar: {enabled: true, fixedEnvironment: false, searchBar: {enabled: true}},
     graph: {enabled: true, type: 'discover-events'},
+    eventNavigation: {enabled: true},
     tagDistribution: {enabled: true},
     occurrenceSummary: {enabled: false},
   },
-  customCopy: {
-    resolution: t('Resolved'),
-    eventUnits: t('Events'),
-  },
+  customCopy: {resolution: t('Resolved'), eventUnits: t('Events')},
   pages: {
     landingPage: Tab.DETAILS,
     events: {enabled: true},
     openPeriods: {enabled: false},
     checkIns: {enabled: false},
+    uptimeChecks: {enabled: false},
     attachments: {enabled: false},
     userFeedback: {enabled: false},
     replays: {enabled: false},
     tagsTab: {enabled: true},
   },
   autofix: false,
+  configurationProblem: {enabled: false},
+  configurationTroubleshooting: {enabled: false},
+  contexts: {enabled: true},
   eventAndUserCounts: {enabled: true},
   detector: {enabled: false},
   logLevel: {enabled: false},
   mergedIssues: {enabled: false},
-  performanceDurationRegression: {enabled: false},
   profilingDurationRegression: {enabled: false},
   regression: {enabled: false},
   showFeedbackWidget: false,
@@ -71,12 +78,14 @@ const BASE_CONFIG: IssueTypeConfig = {
   stacktrace: {enabled: true},
   stats: {enabled: true},
   tags: {enabled: true},
+  trace: {enabled: true},
   discover: {enabled: true},
   evidence: {title: t('Evidence')},
   resources: null,
   usesIssuePlatform: true,
   issueSummary: {enabled: false},
   useOpenPeriodChecks: false,
+  groupingInfo: {enabled: true},
 };
 
 const issueTypeConfig: Config = {
@@ -86,6 +95,16 @@ const issueTypeConfig: Config = {
   [IssueCategory.REPLAY]: replayConfig,
   [IssueCategory.UPTIME]: uptimeConfig,
   [IssueCategory.METRIC_ALERT]: metricIssueConfig,
+  [IssueCategory.OUTAGE]: outageConfig,
+  [IssueCategory.FEEDBACK]: feedbackConfig,
+  [IssueCategory.FRONTEND]: frontendConfig,
+  [IssueCategory.HTTP_CLIENT]: httpClientConfig,
+  [IssueCategory.DB_QUERY]: dbQueryConfig,
+  [IssueCategory.MOBILE]: mobileConfig,
+  [IssueCategory.METRIC]: metricConfig,
+  [IssueCategory.AI_DETECTED]: aiDetectedConfig,
+  [IssueCategory.PREPROD]: preprodConfig,
+  [IssueCategory.CONFIGURATION]: configurationIssuesConfig,
 };
 
 /**
@@ -93,7 +112,7 @@ const issueTypeConfig: Config = {
  * errors that may otherwise be difficult to debug. For example, common framework
  * errors that have no stack trace.
  */
-export function shouldShowCustomErrorResourceConfig(
+function shouldShowCustomErrorResourceConfig(
   params: GetConfigForIssueTypeParams,
   project: Project
 ): boolean {
@@ -118,9 +137,7 @@ const eventOccurrenceTypeToIssueCategory = (eventOccurrenceType: number) => {
 export const getIssueCategoryAndTypeFromOccurrenceType = (
   eventOccurrenceType: number
 ): IssueCategoryAndType => {
-  return {
-    issueCategory: eventOccurrenceTypeToIssueCategory(eventOccurrenceType),
-  };
+  return {issueCategory: eventOccurrenceTypeToIssueCategory(eventOccurrenceType)};
 };
 
 /**
@@ -137,6 +154,10 @@ export const getConfigForIssueType = (
       ? getIssueCategoryAndTypeFromOccurrenceType(params.eventOccurrenceType)
       : params;
 
+  const refinedIssueType = issueType?.replace('_experimental', '') as
+    | IssueType
+    | undefined;
+
   const categoryMap = issueTypeConfig[issueCategory];
 
   if (!categoryMap) {
@@ -144,15 +165,11 @@ export const getConfigForIssueType = (
   }
 
   const categoryConfig = categoryMap._categoryDefaults;
-  const overrideConfig = issueType ? categoryMap[issueType] : {};
+
+  const overrideConfig = refinedIssueType ? categoryMap[refinedIssueType] : {};
   const errorResourceConfig = shouldShowCustomErrorResourceConfig(params, project)
     ? getErrorHelpResource({title: title!, project})
     : null;
 
-  return {
-    ...BASE_CONFIG,
-    ...categoryConfig,
-    ...overrideConfig,
-    ...errorResourceConfig,
-  };
+  return {...BASE_CONFIG, ...categoryConfig, ...overrideConfig, ...errorResourceConfig};
 };

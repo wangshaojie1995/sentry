@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 from sentry.utils.safe import get_path, trim
@@ -56,10 +56,12 @@ class ErrorEvent(BaseEvent):
             return {}
         rv = {"value": trim(get_path(exception, "value", default=""), 1024)}
 
-        # If the exception mechanism indicates a synthetic exception we do not
-        # want to record the type and value into the metadata.
-        if not get_path(exception, "mechanism", "synthetic"):
-            rv["type"] = trim(get_path(exception, "type", default="Error"), 128)
+        # A synthetic exception's type is a platform label (`SIGSEGV`, `AppHang`), not the identity
+        # of what went wrong. Keep it as a last-resort title, flagged so readers can tell it apart.
+        # (We record a value for `synthetic` even for non-synthetic errors so even a missing flag
+        # updates the data.)
+        rv["type"] = trim(get_path(exception, "type", default="Error"), 128)
+        rv["synthetic"] = bool(get_path(exception, "mechanism", "synthetic"))
 
         # Attach crash location if available
         loc = get_crash_location(data)
@@ -72,12 +74,18 @@ class ErrorEvent(BaseEvent):
 
         return rv
 
-    def compute_title(self, metadata: Metadata) -> str:
+    def compute_title(self, metadata: Mapping[str, Any]) -> str:
         title = metadata.get("type")
         if title is not None:
             value = metadata.get("value")
             if value:
-                title += f": {truncatechars(value.splitlines()[0], 100)}"
+                title += f": {truncatechars(value.splitlines()[0], 256)}"
+
+        # Synthetic exceptions (dummy exceptions created by the SDK to carry a stacktrace)
+        # have types which are platform-specific and not reflective of what actually went
+        # wrong, so prefer function name if we have it
+        if metadata.get("synthetic"):
+            return metadata.get("function") or title or "<unknown>"
 
         return title or metadata.get("function") or "<unknown>"
 
@@ -93,10 +101,10 @@ def _find_main_exception(data: MutableMapping[str, Any]) -> str | None:
     # With chained exceptions, the SDK or our grouping logic can set the main_exception_id
     # to indicate which exception to use for title & subtitle
     main_exception_id = get_path(data, "main_exception_id")
-    return get_exception(exceptions, main_exception_id)
+    return _get_exception(exceptions, main_exception_id)
 
 
-def get_exception(exceptions: MutableMapping[str, Any], main_exception_id: str) -> str | None:
+def _get_exception(exceptions: MutableMapping[str, Any], main_exception_id: str) -> str | None:
     """Returns the exception from the event data."""
     # When there are multiple exceptions, we need to pick one to extract the metadata from.
     # If the event data has been marked with a main_exception_id, then we should be able to
@@ -110,7 +118,7 @@ def get_exception(exceptions: MutableMapping[str, Any], main_exception_id: str) 
             for exception in exceptions
             if get_path(exception, "mechanism", "exception_id") == main_exception_id
         )
-        if main_exception_id
+        if main_exception_id is not None
         else None
     )
 

@@ -3,10 +3,12 @@ from collections.abc import Sequence
 from itertools import islice
 from typing import Any
 
-import sentry_sdk
+from sentry_sdk import traces
+from taskbroker_client.retry import Retry
 
 from sentry.models.project import Project
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import performance_tasks
 from sentry.utils import metrics
 
 from . import ClustererNamespace, rules
@@ -28,7 +30,7 @@ MERGE_THRESHOLD = 200
 #: very low-cardinality or very high-cardinality, so we can use a more aggressive threshold.
 MERGE_THRESHOLD_SPANS = 50
 
-#: Number of projects to process in one celery task
+#: Number of projects to process in one task
 #: The number 100 was chosen at random and might still need tweaking.
 PROJECTS_PER_TASK = 100
 
@@ -40,37 +42,37 @@ CLUSTERING_TIMEOUT_PER_PROJECT = 0.3
 
 @instrumented_task(
     name="sentry.ingest.transaction_clusterer.tasks.spawn_clusterers",
-    queue="transactions.name_clusterer",
-    default_retry_delay=5,  # copied from release monitor
-    max_retries=5,  # copied from release monitor
+    namespace=performance_tasks,
+    retry=Retry(times=5, delay=5),
 )
 def spawn_clusterers(**kwargs: Any) -> None:
     """Look for existing transaction name sets in redis and spawn clusterers for each"""
-    with sentry_sdk.start_span(op="txcluster_spawn"):
+    with traces.start_span(name="txcluster_spawn", attributes={"sentry.op": "txcluster_spawn"}):
         project_count = 0
-        project_iter = redis.get_active_projects(ClustererNamespace.TRANSACTIONS)
+        project_iter = redis.get_active_project_ids(ClustererNamespace.TRANSACTIONS)
         while batch := list(islice(project_iter, PROJECTS_PER_TASK)):
             project_count += len(batch)
-            cluster_projects.delay(batch)
+            cluster_projects.delay(project_ids=batch)
 
         metrics.incr("txcluster.spawned_projects", amount=project_count, sample_rate=1.0)
 
 
 @instrumented_task(
     name="sentry.ingest.transaction_clusterer.tasks.cluster_projects",
-    queue="transactions.name_clusterer",
-    default_retry_delay=5,  # copied from release monitor
-    max_retries=5,  # copied from release monitor
-    soft_time_limit=PROJECTS_PER_TASK * CLUSTERING_TIMEOUT_PER_PROJECT,
-    time_limit=PROJECTS_PER_TASK * CLUSTERING_TIMEOUT_PER_PROJECT + 2,  # extra 2s to emit metrics
+    namespace=performance_tasks,
+    processing_deadline_duration=int(PROJECTS_PER_TASK * CLUSTERING_TIMEOUT_PER_PROJECT + 2),
+    retry=Retry(times=5, delay=5),
 )
-def cluster_projects(projects: Sequence[Project]) -> None:
+def cluster_projects(project_ids: Sequence[int]) -> None:
+    projects = Project.objects.get_many_from_cache(project_ids)
     pending = set(projects)
     num_clustered = 0
     try:
         for project in projects:
-            with sentry_sdk.start_span(op="txcluster_project") as span:
-                span.set_data("project_id", project.id)
+            with traces.start_span(
+                name="txcluster_project",
+                attributes={"sentry.op": "txcluster_project", "project_id": project.id},
+            ):
                 tx_names = list(redis.get_transaction_names(project))
                 new_rules = []
                 if len(tx_names) >= MERGE_THRESHOLD:

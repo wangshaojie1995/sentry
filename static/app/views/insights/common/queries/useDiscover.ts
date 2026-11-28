@@ -1,103 +1,86 @@
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import type {PageFilters} from 'sentry/types/core';
-import EventView from 'sentry/utils/discover/eventView';
+import {EventView} from 'sentry/utils/discover/eventView';
 import type {Sort} from 'sentry/utils/discover/fields';
 import {DiscoverDatasets} from 'sentry/utils/discover/types';
 import type {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {useWrappedDiscoverQuery} from 'sentry/views/insights/common/queries/useSpansQuery';
-import type {
-  EAPSpanProperty,
-  EAPSpanResponse,
-  MetricsProperty,
-  MetricsResponse,
-  OurlogsFields,
-  SpanIndexedProperty,
-  SpanIndexedResponse,
-  SpanMetricsProperty,
-  SpanMetricsResponse,
-} from 'sentry/views/insights/types';
+import type {SamplingMode} from 'sentry/views/explore/hooks/useProgressiveQuery';
+import type {SpanProperty, SpanResponse} from 'sentry/views/insights/types';
 
-interface UseMetricsOptions<Fields> {
+import type {ExtrapolationMode} from './types';
+import {
+  useWrappedDiscoverQuery,
+  useWrappedDiscoverQueryWithoutPageFilters,
+} from './useSpansQuery';
+
+interface UseDiscoverQueryOptions {
+  additionalQueryKey?: readonly unknown[];
+  refetchInterval?: number;
+}
+
+interface UseDiscoverOptions<Fields> {
   cursor?: string;
   enabled?: boolean;
+  extrapolationMode?: ExtrapolationMode;
   fields?: Fields;
   limit?: number;
   noPagination?: boolean;
   pageFilters?: PageFilters;
-  search?: MutableSearch | string; // TODO - ideally this probably would be only `Mutable Search`, but it doesn't handle some situations well
+  projectIds?: number[];
+  /**
+   * If true, the query will be executed without the page filters.
+   * {@link pageFilters} can still be passed and will be used to build the event view on top of the query.
+   */
+  queryWithoutPageFilters?: boolean;
+  samplingMode?: SamplingMode;
+  /**
+   * TODO - ideally this probably would be only `Mutable Search`, but it doesn't handle some situations well
+   */
+  search?: MutableSearch | string;
   sorts?: Sort[];
+  useQueryOptions?: UseDiscoverQueryOptions;
 }
 
-export const useSpansIndexed = <Fields extends SpanIndexedProperty[]>(
-  options: UseMetricsOptions<Fields> = {},
+// The default sampling mode for eap queries
+export const DEFAULT_SAMPLING_MODE: SamplingMode = 'NORMAL';
+
+export const useSpans = <Fields extends SpanProperty[]>(
+  options: UseDiscoverOptions<Fields> = {},
   referrer: string
 ) => {
-  return useDiscover<Fields, SpanIndexedResponse>(
-    options,
-    DiscoverDatasets.SPANS_INDEXED,
-    referrer
-  );
+  return useDiscover<Fields, SpanResponse>(options, DiscoverDatasets.SPANS, referrer);
 };
 
-export const useOurlogs = <Fields extends Array<keyof OurlogsFields>>(
-  options: UseMetricsOptions<Fields> = {},
-  referrer: string
-) => {
-  const {data, ...rest} = useDiscover<Fields, OurlogsFields>(
-    options,
-    DiscoverDatasets.OURLOGS,
-    referrer
-  );
-  const castData = data as OurlogsFields[];
-  return {...rest, data: castData};
-};
+type TraceMetricsResponse = Record<string, string | number | null | undefined>;
 
-export const useEAPSpans = <Fields extends EAPSpanProperty[]>(
-  options: UseMetricsOptions<Fields> = {},
+export const useTraceMetrics = <Fields extends string[]>(
+  options: UseDiscoverOptions<Fields> = {},
   referrer: string
 ) => {
-  return useDiscover<Fields, EAPSpanResponse>(
+  return useDiscover<Fields, TraceMetricsResponse>(
     options,
-    DiscoverDatasets.SPANS_EAP,
-    referrer
-  );
-};
-
-export const useSpanMetrics = <Fields extends SpanMetricsProperty[]>(
-  options: UseMetricsOptions<Fields> = {},
-  referrer: string
-) => {
-  return useDiscover<Fields, SpanMetricsResponse>(
-    options,
-    DiscoverDatasets.SPANS_METRICS,
-    referrer
-  );
-};
-
-export const useMetrics = <Fields extends MetricsProperty[]>(
-  options: UseMetricsOptions<Fields> = {},
-  referrer: string
-) => {
-  return useDiscover<Fields, MetricsResponse>(
-    options,
-    DiscoverDatasets.METRICS,
+    DiscoverDatasets.TRACEMETRICS,
     referrer
   );
 };
 
 const useDiscover = <T extends Array<Extract<keyof ResponseType, string>>, ResponseType>(
-  options: UseMetricsOptions<T> = {},
+  options: UseDiscoverOptions<T> = {},
   dataset: DiscoverDatasets,
   referrer: string
 ) => {
   const {
     fields = [],
-    search = undefined,
+    search,
     sorts = [],
     limit,
     cursor,
     pageFilters: pageFiltersFromOptions,
     noPagination,
+    projectIds,
+    samplingMode = DEFAULT_SAMPLING_MODE,
+    extrapolationMode,
+    useQueryOptions,
   } = options;
 
   const pageFilters = usePageFilters();
@@ -107,10 +90,19 @@ const useDiscover = <T extends Array<Extract<keyof ResponseType, string>>, Respo
     fields,
     sorts,
     pageFiltersFromOptions ?? pageFilters.selection,
-    dataset
+    dataset,
+    projectIds
   );
 
-  const result = useWrappedDiscoverQuery({
+  // oxlint-disable-next-line react/hooks -- queryWithoutPageFilters is a constant per call site, so the branch never flips.
+  const queryFn = options.queryWithoutPageFilters
+    ? // oxlint-disable-next-line react/hooks -- queryWithoutPageFilters is a constant per call site, so the branch never flips.
+      useWrappedDiscoverQueryWithoutPageFilters
+    : // oxlint-disable-next-line react/hooks -- queryWithoutPageFilters is a constant per call site, so the branch never flips.
+      useWrappedDiscoverQuery;
+
+  // oxlint-disable-next-line react/hooks -- queryWithoutPageFilters is a constant per call site, so the branch never flips.
+  const result = queryFn({
     eventView,
     initialData: [],
     limit,
@@ -118,37 +110,36 @@ const useDiscover = <T extends Array<Extract<keyof ResponseType, string>>, Respo
     referrer,
     cursor,
     noPagination,
+    samplingMode,
+    extrapolationMode,
+    additionalQueryKey: useQueryOptions?.additionalQueryKey,
+    refetchInterval: useQueryOptions?.refetchInterval,
   });
 
   // This type is a little awkward but it explicitly states that the response could be empty. This doesn't enable unchecked access errors, but it at least indicates that it's possible that there's no data
   const data = (result?.data ?? []) as Array<Pick<ResponseType, T[number]>>;
 
-  return {
-    ...result,
-    data,
-    isEnabled: options.enabled,
-  };
+  return {...result, data, isEnabled: options.enabled};
 };
 
-function getEventView(
+export function getEventView(
   search: MutableSearch | string | undefined,
   fields: string[] = [],
   sorts: Sort[] = [],
   pageFilters: PageFilters,
-  dataset: DiscoverDatasets
+  dataset: DiscoverDatasets,
+  projectIds?: number[]
 ) {
-  const query = typeof search === 'string' ? search : search?.formatString() ?? '';
+  const query = typeof search === 'string' ? search : (search?.formatString() ?? '');
 
   const eventView = EventView.fromNewQueryWithPageFilters(
-    {
-      name: '',
-      query,
-      fields,
-      dataset,
-      version: 2,
-    },
+    {name: '', query, fields, dataset, version: 2},
     pageFilters
   );
+
+  if (projectIds) {
+    eventView.project = projectIds;
+  }
 
   if (sorts.length > 0) {
     eventView.sorts = sorts;

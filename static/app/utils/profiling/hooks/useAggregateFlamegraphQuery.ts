@@ -1,62 +1,62 @@
 import {useMemo} from 'react';
+import {useQuery} from '@tanstack/react-query';
+import type {UseQueryResult} from '@tanstack/react-query';
 
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import type {PageFilters} from 'sentry/types/core';
-import type {UseApiQueryResult} from 'sentry/utils/queryClient';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import type {PageFilters, PageFilterDatetime} from 'sentry/types/core';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 interface BaseAggregateFlamegraphQueryParameters {
-  datetime?: PageFilters['datetime'];
+  datetime?: PageFilterDatetime;
   enabled?: boolean;
   environments?: PageFilters['environments'];
   metrics?: true;
   projects?: PageFilters['projects'];
 }
 
-interface FunctionsAggregateFlamegraphQueryParameters
-  extends BaseAggregateFlamegraphQueryParameters {
+interface FunctionsAggregateFlamegraphQueryParameters extends BaseAggregateFlamegraphQueryParameters {
   query: string;
   dataSource?: 'functions';
   fingerprint?: string;
 }
 
-interface TransactionsAggregateFlamegraphQueryParameters
-  extends BaseAggregateFlamegraphQueryParameters {
+interface TransactionsAggregateFlamegraphQueryParameters extends BaseAggregateFlamegraphQueryParameters {
   query: string;
   dataSource?: 'transactions';
 }
 
-interface ProfilesAggregateFlamegraphQueryParameters
-  extends BaseAggregateFlamegraphQueryParameters {
+interface ProfilesAggregateFlamegraphQueryParameters extends BaseAggregateFlamegraphQueryParameters {
   // query is not supported when querying from profiles
   dataSource: 'profiles';
+}
+
+interface SpansAggregateFlamegraphQueryParameters extends BaseAggregateFlamegraphQueryParameters {
+  dataSource: 'spans';
+  query: string;
 }
 
 export type AggregateFlamegraphQueryParameters =
   | FunctionsAggregateFlamegraphQueryParameters
   | TransactionsAggregateFlamegraphQueryParameters
-  | ProfilesAggregateFlamegraphQueryParameters;
+  | ProfilesAggregateFlamegraphQueryParameters
+  | SpansAggregateFlamegraphQueryParameters;
 
-export type UseAggregateFlamegraphQueryResult = UseApiQueryResult<
-  Profiling.Schema,
-  RequestError
->;
+type UseAggregateFlamegraphQueryResult = UseQueryResult<Profiling.Schema>;
 
 export function useAggregateFlamegraphQuery(
   props: AggregateFlamegraphQueryParameters
 ): UseAggregateFlamegraphQueryResult {
   const {dataSource, metrics, datetime, enabled, environments, projects} = props;
 
-  let fingerprint: string | undefined = undefined;
-  let query: string | undefined = undefined;
+  let fingerprint: string | undefined;
+  let query: string | undefined;
 
   if (isDataSourceFunctions(props)) {
     fingerprint = props.fingerprint;
     query = props.query;
-  } else if (isDataSourceTransactions(props)) {
+  } else if (isDataSourceTransactions(props) || isDataSourceSpans(props)) {
     query = props.query;
   }
 
@@ -64,9 +64,7 @@ export function useAggregateFlamegraphQuery(
   const {selection} = usePageFilters();
 
   const endpointOptions = useMemo(() => {
-    const params: {
-      query: Record<string, any>;
-    } = {
+    const params: {query: Record<string, unknown>} = {
       query: {
         project: projects ?? selection.projects,
         environment: environments ?? selection.environments,
@@ -93,14 +91,14 @@ export function useAggregateFlamegraphQuery(
     selection,
   ]);
 
-  return useApiQuery<Profiling.Schema>(
-    [`/organizations/${organization.slug}/profiling/flamegraph/`, endpointOptions],
-    {
-      staleTime: 0,
-      retry: false,
-      enabled,
-    }
-  );
+  return useQuery({
+    ...apiOptions.as<Profiling.Schema>()(
+      '/organizations/$organizationIdOrSlug/profiling/flamegraph/',
+      {path: {organizationIdOrSlug: organization.slug}, ...endpointOptions, staleTime: 0}
+    ),
+    retry: false,
+    enabled,
+  });
 }
 
 function isDataSourceProfiles(
@@ -115,8 +113,18 @@ function isDataSourceFunctions(
   return 'fingerprint' in props;
 }
 
+function isDataSourceSpans(
+  props: AggregateFlamegraphQueryParameters
+): props is SpansAggregateFlamegraphQueryParameters {
+  return 'dataSource' in props && props.dataSource === 'spans';
+}
+
 function isDataSourceTransactions(
   props: AggregateFlamegraphQueryParameters
 ): props is TransactionsAggregateFlamegraphQueryParameters {
-  return !isDataSourceProfiles(props) && !isDataSourceFunctions(props);
+  return (
+    !isDataSourceProfiles(props) &&
+    !isDataSourceFunctions(props) &&
+    !isDataSourceSpans(props)
+  );
 }

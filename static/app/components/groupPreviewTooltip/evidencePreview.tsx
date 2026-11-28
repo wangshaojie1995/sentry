@@ -1,19 +1,18 @@
-import type {ReactChild} from 'react';
 import {useEffect} from 'react';
 import styled from '@emotion/styled';
 
-import KeyValueList from 'sentry/components/events/interfaces/keyValueList';
-import {GroupPreviewHovercard} from 'sentry/components/groupPreviewTooltip/groupPreviewHovercard';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {
-  useDelayedLoadingState,
-  usePreviewEvent,
-} from 'sentry/components/groupPreviewTooltip/utils';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+  KeyValueTableCard,
+  KeyValueTableCardPanel,
+} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+
+import {GroupPreviewHovercard} from './groupPreviewHovercard';
+import {useDelayedLoadingState, usePreviewEvent} from './utils';
 
 type SpanEvidencePreviewProps = {
-  children: ReactChild;
+  children: React.ReactNode;
   groupId: string;
   query?: string;
 };
@@ -48,7 +47,7 @@ function SpanEvidencePreviewBody({
   if (isPending) {
     return (
       <EmptyWrapper>
-        <LoadingIndicator hideMessage size={32} />
+        <LoadingIndicator size={32} />
       </EmptyWrapper>
     );
   }
@@ -61,16 +60,14 @@ function SpanEvidencePreviewBody({
 
   if (evidenceDisplay?.length) {
     return (
-      <SpanEvidencePreviewWrapper data-test-id="evidence-preview-body">
-        <KeyValueList
-          data={evidenceDisplay.map(item => ({
-            key: item.name,
-            subject: item.name,
-            value: item.value,
+      <PreviewBody data-test-id="evidence-preview-body">
+        <KeyValueTableCard
+          variant="label"
+          contentItems={evidenceDisplay.map(item => ({
+            item: {key: item.name, subject: item.name, value: item.value},
           }))}
-          shouldSort={false}
         />
-      </SpanEvidencePreviewWrapper>
+      </PreviewBody>
     );
   }
 
@@ -101,17 +98,21 @@ export function EvidencePreview({children, groupId, query}: SpanEvidencePreviewP
   );
 }
 
+const PreviewBody = styled('div')`
+  width: 700px;
+
+  > ${KeyValueTableCardPanel} {
+    border: none;
+    margin: 0;
+  }
+`;
+
 const EmptyWrapper = styled('div')`
-  color: ${p => p.theme.subText};
-  padding: ${space(1.5)};
-  font-size: ${p => p.theme.fontSizeMedium};
+  color: ${p => p.theme.tokens.content.secondary};
+  padding: ${p => p.theme.space.lg};
+  font-size: ${p => p.theme.font.size.md};
   display: flex;
   align-items: center;
   justify-content: center;
   min-height: 56px;
-`;
-
-const SpanEvidencePreviewWrapper = styled('div')`
-  width: 700px;
-  padding: ${space(1.5)} ${space(1.5)} 0 ${space(1.5)};
 `;

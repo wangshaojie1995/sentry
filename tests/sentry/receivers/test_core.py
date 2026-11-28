@@ -16,7 +16,7 @@ from sentry.users.models.user import User
 
 class CreateDefaultProjectsTest(TestCase):
     @override_settings(SENTRY_PROJECT=1)
-    def test_simple(self):
+    def test_simple(self) -> None:
         with assume_test_silo_mode_of(User):
             user, _ = User.objects.get_or_create(is_superuser=True, defaults={"username": "test"})
         Organization.objects.all().delete()
@@ -27,10 +27,10 @@ class CreateDefaultProjectsTest(TestCase):
         ):
             OrganizationMapping.objects.all().delete()
         Team.objects.filter(slug="sentry").delete()
-        Project.objects.filter(id=settings.SENTRY_PROJECT).delete()
+        Project.objects.filter(id=settings.SENTRY_PROJECT or DEFAULT_SENTRY_PROJECT_ID).delete()
 
         create_default_projects()
-        project = Project.objects.get(id=settings.SENTRY_PROJECT)
+        project = Project.objects.get(id=settings.SENTRY_PROJECT or DEFAULT_SENTRY_PROJECT_ID)
         assert project.public is False
         assert project.name == "Internal"
         assert project.slug == "internal"
@@ -50,16 +50,16 @@ class CreateDefaultProjectsTest(TestCase):
         create_default_projects()
 
     @override_settings(SENTRY_PROJECT=1)
-    def test_without_user(self):
+    def test_without_user(self) -> None:
         with assume_test_silo_mode_of(User):
             User.objects.filter(is_superuser=True).delete()
         with unguarded_write(using=router.db_for_write(Team)):
             Team.objects.filter(slug="sentry").delete()
-            Project.objects.filter(id=settings.SENTRY_PROJECT).delete()
+            Project.objects.filter(id=settings.SENTRY_PROJECT or DEFAULT_SENTRY_PROJECT_ID).delete()
 
         create_default_projects()
 
-        project = Project.objects.get(id=settings.SENTRY_PROJECT)
+        project = Project.objects.get(id=settings.SENTRY_PROJECT or DEFAULT_SENTRY_PROJECT_ID)
         assert project.public is False
         assert project.name == "Internal"
         assert project.slug == "internal"
@@ -78,7 +78,7 @@ class CreateDefaultProjectsTest(TestCase):
         # ensure that we don't hit an error here
         create_default_projects()
 
-    def test_no_sentry_project(self):
+    def test_no_sentry_project(self) -> None:
         with self.settings(SENTRY_PROJECT=None):
             with assume_test_silo_mode_of(User):
                 User.objects.filter(is_superuser=True).delete()

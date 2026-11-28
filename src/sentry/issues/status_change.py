@@ -6,15 +6,13 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from django.db.models.signals import post_save
-
-from sentry import options
 from sentry.integrations.tasks.kick_off_status_syncs import kick_off_status_syncs
 from sentry.issues.ignored import IGNORED_CONDITION_FIELDS
 from sentry.issues.ongoing import TRANSITION_AFTER_DAYS
 from sentry.models.activity import Activity
 from sentry.models.group import Group, GroupStatus
 from sentry.models.grouphistory import record_group_history_from_activity_type
+from sentry.models.groupopenperiod import update_group_open_period
 from sentry.models.groupsubscription import GroupSubscription
 from sentry.models.project import Project
 from sentry.notifications.types import GroupSubscriptionReason
@@ -49,7 +47,7 @@ def infer_substatus(
     if new_status == GroupStatus.UNRESOLVED:
         new_substatus = GroupSubStatus.ONGOING
 
-        # Set the group substatus back to NEW if it was unignored withing 7 days of when it was first seen
+        # Set the group substatus back to NEW if it was unignored within 7 days of when it was first seen
         if len(group_list) == 1:
             if group_list[0].status == GroupStatus.IGNORED:
                 is_new_group = group_list[0].first_seen > datetime.now(timezone.utc) - timedelta(
@@ -85,6 +83,7 @@ def handle_status_update(
         if new_status == GroupStatus.IGNORED
         else ActivityType.SET_UNRESOLVED.value
     )
+    update_open_period = False
     if new_status == GroupStatus.UNRESOLVED:
         for group in group_list:
             if group.status == GroupStatus.IGNORED:
@@ -96,6 +95,9 @@ def handle_status_update(
                     sender=sender,
                 )
             else:
+                # The unresolution here is a manual unresolve for a resolved issue by a user.
+                # This change should reopen the existing open period instead of creating a new one.
+                update_open_period = True
                 issue_unresolved.send_robust(
                     project=project_lookup[group.project_id],
                     user=acting_user,
@@ -148,6 +150,12 @@ def handle_status_update(
         )
         record_group_history_from_activity_type(group, activity_type, actor=acting_user)
 
+        if update_open_period:
+            update_group_open_period(
+                group=group,
+                new_status=GroupStatus.UNRESOLVED,
+            )
+
         # TODO(dcramer): we need a solution for activity rollups
         # before sending notifications on bulk changes
         if not is_bulk:
@@ -162,12 +170,4 @@ def handle_status_update(
         if new_status == GroupStatus.UNRESOLVED:
             kick_off_status_syncs.apply_async(
                 kwargs={"project_id": group.project_id, "group_id": group.id}
-            )
-
-        if not options.get("groups.enable-post-update-signal"):
-            post_save.send(
-                sender=Group,
-                instance=group,
-                created=False,
-                update_fields=["status", "substatus"],
             )

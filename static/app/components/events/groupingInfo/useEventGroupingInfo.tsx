@@ -1,16 +1,19 @@
+import {skipToken, useQuery} from '@tanstack/react-query';
+
 import {t} from 'sentry/locale';
 import {
+  EventGroupVariantType,
   type Event,
   type EventGroupVariant,
-  EventGroupVariantType,
 } from 'sentry/types/event';
-import {type Group, IssueCategory} from 'sentry/types/group';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {Group} from 'sentry/types/group';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-interface EventGroupingInfoResponse {
-  [variant: string]: EventGroupVariant;
-}
+export type EventGroupingInfoResponse = {
+  grouping_config: string | null;
+  variants: Record<string, EventGroupVariant>;
+};
 
 function generatePerformanceGroupInfo({
   event,
@@ -29,19 +32,24 @@ function generatePerformanceGroupInfo({
 
   return group
     ? {
-        [group.issueType]: {
-          description: t('performance problem'),
-          hash: event.occurrence?.fingerprint[0] || '',
-          hashMismatch: false,
-          key: group.issueType,
-          type: EventGroupVariantType.PERFORMANCE_PROBLEM,
-          evidence: {
-            op: evidenceData?.op,
-            parent_span_ids: evidenceData?.parentSpanIds,
-            cause_span_ids: evidenceData?.causeSpanIds,
-            offender_span_ids: evidenceData?.offenderSpanIds,
-            desc: t('performance problem'),
-            fingerprint: hash,
+        grouping_config: null,
+        variants: {
+          [group.issueType]: {
+            contributes: true,
+            description: t('performance problem'),
+            hash,
+            hashMismatch: false,
+            hint: null,
+            key: group.issueType,
+            type: EventGroupVariantType.PERFORMANCE_PROBLEM,
+            evidence: {
+              op: evidenceData?.op,
+              parent_span_ids: evidenceData?.parentSpanIds,
+              cause_span_ids: evidenceData?.causeSpanIds,
+              offender_span_ids: evidenceData?.offenderSpanIds,
+              desc: t('performance problem'),
+              fingerprint: hash,
+            },
           },
         },
       }
@@ -52,31 +60,40 @@ export function useEventGroupingInfo({
   event,
   group,
   projectSlug,
-  query,
 }: {
   event: Event;
   group: Group | undefined;
   projectSlug: string;
-  query: Record<string, string>;
 }) {
   const organization = useOrganization();
 
-  const hasPerformanceGrouping =
-    event.occurrence &&
-    event.type === 'transaction' &&
-    group?.issueCategory === IssueCategory.PERFORMANCE;
+  const hasPerformanceGrouping = Boolean(
+    event.occurrence && event.type === 'transaction'
+  );
 
-  const {data, isPending, isError, isSuccess} = useApiQuery<EventGroupingInfoResponse>(
-    [
-      `/projects/${organization.slug}/${projectSlug}/events/${event.id}/grouping-info/`,
-      {query},
-    ],
-    {enabled: !hasPerformanceGrouping, staleTime: Infinity}
+  const {data, isPending, isError} = useQuery(
+    apiOptions.as<EventGroupingInfoResponse>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/grouping-info/',
+      {
+        path: hasPerformanceGrouping
+          ? skipToken
+          : {
+              organizationIdOrSlug: organization.slug,
+              projectIdOrSlug: projectSlug,
+              eventId: event.id,
+            },
+        staleTime: Infinity,
+      }
+    )
   );
 
   const groupInfo = hasPerformanceGrouping
     ? generatePerformanceGroupInfo({group, event})
-    : data ?? null;
+    : (data ?? null);
 
-  return {groupInfo, isPending, isError, isSuccess, hasPerformanceGrouping};
+  return {
+    groupInfo,
+    isPending: isPending && !hasPerformanceGrouping,
+    isError: isError && !hasPerformanceGrouping,
+  };
 }

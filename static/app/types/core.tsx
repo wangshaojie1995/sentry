@@ -4,15 +4,15 @@
  * Before a type is put here it should be required in multiple other types.
  * or used in multiple views.
  */
-import type {getInterval} from 'sentry/components/charts/utils';
-import type {MenuListItemProps} from 'sentry/components/menuListItem';
-import type {ALLOWED_SCOPES} from 'sentry/constants';
+export type {Scope} from 'sentry/constants/scopes';
+export {DataCategory, DataCategoryExact} from 'sentry/types/dataCategory';
+export type {DataCategoryInfo} from 'sentry/types/dataCategory';
 
 /**
  * Visual representation of a project/team/organization/user
  */
 export type Avatar = {
-  avatarType: 'letter_avatar' | 'upload' | 'gravatar' | 'background' | 'default';
+  avatarType: 'letter_avatar' | 'upload' | 'gravatar' | 'default';
   avatarUuid: string | null;
   avatarUrl?: string | null;
   color?: boolean;
@@ -24,14 +24,7 @@ export type ObjectStatus =
   | 'pending_deletion'
   | 'deletion_in_progress';
 
-export type Actor = {
-  id: string;
-  name: string;
-  type: 'user' | 'team';
-  email?: string;
-};
-
-export type Scope = (typeof ALLOWED_SCOPES)[number];
+export type Actor = {id: string; name: string; type: 'user' | 'team'; email?: string};
 
 export type DateString = Date | string | null;
 
@@ -40,85 +33,15 @@ export type DateString = Date | string | null;
  */
 export type TimeseriesValue = [timestamp: number, value: number];
 
-// taken from https://stackoverflow.com/questions/46634876/how-can-i-change-a-readonly-property-in-typescript
-export type Writable<T> = {-readonly [K in keyof T]: T[K]};
-
-/**
- * The option format used by react-select based components
- */
-export interface SelectValue<T> extends MenuListItemProps {
-  value: T;
-  /**
-   * In scenarios where you're using a react element as the label react-select
-   * will be unable to filter to that label. Use this to specify the plain text of
-   * the label.
-   */
-  textValue?: string;
-}
-
 /**
  * The 'other' option format used by checkboxes, radios and more.
  */
-export type Choice = [
+export type Choice = readonly [
   value: string | number,
   label: string | number | React.ReactElement,
 ];
 
-export type Choices = Choice[];
-
-/**
- * These are very similar to the plural types of DATA_CATEGORY_INFO.
- * DATA_CATEGORY_INFO and DataCategoryExact have additional categories
- * that are used in stats but not other places like billing.
- */
-export enum DataCategory {
-  ERRORS = 'errors',
-  TRANSACTIONS = 'transactions',
-  ATTACHMENTS = 'attachments',
-  PROFILES = 'profiles',
-  REPLAYS = 'replays',
-  MONITOR_SEATS = 'monitorSeats',
-  PROFILE_DURATION = 'profileDuration',
-  SPANS = 'spans',
-  SPANS_INDEXED = 'spansIndexed',
-  PROFILE_CHUNKS = 'profileChunks',
-  UPTIME = 'uptime',
-}
-
-/**
- * https://github.com/getsentry/relay/blob/master/relay-base-schema/src/data_category.rs
- * Matches the backend singular backend enum directly.
- * For display variations, refer to `DATA_CATEGORY_INFO` rather than manipulating these strings
- */
-export enum DataCategoryExact {
-  ERROR = 'error',
-  TRANSACTION = 'transaction',
-  ATTACHMENT = 'attachment',
-  PROFILE = 'profile',
-  REPLAY = 'replay',
-  // TODO: Update processed and indexed transactions to camel case"
-  TRANSACTION_PROCESSED = 'transaction_processed',
-  TRANSACTION_INDEXED = 'transaction_indexed',
-  MONITOR = 'monitor',
-  MONITOR_SEAT = 'monitorSeat',
-  PROFILE_DURATION = 'profileDuration',
-  SPAN = 'span',
-  SPAN_INDEXED = 'spanIndexed',
-  UPTIME = 'uptime',
-}
-
-export interface DataCategoryInfo {
-  apiName: string;
-  displayName: string;
-  isBilledCategory: boolean;
-  name: DataCategoryExact;
-  plural: string;
-  productName: string;
-  titleName: string;
-  uid: number;
-}
-
-export type EventType = 'error' | 'transaction' | 'attachment';
+export type Choices = readonly Choice[];
 
 export enum Outcome {
   ACCEPTED = 'accepted',
@@ -131,23 +54,25 @@ export enum Outcome {
   DROPPED = 'dropped', // this is not a real outcome coming from the server
 }
 
-export type IntervalPeriod = ReturnType<typeof getInterval>;
+export type IntervalPeriod = string;
 
 /**
  * Represents a pinned page filter sentinel value
  */
 export type PinnedPageFilter = 'projects' | 'environments' | 'datetime';
 
+export type PageFilterDatetime = {
+  end: DateString | null;
+  period: string | null;
+  start: DateString | null;
+  utc: boolean | null;
+};
+
 export type PageFilters = {
   /**
    * Currently selected time filter
    */
-  datetime: {
-    end: DateString | null;
-    period: string | null;
-    start: DateString | null;
-    utc: boolean | null;
-  };
+  datetime: PageFilterDatetime;
   /**
    * Currently selected environment names
    */
@@ -158,21 +83,18 @@ export type PageFilters = {
   projects: number[];
 };
 
+type EmptyState = {type: 'empty'};
+
 type InitialState = {type: 'initial'};
 
 type LoadingState = {type: 'loading'};
 
-type ResolvedState<T> = {
-  data: T;
-  type: 'resolved';
-};
+type ResolvedState<T> = {data: T; type: 'resolved'};
 
-type ErroredState = {
-  error: string;
-  type: 'errored';
-};
+type ErroredState = {error: string; type: 'errored'};
 
 export type RequestState<T> =
+  | EmptyState
   | InitialState
   | LoadingState
   | ResolvedState<T>

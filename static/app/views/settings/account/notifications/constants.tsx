@@ -1,23 +1,28 @@
-export const SUPPORTED_PROVIDERS = ['email', 'slack', 'msteams'] as const;
+export const SUPPORTED_PROVIDERS = [
+  'email',
+  'slack',
+  'slack_staging',
+  'msteams',
+] as const;
 export type SupportedProviders = (typeof SUPPORTED_PROVIDERS)[number];
 
-export type ProviderValue = 'always' | 'never';
+type ProviderValue = 'always' | 'never';
 
-interface NotificationBaseObject {
+type NotificationBaseObject = {
   id: string;
   scopeIdentifier: string;
   scopeType: string;
   type: string;
-}
+};
 
-export interface NotificationOptionsObject extends NotificationBaseObject {
+export type NotificationOptionsObject = NotificationBaseObject & {
   value: ProviderValue | 'subscribe_only' | 'committed_only';
-}
+};
 
-export interface NotificationProvidersObject extends NotificationBaseObject {
+export type NotificationProvidersObject = NotificationBaseObject & {
   provider: SupportedProviders;
   value: ProviderValue;
-}
+};
 
 export interface DefaultSettings {
   providerDefaults: SupportedProviders[];
@@ -25,6 +30,7 @@ export interface DefaultSettings {
 }
 
 export const NOTIFICATION_SETTINGS_TYPES = [
+  'inbox',
   'alerts',
   'workflow',
   'deploy',
@@ -36,15 +42,11 @@ export const NOTIFICATION_SETTINGS_TYPES = [
   'brokenMonitors',
 ] as const;
 
-export const SELF_NOTIFICATION_SETTINGS_TYPES = [
-  'personalActivityNotifications',
-  'selfAssignOnResolve',
-];
-
 // 'alerts' | 'workflow' ...
-type NotificationSettingsType = (typeof NOTIFICATION_SETTINGS_TYPES)[number];
+export type NotificationSettingsType = (typeof NOTIFICATION_SETTINGS_TYPES)[number];
 
 export const NOTIFICATION_SETTINGS_PATHNAMES: Record<NotificationSettingsType, string> = {
+  inbox: 'inbox',
   alerts: 'alerts',
   workflow: 'workflow',
   deploy: 'deploy',
@@ -54,11 +56,4 @@ export const NOTIFICATION_SETTINGS_PATHNAMES: Record<NotificationSettingsType, s
   email: 'email',
   spikeProtection: 'spike-protection',
   brokenMonitors: 'broken-monitors',
-};
-
-export const NOTIFICATION_FEATURE_MAP: Partial<
-  Record<NotificationSettingsType, string | string[]>
-> = {
-  quota: ['spend-visibility-notifications', 'user-spend-notifications-settings'],
-  spikeProtection: 'spike-projections',
 };

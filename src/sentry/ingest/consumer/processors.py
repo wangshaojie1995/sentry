@@ -1,24 +1,32 @@
 import functools
 import logging
 import os
-from collections.abc import Mapping, MutableMapping
-from typing import Any
+from collections.abc import Callable, Mapping, MutableMapping
+from typing import Any, ParamSpec, TypeVar
 
 import orjson
 import sentry_sdk
 from django.conf import settings
 from django.core.cache import cache
+from sentry_sdk import traces
+from sentry_sdk.scope import Scope
 from usageaccountant import UsageUnit
 
-from sentry import eventstore, features
-from sentry.attachments import CachedAttachment, attachment_cache
-from sentry.event_manager import EventManager, save_attachment
-from sentry.eventstore.processing import event_processing_store, transaction_processing_store
-from sentry.feedback.usecases.create_feedback import FeedbackCreationSource, is_in_feedback_denylist
+from sentry import features, nodestore
+from sentry.attachments import CachedAttachment, attachment_cache, store_attachments_for_event
+from sentry.constants import DataCategory
+from sentry.event_manager import save_attachment
+from sentry.feedback.lib.utils import FeedbackCreationSource, is_in_feedback_denylist
+from sentry.feedback.usecases.ingest.userreport import Conflict, save_userreport
+from sentry.ingest.consumer import CACHE_TIMEOUT
+from sentry.ingest.event_payload import get_event_payload_transport
 from sentry.ingest.types import ConsumerType
-from sentry.ingest.userreport import Conflict, save_userreport
 from sentry.killswitches import killswitch_matches_context
+from sentry.models.organization import Organization
 from sentry.models.project import Project
+from sentry.services import eventstore
+from sentry.services.eventstore import processing
+from sentry.services.eventstore.models import Event
 from sentry.signals import event_accepted
 from sentry.tasks.store import preprocess_event, save_event_feedback, save_event_transaction
 from sentry.usage_accountant import record
@@ -26,24 +34,25 @@ from sentry.utils import metrics
 from sentry.utils.cache import cache_key_for_event
 from sentry.utils.dates import to_datetime
 from sentry.utils.event_tracker import TransactionStageStatus, track_sampled_event
-from sentry.utils.sdk import set_current_event_project
+from sentry.utils.outcomes import Outcome, track_outcome
 from sentry.utils.snuba import RateLimitExceeded
 
 logger = logging.getLogger(__name__)
 
-CACHE_TIMEOUT = 3600
-
 IngestMessage = Mapping[str, Any]
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 class Retriable(Exception):
     pass
 
 
-def trace_func(**span_kwargs):
-    def wrapper(f):
+def trace_func(name: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    def wrapper(f: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(f)
-        def inner(*args, **kwargs):
+        def inner(*args: P.args, **kwargs: P.kwargs) -> R:
             # First we check a local env var
             # if that's not set we check our conf file
             # if neither are set use 0
@@ -53,40 +62,25 @@ def trace_func(**span_kwargs):
                     default=getattr(settings, "SENTRY_INGEST_CONSUMER_APM_SAMPLING", 0),
                 )
             )
+            traces.new_trace()
             # New behavior is to add a custom `sample_rate` that is picked up by `traces_sampler`
-            span_kwargs.setdefault(
-                "custom_sampling_context",
-                {"sample_rate": sample_rate},
-            )
-            with sentry_sdk.start_transaction(**span_kwargs):
+            propagation_context = sentry_sdk.get_current_scope().get_active_propagation_context()
+            prev_sampling_context = propagation_context.custom_sampling_context
+            Scope.set_custom_sampling_context({"sample_rate": sample_rate})
+            try:
+                span = traces.start_span(name=name, parent_span=None)
+            finally:
+                propagation_context = (
+                    sentry_sdk.get_current_scope().get_active_propagation_context()
+                )
+                propagation_context.custom_sampling_context = prev_sampling_context
+
+            with span:
                 return f(*args, **kwargs)
 
         return inner
 
     return wrapper
-
-
-def process_transaction_no_celery(
-    data: MutableMapping[str, Any], project_id: int, attachments: Any, start_time: float
-) -> None:
-    set_current_event_project(project_id)
-
-    manager = EventManager(data)
-    # event.project.organization is populated after this statement.
-    manager.save(
-        project_id,
-        assume_normalized=True,
-        start_time=start_time,
-    )
-    # Put the updated event back into the cache so that post_process
-    # has the most recent data.
-    data = manager.get_data()
-    if not isinstance(data, dict):
-        data = dict(data.items())
-
-    with sentry_sdk.start_span(op="event_processing_store.store"):
-        cache_key = transaction_processing_store.store(data)
-    save_attachments(attachments, cache_key)
 
 
 @trace_func(name="ingest_consumer.process_event")
@@ -96,7 +90,9 @@ def process_event(
     message: IngestMessage,
     project: Project,
     reprocess_only_stuck_events: bool = False,
-    no_celery_mode: bool = False,
+    reprocess_only_events_not_in_nodestore: bool = False,
+    inline_save_event: bool = False,
+    inline_save_event_transaction: bool = False,
 ) -> None:
     """
     Perform some initial filtering and deserialize the message payload.
@@ -109,7 +105,9 @@ def process_event(
     attachments = message.get("attachments") or ()
 
     sentry_sdk.set_extra("event_id", event_id)
+    sentry_sdk.set_attribute("event_id", event_id)
     sentry_sdk.set_extra("len_attachments", len(attachments))
+    sentry_sdk.set_attribute("len_attachments", len(attachments))
 
     # check that we haven't already processed this event (a previous instance of the forwarder
     # died before it could commit the event queue offset)
@@ -125,7 +123,9 @@ def process_event(
     # This code has been ripped from the old python store endpoint. We're
     # keeping it around because it does provide some protection against
     # reprocessing good events if a single consumer is in a restart loop.
-    with sentry_sdk.start_span(op="deduplication_check"):
+    with traces.start_span(
+        name="deduplication_check", attributes={"sentry.op": "deduplication_check"}
+    ):
         deduplication_key = f"ev:{project_id}:{event_id}"
 
         try:
@@ -135,14 +135,15 @@ def process_event(
 
         if cached_value is not None:
             logger.warning(
-                "pre-process-forwarder detected a duplicated event" " with id:%s for project:%s.",
+                "pre-process-forwarder detected a duplicated event with id:%s for project:%s.",
                 event_id,
                 project_id,
             )
             return  # message already processed do not reprocess
 
-    with sentry_sdk.start_span(
-        op="killswitch_matches_context", name="store.load-shed-pipeline-projects"
+    with traces.start_span(
+        name="store.load-shed-pipeline-projects",
+        attributes={"sentry.op": "killswitch_matches_context"},
     ):
         if killswitch_matches_context(
             "store.load-shed-pipeline-projects",
@@ -159,20 +160,22 @@ def process_event(
     # Parse the JSON payload. This is required to compute the cache key and
     # call process_event. The payload will be put into Kafka raw, to avoid
     # serializing it again.
-    with sentry_sdk.start_span(op="orjson.loads"):
+    with traces.start_span(name="orjson.loads", attributes={"sentry.op": "orjson.loads"}):
         data = orjson.loads(payload)
 
     # We also need to check "type" as transactions are also sent to ingest-attachments
     # along with other event types if they have attachments.
     if consumer_type == ConsumerType.Transactions or data.get("type") == "transaction":
-        processing_store = transaction_processing_store
+        processing_store = processing.transaction_processing_store
     else:
-        processing_store = event_processing_store
+        processing_store = processing.event_processing_store
 
     sentry_sdk.set_extra("event_type", data.get("type"))
+    sentry_sdk.set_attribute("event_type", data.get("type"))
 
-    with sentry_sdk.start_span(
-        op="killswitch_matches_context", name="store.load-shed-parsed-pipeline-projects"
+    with traces.start_span(
+        name="store.load-shed-parsed-pipeline-projects",
+        attributes={"sentry.op": "killswitch_matches_context"},
     ):
         if killswitch_matches_context(
             "store.load-shed-parsed-pipeline-projects",
@@ -193,24 +196,43 @@ def process_event(
         # `processing_store`. We only continue here if the event *is* present, as that will eventually
         # process and consume the event from the `processing_store`, whereby getting it "unstuck".
         if reprocess_only_stuck_events:
-            with sentry_sdk.start_span(op="event_processing_store.exists"):
+            with traces.start_span(
+                name="event_processing_store.exists",
+                attributes={"sentry.op": "event_processing_store.exists"},
+            ):
                 if not processing_store.exists(data):
                     return
 
-        # The no_celery_mode version of the transactions consumer skips one trip to rc-processing
-        # Otherwise, we have to store the event in processing store here for the save_event task to
-        # fetch later
-        if no_celery_mode:
-            cache_key = None
-        else:
+        # If we only want to reprocess events that never made it into `nodestore`, we check whether the event body has
+        # already been persisted. We only continue here if the event is *not* present.
+        if reprocess_only_events_not_in_nodestore:
+            with traces.start_span(
+                name="nodestore.exists", attributes={"sentry.op": "nodestore.exists"}
+            ):
+                node_id = Event.generate_node_id(project_id, event_id)
+                if nodestore.backend.get(node_id) is not None:
+                    return
+
+        attachment_objects = [
+            CachedAttachment(type=attachment.pop("attachment_type"), **attachment)
+            for attachment in attachments
+        ]
+        if attachment_objects:
+            store_attachments_for_event(project, data, attachment_objects, timeout=CACHE_TIMEOUT)
+
+        # Feedback events pass their payload inline to `save_event_feedback` and
+        # never read it back from the processing store, so skip the Redis write
+        # for them. Storing would orphan the payload in Redis until its TTL
+        # expires, since nothing on the feedback path deletes it.
+        cache_key = None
+        transport = get_event_payload_transport(data["event_id"])
+        if data.get("type") != "feedback" and transport.cache:
             with metrics.timer("ingest_consumer._store_event"):
                 cache_key = processing_store.store(data)
-            if consumer_type == ConsumerType.Transactions:
-                track_sampled_event(
-                    data["event_id"], ConsumerType.Transactions, TransactionStageStatus.REDIS_PUT
-                )
-
-            save_attachments(attachments, cache_key)
+        if consumer_type == ConsumerType.Transactions and cache_key:
+            track_sampled_event(
+                data["event_id"], ConsumerType.Transactions, TransactionStageStatus.REDIS_PUT
+            )
 
         try:
             # Records rc-processing usage broken down by
@@ -223,28 +245,38 @@ def process_event(
             else:
                 app_feature = None
 
-            if app_feature is not None:
+            if app_feature is not None and cache_key:
                 record(settings.EVENT_PROCESSING_STORE, app_feature, len(payload), UsageUnit.BYTES)
         except Exception:
             pass
 
+        try:
+            project.set_cached_field_value(
+                "organization", Organization.objects.get_from_cache(id=project.organization_id)
+            )
+        except Organization.DoesNotExist:
+            logger.warning(
+                "Organization does not exist",
+                extra={
+                    "project_id": project_id,
+                    "organization_id": project.organization_id,
+                },
+            )
+            return
         if data.get("type") == "transaction":
-            if no_celery_mode:
-                with sentry_sdk.start_span(op="ingest_consumer.process_transaction_no_celery"):
-                    sentry_sdk.set_tag("no_celery_mode", True)
-
-                    process_transaction_no_celery(data, project_id, attachments, start_time)
+            # No need for preprocess/process for transactions thus submit
+            # directly transaction specific save_event task.
+            save_transaction_kwargs: dict[str, Any] = {
+                "cache_key": cache_key,
+                "data": data if transport.inline else None,
+                "start_time": start_time,
+                "event_id": event_id,
+                "project_id": project_id,
+            }
+            if inline_save_event_transaction:
+                save_event_transaction(**save_transaction_kwargs)
             else:
-                assert cache_key is not None
-                # No need for preprocess/process for transactions thus submit
-                # directly transaction specific save_event task.
-                save_event_transaction.delay(
-                    cache_key=cache_key,
-                    data=None,
-                    start_time=start_time,
-                    event_id=event_id,
-                    project_id=project_id,
-                )
+                save_event_transaction.delay(**save_transaction_kwargs)
 
             try:
                 collect_span_metrics(project, data)
@@ -253,34 +285,53 @@ def process_event(
         elif data.get("type") == "feedback":
             if not is_in_feedback_denylist(project.organization):
                 save_event_feedback.delay(
-                    cache_key=None,  # no need to cache as volume is low
+                    cache_key=None,  # data is passed inline; not stored in Redis
                     data=data,
                     start_time=start_time,
                     event_id=event_id,
                     project_id=project_id,
                 )
             else:
-                metrics.incr("feedback.ingest.filtered", tags={"reason": "org.denylist"})
+                track_outcome(
+                    org_id=project.organization_id,
+                    project_id=project_id,
+                    key_id=None,
+                    outcome=Outcome.RATE_LIMITED,
+                    reason="feedback_denylist",
+                    timestamp=to_datetime(start_time),
+                    event_id=event_id,
+                    category=DataCategory.USER_REPORT_V2,
+                    quantity=1,
+                )
         else:
             # Preprocess this event, which spawns either process_event or
             # save_event. Pass data explicitly to avoid fetching it again from the
             # cache.
-            with sentry_sdk.start_span(op="ingest_consumer.process_event.preprocess_event"):
-                preprocess_event(
-                    cache_key=cache_key,
-                    data=data,
-                    start_time=start_time,
-                    event_id=event_id,
-                    project=project,
-                    has_attachments=bool(attachments),
-                )
+            with traces.start_span(
+                name="ingest_consumer.process_event.preprocess_event",
+                attributes={"sentry.op": "ingest_consumer.process_event.preprocess_event"},
+            ):
+                preprocess_kwargs: dict[str, Any] = {
+                    "cache_key": cache_key,
+                    "data": data,
+                    "start_time": start_time,
+                    "event_id": event_id,
+                    "project": project,
+                    "has_attachments": bool(attachments),
+                }
+                if inline_save_event:
+                    preprocess_kwargs["inline_save_event"] = True
+                preprocess_event(**preprocess_kwargs)
 
         # remember for an 1 hour that we saved this event (deduplication protection)
-        with sentry_sdk.start_span(op="cache.set"):
+        with traces.start_span(name="cache.set", attributes={"sentry.op": "cache.set"}):
             cache.set(deduplication_key, "", CACHE_TIMEOUT)
 
         # emit event_accepted once everything is done
-        with sentry_sdk.start_span(op="event_accepted.send_robust"):
+        with traces.start_span(
+            name="event_accepted.send_robust",
+            attributes={"sentry.op": "event_accepted.send_robust"},
+        ):
             event_accepted.send_robust(
                 ip=remote_addr, data=data, project=project, sender=process_event
             )
@@ -288,17 +339,6 @@ def process_event(
         if isinstance(exc, KeyError):  # ex: missing event_id in message["payload"]
             raise
         raise Retriable(exc)
-
-
-def save_attachments(attachments: Any, cache_key: str) -> None:
-    if attachments:
-        with sentry_sdk.start_span(op="ingest_consumer.set_attachment_cache"):
-            attachment_objects = [
-                CachedAttachment(type=attachment.pop("attachment_type"), **attachment)
-                for attachment in attachments
-            ]
-            assert cache_key is not None
-            attachment_cache.set(cache_key, attachments=attachment_objects, timeout=CACHE_TIMEOUT)
 
 
 @trace_func(name="ingest_consumer.process_attachment_chunk")
@@ -361,7 +401,8 @@ def process_individual_attachment(message: IngestMessage, project: Project) -> N
     attachment_msg = message["attachment"]
     attachment_type = attachment_msg.pop("attachment_type")
 
-    # NOTE: `get_from_chunks` will avoid the cache if `attachment_msg` contains `data` inline
+    # NOTE: `get_from_chunks` will avoid the cache if `attachment_msg` contains `data` inline,
+    # or if the attachment has already been stored with a `stored_id`.
     attachment = attachment_cache.get_from_chunks(
         key=cache_key, type=attachment_type, **attachment_msg
     )
@@ -375,6 +416,7 @@ def process_individual_attachment(message: IngestMessage, project: Project) -> N
             key_id=None,  # TODO: Inject this from Relay
             group_id=group_id,
             start_time=None,  # TODO: Inject this from Relay
+            is_pending=event is None,
         )
     else:
         logger.error("invalid individual attachment type: %s", attachment_type)
@@ -409,7 +451,7 @@ def process_userreport(message: IngestMessage, project: Project) -> bool:
 def collect_span_metrics(
     project: Project,
     data: MutableMapping[str, Any],
-):
+) -> None:
     if not features.has("organizations:am3-tier", project.organization) and not features.has(
         "organizations:dynamic-sampling", project.organization
     ):

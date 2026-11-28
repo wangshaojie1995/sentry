@@ -1,29 +1,37 @@
-import {ConfigFixture} from 'sentry-fixture/config';
+import {OrganizationFixture} from 'sentry-fixture/organization';
+import {ThemeFixture} from 'sentry-fixture/theme';
 import {UserFixture} from 'sentry-fixture/user';
+import {WidgetFixture} from 'sentry-fixture/widget';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {act, render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import ConfigStore from 'sentry/stores/configStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import EventView from 'sentry/utils/discover/eventView';
-import {getFieldRenderer} from 'sentry/utils/discover/fieldRenderers';
-import {SPAN_OP_RELATIVE_BREAKDOWN_FIELD} from 'sentry/utils/discover/fields';
+import {openNavigateToExternalLinkModal} from 'sentry/actionCreators/modal';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {WidgetType, type DashboardFilters} from 'sentry/views/dashboards/types';
+import {SpanFields} from 'sentry/views/insights/types';
 
-describe('getFieldRenderer', function () {
+import {EventView} from './eventView';
+import {getFieldRenderer, renderUrlCellValue} from './fieldRenderers';
+import {SPAN_OP_RELATIVE_BREAKDOWN_FIELD} from './fields';
+
+jest.mock('sentry/actionCreators/modal', () => ({
+  openNavigateToExternalLinkModal: jest.fn(),
+}));
+
+const theme = ThemeFixture();
+
+describe('getFieldRenderer', () => {
   let location: any, context: any, project: any, organization: any, data: any, user: any;
 
-  beforeEach(function () {
-    context = initializeOrg();
+  beforeEach(() => {
+    context = initializeOrg({organization: OrganizationFixture()});
     organization = context.organization;
     project = context.project;
     act(() => ProjectsStore.loadInitialData([project]));
     user = 'email:text@example.com';
 
-    location = {
-      pathname: '/events',
-      query: {},
-    };
+    location = {pathname: '/events', query: {}};
     data = {
       id: '1',
       team_key_transaction: 1,
@@ -52,6 +60,7 @@ describe('getFieldRenderer', function () {
       filteredCount: 3000,
       count: 6000,
       selectionDateString: 'last 7 days',
+      'opportunity_score(measurements.score.total)': 0.0345,
     };
 
     MockApiClient.addMockResponse({
@@ -75,90 +84,383 @@ describe('getFieldRenderer', function () {
     });
   });
 
-  it('can render string fields', function () {
+  it('can render string fields', () => {
     const renderer = getFieldRenderer('url', {url: 'string'});
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.getByText(data.url)).toBeInTheDocument();
   });
 
-  it('can render empty string fields', function () {
+  it('propagates URL clicks to parent cell actions without opening the modal', () => {
+    const onClick = jest.fn();
+    const value = 'https://example.com';
+
+    render(
+      <div role="button" onClick={onClick} tabIndex={0}>
+        {renderUrlCellValue(value)}
+      </div>
+    );
+
+    screen.getByRole('link', {name: value}).click();
+
+    expect(onClick).toHaveBeenCalled();
+    expect(openNavigateToExternalLinkModal).not.toHaveBeenCalled();
+  });
+
+  it('can render empty string fields', () => {
     const renderer = getFieldRenderer('url', {url: 'string'});
     data.url = '';
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.getByText('(empty string)')).toBeInTheDocument();
   });
 
-  it('can render boolean fields', function () {
-    const renderer = getFieldRenderer('boolValue', {boolValue: 'boolean'});
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+  it('can render numeric values with the string renderer', () => {
+    const renderer = getFieldRenderer('numeric', {numeric: 'string'});
 
-    expect(screen.getByText('true')).toBeInTheDocument();
-  });
-
-  it('can render integer fields', function () {
-    const renderer = getFieldRenderer('numeric', {numeric: 'integer'});
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.getByText(data.numeric)).toBeInTheDocument();
   });
 
-  describe('percentage', function () {
-    it('can render percentage fields', function () {
-      const renderer = getFieldRenderer(
-        'http_response_rate(3)',
+  it('renders the last element when string fields are stored as arrays', () => {
+    const renderer = getFieldRenderer('url', {url: 'string'});
+    data.url = ['https://example.com/old', 'https://example.com/new'];
+
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText('https://example.com/new')).toBeInTheDocument();
+  });
+
+  it('renders the last non-url element when string fields are stored as arrays', () => {
+    const renderer = getFieldRenderer('url', {url: 'string'});
+    data.url = ['old-value', 'latest-value'];
+
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText('latest-value')).toBeInTheDocument();
+    expect(document.querySelector('a')).not.toBeInTheDocument();
+  });
+
+  it('renders gen_ai.output.messages assistant content', () => {
+    const renderer = getFieldRenderer(
+      SpanFields.GEN_AI_OUTPUT_MESSAGES,
+      {[SpanFields.GEN_AI_OUTPUT_MESSAGES]: 'string'},
+      false
+    );
+    data[SpanFields.GEN_AI_OUTPUT_MESSAGES] = JSON.stringify([
+      {role: 'assistant', content: 'Output response'},
+    ]);
+
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText('Output response')).toBeInTheDocument();
+  });
+
+  it('renders empty gen_ai.output.messages values as no value', () => {
+    const renderer = getFieldRenderer(
+      SpanFields.GEN_AI_OUTPUT_MESSAGES,
+      {[SpanFields.GEN_AI_OUTPUT_MESSAGES]: 'string'},
+      false
+    );
+    data[SpanFields.GEN_AI_OUTPUT_MESSAGES] = '';
+
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText('(no value)')).toBeInTheDocument();
+  });
+
+  it('can render boolean fields', () => {
+    const renderer = getFieldRenderer('boolValue', {boolValue: 'boolean'});
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText('true')).toBeInTheDocument();
+  });
+
+  it('renders boolean false without coercing empty values', () => {
+    const renderer = getFieldRenderer('boolValue', {boolValue: 'boolean'});
+    const validate = (value: unknown, expected: string) => {
+      const {unmount} = render(
+        renderer(
+          {...data, boolValue: value},
+          {location, navigate: jest.fn(), organization, theme}
+        ) as React.ReactElement<any, any>
+      );
+      expect(screen.getByText(expected)).toBeInTheDocument();
+      unmount();
+    };
+
+    validate(true, 'true');
+    validate(false, 'false');
+    validate('', '(no value)');
+    validate(null, '(no value)');
+    validate(undefined, '(no value)');
+  });
+
+  it('can render integer fields', () => {
+    const renderer = getFieldRenderer('numeric', {numeric: 'integer'});
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText(data.numeric)).toBeInTheDocument();
+  });
+
+  it('can render dashboard links', () => {
+    const widget = WidgetFixture({
+      widgetType: WidgetType.SPANS,
+      queries: [
         {
-          'http_response_rate(3)': 'percentage',
+          linkedDashboards: [{dashboardId: '123', field: 'transaction'}],
+          aggregates: [],
+          columns: [],
+          conditions: '',
+          name: '',
+          orderby: '',
         },
+      ],
+    });
+    const dashboardFilters: DashboardFilters = {};
+
+    const renderer = getFieldRenderer(
+      'transaction',
+      {transaction: 'string'},
+      undefined,
+      widget,
+      dashboardFilters
+    );
+
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByRole('link')).toHaveAttribute(
+      'href',
+      '/organizations/org-slug/dashboard/123/?globalFilter=%7B%22dataset%22%3A%22spans%22%2C%22tag%22%3A%7B%22key%22%3A%22transaction%22%2C%22name%22%3A%22transaction%22%2C%22kind%22%3A%22tag%22%7D%2C%22value%22%3A%22transaction%3A%5Bapi.do_things%5D%22%2C%22isTemporary%22%3Atrue%7D'
+    );
+  });
+
+  it('can render dashboard links to additional datasets', () => {
+    const widget = WidgetFixture({
+      widgetType: WidgetType.SPANS,
+      queries: [
+        {
+          linkedDashboards: [
+            {
+              dashboardId: '123',
+              field: 'transaction',
+              additionalGlobalFilterDatasetTargets: [WidgetType.ISSUE],
+            },
+          ],
+          aggregates: [],
+          columns: [],
+          conditions: '',
+          name: '',
+          orderby: '',
+        },
+      ],
+    });
+    const dashboardFilters: DashboardFilters = {};
+
+    const renderer = getFieldRenderer(
+      'transaction',
+      {transaction: 'string'},
+      undefined,
+      widget,
+      dashboardFilters
+    );
+
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByRole('link')).toHaveAttribute(
+      'href',
+      '/organizations/org-slug/dashboard/123/?globalFilter=%7B%22dataset%22%3A%22spans%22%2C%22tag%22%3A%7B%22key%22%3A%22transaction%22%2C%22name%22%3A%22transaction%22%2C%22kind%22%3A%22tag%22%7D%2C%22value%22%3A%22transaction%3A%5Bapi.do_things%5D%22%2C%22isTemporary%22%3Atrue%7D&globalFilter=%7B%22dataset%22%3A%22issue%22%2C%22tag%22%3A%7B%22key%22%3A%22transaction%22%2C%22name%22%3A%22transaction%22%2C%22kind%22%3A%22tag%22%7D%2C%22value%22%3A%22transaction%3A%5Bapi.do_things%5D%22%2C%22isTemporary%22%3Atrue%7D'
+    );
+  });
+  describe('rate', () => {
+    it('can render null rate', () => {
+      const renderer = getFieldRenderer(
+        'per_second(value)',
+        {'per_second(value)': 'rate'},
         false
       );
 
-      render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+      render(
+        renderer(
+          {'per_second(value)': null},
+          {location, navigate: jest.fn(), organization, theme}
+        ) as React.ReactElement<any, any>
+      );
+      expect(screen.getByText('(no value)')).toBeInTheDocument();
+    });
+
+    it('can render low rate', () => {
+      const renderer = getFieldRenderer(
+        'per_second(value)',
+        {'per_second(value)': 'rate'},
+        false
+      );
+
+      render(
+        renderer(
+          {'per_second(value)': 0.0001},
+          {location, navigate: jest.fn(), organization, theme}
+        ) as React.ReactElement<any, any>
+      );
+      expect(screen.getByText('<0.01/s')).toBeInTheDocument();
+    });
+
+    it('can render high rate', () => {
+      const renderer = getFieldRenderer(
+        'per_second(value)',
+        {'per_second(value)': 'rate'},
+        false
+      );
+
+      render(
+        renderer(
+          {'per_second(value)': 10},
+          {location, navigate: jest.fn(), organization, theme}
+        ) as React.ReactElement<any, any>
+      );
+      expect(screen.getByText('10.0/s')).toBeInTheDocument();
+    });
+  });
+
+  describe('percentage', () => {
+    it('can render percentage fields', () => {
+      const renderer = getFieldRenderer(
+        'http_response_rate(3)',
+        {'http_response_rate(3)': 'percentage'},
+        false
+      );
+
+      render(
+        renderer(data, {
+          location,
+          navigate: jest.fn(),
+          organization,
+          theme,
+        }) as React.ReactElement<any, any>
+      );
       expect(screen.getByText('1.2%')).toBeInTheDocument();
     });
 
-    it('can render very small percentages', function () {
+    it('can render very small percentages', () => {
       const renderer = getFieldRenderer(
         'http_response_rate(5)',
-        {
-          'http_response_rate(5)': 'percentage',
-        },
+        {'http_response_rate(5)': 'percentage'},
         false
       );
 
-      render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+      render(
+        renderer(data, {
+          location,
+          navigate: jest.fn(),
+          organization,
+          theme,
+        }) as React.ReactElement<any, any>
+      );
       expect(screen.getByText('<0.01%')).toBeInTheDocument();
     });
   });
 
-  describe('date', function () {
-    beforeEach(function () {
-      ConfigStore.loadInitialData(
-        ConfigFixture({
-          user: UserFixture({
-            options: {
-              ...UserFixture().options,
-              timezone: 'America/Los_Angeles',
-            },
-          }),
-        })
-      );
-    });
-
-    it('can render date fields', async function () {
+  describe('date', () => {
+    it('can render date fields', async () => {
       const renderer = getFieldRenderer('createdAt', {createdAt: 'date'});
-      render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+      render(
+        renderer(data, {
+          location,
+          navigate: jest.fn(),
+          organization,
+          theme,
+        }) as React.ReactElement<any, any>
+      );
 
-      await screen.findByText('Oct 3, 2019 9:13:14 AM PDT');
+      await screen.findByText('Oct 3, 2019 4:13:14 PM UTC');
     });
 
-    it('can render date fields using utc when query string has utc set to true', async function () {
+    it('can render date fields using utc when query string has utc set to true', async () => {
       const renderer = getFieldRenderer('createdAt', {createdAt: 'date'});
       render(
         renderer(data, {
           location: {...location, query: {utc: 'true'}},
+          navigate: jest.fn(),
           organization,
+          theme,
         }) as React.ReactElement<any, any>
       );
 
@@ -166,40 +468,42 @@ describe('getFieldRenderer', function () {
     });
   });
 
-  it('can render null date fields', function () {
+  it('can render null date fields', () => {
     const renderer = getFieldRenderer('nope', {nope: 'date'});
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.getByText('(no value)')).toBeInTheDocument();
   });
 
-  it('can render timestamp.to_day', function () {
-    // Set timezone
-    ConfigStore.loadInitialData(
-      ConfigFixture({
-        user: UserFixture({
-          options: {
-            ...UserFixture().options,
-            timezone: 'America/Los_Angeles',
-          },
-        }),
-      })
-    );
-
+  it('can render timestamp.to_day', () => {
     const renderer = getFieldRenderer('timestamp.to_day', {'timestamp.to_day': 'date'});
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.getByText('Sep 5, 2021')).toBeInTheDocument();
   });
 
-  it('can render error.handled values', function () {
+  it('can render error.handled values', () => {
     const renderer = getFieldRenderer('error.handled', {'error.handled': 'boolean'});
 
     function validate(value: any, expectText: any) {
       const {unmount} = render(
         renderer(
           {'error.handled': value},
-          {location, organization}
+          {location, navigate: jest.fn(), organization, theme}
         ) as React.ReactElement<any, any>
       );
       expect(screen.getByText(expectText)).toBeInTheDocument();
@@ -225,94 +529,140 @@ describe('getFieldRenderer', function () {
     validate(null, '(no value)');
   });
 
-  it('can render user fields with aliased user', function () {
+  it('can render user fields with aliased user', () => {
     const renderer = getFieldRenderer('user', {user: 'string'});
 
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.getByTestId('letter_avatar-avatar')).toBeInTheDocument();
     expect(screen.getByText('text@example.com')).toBeInTheDocument();
   });
 
-  it('can render null user fields', function () {
+  it('can render null user fields', () => {
     const renderer = getFieldRenderer('user', {user: 'string'});
 
     delete data.user;
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.queryByTestId('letter_avatar-avatar')).not.toBeInTheDocument();
     expect(screen.getByText('(no value)')).toBeInTheDocument();
   });
 
-  it('can render null release fields', function () {
+  it('can render null release fields', () => {
     const renderer = getFieldRenderer('release', {release: 'string'});
 
     delete data.release;
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>);
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.getByText('(no value)')).toBeInTheDocument();
   });
 
-  it('renders release version with hyperlink', function () {
+  it('renders release version with hyperlink', () => {
     const renderer = getFieldRenderer('release', {release: 'string'});
 
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>, {
-      router: context.router,
-    });
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.queryByRole('link')).toHaveAttribute(
       'href',
-      `/organizations/org-slug/releases/F2520C43515BD1F0E8A6BD46233324641A370BF6/`
+      '/mock-pathname/?rd=show&rdRelease=F2520C43515BD1F0E8A6BD46233324641A370BF6&rdSource=release-version-link'
     );
     expect(screen.getByText('F2520C43515B')).toBeInTheDocument();
   });
 
-  it('renders issue hyperlink', function () {
+  it('renders issue hyperlink', () => {
     const renderer = getFieldRenderer('issue', {issue: 'string'});
 
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>, {
-      router: context.router,
-    });
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.queryByRole('link')).toHaveAttribute(
       'href',
-      `/organizations/org-slug/issues/123214/`
+      '/organizations/org-slug/issues/123214/'
     );
     expect(screen.getByText('SENTRY-T6P')).toBeInTheDocument();
   });
 
-  it('can render project as an avatar', function () {
+  it('can render project as an avatar', () => {
     const renderer = getFieldRenderer('project', {project: 'string'});
 
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>, {
-      router: context.router,
-    });
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.queryByTestId('letter_avatar-avatar')).not.toBeInTheDocument();
     expect(screen.getByText(project.slug)).toBeInTheDocument();
   });
 
-  it('can render project id as an avatar', function () {
+  it('can render project id as an avatar', () => {
     const renderer = getFieldRenderer('project', {project: 'number'});
 
     data = {...data, project: parseInt(project.id, 10)};
 
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>, {
-      router: context.router,
-    });
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     expect(screen.queryByTestId('letter_avatar-avatar')).not.toBeInTheDocument();
     expect(screen.getByText(project.slug)).toBeInTheDocument();
   });
 
-  it('can render team key transaction as a star with the dropdown', async function () {
+  it('can render team key transaction as a star with the dropdown', async () => {
     const renderer = getFieldRenderer('team_key_transaction', {
       team_key_transaction: 'boolean',
     });
 
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>, {
-      router: context.router,
-    });
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     const star = screen.getByRole('button', {name: 'Toggle star for team'});
 
@@ -321,15 +671,20 @@ describe('getFieldRenderer', function () {
     await waitFor(() => expect(star).toBeEnabled());
   });
 
-  it('can render team key transaction as a star without the dropdown', function () {
+  it('can render team key transaction as a star without the dropdown', () => {
     const renderer = getFieldRenderer('team_key_transaction', {
       team_key_transaction: 'boolean',
     });
     delete data.project;
 
-    render(renderer(data, {location, organization}) as React.ReactElement<any, any>, {
-      router: context.router,
-    });
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
 
     const star = screen.getByRole('button', {name: 'Toggle star for team'});
 
@@ -343,19 +698,7 @@ describe('getFieldRenderer', function () {
         node => (node as HTMLElement).style.width
       );
 
-    it('can render operation breakdowns', function () {
-      const renderer = getFieldRenderer(SPAN_OP_RELATIVE_BREAKDOWN_FIELD, {
-        [SPAN_OP_RELATIVE_BREAKDOWN_FIELD]: 'string',
-      });
-
-      render(renderer(data, {location, organization}) as React.ReactElement<any, any>, {
-        router: context.router,
-      });
-
-      expect(getWidths()).toEqual(['13.333%', '40.000%', '20.000%', '26.667%', '0.000%']);
-    });
-
-    it('renders operation breakdowns in sorted order when a sort field is provided', function () {
+    it('can render operation breakdowns', () => {
       const renderer = getFieldRenderer(SPAN_OP_RELATIVE_BREAKDOWN_FIELD, {
         [SPAN_OP_RELATIVE_BREAKDOWN_FIELD]: 'string',
       });
@@ -363,7 +706,26 @@ describe('getFieldRenderer', function () {
       render(
         renderer(data, {
           location,
+          navigate: jest.fn(),
           organization,
+          theme,
+        }) as React.ReactElement<any, any>
+      );
+
+      expect(getWidths()).toEqual(['13.333%', '40%', '20%', '26.667%', '0%']);
+    });
+
+    it('renders operation breakdowns in sorted order when a sort field is provided', () => {
+      const renderer = getFieldRenderer(SPAN_OP_RELATIVE_BREAKDOWN_FIELD, {
+        [SPAN_OP_RELATIVE_BREAKDOWN_FIELD]: 'string',
+      });
+
+      render(
+        renderer(data, {
+          location,
+          navigate: jest.fn(),
+          organization,
+          theme,
           eventView: new EventView({
             sorts: [{field: 'spans.db', kind: 'desc'}],
             createdBy: UserFixture(),
@@ -380,11 +742,122 @@ describe('getFieldRenderer', function () {
             team: [],
             topEvents: undefined,
           }),
-        }) as React.ReactElement<any, any>,
-        {router: context.router}
+        }) as React.ReactElement<any, any>
       );
 
-      expect(getWidths()).toEqual(['40.000%', '13.333%', '20.000%', '26.667%', '0.000%']);
+      expect(getWidths()).toEqual(['40%', '13.333%', '20%', '26.667%', '0%']);
     });
+  });
+
+  it('renders replay.id as a link when replay exists', async () => {
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/replay-count/`,
+      body: {abc123def456: 1},
+    });
+
+    const renderer = getFieldRenderer('replay.id', {'replay.id': 'string'});
+
+    render(
+      renderer(
+        {...data, 'replay.id': 'abc123def456'},
+        {location, navigate: jest.fn(), organization, theme}
+      ) as React.ReactElement<any, any>
+    );
+
+    const link = await screen.findByRole('link');
+    expect(link).toHaveAttribute(
+      'href',
+      `/organizations/${organization.slug}/explore/replays/abc123def456/`
+    );
+    expect(screen.getByText('abc123de')).toBeInTheDocument();
+  });
+
+  it('renders replay.id as missing when replay does not exist', () => {
+    const renderer = getFieldRenderer('replay.id', {'replay.id': 'string'});
+
+    render(
+      renderer(
+        {...data, 'replay.id': 'abc123def456'},
+        {location, navigate: jest.fn(), organization, theme}
+      ) as React.ReactElement<any, any>
+    );
+
+    // ViewReplayLink renders "(missing)" when replay existence can't be confirmed
+    expect(screen.getByText('(missing)')).toBeInTheDocument();
+  });
+
+  it('renders replay.id as empty when missing', () => {
+    const renderer = getFieldRenderer('replay.id', {'replay.id': 'string'});
+
+    render(
+      renderer(
+        {...data, 'replay.id': ''},
+        {location, navigate: jest.fn(), organization, theme}
+      ) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText('(no value)')).toBeInTheDocument();
+  });
+
+  it('renders profile.id as a link to the profile flamechart', () => {
+    const renderer = getFieldRenderer('profile.id', {'profile.id': 'string'});
+
+    render(
+      renderer(
+        {...data, 'profile.id': 'abc123def456'},
+        {location, navigate: jest.fn(), organization, theme, projects: [project]}
+      ) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByRole('link')).toHaveAttribute(
+      'href',
+      `/organizations/${organization.slug}/explore/profiles/profile/${project.slug}/abc123def456/flamegraph/`
+    );
+    expect(screen.getByText('abc123de')).toBeInTheDocument();
+  });
+
+  it('renders profile.id as plain text when project is not available', () => {
+    const renderer = getFieldRenderer('profile.id', {'profile.id': 'string'});
+
+    render(
+      renderer(
+        {...data, project: 'unknown-project', 'profile.id': 'abc123def456'},
+        {location, navigate: jest.fn(), organization, theme, projects: [project]}
+      ) as React.ReactElement<any, any>
+    );
+
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+    expect(screen.getByText('abc123de')).toBeInTheDocument();
+  });
+
+  it('renders profile.id as empty when missing', () => {
+    const renderer = getFieldRenderer('profile.id', {'profile.id': 'string'});
+
+    render(
+      renderer(
+        {...data, 'profile.id': ''},
+        {location, navigate: jest.fn(), organization, theme, projects: [project]}
+      ) as React.ReactElement<any, any>
+    );
+
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+    expect(screen.getByText('(no value)')).toBeInTheDocument();
+  });
+
+  it('renders opportunity score', () => {
+    const renderer = getFieldRenderer('opportunity_score(measurements.score.total)', {
+      'opportunity_score(measurements.score.total)': 'score',
+    });
+
+    render(
+      renderer(data, {
+        location,
+        navigate: jest.fn(),
+        organization,
+        theme,
+      }) as React.ReactElement<any, any>
+    );
+
+    expect(screen.getByText('3.45')).toBeInTheDocument();
   });
 });

@@ -3,9 +3,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, overload
+from typing import Any, TypedDict, cast, overload
 
 import sentry_sdk
+from django.utils.datastructures import MultiValueDict
 from snuba_sdk import (
     AliasedExpression,
     Column,
@@ -32,16 +33,18 @@ from sentry.search.events.types import QueryBuilderConfig, WhereType
 from sentry.sentry_metrics.use_case_id_registry import UseCaseID
 from sentry.sentry_metrics.utils import (
     STRING_NOT_FOUND,
+    MetricIndexNotFound,
+    bulk_reverse_resolve_tag_value,
     resolve_tag_key,
     resolve_tag_value,
     resolve_weak,
-    reverse_resolve_tag_value,
 )
 from sentry.snuba.dataset import Dataset
 from sentry.snuba.metrics.fields import metric_object_factory
 from sentry.snuba.metrics.fields.base import (
     COMPOSITE_ENTITY_CONSTITUENT_ALIAS,
     MetricExpressionBase,
+    MetricOperationParams,
     generate_bottom_up_dependency_tree_for_metrics,
     org_id_from_projects,
 )
@@ -58,8 +61,8 @@ from sentry.snuba.metrics.query import (
     MetricConditionField,
     MetricField,
     MetricGroupByField,
+    MetricOrderByField,
 )
-from sentry.snuba.metrics.query import MetricOrderByField
 from sentry.snuba.metrics.query import MetricOrderByField as MetricsOrderBy
 from sentry.snuba.metrics.utils import (
     DATASET_COLUMNS,
@@ -70,6 +73,7 @@ from sentry.snuba.metrics.utils import (
     DerivedMetricParseException,
     MetricDoesNotExistException,
     MetricEntity,
+    MetricOperationType,
     get_num_intervals,
     get_timestamp_column_name,
     require_rhs_condition_resolution,
@@ -123,12 +127,11 @@ def parse_field(field: str, allow_mri: bool = False) -> MetricField:
     return parse_public_field(field)
 
 
-# TODO(ddm): implement this similar to parse_mri_field
 def parse_public_field(field: str) -> MetricField:
     matches = PUBLIC_EXPRESSION_REGEX.match(field)
 
     if matches is not None:
-        operation = matches[1]
+        operation = cast(MetricOperationType, matches[1])
         metric_name = matches[2]
     else:
         operation = None
@@ -137,7 +140,9 @@ def parse_public_field(field: str) -> MetricField:
     return MetricField(operation, get_mri(metric_name))
 
 
-def transform_null_transaction_to_unparameterized(use_case_id, org_id, alias=None):
+def transform_null_transaction_to_unparameterized(
+    use_case_id: UseCaseID, org_id: int, alias: str | None = None
+) -> Function:
     """
     This function transforms any null tag.transaction to '<< unparameterized >>' so that it can be handled
     as such in any query using that tag value.
@@ -508,11 +513,11 @@ class QueryDefinition:
 
     def __init__(
         self,
-        projects,
-        query_params,
+        projects: Sequence[Project],
+        query_params: MultiValueDict[str, str],
         allow_mri: bool = False,
-        paginator_kwargs: dict | None = None,
-    ):
+        paginator_kwargs: Mapping[str, int] | None = None,
+    ) -> None:
         self._projects = projects
         paginator_kwargs = paginator_kwargs or {}
 
@@ -561,7 +566,9 @@ class QueryDefinition:
         )
 
     @staticmethod
-    def _parse_orderby(query_params, allow_mri: bool = False):
+    def _parse_orderby(
+        query_params: MultiValueDict[str, str], allow_mri: bool = False
+    ) -> list[MetricsOrderBy] | None:
         orderbys = query_params.getlist("orderBy", [])
         if not orderbys:
             return None
@@ -579,19 +586,19 @@ class QueryDefinition:
         return orderby_list
 
     @staticmethod
-    def _parse_limit(paginator_kwargs) -> Limit | None:
+    def _parse_limit(paginator_kwargs: Mapping[str, int]) -> Limit | None:
         if "limit" not in paginator_kwargs:
             return None
         return Limit(paginator_kwargs["limit"])
 
     @staticmethod
-    def _parse_offset(paginator_kwargs) -> Offset | None:
+    def _parse_offset(paginator_kwargs: Mapping[str, int]) -> Offset | None:
         if "offset" not in paginator_kwargs:
             return None
         return Offset(paginator_kwargs["offset"])
 
 
-def get_date_range(params: Mapping) -> tuple[datetime, datetime, int]:
+def get_date_range(params: Mapping[str, str | None]) -> tuple[datetime, datetime, int]:
     """Get start, end, rollup for the given parameters.
 
     Apply a similar logic as `sessions_v2.get_constrained_date_range`,
@@ -601,7 +608,7 @@ def get_date_range(params: Mapping) -> tuple[datetime, datetime, int]:
     contrary to the one used in sessions_v2.
 
     """
-    interval_td = parse_stats_period(params.get("interval", "1h"))
+    interval_td = parse_stats_period(cast(str, params.get("interval", "1h")))
     interval = int(3600 if interval_td is None else interval_td.total_seconds())
 
     start, end = get_date_range_from_params(params, default_stats_period=timedelta(days=1))
@@ -748,10 +755,10 @@ def translate_meta_results(
         elif alias_type == AliasMetaType.GROUP_BY_METRIC_FIELD:
             metric_groupby_field = alias_to_metric_group_by_field[record["name"]]
             defined_parent_meta_type = get_metric_object_from_metric_field(
-                metric_groupby_field.field
+                cast(MetricField, metric_groupby_field.field)
             ).get_meta_type()
 
-            record["type"] = defined_parent_meta_type
+            record["type"] = cast(str, defined_parent_meta_type)
         elif alias_type == AliasMetaType.TAG:
             record["type"] = "string"
         elif alias_type == AliasMetaType.DATASET_COLUMN or alias_type == AliasMetaType.TIME_COLUMN:
@@ -770,9 +777,6 @@ class SnubaQueryBuilder:
         "metrics_distributions",
         "metrics_sets",
         "generic_metrics_counters",
-        "generic_metrics_distributions",
-        "generic_metrics_sets",
-        "generic_metrics_gauges",
     }
 
     def __init__(
@@ -831,7 +835,10 @@ class SnubaQueryBuilder:
 
         if isinstance(metric_action_by_field.field, str):
             # This transformation is currently supported only for group by because OrderBy doesn't support the Function type.
-            if is_group_by and metric_action_by_field.field == "transaction":
+            if (
+                isinstance(metric_action_by_field, MetricGroupByField)
+                and metric_action_by_field.field == "transaction"
+            ):
                 return transform_null_transaction_to_unparameterized(
                     use_case_id, org_id, metric_action_by_field.alias
                 )
@@ -858,11 +865,11 @@ class SnubaQueryBuilder:
                     exp=Column(name=column_name),
                     alias=metric_action_by_field.alias,
                 )
-                if is_group_by and not is_column
+                if isinstance(metric_action_by_field, MetricGroupByField) and not is_column
                 else Column(name=column_name)
             )
 
-            if is_order_by:
+            if isinstance(metric_action_by_field, MetricOrderByField):
                 # We return a list in order to use the "extend" method and reduce the number of changes across
                 # the codebase.
                 exp = [OrderBy(exp=exp, direction=metric_action_by_field.direction)]
@@ -874,18 +881,18 @@ class SnubaQueryBuilder:
                     metric_action_by_field.field.op, metric_action_by_field.field.metric_mri
                 )
 
-                if is_group_by:
+                if isinstance(metric_action_by_field, MetricGroupByField):
                     return metric_expression.generate_groupby_statements(
                         use_case_id=use_case_id,
                         alias=metric_action_by_field.field.alias,
-                        params=metric_action_by_field.field.params,
+                        params=cast(MetricOperationParams, metric_action_by_field.field.params),
                         projects=projects,
                     )[0]
-                elif is_order_by:
+                elif isinstance(metric_action_by_field, MetricOrderByField):
                     return metric_expression.generate_orderby_clause(
                         use_case_id=use_case_id,
                         alias=metric_action_by_field.field.alias,
-                        params=metric_action_by_field.field.params,
+                        params=cast(MetricOperationParams, metric_action_by_field.field.params),
                         projects=projects,
                         direction=metric_action_by_field.direction,
                     )
@@ -897,14 +904,8 @@ class SnubaQueryBuilder:
             except IndexError:
                 raise InvalidParams(f"Cannot resolve {metric_action_by_field.field} into SnQL")
         else:
-            action_by_name = None
-            if is_group_by:
-                action_by_name = "group by"
-            elif is_order_by:
-                action_by_name = "order by"
-
             raise NotImplementedError(
-                f"Unsupported {action_by_name} field: {metric_action_by_field.field} needs to be either a MetricField or a string"
+                f"Unsupported {'group by' if is_group_by else 'order by' if is_order_by else 'None'} field: {metric_action_by_field.field} needs to be either a MetricField or a string"
             )
 
     def _build_where(self) -> list[BooleanCondition | Condition]:
@@ -931,14 +932,18 @@ class SnubaQueryBuilder:
                         Condition(
                             lhs=metric_expression.generate_where_statements(
                                 use_case_id=self._use_case_id,
-                                params=condition.lhs.params,
+                                params=cast(MetricOperationParams, condition.lhs.params),
                                 projects=self._projects,
                                 alias=condition.lhs.alias,
                             )[0],
                             op=condition.op,
                             rhs=(
-                                resolve_tag_value(self._use_case_id, self._org_id, condition.rhs)
-                                if require_rhs_condition_resolution(condition.lhs.op)
+                                resolve_tag_value(
+                                    self._use_case_id, self._org_id, cast(str, condition.rhs)
+                                )
+                                if require_rhs_condition_resolution(
+                                    cast(MetricOperationType, condition.lhs.op)
+                                )
                                 else condition.rhs
                             ),
                         )
@@ -1042,18 +1047,18 @@ class SnubaQueryBuilder:
 
     def __build_totals_and_series_queries(
         self,
-        entity,
-        select,
-        where,
-        having,
-        groupby,
-        orderby,
-        limit,
-        offset,
-        rollup,
-        intervals_len,
-    ):
-        rv = {}
+        entity: MetricEntity,
+        select: list[Function],
+        where: list[BooleanCondition | Condition],
+        having: list[BooleanCondition | Condition],
+        groupby: list[Column] | None,
+        orderby: list[OrderBy] | None,
+        limit: Limit,
+        offset: Offset | None,
+        rollup: int,
+        intervals_len: int,
+    ) -> dict[str, Query]:
+        rv: dict[str, Query] = {}
         totals_query = Query(
             match=Entity(entity),
             groupby=groupby,
@@ -1074,9 +1079,9 @@ class SnubaQueryBuilder:
             if self._metrics_query.max_limit:
                 series_limit = self._metrics_query.max_limit
 
-            if self._use_case_id in [UseCaseID.TRANSACTIONS, UseCaseID.SPANS, UseCaseID.CUSTOM]:
+            if self._use_case_id in [UseCaseID.TRANSACTIONS, UseCaseID.SPANS]:
                 time_groupby_column = self.__generate_time_groupby_column_for_discover_queries(
-                    self._metrics_query.interval
+                    cast(int, self._metrics_query.interval)
                 )
             else:
                 time_groupby_column = Column(TS_COL_GROUP)
@@ -1106,10 +1111,12 @@ class SnubaQueryBuilder:
     def __update_query_dicts_with_component_entities(
         self,
         component_entities: dict[MetricEntity, Sequence[str]],
-        metric_mri_to_obj_dict: dict[tuple[None, str, str], MetricExpressionBase],
-        fields_in_entities,
-        parent_alias,
-    ) -> dict[tuple[None, str, str], MetricExpressionBase]:
+        metric_mri_to_obj_dict: dict[
+            tuple[MetricOperationType | None, str, str], MetricExpressionBase
+        ],
+        fields_in_entities: dict[MetricEntity, list[tuple[MetricOperationType | None, str, str]]],
+        parent_alias: str,
+    ) -> dict[tuple[MetricOperationType | None, str, str], MetricExpressionBase]:
         # At this point in time, we are only supporting raw metrics in the metrics attribute of
         # any instance of DerivedMetric, and so in this case the op will always be None
         # ToDo(ahmed): In future PR, we might want to allow for dependency metrics to also have an
@@ -1133,12 +1140,21 @@ class SnubaQueryBuilder:
                     fields_in_entities.setdefault(entity, []).append(metric_key)
         return metric_mri_to_obj_dict
 
-    def get_snuba_queries(self):
-        metric_mri_to_obj_dict = {}
-        fields_in_entities = {}
+    def get_snuba_queries(
+        self,
+    ) -> tuple[
+        dict[MetricEntity, Query],
+        dict[MetricEntity, list[tuple[MetricOperationType | None, str, str]]],
+    ]:
+        metric_mri_to_obj_dict: dict[
+            tuple[MetricOperationType | None, str, str], MetricExpressionBase
+        ] = {}
+        fields_in_entities: dict[
+            MetricEntity, list[tuple[MetricOperationType | None, str, str]]
+        ] = {}
 
-        for field in self._metrics_query.select:
-            metric_field_obj = metric_object_factory(field.op, field.metric_mri)
+        for select_field in self._metrics_query.select:
+            metric_field_obj = metric_object_factory(select_field.op, select_field.metric_mri)
             # `get_entity` is called the first, to fetch the entities of constituent metrics,
             # and validate especially in the case of SingularEntityDerivedMetric that it is
             # actually composed of metrics that belong to the same entity
@@ -1159,10 +1175,12 @@ class SnubaQueryBuilder:
                     # metric_mris combination that this metric_object is composed of, or rather
                     # the instances of SingleEntityDerivedMetric that it is composed of
                     metric_mri_to_obj_dict = self.__update_query_dicts_with_component_entities(
-                        component_entities=component_entities,
+                        component_entities=cast(
+                            dict[MetricEntity, Sequence[str]], component_entities
+                        ),
                         metric_mri_to_obj_dict=metric_mri_to_obj_dict,
                         fields_in_entities=fields_in_entities,
-                        parent_alias=field.alias,
+                        parent_alias=select_field.alias,
                     )
                     continue
                 elif isinstance(component_entities, str):
@@ -1179,9 +1197,11 @@ class SnubaQueryBuilder:
             if entity not in self._implemented_datasets:
                 raise NotImplementedError(f"Dataset not yet implemented: {entity}")
 
-            metric_mri_to_obj_dict[(field.op, field.metric_mri, field.alias)] = metric_field_obj
+            metric_mri_to_obj_dict[
+                (select_field.op, select_field.metric_mri, select_field.alias)
+            ] = metric_field_obj
             fields_in_entities.setdefault(entity, []).append(
-                (field.op, field.metric_mri, field.alias)
+                (select_field.op, select_field.metric_mri, select_field.alias)
             )
 
         where = self._build_where()
@@ -1205,7 +1225,7 @@ class SnubaQueryBuilder:
                     projects=self._projects,
                     use_case_id=self._use_case_id,
                     alias=field[2],
-                    params=params,
+                    params=cast(MetricOperationParams, params),
                 )
                 metric_ids_set |= metric_field_obj.generate_metric_ids(
                     self._projects, self._use_case_id
@@ -1243,6 +1263,15 @@ class SnubaQueryBuilder:
         return queries_dict, fields_in_entities
 
 
+class _SeriesTotals(TypedDict, total=False):
+    series: dict[str, list[Any]]
+    totals: dict[str, Any]
+
+
+class _BySeriesTotals(_SeriesTotals):
+    by: dict[str, Any]
+
+
 class SnubaResultConverter:
     """Interpret a Snuba result and convert it to API format"""
 
@@ -1250,9 +1279,9 @@ class SnubaResultConverter:
         self,
         organization_id: int,
         metrics_query: DeprecatingMetricsQuery,
-        fields_in_entities: dict,
+        fields_in_entities: dict[MetricEntity, list[tuple[MetricOperationType | None, str, str]]],
         intervals: list[datetime],
-        results,
+        results: Mapping[str, Mapping[str, Mapping[str, list[dict[str, Any]]]]],
         use_case_id: UseCaseID,
     ):
         self._organization_id = organization_id
@@ -1292,7 +1321,11 @@ class SnubaResultConverter:
 
         self._timestamp_index = {timestamp: index for index, timestamp in enumerate(intervals)}
 
-    def _extract_data(self, data, groups):
+    def _extract_data(
+        self,
+        data: dict[str, Any],
+        groups: dict[tuple[tuple[str, str], ...], _SeriesTotals],
+    ) -> None:
         group_key_aliases = (
             {metric_groupby_obj.alias for metric_groupby_obj in self._metrics_query.groupby}
             if self._metrics_query.groupby
@@ -1314,6 +1347,7 @@ class SnubaResultConverter:
         # QueryBuilder necessary as it contains the constituent instances of
         # SingularEntityDerivedMetric for instances of CompositeEntityDerivedMetric
         for op, metric_mri, alias in self._set_of_constituent_queries:
+            cleaned_value: int | float | list[tuple[float]] | None
             default_null_value = metric_object_factory(
                 op, metric_mri
             ).generate_default_null_values()
@@ -1352,13 +1386,13 @@ class SnubaResultConverter:
                         if series[series_index] == default_null_value:
                             series[series_index] = cleaned_value
 
-    def translate_result_groups(self):
-        groups = {}
+    def translate_result_groups(self) -> list[_BySeriesTotals]:
+        groups_d: dict[tuple[tuple[str, str], ...], _SeriesTotals] = {}
         for _, subresults in self._results.items():
             for k in "totals", "series":
                 if k in subresults:
                     for data in subresults[k]["data"]:
-                        self._extract_data(data, groups)
+                        self._extract_data(data, groups_d)
 
         # Creating this dictionary serves the purpose of having a mapping from the alias of a groupBy column to the
         # original groupBy column, and we need this to determine for which tag values we don't need to reverse resolve
@@ -1379,24 +1413,43 @@ class SnubaResultConverter:
             else {}
         )
 
-        groups = [
-            dict(
-                by=dict(
-                    (
-                        (
-                            key,
-                            reverse_resolve_tag_value(
-                                self._use_case_id, self._organization_id, value, weak=True
-                            ),
-                        )
+        # Collect all values that need resolving to avoid N+1 cache lookups
+        values_to_resolve: set[int | str | None] = set()
+        for tags, _ in groups_d.items():
+            for key, value in tags:
+                if groupby_alias_to_groupby_column.get(key) not in NON_RESOLVABLE_TAG_VALUES:
+                    values_to_resolve.add(value)
+
+        # Bulk resolve all values at once
+        resolved_values = bulk_reverse_resolve_tag_value(
+            self._use_case_id, self._organization_id, values_to_resolve
+        )
+
+        def resolve_tag_value(value: int | str | None) -> str | None:
+            # Handle TAG_NOT_SET (0) the same way as reverse_resolve_weak
+            if value == 0:
+                return None
+            if isinstance(value, str) or value is None:
+                return value
+            # For positive integers, we must find a resolved value
+            resolved = resolved_values.get(value)
+            if resolved is None:
+                raise MetricIndexNotFound(f"Unknown string index: {value}")
+            return resolved
+
+        groups: list[_BySeriesTotals] = [
+            {
+                "by": {
+                    key: (
+                        resolve_tag_value(value)
                         if groupby_alias_to_groupby_column.get(key) not in NON_RESOLVABLE_TAG_VALUES
-                        else (key, value)
+                        else value
                     )
                     for key, value in tags
-                ),
+                },
                 **data,
-            )
-            for tags, data in groups.items()
+            }
+            for tags, data in groups_d.items()
         ]
 
         # Applying post query operations for totals and series
@@ -1412,7 +1465,7 @@ class SnubaResultConverter:
                     except KeyError:
                         params = None
                     totals[alias] = metric_obj.run_post_query_function(
-                        totals, params=params, alias=alias
+                        totals, params=cast(MetricOperationParams, params), alias=alias
                     )
 
                 if series is not None:
@@ -1427,7 +1480,7 @@ class SnubaResultConverter:
                         except KeyError:
                             params = None
                         series[alias][idx] = metric_obj.run_post_query_function(
-                            series, params=params, idx=idx, alias=alias
+                            series, params=cast(MetricOperationParams, params), idx=idx, alias=alias
                         )
 
         # Remove the extra fields added due to the constituent metrics that were added

@@ -1,39 +1,57 @@
-import abc
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from typing import Any, Protocol
+
+from django.http.request import HttpRequest
 from django.http.response import HttpResponseBase
-from rest_framework.request import Request
 
-from sentry.utils import json
-from sentry.web.frontend.base import BaseView
-from sentry.web.helpers import render_to_response
-
-if TYPE_CHECKING:
-    from sentry.pipeline.base import Pipeline
+from sentry.pipeline.types import PipelineStepResult
 
 
-class PipelineView(BaseView, abc.ABC):
-    """
-    A class implementing the PipelineView may be used in a PipelineProviders
-    get_pipeline_views list.
+class PipelineView[P](Protocol):
+    """Legacy protocol for template/redirect-based pipeline steps.
+
+    Deprecated: new pipeline steps should implement ApiPipelineEndpoint instead.
+    Existing PipelineView implementations will be migrated incrementally as each
+    integration adopts API mode. Once all providers have been converted, this
+    protocol and the dispatch-based flow in Pipeline.current_step will be removed.
     """
 
-    @abc.abstractmethod
-    def dispatch(self, request: Request, pipeline: "Pipeline") -> HttpResponseBase:
-        """
-        Called on request, the active pipeline is passed in which can and
-        should be used to bind data and traverse the pipeline.
-        """
+    def dispatch(self, request: HttpRequest, pipeline: P) -> HttpResponseBase: ...
 
-    @staticmethod
-    def render_react_view(
-        request: Request,
-        pipeline_name: str,
-        props: Mapping[str, Any],
-    ) -> HttpResponseBase:
-        return render_to_response(
-            template="sentry/bases/react_pipeline.html",
-            request=request,
-            context={"pipelineName": pipeline_name, "props": json.dumps(props)},
-        )
+
+class ApiPipelineEndpoint[P, D = Any, V = Any](Protocol):
+    """Protocol for a pipeline step that supports API mode.
+
+    This replaces the legacy PipelineView dispatch() approach. Instead of
+    rendering templates and handling redirects server-side, each step exposes
+    structured data via get_step_data() and accepts validated input via
+    handle_post(), allowing a React frontend to drive the flow through JSON
+    API calls.
+
+    Each provider returns a list of these via get_pipeline_api_steps(), one
+    per pipeline view. The pipeline is considered API-ready when
+    get_pipeline_api_steps() returns any steps (see Pipeline.is_api_ready).
+
+    P: the pipeline type (e.g. IntegrationPipeline)
+    D: the TypedDict returned by get_step_data — typed step data for the frontend
+    V: the type of validated_data passed to handle_post (defaults to Any)
+    """
+
+    step_name: str
+
+    def get_step_data(self, pipeline: P, request: HttpRequest) -> D: ...
+
+    def get_serializer_cls(self) -> type | None: ...
+
+    def handle_post(
+        self,
+        validated_data: V,
+        pipeline: P,
+        request: HttpRequest,
+    ) -> PipelineStepResult: ...
+
+
+type ApiPipelineStep[P] = ApiPipelineEndpoint[P] | Callable[[], ApiPipelineEndpoint[P]]
+type ApiPipelineSteps[P] = Sequence[ApiPipelineStep[P]]

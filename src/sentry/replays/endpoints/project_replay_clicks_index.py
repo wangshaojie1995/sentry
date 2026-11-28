@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import datetime
 import uuid
-from typing import TypedDict
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Any, TypedDict
 
 from drf_spectacular.utils import extend_schema
 from rest_framework.exceptions import ParseError
@@ -23,49 +24,50 @@ from snuba_sdk import (
 )
 from snuba_sdk.orderby import Direction
 
-from sentry import features
-from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
-from sentry.api.bases.project import ProjectEndpoint
-from sentry.api.event_search import ParenExpression, SearchFilter, parse_search_query
+from sentry.api.base import cell_silo_endpoint
+from sentry.api.event_search import ParenExpression, QueryToken, SearchFilter, parse_search_query
 from sentry.api.paginator import GenericOffsetPaginator
+from sentry.api.utils import handle_query_errors
 from sentry.apidocs.constants import RESPONSE_BAD_REQUEST, RESPONSE_FORBIDDEN, RESPONSE_NOT_FOUND
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.apidocs.examples.replay_examples import ReplayExamples
 from sentry.apidocs.parameters import CursorQueryParam, GlobalParams, ReplayParams, VisibilityParams
 from sentry.apidocs.utils import inline_sentry_response_serializer
 from sentry.exceptions import InvalidSearchQuery
 from sentry.models.project import Project
+from sentry.replays.endpoints.project_replay_endpoint import ProjectReplayEndpoint
 from sentry.replays.lib.new_query.errors import CouldNotParseValue, OperatorNotSupported
-from sentry.replays.lib.new_query.fields import ColumnField
+from sentry.replays.lib.new_query.fields import FieldProtocol
 from sentry.replays.lib.query import attempt_compressed_condition
-from sentry.replays.usecases.query import search_filter_to_condition
+from sentry.replays.usecases.query import search_filter_to_condition, validate_boolean_operators
 from sentry.replays.usecases.query.configs.scalar import click_search_config
-from sentry.replays.usecases.query.fields import ComputedField, TagField
 from sentry.utils.snuba import raw_snql_query
 
 REFERRER = "replays.query.query_replay_clicks_dataset"
 
 
 class ReplayClickResponseData(TypedDict):
-    node_id: int
-    timestamp: datetime.datetime
+    node_id: Annotated[int, ApiDescription("RRWeb DOM node ID of the clicked element")]
+    timestamp: Annotated[datetime.datetime, ApiDescription("When the element was clicked")]
 
 
 class ReplayClickResponse(TypedDict):
-    data: list[ReplayClickResponseData]
+    data: Annotated[
+        list[ReplayClickResponseData], ApiDescription("Clicks that match the query, in time order")
+    ]
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Replays"])
-class ProjectReplayClicksIndexEndpoint(ProjectEndpoint):
-    owner = ApiOwner.REPLAY
+class ProjectReplayClicksIndexEndpoint(ProjectReplayEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.PUBLIC,
     }
 
     @extend_schema(
-        operation_id="List Clicked Nodes",
+        operation_id="listProjectReplayClicks",
+        summary="List Clicked Nodes",
         parameters=[
             CursorQueryParam,
             GlobalParams.ORG_ID_OR_SLUG,
@@ -83,21 +85,17 @@ class ProjectReplayClicksIndexEndpoint(ProjectEndpoint):
         },
         examples=ReplayExamples.GET_REPLAY_CLICKS,
     )
-    def get(self, request: Request, project: Project, replay_id: str) -> Response:
+    def get(
+        self, request: Request, project: Project, replay_id: str
+    ) -> Response[ReplayClickResponse]:
         """Retrieve a collection of RRWeb DOM node-ids and the timestamp they were clicked."""
-        if not features.has(
-            "organizations:session-replay", project.organization, actor=request.user
-        ):
-            return Response(status=404)
+        self.check_replay_access(request, project)
 
         filter_params = self.get_filter_params(request, project)
 
-        try:
-            replay_id = str(uuid.UUID(replay_id))
-        except ValueError:
-            return Response(status=404)
+        replay_id = str(uuid.UUID(replay_id))
 
-        def data_fn(offset, limit):
+        def data_fn(offset: int, limit: int) -> Mapping[str, Any]:
             try:
                 search_filters = parse_search_query(request.query_params.get("query", ""))
             except InvalidSearchQuery as e:
@@ -114,11 +112,12 @@ class ProjectReplayClicksIndexEndpoint(ProjectEndpoint):
                 organization_id=project.organization.id,
             )
 
-        return self.paginate(
-            request=request,
-            paginator=GenericOffsetPaginator(data_fn=data_fn),
-            on_results=lambda results: {"data": results["data"]},
-        )
+        with handle_query_errors():
+            return self.paginate(
+                request=request,
+                paginator=GenericOffsetPaginator(data_fn=data_fn),
+                on_results=lambda results: {"data": results["data"]},
+            )
 
 
 def query_replay_clicks(
@@ -128,9 +127,9 @@ def query_replay_clicks(
     end: datetime.datetime,
     limit: int,
     offset: int,
-    search_filters: SearchFilter,
+    search_filters: Sequence[QueryToken],
     organization_id: int,
-):
+) -> Mapping[str, Any]:
     """Query replay clicks.
 
     This query is atypical in that it does not aggregate by replay_id and it is not exposed as a
@@ -195,10 +194,12 @@ def query_replay_clicks(
 # Identitical to the original handle_search_filters function except `And` operations are
 # transformed into `Or` operations.
 def handle_search_filters(
-    search_config: dict[str, ColumnField | ComputedField | TagField],
-    search_filters: list[SearchFilter | str | ParenExpression],
+    search_config: dict[str, FieldProtocol],
+    search_filters: Sequence[QueryToken],
 ) -> list[Condition]:
     """Convert search filters to snuba conditions."""
+    validate_boolean_operators(search_filters)
+
     result: list[Condition] = []
     look_back = None
     for search_filter in search_filters:

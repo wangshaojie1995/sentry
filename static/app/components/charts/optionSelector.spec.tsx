@@ -1,13 +1,10 @@
 import {useState} from 'react';
-import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import OptionSelector from 'sentry/components/charts/optionSelector';
+import {OptionSelector} from './optionSelector';
 
-describe('Charts > OptionSelector (Multiple)', function () {
-  const features = ['discover-basic'];
+describe('Charts > OptionSelector (Multiple)', () => {
   const yAxisValue = ['count()', 'failure_count()'];
   const yAxisOptions = [
     {label: 'count()', value: 'count()'},
@@ -16,9 +13,6 @@ describe('Charts > OptionSelector (Multiple)', function () {
     {label: 'avg(transaction.duration)', value: 'avg(transaction.duration)'},
   ];
   const onChangeStub = jest.fn();
-  const organization = OrganizationFixture({
-    features: [...features],
-  });
 
   afterEach(() => {
     jest.resetAllMocks();
@@ -31,7 +25,7 @@ describe('Charts > OptionSelector (Multiple)', function () {
       <OptionSelector
         multiple
         isOpen
-        title={'Y-Axis'}
+        title="Y-Axis"
         selected={currentSelected}
         options={yAxisOptions}
         onChange={newSelected => {
@@ -42,21 +36,8 @@ describe('Charts > OptionSelector (Multiple)', function () {
     );
   }
 
-  const renderComponent = () => {
-    // Start off with an invalid view (empty is invalid)
-    const initialData = initializeOrg({
-      organization,
-      router: {
-        location: {query: {query: 'tag:value'}},
-      },
-      projects: [],
-    });
-
-    return render(<TestComponent />, {router: initialData.router});
-  };
-
-  it('renders yAxisOptions with yAxisValue selected', async function () {
-    renderComponent();
+  it('renders yAxisOptions with yAxisValue selected', async () => {
+    render(<TestComponent />);
     expect(await screen.findByRole('option', {name: 'count()'})).toHaveAttribute(
       'aria-selected',
       'true'
@@ -71,8 +52,8 @@ describe('Charts > OptionSelector (Multiple)', function () {
     );
   });
 
-  it('calls onChange prop with new checkbox option state', async function () {
-    renderComponent();
+  it('calls onChange prop with new checkbox option state', async () => {
+    render(<TestComponent />);
     await userEvent.click(screen.getByRole('option', {name: 'count()'}));
     expect(onChangeStub).toHaveBeenCalledWith(['failure_count()']);
     onChangeStub.mockClear();
@@ -93,16 +74,16 @@ describe('Charts > OptionSelector (Multiple)', function () {
     ]);
   });
 
-  it('does not uncheck options when clicked if only one option is currently selected', async function () {
-    renderComponent();
+  it('does not uncheck options when clicked if only one option is currently selected', async () => {
+    render(<TestComponent />);
     await userEvent.click(screen.getByRole('option', {name: 'count()'}));
     expect(onChangeStub).toHaveBeenCalledWith(['failure_count()']);
     await userEvent.click(screen.getByRole('option', {name: 'failure_count()'}));
     expect(onChangeStub).toHaveBeenCalledWith(['failure_count()']);
   });
 
-  it('only allows up to 3 options to be checked at one time', async function () {
-    renderComponent();
+  it('only allows up to 3 options to be checked at one time', async () => {
+    render(<TestComponent />);
     await userEvent.click(screen.getByRole('option', {name: 'count_unique(user)'}));
     expect(onChangeStub).toHaveBeenCalledWith([
       'count()',

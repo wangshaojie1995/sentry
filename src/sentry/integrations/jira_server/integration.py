@@ -2,54 +2,73 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Mapping, MutableMapping, Sequence
+from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urlparse
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from django import forms
-from django.core.validators import URLValidator
-from django.http import HttpResponse
+from django.http.request import HttpRequest
 from django.urls import reverse
-from django.utils.decorators import method_decorator
 from django.utils.translation import gettext as _
-from django.views.decorators.csrf import csrf_exempt
-from rest_framework.request import Request
+from rest_framework import serializers
+from rest_framework.fields import BooleanField, CharField, URLField
 
 from sentry import features
+from sentry.api.serializers.rest_framework.base import CamelSnakeSerializer
+from sentry.auth.principal import RequestPrincipal
 from sentry.integrations.base import (
     FeatureDescription,
+    IntegrationData,
+    IntegrationDomain,
     IntegrationFeatures,
     IntegrationMetadata,
     IntegrationProvider,
 )
-from sentry.integrations.jira.tasks import migrate_issues
 from sentry.integrations.jira_server.utils.choice import build_user_choice
 from sentry.integrations.mixins import ResolveSyncAction
-from sentry.integrations.mixins.issues import IssueSyncIntegration
+from sentry.integrations.mixins.issues import (
+    IntegrationSyncTargetNotFound,
+    IssuePayload,
+    IssueSyncIntegration,
+)
+from sentry.integrations.models.external_actor import ExternalActor
 from sentry.integrations.models.external_issue import ExternalIssue
 from sentry.integrations.models.integration_external_project import IntegrationExternalProject
+from sentry.integrations.pipeline import IntegrationPipeline
 from sentry.integrations.services.integration import integration_service
+from sentry.integrations.types import (
+    ExternalProviders,
+    IntegrationIssueConfigField,
+    IntegrationProviderSlug,
+)
+from sentry.integrations.utils.external_issue_key import PROVIDER_ISSUE_ID_KEY
+from sentry.integrations.utils.issue_url import parse_issue_url
+from sentry.integrations.utils.jira import parse_jira_issue_key
+from sentry.integrations.utils.metrics import (
+    IntegrationPipelineViewEvent,
+    IntegrationPipelineViewType,
+)
+from sentry.models.activity import Activity
 from sentry.models.group import Group
 from sentry.organizations.services.organization.service import organization_service
-from sentry.pipeline import PipelineView
+from sentry.pipeline.types import PipelineStepResult
+from sentry.pipeline.views.base import ApiPipelineSteps
+from sentry.services.eventstore.models import GroupEvent
 from sentry.shared_integrations.exceptions import (
     ApiError,
     ApiHostError,
     ApiUnauthorized,
+    IntegrationConfigurationError,
     IntegrationError,
     IntegrationFormError,
-    IntegrationInstallationConfigurationError,
 )
 from sentry.silo.base import all_silo_function
 from sentry.users.models.identity import Identity
-from sentry.users.models.user import User
 from sentry.users.services.user import RpcUser
 from sentry.users.services.user.service import user_service
 from sentry.utils.hashlib import sha1_text
 from sentry.utils.http import absolute_uri
-from sentry.web.helpers import render_to_response
 
 from .client import JiraServerClient, JiraServerSetupClient
 
@@ -66,7 +85,7 @@ FEATURE_DESCRIPTIONS = [
     FeatureDescription(
         """
         Create and link Sentry issue groups directly to a Jira ticket in any of your
-        projects, providing a quick way to jump from Sentry bug to tracked ticket!
+        projects, providing a quick way to jump from Sentry bug to tracked ticket.
         """,
         IntegrationFeatures.ISSUE_BASIC,
     ),
@@ -113,146 +132,192 @@ metadata = IntegrationMetadata(
 )
 
 
-class InstallationForm(forms.Form):
-    url = forms.CharField(
-        label=_("Jira URL"),
-        help_text=_("The base URL for your Jira Server instance, including the host and protocol."),
-        widget=forms.TextInput(attrs={"placeholder": "https://jira.example.com"}),
-        validators=[URLValidator()],
-    )
-    verify_ssl = forms.BooleanField(
-        label=_("Verify SSL"),
-        help_text=_(
-            "By default, we verify SSL certificates " "when making requests to your Jira instance."
-        ),
-        widget=forms.CheckboxInput(),
-        required=False,
-        initial=True,
-    )
-    consumer_key = forms.CharField(
-        label=_("Jira Consumer Key"),
-        widget=forms.TextInput(attrs={"placeholder": "sentry-consumer-key"}),
-    )
-    private_key = forms.CharField(
-        label=_("Jira Consumer Private Key"),
-        widget=forms.Textarea(
-            attrs={
-                "placeholder": "-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
-            }
-        ),
-    )
+class _Project(TypedDict):
+    value: str
+    label: str
 
-    def clean_url(self):
-        """Strip off trailing / as they cause invalid URLs downstream"""
-        return self.cleaned_data["url"].rstrip("/")
 
-    def clean_private_key(self):
-        data = self.cleaned_data["private_key"]
+class _AddDropDown(TypedDict):
+    emptyMessage: str
+    noResultsMessage: str
+    items: list[_Project]
 
+
+class _Choices(TypedDict):
+    choices: list[tuple[str, str]]
+    placeholder: str
+
+
+class _MappedSelectors(TypedDict):
+    on_resolve: _Choices
+    on_unresolve: _Choices
+
+
+class _ColumnLabels(TypedDict):
+    on_resolve: str
+    on_unresolve: str
+
+
+class _Config(TypedDict):
+    name: str
+    type: str
+    label: str
+    help: str | str
+    placeholder: NotRequired[str]
+    choices: NotRequired[list[tuple[str, str]]]
+    addButtonText: NotRequired[str]
+    addDropdown: NotRequired[_AddDropDown]
+    mappedSelectors: NotRequired[_MappedSelectors]
+    columnLabels: NotRequired[_ColumnLabels]
+    mappedColumnLabel: NotRequired[str]
+    formatMessageValue: NotRequired[bool]
+    disabled: NotRequired[bool]
+    disabledReason: NotRequired[str]
+
+
+class InstallationConfigData(TypedDict):
+    url: str
+    consumer_key: str
+    private_key: str
+    verify_ssl: bool
+
+
+class InstallationConfigSerializer(CamelSnakeSerializer[InstallationConfigData]):
+    url = URLField(required=True)
+    consumer_key = CharField(required=True, max_length=200)
+    private_key = CharField(required=True)
+    verify_ssl = BooleanField(required=False, default=True)
+
+    def validate_private_key(self, value: str) -> str:
         try:
-            load_pem_private_key(data.encode("utf-8"), None, default_backend())
+            load_pem_private_key(value.encode("utf-8"), None, default_backend())
         except Exception:
-            raise forms.ValidationError(
+            raise serializers.ValidationError(
                 "Private key must be a valid SSH private key encoded in a PEM format."
             )
-        return data
-
-    def clean_consumer_key(self):
-        data = self.cleaned_data["consumer_key"]
-        if len(data) > 200:
-            raise forms.ValidationError("Consumer key is limited to 200 characters.")
-        return data
+        return value
 
 
-class InstallationConfigView(PipelineView):
+class InstallationConfigApiStep:
     """
-    Collect the OAuth client credentials from the user.
+    Collect the Jira Server consumer credentials and verify them by fetching an
+    OAuth 1.0a request token. The token is stored on pipeline state so the next
+    step can build an authorize URL and exchange it for an access token.
     """
 
-    def dispatch(self, request: Request, pipeline) -> HttpResponse:
-        if request.method == "POST":
-            form = InstallationForm(request.POST)
-            if form.is_valid():
-                form_data = form.cleaned_data
+    step_name = "installation_config"
 
-                pipeline.bind_state("installation_data", form_data)
-                return pipeline.next_step()
-        else:
-            form = InstallationForm()
+    def get_step_data(self, pipeline: IntegrationPipeline, request: HttpRequest) -> dict[str, Any]:
+        return {}
 
-        return render_to_response(
-            template="sentry/integrations/jira-server-config.html",
-            context={"form": form},
-            request=request,
-        )
+    def get_serializer_cls(self) -> type:
+        return InstallationConfigSerializer
 
+    def handle_post(
+        self,
+        validated_data: InstallationConfigData,
+        pipeline: IntegrationPipeline,
+        request: HttpRequest,
+    ) -> PipelineStepResult:
+        validated_data["url"] = validated_data["url"].rstrip("/")
 
-class OAuthLoginView(PipelineView):
-    """
-    Start the OAuth dance by creating a request token
-    and redirecting the user to approve it.
-    """
-
-    @method_decorator(csrf_exempt)
-    def dispatch(self, request: Request, pipeline) -> HttpResponse:
-        if "oauth_token" in request.GET:
-            return pipeline.next_step()
-
-        config = pipeline.fetch_state("installation_data")
         client = JiraServerSetupClient(
-            config.get("url"),
-            config.get("consumer_key"),
-            config.get("private_key"),
-            config.get("verify_ssl"),
+            validated_data["url"],
+            validated_data["consumer_key"],
+            validated_data["private_key"],
+            validated_data["verify_ssl"],
         )
-        try:
-            request_token = client.get_request_token()
-        except ApiError as error:
-            logger.info(
-                "identity.jira-server.request-token",
-                extra={"url": config.get("url"), "error": error},
-            )
-            return pipeline.error(f"Could not fetch a request token from Jira. {error}")
 
+        with IntegrationPipelineViewEvent(
+            IntegrationPipelineViewType.OAUTH_LOGIN,
+            IntegrationDomain.PROJECT_MANAGEMENT,
+            JiraServerIntegrationProvider.key,
+        ).capture() as lifecycle:
+            try:
+                request_token = client.get_request_token()
+            except ApiError as error:
+                lifecycle.record_failure(str(error), extra={"url": validated_data["url"]})
+                return PipelineStepResult.error(
+                    f"Could not fetch a request token from Jira. {error}"
+                )
+
+            if not request_token.get("oauth_token") or not request_token.get("oauth_token_secret"):
+                lifecycle.record_failure(
+                    "missing oauth_token", extra={"url": validated_data["url"]}
+                )
+                return PipelineStepResult.error("Missing oauth_token")
+
+        pipeline.bind_state("installation_data", validated_data)
         pipeline.bind_state("request_token", request_token)
-        if not request_token.get("oauth_token"):
-            logger.info(
-                "identity.jira-server.oauth-token",
-                extra={"url": config.get("url")},
-            )
-            return pipeline.error("Missing oauth_token")
-
-        authorize_url = client.get_authorize_url(request_token)
-
-        return self.redirect(authorize_url)
+        return PipelineStepResult.advance()
 
 
-class OAuthCallbackView(PipelineView):
+class OAuthCallbackData(TypedDict):
+    oauth_token: str
+
+
+class OAuthCallbackSerializer(CamelSnakeSerializer[OAuthCallbackData]):
+    oauth_token = CharField(required=True)
+
+
+class OAuthStepData(TypedDict):
+    oauthUrl: str
+
+
+class OAuthApiStep:
     """
-    Complete the OAuth dance by exchanging our request token
-    into an access token.
+    Build the Jira Server authorize URL from the previously-fetched request
+    token, then exchange the callback's oauth_token (which Jira Server uses as
+    the verifier) for an access token.
     """
 
-    @method_decorator(csrf_exempt)
-    def dispatch(self, request: Request, pipeline) -> HttpResponse:
-        config = pipeline.fetch_state("installation_data")
-        client = JiraServerSetupClient(
-            config.get("url"),
-            config.get("consumer_key"),
-            config.get("private_key"),
-            config.get("verify_ssl"),
+    step_name = "oauth_callback"
+
+    def _client(self, pipeline: IntegrationPipeline) -> JiraServerSetupClient:
+        installation = pipeline.fetch_state("installation_data")
+        if installation is None:
+            raise AssertionError("pipeline called out of order")
+        return JiraServerSetupClient(
+            installation["url"],
+            installation["consumer_key"],
+            installation["private_key"],
+            installation["verify_ssl"],
         )
 
-        try:
-            access_token = client.get_access_token(
-                pipeline.fetch_state("request_token"), request.GET["oauth_token"]
-            )
-            pipeline.bind_state("access_token", access_token)
+    def get_step_data(self, pipeline: IntegrationPipeline, request: HttpRequest) -> OAuthStepData:
+        request_token = pipeline.fetch_state("request_token")
+        if request_token is None:
+            raise AssertionError("pipeline called out of order")
+        return {"oauthUrl": self._client(pipeline).get_authorize_url(request_token)}
 
-            return pipeline.next_step()
-        except ApiError as error:
-            logger.info("identity.jira-server.access-token", extra={"error": error})
-            return pipeline.error("Could not fetch an access token from Jira")
+    def get_serializer_cls(self) -> type:
+        return OAuthCallbackSerializer
+
+    def handle_post(
+        self,
+        validated_data: OAuthCallbackData,
+        pipeline: IntegrationPipeline,
+        request: HttpRequest,
+    ) -> PipelineStepResult:
+        request_token = pipeline.fetch_state("request_token")
+        if request_token is None:
+            raise AssertionError("pipeline called out of order")
+
+        with IntegrationPipelineViewEvent(
+            IntegrationPipelineViewType.OAUTH_CALLBACK,
+            IntegrationDomain.PROJECT_MANAGEMENT,
+            JiraServerIntegrationProvider.key,
+        ).capture() as lifecycle:
+            try:
+                access_token = self._client(pipeline).get_access_token(
+                    request_token, validated_data["oauth_token"]
+                )
+            except ApiError as error:
+                lifecycle.record_failure(str(error))
+                return PipelineStepResult.error("Could not fetch an access token from Jira")
+
+        pipeline.bind_state("access_token", access_token)
+        return PipelineStepResult.advance()
 
 
 # Hide linked issues fields because we don't have the necessary UI for fully specifying
@@ -283,21 +348,14 @@ class JiraServerIntegration(IssueSyncIntegration):
     issues_ignored_fields_key = "issues_ignored_fields"
     resolution_strategy_key = "resolution_strategy"
 
-    default_identity = None
-
-    def get_client(self):
+    def get_client(self) -> JiraServerClient:
         try:
-            self.default_identity = self.get_default_identity()
+            return JiraServerClient(integration=self.model, identity=self.default_identity)
         except Identity.DoesNotExist:
             raise IntegrationError("Identity not found.")
 
-        return JiraServerClient(
-            integration=self.model,
-            identity=self.default_identity,
-        )
-
-    def get_organization_config(self):
-        configuration = [
+    def get_organization_config(self) -> list[_Config]:
+        configuration: list[_Config] = [
             {
                 "name": self.outbound_status_key,
                 "type": "choice_mapper",
@@ -383,7 +441,9 @@ class JiraServerIntegration(IssueSyncIntegration):
             configuration[0]["mappedSelectors"]["on_resolve"]["choices"] = statuses
             configuration[0]["mappedSelectors"]["on_unresolve"]["choices"] = statuses
 
-            projects = [{"value": p["id"], "label": p["name"]} for p in client.get_projects_list()]
+            projects: list[_Project] = [
+                {"value": p["id"], "label": p["name"]} for p in client.get_projects_list()
+            ]
             configuration[0]["addDropdown"]["items"] = projects
         except ApiError:
             configuration[0]["disabled"] = True
@@ -394,9 +454,12 @@ class JiraServerIntegration(IssueSyncIntegration):
         context = organization_service.get_organization_by_id(
             id=self.organization_id, include_teams=False, include_projects=False
         )
-        organization = context.organization
+        if context is not None:
+            organization = context.organization
+            has_issue_sync = features.has("organizations:integrations-issue-sync", organization)
+        else:
+            has_issue_sync = False
 
-        has_issue_sync = features.has("organizations:integrations-issue-sync", organization)
         if not has_issue_sync:
             for field in configuration:
                 field["disabled"] = True
@@ -406,7 +469,7 @@ class JiraServerIntegration(IssueSyncIntegration):
 
         return configuration
 
-    def update_organization_config(self, data):
+    def update_organization_config(self, data: MutableMapping[str, Any]) -> None:
         """
         Update the configuration field for an organization integration.
         """
@@ -449,12 +512,14 @@ class JiraServerIntegration(IssueSyncIntegration):
             data[self.issues_ignored_fields_key] = ignored_fields_list
 
         config.update(data)
-        self.org_integration = integration_service.update_organization_integration(
+        org_integration = integration_service.update_organization_integration(
             org_integration_id=self.org_integration.id,
             config=config,
         )
+        if org_integration is not None:
+            self.org_integration = org_integration
 
-    def get_config_data(self):
+    def get_config_data(self) -> Mapping[str, Any]:
         config = self.org_integration.config
         project_mappings = integration_service.get_integration_external_projects(
             organization_id=self.org_integration.organization_id,
@@ -472,7 +537,7 @@ class JiraServerIntegration(IssueSyncIntegration):
         )
         return config
 
-    def sync_metadata(self):
+    def sync_metadata(self) -> None:
         client = self.get_client()
 
         try:
@@ -490,9 +555,15 @@ class JiraServerIntegration(IssueSyncIntegration):
             avatar = projects[0]["avatarUrls"]["48x48"]
             self.model.metadata.update({"icon": avatar})
 
-        self.model.save()
+        integration_service.update_integration(
+            integration_id=self.model.id,
+            name=self.model.name,
+            metadata=self.model.metadata,
+        )
 
-    def get_link_issue_config(self, group, **kwargs):
+    def get_link_issue_config(
+        self, group: Group, **kwargs: object
+    ) -> list[IntegrationIssueConfigField]:
         fields = super().get_link_issue_config(group, **kwargs)
         org = group.organization
         autocomplete_url = reverse(
@@ -505,7 +576,11 @@ class JiraServerIntegration(IssueSyncIntegration):
 
         default_comment = "Linked Sentry Issue: [{}|{}]".format(
             group.qualified_short_id,
-            absolute_uri(group.get_absolute_url(params={"referrer": "jira_server"})),
+            absolute_uri(
+                group.get_absolute_url(
+                    params={"referrer": IntegrationProviderSlug.JIRA_SERVER.value}
+                )
+            ),
         )
         fields.append(
             {
@@ -526,63 +601,84 @@ class JiraServerIntegration(IssueSyncIntegration):
     def get_persisted_default_config_fields(self) -> Sequence[str]:
         return ["project", "issuetype", "priority", "labels"]
 
-    def get_persisted_user_default_config_fields(self):
+    def get_persisted_user_default_config_fields(self) -> list[str]:
         return ["reporter"]
 
-    def get_persisted_ignored_fields(self):
-        return self.org_integration.config.get(self.issues_ignored_fields_key, [])
+    def get_persisted_ignored_fields(self) -> list[str]:
+        ignored = self.org_integration.config.get(self.issues_ignored_fields_key, [])
+        return ignored
 
-    def get_group_description(self, group, event, **kwargs):
-        output = [
-            "Sentry Issue: [{}|{}]".format(
-                group.qualified_short_id,
-                absolute_uri(group.get_absolute_url(params={"referrer": "jira_integration"})),
-            )
-        ]
+    def get_group_description(
+        self, group: Group, event: GroupEvent | None, **kwargs: object
+    ) -> str:
+        issue_link = self.format_link(
+            group.qualified_short_id or "an issue",
+            absolute_uri(group.get_absolute_url(params={"referrer": "jira_integration"})),
+        )
+        output = [f"Sentry Issue: {issue_link}"]
         body = self.get_group_body(group, event)
         if body:
             output.extend(["", "{code}", body, "{code}"])
         return "\n".join(output)
 
-    def get_issue(self, issue_id, **kwargs):
+    @staticmethod
+    def format_link(text: str, url: str) -> str:
+        return f"[{text}|{url}]"
+
+    def get_issue_link_data(self, url: str) -> dict[str, str]:
+        base_url = self.model.metadata["base_url"]
+        parse_issue_url(url)
+        key = parse_jira_issue_key(url, base_url)
+        if key is None:
+            raise IntegrationFormError({"externalIssue": "Invalid Jira issue URL"})
+        return {"externalIssue": key.upper()}
+
+    def get_issue(self, issue_id: str | int, **kwargs: object) -> IssuePayload:
         """
         Jira installation's implementation of IssueSyncIntegration's `get_issue`.
         """
         client = self.get_client()
-        issue = client.get_issue(issue_id)
+        issue = client.get_issue(cast(str, issue_id))
         fields = issue.get("fields", {})
         return {
             "key": issue_id,
             "title": fields.get("summary"),
             "description": fields.get("description"),
+            # Jira reassigns the key when an issue moves projects; the id never changes.
+            "metadata": {PROVIDER_ISSUE_ID_KEY: issue.get("id")},
         }
 
-    def create_comment(self, issue_id, user_id, group_note):
+    def create_comment(
+        self, issue_id: int | str, user_id: int, group_note: Activity
+    ) -> dict[str, object]:
         # https://jira.atlassian.com/secure/WikiRendererHelpAction.jspa?section=texteffects
         comment = group_note.data["text"]
         quoted_comment = self.create_comment_attribution(user_id, comment)
         return self.get_client().create_comment(issue_id, quoted_comment)
 
-    def create_comment_attribution(self, user_id, comment_text):
+    def create_comment_attribution(self, user_id: int, comment_text: str) -> str:
         user = user_service.get_user(user_id=user_id)
+        assert user is not None
         attribution = f"{user.name} wrote:\n\n"
         return f"{attribution}{{quote}}{comment_text}{{quote}}"
 
-    def update_comment(self, issue_id, user_id, group_note):
+    def update_comment(
+        self, issue_id: int | str, user_id: int, group_note: Activity
+    ) -> dict[str, object]:
         quoted_comment = self.create_comment_attribution(user_id, group_note.data["text"])
         return self.get_client().update_comment(
             issue_id, group_note.data["external_id"], quoted_comment
         )
 
-    def search_issues(self, query: str | None, **kwargs) -> dict[str, Any]:
+    def search_issues(self, query: str | None, **kwargs: object) -> dict[str, Any]:
         try:
-            resp = self.get_client().search_issues(query)
+            resp = self.get_client().search_issues(cast(str, query))
             assert isinstance(resp, dict)
             return resp
         except ApiError as e:
             self.raise_error(e)
 
-    def make_choices(self, values):
+    def make_choices(self, values: Sequence[Mapping[str, Any]]) -> list[tuple[str | int, str]]:
         if not values:
             return []
         results = []
@@ -600,30 +696,34 @@ class JiraServerIntegration(IssueSyncIntegration):
                 value = item["label"]
             else:
                 continue
-            results.append((key, value))
+            # Jira gives every allowed value that has a name an ID.
+            results.append((cast("str | int", key), cast("str", value)))
         return results
 
-    def error_message_from_json(self, data):
+    def error_message_from_json(self, data: Mapping[str, Any]) -> str:
         message = ""
         if data.get("errorMessages"):
             message = " ".join(data["errorMessages"])
-        if data.get("errors"):
+        errors = data.get("errors")
+        if errors:
             if message:
                 message += " "
-            message += " ".join(f"{k}: {v}" for k, v in data.get("errors").items())
+            message += " ".join(f"{k}: {v}" for k, v in errors.items())
         return message
 
-    def error_fields_from_json(self, data):
+    def error_fields_from_json(self, data: Mapping[str, Any]) -> dict[str, list[Any]] | None:
         errors = data.get("errors")
         if not errors:
             return None
 
-        return {key: [error] for key, error in data.get("errors").items()}
+        return {key: [error] for key, error in errors.items()}
 
-    def search_url(self, org_slug):
+    def search_url(self, org_slug: str) -> str:
         return reverse("sentry-extensions-jiraserver-search", args=[org_slug, self.model.id])
 
-    def build_dynamic_field(self, field_meta, group=None):
+    def build_dynamic_field(
+        self, field_meta: Mapping[str, Any], group: Group | None = None
+    ) -> dict[str, Any] | None:
         """
         Builds a field based on Jira's meta field information
         """
@@ -638,7 +738,7 @@ class JiraServerIntegration(IssueSyncIntegration):
             or schema.get("custom") == JIRA_CUSTOM_FIELD_TYPES["select"]
         ):
             fieldtype = "select"
-            fkwargs["choices"] = self.make_choices(field_meta.get("allowedValues"))
+            fkwargs["choices"] = self.make_choices(field_meta.get("allowedValues") or [])
         elif (
             # Assignee and reporter fields
             field_meta.get("autoCompleteUrl")
@@ -650,14 +750,16 @@ class JiraServerIntegration(IssueSyncIntegration):
             or schema["type"] == "issuelink"
         ):
             fieldtype = "select"
-            organization = (
-                group.organization
-                if group
-                else organization_service.get_organization_by_id(
+            if group is not None:
+                organization_slug = group.organization.slug
+            else:
+                ctx = organization_service.get_organization_by_id(
                     id=self.organization_id, include_teams=False, include_projects=False
-                ).organization
-            )
-            fkwargs["url"] = self.search_url(organization.slug)
+                )
+                assert ctx is not None
+                organization_slug = ctx.organization.slug
+
+            fkwargs["url"] = self.search_url(organization_slug)
             fkwargs["choices"] = []
         elif schema["type"] in ["timetracking"]:
             # TODO: Implement timetracking (currently unsupported altogether)
@@ -670,14 +772,14 @@ class JiraServerIntegration(IssueSyncIntegration):
             fkwargs.update(
                 {
                     "multiple": True,
-                    "choices": self.make_choices(field_meta.get("allowedValues")),
+                    "choices": self.make_choices(field_meta.get("allowedValues") or []),
                     "default": "",
                 }
             )
         elif schema["type"] == "option" and len(field_meta.get("allowedValues", [])):
             fieldtype = "select"
             fkwargs.update(
-                {"choices": self.make_choices(field_meta.get("allowedValues")), "default": ""}
+                {"choices": self.make_choices(field_meta.get("allowedValues") or []), "default": ""}
             )
 
         # break this out, since multiple field types could additionally
@@ -689,7 +791,7 @@ class JiraServerIntegration(IssueSyncIntegration):
         fkwargs["type"] = fieldtype
         return fkwargs
 
-    def get_projects(self, cached=True):
+    def get_projects(self, cached: bool = True) -> list[dict[str, Any]]:
         client = self.get_client()
         no_projects_error_message = "Could not fetch project list from Jira Server. Ensure that Jira Server is available and your account is still active."
         try:
@@ -716,7 +818,9 @@ class JiraServerIntegration(IssueSyncIntegration):
         return jira_projects
 
     @all_silo_function
-    def get_create_issue_config(self, group: Group | None, user: RpcUser | User, **kwargs):
+    def get_create_issue_config(
+        self, group: Group | None, user: RequestPrincipal, **kwargs: object
+    ) -> list[IntegrationIssueConfigField]:
         """
         We use the `group` to get three things: organization_slug, project
         defaults, and default title and description. In the case where we're
@@ -735,7 +839,7 @@ class JiraServerIntegration(IssueSyncIntegration):
 
         kwargs = kwargs or {}
         kwargs["link_referrer"] = "jira_server_integration"
-        params = kwargs.get("params", {})
+        params = cast("Mapping[str, Any]", kwargs.get("params", {}))
         fields = []
         defaults = {}
         if group:
@@ -760,7 +864,7 @@ class JiraServerIntegration(IssueSyncIntegration):
 
         client = self.get_client()
 
-        project_field = {
+        project_field: IntegrationIssueConfigField = {
             "name": "project",
             "label": "Jira Project",
             "choices": [(p["id"], p["key"]) for p in jira_projects],
@@ -785,12 +889,15 @@ class JiraServerIntegration(IssueSyncIntegration):
             # return a form with just the project selector and a special form field to show the error
             return [
                 project_field,
-                {
-                    "name": "error",
-                    "type": "blank",
-                    "help": "Could not fetch issue creation metadata from Jira Server. Ensure that"
-                    " the integration user has access to the requested project.",
-                },
+                cast(
+                    IntegrationIssueConfigField,
+                    {
+                        "name": "error",
+                        "type": "blank",
+                        "help": "Could not fetch issue creation metadata from Jira Server. Ensure that"
+                        " the integration user has access to the requested project.",
+                    },
+                ),
             ]
 
         issue_type_choices_formatted = [
@@ -866,7 +973,10 @@ class JiraServerIntegration(IssueSyncIntegration):
                     if mb_field["label"] in params.get("ignored", []):
                         continue
                     mb_field["name"] = field
-                    fields.append(mb_field)
+                    # Builder keys (label/required/type + optional
+                    # choices/url/multiple/default) plus the caller-set name
+                    # exactly match IntegrationIssueConfigField.
+                    fields.append(cast(IntegrationIssueConfigField, mb_field))
 
         for field in fields:
             if field["name"] == "priority":
@@ -904,7 +1014,7 @@ class JiraServerIntegration(IssueSyncIntegration):
 
         return fields
 
-    def create_issue(self, data, **kwargs):
+    def create_issue(self, data: IssuePayload, **kwargs: object) -> IssuePayload:
         """
         Get the (cached) "createmeta" from Jira to use as a "schema". Clean up
         the Jira issue by removing all fields that aren't enumerated by this
@@ -929,7 +1039,7 @@ class JiraServerIntegration(IssueSyncIntegration):
 
         issue_type_meta = client.get_issue_fields(jira_project, issue_type)
         if not issue_type_meta:
-            raise IntegrationInstallationConfigurationError(
+            raise IntegrationConfigurationError(
                 "Could not fetch issue create configuration from Jira."
             )
 
@@ -943,7 +1053,8 @@ class JiraServerIntegration(IssueSyncIntegration):
                 cleaned_data[field_name] = data[field_name]
                 continue
             elif field_name == "summary":
-                cleaned_data["summary"] = data["title"]
+                title = data.get("title")
+                cleaned_data["summary"] = title[:255] if title else None
                 continue
             elif field_name == "labels" and "labels" in data:
                 labels = [label.strip() for label in data["labels"].split(",") if label.strip()]
@@ -1039,6 +1150,141 @@ class JiraServerIntegration(IssueSyncIntegration):
         # Immediately fetch and return the created issue.
         return self.get_issue(issue_key)
 
+    def _get_matching_jira_server_user_by_external_actor(
+        self,
+        client: JiraServerClient,
+        external_issue_key: str,
+        user: RpcUser,
+        integration_id: int,
+    ) -> dict[str, Any] | None:
+        logging_context = {
+            "integration_id": integration_id,
+            "organization_id": self.organization.id,
+            "issue_key": external_issue_key,
+        }
+        external_actors = ExternalActor.objects.filter(
+            organization_id=self.organization.id,
+            integration_id=self.model.id,
+            provider=ExternalProviders.JIRA_SERVER.value,
+            user_id=user.id,
+        )
+
+        if len(external_actors) > 1:
+            logger.warning(
+                "jira_server.user_external_actor.multiple_actors",
+                extra={
+                    **logging_context,
+                    "user_id": user.id,
+                },
+            )
+            return None
+
+        external_actor: ExternalActor | None = external_actors.first()
+        if external_actor is None:
+            logger.debug(
+                "jira_server.user_external_actor.no_actor",
+                extra={**logging_context, "user_id": user.id},
+            )
+            return None
+
+        possible_users: list[dict[str, Any]] = client.search_users_for_issue(
+            external_issue_key, external_actor.external_name
+        )
+
+        for possible_user in possible_users:
+            name = possible_user.get("name")
+            if name is None:
+                continue
+
+            if name.lower() == external_actor.external_name.lower():
+                return possible_user
+
+        return None
+
+    def _get_matching_jira_server_user_by_email(
+        self,
+        external_issue_key: str,
+        client: JiraServerClient,
+        user: RpcUser,
+        integration_id: int,
+    ) -> dict[str, Any] | None:
+        logging_context = {
+            "integration_id": integration_id,
+            "organization_id": self.organization_id,
+            "issue_key": external_issue_key,
+        }
+        logging_context["user_id"] = user.id
+        logging_context["user_email_count"] = len(user.emails)
+
+        jira_user = None
+        for ue in user.emails:
+            assert ue, "Expected a valid user email, received falsy value"
+            possible_users = client.search_users_for_issue(external_issue_key, ue)
+
+            for possible_user in possible_users:
+                # Continue matching on email address, since we can't guarantee
+                # a clean match.
+                email = possible_user.get("emailAddress")
+
+                if not email:
+                    continue
+
+                # match on lowercase email
+                if email.lower() == ue.lower():
+                    jira_user = possible_user
+                    break
+
+        return jira_user
+
+    def _get_matching_jira_server_user(
+        self,
+        client: JiraServerClient,
+        external_issue_key: str,
+        user: RpcUser,
+        integration_id: int,
+    ) -> dict[str, Any] | None:
+        logging_context = {
+            "integration_id": integration_id,
+            "organization_id": self.organization_id,
+            "issue_key": external_issue_key,
+        }
+
+        try:
+            possible_user = self._get_matching_jira_server_user_by_external_actor(
+                client=client,
+                external_issue_key=external_issue_key,
+                user=user,
+                integration_id=integration_id,
+            )
+
+            if possible_user is not None:
+                return possible_user
+
+            possible_user = self._get_matching_jira_server_user_by_email(
+                client=client,
+                external_issue_key=external_issue_key,
+                user=user,
+                integration_id=integration_id,
+            )
+
+            return possible_user
+        except ApiUnauthorized:
+            logger.info(
+                "jira.user-search.unauthorized",
+                extra={
+                    **logging_context,
+                },
+            )
+        except ApiError as e:
+            logger.warning(
+                "jira.user-search.request-error",
+                extra={
+                    **logging_context,
+                    "error": str(e),
+                },
+            )
+        return None
+
     def sync_assignee_outbound(
         self,
         external_issue: ExternalIssue,
@@ -1052,6 +1298,7 @@ class JiraServerIntegration(IssueSyncIntegration):
         client = self.get_client()
         logging_context = {
             "integration_id": external_issue.integration_id,
+            "organization_id": self.organization_id,
             "issue_key": external_issue.key,
         }
 
@@ -1060,76 +1307,48 @@ class JiraServerIntegration(IssueSyncIntegration):
             logging_context["user_id"] = user.id
             logging_context["user_email_count"] = len(user.emails)
 
-            total_queried_jira_users = 0
-            total_available_jira_emails = 0
-            for ue in user.emails:
-                try:
-                    possible_users = client.search_users_for_issue(external_issue.key, ue)
-                except ApiUnauthorized:
-                    logger.info(
-                        "jira.user-search-unauthorized",
-                        extra={
-                            **logging_context,
-                        },
-                    )
-                    continue
-                except ApiError as e:
-                    logger.info(
-                        "jira.user-search-request-error",
-                        extra={
-                            **logging_context,
-                            "error": str(e),
-                        },
-                    )
-                    continue
-
-                total_queried_jira_users += len(possible_users)
-                for possible_user in possible_users:
-                    email = possible_user.get("emailAddress") or possible_user.get("username")
-
-                    if not email:
-                        continue
-
-                    total_available_jira_emails += 1
-                    # match on lowercase email
-                    if email.lower() == ue.lower():
-                        jira_user = possible_user
-                        break
+            jira_user = self._get_matching_jira_server_user(
+                external_issue_key=external_issue.key,
+                client=client,
+                user=user,
+                integration_id=external_issue.integration_id,
+            )
 
             if jira_user is None:
                 # TODO(jess): do we want to email people about these types of failures?
                 logger.info(
-                    "jira.assignee-not-found",
-                    extra={
-                        **logging_context,
-                        "jira_user_count_match": total_queried_jira_users,
-                        "total_available_jira_emails": total_available_jira_emails,
-                    },
+                    "jira_server.assignee-not-found",
+                    extra=logging_context,
                 )
-                raise IntegrationError("Failed to assign user to Jira Server issue")
-
+                raise IntegrationSyncTargetNotFound("No matching Jira Server user found")
         try:
             id_field = client.user_id_field()
-            client.assign_issue(external_issue.key, jira_user and jira_user.get(id_field))
-        except ApiUnauthorized:
+            client.assign_issue(
+                external_issue.key, cast("str", jira_user and jira_user.get(id_field))
+            )
+        except ApiUnauthorized as e:
             logger.info(
-                "jira.user-assignment-unauthorized",
+                "jira_server.user-assignment-unauthorized",
                 extra={
                     **logging_context,
                 },
             )
-            raise IntegrationError("Insufficient permissions to assign user to Jira Server issue")
+            raise IntegrationConfigurationError(
+                "Insufficient permissions to assign user to Jira Server issue"
+            ) from e
         except ApiError as e:
             logger.info(
-                "jira.user-assignment-request-error",
+                "jira_server.user-assignment-request-error",
                 extra={
                     **logging_context,
                     "error": str(e),
                 },
             )
-            raise IntegrationError("Failed to assign user to Jira Server issue")
+            raise IntegrationError("Failed to assign user to Jira Server issue") from e
 
-    def sync_status_outbound(self, external_issue, is_resolved, project_id, **kwargs):
+    def sync_status_outbound(
+        self, external_issue: ExternalIssue, is_resolved: bool, project_id: int
+    ) -> None:
         """
         Propagate a sentry issue's status to a linked issue's status.
         """
@@ -1175,7 +1394,7 @@ class JiraServerIntegration(IssueSyncIntegration):
 
         client.transition_issue(external_issue.key, transition["id"])
 
-    def _get_done_statuses(self):
+    def _get_done_statuses(self) -> set[str]:
         client = self.get_client()
         statuses = client.get_valid_statuses()
         return {s["id"] for s in statuses if s["statusCategory"]["key"] == "done"}
@@ -1189,7 +1408,12 @@ class JiraServerIntegration(IssueSyncIntegration):
             should_unresolve=c_from in done_statuses and c_to not in done_statuses,
         )
 
-    def after_link_issue(self, external_issue, data=None, **kwargs):
+    def after_link_issue(
+        self,
+        external_issue: ExternalIssue,
+        data: Mapping[str, str] | None = None,
+        **kwargs: object,
+    ) -> None:
         super().after_link_issue(external_issue, **kwargs)
 
         if data:
@@ -1197,31 +1421,30 @@ class JiraServerIntegration(IssueSyncIntegration):
             if comment:
                 self.get_client().create_comment(external_issue.key, comment)
 
-    def migrate_issues(self):
-        migrate_issues.apply_async(
-            kwargs={
-                "integration_id": self.model.id,
-                "organization_id": self.organization_id,
-            }
-        )
+    def _get_debug_metadata_keys(self) -> list[str]:
+        return ["base_url", "domain_name", "verify_ssl"]
 
 
 class JiraServerIntegrationProvider(IntegrationProvider):
-    key = "jira_server"
+    key = IntegrationProviderSlug.JIRA_SERVER.value
     name = "Jira Server"
     metadata = metadata
     integration_cls = JiraServerIntegration
 
     needs_default_identity = True
 
-    features = frozenset([IntegrationFeatures.ISSUE_BASIC, IntegrationFeatures.ISSUE_SYNC])
+    features = frozenset(
+        [
+            IntegrationFeatures.ISSUE_BASIC,
+            IntegrationFeatures.ISSUE_SYNC,
+            IntegrationFeatures.USER_MAPPING,
+        ]
+    )
 
-    setup_dialog_config = {"width": 1030, "height": 1000}
+    def get_pipeline_api_steps(self) -> ApiPipelineSteps[IntegrationPipeline]:
+        return [InstallationConfigApiStep(), OAuthApiStep()]
 
-    def get_pipeline_views(self):
-        return [InstallationConfigView(), OAuthLoginView(), OAuthCallbackView()]
-
-    def build_integration(self, state):
+    def build_integration(self, state: Mapping[str, Any]) -> IntegrationData:
         install = state["installation_data"]
         access_token = state["access_token"]
 
@@ -1242,7 +1465,7 @@ class JiraServerIntegrationProvider(IntegrationProvider):
 
         return {
             "name": install["consumer_key"],
-            "provider": "jira_server",
+            "provider": IntegrationProviderSlug.JIRA_SERVER.value,
             "external_id": external_id,
             "metadata": {
                 "base_url": install["url"],
@@ -1251,14 +1474,20 @@ class JiraServerIntegrationProvider(IntegrationProvider):
                 "webhook_secret": webhook_secret,
             },
             "user_identity": {
-                "type": "jira_server",
+                "type": IntegrationProviderSlug.JIRA_SERVER.value,
                 "external_id": external_id,
                 "scopes": [],
                 "data": credentials,
             },
         }
 
-    def create_webhook(self, external_id, webhook_secret, install, credentials):
+    def create_webhook(
+        self,
+        external_id: str,
+        webhook_secret: str,
+        install: InstallationConfigData,
+        credentials: Mapping[str, str],
+    ) -> None:
         client = JiraServerSetupClient(
             install["url"], install["consumer_key"], install["private_key"], install["verify_ssl"]
         )
@@ -1269,9 +1498,12 @@ class JiraServerIntegrationProvider(IntegrationProvider):
                 "jira-server.webhook.failed",
                 extra={"error": str(err), "external_id": external_id},
             )
-            try:
-                details = next(x for x in err.json["messages"][0].values())
-            except (KeyError, TypeError, StopIteration):
+            if err.json is None:
                 details = ""
+            else:
+                try:
+                    details = next(x for x in err.json["messages"][0].values())
+                except (KeyError, TypeError, StopIteration):
+                    details = ""
             message = f"Could not create issue webhook in Jira. {details}"
             raise IntegrationError(message)

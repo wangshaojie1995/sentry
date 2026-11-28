@@ -1,31 +1,35 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconDelete} from '@sentry/icons/delete';
+import {useMutation, useQuery} from '@tanstack/react-query';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {Flex} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {toast} from '@sentry/scraps/toast';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {hasEveryAccess} from 'sentry/components/acl/access';
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import EmptyMessage from 'sentry/components/emptyMessage';
-import TextField from 'sentry/components/forms/fields/textField';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconDelete} from 'sentry/icons';
+import {EmptyMessage} from 'sentry/components/emptyMessage';
+import {TextField} from 'sentry/components/forms/fields/textField';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {ExternalTeam, Integration} from 'sentry/types/integrations';
 import type {Team} from 'sentry/types/organization';
-import {useApiQuery} from 'sentry/utils/queryClient';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
 import {toTitleCase} from 'sentry/utils/string/toTitleCase';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
-import PermissionAlert from 'sentry/views/settings/project/permissionAlert';
+import {BreadcrumbTitle} from 'sentry/views/settings/components/settingsBreadcrumb/breadcrumbTitle';
+import {ProjectPermissionAlert} from 'sentry/views/settings/project/projectPermissionAlert';
 
 const DOCS_LINK =
   'https://docs.sentry.io/product/integrations/notification-incidents/slack/#team-notifications';
@@ -77,8 +81,30 @@ function TeamNotificationSettingsPanel({
 
   const hasWriteAccess = hasEveryAccess(['team:write'], {organization, team});
 
-  return externalTeams.map(externalTeam => (
-    <FormFieldWrapper key={externalTeam.id}>
+  const hasValidIntegration = externalTeams.some(
+    externalTeam => integrationsById[externalTeam.integrationId]
+  );
+
+  if (!hasValidIntegration) {
+    return (
+      <EmptyMessage>
+        <div>{t('No teams have been linked yet.')}</div>
+        <NotDisabledSubText>
+          {tct('Head over to Slack and type [code] to get started. [link].', {
+            code: <code>/sentry link team</code>,
+            link: <ExternalLink href={DOCS_LINK}>{t('Learn more')}</ExternalLink>,
+          })}
+        </NotDisabledSubText>
+      </EmptyMessage>
+    );
+  }
+
+  const filteredExternalTeams = externalTeams.filter(
+    externalTeam => integrationsById[externalTeam.integrationId]
+  );
+
+  return filteredExternalTeams.map(externalTeam => (
+    <Flex key={externalTeam.id} align="center" justify="start">
       <StyledFormField
         disabled
         label={
@@ -118,12 +144,11 @@ function TeamNotificationSettingsPanel({
           </Confirm>
         </Tooltip>
       </DeleteButtonWrapper>
-    </FormFieldWrapper>
+    </Flex>
   ));
 }
 
-function TeamNotificationSettings() {
-  const api = useApi();
+export default function TeamNotificationSettings() {
   const params = useParams<{teamId: string}>();
   const organization = useOrganization();
 
@@ -132,16 +157,12 @@ function TeamNotificationSettings() {
     isPending: isTeamPending,
     isError: isTeamError,
     refetch: refetchTeam,
-  } = useApiQuery<Team>(
-    [
-      `/teams/${organization.slug}/${params.teamId}/`,
-      {
-        query: {expand: ['externalTeams']},
-      },
-    ],
-    {
+  } = useQuery(
+    apiOptions.as<Team>()('/teams/$organizationIdOrSlug/$teamIdOrSlug/', {
+      path: {organizationIdOrSlug: organization.slug, teamIdOrSlug: params.teamId},
+      query: {expand: ['externalTeams']},
       staleTime: 0,
-    }
+    })
   );
 
   const {
@@ -149,44 +170,63 @@ function TeamNotificationSettings() {
     isPending: isIntegrationsPending,
     isError: isIntegrationsError,
     refetch: refetchIntegrations,
-  } = useApiQuery<Integration[]>(
-    [
-      `/organizations/${organization.slug}/integrations/`,
-      {
-        query: {includeConfig: '0'},
-      },
-    ],
-    {
+  } = useQuery(
+    apiOptions.as<Integration[]>()('/organizations/$organizationIdOrSlug/integrations/', {
+      path: {organizationIdOrSlug: organization.slug},
+      query: {includeConfig: '0'},
       staleTime: 0,
-    }
+    })
   );
 
+  const {mutateAsync: deleteExternalTeam} = useMutation({
+    mutationFn: ({
+      teamIdOrSlug,
+      externalTeamId,
+    }: {
+      externalTeamId: string;
+      teamIdOrSlug: string;
+    }) =>
+      fetchMutation({
+        url: getApiUrl(
+          '/teams/$organizationIdOrSlug/$teamIdOrSlug/external-teams/$externalTeamId/',
+          {path: {organizationIdOrSlug: organization.slug, teamIdOrSlug, externalTeamId}}
+        ),
+        method: 'DELETE',
+      }),
+  });
+
   if (isTeamPending || isIntegrationsPending) {
-    return <LoadingIndicator />;
+    return (
+      <Fragment>
+        <BreadcrumbTitle title={t('Notifications')} />
+        <LoadingIndicator />
+      </Fragment>
+    );
   }
 
   if (isTeamError || isIntegrationsError) {
     return (
-      <LoadingError
-        onRetry={() => {
-          refetchTeam();
-          refetchIntegrations();
-        }}
-      />
+      <Fragment>
+        <BreadcrumbTitle title={t('Notifications')} />
+        <LoadingError
+          onRetry={() => {
+            refetchTeam();
+            refetchIntegrations();
+          }}
+        />
+      </Fragment>
     );
   }
 
   const handleDelete = async (externalTeam: ExternalTeam) => {
     try {
-      await api.requestPromise(
-        `/teams/${organization.slug}/${team.slug}/external-teams/${externalTeam.id}/`,
-        {
-          method: 'DELETE',
-        }
-      );
-      addSuccessMessage(t('Deletion successful'));
+      await deleteExternalTeam({
+        teamIdOrSlug: team.slug,
+        externalTeamId: externalTeam.id,
+      });
+      toast.success(t('Deletion successful'));
     } catch {
-      addErrorMessage(t('An error occurred'));
+      toast.error(t('An error occurred'));
     }
 
     refetchTeam();
@@ -195,10 +235,11 @@ function TeamNotificationSettings() {
 
   return (
     <Fragment>
+      <BreadcrumbTitle title={t('Notifications')} />
       <SentryDocumentTitle
         title={t('%s Team Notification Settings', `#${params.teamId}`)}
       />
-      <PermissionAlert access={['team:write']} team={team} />
+      <ProjectPermissionAlert access={['team:write']} team={team} />
       <Panel>
         <PanelHeader>{t('Notifications')}</PanelHeader>
         <PanelBody>
@@ -213,26 +254,19 @@ function TeamNotificationSettings() {
   );
 }
 
-export default TeamNotificationSettings;
-
 const NotDisabledText = styled('div')`
-  color: ${p => p.theme.textColor};
-  line-height: ${space(2)};
+  color: ${p => p.theme.tokens.content.primary};
+  line-height: ${p => p.theme.space.xl};
 `;
 const NotDisabledSubText = styled('div')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeRelativeSmall};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
   line-height: 1.4;
-  margin-top: ${space(1)};
-`;
-const FormFieldWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
+  margin-top: ${p => p.theme.space.md};
 `;
 const StyledFormField = styled(TextField)`
   flex: 1;
 `;
 const DeleteButtonWrapper = styled('div')`
-  margin-right: ${space(2)};
+  margin-right: ${p => p.theme.space.xl};
 `;

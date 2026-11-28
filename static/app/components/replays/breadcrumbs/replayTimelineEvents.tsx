@@ -1,18 +1,21 @@
 import type {Theme} from '@emotion/react';
-import {css, useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import BreadcrumbItem from 'sentry/components/replays/breadcrumbs/breadcrumbItem';
-import * as Timeline from 'sentry/components/replays/breadcrumbs/timeline';
+import {Container} from '@sentry/scraps/layout';
+import type {GraphicsVariant} from '@sentry/scraps/theme';
+import {Tooltip} from '@sentry/scraps/tooltip';
+import {HoverOverlayGroupProvider} from '@sentry/scraps/useHoverOverlay';
+
 import {getFramesByColumn} from 'sentry/components/replays/utils';
-import {Tooltip} from 'sentry/components/tooltip';
-import {space} from 'sentry/styles/space';
 import {uniq} from 'sentry/utils/array/uniq';
-import getFrameDetails from 'sentry/utils/replays/getFrameDetails';
-import useActiveReplayTab from 'sentry/utils/replays/hooks/useActiveReplayTab';
-import useCrumbHandlers from 'sentry/utils/replays/hooks/useCrumbHandlers';
+import {getFrameDetails} from 'sentry/utils/replays/getFrameDetails';
+import {useActiveReplayTab} from 'sentry/utils/replays/hooks/useActiveReplayTab';
+import {useCrumbHandlers} from 'sentry/utils/replays/hooks/useCrumbHandlers';
 import type {ReplayFrame} from 'sentry/utils/replays/types';
-import type {Color} from 'sentry/utils/theme';
+import {isWebVitalFrame} from 'sentry/utils/replays/types';
+
+import {BreadcrumbItem} from './breadcrumbItem';
+import * as Timeline from './timeline';
 
 const NODE_SIZES = [8, 12, 16];
 
@@ -24,7 +27,7 @@ interface Props {
   className?: string;
 }
 
-export default function ReplayTimelineEvents({
+export function ReplayTimelineEvents({
   className,
   durationMs,
   frames,
@@ -38,20 +41,45 @@ export default function ReplayTimelineEvents({
 
   return (
     <Timeline.Columns className={className} totalColumns={totalColumns} remainder={0}>
-      {Array.from(framesByCol.entries()).map(([column, colFrames]) => (
-        <EventColumn key={column} style={{gridColumn: Math.floor(column)}}>
-          <Event
-            frames={colFrames}
-            markerWidth={markerWidth}
-            startTimestampMs={startTimestampMs}
-          />
-        </EventColumn>
-      ))}
+      {framesByCol.size > 0 ? (
+        <EventColumns
+          framesByCol={framesByCol}
+          markerWidth={markerWidth}
+          startTimestampMs={startTimestampMs}
+        />
+      ) : null}
     </Timeline.Columns>
   );
 }
 
+function EventColumns({
+  framesByCol,
+  markerWidth,
+  startTimestampMs,
+}: {
+  framesByCol: Map<number, ReplayFrame[]>;
+  markerWidth: number;
+  startTimestampMs: number;
+}) {
+  // Share URL subscriptions: per-marker popstate listeners can exceed React's update depth.
+  // Mount only with events so empty timelines don't load Seer setup through this hook.
+  const {setActiveTab} = useActiveReplayTab({});
+
+  return Array.from(framesByCol.entries(), ([column, colFrames]) => (
+    <EventColumn key={column} style={{gridColumn: Math.floor(column)}}>
+      <Event
+        frames={colFrames}
+        markerWidth={markerWidth}
+        setActiveTab={setActiveTab}
+        startTimestampMs={startTimestampMs}
+      />
+    </EventColumn>
+  ));
+}
+
 const EventColumn = styled(Timeline.Col)`
+  pointer-events: auto;
+
   place-items: stretch;
   display: grid;
   align-items: center;
@@ -62,23 +90,29 @@ const EventColumn = styled(Timeline.Col)`
   }
 `;
 
+type GraphicsVariantTrio =
+  | [GraphicsVariant]
+  | [GraphicsVariant, GraphicsVariant]
+  | [GraphicsVariant, GraphicsVariant, GraphicsVariant];
+
 function Event({
   frames,
   markerWidth,
+  setActiveTab,
   startTimestampMs,
 }: {
   frames: ReplayFrame[];
   markerWidth: number;
+  setActiveTab: ReturnType<typeof useActiveReplayTab>['setActiveTab'];
   startTimestampMs: number;
 }) {
-  const theme = useTheme();
   const {onMouseEnter, onMouseLeave, onClickTimestamp} = useCrumbHandlers();
-  const {setActiveTab} = useActiveReplayTab({});
 
   const buttons = frames.map((frame, i) => (
     <BreadcrumbItem
+      allowShowSnippet={false}
       frame={frame}
-      extraction={undefined}
+      showSnippet={false}
       key={i}
       onClick={() => {
         onClickTimestamp(frame);
@@ -88,55 +122,65 @@ function Event({
       onMouseLeave={onMouseLeave}
       startTimestampMs={startTimestampMs}
       onInspectorExpanded={() => {}}
+      onShowSnippet={() => {}}
     />
   ));
-  const title = <TooltipWrapper>{buttons}</TooltipWrapper>;
 
-  const overlayStyle = css`
-    /* We make sure to override existing styles */
-    padding: ${space(0.5)} !important;
-    max-width: 291px !important;
-    width: 291px;
+  // Web vital frames render an expandable JSON block that needs more room than
+  // the default tooltip width, otherwise its content wraps to a very tall sliver.
+  const hasWebVitalFrame = frames.some(isWebVitalFrame);
+  const tooltipWidth = hasWebVitalFrame ? 400 : 291;
+  const narrowWidth = hasWebVitalFrame ? 300 : 220;
 
-    @media screen and (max-width: ${theme.breakpoints.small}) {
-      max-width: 220px !important;
-    }
-  `;
+  // Scope the card's nested hoverable tooltips (e.g. the selector link's own
+  // tooltip in a User Click crumb) to their own hover-overlay delay group.
+  // Otherwise a nested tooltip opening snap-closes this card and unmounts the
+  // link out from under the cursor.
+  const title = (
+    <HoverOverlayGroupProvider>
+      <Container
+        // Cancels the overlay's own padding so the crumbs get the room instead.
+        data-tooltip-section
+        padding="xs"
+        // Viewport-based: the tooltip is portaled to the body, so it has no
+        // query container.
+        width={{zero: `${narrowWidth}px`, 'screen:sm': `${tooltipWidth}px`}}
+        maxHeight="80vh"
+        overflow="auto"
+      >
+        {buttons}
+      </Container>
+    </HoverOverlayGroupProvider>
+  );
 
   const firstFrame = frames.at(0);
 
   // We want to show the full variety of colors available.
-  const uniqueColors = uniq(frames.map(frame => getFrameDetails(frame).color));
+  const uniqueColorTokens = uniq(
+    frames.map(frame => getFrameDetails(frame).colorGraphicsToken)
+  );
 
   // We just need to stack up to 3 times
-  const frameCount = Math.min(uniqueColors.length, 3);
+  const frameCount = Math.min(uniqueColorTokens.length, 3);
 
   // Sort the frame colors by color priority
-  // Priority order: red300, yellow300, green300, purple300, gray300
-  const sortedUniqueColors = uniqueColors.sort(function (x, y) {
-    const colorOrder: Color[] = [
-      'red300',
-      'yellow300',
-      'green300',
-      'purple300',
-      'gray300',
-    ];
-    function getColorPos(c: Color) {
-      return colorOrder.indexOf(c);
-    }
-    return getColorPos(x) - getColorPos(y);
-  });
+  const colorOrder = [
+    'danger',
+    'warning',
+    'success',
+    'accent',
+    'neutral',
+  ] as readonly GraphicsVariant[];
+  const getColorPos = (c: GraphicsVariant) => colorOrder.indexOf(c);
+  const sortedUniqueColorTokens = uniqueColorTokens
+    .toSorted((x, y) => getColorPos(x) - getColorPos(y))
+    .slice(0, 3) as GraphicsVariantTrio;
 
   return (
     <IconPosition style={{marginLeft: `${markerWidth / 2}px`}}>
-      <Tooltip
-        title={title}
-        overlayStyle={overlayStyle}
-        containerDisplayMode="grid"
-        isHoverable
-      >
+      <Tooltip title={title} maxWidth="none" containerDisplayMode="grid">
         <IconNode
-          colors={sortedUniqueColors}
+          colorTokens={sortedUniqueColorTokens}
           frameCount={frameCount}
           onClick={() => {
             if (firstFrame) {
@@ -151,21 +195,21 @@ function Event({
 
 const IconPosition = styled('div')`
   position: absolute;
-  transform: translate(-50%);
+  translate: -50% 0;
 `;
 
 const getBackgroundGradient = ({
-  colors,
+  colorTokens,
   frameCount,
   theme,
 }: {
-  colors: Color[];
+  colorTokens: GraphicsVariantTrio;
   frameCount: number;
   theme: Theme;
 }) => {
-  const c0 = theme[colors[0]!] ?? colors[0]!;
-  const c1 = theme[colors[1]!] ?? colors[1]! ?? c0;
-  const c2 = theme[colors[2]!] ?? colors[2]! ?? c1;
+  const c0 = theme.tokens.graphics[colorTokens[0]].vibrant;
+  const c1 = colorTokens[1] ? theme.tokens.graphics[colorTokens[1]].vibrant : c0;
+  const c2 = colorTokens[2] ? theme.tokens.graphics[colorTokens[2]].vibrant : c1;
 
   if (frameCount === 1) {
     return `background: ${c0};`;
@@ -190,7 +234,7 @@ const getBackgroundGradient = ({
     );`;
 };
 
-const IconNode = styled('button')<{colors: Color[]; frameCount: number}>`
+const IconNode = styled('button')<{colorTokens: GraphicsVariantTrio; frameCount: number}>`
   padding: 0;
   border: none;
   grid-column: 1;
@@ -198,13 +242,8 @@ const IconNode = styled('button')<{colors: Color[]; frameCount: number}>`
   width: ${p => NODE_SIZES[p.frameCount - 1]}px;
   height: ${p => NODE_SIZES[p.frameCount - 1]}px;
   border-radius: 50%;
-  color: ${p => p.theme.white};
+  color: ${p => p.theme.colors.white};
   ${getBackgroundGradient}
-  box-shadow: ${p => p.theme.dropShadowLight};
+  box-shadow: ${p => p.theme.shadow.low};
   user-select: none;
-`;
-
-const TooltipWrapper = styled('div')`
-  max-height: 80vh;
-  overflow: auto;
 `;

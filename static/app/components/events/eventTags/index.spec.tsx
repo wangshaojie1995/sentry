@@ -6,19 +6,13 @@ import {textWithMarkupMatcher} from 'sentry-test/utils';
 
 import {EventTags} from 'sentry/components/events/eventTags';
 
-describe('event tags', function () {
-  const {organization, project} = initializeOrg({
-    organization: {
-      relayPiiConfig: null,
-    },
-  });
+describe('event tags', () => {
+  const {organization, project} = initializeOrg({organization: {relayPiiConfig: null}});
 
-  it('display redacted tags', async function () {
+  it('display redacted tags', async () => {
     const event = EventFixture({
       tags: null,
-      _meta: {
-        tags: {'': {rem: [['project:2', 'x']]}},
-      },
+      _meta: {tags: {'': {rem: [['project:2', 'x']]}}},
     });
 
     render(<EventTags projectSlug={project.slug} event={event} />, {organization});
@@ -33,7 +27,7 @@ describe('event tags', function () {
     ).toBeInTheDocument(); // tooltip description
   });
 
-  it('display redacted "app.device" tag', async function () {
+  it('display redacted "app.device" tag', async () => {
     const tags = [
       {key: 'app.device', value: null},
       {key: 'device.family', value: 'iOS'},
@@ -41,15 +35,7 @@ describe('event tags', function () {
 
     const event = EventFixture({
       tags,
-      _meta: {
-        tags: {
-          '0': {
-            value: {
-              '': {rem: [['project:2', 'x']]},
-            },
-          },
-        },
-      },
+      _meta: {tags: {'0': {value: {'': {rem: [['project:2', 'x']]}}}}},
     });
 
     MockApiClient.addMockResponse({
@@ -58,9 +44,8 @@ describe('event tags', function () {
     });
 
     render(<EventTags projectSlug={project.slug} event={event} />, {organization});
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
 
-    expect(screen.getByText('device.family')).toBeInTheDocument();
+    expect(await screen.findByText('device.family')).toBeInTheDocument();
     expect(screen.getByText('iOS')).toBeInTheDocument();
 
     expect(screen.getByText('app.device')).toBeInTheDocument();
@@ -75,12 +60,10 @@ describe('event tags', function () {
     ).toBeInTheDocument(); // tooltip description
   });
 
-  it('transaction tag links to transaction overview', async function () {
+  it('transaction tag links to transaction overview', async () => {
     const tags = [{key: 'transaction', value: 'mytransaction'}];
 
-    const event = EventFixture({
-      tags,
-    });
+    const event = EventFixture({tags});
 
     MockApiClient.addMockResponse({
       url: `/projects/${organization.slug}/${project.slug}/`,
@@ -88,12 +71,11 @@ describe('event tags', function () {
     });
 
     render(<EventTags projectSlug={project.slug} event={event} />, {organization});
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
 
-    expect(screen.getByText('mytransaction')).toBeInTheDocument();
+    expect(await screen.findByText('mytransaction')).toBeInTheDocument();
     expect(screen.getByRole('link')).toHaveAttribute(
       'href',
-      `/organizations/${organization.slug}/performance/summary/?project=1&referrer=event-tags-table&transaction=mytransaction`
+      `/organizations/${organization.slug}/insights/summary/?project=1&referrer=event-tags-table&transaction=mytransaction`
     );
   });
 });

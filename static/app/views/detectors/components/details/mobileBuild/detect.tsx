@@ -1,0 +1,147 @@
+import {Fragment} from 'react';
+
+import {DescriptionList} from '@sentry/scraps/descriptionList';
+import {Flex, Grid, Stack} from '@sentry/scraps/layout';
+import {Heading, Text} from '@sentry/scraps/text';
+
+import {FilterWrapper} from 'sentry/components/searchQueryBuilder/formattedQuery';
+import {Container} from 'sentry/components/workflowEngine/ui/container';
+import {t} from 'sentry/locale';
+import {
+  DETECTOR_PRIORITY_LEVEL_TO_PRIORITY_LEVEL,
+  DetectorPriorityLevel,
+} from 'sentry/types/workflowEngine/dataConditions';
+import type {
+  MetricCondition,
+  PreprodDetector,
+} from 'sentry/types/workflowEngine/detectors';
+import {PriorityDot} from 'sentry/views/detectors/components/priorityDot';
+import {
+  bytesToMB,
+  getDisplayUnit,
+  getMeasurementLabel,
+  getMetricLabel,
+} from 'sentry/views/settings/project/preprod/types';
+
+function getConditionLabel({condition}: {condition: MetricCondition}) {
+  switch (condition.conditionResult) {
+    case DetectorPriorityLevel.OK:
+      return t('Resolved');
+    case DetectorPriorityLevel.LOW:
+      return t('Low');
+    case DetectorPriorityLevel.MEDIUM:
+      return t('Medium');
+    case DetectorPriorityLevel.HIGH:
+      return t('High');
+    default:
+      return t('Unknown');
+  }
+}
+
+function formatComparisonValue(
+  comparison: MetricCondition['comparison'],
+  thresholdType: PreprodDetector['config']['thresholdType']
+): string {
+  if (typeof comparison !== 'number') {
+    return '';
+  }
+  if (thresholdType === 'relative_diff') {
+    return String(comparison);
+  }
+  return String(bytesToMB(comparison));
+}
+
+function getConditionDescription({
+  condition,
+  thresholdType,
+}: {
+  condition: MetricCondition;
+  thresholdType: PreprodDetector['config']['thresholdType'];
+}) {
+  const comparisonValue = formatComparisonValue(condition.comparison, thresholdType);
+  const unit = getDisplayUnit(thresholdType);
+
+  if (condition.conditionResult === DetectorPriorityLevel.OK) {
+    return t('Below or equal to %(value)s%(unit)s', {value: comparisonValue, unit});
+  }
+
+  return t('Above %(value)s%(unit)s', {value: comparisonValue, unit});
+}
+
+function DetectorPriorities({detector}: {detector: PreprodDetector}) {
+  const conditions = detector.conditionGroup?.conditions || [];
+
+  return (
+    <Grid columns="auto 1fr" gap="sm lg" align="start">
+      {conditions.map((condition, index) => (
+        <Fragment key={index}>
+          <Flex align="center" gap="sm">
+            <PriorityDot
+              priority={
+                condition.conditionResult === DetectorPriorityLevel.OK
+                  ? 'resolved'
+                  : DETECTOR_PRIORITY_LEVEL_TO_PRIORITY_LEVEL[
+                      condition.conditionResult as keyof typeof DETECTOR_PRIORITY_LEVEL_TO_PRIORITY_LEVEL
+                    ]
+              }
+            />
+            <Text>{getConditionLabel({condition})}</Text>
+          </Flex>
+          <Text>
+            {getConditionDescription({
+              condition,
+              thresholdType: detector.config.thresholdType,
+            })}
+          </Text>
+        </Fragment>
+      ))}
+    </Grid>
+  );
+}
+
+export function MobileBuildDetectorDetailsDetect({
+  detector,
+}: {
+  detector: PreprodDetector;
+}) {
+  const filters: Array<{key: string; value: string}> = [];
+
+  return (
+    <Container>
+      <Stack gap="md">
+        <Flex gap="xs" align="baseline">
+          <Heading as="h4">{t('Measurement:')}</Heading>
+          <Text wordBreak="break-all">{getMetricLabel(detector.config.measurement)}</Text>
+        </Flex>
+        <Flex gap="xs" align="baseline">
+          <Heading as="h4">{t('Threshold Type:')}</Heading>
+          <Text wordBreak="break-all">
+            {getMeasurementLabel(detector.config.thresholdType)}
+          </Text>
+        </Flex>
+        {filters.length > 0 && (
+          <Fragment>
+            <Heading as="h4">{t('Filters:')}</Heading>
+            <DescriptionList gap="sm xs">
+              {filters.map((filter, index) => (
+                <Fragment key={index}>
+                  <DescriptionList.Term>{filter.key}</DescriptionList.Term>
+                  <DescriptionList.Details>
+                    <Flex>
+                      <FilterWrapper>{filter.value}</FilterWrapper>
+                    </Flex>
+                  </DescriptionList.Details>
+                </Fragment>
+              ))}
+            </DescriptionList>
+          </Fragment>
+        )}
+        <Flex gap="xs" align="baseline">
+          <Heading as="h4">{t('Threshold:')}</Heading>
+          <Text wordBreak="break-all">{t('Static threshold')}</Text>
+        </Flex>
+        <DetectorPriorities detector={detector} />
+      </Stack>
+    </Container>
+  );
+}

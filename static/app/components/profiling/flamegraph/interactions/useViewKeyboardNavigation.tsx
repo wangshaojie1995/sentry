@@ -21,10 +21,7 @@ function rafAnimation(
   cb: (easing: number) => void,
   done: () => void
 ) {
-  const time = {
-    start: 0,
-    total: 160,
-  };
+  const time = {start: 0, total: 160};
 
   function tick(now: number) {
     if (!time.start) {
@@ -55,7 +52,7 @@ export function useViewKeyboardNavigation(
 
   useEffect(() => {
     if (!view) {
-      return undefined;
+      return;
     }
 
     function onKeyDown(event: KeyboardEvent) {
@@ -172,5 +169,6 @@ export function useViewKeyboardNavigation(
       document.removeEventListener('keyup', onKeyUp, KEYDOWN_LISTENER_OPTIONS);
       document.removeEventListener('keydown', onKeyDown, KEYDOWN_LISTENER_OPTIONS);
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
   }, [view, canvasPoolManager, pixelInConfigSpace]);
 }

@@ -1,33 +1,42 @@
 import {DocIntegrationFixture} from 'sentry-fixture/docIntegration';
+import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import DocIntegrationDetailedView from 'sentry/views/settings/organizationIntegrations/docIntegrationDetailedView';
+import DocIntegrationDetailedView from './docIntegrationDetailedView';
 
-describe('DocIntegrationDetailedView', function () {
-  const {routerProps, organization} = initializeOrg();
+describe('DocIntegrationDetailedView', () => {
+  const organization = OrganizationFixture();
   const doc = DocIntegrationFixture();
 
-  beforeEach(function () {});
+  beforeEach(() => {
+    MockApiClient.clearMockResponses();
+  });
 
-  it('renders', async function () {
+  it('renders', async () => {
     const getMock = MockApiClient.addMockResponse({
       url: `/doc-integrations/${doc.slug}/`,
       body: doc,
     });
-    render(
-      <DocIntegrationDetailedView
-        {...routerProps}
-        organization={organization}
-        params={{integrationSlug: doc.slug}}
-      />
-    );
-    await tick();
+    render(<DocIntegrationDetailedView />, {
+      organization,
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/document-integrations/${doc.slug}`,
+        },
+        route: '/settings/:orgId/document-integrations/:integrationSlug',
+      },
+    });
+
+    expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', {name: doc.name, level: 1})
+    ).toBeInTheDocument();
 
     expect(getMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
 
-    const docLink = screen.getByTestId('learn-more');
+    const docLink = screen.getByRole('link', {name: 'Learn More'});
     expect(docLink).toBeInTheDocument();
     expect(docLink).toHaveAttribute('href', doc.url);
 

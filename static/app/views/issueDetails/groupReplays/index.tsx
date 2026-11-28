@@ -1,26 +1,31 @@
-import Feature from 'sentry/components/acl/feature';
-import {Alert} from 'sentry/components/alert';
-import * as Layout from 'sentry/components/layouts/thirds';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {Alert} from '@sentry/scraps/alert';
+import {Stack} from '@sentry/scraps/layout';
+
+import {Feature} from 'sentry/components/acl/feature';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useParams} from 'sentry/utils/useParams';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useGroupId} from 'sentry/views/issueDetails/groupIdContext';
 import {useGroup} from 'sentry/views/issueDetails/useGroup';
 
-import GroupReplays from './groupReplays';
+import {GroupReplays} from './groupReplays';
 
 function renderNoAccess() {
   return (
-    <Layout.Page withPadding>
-      <Alert type="warning">{t("You don't have access to this feature")}</Alert>
-    </Layout.Page>
+    <Stack flex={1} padding="2xl 3xl">
+      <Alert.Container>
+        <Alert variant="warning" showIcon={false}>
+          {t("You don't have access to this feature")}
+        </Alert>
+      </Alert.Container>
+    </Stack>
   );
 }
 
 function GroupReplaysWithGroup() {
-  const params = useParams<{groupId: string}>();
-  const {data: group, isPending, isError, refetch} = useGroup({groupId: params.groupId});
+  const groupId = useGroupId();
+  const {data: group, isPending, isError, refetch} = useGroup({groupId});
 
   if (isPending) {
     return <LoadingIndicator />;
@@ -33,7 +38,7 @@ function GroupReplaysWithGroup() {
   return <GroupReplays group={group} />;
 }
 
-function GroupReplaysContainer() {
+export default function GroupReplaysContainer() {
   const organization = useOrganization();
 
   return (
@@ -46,5 +51,3 @@ function GroupReplaysContainer() {
     </Feature>
   );
 }
-
-export default GroupReplaysContainer;

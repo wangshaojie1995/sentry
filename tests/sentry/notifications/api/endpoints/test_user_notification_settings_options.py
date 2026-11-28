@@ -16,11 +16,11 @@ class UserNotificationSettingsOptionsBaseTest(APITestCase):
 
 @control_silo_test
 class UserNotificationSettingsOptionsGetTest(UserNotificationSettingsOptionsBaseTest):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(self.user)
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         other_user = self.create_user()
         NotificationSettingOption.objects.create(
             user_id=self.user.id,
@@ -56,7 +56,7 @@ class UserNotificationSettingsOptionsGetTest(UserNotificationSettingsOptionsBase
         response = self.get_success_response("me").data
         assert len(response) == 2
 
-    def test_invalid_type(self):
+    def test_invalid_type(self) -> None:
         response = self.get_error_response(
             "me",
             type="invalid",
@@ -69,11 +69,11 @@ class UserNotificationSettingsOptionsGetTest(UserNotificationSettingsOptionsBase
 class UserNotificationSettingsOptionsPutTest(UserNotificationSettingsOptionsBaseTest):
     method = "PUT"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(self.user)
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         response = self.get_success_response(
             "me",
             user_id=self.user.id,
@@ -92,8 +92,7 @@ class UserNotificationSettingsOptionsPutTest(UserNotificationSettingsOptionsBase
         )
         assert response.data["id"] == str(row.id)
 
-    def test_user_scope(self):
-
+    def test_user_scope(self) -> None:
         notification_settings = [
             NotificationSettingEnum.QUOTA,
             NotificationSettingEnum.QUOTA_WARNINGS,
@@ -104,6 +103,15 @@ class UserNotificationSettingsOptionsPutTest(UserNotificationSettingsOptionsBase
             NotificationSettingEnum.QUOTA_REPLAYS,
             NotificationSettingEnum.QUOTA_MONITOR_SEATS,
             NotificationSettingEnum.QUOTA_SPANS,
+            NotificationSettingEnum.QUOTA_LOG_BYTES,
+            NotificationSettingEnum.QUOTA_TRACE_METRIC_BYTES,
+            NotificationSettingEnum.QUOTA_SEER_USERS,
+            NotificationSettingEnum.QUOTA_SIZE_ANALYSIS,
+            NotificationSettingEnum.INBOX,
+            NotificationSettingEnum.INBOX_ASSIGNMENTS,
+            NotificationSettingEnum.INBOX_MENTIONS,
+            NotificationSettingEnum.INBOX_PULL_REQUESTS_READY,
+            NotificationSettingEnum.INBOX_COMPLETION_STATUS,
         ]
 
         # turn on notification settings
@@ -162,7 +170,7 @@ class UserNotificationSettingsOptionsPutTest(UserNotificationSettingsOptionsBase
                 "team_id": None,
             }
 
-    def test_invalid_scope_type(self):
+    def test_invalid_scope_type(self) -> None:
         response = self.get_error_response(
             "me",
             user_id=self.user.id,
@@ -174,7 +182,27 @@ class UserNotificationSettingsOptionsPutTest(UserNotificationSettingsOptionsBase
         )
         assert response.data["scopeType"] == ["Invalid scope type"]
 
-    def test_invalid_value(self):
+    def test_string_scope_identifier(self) -> None:
+        # The settings UI sends scope identifiers as strings
+        response = self.get_success_response(
+            "me",
+            user_id=self.user.id,
+            scope_type="organization",
+            scope_identifier=str(self.organization.id),
+            type="alerts",
+            status_code=status.HTTP_201_CREATED,
+            value="always",
+        )
+        row = NotificationSettingOption.objects.get(
+            user_id=self.user.id,
+            scope_type=NotificationScopeEnum.ORGANIZATION.value,
+            scope_identifier=self.organization.id,
+            type=NotificationSettingEnum.ISSUE_ALERTS.value,
+        )
+        assert response.data["id"] == str(row.id)
+        assert response.data["scopeIdentifier"] == str(self.organization.id)
+
+    def test_invalid_value(self) -> None:
         response = self.get_error_response(
             "me",
             user_id=self.user.id,
@@ -186,7 +214,7 @@ class UserNotificationSettingsOptionsPutTest(UserNotificationSettingsOptionsBase
         )
         assert response.data["value"] == ["Invalid value"]
 
-    def test_invalid_value_for_option(self):
+    def test_invalid_value_for_option(self) -> None:
         response = self.get_error_response(
             "me",
             user_id=self.user.id,
@@ -198,7 +226,32 @@ class UserNotificationSettingsOptionsPutTest(UserNotificationSettingsOptionsBase
         )
         assert response.data["nonFieldErrors"] == ["Invalid type for value"]
 
-    def test_reports(self):
+    def test_inbox_rejects_non_user_scope(self) -> None:
+        response = self.get_error_response(
+            "me",
+            user_id=self.user.id,
+            scope_type="organization",
+            scope_identifier=self.organization.id,
+            type=NotificationSettingEnum.INBOX_MENTIONS.value,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            value="never",
+        )
+        assert response.data["nonFieldErrors"] == ["Inbox settings only allow user scope"]
+        assert not NotificationSettingOption.objects.filter(user_id=self.user.id).exists()
+
+    def test_inbox_invalid_value(self) -> None:
+        response = self.get_error_response(
+            "me",
+            user_id=self.user.id,
+            scope_type="user",
+            scope_identifier=self.user.id,
+            type=NotificationSettingEnum.INBOX_ASSIGNMENTS.value,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            value=NotificationSettingsOptionEnum.SUBSCRIBE_ONLY.value,
+        )
+        assert response.data["nonFieldErrors"] == ["Invalid type for value"]
+
+    def test_reports(self) -> None:
         response = self.get_success_response(
             "me",
             user_id=self.user.id,

@@ -1,21 +1,19 @@
 import type React from 'react';
 import {createContext, Fragment, useCallback, useContext, useState} from 'react';
-import type {Theme} from '@emotion/react';
+import {IconClose} from '@sentry/icons/close';
 
-import {Alert} from 'sentry/components/alert';
-import {IconClose} from 'sentry/icons';
+import {Alert} from '@sentry/scraps/alert';
+import type {AlertVariant} from '@sentry/scraps/theme';
+
 import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
 
-type PageAlertType = keyof Theme['alert'];
-
-export enum DismissId {
+enum DismissId {
   RESOURCE_SIZE_ALERT = 0,
-  CACHE_SDK_UPDATE_ALERT = 1,
 }
 
-export type PageAlertOptions = {
+type PageAlertOptions = {
   message: React.ReactNode | undefined;
-  type: PageAlertType;
+  variant: AlertVariant;
   dismissId?: DismissId;
 };
 
@@ -26,8 +24,8 @@ type PageAlertSetter = (
   options?: Pick<PageAlertOptions, 'dismissId'>
 ) => void;
 
-const pageErrorContext = createContext<{
-  setPageError: PageAlertSetter;
+const PageErrorContext = createContext<{
+  setPageDanger: PageAlertSetter;
   setPageInfo: PageAlertSetter;
   setPageMuted: PageAlertSetter;
   setPageSuccess: PageAlertSetter;
@@ -35,7 +33,7 @@ const pageErrorContext = createContext<{
   pageAlert?: PageAlertOptions;
 }>({
   pageAlert: undefined,
-  setPageError: (_: React.ReactNode | undefined) => {},
+  setPageDanger: (_: React.ReactNode | undefined) => {},
   setPageInfo: (_: React.ReactNode | undefined) => {},
   setPageMuted: (_: React.ReactNode | undefined) => {},
   setPageSuccess: (_: React.ReactNode | undefined) => {},
@@ -46,49 +44,94 @@ export function PageAlertProvider({children}: {children: React.ReactNode}) {
   const [pageAlert, setPageAlert] = useState<PageAlertOptions | undefined>();
 
   const setPageInfo: PageAlertSetter = useCallback((message, options) => {
-    setPageAlert({message, type: 'info', ...options});
+    setPageAlert(prev => {
+      if (
+        prev?.message === message &&
+        prev?.variant === 'info' &&
+        prev?.dismissId === options?.dismissId
+      ) {
+        return prev;
+      }
+      return {message, variant: 'info', ...options};
+    });
   }, []);
 
   const setPageMuted: PageAlertSetter = useCallback((message, options) => {
-    setPageAlert({message, type: 'muted', ...options});
+    setPageAlert(prev => {
+      if (
+        prev?.message === message &&
+        prev?.variant === 'muted' &&
+        prev?.dismissId === options?.dismissId
+      ) {
+        return prev;
+      }
+      return {message, variant: 'muted', ...options};
+    });
   }, []);
 
   const setPageSuccess: PageAlertSetter = useCallback((message, options) => {
-    setPageAlert({message, type: 'success', ...options});
+    setPageAlert(prev => {
+      if (
+        prev?.message === message &&
+        prev?.variant === 'success' &&
+        prev?.dismissId === options?.dismissId
+      ) {
+        return prev;
+      }
+      return {message, variant: 'success', ...options};
+    });
   }, []);
 
   const setPageWarning: PageAlertSetter = useCallback((message, options) => {
-    setPageAlert({message, type: 'warning', ...options});
+    setPageAlert(prev => {
+      if (
+        prev?.message === message &&
+        prev?.variant === 'warning' &&
+        prev?.dismissId === options?.dismissId
+      ) {
+        return prev;
+      }
+      return {message, variant: 'warning', ...options};
+    });
   }, []);
 
-  const setPageError: PageAlertSetter = useCallback((message, options) => {
-    setPageAlert({message, type: 'error', ...options});
+  const setPageDanger: PageAlertSetter = useCallback((message, options) => {
+    setPageAlert(prev => {
+      if (
+        prev?.message === message &&
+        prev?.variant === 'danger' &&
+        prev?.dismissId === options?.dismissId
+      ) {
+        return prev;
+      }
+      return {message, variant: 'danger', ...options};
+    });
   }, []);
 
   return (
-    <pageErrorContext.Provider
+    <PageErrorContext
       value={{
         pageAlert,
         setPageInfo,
         setPageMuted,
         setPageSuccess,
         setPageWarning,
-        setPageError,
+        setPageDanger,
       }}
     >
       {children}
-    </pageErrorContext.Provider>
+    </PageErrorContext>
   );
 }
 
 export function PageAlert() {
-  const {pageAlert} = useContext(pageErrorContext);
+  const {pageAlert} = useContext(PageErrorContext);
   const [dismissedAlerts, setDismissedAlerts] = useLocalStorageState<number[]>(
     localStorageKey,
     []
   );
 
-  if (!pageAlert || !pageAlert.message) {
+  if (!pageAlert?.message) {
     return null;
   }
 
@@ -107,15 +150,16 @@ export function PageAlert() {
   };
 
   return (
-    <Alert
-      type={pageAlert.type}
-      data-test-id="page-error-alert"
-      showIcon
-      trailingItems={dismissId && <IconClose size="sm" onClick={handleDismiss} />}
-    >
-      <Fragment>{message}</Fragment>
-    </Alert>
+    <Alert.Container>
+      <Alert
+        variant={pageAlert.variant}
+        data-test-id="page-error-alert"
+        trailingItems={dismissId && <IconClose size="sm" onClick={handleDismiss} />}
+      >
+        <Fragment>{message}</Fragment>
+      </Alert>
+    </Alert.Container>
   );
 }
 
-export const usePageAlert = () => useContext(pageErrorContext);
+export const usePageAlert = () => useContext(PageErrorContext);

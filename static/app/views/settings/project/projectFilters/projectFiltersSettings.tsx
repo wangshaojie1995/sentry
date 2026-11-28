@@ -1,6 +1,6 @@
-import {Component, Fragment, useCallback} from 'react';
-import {css} from '@emotion/react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
 import iconAndroid from 'sentry-logos/logo-android.svg';
 import iconChrome from 'sentry-logos/logo-chrome.svg';
 import iconEdgeLegacy from 'sentry-logos/logo-edge-old.svg';
@@ -8,40 +8,40 @@ import iconFirefox from 'sentry-logos/logo-firefox.svg';
 import iconIe from 'sentry-logos/logo-ie.svg';
 import iconOpera from 'sentry-logos/logo-opera.svg';
 import iconSafari from 'sentry-logos/logo-safari.svg';
+import {z} from 'zod';
 
-import Access from 'sentry/components/acl/access';
-import Feature from 'sentry/components/acl/feature';
-import FeatureDisabled from 'sentry/components/acl/featureDisabled';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import FieldFromConfig from 'sentry/components/forms/fieldFromConfig';
-import FieldHelp from 'sentry/components/forms/fieldGroup/fieldHelp';
-import FieldLabel from 'sentry/components/forms/fieldGroup/fieldLabel';
-import type {FormProps} from 'sentry/components/forms/form';
-import Form from 'sentry/components/forms/form';
-import FormField from 'sentry/components/forms/formField';
-import JsonForm from 'sentry/components/forms/jsonForm';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Link from 'sentry/components/links/link';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelAlert from 'sentry/components/panels/panelAlert';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import PanelItem from 'sentry/components/panels/panelItem';
-import Switch from 'sentry/components/switchButton';
-import filterGroups, {
-  customFilterFields,
-  getOptionsData,
-} from 'sentry/data/forms/inboundFilters';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {
+  AutoSaveForm,
+  defaultFormOptions,
+  FieldGroup,
+  FormSearch,
+  useScrapsForm,
+} from '@sentry/scraps/form';
+import {Flex, Grid, Stack} from '@sentry/scraps/layout';
+import {ExternalLink, Link} from '@sentry/scraps/link';
+import {Switch} from '@sentry/scraps/switch';
+import {toast} from '@sentry/scraps/toast';
+
+import {Access} from 'sentry/components/acl/access';
+import {Feature} from 'sentry/components/acl/feature';
+import {FeatureDisabled} from 'sentry/components/acl/featureDisabled';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {PanelAlert} from 'sentry/components/panels/panelAlert';
 import {t, tct} from 'sentry/locale';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import {space} from 'sentry/styles/space';
-import type {Project} from 'sentry/types/project';
+import type {Organization} from 'sentry/types/organization';
+import type {DetailedProject} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import useOrganization from 'sentry/utils/useOrganization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {makeDetailedProjectApiOptions} from 'sentry/utils/project/useDetailedProject';
+import {useUpdateProject} from 'sentry/utils/project/useUpdateProject';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {CustomFilters} from './customFilters';
 
 const filterDescriptions = {
   'browser-extensions': {
@@ -52,7 +52,7 @@ const filterDescriptions = {
   },
   localhost: {
     label: t('Filter out events coming from localhost'),
-    help: 'This applies to both IPv4 (``127.0.0.1``) and IPv6 (``::1``) addresses.',
+    help: t('This applies to both IPv4 (``127.0.0.1``) and IPv6 (``::1``) addresses.'),
   },
   'filtered-transaction': {
     label: t('Filter out health check transactions'),
@@ -83,13 +83,13 @@ const LEGACY_BROWSER_SUBFILTERS = {
   chrome: {
     icon: iconChrome,
     title: 'Chrome',
-    helpText: 'Version 63 and lower',
+    helpText: 'Version 110 and lower',
     legacy: false,
   },
   safari: {
     icon: iconSafari,
     title: 'Safari',
-    helpText: 'Version 11 and lower',
+    helpText: 'Version 15 and lower',
     legacy: false,
   },
   safari_pre_6: {
@@ -101,7 +101,7 @@ const LEGACY_BROWSER_SUBFILTERS = {
   firefox: {
     icon: iconFirefox,
     title: 'Firefox',
-    helpText: 'Version 66 and lower',
+    helpText: 'Version 110 and lower',
     legacy: false,
   },
   android: {
@@ -119,7 +119,7 @@ const LEGACY_BROWSER_SUBFILTERS = {
   edge: {
     icon: iconEdgeLegacy,
     title: 'Edge',
-    helpText: 'Version 78 and lower',
+    helpText: 'Version 110 and lower',
     legacy: false,
   },
   edge_pre_79: {
@@ -161,7 +161,7 @@ const LEGACY_BROWSER_SUBFILTERS = {
   opera: {
     icon: iconOpera,
     title: 'Opera',
-    helpText: 'Version 50 and lower',
+    helpText: 'Version 99 and lower',
     legacy: false,
   },
   opera_pre_15: {
@@ -184,264 +184,489 @@ const LEGACY_BROWSER_SUBFILTERS = {
   },
 };
 
-type FormFieldProps = React.ComponentProps<typeof FormField>;
+type LegacyBrowserSubfilterKeys = Array<keyof typeof LEGACY_BROWSER_SUBFILTERS>;
 
-type RowProps = {
-  data: {
-    active: string[] | boolean;
-  };
-  onToggle: (
-    data: RowProps['data'],
-    filters: RowState['subfilters'],
-    event: React.MouseEvent
-  ) => void;
-  disabled?: boolean;
-};
-
-type RowState = {
-  error: boolean | Error;
-  loading: boolean;
-  subfilters: Set<string>;
-};
-
-class LegacyBrowserFilterRow extends Component<RowProps, RowState> {
-  constructor(props: RowProps) {
-    super(props);
-
-    let initialSubfilters: any;
-    if (props.data.active === true) {
-      initialSubfilters = new Set(
-        Object.keys(LEGACY_BROWSER_SUBFILTERS).filter(
-          key =>
-            !LEGACY_BROWSER_SUBFILTERS[key as keyof typeof LEGACY_BROWSER_SUBFILTERS]
-              .legacy
-        )
-      );
-    } else if (props.data.active === false) {
-      initialSubfilters = new Set<string>();
-    } else {
-      initialSubfilters = new Set(props.data.active);
-    }
-
-    this.state = {
-      loading: false,
-      error: false,
-      subfilters: initialSubfilters,
-    };
-  }
-
-  handleToggleSubfilters = (subfilter: boolean, e: React.MouseEvent) => {
-    let {subfilters} = this.state;
-
-    if (subfilter === true) {
-      subfilters = new Set(
-        Object.keys(LEGACY_BROWSER_SUBFILTERS).filter(
-          key =>
-            !LEGACY_BROWSER_SUBFILTERS[key as keyof typeof LEGACY_BROWSER_SUBFILTERS]
-              .legacy
-        )
-      );
-    } else if (subfilter === false) {
-      subfilters = new Set();
-    } else if (subfilters.has(subfilter)) {
-      subfilters.delete(subfilter);
-    } else {
-      subfilters.add(subfilter);
-    }
-
-    this.setState(
-      {
-        subfilters: new Set(subfilters),
-      },
-      () => {
-        this.props.onToggle(this.props.data, subfilters, e);
-      }
-    );
-  };
-
-  render() {
-    const {disabled} = this.props;
-    return (
-      <div>
-        <div>
-          <BulkFilter>
-            <FieldLabel disabled={disabled}>
-              {t('Filter out legacy browsers')}:
-            </FieldLabel>
-            <ButtonBar gap={1}>
-              <Button
-                priority="link"
-                borderless
-                onClick={this.handleToggleSubfilters.bind(this, true)}
-                disabled={disabled}
-              >
-                {t('All')}
-              </Button>
-              <Button
-                priority="link"
-                borderless
-                onClick={this.handleToggleSubfilters.bind(this, false)}
-                disabled={disabled}
-              >
-                {t('None')}
-              </Button>
-            </ButtonBar>
-          </BulkFilter>
-          <FieldHelp>
-            {t(
-              'The browser versions filtered out will be periodically evaluated and updated.'
-            )}
-          </FieldHelp>
-        </div>
-        <FilterGrid>
-          {Object.keys(LEGACY_BROWSER_SUBFILTERS)
-            .filter(key => {
-              // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-              if (!LEGACY_BROWSER_SUBFILTERS[key].legacy) {
-                return true;
-              }
-              return this.state.subfilters.has(key);
-            })
-            .map(key => {
-              // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-              const subfilter = LEGACY_BROWSER_SUBFILTERS[key];
-              return (
-                <FilterGridItem key={key}>
-                  <FilterGridIcon src={subfilter.icon} />
-                  <div>
-                    <FilterTitle>{subfilter.title}</FilterTitle>
-                    <FilterDescription>{subfilter.helpText}</FilterDescription>
-                  </div>
-                  <Switch
-                    aria-label={`${subfilter.title} ${subfilter.helpText}`}
-                    isActive={this.state.subfilters.has(key)}
-                    isDisabled={disabled}
-                    css={css`
-                      flex-shrink: 0;
-                      margin-left: 6;
-                    `}
-                    toggle={this.handleToggleSubfilters.bind(this, key)}
-                    size="lg"
-                  />
-                </FilterGridItem>
-              );
-            })}
-        </FilterGrid>
-      </div>
-    );
-  }
-}
-
-function CustomFilters({project, disabled}: {disabled: boolean; project: Project}) {
-  return (
-    <Feature
-      features="projects:custom-inbound-filters"
-      hookName="feature-disabled:custom-inbound-filters"
-      project={project}
-      renderDisabled={({children, ...props}) => {
-        if (typeof children === 'function') {
-          return children({
-            ...props,
-            renderDisabled: p => (
-              <FeatureDisabled
-                featureName={t('Custom Inbound Filters')}
-                features={p.features}
-                alert={PanelAlert}
-                message={t(
-                  'Release and Error Message filtering are not enabled on your Sentry installation'
-                )}
-              />
-            ),
-          });
-        }
-        return null;
-      }}
-    >
-      {({hasFeature, organization, renderDisabled, ...featureProps}) => (
-        <Fragment>
-          {!hasFeature &&
-            typeof renderDisabled === 'function' &&
-            // XXX: children is set to null as we're doing tricksy things
-            // in the renderDisabled prop a few lines higher.
-            renderDisabled({
-              organization,
-              hasFeature,
-              children: null,
-              ...featureProps,
-            })}
-
-          {customFilterFields.map(field => (
-            <FieldFromConfig
-              key={field.name}
-              field={field}
-              disabled={disabled || !hasFeature}
-            />
-          ))}
-
-          {hasFeature && project.options?.['filters:error_messages'] && (
-            <PanelAlert type="warning" data-test-id="error-message-disclaimer">
-              {t(
-                "Minidumps, obfuscated or minified exceptions (ProGuard, errors in the minified production build of React), and Internet Explorer's i18n errors cannot be filtered by message."
-              )}
-            </PanelAlert>
-          )}
-        </Fragment>
-      )}
-    </Feature>
+function getActiveSubfilters(): string[] {
+  return Object.keys(LEGACY_BROWSER_SUBFILTERS).filter(
+    key =>
+      !LEGACY_BROWSER_SUBFILTERS[key as keyof typeof LEGACY_BROWSER_SUBFILTERS].legacy
   );
 }
 
-type Props = {
-  features: Set<string>;
-  params: {
-    projectId: string;
+function getInitialSubfilters(active: boolean | string[]): string[] {
+  switch (active) {
+    case true:
+      return getActiveSubfilters();
+    case false:
+      return [];
+    default:
+      return active;
+  }
+}
+
+function LegacyBrowserFilterRow({
+  subfilters,
+  disabled,
+  hintText,
+  indicator,
+  label,
+  onToggle,
+}: {
+  hintText: React.ReactNode;
+  label: React.ReactNode;
+  onToggle: (newSubfilters: string[]) => void;
+  subfilters: string[];
+  disabled?: boolean;
+  indicator?: React.ReactNode;
+}) {
+  const subfilterSet = new Set(subfilters);
+
+  const toggleSubfilter = (subfilter: string) => {
+    const newSet = new Set(subfilterSet);
+
+    if (newSet.has(subfilter)) {
+      newSet.delete(subfilter);
+    } else {
+      newSet.add(subfilter);
+    }
+
+    onToggle([...newSet]);
   };
-  project: Project;
-};
 
-type Filter = {
-  active: boolean | string[];
-  description: string;
-  hello: string;
-  id: string;
-  name: string;
-};
+  return (
+    <Stack flexGrow={1} width="100%">
+      <Flex align="center" gap="xs" justify="between">
+        <Flex align="center" gap="xs">
+          {label}
+          <Grid flow="column" align="center" gap="md">
+            <Button
+              variant="link"
+              onClick={() => onToggle(getActiveSubfilters())}
+              disabled={disabled}
+            >
+              {t('All')}
+            </Button>
+            <Button variant="link" onClick={() => onToggle([])} disabled={disabled}>
+              {t('None')}
+            </Button>
+          </Grid>
+        </Flex>
+        {indicator}
+      </Flex>
+      {hintText}
+      <Grid columns={{zero: '1fr', md: '1fr 1fr'}} gap="lg" paddingTop="xl">
+        {(Object.keys(LEGACY_BROWSER_SUBFILTERS) as LegacyBrowserSubfilterKeys)
+          .filter(key => {
+            if (!LEGACY_BROWSER_SUBFILTERS[key].legacy) {
+              return true;
+            }
+            return subfilterSet.has(key);
+          })
+          .map(key => {
+            const subfilter = LEGACY_BROWSER_SUBFILTERS[key];
+            return (
+              <FilterGridItem key={key}>
+                <FilterGridIcon src={subfilter.icon} />
+                <div>
+                  <FilterTitle>{subfilter.title}</FilterTitle>
+                  <FilterDescription>{subfilter.helpText}</FilterDescription>
+                </div>
+                <Switch
+                  aria-label={`${subfilter.title} ${subfilter.helpText}`}
+                  checked={subfilterSet.has(key)}
+                  disabled={disabled}
+                  onChange={() => toggleSubfilter(key)}
+                  size="lg"
+                />
+              </FilterGridItem>
+            );
+          })}
+      </Grid>
+    </Stack>
+  );
+}
 
-export function ProjectFiltersSettings({project, params, features}: Props) {
+const booleanFilterSchema = z.object({
+  'browser-extensions': z.boolean(),
+  localhost: z.boolean(),
+  'filtered-transaction': z.boolean(),
+  'web-crawlers': z.boolean(),
+});
+
+const projectBooleanSchema = z.object({
+  'filters:react-hydration-errors': z.boolean(),
+  'filters:chunk-load-error': z.boolean(),
+});
+
+const legacyBrowserSchema = z.object({'legacy-browsers': z.array(z.string())});
+
+const blacklistedIpsSchema = z.object({'filters:blacklisted_ips': z.string()});
+
+const customFiltersSchema = z.object({
+  'filters:releases': z.string(),
+  'filters:error_messages': z.string(),
+  'filters:log_messages': z.string(),
+  'filters:trace_metric_names': z.string(),
+});
+
+const newLineHelpText = t('Separate multiple entries with a newline.');
+const globHelpText = tct('Allows [link:glob pattern matching].', {
+  link: <ExternalLink href="https://en.wikipedia.org/wiki/Glob_(programming)" />,
+});
+
+function CustomFiltersForm({
+  project,
+  disabled,
+}: {
+  disabled: boolean;
+  project: DetailedProject;
+}) {
+  const updateProject = useUpdateProject(project);
+
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues: {
+      'filters:releases': String(project.options?.['filters:releases'] ?? ''),
+      'filters:error_messages': String(project.options?.['filters:error_messages'] ?? ''),
+      'filters:log_messages': String(project.options?.['filters:log_messages'] ?? ''),
+      'filters:trace_metric_names': String(
+        project.options?.['filters:trace_metric_names'] ?? ''
+      ),
+    },
+    validators: {onDynamic: customFiltersSchema},
+    onSubmit: ({value, formApi}) =>
+      updateProject
+        .mutateAsync({options: value})
+        .then(() => {
+          formApi.reset(value);
+          toast.success(t('Filter settings saved.'));
+        })
+        .catch(() => {
+          toast.error(t('Unable to save filter changes.'));
+        }),
+  });
+
+  return (
+    <form.AppForm form={form}>
+      <FormSearch route="/settings/:orgId/projects/:projectId/filters/">
+        <FieldGroup title={t('Custom Filters')}>
+          <Feature
+            features="projects:custom-inbound-filters"
+            overrideName="feature-disabled:custom-inbound-filters"
+            project={project}
+            renderDisabled={({children, ...props}) => {
+              if (typeof children === 'function') {
+                return children({
+                  ...props,
+                  renderDisabled: p => (
+                    <FeatureDisabled
+                      featureName={t('Custom Inbound Filters')}
+                      features={p.features}
+                      alert={PanelAlert}
+                      message={t(
+                        'Release and Error Message filtering are not enabled on your Sentry installation'
+                      )}
+                    />
+                  ),
+                });
+              }
+              return null;
+            }}
+          >
+            {({hasFeature, organization, renderDisabled, ...featureProps}) => (
+              <Fragment>
+                {!hasFeature &&
+                  typeof renderDisabled === 'function' &&
+                  renderDisabled({
+                    organization,
+                    hasFeature,
+                    children: null,
+                    ...featureProps,
+                  })}
+
+                <form.AppField name="filters:releases">
+                  {field => (
+                    <field.Layout.Row
+                      label={t('Releases')}
+                      hintText={
+                        <Fragment>
+                          {t('Filter events from these releases. ')}
+                          {newLineHelpText} {globHelpText}
+                        </Fragment>
+                      }
+                    >
+                      <field.TextArea
+                        value={field.state.value}
+                        onChange={field.handleChange}
+                        disabled={disabled || !hasFeature}
+                        monospace
+                        autosize
+                        rows={1}
+                        maxRows={10}
+                        placeholder="e.g. 1.* or [!3].[0-9].*"
+                      />
+                    </field.Layout.Row>
+                  )}
+                </form.AppField>
+
+                <form.AppField name="filters:error_messages">
+                  {field => (
+                    <field.Layout.Row
+                      label={t('Error Message')}
+                      hintText={
+                        <Fragment>
+                          {t('Filter events by error messages. ')}
+                          {newLineHelpText} {globHelpText}{' '}
+                          {t(
+                            'Exceptions are matched on "<type>: <message>", for example "TypeError: *".'
+                          )}
+                        </Fragment>
+                      }
+                    >
+                      <field.TextArea
+                        value={field.state.value}
+                        onChange={field.handleChange}
+                        disabled={disabled || !hasFeature}
+                        monospace
+                        autosize
+                        rows={1}
+                        maxRows={10}
+                        placeholder="e.g. TypeError* or *: integer division or modulo by zero"
+                      />
+                    </field.Layout.Row>
+                  )}
+                </form.AppField>
+
+                {organization.features.includes('ourlogs-ingestion') && (
+                  <form.AppField name="filters:log_messages">
+                    {field => (
+                      <field.Layout.Row
+                        label={t('Log Message')}
+                        hintText={
+                          <Fragment>
+                            {t('Filter logs by messages. ')}
+                            {newLineHelpText} {globHelpText}{' '}
+                            {t(
+                              'Logs are matched on "<message>", for example "Rate limit*".'
+                            )}
+                          </Fragment>
+                        }
+                      >
+                        <field.TextArea
+                          value={field.state.value}
+                          onChange={field.handleChange}
+                          disabled={disabled || !hasFeature}
+                          monospace
+                          autosize
+                          rows={1}
+                          maxRows={10}
+                          placeholder="e.g. Rate limit* or *connection"
+                        />
+                      </field.Layout.Row>
+                    )}
+                  </form.AppField>
+                )}
+
+                {organization.features.includes('tracemetrics-ingestion') && (
+                  <form.AppField name="filters:trace_metric_names">
+                    {field => (
+                      <field.Layout.Row
+                        label={t('Application Metrics')}
+                        hintText={
+                          <Fragment>
+                            {t('Filter application metrics by name. ')}
+                            {newLineHelpText} {globHelpText}{' '}
+                            {t(
+                              'Application metrics are matched on the metric name, for example "my_metric.*".'
+                            )}
+                          </Fragment>
+                        }
+                      >
+                        <field.TextArea
+                          value={field.state.value}
+                          onChange={field.handleChange}
+                          disabled={disabled || !hasFeature}
+                          monospace
+                          autosize
+                          rows={1}
+                          maxRows={10}
+                          placeholder="e.g. my_metric.*"
+                        />
+                      </field.Layout.Row>
+                    )}
+                  </form.AppField>
+                )}
+
+                {hasFeature && project.options?.['filters:error_messages'] && (
+                  <PanelAlert variant="warning" data-test-id="error-message-disclaimer">
+                    {t(
+                      "Minidumps, obfuscated or minified exceptions (ProGuard, errors in the minified production build of React), and Internet Explorer's i18n errors cannot be filtered by message."
+                    )}
+                  </PanelAlert>
+                )}
+              </Fragment>
+            )}
+          </Feature>
+
+          {!disabled && (
+            <Flex gap="sm" align="center">
+              <form.Subscribe selector={state => state.isDirty}>
+                {isDirty =>
+                  isDirty ? (
+                    <Alert variant="info">
+                      {t('Changing this filter will apply to all new events.')}
+                    </Alert>
+                  ) : null
+                }
+              </form.Subscribe>
+              <Flex gap="sm" justify="end" flexGrow={1}>
+                <form.ResetButton>{t('Cancel')}</form.ResetButton>
+                <form.SubmitButton>{t('Save')}</form.SubmitButton>
+              </Flex>
+            </Flex>
+          )}
+        </FieldGroup>
+      </FormSearch>
+    </form.AppForm>
+  );
+}
+
+type Props = {params: {projectId: string}; project: DetailedProject};
+
+type Filter = {active: boolean | string[]; description: string; id: string; name: string};
+
+type StandardFilterId = keyof z.infer<typeof booleanFilterSchema>;
+type ProjectBooleanFilterId = keyof z.infer<typeof projectBooleanSchema>;
+
+function StandardFilter({
+  description,
+  filter,
+  hasAccess,
+  organization,
+  project,
+  onUpdate,
+}: {
+  description: (typeof filterDescriptions)[keyof typeof filterDescriptions];
+  filter: Filter;
+  hasAccess: boolean;
+  onUpdate: (filterId: string, active: boolean | string[]) => boolean | string[];
+  organization: Organization;
+  project: DetailedProject;
+}) {
+  const name = filter.id as StandardFilterId;
+
+  return (
+    <AutoSaveForm
+      name={name}
+      schema={booleanFilterSchema}
+      initialValue={!!filter.active}
+      mutationOptions={{
+        mutationFn: (data: Record<StandardFilterId, boolean>) => {
+          trackAnalytics('settings.inbound_filter_updated', {
+            organization,
+            project_id: parseInt(project.id, 10),
+            filter: filter.id,
+            new_state: data[name] ? 'enabled' : 'disabled',
+          });
+          return fetchMutation({
+            url: getApiUrl(
+              '/projects/$organizationIdOrSlug/$projectIdOrSlug/filters/$filterId/',
+              {
+                path: {
+                  organizationIdOrSlug: organization.slug,
+                  projectIdOrSlug: project.slug,
+                  filterId: filter.id,
+                },
+              }
+            ),
+            method: 'PUT',
+            data: {active: data[name]},
+          });
+        },
+        onMutate: data => ({previousActive: onUpdate(filter.id, data[name])}),
+        onError: (_error, _data, context) => {
+          if (context) {
+            onUpdate(filter.id, context.previousActive);
+          }
+        },
+      }}
+    >
+      {field => (
+        <field.Layout.Row label={description.label} hintText={description.help}>
+          <field.Switch
+            checked={field.state.value}
+            onChange={field.handleChange}
+            disabled={!hasAccess}
+          />
+        </field.Layout.Row>
+      )}
+    </AutoSaveForm>
+  );
+}
+
+export function ProjectFiltersSettings({project, params}: Props) {
   const organization = useOrganization();
+  const queryClient = useQueryClient();
   const {projectId: projectSlug} = params;
-  const projectEndpoint = `/projects/${organization.slug}/${projectSlug}/`;
-  const filtersEndpoint = `${projectEndpoint}filters/`;
+  const detailedProjectQueryOptions = makeDetailedProjectApiOptions({
+    orgSlug: organization.slug,
+    projectSlug,
+  });
+  const {data: currentProject = project} = useQuery({
+    ...detailedProjectQueryOptions,
+    initialData: {headers: {}, json: project},
+  });
+
+  const updateProject = useUpdateProject(project);
+
+  // The API and Relay config follow `inbound-filters-v2`. The `-ui` flag rolls the
+  // table out on its own, so it only ever narrows where the table shows.
+  const showCustomFilters =
+    organization.features.includes('inbound-filters-v2') &&
+    organization.features.includes('inbound-filters-v2-ui');
+
+  const getProjectBooleanMutationOptions = <TName extends ProjectBooleanFilterId>({
+    name,
+  }: {
+    name: TName;
+  }) => ({
+    mutationFn: (data: Record<TName, boolean>) => {
+      trackAnalytics('settings.inbound_filter_updated', {
+        organization,
+        project_id: parseInt(project.id, 10),
+        filter: name,
+        new_state: data[name] ? 'enabled' : 'disabled',
+      });
+      return updateProject.mutateAsync({options: data});
+    },
+  });
+
+  const filterQueryOptions = apiOptions.as<Filter[]>()(
+    '/projects/$organizationIdOrSlug/$projectIdOrSlug/filters/',
+    {
+      path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: projectSlug},
+      staleTime: 0,
+    }
+  );
 
   const {
     data: filterListData,
     isPending,
     isError,
     refetch,
-  } = useApiQuery<Filter[]>([`/projects/${organization.slug}/${projectSlug}/filters/`], {
-    staleTime: 0,
-    gcTime: 0,
-  });
+  } = useQuery(filterQueryOptions);
 
   const filterList = filterListData ?? [];
 
-  const handleLegacyChange = useCallback(
-    ({
-      onChange,
-      onBlur,
-      event,
-      subfilters,
-    }: {
-      event: React.MouseEvent;
-      onBlur: FormFieldProps['onBlur'];
-      onChange: FormFieldProps['onChange'];
-      subfilters: RowState['subfilters'];
-    }) => {
-      onChange?.(subfilters, event);
-      onBlur?.(subfilters, event);
-    },
-    []
-  );
+  const updateFilterCache = (filterId: string, active: boolean | string[]) => {
+    const previous = filterList.find(f => f.id === filterId)?.active ?? false;
+    queryClient.setQueryData(filterQueryOptions.queryKey, prev =>
+      prev
+        ? {...prev, json: prev.json.map(f => (f.id === filterId ? {...f, active} : f))}
+        : prev
+    );
+    return previous;
+  };
 
   if (isPending) {
     return <LoadingIndicator />;
@@ -452,203 +677,221 @@ export function ProjectFiltersSettings({project, params, features}: Props) {
   }
 
   return (
-    <Access access={['project:write']} project={project}>
-      {({hasAccess}) => (
-        <Fragment>
-          <Panel>
-            <PanelHeader>{t('Filters')}</PanelHeader>
-            <PanelBody>
+    <FormSearch route="/settings/:orgId/projects/:projectId/filters/">
+      <Access access={['project:write']} project={project}>
+        {({hasAccess}) => (
+          <Fragment>
+            <FieldGroup title={t('Filters')}>
               {filterList.map(filter => {
-                const fieldProps = {
-                  name: filter.id,
-                  disabled: !hasAccess,
-                  // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-                  ...filterDescriptions[filter.id],
-                };
-
-                // Note by default, forms generate data in the format of:
-                // { [fieldName]: [value] }
-                // Endpoints for these filters expect data to be:
-                // { 'active': [value] }
-                return (
-                  <PanelItem key={filter.id} noPadding>
-                    <NestedForm
-                      apiMethod="PUT"
-                      apiEndpoint={`${filtersEndpoint}${filter.id}/`}
-                      initialData={{[filter.id]: filter.active}}
-                      saveOnBlur
-                      onFieldChange={(name, value) => {
-                        trackAnalytics('settings.inbound_filter_updated', {
-                          organization,
-                          project_id: parseInt(project.id, 10),
-                          filter: name,
-                          new_state:
-                            filter.id === 'legacy-browsers' && value instanceof Set
-                              ? [...value].sort().join(',')
-                              : value
-                                ? 'enabled'
-                                : 'disabled',
-                        });
+                if (filter.id === 'legacy-browsers') {
+                  return (
+                    <AutoSaveForm
+                      key={filter.id}
+                      name="legacy-browsers"
+                      schema={legacyBrowserSchema}
+                      initialValue={getInitialSubfilters(filter.active)}
+                      mutationOptions={{
+                        mutationFn: (data: {'legacy-browsers': string[]}) => {
+                          const newSubfilters = data['legacy-browsers'];
+                          trackAnalytics('settings.inbound_filter_updated', {
+                            organization,
+                            project_id: parseInt(project.id, 10),
+                            filter: filter.id,
+                            new_state: newSubfilters.toSorted().join(','),
+                          });
+                          return fetchMutation({
+                            url: getApiUrl(
+                              '/projects/$organizationIdOrSlug/$projectIdOrSlug/filters/$filterId/',
+                              {
+                                path: {
+                                  organizationIdOrSlug: organization.slug,
+                                  projectIdOrSlug: projectSlug,
+                                  filterId: filter.id,
+                                },
+                              }
+                            ),
+                            method: 'PUT',
+                            data: {subfilters: newSubfilters},
+                          });
+                        },
+                        onMutate: data => ({
+                          previousActive: updateFilterCache(
+                            filter.id,
+                            data['legacy-browsers']
+                          ),
+                        }),
+                        onError: (_error, _data, context) => {
+                          if (context) {
+                            updateFilterCache(filter.id, context.previousActive);
+                          }
+                        },
                       }}
                     >
-                      {filter.id !== 'legacy-browsers' ? (
-                        <FieldFromConfig
-                          key={filter.id}
-                          getData={data => ({active: data[filter.id]})}
-                          field={{
-                            type: 'boolean',
-                            ...fieldProps,
-                          }}
-                        />
-                      ) : (
-                        <FormField
-                          inline={false}
-                          {...fieldProps}
-                          getData={(data: any) => ({
-                            subfilters: [...data[filter.id]],
-                          })}
-                        >
-                          {({onChange, onBlur}: any) => (
+                      {field => (
+                        <field.Base disabled={!hasAccess}>
+                          {(baseProps, {indicator}) => (
                             <LegacyBrowserFilterRow
-                              key={filter.id}
-                              data={filter}
-                              disabled={!hasAccess}
-                              onToggle={(_data, subfilters, event) =>
-                                handleLegacyChange({onChange, onBlur, event, subfilters})
+                              subfilters={field.state.value}
+                              disabled={baseProps.disabled}
+                              hintText={
+                                <field.Meta.HintText>
+                                  {t(
+                                    'The browser versions filtered out will be periodically evaluated and updated.'
+                                  )}
+                                </field.Meta.HintText>
                               }
+                              indicator={indicator}
+                              label={
+                                <field.Meta.Label>
+                                  {t('Filter out legacy browsers')}
+                                </field.Meta.Label>
+                              }
+                              onToggle={newSubfilters => {
+                                field.handleChange(newSubfilters);
+                                baseProps.onBlur();
+                              }}
                             />
                           )}
-                        </FormField>
+                        </field.Base>
                       )}
-                    </NestedForm>
-                  </PanelItem>
+                    </AutoSaveForm>
+                  );
+                }
+
+                const desc =
+                  filterDescriptions[filter.id as keyof typeof filterDescriptions];
+                if (!desc) {
+                  return null;
+                }
+
+                return (
+                  <StandardFilter
+                    key={filter.id}
+                    description={desc}
+                    filter={filter}
+                    hasAccess={hasAccess}
+                    organization={organization}
+                    project={project}
+                    onUpdate={updateFilterCache}
+                  />
                 );
               })}
-              <PanelItem noPadding>
-                <NestedForm
-                  apiMethod="PUT"
-                  apiEndpoint={projectEndpoint}
-                  initialData={{
-                    'filters:react-hydration-errors':
-                      project.options?.['filters:react-hydration-errors'],
-                  }}
-                  saveOnBlur
-                  onFieldChange={(name, value) => {
-                    trackAnalytics('settings.inbound_filter_updated', {
-                      organization,
-                      project_id: parseInt(project.id, 10),
-                      filter: name,
-                      new_state: value ? 'enabled' : 'disabled',
-                    });
-                  }}
-                  onSubmitSuccess={(
-                    response // This will update our project context
-                  ) => ProjectsStore.onUpdateSuccess(response)}
-                >
-                  <FieldFromConfig
-                    getData={getOptionsData}
-                    field={{
-                      type: 'boolean',
-                      name: 'filters:react-hydration-errors',
-                      label: t('Filter out hydration errors'),
-                      help: tct(
-                        'React falls back to do a full re-render on a page. [replaySettings: Hydration Errors created from captured replays] are excluded from this setting.',
-                        {
-                          replaySettings: (
-                            <Link
-                              to={`/settings/${organization.slug}/projects/${project.slug}/replays/#sentry-replay_hydration_error_issues_help`}
-                            />
-                          ),
-                        }
-                      ),
-                      disabled: !hasAccess,
-                    }}
-                  />
-                </NestedForm>
-              </PanelItem>
-              <PanelItem noPadding>
-                <NestedForm
-                  apiMethod="PUT"
-                  apiEndpoint={projectEndpoint}
-                  initialData={{
-                    'filters:chunk-load-error':
-                      project.options?.['filters:chunk-load-error'],
-                  }}
-                  saveOnBlur
-                  onFieldChange={(name, value) => {
-                    trackAnalytics('settings.inbound_filter_updated', {
-                      organization,
-                      project_id: parseInt(project.id, 10),
-                      filter: name,
-                      new_state: value ? 'enabled' : 'disabled',
-                    });
-                  }}
-                  onSubmitSuccess={(
-                    response // This will update our project context
-                  ) => ProjectsStore.onUpdateSuccess(response)}
-                >
-                  <FieldFromConfig
-                    getData={getOptionsData}
-                    field={{
-                      type: 'boolean',
-                      name: 'filters:chunk-load-error',
-                      label: t('Filter out ChunkLoadError(s)'),
-                      help: t(
-                        "ChunkLoadErrors can happen in Webpack-powered applications when code chunks can't be found on the server. This often occurs during a redeploy of the website while users have the old page open. A page refresh usually resolves the issue."
-                      ),
-                      disabled: !hasAccess,
-                    }}
-                  />
-                </NestedForm>
-              </PanelItem>
-            </PanelBody>
-          </Panel>
 
-          <Form
-            apiMethod="PUT"
-            apiEndpoint={projectEndpoint}
-            initialData={project.options}
-            saveOnBlur
-            onSubmitSuccess={response =>
-              // This will update our project context
-              ProjectsStore.onUpdateSuccess(response)
-            }
-          >
-            <JsonForm
-              features={features}
-              forms={filterGroups}
-              disabled={!hasAccess}
-              renderFooter={() => (
-                <CustomFilters disabled={!hasAccess} project={project} />
-              )}
-            />
-          </Form>
-        </Fragment>
-      )}
-    </Access>
+              <AutoSaveForm
+                name="filters:react-hydration-errors"
+                schema={projectBooleanSchema}
+                initialValue={
+                  !!currentProject.options?.['filters:react-hydration-errors']
+                }
+                mutationOptions={getProjectBooleanMutationOptions({
+                  name: 'filters:react-hydration-errors',
+                })}
+              >
+                {field => (
+                  <field.Layout.Row
+                    label={t('Filter out hydration errors')}
+                    hintText={tct(
+                      'React falls back to do a full re-render on a page. [replaySettings: Hydration Errors created from captured replays] are excluded from this setting.',
+                      {
+                        replaySettings: (
+                          <Link
+                            to={`/settings/${organization.slug}/projects/${currentProject.slug}/replays/#sentry-replay_hydration_error_issues_help`}
+                          />
+                        ),
+                      }
+                    )}
+                  >
+                    <field.Switch
+                      checked={field.state.value}
+                      onChange={field.handleChange}
+                      disabled={!hasAccess}
+                    />
+                  </field.Layout.Row>
+                )}
+              </AutoSaveForm>
+
+              <AutoSaveForm
+                name="filters:chunk-load-error"
+                schema={projectBooleanSchema}
+                initialValue={!!currentProject.options?.['filters:chunk-load-error']}
+                mutationOptions={getProjectBooleanMutationOptions({
+                  name: 'filters:chunk-load-error',
+                })}
+              >
+                {field => (
+                  <field.Layout.Row
+                    label={t('Filter out ChunkLoadError(s)')}
+                    hintText={t(
+                      "ChunkLoadErrors can happen in applications powered by Webpack or Turbopack when code chunks can't be found on the server. This often occurs during a redeploy of the website while users have the old page open. A page refresh usually resolves the issue."
+                    )}
+                  >
+                    <field.Switch
+                      checked={field.state.value}
+                      onChange={field.handleChange}
+                      disabled={!hasAccess}
+                    />
+                  </field.Layout.Row>
+                )}
+              </AutoSaveForm>
+
+              <AutoSaveForm
+                name="filters:blacklisted_ips"
+                schema={blacklistedIpsSchema}
+                initialValue={String(
+                  currentProject.options?.['filters:blacklisted_ips'] ?? ''
+                )}
+                mutationOptions={{
+                  mutationFn: (data: {'filters:blacklisted_ips': string}) =>
+                    updateProject.mutateAsync({options: data}),
+                }}
+              >
+                {field => (
+                  <field.Layout.Row
+                    label={t('IP Addresses')}
+                    hintText={
+                      <Fragment>
+                        {t('Filter events from these IP addresses. ')}
+                        {newLineHelpText}
+                      </Fragment>
+                    }
+                  >
+                    <field.TextArea
+                      value={field.state.value}
+                      onChange={field.handleChange}
+                      disabled={!hasAccess}
+                      monospace
+                      autosize
+                      rows={1}
+                      maxRows={10}
+                      placeholder="e.g. 127.0.0.1 or 10.0.0.0/8"
+                    />
+                  </field.Layout.Row>
+                )}
+              </AutoSaveForm>
+            </FieldGroup>
+
+            {/* The table lists the legacy lists as rows of its own once it shows, so
+                the form that edits them as text goes away with it. */}
+            {showCustomFilters ? (
+              <CustomFilters project={project} />
+            ) : (
+              <CustomFiltersForm project={currentProject} disabled={!hasAccess} />
+            )}
+          </Fragment>
+        )}
+      </Access>
+    </FormSearch>
   );
 }
-
-// TODO(ts): Understand why styled is not correctly inheriting props here
-const NestedForm = styled(Form)<FormProps>`
-  flex: 1;
-`;
-
-const FilterGrid = styled('div')`
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: ${space(1.5)};
-  margin-top: ${space(2)};
-`;
 
 const FilterGridItem = styled('div')`
   display: grid;
   grid-template-columns: max-content 1fr max-content;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   align-items: center;
-  background: ${p => p.theme.backgroundSecondary};
-  border-radius: ${p => p.theme.borderRadius};
-  padding: ${space(1.5)};
+  background: ${p => p.theme.tokens.background.secondary};
+  border-radius: ${p => p.theme.radius.md};
+  padding: ${p => p.theme.space.lg};
 `;
 
 const FilterGridIcon = styled('img')`
@@ -657,19 +900,11 @@ const FilterGridIcon = styled('img')`
 `;
 
 const FilterTitle = styled('div')`
-  font-size: ${p => p.theme.fontSizeMedium};
-  font-weight: ${p => p.theme.fontWeightBold};
-  white-space: nowrap;
+  font-size: ${p => p.theme.font.size.md};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
 `;
 
 const FilterDescription = styled('div')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeSmall};
-  white-space: nowrap;
-`;
-
-const BulkFilter = styled('div')`
-  display: flex;
-  align-items: center;
-  gap: ${space(0.5)};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.sm};
 `;

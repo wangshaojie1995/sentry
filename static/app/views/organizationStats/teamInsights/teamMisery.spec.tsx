@@ -10,7 +10,7 @@ import {
   waitForElementToBeRemoved,
 } from 'sentry-test/reactTestingLibrary';
 
-import TeamMisery from 'sentry/views/organizationStats/teamInsights/teamMisery';
+import {TeamMiseryWrapper as TeamMisery} from './teamMisery';
 
 describe('TeamMisery', () => {
   const {routerProps} = initializeOrg();
@@ -42,40 +42,24 @@ describe('TeamMisery', () => {
     }));
 
     const weekMisery = MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/events/`,
+      url: '/organizations/org-slug/events/',
       body: {
         meta,
         data: [
-          {
-            transaction: '/apple/cart',
-            'user_misery()': 0.5,
-            ...extraData,
-          },
-          {
-            transaction: '/apple/checkout',
-            'user_misery()': 0.1,
-            ...extraData,
-          },
+          {transaction: '/apple/cart', 'user_misery()': 0.5, ...extraData},
+          {transaction: '/apple/checkout', 'user_misery()': 0.1, ...extraData},
           ...noChange,
         ],
       },
       match: [MockApiClient.matchQuery({statsPeriod: '7d'})],
     });
     const periodMisery = MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/events/`,
+      url: '/organizations/org-slug/events/',
       body: {
         meta,
         data: [
-          {
-            transaction: '/apple/cart',
-            'user_misery()': 0.25,
-            ...extraData,
-          },
-          {
-            transaction: '/apple/checkout',
-            'user_misery()': 0.2,
-            ...extraData,
-          },
+          {transaction: '/apple/cart', 'user_misery()': 0.25, ...extraData},
+          {transaction: '/apple/checkout', 'user_misery()': 0.2, ...extraData},
           ...noChange,
         ],
       },
@@ -127,7 +111,7 @@ describe('TeamMisery', () => {
 
   it('should render empty state on error', async () => {
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/events/`,
+      url: '/organizations/org-slug/events/',
       statusCode: 500,
       body: {},
     });

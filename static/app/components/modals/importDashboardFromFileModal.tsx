@@ -1,22 +1,25 @@
 import {Fragment, useState} from 'react';
 import {css} from '@emotion/react';
+import {IconUpload} from '@sentry/icons/upload';
 import type {Location} from 'history';
 
+import {Button} from '@sentry/scraps/button';
+import {CodeBlock} from '@sentry/scraps/codeBlock';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {toast} from '@sentry/scraps/toast';
+
 import {createDashboard} from 'sentry/actionCreators/dashboards';
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
 import type {Client} from 'sentry/api';
-import {Button} from 'sentry/components/button';
-import {CodeSnippet} from 'sentry/components/codeSnippet';
-import {IconUpload} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useNavigate} from 'sentry/utils/useNavigate';
 import {
   assignDefaultLayout,
+  assignTempId,
   getInitialColumnDepths,
 } from 'sentry/views/dashboards/layoutUtils';
+import {enforceLayoutMinHeight} from 'sentry/views/dashboards/utils/enforceLayoutMinHeight';
 import {Wrapper} from 'sentry/views/discover/table/quickContext/styles';
 
 export interface ImportDashboardFromFileModalProps {
@@ -34,12 +37,13 @@ function ImportDashboardFromFileModal({
   api,
   location,
 }: ModalRenderProps & ImportDashboardFromFileModalProps) {
+  const navigate = useNavigate();
   const [dashboardData, setDashboardData] = useState('');
   const [validated, setValidated] = useState(false);
 
   function validateFile(fileToUpload: File) {
     if (!fileToUpload || !(fileToUpload.type === 'application/json')) {
-      addErrorMessage('You must upload a JSON file');
+      toast.error('You must upload a JSON file');
       setValidated(false);
       setDashboardData('');
       return false;
@@ -69,25 +73,25 @@ function ImportDashboardFromFileModal({
     const dashboard = JSON.parse(dashboardData);
 
     try {
-      const newDashboard = await createDashboard(
-        api,
-        organization.slug,
-        {
-          ...dashboard,
-          widgets: assignDefaultLayout(dashboard.widgets, getInitialColumnDepths()),
-        },
-        true
-      );
+      const newDashboard = await createDashboard(api, organization.slug, {
+        ...dashboard,
+        widgets: enforceLayoutMinHeight(
+          assignDefaultLayout(
+            dashboard.widgets.map(assignTempId),
+            getInitialColumnDepths()
+          )
+        ),
+      });
 
-      addSuccessMessage(`${dashboard.title} dashboard template successfully added`);
+      toast.success(`${dashboard.title} dashboard template successfully added`);
       loadDashboard(newDashboard.id);
     } catch (error) {
-      addErrorMessage('Could not upload dashboard, JSON may be invalid');
+      toast.error('Could not upload dashboard, JSON may be invalid');
     }
   };
 
   const loadDashboard = (dashboardId: string) => {
-    browserHistory.push(
+    navigate(
       normalizeUrl({
         pathname: `/organizations/${organization.slug}/dashboards/${dashboardId}/`,
         query: location.query,
@@ -108,7 +112,7 @@ function ImportDashboardFromFileModal({
           <Button
             onClick={handleUploadClick}
             disabled={!validated}
-            priority="primary"
+            variant="primary"
             icon={<IconUpload />}
           >
             {t('Import')}
@@ -121,7 +125,7 @@ function ImportDashboardFromFileModal({
           <Wrapper>
             <h4>{t('Preview')}</h4>
           </Wrapper>
-          <CodeSnippet language="json">{dashboardData}</CodeSnippet>
+          <CodeBlock language="json">{dashboardData}</CodeBlock>
         </Fragment>
       )}
     </Fragment>

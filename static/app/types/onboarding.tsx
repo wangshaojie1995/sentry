@@ -1,13 +1,10 @@
-import type {Query} from 'history';
+import type {Location, Query} from 'history';
 
-import type {OnboardingContextProps} from 'sentry/components/onboarding/onboardingContext';
 import type {Category} from 'sentry/components/platformPicker';
-import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
+import type {ReactRouter3Navigate} from 'sentry/utils/useNavigate';
 
-import type {Group} from './group';
-import type {Organization} from './organization';
-import type {PlatformIntegration, PlatformKey, Project} from './project';
-import type {AvatarUser} from './user';
+import type {PlatformKey} from './platform';
+import type {PlatformIntegration, Project} from './project';
 
 export enum OnboardingTaskGroup {
   GETTING_STARTED = 'getting_started',
@@ -33,18 +30,6 @@ export enum OnboardingTaskKey {
   PERFORMANCE_GUIDE = 'performance_guide',
 }
 
-export type OnboardingSupplementComponentProps = {
-  task: OnboardingTask;
-  onCompleteTask?: () => void;
-};
-
-export type OnboardingCustomComponentProps = {
-  onboardingContext: OnboardingContextProps;
-  organization: Organization;
-  projects: Project[];
-  task: OnboardingTask;
-};
-
 interface OnboardingTaskDescriptorBase {
   description: string;
   /**
@@ -52,25 +37,15 @@ interface OnboardingTaskDescriptorBase {
    */
   display: boolean;
   /**
-   * A list of require task keys that must have been completed before these
-   * tasks may be completed.
-   */
-  requisites: OnboardingTaskKey[];
-  /**
    * Can this task be skipped?
    */
   skippable: boolean;
   task: OnboardingTaskKey;
   title: string;
   /**
-   * An extra component that may be rendered within the onboarding task item.
-   */
-  SupplementComponent?: React.ComponentType<OnboardingSupplementComponentProps>;
-  /**
    * The group that this task belongs to, e.g. basic and level up
    */
   group?: OnboardingTaskGroup;
-  pendingTitle?: string;
   /**
    * Joins with this task id for server-side onboarding state.
    * This allows you to create alias for exising onboarding tasks or create multiple
@@ -79,8 +54,13 @@ interface OnboardingTaskDescriptorBase {
   serverTask?: string;
 }
 
+interface OnboardingTaskActionContext {
+  location: Location;
+  navigate: ReactRouter3Navigate;
+}
+
 interface OnboardingTypeDescriptorWithAction extends OnboardingTaskDescriptorBase {
-  action: (props: InjectedRouter) => void;
+  action: (context: OnboardingTaskActionContext) => void;
   actionType: 'action';
 }
 
@@ -100,39 +80,21 @@ export type OnboardingTaskDescriptor =
   | OnboardingTypeDescriptorWithAppLink;
 
 export interface OnboardingTaskStatus {
-  status: 'skipped' | 'pending' | 'complete';
   task: OnboardingTaskKey;
   completionSeen?: string | boolean;
-  data?: {[key: string]: string};
+  data?: Record<string, string>;
   dateCompleted?: string;
-  user?: AvatarUser | null;
+  status?: 'skipped' | 'complete';
 }
 
 interface OnboardingTaskWithAction
-  extends OnboardingTaskStatus,
-    OnboardingTypeDescriptorWithAction {
-  /**
-   * Onboarding tasks that are currently incomplete and must be completed
-   * before this task should be completed.
-   */
-  requisiteTasks: OnboardingTaskDescriptor[];
-}
+  extends OnboardingTaskStatus, OnboardingTypeDescriptorWithAction {}
 
 interface OnboardingTaskWithExternal
-  extends OnboardingTaskStatus,
-    OnboardingTypeDescriptorWithExternal {
-  /**
-   * Onboarding tasks that are currently incomplete and must be completed
-   * before this task should be completed.
-   */
-  requisiteTasks: OnboardingTaskDescriptor[];
-}
+  extends OnboardingTaskStatus, OnboardingTypeDescriptorWithExternal {}
 
 interface OnboardingTaskWithAppLink
-  extends OnboardingTaskStatus,
-    OnboardingTypeDescriptorWithAppLink {
-  requisiteTasks: OnboardingTaskDescriptor[];
-}
+  extends OnboardingTaskStatus, OnboardingTypeDescriptorWithAppLink {}
 
 export type OnboardingTask =
   | OnboardingTaskWithAction
@@ -148,25 +110,15 @@ export interface UpdatedTask extends Partial<Pick<OnboardingTask, 'status' | 'da
   completionSeen?: boolean;
 }
 
-export enum OnboardingProjectStatus {
-  WAITING = 'waiting',
-  PROCESSING = 'processing',
-  PROCESSED = 'processed',
-}
-
-export interface OnboardingSelectedSDK
-  extends Pick<PlatformIntegration, 'language' | 'link' | 'name' | 'type'> {
+export interface OnboardingSelectedSDK extends Pick<
+  PlatformIntegration,
+  'language' | 'link' | 'name' | 'type'
+> {
   category: Category;
   key: PlatformKey;
 }
 
-export type OnboardingRecentCreatedProject = Project & {
-  firstError: boolean;
-  firstTransaction: boolean;
-  hasReplays: boolean;
-  hasSessions: boolean;
-  olderThanOneHour: boolean;
-  firstIssue?: Group;
+export type OnboardingRecentCreatedProject = {
+  isProjectActive: boolean | undefined;
+  project: Project | undefined;
 };
-
-export type OnboardingPlatformDoc = {html: string; link: string};

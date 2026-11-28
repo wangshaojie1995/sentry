@@ -1,12 +1,11 @@
 import type {RenderProps} from 'sentry/components/charts/eventsRequest';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import {defined} from 'sentry/utils';
-
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {defined} from 'sentry/utils/defined';
 import type {
   QueryDefinitionWithKey,
   WidgetDataConstraint,
   WidgetPropUnion,
-} from '../types';
+} from 'sentry/views/performance/landing/widgets/types';
 
 export function transformEventsRequestToArea<T extends WidgetDataConstraint>(
   widgetProps: WidgetPropUnion<T>,

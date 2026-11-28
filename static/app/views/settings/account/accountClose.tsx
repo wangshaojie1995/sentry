@@ -1,36 +1,41 @@
-import {useEffect, useState} from 'react';
-import {css} from '@emotion/react';
-import styled from '@emotion/styled';
+import {Fragment, useEffect, useRef, useState} from 'react';
+import {useMutation} from '@tanstack/react-query';
 
-import {addErrorMessage, addLoadingMessage} from 'sentry/actionCreators/indicator';
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {openModal} from 'sentry/actionCreators/modal';
+import {LinkButton} from '@sentry/scraps/button';
+import {Flex, Grid} from '@sentry/scraps/layout';
+import {useModal} from '@sentry/scraps/modal';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {Switch} from '@sentry/scraps/switch';
+import {Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
 import {fetchOrganizations} from 'sentry/actionCreators/organizations';
-import {Alert} from 'sentry/components/alert';
-import {LinkButton} from 'sentry/components/button';
-import Checkbox from 'sentry/components/checkbox';
-import HookOrDefault from 'sentry/components/hookOrDefault';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelAlert from 'sentry/components/panels/panelAlert';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import PanelItem from 'sentry/components/panels/panelItem';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelAlert} from 'sentry/components/panels/panelAlert';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
+import {PanelItem} from 'sentry/components/panels/panelItem';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
 import type {Organization, OrganizationSummary} from 'sentry/types/organization';
-import useApi from 'sentry/utils/useApi';
-import {ConfirmAccountClose} from 'sentry/views/settings/account/confirmAccountClose';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {useApi} from 'sentry/utils/useApi';
+import {useUser} from 'sentry/utils/useUser';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {TextBlock} from 'sentry/views/settings/components/text/textBlock';
+
+import {ConfirmAccountClose} from './confirmAccountClose';
 
 const BYE_URL = '/';
 const leaveRedirect = () => (window.location.href = BYE_URL);
 
-const Important = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
-  font-size: 1.2em;
-`;
+const HookedCustomConfirmAccountClose = OverrideOrDefault({
+  overrideName: 'component:confirm-account-close',
+  defaultComponent: props => <ConfirmAccountClose {...props} />,
+});
 
 function GoodbyeModalContent({Header, Body, Footer}: ModalRenderProps) {
   return (
@@ -51,20 +56,22 @@ function GoodbyeModalContent({Header, Body, Footer}: ModalRenderProps) {
   );
 }
 
-type OwnedOrg = {
-  organization: Organization;
-  singleOwner: boolean;
-};
+type OwnedOrg = {organization: Organization; singleOwner: boolean};
 
 function AccountClose() {
+  const {openModal} = useModal();
+  const user = useUser();
+
   const api = useApi();
 
   const [organizations, setOrganizations] = useState<OwnedOrg[]>([]);
-  const [orgsToRemove, setOrgsToRemove] = useState<Set<string>>(new Set());
+  const [orgsToRemove, setOrgsToRemove] = useState(new Set<string>());
   const [isLoading, setIsLoading] = useState(true);
+  const leaveRedirectTimeout = useRef<number | undefined>(undefined);
 
-  // Load organizations from all regions.
+  // Load all organizations the current user is an owner of.
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect
     setIsLoading(true);
     fetchOrganizations(api, {owner: 1}).then((response: OwnedOrg[]) => {
       const singleOwnerOrgs = response
@@ -77,13 +84,11 @@ function AccountClose() {
     });
   }, [api]);
 
-  let leaveRedirectTimeout: number | undefined = undefined;
   useEffect(() => {
-    // setup unmount callback
     return () => {
-      window.clearTimeout(leaveRedirectTimeout);
+      window.clearTimeout(leaveRedirectTimeout.current);
     };
-  }, [leaveRedirectTimeout]);
+  }, []);
 
   const handleChange = (
     organization: OrganizationSummary,
@@ -105,31 +110,32 @@ function AccountClose() {
     setOrgsToRemove(slugSet);
   };
 
-  const handleRemoveAccount = async () => {
-    addLoadingMessage('Closing account\u2026');
-
-    try {
-      await api.requestPromise('/users/me/', {
+  const {mutate: removeAccount} = useMutation({
+    mutationFn: (orgs: string[]) =>
+      fetchMutation({
         method: 'DELETE',
-        data: {organizations: Array.from(orgsToRemove)},
+        url: getApiUrl('/users/$userId/', {path: {userId: 'me'}}),
+        data: {organizations: orgs},
+      }),
+    onMutate: () => {
+      toast.loading('Closing account\u2026');
+    },
+    onSuccess: () => {
+      requestAnimationFrame(() => {
+        openModal(GoodbyeModalContent, {onClose: leaveRedirect});
       });
-
-      openModal(GoodbyeModalContent, {
-        onClose: leaveRedirect,
-      });
-
       // Redirect after 10 seconds
-      window.clearTimeout(leaveRedirectTimeout);
-      leaveRedirectTimeout = window.setTimeout(leaveRedirect, 10000);
-    } catch {
-      addErrorMessage('Error closing account');
-    }
-  };
-
-  const HookedCustomConfirmAccountClose = HookOrDefault({
-    hookName: 'component:confirm-account-close',
-    defaultComponent: props => <ConfirmAccountClose {...props} />,
+      window.clearTimeout(leaveRedirectTimeout.current);
+      leaveRedirectTimeout.current = window.setTimeout(leaveRedirect, 10000);
+    },
+    onError: () => {
+      toast.error('Error closing account');
+    },
   });
+
+  const handleRemoveAccount = () => {
+    removeAccount(Array.from(orgsToRemove));
+  };
 
   if (isLoading) {
     return <LoadingIndicator />;
@@ -138,67 +144,66 @@ function AccountClose() {
   return (
     <div>
       <SentryDocumentTitle title={t('Close Account')} />
-      <SettingsPageHeader title={t('Close Account')} />
-
-      <TextBlock>
-        {t(
-          'This will permanently remove all associated data for your user. Any specified organizations will also be deleted.'
-        )}
-      </TextBlock>
-
-      <Alert type="error" showIcon>
-        <Important>
-          {t('Closing your account is permanent and cannot be undone')}!
-        </Important>
-      </Alert>
+      <SettingsPageHeader
+        title={t('Close Account')}
+        subtitle={
+          <Fragment>
+            <strong>
+              {t('Closing your account is permanent and cannot be undone.')}
+            </strong>
+            <br />
+            {t('This will permanently remove all associated data for your user.')}
+            <br />
+            {t(
+              'To close your user account you must also delete any organizations where you are the only Owner.'
+            )}
+          </Fragment>
+        }
+      />
 
       <Panel>
         <PanelHeader>{t('Delete the following organizations')}</PanelHeader>
         <PanelBody>
-          <PanelAlert type="warning">
-            <strong>{t('ORGANIZATIONS WITH CHECKED BOXES WILL BE DELETED!')}</strong>
-            <br />
+          <PanelAlert variant="warning">
             {t(
-              'Ownership will remain with other organization owners if an organization is not deleted.'
-            )}
-            <br />
-            {t(
-              "Boxes which can't be unchecked mean that you are the only organization owner and the organization will be deleted."
+              "Organizations with checked boxes will be deleted. Boxes which can't be unchecked mean that you are the only organization owner and the organization will be deleted. If an organization is not deleted, its ownership will persist among other organization owners."
             )}
           </PanelAlert>
 
           {organizations?.map(({organization, singleOwner}) => (
             <PanelItem key={organization.slug}>
-              <PanelLabel>
-                <Checkbox
-                  css={css`
-                    margin-right: 6px;
-                  `}
-                  name="organizations"
+              <Grid
+                as="label"
+                align="center"
+                gap="lg"
+                columns="1fr auto"
+                width="100%"
+                htmlFor={`delete-organization-${organization.slug}`}
+              >
+                <Text size="sm" bold ellipsis>
+                  {organization.slug}
+                </Text>
+                <Switch
+                  id={`delete-organization-${organization.slug}`}
                   checked={orgsToRemove.has(organization.slug)}
-                  disabled={singleOwner}
                   value={organization.slug}
                   onChange={evt => handleChange(organization, singleOwner, evt)}
-                  size="sm"
-                  role="checkbox"
+                  disabled={singleOwner}
                 />
-                {organization.slug}
-              </PanelLabel>
+              </Grid>
             </PanelItem>
           ))}
         </PanelBody>
       </Panel>
-      <HookedCustomConfirmAccountClose
-        handleRemoveAccount={handleRemoveAccount}
-        organizationSlugs={Array.from(orgsToRemove)}
-      />
+      <Flex justify="end">
+        <HookedCustomConfirmAccountClose
+          handleRemoveAccount={handleRemoveAccount}
+          organizationSlugs={Array.from(orgsToRemove)}
+          userEmail={user.email}
+        />
+      </Flex>
     </div>
   );
 }
-
-const PanelLabel = styled('label')`
-  display: flex;
-  align-items: center;
-`;
 
 export default AccountClose;

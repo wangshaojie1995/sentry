@@ -1,19 +1,35 @@
-from collections.abc import Mapping
+import logging
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
 import sentry_sdk
-from rest_framework.exceptions import ValidationError
+from drf_spectacular.utils import extend_schema
+from rest_framework.exceptions import ParseError, ValidationError
 from rest_framework.request import Request
 from rest_framework.response import Response
+from sentry_sdk import traces
 
 from sentry import features
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
-from sentry.api.bases import OrganizationEventsV2EndpointBase
+from sentry.api.base import cell_silo_endpoint
+from sentry.api.bases import OrganizationEventsEndpointBase
+from sentry.api.helpers.error_upsampling import (
+    is_errors_query_for_error_upsampled_projects,
+    transform_query_columns_for_error_upsampling,
+)
+from sentry.api.serializers.snuba import StatsTimeSeriesResult
+from sentry.apidocs.constants import RESPONSE_BAD_REQUEST
+from sentry.apidocs.utils import inline_sentry_response_serializer
+from sentry.auth.principal import acting_user
 from sentry.constants import MAX_TOP_EVENTS
 from sentry.models.dashboard_widget import DashboardWidget, DashboardWidgetTypes
 from sentry.models.organization import Organization
+from sentry.search.eap.preprod_size.config import PreprodSizeSearchResolverConfig
+from sentry.search.eap.trace_metrics.config import (
+    TraceMetricsSearchResolverConfig,
+    get_trace_metric_from_request,
+)
 from sentry.search.eap.types import SearchResolverConfig
 from sentry.search.events.types import SnubaParams
 from sentry.snuba import (
@@ -22,132 +38,50 @@ from sentry.snuba import (
     functions,
     metrics_enhanced_performance,
     metrics_performance,
-    spans_eap,
-    spans_indexed,
     spans_metrics,
-    spans_rpc,
     transactions,
 )
 from sentry.snuba.metrics.extraction import MetricSpecType
+from sentry.snuba.ourlogs import OurLogs
+from sentry.snuba.preprod_size import PreprodSize
+from sentry.snuba.processing_errors_rpc import ProcessingErrors
+from sentry.snuba.profile_functions import ProfileFunctions
 from sentry.snuba.query_sources import QuerySource
-from sentry.snuba.referrer import Referrer
+from sentry.snuba.referrer import Referrer, resolve_client_referrer
+from sentry.snuba.spans_rpc import Spans
+from sentry.snuba.trace_metrics import TraceMetrics
+from sentry.snuba.utils import RPC_DATASETS
 from sentry.utils.snuba import SnubaError, SnubaTSResult
-
-METRICS_ENHANCED_REFERRERS: set[str] = {
-    Referrer.API_PERFORMANCE_HOMEPAGE_WIDGET_CHART.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_DURATION_HISTOGRAM.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_LCP_HISTOGRAM.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_FCP_HISTOGRAM.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_FID_HISTOGRAM.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_APDEX_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_P50_DURATION_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_P75_DURATION_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_P95_DURATION_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_P99_DURATION_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_P75_LCP_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_TPM_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_FAILURE_RATE_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_USER_MISERY_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_WORST_LCP_VITALS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_WORST_FCP_VITALS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_WORST_CLS_VITALS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_WORST_FID_VITALS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_MOST_IMRPOVED.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_MOST_REGRESSED.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_MOST_RELATED_ERRORS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_MOST_RELATED_ISSUES.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_SLOW_HTTP_OPS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_SLOW_DB_OPS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_SLOW_RESOURCE_OPS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_SLOW_BROWSER_OPS.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_COLD_STARTUP_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_WARM_STARTUP_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_SLOW_FRAMES_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_FROZEN_FRAMES_AREA.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_MOST_SLOW_FRAMES.value,
-    Referrer.API_PERFORMANCE_GENERIC_WIDGET_CHART_MOST_FROZEN_FRAMES.value,
-    Referrer.API_STARFISH_SPAN_CATEGORY_BREAKDOWN_CHART.value,
-    Referrer.API_STARFISH_ENDPOINT_OVERVIEW.value,
-    Referrer.API_STARFISH_HTTP_ERROR_COUNT.value,
-    Referrer.API_STARFISH_SPAN_SUMMARY_PAGE_CHART.value,
-    Referrer.API_STARFISH_SIDEBAR_SPAN_METRICS_CHART.value,
-    Referrer.API_STARFISH_SPAN_TIME_CHARTS.value,
-    Referrer.API_STARFISH_MOBILE_SCREEN_METRICS_SERIES.value,
-    Referrer.API_PERFORMANCE_MOBILE_UI_SERIES.value,
-}
-
-
-ALLOWED_EVENTS_STATS_REFERRERS: set[str] = {
-    Referrer.API_ALERTS_ALERT_RULE_CHART.value,
-    Referrer.API_ALERTS_CHARTCUTERIE.value,
-    Referrer.API_ENDPOINT_REGRESSION_ALERT_CHARTCUTERIE.value,
-    Referrer.API_FUNCTION_REGRESSION_ALERT_CHARTCUTERIE.value,
-    Referrer.DISCOVER_SLACK_UNFURL.value,
-    Referrer.API_DASHBOARDS_WIDGET_AREA_CHART.value,
-    Referrer.API_DASHBOARDS_WIDGET_BAR_CHART.value,
-    Referrer.API_DASHBOARDS_WIDGET_LINE_CHART.value,
-    Referrer.API_DASHBOARDS_TOP_EVENTS.value,
-    Referrer.API_DISCOVER_PREBUILT_CHART.value,
-    Referrer.API_DISCOVER_PREVIOUS_CHART.value,
-    Referrer.API_DISCOVER_DEFAULT_CHART.value,
-    Referrer.API_DISCOVER_DAILY_CHART.value,
-    Referrer.API_DISCOVER_TOP5_CHART.value,
-    Referrer.API_DISCOVER_DAILYTOP5_CHART.value,
-    Referrer.API_PERFORMANCE_HOMEPAGE_DURATION_CHART.value,
-    Referrer.API_PERFORMANCE_HOMEPAGE_WIDGET_CHART.value,
-    Referrer.API_PERFORMANCE_TRANSACTION_SUMMARY_SIDEBAR_CHART.value,
-    Referrer.API_PERFORMANCE_TRANSACTION_SUMMARY_VITALS_CHART.value,
-    Referrer.API_PERFORMANCE_TRANSACTION_SUMMARY_TRENDS_CHART.value,
-    Referrer.API_PERFORMANCE_TRANSACTION_SUMMARY_DURATION.value,
-    Referrer.API_PROFILING_LANDING_CHART.value,
-    Referrer.API_PROFILING_PROFILE_SUMMARY_CHART.value,
-    Referrer.API_RELEASES_RELEASE_DETAILS_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_LANDING_DURATION_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_LANDING_RESPONSE_CODE_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_LANDING_THROUGHPUT_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_DOMAIN_SUMMARY_DURATION_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_DOMAIN_SUMMARY_RESPONSE_CODE_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_DOMAIN_SUMMARY_THROUGHPUT_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_SAMPLES_PANEL_DURATION_CHART.value,
-    Referrer.API_PERFORMANCE_HTTP_SAMPLES_PANEL_RESPONSE_CODE_CHART.value,
-    Referrer.API_PERFORMANCE_SPAN_SUMMARY_DURATION_CHART.value,
-    Referrer.API_PERFORMANCE_SPAN_SUMMARY_THROUGHPUT_CHART.value,
-    Referrer.API_PERFORMANCE_SPAN_SUMMARY_TRANSACTION_THROUGHPUT_CHART.value,
-}
-
 
 SENTRY_BACKEND_REFERRERS = [
     Referrer.API_ALERTS_CHARTCUTERIE.value,
     Referrer.API_ENDPOINT_REGRESSION_ALERT_CHARTCUTERIE.value,
     Referrer.API_FUNCTION_REGRESSION_ALERT_CHARTCUTERIE.value,
+    Referrer.DASHBOARDS_SLACK_UNFURL.value,
     Referrer.DISCOVER_SLACK_UNFURL.value,
+    Referrer.EXPLORE_SLACK_UNFURL.value,
 ]
 
+logger = logging.getLogger(__name__)
 
-@region_silo_endpoint
-class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
+
+@cell_silo_endpoint
+class OrganizationEventsStatsEndpoint(OrganizationEventsEndpointBase):
     publish_status = {
         "GET": ApiPublishStatus.EXPERIMENTAL,
     }
-    sunba_methods = ["GET"]
 
     def get_features(
         self, organization: Organization, request: Request
     ) -> Mapping[str, bool | None]:
         feature_names = [
-            "organizations:performance-chart-interpolation",
-            "organizations:performance-use-metrics",
-            "organizations:dashboards-mep",
-            "organizations:mep-rollout-flag",
-            "organizations:use-metrics-layer",
-            "organizations:starfish-view",
             "organizations:on-demand-metrics-extraction",
             "organizations:on-demand-metrics-extraction-widgets",
         ]
         batch_features = features.batch_has(
             feature_names,
             organization=organization,
-            actor=request.user,
+            actor=acting_user(request.user),
         )
         return (
             batch_features.get(f"organization:{organization.id}", {})
@@ -160,16 +94,19 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
             }
         )
 
-    def flatten_results(self, results: SnubaTSResult | dict[str, SnubaTSResult]):
+    def flatten_results(
+        self, results: SnubaTSResult | dict[str, SnubaTSResult]
+    ) -> list[dict[str, object]]:
         if isinstance(results, SnubaTSResult):
-            return results.data["data"]
-        else:
-            return sum(
-                [timeseries_result.data["data"] for timeseries_result in results.values()],
-                [],
-            )
+            data: list[dict[str, object]] = results.data["data"]
+            return data
 
-    def check_if_results_have_data(self, results: SnubaTSResult | dict[str, SnubaTSResult]):
+        flattened: list[dict[str, object]] = []
+        for timeseries_result in results.values():
+            flattened.extend(timeseries_result.data["data"])
+        return flattened
+
+    def check_if_results_have_data(self, results: SnubaTSResult | dict[str, SnubaTSResult]) -> bool:
         flattened_data = self.flatten_results(results)
         has_data = any(
             any(
@@ -182,12 +119,34 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
         )
         return has_data
 
+    @extend_schema(
+        responses={
+            200: inline_sentry_response_serializer(
+                "OrganizationEventsStatsResponse",
+                StatsTimeSeriesResult | dict[str, StatsTimeSeriesResult],
+            ),
+            400: RESPONSE_BAD_REQUEST,
+        },
+    )
     def get(self, request: Request, organization: Organization) -> Response:
         query_source = self.get_request_source(request)
+        logger.info(
+            "An events-stats request was made",
+            extra={
+                "referrer": request.GET.get("referrer"),
+                "organization.id": organization.id,
+                "dataset_label": request.GET.get("dataset"),
+                "external_call": bool(request.auth),
+            },
+        )
 
-        with sentry_sdk.start_span(op="discover.endpoint", name="filter_params") as span:
-            span.set_data("organization", organization)
-
+        with traces.start_span(
+            name="filter_params",
+            attributes={
+                "sentry.op": "discover.endpoint",
+                "organization": repr(organization),
+            },
+        ):
             top_events = 0
 
             if "topEvents" in request.GET:
@@ -201,7 +160,7 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                         status=400,
                     )
                 elif top_events <= 0:
-                    return Response({"detail": "If topEvents needs to be at least 1"}, status=400)
+                    return Response({"detail": "topEvents needs to be at least 1"}, status=400)
 
             comparison_delta = None
             if "comparisonDelta" in request.GET:
@@ -218,31 +177,18 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
             include_other = request.GET.get("excludeOther") != "1"
 
             referrer = request.GET.get("referrer")
-            referrer = (
-                referrer
-                if referrer in ALLOWED_EVENTS_STATS_REFERRERS.union(METRICS_ENHANCED_REFERRERS)
-                else Referrer.API_ORGANIZATION_EVENT_STATS.value
-            )
+
+            # Force the referrer to "api.auth-token.events" for events requests authorized through a bearer token
+            if request.auth:
+                referrer = Referrer.API_AUTH_TOKEN_EVENTS.value
+            else:
+                referrer = resolve_client_referrer(referrer, Referrer.API_ORGANIZATION_EVENTS.value)
             if referrer in SENTRY_BACKEND_REFERRERS:
                 query_source = QuerySource.SENTRY_BACKEND
-            batch_features = self.get_features(organization, request)
-            has_chart_interpolation = batch_features.get(
-                "organizations:performance-chart-interpolation", False
-            )
-            use_metrics = (
-                batch_features.get("organizations:performance-use-metrics", False)
-                or batch_features.get("organizations:dashboards-mep", False)
-                or (
-                    batch_features.get("organizations:mep-rollout-flag", False)
-                    and features.has(
-                        "organizations:dynamic-sampling",
-                        organization=organization,
-                        actor=request.user,
-                    )
-                )
-            )
 
-            dataset = self.get_dataset(request)
+            batch_features = self.get_features(organization, request)
+
+            dataset = self.get_dataset(request, organization)
             # Add more here until top events is supported on all the datasets
             if top_events > 0:
                 dataset = (
@@ -253,9 +199,13 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                         functions,
                         metrics_performance,
                         metrics_enhanced_performance,
-                        spans_indexed,
                         spans_metrics,
-                        spans_eap,
+                        Spans,
+                        OurLogs,
+                        ProfileFunctions,
+                        PreprodSize,
+                        ProcessingErrors,
+                        TraceMetrics,
                         errors,
                         transactions,
                     ]
@@ -266,6 +216,7 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
 
             allow_metric_aggregates = request.GET.get("preventMetricAggregates") != "1"
             sentry_sdk.set_tag("performance.metrics_enhanced", metrics_enhanced)
+            sentry_sdk.set_attribute("performance.metrics_enhanced", metrics_enhanced)
 
         try:
             use_on_demand_metrics, on_demand_metrics_type = self.handle_on_demand(request)
@@ -274,12 +225,10 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
             metric_types = ",".join(metric_type_values)
             return Response({"detail": f"Metric type must be one of: {metric_types}"}, status=400)
 
-        force_metrics_layer = request.GET.get("forceMetricsLayer") == "true"
-        use_rpc = request.GET.get("useRpc", "0") == "1" and dataset == spans_eap
+        use_rpc = dataset in RPC_DATASETS
         transform_alias_to_input_format = (
             request.GET.get("transformAliasToInputFormat") == "1" or use_rpc
         )
-        sentry_sdk.set_tag("performance.use_rpc", use_rpc)
 
         def _get_event_stats(
             scoped_dataset: Any,
@@ -290,25 +239,93 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
             zerofill_results: bool,
             comparison_delta: timedelta | None,
         ) -> SnubaTSResult | dict[str, SnubaTSResult]:
+            should_upsample = is_errors_query_for_error_upsampled_projects(
+                snuba_params, organization, dataset, request
+            )
+            final_columns = query_columns
+            if should_upsample:
+                final_columns = transform_query_columns_for_error_upsampling(query_columns)
+
+            def get_rpc_config() -> SearchResolverConfig:
+                if scoped_dataset not in RPC_DATASETS:
+                    raise NotImplementedError
+
+                extrapolation_mode = self.get_extrapolation_mode(request)
+                disable_array_attributes = not features.has(
+                    "organizations:trace-item-details-array-fields",
+                    organization,
+                    actor=request.user,
+                )
+
+                if scoped_dataset == TraceMetrics:
+                    # tracemetrics uses aggregate conditions
+                    metric = get_trace_metric_from_request(request)
+
+                    return TraceMetricsSearchResolverConfig(
+                        metric=metric,
+                        auto_fields=False,
+                        use_aggregate_conditions=True,
+                        disable_aggregate_extrapolation=request.GET.get(
+                            "disableAggregateExtrapolation", "0"
+                        )
+                        == "1",
+                        extrapolation_mode=extrapolation_mode,
+                        disable_array_attributes=disable_array_attributes,
+                    )
+
+                if scoped_dataset == PreprodSize:
+                    return PreprodSizeSearchResolverConfig(
+                        auto_fields=False,
+                        use_aggregate_conditions=True,
+                        disable_aggregate_extrapolation=request.GET.get(
+                            "disableAggregateExtrapolation", "0"
+                        )
+                        == "1",
+                        extrapolation_mode=extrapolation_mode,
+                        disable_array_attributes=disable_array_attributes,
+                    )
+
+                return SearchResolverConfig(
+                    auto_fields=False,
+                    use_aggregate_conditions=True,
+                    disable_aggregate_extrapolation=request.GET.get(
+                        "disableAggregateExtrapolation", "0"
+                    )
+                    == "1",
+                    extrapolation_mode=extrapolation_mode,
+                    disable_array_attributes=disable_array_attributes,
+                    disable_deprecated_functions=(
+                        scoped_dataset == Spans
+                        and features.has(
+                            "organizations:explore-disable-deprecated-if-functions",
+                            organization,
+                            actor=request.user,
+                        )
+                    ),
+                )
+
             if top_events > 0:
+                raw_groupby = self.get_field_list(organization, request)
+                if "timestamp" in raw_groupby:
+                    raise ParseError("Cannot group by timestamp")
                 if use_rpc:
-                    return spans_rpc.run_top_events_timeseries_query(
+                    rpc_result: SnubaTSResult = scoped_dataset.run_top_events_timeseries_query(
                         params=snuba_params,
                         query_string=query,
-                        y_axes=query_columns,
-                        raw_groupby=self.get_field_list(organization, request),
+                        y_axes=final_columns,
+                        raw_groupby=raw_groupby,
                         orderby=self.get_orderby(request),
                         limit=top_events,
+                        include_other=include_other,
                         referrer=referrer,
-                        granularity_secs=rollup,
-                        config=SearchResolverConfig(
-                            auto_fields=False,
-                            use_aggregate_conditions=False,
-                        ),
+                        config=get_rpc_config(),
+                        sampling_mode=snuba_params.sampling_mode,
+                        equations=self.get_equation_list(organization, request),
                     )
-                return scoped_dataset.top_events_timeseries(
-                    timeseries_columns=query_columns,
-                    selected_columns=self.get_field_list(organization, request),
+                    return rpc_result
+                top_events_result: SnubaTSResult = scoped_dataset.top_events_timeseries(
+                    timeseries_columns=final_columns,
+                    selected_columns=raw_groupby,
                     equations=self.get_equation_list(organization, request),
                     user_query=query,
                     snuba_params=snuba_params,
@@ -324,29 +341,33 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                     include_other=include_other,
                     query_source=query_source,
                     transform_alias_to_input_format=transform_alias_to_input_format,
-                    fallback_to_transactions=features.has(
-                        "organizations:performance-discover-dataset-selector",
-                        organization,
-                        actor=request.user,
-                    ),
+                    fallback_to_transactions=True,
                 )
+                return top_events_result
 
             if use_rpc:
-                return spans_rpc.run_timeseries_query(
-                    params=snuba_params,
-                    query_string=query,
-                    y_axes=query_columns,
-                    granularity_secs=rollup,
-                    referrer=referrer,
-                    config=SearchResolverConfig(
-                        auto_fields=False,
-                        use_aggregate_conditions=False,
-                    ),
-                    comparison_delta=comparison_delta,
-                )
+                rpc_config = get_rpc_config()
+                try:
+                    rpc_timeseries: SnubaTSResult = scoped_dataset.run_timeseries_query(
+                        params=snuba_params,
+                        query_string=query,
+                        y_axes=final_columns,
+                        referrer=referrer,
+                        config=rpc_config,
+                        sampling_mode=snuba_params.sampling_mode,
+                        comparison_delta=comparison_delta,
+                    )
+                except NotImplementedError:
+                    dataset_label = request.GET.get("dataset")
+                    raise ParseError(
+                        detail=f"Timeseries queries are not supported for dataset {dataset_label}. "
+                        "Use the events endpoint for table queries on this dataset, "
+                        "or choose a dataset that supports timeseries."
+                    ) from None
+                return rpc_timeseries
 
-            return scoped_dataset.timeseries_query(
-                selected_columns=query_columns,
+            timeseries: SnubaTSResult = scoped_dataset.timeseries_query(
+                selected_columns=final_columns,
                 query=query,
                 snuba_params=snuba_params,
                 rollup=rollup,
@@ -354,12 +375,7 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                 zerofill_results=zerofill_results,
                 comparison_delta=comparison_delta,
                 allow_metric_aggregates=allow_metric_aggregates,
-                has_metrics=use_metrics,
-                # We want to allow people to force use the new metrics layer in the query builder. We decided to go for
-                # this approach so that we can have only a subset of parts of sentry that use the new metrics layer for
-                # their queries since right now the metrics layer has not full feature parity with the query builder.
-                use_metrics_layer=force_metrics_layer
-                or batch_features.get("organizations:use-metrics-layer", False),
+                has_metrics=True,
                 on_demand_metrics_enabled=use_on_demand_metrics
                 and (
                     batch_features.get("organizations:on-demand-metrics-extraction", False)
@@ -369,15 +385,17 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                 ),
                 on_demand_metrics_type=on_demand_metrics_type,
                 query_source=query_source,
-                fallback_to_transactions=features.has(
-                    "organizations:performance-discover-dataset-selector",
-                    organization,
-                    actor=request.user,
-                ),
+                fallback_to_transactions=True,
                 transform_alias_to_input_format=transform_alias_to_input_format,
             )
+            return timeseries
 
-        def get_event_stats_factory(scoped_dataset):
+        def get_event_stats_factory(
+            scoped_dataset: Any,
+        ) -> Callable[
+            [list[str], str, SnubaParams, int, bool, timedelta | None],
+            SnubaTSResult | dict[str, SnubaTSResult],
+        ]:
             """
             This factory closes over dataset in order to make an additional request to the errors dataset
             in the case that this request is from a dashboard widget and we're trying to split their discover dataset.
@@ -394,7 +412,6 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                 zerofill_results: bool,
                 comparison_delta: timedelta | None,
             ) -> SnubaTSResult | dict[str, SnubaTSResult]:
-
                 if not (metrics_enhanced and dashboard_widget_id):
                     return _get_event_stats(
                         scoped_dataset,
@@ -407,15 +424,12 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                     )
 
                 try:
-                    widget = DashboardWidget.objects.get(id=dashboard_widget_id)
-                    does_widget_have_split = widget.discover_widget_split is not None
-                    has_override_feature = features.has(
-                        "organizations:performance-discover-widget-split-override-save",
-                        organization,
-                        actor=request.user,
+                    widget = DashboardWidget.objects.get(
+                        id=dashboard_widget_id, dashboard__organization_id=organization.id
                     )
+                    does_widget_have_split = widget.discover_widget_split is not None
 
-                    if does_widget_have_split and not has_override_feature:
+                    if does_widget_have_split:
                         # This is essentially cached behaviour and we skip the check
                         split_query = query
                         if widget.discover_widget_split == DashboardWidgetTypes.ERROR_EVENTS:
@@ -482,6 +496,7 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                     if has_errors and has_other_data and not using_metrics:
                         # In the case that the original request was not using the metrics dataset, we cannot be certain that other data is solely transactions.
                         sentry_sdk.set_tag("third_split_query", True)
+                        sentry_sdk.set_attribute("third_split_query", True)
                         transactions_only_query = f"({query}) AND event.type:transaction"
                         transaction_results = _get_event_stats(
                             discover,
@@ -556,12 +571,8 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
             return fn
 
         get_event_stats = get_event_stats_factory(dataset)
-        zerofill_results = not (
-            request.GET.get("withoutZerofill") == "1" and has_chart_interpolation
-        )
-        if use_rpc:
-            # The rpc will usually zerofill for us so we don't need to do it ourselves
-            zerofill_results = False
+        # The rpc will usually zerofill for us so we don't need to do it ourselves
+        zerofill_results = not use_rpc
 
         try:
             return Response(
@@ -575,6 +586,7 @@ class OrganizationEventsStatsEndpoint(OrganizationEventsV2EndpointBase):
                     comparison_delta=comparison_delta,
                     dataset=dataset,
                     transform_alias_to_input_format=transform_alias_to_input_format,
+                    use_rpc=use_rpc,
                 ),
                 status=200,
             )

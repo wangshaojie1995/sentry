@@ -1,19 +1,21 @@
 import omit from 'lodash/omit';
 
-import FormField from 'sentry/components/forms/formField';
-import FormFieldControlState from 'sentry/components/forms/formField/controlState';
-import type FormModel from 'sentry/components/forms/model';
-import type {TextAreaProps} from 'sentry/components/inputGroup';
-import {InputGroup} from 'sentry/components/inputGroup';
+import {InputGroup} from '@sentry/scraps/input';
+import type {TextAreaProps} from '@sentry/scraps/textarea';
+
+import {FormField} from 'sentry/components/forms/formField';
+import {FormFieldControlState} from 'sentry/components/forms/formField/controlState';
+import type {FormModel} from 'sentry/components/forms/model';
 
 // XXX(epurkhiser): This is wrong, it should not be inheriting these props
 import type {InputFieldProps} from './inputField';
 
 export interface TextareaFieldProps
-  extends Omit<InputFieldProps, 'field'>,
+  extends
+    Omit<InputFieldProps, 'field'>,
     Pick<TextAreaProps, 'monospace' | 'autosize' | 'rows' | 'maxRows'> {}
 
-function TextareaField({
+export function TextareaField({
   monospace,
   rows,
   autosize,
@@ -35,8 +37,9 @@ function TextareaField({
         <InputGroup>
           <InputGroup.TextArea
             {...{monospace, rows, autosize, name}}
-            // Do not forward required to `textarea` to avoid default browser behavior
-            {...omit(fieldProps, ['onKeyDown', 'children', 'required'])}
+            {...omit(fieldProps, ['onKeyDown', 'children'])}
+            // Do not forward required to avoid default browser behavior
+            required={undefined}
           />
           {!hideControlState && (
             <InputGroup.TrailingItems>
@@ -48,5 +51,3 @@ function TextareaField({
     </FormField>
   );
 }
-
-export default TextareaField;

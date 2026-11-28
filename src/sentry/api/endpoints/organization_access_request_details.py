@@ -8,13 +8,15 @@ from rest_framework.response import Response
 from sentry import audit_log
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.organization import OrganizationEndpoint, OrganizationPermission
 from sentry.api.exceptions import ResourceDoesNotExist
 from sentry.api.serializers import serialize
+from sentry.auth.access import has_member_scope
+from sentry.models.organization import Organization
 from sentry.models.organizationaccessrequest import OrganizationAccessRequest
-from sentry.models.organizationmember import OrganizationMember
 from sentry.models.organizationmemberteam import OrganizationMemberTeam
+from sentry.models.team import Team
 
 logger = logging.getLogger(__name__)
 
@@ -31,15 +33,18 @@ class AccessRequestPermission(OrganizationPermission):
             "member:read",
             "member:write",
             "member:admin",
+            "membership:read",
         ],
         "POST": [],
         "PUT": [
+            "org:read",
             "org:write",
             "org:admin",
             "team:write",
             "team:admin",
             "member:write",
             "member:admin",
+            "membership:write",
         ],
         "DELETE": [],
     }
@@ -49,24 +54,24 @@ class AccessRequestSerializer(serializers.Serializer):
     isApproved = serializers.BooleanField()
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class OrganizationAccessRequestDetailsEndpoint(OrganizationEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
         "PUT": ApiPublishStatus.PRIVATE,
     }
-    owner = ApiOwner.ENTERPRISE
+    owner = ApiOwner.FOUNDATIONS
     permission_classes = (AccessRequestPermission,)
 
     # TODO(dcramer): this should go onto AccessRequestPermission
-    def _can_access(self, request: Request, access_request):
+    def _can_access(self, request: Request, access_request: OrganizationAccessRequest) -> bool:
         if request.access.has_scope("org:admin"):
             return True
         if request.access.has_scope("org:write"):
             return True
-        if request.access.has_scope("member:admin"):
+        if has_member_scope(request.access, "member:admin"):
             return True
-        if request.access.has_scope("member:write"):
+        if has_member_scope(request.access, "member:write"):
             return True
         if request.access.has_team_scope(access_request.team, "team:admin"):
             return True
@@ -74,7 +79,7 @@ class OrganizationAccessRequestDetailsEndpoint(OrganizationEndpoint):
             return True
         return False
 
-    def get(self, request: Request, organization) -> Response:
+    def get(self, request: Request, organization: Organization) -> Response:
         """
         Get a list of requests to join org/team.
         If any requests are redundant (user already joined the team), they are not returned.
@@ -88,31 +93,43 @@ class OrganizationAccessRequestDetailsEndpoint(OrganizationEndpoint):
                 ).select_related("team", "member")
             )
 
-        elif request.access.has_scope("team:write") and request.access.team_ids_with_membership:
+        else:
+            authorized_team_ids = [
+                team.id
+                for team in Team.objects.filter(id__in=request.access.team_ids_with_membership)
+                if request.access.has_team_scope(team, "team:write")
+            ]
+            if not authorized_team_ids:
+                return Response([])
+
             access_requests = list(
                 OrganizationAccessRequest.objects.filter(
                     member__user_is_active=True,
                     member__user_id__isnull=False,
-                    team__id__in=request.access.team_ids_with_membership,
+                    team_id__in=authorized_team_ids,
                 ).select_related("team", "member")
             )
-        else:
-            # Return empty response if user does not have access
+
+        if not access_requests:
             return Response([])
 
-        teams_by_user = OrganizationMember.objects.get_teams_by_user(organization=organization)
-
-        # We omit any requests which are now redundant (i.e. the user joined that team some other way)
+        member_ids = {access_request.member_id for access_request in access_requests}
+        team_ids = {access_request.team_id for access_request in access_requests}
+        existing_memberships = set(
+            OrganizationMemberTeam.objects.filter(
+                organizationmember_id__in=member_ids,
+                team_id__in=team_ids,
+            ).values_list("organizationmember_id", "team_id")
+        )
         valid_access_requests = [
             access_request
             for access_request in access_requests
-            if access_request.member.user_id is not None
-            and access_request.team_id not in teams_by_user[access_request.member.user_id]
+            if (access_request.member_id, access_request.team_id) not in existing_memberships
         ]
 
         return Response(serialize(valid_access_requests, request.user))
 
-    def put(self, request: Request, organization, request_id) -> Response:
+    def put(self, request: Request, organization: Organization, request_id: int) -> Response:
         """
         Approve or deny a request
 

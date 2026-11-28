@@ -3,14 +3,16 @@ from __future__ import annotations
 import enum
 import functools
 import logging
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Hashable
+from typing import ParamSpec, TypeVar, cast, overload
 
 from django.dispatch.dispatcher import Signal
 
 from sentry.utils.env import in_test_environment
 
-Receiver = Callable[[], Any]
+P = ParamSpec("P")
+R = TypeVar("R")
+Receiver = Callable[..., object]
 
 _AllReceivers = enum.Enum("_AllReceivers", "ALL")
 
@@ -26,7 +28,7 @@ class receivers_raise_on_send:
     This behavior only works in tests.
     """
 
-    receivers: Any
+    receivers: _AllReceivers | Receiver | list[Receiver]
 
     def __init__(self, receivers: _AllReceivers | Receiver | list[Receiver] = _AllReceivers.ALL):
         self.receivers = receivers
@@ -38,24 +40,49 @@ class receivers_raise_on_send:
         if self.receivers is _AllReceivers.ALL:
             _receivers_that_raise = self.receivers
         else:
-            _receivers_that_raise += self.receivers
+            receivers_that_raise = cast(list[Receiver], _receivers_that_raise)
+            receivers_that_raise += cast(list[Receiver], self.receivers)
 
-    def __call__(self, f: Callable[..., Any]) -> Callable[..., Any]:
+    def __call__(self, f: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(f)
-        def wrapped(*args: Any, **kwds: Any) -> Any:
+        def wrapped(*args: P.args, **kwds: P.kwargs) -> R:
             with receivers_raise_on_send(self.receivers):
                 return f(*args, **kwds)
 
         return wrapped
 
-    def __exit__(self, *args) -> bool | None:
+    def __exit__(self, *args: object) -> bool | None:
         global _receivers_that_raise
         _receivers_that_raise = self.old
         return None
 
 
 class BetterSignal(Signal):
-    def connect(self, receiver=None, *args, **kwargs):
+    @overload
+    def connect(
+        self,
+        receiver: None = None,
+        sender: object | None = None,
+        weak: bool = True,
+        dispatch_uid: Hashable | None = None,
+    ) -> Callable[[Callable[..., object]], None]: ...
+
+    @overload
+    def connect(
+        self,
+        receiver: Callable[..., object],
+        sender: object | None = None,
+        weak: bool = True,
+        dispatch_uid: Hashable | None = None,
+    ) -> None: ...
+
+    def connect(
+        self,
+        receiver: Callable[..., object] | None = None,
+        sender: object | None = None,
+        weak: bool = True,
+        dispatch_uid: Hashable | None = None,
+    ) -> Callable[[Callable[..., object]], None] | None:
         """
         Support decorator syntax:
 
@@ -65,8 +92,10 @@ class BetterSignal(Signal):
 
         """
 
-        def wrapped(func):
-            return super(BetterSignal, self).connect(func, *args, **kwargs)
+        def wrapped(func: Callable[..., object]) -> None:
+            super(BetterSignal, self).connect(
+                func, sender=sender, weak=weak, dispatch_uid=dispatch_uid
+            )
 
         if receiver is None:
             return wrapped
@@ -77,7 +106,8 @@ class BetterSignal(Signal):
             wrapped.__module__ = receiver.__module__
         if hasattr(receiver, "__doc__"):
             wrapped.__doc__ = receiver.__doc__
-        return wrapped(receiver)
+        wrapped(receiver)
+        return None
 
     def _log_robust_failure(self, receiver: object, err: Exception) -> None:
         if in_test_environment():
@@ -90,19 +120,18 @@ class BetterSignal(Signal):
 buffer_incr_complete = BetterSignal()  # ["model", "columns", "extra", "result"]
 pending_delete = BetterSignal()  # ["instance", "actor"]
 event_processed = BetterSignal()  # ["project", "event"]
-# When the organization and initial member have been created
-org_setup_complete = BetterSignal()  # ["organization", "user"]
 
 # This signal should eventually be removed as we should not send
 # transactions through post processing
 transaction_processed = BetterSignal()  # ["project", "event"]
 
-# DEPRECATED
-event_received = BetterSignal()  # ["ip", "project"]
+# Used in getsentry/getsentry to power live.sentry.io
 event_accepted = BetterSignal()  # ["ip", "data", "project"]
 
 # Organization Onboarding Signals
-project_created = BetterSignal()  # ["project", "user", "user_id", "default_rules"]
+organization_created = BetterSignal()  # ["organization", "user"]
+project_created = BetterSignal()  # ["project", "user", "default_rules"]
+project_transferred = BetterSignal()  # ["old_org_id", "project"]
 
 first_event_received = BetterSignal()  # ["project", "event"]
 # We use signal for consistency with other places but
@@ -117,8 +146,9 @@ first_new_feedback_received = BetterSignal()  # ["project"]
 first_cron_monitor_created = BetterSignal()  # ["project", "user", "from_upsert"]
 cron_monitor_created = BetterSignal()  # ["project", "user", "from_upsert"]
 first_cron_checkin_received = BetterSignal()  # ["project", "monitor_id"]
-first_custom_metric_received = BetterSignal()  # ["project"]
 first_insight_span_received = BetterSignal()  # ["project", "module"]
+first_log_received = BetterSignal()  # ["project"]
+first_trace_metric_received = BetterSignal()  # ["project"]
 member_invited = BetterSignal()  # ["member", "user"]
 member_joined = BetterSignal()  # ["organization_member_id", "organization_id", "user_id"]
 plugin_enabled = BetterSignal()  # ["plugin", "project", "user"]
@@ -144,10 +174,10 @@ deploy_created = BetterSignal()  # ["deploy"]
 ownership_rule_created = BetterSignal()  # ["project"]
 
 # issues
-issue_assigned = BetterSignal()  # ["project", "group", "user"]
+issue_assigned = BetterSignal()  # ["project", "group", "user", "is_first_assignment"]
 issue_unassigned = BetterSignal()  # ["project", "group", "user"]
 issue_deleted = BetterSignal()  # ["group", "user", "delete_type"]
-# ["organization_id", "project", "group", "user", "resolution_type"]
+# ["organization_id", "project", "group", "user", "resolution_type", "provider", "commit_id"]
 issue_resolved = BetterSignal()
 issue_unresolved = BetterSignal()  # ["project", "user", "group", "transition_type"]
 issue_ignored = BetterSignal()  # ["project", "user", "group_list", "activity_data"]

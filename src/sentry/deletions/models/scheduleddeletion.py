@@ -10,13 +10,8 @@ from django.db import models
 from django.utils import timezone
 
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import (
-    BoundedBigIntegerField,
-    JSONField,
-    Model,
-    control_silo_model,
-    region_silo_model,
-)
+from sentry.db.models import BoundedBigIntegerField, Model, cell_silo_model, control_silo_model
+from sentry.deletions import RELOCATED_MODELS
 from sentry.silo.base import SiloLimit, SiloMode
 from sentry.users.services.user import RpcUser
 from sentry.users.services.user.service import user_service
@@ -38,7 +33,7 @@ class BaseScheduledDeletion(Model):
     the tasks/deletion/scheduled.py job in the future.  They are cancellable, and provide automatic, batched cascade
     in an async way for performance reasons.
 
-    Note that BOTH region AND control silos need to be able to schedule deletions of different records that will be
+    Note that BOTH cell AND control silos need to be able to schedule deletions of different records that will be
     reconciled in different places.  For that reason, the ScheduledDeletion model is split into two identical models
     representing this split.  Use the corresponding ScheduledDeletion based on the silo of the model being scheduled
     for deletion.
@@ -56,7 +51,7 @@ class BaseScheduledDeletion(Model):
     date_added = models.DateTimeField(default=timezone.now)
     date_scheduled = models.DateTimeField(default=default_date_schedule)
     actor_id = BoundedBigIntegerField(null=True)
-    data = JSONField(default={})
+    data = models.JSONField(default=dict)
     in_progress = models.BooleanField(default=False)
 
     @classmethod
@@ -66,9 +61,9 @@ class BaseScheduledDeletion(Model):
         model = type(instance)
         silo_mode = SiloMode.get_current_mode()
         model_silo = getattr(model._meta, "silo_limit", None)
-        assert (
-            model_silo
-        ), "model._meta.silo_limit undefined. This model cannot be used with deletions"
+        assert model_silo, (
+            "model._meta.silo_limit undefined. This model cannot be used with deletions"
+        )
         if silo_mode not in model_silo.modes and silo_mode != SiloMode.MONOLITH:
             # Pre-empt the fact that our silo protections wouldn't fire for mismatched model <-> silo deletion objects.
             raise SiloLimit.AvailabilityError(
@@ -76,22 +71,18 @@ class BaseScheduledDeletion(Model):
             )
 
         model_name = model.__name__
-        record, created = cls.objects.create_or_update(
+        from sentry.auth.principal import acting_user_id  # circular import
+
+        record, created = cls.objects.update_or_create(
             app_label=instance._meta.app_label,
             model_name=model_name,
             object_id=instance.pk,
-            values={
+            defaults={
                 "date_scheduled": timezone.now() + timedelta(days=days, hours=hours),
                 "data": data or {},
-                "actor_id": actor.id if actor else None,
+                "actor_id": acting_user_id(actor) if actor else None,
             },
         )
-        if not created:
-            record = cls.objects.get(
-                app_label=instance._meta.app_label,
-                model_name=model_name,
-                object_id=instance.pk,
-            )
 
         delete_logger.info(
             "object.delete.queued",
@@ -124,7 +115,9 @@ class BaseScheduledDeletion(Model):
         )
 
     def get_model(self) -> type[Any]:
-        return apps.get_model(self.app_label, self.model_name)
+        key = (self.app_label, self.model_name)
+        app_label, model_name = RELOCATED_MODELS.get(key, key)
+        return apps.get_model(app_label, model_name)
 
     def get_instance(self) -> Model:
         from sentry import deletions
@@ -148,9 +141,9 @@ class BaseScheduledDeletion(Model):
 class ScheduledDeletion(BaseScheduledDeletion):
     """
     This model schedules deletions to be processed in control and monolith silo modes.  All historic schedule deletions
-    occur in this table.  In the future, when RegionScheduledDeletions have proliferated for the appropriate models,
-    we will allow any region models scheduled in this table to finish processing before ensuring that all models discretely
-    process in either this table or the region table.
+    occur in this table.  In the future, when CellScheduledDeletions have proliferated for the appropriate models,
+    we will allow any cell models scheduled in this table to finish processing before ensuring that all models discretely
+    process in either this table or the cell table.
     """
 
     class Meta:
@@ -159,13 +152,13 @@ class ScheduledDeletion(BaseScheduledDeletion):
         db_table = "sentry_scheduleddeletion"
 
 
-@region_silo_model
-class RegionScheduledDeletion(BaseScheduledDeletion):
+@cell_silo_model
+class CellScheduledDeletion(BaseScheduledDeletion):
     """
-    This model schedules deletions to be processed in region and monolith silo modes.  As new region silo test coverage
+    This model schedules deletions to be processed in cell and monolith silo modes.  As new cell silo test coverage
     increases, new scheduled deletions will begin to occur in this table.  Monolith (current saas) will continue
     processing them alongside the original scheduleddeletions table, but in the future this table will only be
-    processed by region silos.
+    processed by cell silos.
     """
 
     class Meta:
@@ -174,7 +167,7 @@ class RegionScheduledDeletion(BaseScheduledDeletion):
         db_table = "sentry_regionscheduleddeletion"
 
 
-def get_regional_scheduled_deletion(mode: SiloMode) -> type[BaseScheduledDeletion]:
+def get_cell_scheduled_deletion(mode: SiloMode) -> type[BaseScheduledDeletion]:
     if mode != SiloMode.CONTROL:
-        return RegionScheduledDeletion
+        return CellScheduledDeletion
     return ScheduledDeletion

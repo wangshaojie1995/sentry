@@ -1,41 +1,39 @@
-import {Fragment, useCallback} from 'react';
+import {Fragment} from 'react';
+import {useMutation} from '@tanstack/react-query';
+import {z} from 'zod';
 
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  addSuccessMessage,
-} from 'sentry/actionCreators/indicator';
-import Access from 'sentry/components/acl/access';
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import {DateTime} from 'sentry/components/dateTime';
-import FieldGroup from 'sentry/components/forms/fieldGroup';
-import BooleanField from 'sentry/components/forms/fields/booleanField';
-import TextField from 'sentry/components/forms/fields/textField';
-import Form from 'sentry/components/forms/form';
-import Panel from 'sentry/components/panels/panel';
-import PanelAlert from 'sentry/components/panels/panelAlert';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {AutoSaveForm, DisplayField, FieldGroup} from '@sentry/scraps/form';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {Access} from 'sentry/components/acl/access';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelHeader} from 'sentry/components/panels/panelHeader';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
 import type {Project, ProjectKey} from 'sentry/types/project';
-import useApi from 'sentry/utils/useApi';
-import KeyRateLimitsForm from 'sentry/views/settings/project/projectKeys/details/keyRateLimitsForm';
-import {LoaderSettings} from 'sentry/views/settings/project/projectKeys/details/loaderSettings';
-import ProjectKeyCredentials from 'sentry/views/settings/project/projectKeys/projectKeyCredentials';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {ProjectKeyCredentials} from 'sentry/views/settings/project/projectKeys/credentials';
+
+import {KeyRateLimitsForm} from './keyRateLimitsForm';
+import {LoaderSettings} from './loaderSettings';
 
 type Props = {
   data: ProjectKey;
   onRemove: () => void;
   organization: Organization;
-  params: {
-    keyId: string;
-    projectId: string;
-  };
+  params: {keyId: string; projectId: string};
   project: Project;
   updateData: (data: ProjectKey) => void;
 };
+
+const keySettingsSchema = z.object({name: z.string(), isActive: z.boolean()});
 
 export function KeySettings({
   onRemove,
@@ -45,111 +43,121 @@ export function KeySettings({
   data,
   updateData,
 }: Props) {
-  const api = useApi();
-
   const {keyId, projectId} = params;
-  const apiEndpoint = `/projects/${organization.slug}/${projectId}/keys/${keyId}/`;
+  const apiEndpoint = getApiUrl(
+    '/projects/$organizationIdOrSlug/$projectIdOrSlug/keys/$keyId/',
+    {path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: projectId, keyId}}
+  );
 
-  const handleRemove = useCallback(async () => {
-    addLoadingMessage(t('Revoking key\u2026'));
+  const mutationOptions = {
+    mutationFn: (fieldData: Partial<ProjectKey>) =>
+      fetchMutation<ProjectKey>({url: apiEndpoint, method: 'PUT', data: fieldData}),
+    onSuccess: (updated: ProjectKey) => {
+      updateData(updated);
+    },
+  };
+
+  const {mutateAsync: removeKey} = useMutation({
+    mutationFn: () => fetchMutation({url: apiEndpoint, method: 'DELETE'}),
+  });
+
+  const handleRemove = async () => {
+    toast.loading(t('Revoking key\u2026'));
 
     try {
-      await api.requestPromise(
-        `/projects/${organization.slug}/${projectId}/keys/${keyId}/`,
-        {
-          method: 'DELETE',
-        }
-      );
+      await removeKey();
 
       onRemove();
-      addSuccessMessage(t('Revoked key'));
+      toast.success(t('Revoked key'));
     } catch (_err) {
-      addErrorMessage(t('Unable to revoke key'));
+      toast.error(t('Unable to revoke key'));
     }
-  }, [organization, api, onRemove, keyId, projectId]);
+  };
 
   return (
     <Fragment>
       <Access access={['project:write']} project={project}>
         {({hasAccess}) => (
           <Fragment>
-            <Form
-              saveOnBlur
-              allowUndo
-              apiEndpoint={apiEndpoint}
-              apiMethod="PUT"
-              initialData={data}
-            >
-              <Panel>
-                <PanelHeader>{t('Details')}</PanelHeader>
-
-                <PanelBody>
-                  <TextField
-                    name="name"
-                    label={t('Name')}
-                    disabled={!hasAccess}
-                    required={false}
-                    maxLength={64}
-                  />
-                  <BooleanField
-                    name="isActive"
+            <FieldGroup title={t('Details')}>
+              <AutoSaveForm
+                name="name"
+                schema={keySettingsSchema}
+                initialValue={data.name}
+                mutationOptions={mutationOptions}
+              >
+                {field => (
+                  <field.Layout.Row label={t('Name')}>
+                    <field.Input
+                      value={field.state.value}
+                      onChange={field.handleChange}
+                      disabled={!hasAccess}
+                      maxLength={64}
+                    />
+                  </field.Layout.Row>
+                )}
+              </AutoSaveForm>
+              <AutoSaveForm
+                name="isActive"
+                schema={keySettingsSchema}
+                initialValue={data.isActive}
+                mutationOptions={mutationOptions}
+              >
+                {field => (
+                  <field.Layout.Row
                     label={t('Enabled')}
-                    required={false}
-                    disabled={!hasAccess}
-                    help="Accept events from this key? This may be used to temporarily suspend a key."
-                  />
-                  <FieldGroup label={t('Created')}>
-                    <div className="controls">
-                      <DateTime date={data.dateCreated} />
-                    </div>
-                  </FieldGroup>
-                </PanelBody>
-              </Panel>
-            </Form>
+                    hintText={t(
+                      'Accept events from this key? This may be used to temporarily suspend a key.'
+                    )}
+                  >
+                    <field.Switch
+                      checked={field.state.value}
+                      onChange={field.handleChange}
+                      disabled={!hasAccess}
+                    />
+                  </field.Layout.Row>
+                )}
+              </AutoSaveForm>
+              <DisplayField.Row label={t('Created')}>
+                <Text>
+                  <DateTime date={data.dateCreated} />
+                </Text>
+              </DisplayField.Row>
+            </FieldGroup>
 
             <KeyRateLimitsForm
               organization={organization}
-              params={params}
+              keyId={params.keyId}
+              projectId={params.projectId}
               data={data}
               disabled={!hasAccess}
+              project={project}
+              updateData={updateData}
             />
 
-            <Panel>
-              <PanelHeader>{t('JavaScript Loader Script')}</PanelHeader>
-              <PanelBody>
-                <PanelAlert type="info" showIcon>
-                  {t(
-                    'Note that it can take a few minutes until changed options are live.'
-                  )}
-                </PanelAlert>
+            <FieldGroup title={t('JavaScript Loader Script')}>
+              <Alert variant="info" system>
+                {t('Note that it can take a few minutes until changed options are live.')}
+              </Alert>
 
-                <LoaderSettings
-                  orgSlug={organization.slug}
-                  keyId={params.keyId}
-                  project={project}
-                  data={data}
-                  updateData={updateData}
-                />
-              </PanelBody>
-            </Panel>
+              <LoaderSettings
+                orgSlug={organization.slug}
+                keyId={params.keyId}
+                project={project}
+                data={data}
+                updateData={updateData}
+              />
+            </FieldGroup>
 
             <Panel>
               <PanelHeader>{t('Credentials')}</PanelHeader>
-              <PanelBody>
-                <PanelAlert type="info" showIcon>
-                  {t(
-                    'Your credentials are coupled to a public and secret key. Different clients will require different credentials, so make sure you check the documentation before plugging things in.'
-                  )}
-                </PanelAlert>
-
-                <ProjectKeyCredentials
-                  projectId={`${data.projectId}`}
-                  data={data}
-                  showPublicKey
-                  showSecretKey
-                  showProjectId
-                />
-              </PanelBody>
+              <ProjectKeyCredentials
+                projectId={`${data.projectId}`}
+                data={data}
+                showPublicKey
+                showSecretKey
+                showProjectId
+              />
             </Panel>
           </Fragment>
         )}
@@ -157,31 +165,31 @@ export function KeySettings({
 
       <Access access={['project:admin']} project={project}>
         {({hasAccess}) => (
-          <Panel>
-            <PanelHeader>{t('Revoke Key')}</PanelHeader>
-            <PanelBody>
-              <FieldGroup
-                label={t('Revoke Key')}
-                help={t(
-                  'Revoking this key will immediately remove and suspend the credentials. This action is irreversible.'
+          <FieldGroup title={t('Revoke Key')}>
+            <Flex direction="row" gap="xl" align="center" justify="between">
+              <Stack gap="xs" flex="1">
+                <Text bold>{t('Revoke Key')}</Text>
+                <Text size="sm" variant="muted">
+                  {t(
+                    'Revoking this key will immediately remove and suspend the credentials. This action is irreversible.'
+                  )}
+                </Text>
+              </Stack>
+              <Confirm
+                priority="danger"
+                message={t(
+                  'Are you sure you want to revoke this key? This will immediately remove and suspend the credentials.'
                 )}
+                onConfirm={() => {
+                  handleRemove();
+                }}
+                confirmText={t('Revoke Key')}
+                disabled={!hasAccess}
               >
-                <div>
-                  <Confirm
-                    priority="danger"
-                    message={t(
-                      'Are you sure you want to revoke this key? This will immediately remove and suspend the credentials.'
-                    )}
-                    onConfirm={handleRemove}
-                    confirmText={t('Revoke Key')}
-                    disabled={!hasAccess}
-                  >
-                    <Button priority="danger">{t('Revoke Key')}</Button>
-                  </Confirm>
-                </div>
-              </FieldGroup>
-            </PanelBody>
-          </Panel>
+                <Button variant="danger">{t('Revoke Key')}</Button>
+              </Confirm>
+            </Flex>
+          </FieldGroup>
         )}
       </Access>
     </Fragment>

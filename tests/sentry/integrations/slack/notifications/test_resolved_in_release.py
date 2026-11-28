@@ -3,6 +3,7 @@ from unittest import mock
 import orjson
 
 from sentry.models.activity import Activity
+from sentry.models.group import Group
 from sentry.notifications.notifications.activity.resolved_in_release import (
     ResolvedInReleaseActivityNotification,
 )
@@ -17,7 +18,9 @@ pytestmark = [requires_snuba]
 class SlackResolvedInReleaseNotificationTest(
     SlackActivityNotificationTest, PerformanceIssueTestCase
 ):
-    def create_notification(self, group, version="meow"):
+    def create_notification(
+        self, group: Group, version: str = "meow"
+    ) -> ResolvedInReleaseActivityNotification:
         return ResolvedInReleaseActivityNotification(
             Activity(
                 project=self.project,
@@ -28,7 +31,7 @@ class SlackResolvedInReleaseNotificationTest(
             )
         )
 
-    def test_resolved_in_release_block(self):
+    def test_resolved_in_release_block(self) -> None:
         notification = self.create_notification(self.group)
         with self.tasks():
             notification.send()
@@ -44,22 +47,26 @@ class SlackResolvedInReleaseNotificationTest(
             blocks[1]["text"]["text"]
             == f":red_circle: <http://testserver/organizations/{self.organization.slug}/issues/{self.group.id}/?referrer=resolved_in_release_activity-slack&notification_uuid={notification_uuid}|*{self.group.title}*>"
         )
+
         assert (
             blocks[3]["elements"][0]["text"]
             == f"{self.project.slug} | <http://testserver/settings/account/notifications/workflow/?referrer=resolved_in_release_activity-slack-user&notification_uuid={notification_uuid}&organizationId={self.organization.id}|Notification Settings>"
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_PERF_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_resolved_in_release_performance_issue_block_with_culprit_blocks(self, occurrence):
+    def test_resolved_in_release_performance_issue_block_with_culprit_blocks(
+        self, occurrence: mock.MagicMock
+    ) -> None:
         """
         Test that a Slack message is sent with the expected payload when a performance issue is resolved in a release
         and block kit is enabled.
         """
         event = self.create_performance_issue()
+        assert event.group is not None
         notification = self.create_notification(event.group)
         with self.tasks():
             notification.send()
@@ -79,11 +86,11 @@ class SlackResolvedInReleaseNotificationTest(
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_resolved_in_release_generic_issue_block(self, occurrence):
+    def test_resolved_in_release_generic_issue_block(self, occurrence: mock.MagicMock) -> None:
         """
         Test that a Slack message is sent with the expected payload when a generic issue type is resolved in a release
         and block kit is enabled.
@@ -110,7 +117,7 @@ class SlackResolvedInReleaseNotificationTest(
             "resolved_in_release_activity-slack",
         )
 
-    def test_resolved_in_release_parsed_version_block(self):
+    def test_resolved_in_release_parsed_version_block(self) -> None:
         """
         Test that the release version is formatted to the short version when block kit is enabled.
         """

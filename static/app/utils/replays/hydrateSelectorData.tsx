@@ -1,18 +1,12 @@
-import constructSelector from 'sentry/views/replays/deadRageClick/constructSelector';
-import getAriaLabel from 'sentry/views/replays/deadRageClick/getAriaLabel';
-import type {DeadRageSelectorItem} from 'sentry/views/replays/types';
+import {constructSelector} from 'sentry/views/explore/replays/selectors/constructSelector';
+import {getAriaLabel} from 'sentry/views/explore/replays/selectors/getAriaLabel';
+import type {DeadRageSelectorItem} from 'sentry/views/explore/replays/types';
 
-export default function hydratedSelectorData(
-  data: any,
-  clickType?: any
-): DeadRageSelectorItem[] {
+export function hydratedSelectorData(data: any, clickType?: any): DeadRageSelectorItem[] {
   return data.map((d: any) => ({
     ...(clickType
       ? {[clickType]: d[clickType]}
-      : {
-          count_dead_clicks: d.count_dead_clicks,
-          count_rage_clicks: d.count_rage_clicks,
-        }),
+      : {count_dead_clicks: d.count_dead_clicks, count_rage_clicks: d.count_rage_clicks}),
 
     dom_element: {
       fullSelector: constructSelector(d.element).fullSelector,

@@ -1,12 +1,13 @@
 import {useMemo} from 'react';
 
-import useReplayCount from 'sentry/utils/replayCount/useReplayCount';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {useReplayCount} from './useReplayCount';
 
 /**
  * Query results for whether a Feedback has replays associated.
  */
-export default function useReplayCountForFeedbacks() {
+export function useReplayCountForFeedbacks() {
   const organization = useOrganization();
   const {hasOne, hasMany} = useReplayCount({
     bufferLimit: 25,
@@ -17,10 +18,7 @@ export default function useReplayCountForFeedbacks() {
   });
 
   return useMemo(
-    () => ({
-      feedbackHasReplay: hasOne,
-      feedbacksHaveReplay: hasMany,
-    }),
+    () => ({feedbackHasReplay: hasOne, feedbacksHaveReplay: hasMany}),
     [hasMany, hasOne]
   );
 }

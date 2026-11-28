@@ -1,30 +1,30 @@
-import {Fragment, useMemo} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {useQueryState} from 'nuqs';
+
+import {Flex} from '@sentry/scraps/layout';
 
 import {SdkDocumentation} from 'sentry/components/onboarding/gettingStartedDoc/sdkDocumentation';
 import type {ProductSolution} from 'sentry/components/onboarding/gettingStartedDoc/types';
-import platforms, {otherPlatform} from 'sentry/data/platforms';
+import {useOnboardingContext} from 'sentry/components/onboarding/onboardingContext';
+import {otherPlatform, allPlatforms as platforms} from 'sentry/data/platforms';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import {platformToIntegrationMap} from 'sentry/utils/integrationUtil';
-import {decodeList} from 'sentry/utils/queryString';
-import useOrganization from 'sentry/utils/useOrganization';
-import SetupIntroduction from 'sentry/views/onboarding/components/setupIntroduction';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {parseAsStringArray} from 'sentry/utils/url/parseAsStringArray';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {OtherPlatformsInfo} from 'sentry/views/projectInstall/otherPlatformsInfo';
 
-import FirstEventFooter from './components/firstEventFooter';
-import IntegrationSetup, {InstallationMode} from './integrationSetup';
+import {FirstEventFooter} from './components/firstEventFooter';
+import {SetupIntroduction} from './components/setupIntroduction';
 import type {StepProps} from './types';
+import {useLeaveOnboarding} from './useLeaveOnboarding';
 
-function SetupDocs({location, recentCreatedProject: project}: StepProps) {
+export function SetupDocs({recentCreatedProject: project, genBackButton}: StepProps) {
   const organization = useOrganization();
-
-  const products = useMemo<ProductSolution[]>(
-    () => decodeList(location.query.product ?? []) as ProductSolution[],
-    [location.query.product]
-  );
+  const leaveOnboarding = useLeaveOnboarding();
+  const {setSelectedFeatures} = useOnboardingContext();
+  const [products] = useQueryState('product', parseAsStringArray);
 
   const currentPlatformKey = project?.platform ?? 'other';
   const currentPlatform =
@@ -34,73 +34,56 @@ function SetupDocs({location, recentCreatedProject: project}: StepProps) {
     return null;
   }
 
-  const platformName = currentPlatform.name;
-  // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-  const integrationSlug = project.platform && platformToIntegrationMap[project.platform];
-  const showIntegrationOnboarding =
-    integrationSlug && location.query.installationMode !== InstallationMode.MANUAL;
-
   return (
     <Fragment>
-      <Wrapper>
+      <Flex justify="center" margin="xl">
         <MainContent>
-          {showIntegrationOnboarding ? (
-            <IntegrationSetup
-              integrationSlug={integrationSlug}
-              project={project}
-              platform={currentPlatform}
+          <Fragment>
+            <SetupIntroduction
+              stepHeaderText={t('Configure %s SDK', currentPlatform.name)}
+              platform={currentPlatformKey}
             />
-          ) : (
-            <Fragment>
-              <SetupIntroduction
-                stepHeaderText={t('Configure %s SDK', platformName)}
-                platform={currentPlatformKey}
+            {currentPlatformKey === 'other' ? (
+              <OtherPlatformsInfo
+                projectSlug={project.slug}
+                platform={currentPlatform.name}
               />
-              {currentPlatformKey === 'other' ? (
-                <OtherPlatformsInfo
-                  projectSlug={project.slug}
-                  platform={currentPlatform.name}
-                />
-              ) : (
-                <SdkDocumentation
-                  platform={currentPlatform}
-                  organization={organization}
-                  projectSlug={project.slug}
-                  projectId={project.id}
-                  activeProductSelection={products}
-                  newOrg
-                />
-              )}
-            </Fragment>
-          )}
+            ) : (
+              <SdkDocumentation
+                platform={currentPlatform}
+                organization={organization}
+                project={project}
+                activeProductSelection={products as ProductSolution[]}
+                onProductSelectionSync={setSelectedFeatures}
+                docsFlow="onboarding-scm"
+              />
+            )}
+          </Fragment>
         </MainContent>
-      </Wrapper>
+      </Flex>
       <FirstEventFooter
         project={project}
         organization={organization}
-        isLast
+        leading={genBackButton?.()}
         onClickSetupLater={() => {
-          const orgIssuesURL = `/organizations/${organization.slug}/issues/?project=${project.id}&referrer=onboarding-setup-docs`;
-          trackAnalytics('growth.onboarding_clicked_setup_platform_later', {
+          trackAnalytics('onboarding.scm_setup_platform_later_clicked', {
             organization,
             platform: currentPlatformKey,
             project_id: project.id,
           });
-          browserHistory.push(orgIssuesURL);
+
+          leaveOnboarding({
+            to: normalizeUrl({
+              pathname: `/organizations/${organization.slug}/issues/`,
+              query: {project: project.id, referrer: 'onboarding-setup-docs'},
+            }),
+            sidebarSource: 'targeted_onboarding_setup_docs_setup_later',
+          });
         }}
       />
     </Fragment>
   );
 }
-
-export default SetupDocs;
-
-const Wrapper = styled('div')`
-  display: flex;
-  flex-direction: row;
-  margin: ${space(2)};
-  justify-content: center;
-`;
 
 const MainContent = styled('div')`
   max-width: 850px;

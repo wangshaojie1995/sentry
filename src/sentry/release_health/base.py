@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeIs, TypeVar, Union
+from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, TypeIs, TypeVar, Union
 
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.utils.services import Service
 
 if TYPE_CHECKING:
@@ -16,8 +16,6 @@ OrganizationId = int
 ReleaseName = str
 EnvironmentName = str
 DateString = str
-
-SnubaAppID = "metrics.release_health"
 
 #: The functions supported by `run_sessions_query`
 SessionsQueryFunction = Literal[
@@ -36,6 +34,13 @@ SessionsQueryFunction = Literal[
     "crash_free_rate(user)",
     "anr_rate()",
     "foreground_anr_rate()",
+    "unhandled_rate(session)",
+    "unhandled_rate(user)",
+    "errored_rate(session)",
+    "errored_rate(user)",
+    "abnormal_rate(session)",
+    "abnormal_rate(user)",
+    "unhealthy_rate(session)",
 ]
 
 GroupByFieldName = Literal[
@@ -53,42 +58,45 @@ class AllowedResolution(Enum):
     ten_seconds = (10, "ten seconds")
 
 
-@dataclass(frozen=True)
-class SessionsQueryConfig:
-    """Backend-dependent config for sessions_v2 query"""
-
-    allowed_resolution: AllowedResolution
-    allow_session_status_query: bool
-    restrict_date_range: bool
-
-
-class SessionsQuery(TypedDict):
-    org_id: OrganizationId
-    project_ids: Sequence[ProjectId]
-    select_fields: Sequence[SessionsQueryFunction]
-    filter_query: Mapping[FilterFieldName, str]
-    start: datetime
-    end: datetime
-    rollup: int  # seconds
-
-
 SessionsQueryValue = Union[None, float]
 
 ProjectWithCount = tuple[ProjectId, int]
 
+#: Group key as featured in output format
+GroupKeyDict = TypedDict(
+    "GroupKeyDict",
+    {
+        "project": Annotated[int, ApiDescription("ID of the project")],
+        "release": Annotated[str, ApiDescription("Version of the release")],
+        "environment": Annotated[str, ApiDescription("Name of the environment")],
+        "session.status": Annotated[
+            str, ApiDescription("Status of the sessions: healthy, abnormal, crashed or errored")
+        ],
+    },
+    total=False,
+)
+
 
 class SessionsQueryGroup(TypedDict):
-    by: dict[str, str | int]
-    series: dict[str, list[SessionsQueryValue]]
-    totals: dict[str, SessionsQueryValue]
+    by: Annotated[GroupKeyDict, ApiDescription("Values of the group-by columns of the group")]
+    series: Annotated[
+        dict[SessionsQueryFunction, list[SessionsQueryValue]],
+        ApiDescription("Value of each requested field for each interval, by field"),
+    ]
+    totals: Annotated[
+        dict[SessionsQueryFunction, SessionsQueryValue],
+        ApiDescription("Value of each requested field over the whole time range, by field"),
+    ]
 
 
 class SessionsQueryResult(TypedDict):
-    start: DateString
-    end: DateString
-    intervals: list[DateString]
-    groups: list[SessionsQueryGroup]
-    query: str
+    start: Annotated[datetime, ApiDescription("Start of the queried time range (ISO 8601)")]
+    end: Annotated[datetime, ApiDescription("End of the queried time range (ISO 8601)")]
+    intervals: Annotated[
+        list[DateString], ApiDescription("Start of each interval in the series (ISO 8601)")
+    ]
+    groups: Annotated[list[SessionsQueryGroup], ApiDescription("Result for each group")]
+    query: Annotated[str, ApiDescription("Search query that filtered the sessions")]
 
 
 FormattedIsoTime = str
@@ -117,8 +125,18 @@ def is_overview_stat(s: str) -> TypeIs[OverviewStat]:
 
 
 class CurrentAndPreviousCrashFreeRate(TypedDict):
-    currentCrashFreeRate: float | None
-    previousCrashFreeRate: float | None
+    currentCrashFreeRate: Annotated[
+        float | None,
+        ApiDescription(
+            "Crash-free rate in the current period, as a percentage. Null when there's no session data"
+        ),
+    ]
+    previousCrashFreeRate: Annotated[
+        float | None,
+        ApiDescription(
+            "Crash-free rate in the previous period, as a percentage. Null when there's no session data"
+        ),
+    ]
 
 
 CurrentAndPreviousCrashFreeRates = Mapping[ProjectId, CurrentAndPreviousCrashFreeRate]
@@ -175,6 +193,9 @@ class ReleaseHealthOverview(TypedDict, total=False):
     duration_p50: float | None
     duration_p90: float | None
     stats: Mapping[StatsPeriod, ReleaseHealthStats]
+    sessions_unhandled: int
+    unhandled_session_rate: float | None
+    unhandled_user_rate: float | None
 
 
 class CrashFreeBreakdown(TypedDict):
@@ -195,6 +216,7 @@ class UserCounts(TypedDict):
     users_healthy: int
     users_crashed: int
     users_abnormal: int
+    users_unhandled: int
     users_errored: int
 
 
@@ -207,6 +229,7 @@ class SessionCounts(TypedDict):
     sessions_healthy: int
     sessions_crashed: int
     sessions_abnormal: int
+    sessions_unhandled: int
     sessions_errored: int
 
 
@@ -232,7 +255,6 @@ class ReleaseHealthBackend(Service):
         "check_has_health_data",
         "get_release_sessions_time_bounds",
         "check_releases_have_health_data",
-        "sessions_query_config",
         "run_sessions_query",
         "get_release_health_data_overview",
         "get_crash_free_breakdown",
@@ -308,10 +330,6 @@ class ReleaseHealthBackend(Service):
 
         raise NotImplementedError()
 
-    def sessions_query_config(self, organization: Any) -> SessionsQueryConfig:
-        """Return the backend-dependent config for sessions_v2.QueryDefinition"""
-        raise NotImplementedError()
-
     def run_sessions_query(
         self,
         org_id: int,
@@ -338,7 +356,7 @@ class ReleaseHealthBackend(Service):
         Inputs:
             * project_id
             * release
-            * org_id: Organisation Id
+            * org_id: Organization Id
             * environments
         Return:
             Dictionary with two keys "sessions_lower_bound" and "sessions_upper_bound" that
@@ -418,7 +436,7 @@ class ReleaseHealthBackend(Service):
         self,
         project_releases: Sequence[ProjectRelease],
         now: datetime | None = None,
-    ) -> Mapping[ProjectRelease, str]:
+    ) -> Mapping[ProjectRelease, datetime]:
         """Returns the oldest health data we have observed in a release
         in 90 days.  This is used for backfilling.
         """
@@ -469,11 +487,9 @@ class ReleaseHealthBackend(Service):
         start: datetime | None,
         end: datetime | None,
         environment_ids: Sequence[int] | None = None,
-        rollup: int | None = None,  # rollup in seconds
     ) -> Sequence[ProjectWithCount]:
         """
         Returns the number of sessions for each project specified.
-        Additionally
         """
         raise NotImplementedError()
 

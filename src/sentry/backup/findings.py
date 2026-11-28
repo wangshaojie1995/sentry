@@ -95,6 +95,13 @@ class ComparatorFindingKind(FindingKind):
     # or `None`.
     ForeignKeyComparatorExistenceCheck = auto()
 
+    # DataSource.source_id field comparison failed (dynamic foreign key).
+    DataSourceComparator = auto()
+
+    # Failed to compare DataSource.source_id field because one of the fields being compared was not present
+    # or `None`.
+    DataSourceComparatorExistenceCheck = auto()
+
     # Failed to compare an ignored field.
     IgnoredComparator = auto()
 
@@ -132,6 +139,9 @@ class ComparatorFindingKind(FindingKind):
     # Failed to compare a user password field because one of the fields being compared was not
     # present or `None`.
     UserPasswordObfuscatingComparatorExistenceCheck = auto()
+
+    # Option values
+    OptionValueComparator = auto()
 
 
 @dataclass(frozen=True)
@@ -215,7 +225,7 @@ class ComparatorFindings:
 class FindingJSONEncoder(json.JSONEncoder):
     """JSON serializer that handles findings properly."""
 
-    def default(self, obj):
+    def default(self, obj: object) -> Any:
         if isinstance(obj, Finding):
             kind = getattr(obj, "kind", None)
             d = obj.to_dict()

@@ -1,10 +1,12 @@
 import {DashboardFixture} from 'sentry-fixture/dashboard';
 import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {WidgetFixture} from 'sentry-fixture/widget';
+import {OutcomeRowFixture} from 'sentry-fixture/outcomeRow';
+import {TimeSeriesFixture} from 'sentry-fixture/timeSeries';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {
+  act,
   render,
   renderGlobalModal,
   screen,
@@ -13,45 +15,46 @@ import {
 } from 'sentry-test/reactTestingLibrary';
 
 import * as modal from 'sentry/actionCreators/modal';
-import * as LineChart from 'sentry/components/charts/lineChart';
-import SimpleTableChart from 'sentry/components/charts/simpleTableChart';
-import {DatasetSource} from 'sentry/utils/discover/types';
-import {MINUTE, SECOND} from 'sentry/utils/formatters';
-import {MEPSettingProvider} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
-import type {Widget} from 'sentry/views/dashboards/types';
-import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
+import {FieldKind} from 'sentry/utils/fields';
+import {SavedDashboardQueryPriorityProvider} from 'sentry/views/dashboards/hooks/useDashboardQueryPriority';
+import type {DashboardFilters, Widget} from 'sentry/views/dashboards/types';
+import {
+  DashboardFilterKeys,
+  DisplayType,
+  WidgetType,
+} from 'sentry/views/dashboards/types';
 import WidgetCard from 'sentry/views/dashboards/widgetCard';
-import ReleaseWidgetQueries from 'sentry/views/dashboards/widgetCard/releaseWidgetQueries';
+import {WidgetLegendSelectionState} from 'sentry/views/dashboards/widgetLegendSelectionState';
+import {TableWidgetVisualization} from 'sentry/views/dashboards/widgets/tableWidget/tableWidgetVisualization';
 
-import WidgetLegendSelectionState from '../widgetLegendSelectionState';
+import {ReleaseWidgetQueries} from './releaseWidgetQueries';
 
-import {DashboardsMEPProvider} from './dashboardsMEPContext';
-
-jest.mock('sentry/components/charts/simpleTableChart', () => jest.fn(() => <div />));
+jest.mock('sentry/views/dashboards/widgets/tableWidget/tableWidgetVisualization', () => ({
+  TableWidgetVisualization: jest.fn(() => <div />),
+}));
 jest.mock('sentry/views/dashboards/widgetCard/releaseWidgetQueries');
 
-describe('Dashboards > WidgetCard', function () {
-  const {router, organization} = initializeOrg({
-    organization: OrganizationFixture({
-      features: ['dashboards-edit', 'discover-basic'],
-    }),
-    router: {orgId: 'orgId'},
-  } as Parameters<typeof initializeOrg>[0]);
+describe('Dashboards > WidgetCard', () => {
+  const {organization} = initializeOrg({
+    organization: OrganizationFixture({features: ['discover-basic']}),
+  });
 
-  const renderWithProviders = (component: React.ReactNode) =>
-    render(
-      <DashboardsMEPProvider>
-        <MEPSettingProvider forceTransactions={false}>{component}</MEPSettingProvider>
-      </DashboardsMEPProvider>,
-      {organization, router}
-    );
+  const renderWithProviders = (component: React.ReactElement, features: string[] = []) =>
+    render(component, {
+      organization: {...organization, features: [...organization.features, ...features]},
+      initialRouterConfig: {
+        route: '/organizations/:orgId/dashboard/:dashboardId/',
+        location: {pathname: '/organizations/org-slug/dashboard/42/'},
+      },
+    });
 
   const multipleQueryWidget: Widget = {
     title: 'Errors',
     description: 'Valid widget description',
     interval: '5m',
     displayType: DisplayType.LINE,
-    widgetType: WidgetType.DISCOVER,
+    widgetType: WidgetType.ERRORS,
     queries: [
       {
         conditions: 'event.type:error',
@@ -71,38 +74,69 @@ describe('Dashboards > WidgetCard', function () {
       },
     ],
   };
+
+  const transactionQueryWidget: Widget = {
+    title: 'Transactions',
+    description: 'Valid widget description',
+    interval: '5m',
+    displayType: DisplayType.LINE,
+    widgetType: WidgetType.TRANSACTIONS,
+    queries: [
+      {
+        conditions: 'event.type:transaction',
+        fields: ['count()', 'failure_count()'],
+        aggregates: ['count()', 'failure_count()'],
+        columns: [],
+        name: 'transactions',
+        orderby: '',
+      },
+      {
+        conditions: '',
+        fields: ['count()', 'failure_count()'],
+        aggregates: ['count()', 'failure_count()'],
+        columns: [],
+        name: 'default',
+        orderby: '',
+      },
+    ],
+    exploreUrls: [
+      '/organizations/org-slug/explore/traces/results1',
+      '/organizations/org-slug/explore/traces/results2',
+    ],
+  };
   const selection = {
     projects: [1],
     environments: ['prod'],
-    datetime: {
-      period: '14d',
-      start: null,
-      end: null,
-      utc: false,
-    },
+    datetime: {period: '14d', start: null, end: null, utc: false},
   };
 
-  const api = new MockApiClient();
   let eventsMock: jest.Mock;
 
   const widgetLegendState = new WidgetLegendSelectionState({
     location: LocationFixture(),
     dashboard: DashboardFixture([multipleQueryWidget]),
     organization,
-    router,
+    navigate: jest.fn(),
   });
 
-  beforeEach(function () {
+  beforeEach(() => {
+    PageFiltersStore.init();
+    PageFiltersStore.onInitializeUrlState(selection);
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/events-timeseries/',
+      body: {timeSeries: []},
+    });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events-stats/',
-      body: {meta: {isMetricsData: false}},
+      body: {meta: {}},
+    });
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/events-stats/',
+      body: {meta: {}},
     });
     eventsMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
-      body: {
-        meta: {fields: {title: 'string'}},
-        data: [{title: 'title'}],
-      },
+      body: {meta: {fields: {title: 'string'}}, data: [{title: 'title'}]},
     });
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/releases/stats/',
@@ -110,22 +144,19 @@ describe('Dashboards > WidgetCard', function () {
     });
   });
 
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('renders with Open in Discover button and opens the Query Selector Modal when clicked', async function () {
+  it('renders with Open in Explore button and opens the Query Selector Modal when clicked', async () => {
     const spy = jest.spyOn(modal, 'openDashboardWidgetQuerySelectorModal');
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={multipleQueryWidget}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -133,25 +164,18 @@ describe('Dashboards > WidgetCard', function () {
     );
 
     await userEvent.click(await screen.findByLabelText('Widget actions'));
-    await userEvent.click(screen.getByRole('menuitemradio', {name: 'Open in Discover'}));
-    expect(spy).toHaveBeenCalledWith({
-      isMetricsData: false,
-      organization,
-      widget: multipleQueryWidget,
-    });
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'Open in Explore'}));
+    expect(spy).toHaveBeenCalledWith({organization, widget: multipleQueryWidget});
   });
 
-  it('renders with Open in Discover button', async function () {
+  it('renders with Open in Explore button', async () => {
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{...multipleQueryWidget, queries: [multipleQueryWidget.queries[0]!]}}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -159,23 +183,20 @@ describe('Dashboards > WidgetCard', function () {
     );
 
     await userEvent.click(await screen.findByLabelText('Widget actions'));
-    expect(screen.getByRole('link', {name: 'Open in Discover'})).toHaveAttribute(
+    expect(screen.getByRole('menuitemradio', {name: 'Open in Explore'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/discover/results/?environment=prod&field=count%28%29&field=failure_count%28%29&name=Errors&project=1&query=event.type%3Aerror&statsPeriod=14d&yAxis=count%28%29&yAxis=failure_count%28%29'
+      '/organizations/org-slug/explore/errors/results/?environment=prod&field=count%28%29&field=failure_count%28%29&name=Errors&project=1&query=event.type%3Aerror&queryDataset=error-events&statsPeriod=14d&yAxis=count%28%29&yAxis=failure_count%28%29'
     );
   });
 
-  it('renders widget description in dashboard', async function () {
+  it('renders widget description in dashboard', async () => {
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={multipleQueryWidget}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -186,10 +207,9 @@ describe('Dashboards > WidgetCard', function () {
     expect(await screen.findByText('Valid widget description')).toBeInTheDocument();
   });
 
-  it('renders Discover button with prepended fields pulled from equations', async function () {
+  it('renders Open in Explore button with prepended fields pulled from equations', async () => {
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           queries: [
@@ -206,11 +226,9 @@ describe('Dashboards > WidgetCard', function () {
           ],
         }}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -218,16 +236,15 @@ describe('Dashboards > WidgetCard', function () {
     );
 
     await userEvent.click(await screen.findByLabelText('Widget actions'));
-    expect(screen.getByRole('link', {name: 'Open in Discover'})).toHaveAttribute(
+    expect(screen.getByRole('menuitemradio', {name: 'Open in Explore'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/discover/results/?environment=prod&field=count_if%28transaction.duration%2Cequals%2C300%29&field=failure_count%28%29&field=count%28%29&field=equation%7C%28count%28%29%20%2B%20failure_count%28%29%29%20%2F%20count_if%28transaction.duration%2Cequals%2C300%29&name=Errors&project=1&query=event.type%3Aerror&statsPeriod=14d&yAxis=equation%7C%28count%28%29%20%2B%20failure_count%28%29%29%20%2F%20count_if%28transaction.duration%2Cequals%2C300%29'
+      '/organizations/org-slug/explore/errors/results/?environment=prod&field=count_if%28transaction.duration%2Cequals%2C300%29&field=failure_count%28%29&field=count%28%29&field=equation%7C%28count%28%29%20%2B%20failure_count%28%29%29%20%2F%20count_if%28transaction.duration%2Cequals%2C300%29&name=Errors&project=1&query=event.type%3Aerror&queryDataset=error-events&statsPeriod=14d&yAxis=equation%7C%28count%28%29%20%2B%20failure_count%28%29%29%20%2F%20count_if%28transaction.duration%2Cequals%2C300%29'
     );
   });
 
-  it('renders button to open Discover with Top N', async function () {
+  it('renders button to open Explore with Top N', async () => {
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.TOP_N,
@@ -241,11 +258,9 @@ describe('Dashboards > WidgetCard', function () {
           ],
         }}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -253,16 +268,16 @@ describe('Dashboards > WidgetCard', function () {
     );
 
     await userEvent.click(await screen.findByLabelText('Widget actions'));
-    expect(screen.getByRole('link', {name: 'Open in Discover'})).toHaveAttribute(
+    // TOP_N is converted to AREA, so the discover URL no longer has display=top5
+    expect(screen.getByRole('menuitemradio', {name: 'Open in Explore'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/discover/results/?display=top5&environment=prod&field=transaction&field=count%28%29&name=Errors&project=1&query=event.type%3Aerror&statsPeriod=14d&yAxis=count%28%29'
+      '/organizations/org-slug/explore/errors/results/?environment=prod&field=transaction&field=count%28%29&name=Errors&project=1&query=event.type%3Aerror&queryDataset=error-events&statsPeriod=14d&yAxis=count%28%29'
     );
   });
 
-  it('allows Open in Discover when the widget contains custom measurements', async function () {
+  it('allows Open in Explore when the widget contains custom measurements', async () => {
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.LINE,
@@ -277,11 +292,9 @@ describe('Dashboards > WidgetCard', function () {
           ],
         }}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -289,28 +302,25 @@ describe('Dashboards > WidgetCard', function () {
     );
 
     await userEvent.click(await screen.findByLabelText('Widget actions'));
-    expect(screen.getByRole('link', {name: 'Open in Discover'})).toHaveAttribute(
+    expect(screen.getByRole('menuitemradio', {name: 'Open in Explore'})).toHaveAttribute(
       'href',
-      '/organizations/org-slug/discover/results/?environment=prod&field=p99%28measurements.custom.measurement%29&name=Errors&project=1&query=&statsPeriod=14d&yAxis=p99%28measurements.custom.measurement%29'
+      '/organizations/org-slug/explore/errors/results/?environment=prod&field=p99%28measurements.custom.measurement%29&name=Errors&project=1&query=&queryDataset=error-events&statsPeriod=14d&yAxis=p99%28measurements.custom.measurement%29'
     );
   });
 
-  it('calls onDuplicate when Duplicate Widget is clicked', async function () {
+  it('calls onDuplicate when Duplicate Widget is clicked', async () => {
     const mock = jest.fn();
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.AREA,
           queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
         }}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
         onDuplicate={mock}
-        renderErrorMessage={() => undefined}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -322,22 +332,46 @@ describe('Dashboards > WidgetCard', function () {
     expect(mock).toHaveBeenCalledTimes(1);
   });
 
-  it('does not add duplicate widgets if max widget is reached', async function () {
-    const mock = jest.fn();
+  it('reports the selected context menu item and still runs its action', async () => {
+    const onDuplicate = jest.fn();
+    const onContextMenuAction = jest.fn();
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.AREA,
           queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
         }}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={onDuplicate}
+        onContextMenuAction={onContextMenuAction}
+        showContextMenu
+        widgetLimitReached={false}
+        widgetLegendState={widgetLegendState}
+      />
+    );
+
+    await userEvent.click(await screen.findByLabelText('Widget actions'));
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'Duplicate Widget'}));
+    expect(onContextMenuAction).toHaveBeenCalledWith('duplicate-widget');
+    expect(onDuplicate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not add duplicate widgets if max widget is reached', async () => {
+    const mock = jest.fn();
+    renderWithProviders(
+      <WidgetCard
+        widget={{
+          ...multipleQueryWidget,
+          displayType: DisplayType.AREA,
+          queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
+        }}
+        selection={selection}
+        onDelete={() => {}}
+        onEdit={() => {}}
         onDuplicate={mock}
-        renderErrorMessage={() => undefined}
         showContextMenu
         widgetLegendState={widgetLegendState}
         widgetLimitReached
@@ -349,22 +383,19 @@ describe('Dashboards > WidgetCard', function () {
     expect(mock).toHaveBeenCalledTimes(0);
   });
 
-  it('calls onEdit when Edit Widget is clicked', async function () {
+  it('calls onEdit when Edit Widget is clicked', async () => {
     const mock = jest.fn();
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.AREA,
           queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
         }}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
+        onDelete={() => {}}
         onEdit={mock}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -376,22 +407,50 @@ describe('Dashboards > WidgetCard', function () {
     expect(mock).toHaveBeenCalledTimes(1);
   });
 
-  it('renders delete widget option', async function () {
-    const mock = jest.fn();
+  it.each([
+    ['Edit Widget', 'Widgets on Sentry Built dashboards cannot be edited.'],
+    ['Duplicate Widget', 'Widgets on Sentry Built dashboards cannot be duplicated.'],
+    ['Delete Widget', 'Widgets on Sentry Built dashboards cannot be deleted.'],
+  ])('explains why %s is disabled on Sentry Built dashboards', async (name, message) => {
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.AREA,
           queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
         }}
         selection={selection}
-        isEditingDashboard={false}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
+        showContextMenu
+        hasEditAccess={false}
+        isPrebuiltDashboard
+        widgetLimitReached={false}
+        widgetLegendState={widgetLegendState}
+      />
+    );
+
+    await userEvent.click(await screen.findByLabelText('Widget actions'));
+    const action = screen.getByRole('menuitemradio', {name});
+    expect(action).toHaveAttribute('aria-disabled', 'true');
+    await userEvent.hover(action);
+    expect(await screen.findByText(message)).toBeInTheDocument();
+  });
+
+  it('renders delete widget option', async () => {
+    const mock = jest.fn();
+    renderWithProviders(
+      <WidgetCard
+        widget={{
+          ...multipleQueryWidget,
+          displayType: DisplayType.AREA,
+          queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
+        }}
+        selection={selection}
         onDelete={mock}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -409,23 +468,20 @@ describe('Dashboards > WidgetCard', function () {
     expect(mock).toHaveBeenCalled();
   });
 
-  it('calls events with a limit of 20 items', async function () {
+  it('calls events with a limit of 20 items', async () => {
     const mock = jest.fn();
 
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.TABLE,
           queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
         }}
         selection={selection}
-        isEditingDashboard={false}
         onDelete={mock}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         tableItemLimit={20}
@@ -436,31 +492,24 @@ describe('Dashboards > WidgetCard', function () {
     await waitFor(() => {
       expect(eventsMock).toHaveBeenCalledWith(
         '/organizations/org-slug/events/',
-        expect.objectContaining({
-          query: expect.objectContaining({
-            per_page: 20,
-          }),
-        })
+        expect.objectContaining({query: expect.objectContaining({per_page: 20})})
       );
     });
   });
 
-  it('calls events with a default limit of 5 items', async function () {
+  it('calls events with a default limit of 5 items', async () => {
     const mock = jest.fn();
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={{
           ...multipleQueryWidget,
           displayType: DisplayType.TABLE,
           queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
         }}
         selection={selection}
-        isEditingDashboard={false}
         onDelete={mock}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         widgetLegendState={widgetLegendState}
@@ -470,21 +519,98 @@ describe('Dashboards > WidgetCard', function () {
     await waitFor(() => {
       expect(eventsMock).toHaveBeenCalledWith(
         '/organizations/org-slug/events/',
-        expect.objectContaining({
-          query: expect.objectContaining({
-            per_page: 5,
-          }),
-        })
+        expect.objectContaining({query: expect.objectContaining({per_page: 5})})
       );
     });
   });
 
-  it('has sticky table headers', async function () {
+  it('uses the selection prop when page filters differ', async () => {
+    PageFiltersStore.onInitializeUrlState({
+      projects: [2],
+      environments: [],
+      datetime: {period: '7d', start: null, end: null, utc: false},
+    });
+
+    renderWithProviders(
+      <WidgetCard
+        widget={{
+          ...multipleQueryWidget,
+          displayType: DisplayType.TABLE,
+          queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
+        }}
+        selection={selection}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
+        showContextMenu
+        widgetLimitReached={false}
+        widgetLegendState={widgetLegendState}
+      />
+    );
+    await userEvent.click(await screen.findByLabelText('Widget actions'));
+
+    await waitFor(() => {
+      expect(eventsMock).toHaveBeenCalledWith(
+        '/organizations/org-slug/events/',
+        expect.objectContaining({
+          query: expect.objectContaining({statsPeriod: '14d', project: '1'}),
+        })
+      );
+    });
+    expect(eventsMock).not.toHaveBeenCalledWith(
+      '/organizations/org-slug/events/',
+      expect.objectContaining({query: expect.objectContaining({project: '2'})})
+    );
+    expect(screen.getByRole('menuitemradio', {name: 'Open in Explore'})).toHaveAttribute(
+      'href',
+      '/organizations/org-slug/explore/errors/results/?environment=prod&field=count%28%29&field=failure_count%28%29&name=Errors&project=1&query=event.type%3Aerror&queryDataset=error-events&statsPeriod=14d&yAxis=count%28%29&yAxis=failure_count%28%29'
+    );
+  });
+
+  it('uses the page filter selection when no selection prop is passed', async () => {
+    PageFiltersStore.onInitializeUrlState({
+      projects: [2],
+      environments: [],
+      datetime: {period: '7d', start: null, end: null, utc: false},
+    });
+
+    renderWithProviders(
+      <WidgetCard
+        widget={{
+          ...multipleQueryWidget,
+          displayType: DisplayType.TABLE,
+          queries: [{...multipleQueryWidget.queries[0]!, fields: ['count()']}],
+        }}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
+        showContextMenu
+        widgetLimitReached={false}
+        widgetLegendState={widgetLegendState}
+      />
+    );
+    await userEvent.click(await screen.findByLabelText('Widget actions'));
+
+    await waitFor(() => {
+      expect(eventsMock).toHaveBeenCalledWith(
+        '/organizations/org-slug/events/',
+        expect.objectContaining({
+          query: expect.objectContaining({statsPeriod: '7d', project: '2'}),
+        })
+      );
+    });
+    expect(screen.getByRole('menuitemradio', {name: 'Open in Explore'})).toHaveAttribute(
+      'href',
+      '/organizations/org-slug/explore/errors/results/?field=count%28%29&field=failure_count%28%29&name=Errors&project=2&query=event.type%3Aerror&queryDataset=error-events&statsPeriod=7d&yAxis=count%28%29&yAxis=failure_count%28%29'
+    );
+  });
+
+  it('has sticky table headers and scroll', async () => {
     const tableWidget: Widget = {
       title: 'Table Widget',
       interval: '5m',
       displayType: DisplayType.TABLE,
-      widgetType: WidgetType.DISCOVER,
+      widgetType: WidgetType.TRANSACTIONS,
       queries: [
         {
           conditions: '',
@@ -499,14 +625,11 @@ describe('Dashboards > WidgetCard', function () {
 
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={tableWidget}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         tableItemLimit={20}
@@ -517,31 +640,37 @@ describe('Dashboards > WidgetCard', function () {
     await waitFor(() => expect(eventsMock).toHaveBeenCalled());
 
     await waitFor(() =>
-      expect(SimpleTableChart).toHaveBeenCalledWith(
-        expect.objectContaining({stickyHeaders: true}),
-        expect.anything()
+      expect(TableWidgetVisualization).toHaveBeenCalledWith(
+        expect.objectContaining({scrollable: true}),
+        undefined
       )
     );
   });
 
-  it('calls release queries', function () {
+  it('calls release queries', () => {
     const widget: Widget = {
       title: 'Release Widget',
       interval: '5m',
       displayType: DisplayType.LINE,
       widgetType: WidgetType.RELEASE,
-      queries: [],
+      queries: [
+        {
+          conditions: '',
+          fields: ['count()'],
+          columns: [],
+          aggregates: ['count()'],
+          name: '',
+          orderby: '',
+        },
+      ],
     };
     renderWithProviders(
       <WidgetCard
-        api={api}
         widget={widget}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         tableItemLimit={20}
@@ -557,19 +686,26 @@ describe('Dashboards > WidgetCard', function () {
       title: 'Widget',
       interval: '5m',
       displayType: DisplayType.LINE,
-      widgetType: WidgetType.DISCOVER,
-      queries: [],
+      widgetType: WidgetType.ERRORS,
+      queries: [
+        {
+          conditions: '',
+          fields: ['count()'],
+          columns: [],
+          aggregates: ['count()'],
+          name: '',
+          orderby: '',
+        },
+      ],
     };
-    renderWithProviders(
+
+    const {router} = renderWithProviders(
       <WidgetCard
-        api={api}
         widget={widget}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
         index="10"
@@ -579,242 +715,439 @@ describe('Dashboards > WidgetCard', function () {
     );
 
     await userEvent.click(await screen.findByLabelText('Open Full-Screen View'));
-    expect(router.push).toHaveBeenCalledWith(
-      expect.objectContaining({pathname: '/mock-pathname/widget/10/'})
+    expect(router.location.pathname).toBe(
+      '/organizations/org-slug/dashboard/42/widget/10/'
     );
   });
 
-  it('renders chart using axis and tooltip formatters from custom measurement meta', async function () {
-    const spy = jest.spyOn(LineChart, 'LineChart');
-    const eventsStatsMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: {
-        data: [
-          [
-            1658262600,
-            [
-              {
-                count: 24,
-              },
-            ],
-          ],
-        ],
-        meta: {
-          fields: {
-            time: 'date',
-            p95_measurements_custom: 'duration',
-          },
-          units: {
-            time: null,
-            p95_measurements_custom: 'millisecond',
-          },
-          isMetricsData: true,
-          tips: {},
-        },
-      },
-    });
-
-    renderWithProviders(
+  it('removes only widget viewer params when the viewer modal closes without a dashboard', async () => {
+    const openWidgetViewerModal = jest
+      .spyOn(modal, 'openWidgetViewerModal')
+      .mockResolvedValue();
+    const onNuqsUrlUpdate = jest.fn();
+    const {router} = render(
       <WidgetCard
-        api={api}
-        organization={organization}
-        widget={{
-          title: '',
-          interval: '5m',
-          widgetType: WidgetType.DISCOVER,
-          displayType: DisplayType.LINE,
-          queries: [
-            {
-              conditions: '',
-              name: '',
-              fields: [],
-              columns: [],
-              aggregates: ['p95(measurements.custom)'],
-              orderby: '',
-            },
-          ],
-        }}
-        selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
-        showContextMenu
-        widgetLimitReached={false}
-        widgetLegendState={widgetLegendState}
-      />
-    );
-    await waitFor(function () {
-      expect(eventsStatsMock).toHaveBeenCalled();
-    });
-
-    await waitFor(() => {
-      const mockCall = spy.mock.calls?.at(-1)?.[0];
-      expect(mockCall?.tooltip).toBeDefined();
-    });
-    const mockCall = spy.mock.calls?.at(-1)?.[0];
-    // @ts-expect-error TODO: Fix this type
-    expect(mockCall?.yAxis.axisLabel.formatter(24, 'p95(measurements.custom)')).toBe(
-      '24ms'
-    );
-  });
-
-  it('renders label in seconds when there is a transition from seconds to minutes in the y axis', async function () {
-    const spy = jest.spyOn(LineChart, 'LineChart');
-    const eventsStatsMock = MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-stats/',
-      body: {
-        data: [
-          [
-            1658262600,
-            [
-              {
-                count: 40 * SECOND,
-              },
-            ],
-          ],
-          [
-            1658262601,
-            [
-              {
-                count: 50 * SECOND,
-              },
-            ],
-          ],
-          [
-            1658262602,
-            [
-              {
-                count: MINUTE,
-              },
-            ],
-          ],
-          [
-            1658262603,
-            [
-              {
-                count: 1.3 * MINUTE,
-              },
-            ],
-          ],
-        ],
-        meta: {
-          fields: {
-            time: 'date',
-            p50_transaction_duration: 'duration',
-          },
-          units: {
-            time: null,
-            p50_transaction_duration: 'millisecond',
-          },
-          isMetricsData: false,
-          tips: {},
-        },
-      },
-    });
-
-    renderWithProviders(
-      <WidgetCard
-        api={api}
-        organization={organization}
-        widget={{
-          title: '',
-          interval: '5m',
-          widgetType: WidgetType.DISCOVER,
-          displayType: DisplayType.LINE,
-          queries: [
-            {
-              conditions: '',
-              name: '',
-              fields: [],
-              columns: [],
-              aggregates: ['p50(transaction.duration)'],
-              orderby: '',
-            },
-          ],
-        }}
-        selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
-        showContextMenu
-        widgetLimitReached={false}
-        widgetLegendState={widgetLegendState}
-      />
-    );
-    await waitFor(function () {
-      expect(eventsStatsMock).toHaveBeenCalled();
-    });
-    await waitFor(() => {
-      const mockCall = spy.mock.calls?.at(-1)?.[0];
-      expect(mockCall?.yAxis).toBeDefined();
-    });
-    const mockCall = spy.mock.calls?.at(-1)?.[0];
-    expect(
-      // @ts-expect-error TODO: Fix this type
-      mockCall?.yAxis.axisLabel.formatter(60000, 'p50(transaction.duration)')
-    ).toBe('60s');
-    // @ts-expect-error TODO: Fix this type
-    expect(mockCall?.yAxis?.minInterval).toEqual(SECOND);
-  });
-
-  it('displays indexed badge in preview mode', async function () {
-    renderWithProviders(
-      <WidgetCard
-        api={api}
-        organization={{
-          ...organization,
-          features: [...organization.features, 'dashboards-mep'],
-        }}
         widget={multipleQueryWidget}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
-        isPreview
         widgetLegendState={widgetLegendState}
-      />
+      />,
+      {
+        organization,
+        onNuqsUrlUpdate,
+        initialRouterConfig: {
+          location: {
+            pathname: '/organizations/org-slug/dashboards/new/',
+            query: {project: '1', sort: '-count()', cursor: '0:10:0', viewerStart: 'x'},
+          },
+        },
+      }
     );
 
-    expect(await screen.findByText('Indexed')).toBeInTheDocument();
+    await userEvent.click(await screen.findByLabelText('Open Full-Screen View'));
+    act(() => openWidgetViewerModal.mock.calls[0]![0].onClose!());
+
+    await waitFor(() => expect(router.location.query).toEqual({project: '1'}));
+    expect(onNuqsUrlUpdate).toHaveBeenLastCalledWith(
+      expect.objectContaining({options: expect.objectContaining({history: 'replace'})})
+    );
   });
 
-  it('displays the discover split warning icon when the dataset source is forced', async function () {
-    const testWidget = {
-      ...WidgetFixture(),
-      datasetSource: DatasetSource.FORCED,
-      widgetType: WidgetType.ERRORS,
-    };
-
+  it('does not render description for text display type widgets', async () => {
     renderWithProviders(
       <WidgetCard
-        api={api}
-        organization={organization}
-        widget={testWidget}
+        widget={{
+          ...multipleQueryWidget,
+          displayType: DisplayType.TEXT,
+          description: 'Valid widget description',
+        }}
         selection={selection}
-        isEditingDashboard={false}
-        onDelete={() => undefined}
-        onEdit={() => undefined}
-        onDuplicate={() => undefined}
-        renderErrorMessage={() => undefined}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
         showContextMenu
         widgetLimitReached={false}
-        isPreview
         widgetLegendState={widgetLegendState}
       />
     );
 
-    await userEvent.hover(screen.getByLabelText('Widget warnings'));
+    // Wait for the widget to render by checking for the actions button
+    await screen.findByLabelText('Widget actions');
+    expect(screen.queryByLabelText('Widget description')).not.toBeInTheDocument();
+  });
 
-    expect(
-      await screen.findByText(/We're splitting our datasets up/)
-    ).toBeInTheDocument();
+  it('displays the transaction deprecation warning and explore links for transaction widgets', async () => {
+    renderWithProviders(
+      <WidgetCard
+        widget={transactionQueryWidget}
+        selection={selection}
+        onDelete={() => {}}
+        onEdit={() => {}}
+        onDuplicate={() => {}}
+        showContextMenu
+        widgetLimitReached={false}
+        isPreview
+        widgetLegendState={widgetLegendState}
+      />,
+      ['performance-transaction-deprecation-banner']
+    );
+
+    expect(await screen.findByLabelText('Widget warnings')).toBeInTheDocument();
+  });
+
+  describe('Open in Explore visibility', () => {
+    const spansWidget: Widget = {
+      title: 'Cache Miss Rate',
+      description: '',
+      interval: '5m',
+      displayType: DisplayType.LINE,
+      widgetType: WidgetType.SPANS,
+      queries: [
+        {
+          conditions: 'span.op:[cache.get,cache.get_item]',
+          fields: ['count()'],
+          aggregates: ['count()'],
+          columns: [],
+          name: '',
+          orderby: '',
+        },
+      ],
+    };
+
+    it('does not show Open in Explore for spans widget without visibility-explore-view', async () => {
+      renderWithProviders(
+        <WidgetCard
+          widget={spansWidget}
+          selection={selection}
+          onDelete={() => {}}
+          onEdit={() => {}}
+          onDuplicate={() => {}}
+          showContextMenu
+          widgetLimitReached={false}
+          widgetLegendState={widgetLegendState}
+        />
+      );
+
+      await userEvent.click(await screen.findByLabelText('Widget actions'));
+      expect(screen.queryByText('Open in Explore')).not.toBeInTheDocument();
+    });
+
+    it('links multi-query metrics widgets to the metrics explorer', async () => {
+      renderWithProviders(
+        <WidgetCard
+          widget={{
+            ...spansWidget,
+            widgetType: WidgetType.TRACEMETRICS,
+            queries: ['http.status_code:200', 'http.status_code:500'].map(conditions => ({
+              fields: [],
+              aggregates: ['avg(value,duration,d,none)'],
+              columns: [],
+              conditions,
+              name: '',
+              orderby: '',
+            })),
+          }}
+          selection={selection}
+          onDelete={() => {}}
+          onEdit={() => {}}
+          onDuplicate={() => {}}
+          showContextMenu
+          widgetLimitReached={false}
+          widgetLegendState={widgetLegendState}
+        />
+      );
+
+      await userEvent.click(await screen.findByLabelText('Widget actions'));
+      const link = screen.getByRole('menuitemradio', {name: 'Open in Explore'});
+      const url = new URL(link.getAttribute('href')!, 'https://example.com');
+      expect(url.pathname).toBe('/organizations/org-slug/explore/metrics/');
+      expect(
+        url.searchParams.getAll('metric').map(metric => JSON.parse(metric).query)
+      ).toEqual(['http.status_code:200', 'http.status_code:500']);
+    });
+
+    it.each([WidgetType.SPANS, WidgetType.LOGS])(
+      'disables Open in Explore for multi-query %s widgets',
+      async widgetType => {
+        renderWithProviders(
+          <WidgetCard
+            widget={{
+              ...spansWidget,
+              widgetType,
+              queries: [
+                ...spansWidget.queries,
+                {...spansWidget.queries[0]!, conditions: 'span.op:db'},
+              ],
+            }}
+            selection={selection}
+            onDelete={() => {}}
+            onEdit={() => {}}
+            onDuplicate={() => {}}
+            showContextMenu
+            widgetLimitReached={false}
+            widgetLegendState={widgetLegendState}
+          />,
+          ['visibility-explore-view']
+        );
+
+        await userEvent.click(await screen.findByLabelText('Widget actions'));
+        const action = screen.getByRole('menuitemradio', {name: 'Open in Explore'});
+        expect(action).toHaveAttribute('aria-disabled', 'true');
+        expect(action).not.toHaveAttribute('href');
+        await userEvent.hover(action);
+        expect(
+          await screen.findByText(
+            'Explore does not support multiple queries for this dataset'
+          )
+        ).toBeInTheDocument();
+      }
+    );
+
+    it('shows Open in Explore for spans widget with visibility-explore-view', async () => {
+      renderWithProviders(
+        <WidgetCard
+          widget={spansWidget}
+          selection={selection}
+          onDelete={() => {}}
+          onEdit={() => {}}
+          onDuplicate={() => {}}
+          showContextMenu
+          widgetLimitReached={false}
+          widgetLegendState={widgetLegendState}
+        />,
+        ['visibility-explore-view']
+      );
+
+      await userEvent.click(await screen.findByLabelText('Widget actions'));
+      expect(screen.getByText('Open in Explore')).toBeInTheDocument();
+    });
+
+    it('keeps the dashboard query speed on the Open in Explore link', async () => {
+      renderWithProviders(
+        <SavedDashboardQueryPriorityProvider priority="faster">
+          <WidgetCard
+            widget={spansWidget}
+            selection={selection}
+            onDelete={() => {}}
+            onEdit={() => {}}
+            onDuplicate={() => {}}
+            showContextMenu
+            widgetLimitReached={false}
+            widgetLegendState={widgetLegendState}
+          />
+        </SavedDashboardQueryPriorityProvider>,
+        ['visibility-explore-view', 'low-priority-queries']
+      );
+
+      await userEvent.click(await screen.findByLabelText('Widget actions'));
+      const link = screen.getByRole('menuitemradio', {name: 'Open in Explore'});
+      const url = new URL(link.getAttribute('href')!, 'https://example.com');
+      expect(url.pathname).toBe('/organizations/org-slug/explore/traces/');
+      expect(url.searchParams.get('queryPriority')).toBe('faster');
+    });
+  });
+
+  describe('conflicting filter warning', () => {
+    const spanWidget: Widget = {
+      title: 'Span Operations',
+      description: '',
+      interval: '5m',
+      displayType: DisplayType.TABLE,
+      widgetType: WidgetType.SPANS,
+      queries: [
+        {
+          conditions: 'span.op:[http.client,db]',
+          fields: ['span.op', 'count()'],
+          aggregates: ['count()'],
+          columns: ['span.op'],
+          name: '',
+          orderby: '',
+        },
+      ],
+    };
+
+    function renderWithDashboardFilters(dashboardFilters: DashboardFilters) {
+      renderWithProviders(
+        <WidgetCard
+          widget={spanWidget}
+          selection={selection}
+          onDelete={() => {}}
+          onEdit={() => {}}
+          onDuplicate={() => {}}
+          showContextMenu
+          widgetLimitReached={false}
+          widgetLegendState={widgetLegendState}
+          dashboardFilters={dashboardFilters}
+        />
+      );
+    }
+
+    it('does not show conflict warning when global filter has empty value', async () => {
+      renderWithDashboardFilters({
+        [DashboardFilterKeys.GLOBAL_FILTER]: [
+          {
+            dataset: WidgetType.SPANS,
+            tag: {key: 'span.op', name: 'span.op', kind: FieldKind.TAG},
+            value: '',
+          },
+        ],
+      });
+
+      await screen.findByLabelText('Widget actions');
+      expect(screen.queryByLabelText('Widget warnings')).not.toBeInTheDocument();
+    });
+
+    it('shows conflict warning when global filter has non-empty value overlapping widget condition', async () => {
+      renderWithDashboardFilters({
+        [DashboardFilterKeys.GLOBAL_FILTER]: [
+          {
+            dataset: WidgetType.SPANS,
+            tag: {key: 'span.op', name: 'span.op', kind: FieldKind.TAG},
+            value: 'span.op:http.client',
+          },
+        ],
+      });
+
+      expect(await screen.findByLabelText('Widget warnings')).toBeInTheDocument();
+    });
+
+    it('does not show conflict warning when global filter key does not overlap widget conditions', async () => {
+      renderWithDashboardFilters({
+        [DashboardFilterKeys.GLOBAL_FILTER]: [
+          {
+            dataset: WidgetType.SPANS,
+            tag: {key: 'os.name', name: 'os.name', kind: FieldKind.TAG},
+            value: 'os.name:android',
+          },
+        ],
+      });
+
+      await screen.findByLabelText('Widget actions');
+      expect(screen.queryByLabelText('Widget warnings')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('confidence footer', () => {
+    it('shows the extrapolation confidence footer with data-browsing-time-series-confidence', async () => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/events-timeseries/',
+        body: {
+          timeSeries: [
+            TimeSeriesFixture({
+              yAxis: 'count()',
+              values: [
+                {
+                  timestamp: 1729796400000,
+                  value: 10,
+                  sampleRate: 0.5,
+                  confidence: 'high',
+                },
+                {timestamp: 1729798200000, value: 2, sampleRate: 0.01, confidence: 'low'},
+              ],
+            }),
+          ],
+        },
+      });
+
+      renderWithProviders(
+        <WidgetCard
+          widget={{
+            title: 'Span Count',
+            interval: '5m',
+            displayType: DisplayType.LINE,
+            widgetType: WidgetType.SPANS,
+            queries: [
+              {
+                conditions: '',
+                fields: ['count()'],
+                aggregates: ['count()'],
+                columns: [],
+                name: '',
+                orderby: '',
+              },
+            ],
+          }}
+          selection={selection}
+          onDelete={() => {}}
+          onEdit={() => {}}
+          onDuplicate={() => {}}
+          widgetLimitReached={false}
+          widgetLegendState={widgetLegendState}
+          showConfidenceWarning
+        />,
+        ['data-browsing-time-series-confidence']
+      );
+
+      expect(await screen.findByText('Low confidence data')).toBeInTheDocument();
+    });
+  });
+
+  describe('chart layers', () => {
+    const spansWidget: Widget = {
+      title: 'Span Count',
+      interval: '5m',
+      displayType: DisplayType.LINE,
+      widgetType: WidgetType.SPANS,
+      queries: [
+        {
+          conditions: '',
+          fields: ['count()'],
+          aggregates: ['count()'],
+          columns: [],
+          name: '',
+          orderby: '',
+        },
+      ],
+    };
+    it('offers only Releases in the Layers menu without the flag', async () => {
+      renderWithProviders(
+        <WidgetCard
+          widget={spansWidget}
+          selection={selection}
+          widgetLimitReached={false}
+          widgetLegendState={widgetLegendState}
+          widgetInterval="5m"
+        />
+      );
+
+      await userEvent.click(await screen.findByRole('button', {name: 'Chart layers'}));
+
+      expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual([
+        'Releases',
+      ]);
+    });
+
+    it('adds Dropped data to the Layers menu with the flag', async () => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/org-slug/events-dropped/',
+        body: {
+          droppedEvents: [OutcomeRowFixture({count: 10})],
+          acceptedEvents: [OutcomeRowFixture({outcome: 'accepted', count: 90})],
+          meta: {dataset: 'spans', start: 0, end: 0, interval: 0},
+        },
+      });
+
+      renderWithProviders(
+        <WidgetCard
+          widget={spansWidget}
+          selection={selection}
+          widgetLimitReached={false}
+          widgetLegendState={widgetLegendState}
+          widgetInterval="5m"
+        />,
+        ['explore-data-fidelity-annotations', 'dashboards-data-fidelity-annotations']
+      );
+
+      await userEvent.click(await screen.findByRole('button', {name: 'Chart layers'}));
+
+      expect(
+        await screen.findByRole('option', {name: 'Dropped Spans'})
+      ).toBeInTheDocument();
+      expect(screen.getByRole('option', {name: 'Releases'})).toBeInTheDocument();
+    });
   });
 });

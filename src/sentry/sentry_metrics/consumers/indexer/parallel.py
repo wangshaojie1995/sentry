@@ -4,17 +4,18 @@ import functools
 import logging
 from collections import deque
 from collections.abc import Mapping
-from typing import Any, Deque, Union, cast
+from typing import Any, Union, cast
 
 from arroyo.backends.kafka import KafkaPayload
 from arroyo.dlq import InvalidMessage
-from arroyo.processing.strategies import MessageRejected
-from arroyo.processing.strategies import ProcessingStrategy
+from arroyo.processing.strategies import (
+    MessageRejected,
+    ProcessingStrategy,
+    ProcessingStrategyFactory,
+)
 from arroyo.processing.strategies import ProcessingStrategy as ProcessingStep
-from arroyo.processing.strategies import ProcessingStrategyFactory
 from arroyo.types import Commit, FilteredPayload, Message, Partition
 
-from sentry import options
 from sentry.sentry_metrics.configuration import (
     MetricsIngestConfiguration,
     initialize_subprocess_state,
@@ -22,13 +23,7 @@ from sentry.sentry_metrics.configuration import (
 from sentry.sentry_metrics.consumers.indexer.common import BatchMessages, IndexerOutputMessageBatch
 from sentry.sentry_metrics.consumers.indexer.multiprocess import SimpleProduceStep
 from sentry.sentry_metrics.consumers.indexer.processing import MessageProcessor
-from sentry.sentry_metrics.consumers.indexer.routing_producer import (
-    RoutingPayload,
-    RoutingProducerStep,
-)
-from sentry.sentry_metrics.consumers.indexer.slicing_router import SlicingRouter
 from sentry.utils.arroyo import MultiprocessingPool, run_task_with_multiprocessing
-from sentry.utils.kafka import delay_kafka_rebalance
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +31,11 @@ logger = logging.getLogger(__name__)
 class Unbatcher(ProcessingStep[Union[FilteredPayload, IndexerOutputMessageBatch]]):
     def __init__(
         self,
-        next_step: ProcessingStep[KafkaPayload | RoutingPayload | InvalidMessage | FilteredPayload],
+        next_step: ProcessingStep[KafkaPayload | InvalidMessage | FilteredPayload],
     ) -> None:
         self.__next_step = next_step
         self.__closed = False
-        self.__messages: Deque[Message[KafkaPayload | RoutingPayload | InvalidMessage]] = deque()
+        self.__messages: deque[Message[KafkaPayload | InvalidMessage]] = deque()
 
     def poll(self) -> None:
         self.__next_step.poll()
@@ -117,13 +112,11 @@ class MetricsConsumerStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
             get_ingest_config,
             initialize_main_process_state,
         )
-        from sentry.sentry_metrics.consumers.indexer.slicing_router import get_slicing_router
 
         use_case = UseCaseKey(ingest_profile)
         db_backend = IndexerStorage(indexer_db)
         ingest_config = get_ingest_config(use_case, db_backend)
         initialize_main_process_state(ingest_config)
-        slicing_router = get_slicing_router(ingest_config)
 
         self.config = ingest_config
 
@@ -138,7 +131,6 @@ class MetricsConsumerStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
 
         self.__input_block_size = input_block_size
         self.__output_block_size = output_block_size
-        self.__slicing_router = slicing_router
         self.__pool = MultiprocessingPool(
             num_processes=processes,
             # It is absolutely crucial that we pass a function reference here
@@ -151,14 +143,6 @@ class MetricsConsumerStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
             initializer=functools.partial(initialize_subprocess_state, self.config),
         )
 
-        if use_case is UseCaseKey.PERFORMANCE and options.get(
-            "sentry-metrics.synchronize-kafka-rebalances"
-        ):
-            configured_delay = options.get("sentry-metrics.synchronized-rebalance-delay")
-            logger.info("Started delay in topic subscription step")
-            delay_kafka_rebalance(configured_delay)
-            logger.info("Finished delay in topic subscription step")
-
     def create_with_partitions(
         self,
         commit: Commit,
@@ -167,7 +151,6 @@ class MetricsConsumerStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
         producer = get_metrics_producer_strategy(
             config=self.config,
             commit=commit,
-            slicing_router=self.__slicing_router,
         )
 
         parallel_strategy = run_task_with_multiprocessing(
@@ -194,17 +177,8 @@ class MetricsConsumerStrategyFactory(ProcessingStrategyFactory[KafkaPayload]):
 def get_metrics_producer_strategy(
     config: MetricsIngestConfiguration,
     commit: Commit,
-    slicing_router: SlicingRouter | None,
 ) -> Any:
-    if config.is_output_sliced:
-        if slicing_router is None:
-            raise ValueError("Slicing router is required for sliced output")
-        return RoutingProducerStep(
-            commit_function=commit,
-            message_router=slicing_router,
-        )
-    else:
-        return SimpleProduceStep(
-            commit_function=commit,
-            output_topic=config.output_topic,
-        )
+    return SimpleProduceStep(
+        commit_function=commit,
+        output_topic=config.output_topic,
+    )

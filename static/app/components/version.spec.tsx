@@ -1,13 +1,10 @@
-import {RouterFixture} from 'sentry-fixture/routerFixture';
-
 import {act, render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import Version from 'sentry/components/version';
+import {Version} from './version';
 
 const VERSION = 'foo.bar.Baz@1.0.0+20200101';
 
 describe('Version', () => {
-  const router = RouterFixture();
   afterEach(() => {
     jest.resetAllMocks();
   });
@@ -24,22 +21,20 @@ describe('Version', () => {
   });
 
   it('links to release page', async () => {
-    render(<Version version={VERSION} projectId="1" />, {
-      router,
-    });
+    const {router} = render(<Version version={VERSION} projectId="1" />);
 
     await userEvent.click(screen.getByText('1.0.0 (20200101)'));
-    expect(router.push).toHaveBeenCalledWith({
-      pathname: '/organizations/org-slug/releases/foo.bar.Baz%401.0.0%2B20200101/',
-      query: {project: '1'},
+    expect(router.location.query).toEqual({
+      rd: 'show',
+      rdRelease: 'foo.bar.Baz@1.0.0+20200101',
+      rdReleaseProjectId: '1',
+      rdSource: 'release-version-link',
     });
   });
 
   it('shows raw version in tooltip', async () => {
     jest.useFakeTimers();
-    render(<Version version={VERSION} tooltipRawVersion />, {
-      router,
-    });
+    render(<Version version={VERSION} tooltipRawVersion />);
     expect(screen.queryByText(VERSION)).not.toBeInTheDocument();
 
     // Activate tooltip

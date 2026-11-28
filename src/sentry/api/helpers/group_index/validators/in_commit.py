@@ -1,24 +1,28 @@
-from collections.abc import Mapping
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
+from drf_spectacular.utils import extend_schema_serializer
 from rest_framework import serializers
 
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.models.commit import Commit
 from sentry.models.repository import Repository
 
 
-class InCommitValidator(serializers.Serializer):
-    commit = serializers.CharField(required=True)
-    repository = serializers.CharField(required=True)
+class InCommitResult(TypedDict):
+    commit: Annotated[str, ApiDescription("SHA of the resolving commit")]
+    repository: Annotated[
+        str, ApiDescription("Name of the repository the commit belongs to, as it appears in Sentry")
+    ]
 
-    def validate_repository(self, value: str) -> Repository:
-        project = self.context["project"]
-        try:
-            return Repository.objects.get(organization_id=project.organization_id, name=value)
-        except Repository.DoesNotExist:
-            raise serializers.ValidationError("Unable to find the given repository.")
 
-    def validate(self, attrs: Mapping[str, Any]) -> Commit:
+@extend_schema_serializer()
+class InCommitValidator(serializers.Serializer[InCommitResult]):
+    commit = serializers.CharField(required=True, help_text="The SHA of the resolving commit.")
+    repository = serializers.CharField(
+        required=True, help_text="The name of the repository (as it appears in Sentry)."
+    )
+
+    def validate(self, attrs: dict[str, Any]) -> Commit:
         attrs = super().validate(attrs)
         repository = attrs.get("repository")
         commit = attrs.get("commit")
@@ -28,8 +32,24 @@ class InCommitValidator(serializers.Serializer):
             )
         if not commit:
             raise serializers.ValidationError({"commit": ["Unable to find the given commit."]})
+
+        project = self.context["project"]
+        repositories = Repository.objects.filter(
+            organization_id=project.organization_id, name=repository
+        )
+        if not repositories.exists():
+            raise serializers.ValidationError(
+                {"repository": ["Unable to find the given repository."]}
+            )
+
         try:
-            commit = Commit.objects.get(repository_id=repository.id, key=commit)
+            return Commit.objects.get(
+                repository_id__in=repositories.values("id"),
+                key=commit,
+            )
         except Commit.DoesNotExist:
             raise serializers.ValidationError({"commit": ["Unable to find the given commit."]})
-        return commit
+        except Commit.MultipleObjectsReturned:
+            raise serializers.ValidationError(
+                {"commit": ["Multiple repositories contain the given commit."]}
+            )

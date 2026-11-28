@@ -1,9 +1,12 @@
+from typing import Any
+
 from django.conf import settings
 from django.db import models
 from django.db.models import UniqueConstraint
 
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import DefaultFieldsModel, FlexibleForeignKey, region_silo_model
+from sentry.db.models import DefaultFieldsModel, FlexibleForeignKey, cell_silo_model
+from sentry.db.models.fields.encryption import EncryptedCharField
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
 
 
@@ -14,7 +17,7 @@ class MessageType(models.TextChoices):
     INFO = "info"
 
 
-@region_silo_model
+@cell_silo_model
 class TempestCredentials(DefaultFieldsModel):
     # Contains sensitive information which we don't want to export/import - it should be configured again manually
     __relocation_scope__ = RelocationScope.Excluded
@@ -26,11 +29,11 @@ class TempestCredentials(DefaultFieldsModel):
     # used to communicate the status of the latest actions with credentials
     message = models.TextField()
     message_type = models.CharField(
-        max_length=20, choices=MessageType.choices, default=MessageType.ERROR
+        max_length=20, choices=MessageType.choices, default=None, null=True
     )
 
     client_id = models.CharField()
-    client_secret = models.CharField()
+    client_secret = EncryptedCharField()
 
     # id of the latest item fetched via tempest
     latest_fetched_item_id = models.CharField(null=True)
@@ -43,7 +46,7 @@ class TempestCredentials(DefaultFieldsModel):
             )
         ]
 
-    def get_audit_log_data(self) -> dict:
+    def get_audit_log_data(self) -> dict[str, Any]:
         return {
             "project_id": self.project.id,
             "client_id": self.client_id,

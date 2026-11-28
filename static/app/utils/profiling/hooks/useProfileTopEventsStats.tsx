@@ -1,15 +1,15 @@
 import {useMemo} from 'react';
+import {useQuery} from '@tanstack/react-query';
 
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
 import type {PageFilters} from 'sentry/types/core';
 import type {EventsStatsSeries} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
-import {transformSingleSeries} from 'sentry/utils/profiling/hooks/utils';
-import type {UseApiQueryResult} from 'sentry/utils/queryClient';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {transformSingleSeries} from './utils';
 
 interface UseProfileTopEventsStatsOptions<F> {
   dataset: 'profileFunctions';
@@ -18,18 +18,14 @@ interface UseProfileTopEventsStatsOptions<F> {
   referrer: string;
   topEvents: number;
   yAxes: readonly F[];
-  datetime?: PageFilters['datetime'];
   enabled?: boolean;
-  interval?: string;
   projects?: PageFilters['projects'];
   query?: string;
 }
 
 export function useProfileTopEventsStats<F extends string>({
   dataset,
-  datetime,
   fields,
-  interval,
   others,
   query,
   projects,
@@ -37,44 +33,36 @@ export function useProfileTopEventsStats<F extends string>({
   topEvents,
   yAxes,
   enabled = true,
-}: UseProfileTopEventsStatsOptions<F>): UseApiQueryResult<
-  EventsStatsSeries<F>,
-  RequestError
-> {
+}: UseProfileTopEventsStatsOptions<F>) {
   const organization = useOrganization();
   const {selection} = usePageFilters();
 
-  const path = `/organizations/${organization.slug}/events-stats/`;
-  const endpointOptions = {
-    query: {
-      dataset,
-      field: fields,
-      referrer,
-      project: projects ?? selection.projects,
-      environment: selection.environments,
-      ...normalizeDateTimeParams(datetime ?? selection.datetime),
-      yAxis: yAxes,
-      interval,
-      query,
-      topEvents,
-      excludeOther: others ? '0' : '1',
-    },
-  };
-
-  const result = useApiQuery<any>([path, endpointOptions], {
-    staleTime: Infinity,
+  const {data, isPending, isLoading, isError, error} = useQuery({
+    ...apiOptions.as<unknown>()('/organizations/$organizationIdOrSlug/events-stats/', {
+      path: {organizationIdOrSlug: organization.slug},
+      query: {
+        dataset,
+        field: fields,
+        referrer,
+        project: projects ?? selection.projects,
+        environment: selection.environments,
+        ...normalizeDateTimeParams(selection.datetime),
+        yAxis: yAxes,
+        query,
+        topEvents,
+        excludeOther: others ? '0' : '1',
+      },
+      staleTime: Infinity,
+    }),
     enabled,
   });
 
-  const transformed: EventsStatsSeries<F> = useMemo(
-    () => transformTopEventsStatsResponse(dataset, yAxes, result.data),
-    [yAxes, result.data, dataset]
+  const transformed = useMemo(
+    () => transformTopEventsStatsResponse(dataset, yAxes, data),
+    [yAxes, data, dataset]
   );
 
-  return {
-    ...result,
-    data: transformed,
-  } as UseApiQueryResult<EventsStatsSeries<F>, RequestError>;
+  return {data: transformed, isPending, isLoading, isError, error};
 }
 
 function transformTopEventsStatsResponse<F extends string>(
@@ -85,23 +73,11 @@ function transformTopEventsStatsResponse<F extends string>(
   // the events stats endpoint has a legacy response format so here we transform it
   // into the proposed update for forward compatibility and ease of use
   if (!rawData || yAxes.length === 0) {
-    return {
-      data: [],
-      meta: {
-        dataset,
-        end: 0,
-        start: 0,
-      },
-      timestamps: [],
-    };
+    return {data: [], meta: {dataset, end: 0, start: 0}, timestamps: []};
   }
 
   const data: EventsStatsSeries<F>['data'] = [];
-  let meta: EventsStatsSeries<F>['meta'] = {
-    dataset,
-    end: -1,
-    start: -1,
-  };
+  let meta: EventsStatsSeries<F>['meta'] = {dataset, end: -1, start: -1};
   let timestamps: EventsStatsSeries<F>['timestamps'] = [];
 
   let firstSeries = true;
@@ -139,9 +115,5 @@ function transformTopEventsStatsResponse<F extends string>(
     }
   }
 
-  return {
-    data,
-    meta,
-    timestamps,
-  };
+  return {data, meta, timestamps};
 }

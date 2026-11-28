@@ -1,10 +1,9 @@
 import type {Theme} from '@emotion/react';
 
-import type {FunctionRegressionPercentileData} from 'sentry/chartcuterie/performance';
 import {ChartType} from 'sentry/chartcuterie/types';
-import VisualMap from 'sentry/components/charts/components/visualMap';
-import type {LineChart as EChartsLineChart} from 'sentry/components/charts/lineChart';
-import type {EventsStatsData} from 'sentry/types/organization';
+import type {BaseChartProps} from 'sentry/components/charts/baseChart';
+import {VisualMap} from 'sentry/components/charts/components/visualMap';
+import type {EventsStatsData, EventsStatsSeries} from 'sentry/types/organization';
 import {
   axisLabelFormatter,
   getDurationUnit,
@@ -12,52 +11,72 @@ import {
 } from 'sentry/utils/discover/charts';
 import {aggregateOutputType} from 'sentry/utils/discover/fields';
 import {
-  type NormalizedTrendsTransaction,
   TrendFunctionField,
+  type NormalizedTrendsTransaction,
 } from 'sentry/views/performance/trends/types';
-import generateTrendFunctionAsString from 'sentry/views/performance/trends/utils/generateTrendFunctionAsString';
-import transformEventStats from 'sentry/views/performance/trends/utils/transformEventStats';
+import {generateTrendFunctionAsString} from 'sentry/views/performance/trends/utils/generateTrendFunctionAsString';
+import {transformEventStats} from 'sentry/views/performance/trends/utils/transformEventStats';
 import {getIntervalLine} from 'sentry/views/performance/utils/getIntervalLine';
 
 export type EventBreakpointChartData = {
-  evidenceData: NormalizedTrendsTransaction;
-  percentileData: EventsStatsData | FunctionRegressionPercentileData;
+  evidenceData: BreakpointEvidenceData;
+  percentileData: EventsStatsData | EventsStatsSeries<'p95()'>;
+  resolvedAt?: number | null;
 };
 
-function getBreakpointChartOptionsFromData(
-  {percentileData, evidenceData}: EventBreakpointChartData,
+export type BreakpointEvidenceData = Pick<
+  NormalizedTrendsTransaction,
+  'aggregate_range_1' | 'aggregate_range_2' | 'breakpoint'
+>;
+
+function transformFunctionStatsToEventsStatsData(
+  stats?: EventsStatsSeries<'p95()'>
+): EventsStatsData {
+  const rawData = stats?.data.find(({axis}) => axis === 'p95()');
+  const timestamps = stats?.timestamps;
+  if (!timestamps || !rawData) {
+    return [];
+  }
+  return timestamps.map((timestamp, i) => [timestamp, [{count: rawData.values[i] ?? 0}]]);
+}
+
+function isEventsStatsData(
+  percentileData: EventBreakpointChartData['percentileData']
+): percentileData is EventsStatsData {
+  return Array.isArray(percentileData);
+}
+
+function toEventsStatsData(
+  chartType: ChartType,
+  percentileData: EventBreakpointChartData['percentileData']
+): EventsStatsData {
+  if (chartType === ChartType.SLACK_PERFORMANCE_FUNCTION_REGRESSION) {
+    return transformFunctionStatsToEventsStatsData(
+      isEventsStatsData(percentileData) ? undefined : percentileData
+    );
+  }
+
+  return isEventsStatsData(percentileData) ? percentileData : [];
+}
+
+export function getBreakpointChartOptionsFromData(
+  {percentileData, evidenceData, resolvedAt}: EventBreakpointChartData,
   chartType: ChartType,
   theme: Theme
 ) {
-  const trendFunctionName: Partial<{[key in ChartType]: string}> = {
-    [ChartType.SLACK_PERFORMANCE_ENDPOINT_REGRESSION]: 'transaction.duration',
-    [ChartType.SLACK_PERFORMANCE_FUNCTION_REGRESSION]: 'function.duration',
-  };
+  const transformedPercentileData = toEventsStatsData(chartType, percentileData);
+  const trendFunction =
+    chartType === ChartType.SLACK_PERFORMANCE_FUNCTION_REGRESSION
+      ? 'function.duration'
+      : 'transaction.duration';
+  const breakpointMs = evidenceData.breakpoint ? evidenceData.breakpoint * 1000 : 0;
 
-  const defaultTransform = (stats: any) => stats;
-
-  const transformFunctionStats = (stats: any) => {
-    const rawData = stats?.data?.data?.find(({axis}: any) => axis === 'p95()');
-    const timestamps = stats?.data?.timestamps;
-    if (!timestamps) {
-      return [];
-    }
-    return timestamps.map((timestamp: any, i: any) => [
-      timestamp,
-      [{count: rawData.values[i]}],
-    ]);
-  };
-
-  // Mapping from BreakpointType to transformation functions
-  const transformFunction: Partial<{[key in ChartType]: (arg: any) => EventsStatsData}> =
-    {
-      [ChartType.SLACK_PERFORMANCE_ENDPOINT_REGRESSION]: defaultTransform,
-      [ChartType.SLACK_PERFORMANCE_FUNCTION_REGRESSION]: transformFunctionStats,
-    };
+  const resolvedMs =
+    resolvedAt && resolvedAt * 1000 > breakpointMs ? resolvedAt * 1000 : undefined;
 
   const transformedSeries = transformEventStats(
-    transformFunction[chartType]!(percentileData),
-    generateTrendFunctionAsString(TrendFunctionField.P95, trendFunctionName[chartType]!)
+    transformedPercentileData,
+    generateTrendFunctionAsString(TrendFunctionField.P95, trendFunction)
   );
 
   const intervalSeries = getIntervalLine(
@@ -66,7 +85,8 @@ function getBreakpointChartOptionsFromData(
     0.5,
     true,
     evidenceData,
-    true
+    true,
+    resolvedMs
   );
 
   const series = [...transformedSeries, ...intervalSeries];
@@ -75,24 +95,15 @@ function getBreakpointChartOptionsFromData(
     right: 16,
     top: 12,
     data: transformedSeries.map(s => s.seriesName),
-  };
+    selectedMode: false,
+  } satisfies BaseChartProps['legend'];
 
   const durationUnit = getDurationUnit(series);
 
-  const chartOptions: Omit<React.ComponentProps<typeof EChartsLineChart>, 'series'> = {
-    axisPointer: {
-      link: [
-        {
-          xAxisIndex: [0, 1],
-          yAxisIndex: [0, 1],
-        },
-      ],
-    },
-    colors: [theme.gray200, theme.gray500],
-    grid: {
-      top: '40px',
-      bottom: '0px',
-    },
+  const chartOptions = {
+    axisPointer: {link: [{xAxisIndex: [0, 1], yAxisIndex: [0, 1]}]},
+    colors: [theme.colors.gray800, theme.colors.gray800],
+    grid: {top: '40px', bottom: '0px'},
     legend,
     toolBox: {show: false},
     tooltip: {
@@ -104,35 +115,28 @@ function getBreakpointChartOptionsFromData(
     yAxis: {
       minInterval: durationUnit,
       axisLabel: {
-        color: theme.chartLabel,
+        color: theme.tokens.content.secondary,
         formatter: (value: number) =>
           axisLabelFormatter(value, 'duration', undefined, durationUnit),
       },
     },
-    options: {
-      visualMap: VisualMap({
-        show: false,
-        type: 'piecewise',
-        selectedMode: false,
-        dimension: 0,
-        pieces: [
-          {
-            gte: 0,
-            lt: evidenceData?.breakpoint ? evidenceData.breakpoint * 1000 : 0,
-            color: theme.gray500,
-          },
-          {
-            gte: evidenceData?.breakpoint ? evidenceData.breakpoint * 1000 : 0,
-            color: theme.red300,
-          },
-        ],
-      }),
-    },
-  };
-  return {
-    series,
-    chartOptions,
-  };
+    visualMap: VisualMap({
+      show: false,
+      type: 'piecewise',
+      selectedMode: false,
+      dimension: 0,
+      pieces: [
+        {gte: 0, lt: breakpointMs, color: theme.colors.gray800},
+        {
+          gte: breakpointMs,
+          ...(resolvedMs === undefined ? {} : {lt: resolvedMs}),
+          color: theme.colors.red400,
+        },
+        ...(resolvedMs === undefined
+          ? []
+          : [{gte: resolvedMs, color: theme.colors.gray800}]),
+      ],
+    }),
+  } satisfies BaseChartProps;
+  return {series, chartOptions};
 }
-
-export default getBreakpointChartOptionsFromData;

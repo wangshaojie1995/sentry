@@ -32,13 +32,9 @@ def main() -> int:
 
     mods = []
     for filename in sorted(filenames):
-        # TODO: removeprefix / removesuffix python 3.9+
-        if filename.endswith(".py"):
-            filename = filename[: -len(".py")]
-        if filename.startswith("src/"):
-            filename = filename[len("src/") :]
-        if filename.endswith("/__init__"):
-            filename = filename[: -len("/__init__")]
+        filename = filename.removesuffix(".py")
+        filename = filename.removeprefix("src/")
+        filename = filename.removesuffix("/__init__")
         mods.append(filename.replace("/", "."))
     mods_s = "".join(f'    "{mod}",\n' for mod in mods)
     codes_s = "".join(f'    "{code}",\n' for code in sorted(codes))
@@ -54,8 +50,16 @@ def main() -> int:
         msg = "sentry modules with typing issues"
         before, begin, rest = src.partition(f"# begin: {msg}\n")
         _, end, rest = rest.partition(f"# end: {msg}\n")
+
+    if not mods:
+        new_src = (before + rest).rstrip("\n") + "\n"
+    elif begin:
+        new_src = before + begin + generated + end + rest
+    else:
+        new_src = src.rstrip("\n") + "\n\n" + f"# begin: {msg}\n" + generated + f"# end: {msg}\n"
+
     with open("pyproject.toml", "w") as f:
-        f.write(before + begin + generated + end + rest)
+        f.write(new_src)
 
     return 0
 

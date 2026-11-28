@@ -1,46 +1,33 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {PageFiltersFixture} from 'sentry-fixture/pageFilters';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {render, screen, waitForElementToBeRemoved} from 'sentry-test/reactTestingLibrary';
+import {
+  render,
+  screen,
+  waitFor,
+  waitForElementToBeRemoved,
+} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
-import {EntryType} from 'sentry/types/event';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {DatabaseSpanDescription} from 'sentry/views/insights/common/components/spanDescription';
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
 
-jest.mock('sentry/utils/usePageFilters');
+import {DatabaseSpanDescription} from './spanDescription';
 
-describe('DatabaseSpanDescription', function () {
+describe('DatabaseSpanDescription', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    PageFiltersStore.onInitializeUrlState(PageFiltersFixture());
   });
 
   const organization = OrganizationFixture();
 
   const project = ProjectFixture();
 
-  jest.mocked(usePageFilters).mockReturnValue({
-    isReady: true,
-    desyncedFilters: new Set(),
-    pinnedFilters: new Set(),
-    shouldPersist: true,
-    selection: {
-      datetime: {
-        period: '10d',
-        start: null,
-        end: null,
-        utc: false,
-      },
-      environments: [],
-      projects: [],
-    },
-  });
-
-  const groupId = '2ed2abf6ce7e3577';
   const spanId = 'abfed2aabf';
   const eventId = '65c7d8647b8a76ef8f4c05d41deb7860';
 
-  it('shows preliminary description if no more data is available', async function () {
+  it('shows preliminary description if no more data is available', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
       body: [],
@@ -48,7 +35,7 @@ describe('DatabaseSpanDescription', function () {
 
     render(
       <DatabaseSpanDescription
-        groupId={groupId}
+        spanId={spanId}
         preliminaryDescription="SELECT USERS FRO*"
       />,
       {organization}
@@ -59,7 +46,45 @@ describe('DatabaseSpanDescription', function () {
     expect(screen.getByText('SELECT USERS FRO*')).toBeInTheDocument();
   });
 
-  it('shows full query if full event is available', async function () {
+  it('removes isExpanded from the URL without adding a history entry when mounted', async () => {
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/events/`,
+      body: {data: []},
+    });
+
+    const {router} = render(
+      <DatabaseSpanDescription spanId={spanId} preliminaryDescription="SELECT 1" />,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: '/insights/backend/database/',
+            query: {isExpanded: 'true'},
+          },
+        },
+      }
+    );
+
+    await waitFor(() => expect(router.location.query.isExpanded).toBeUndefined());
+    expect(router.historyAction).toBe('REPLACE');
+  });
+
+  it('does not look up a span without an id', () => {
+    const request = MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/events/`,
+      body: {data: []},
+    });
+
+    render(
+      <DatabaseSpanDescription spanId="" preliminaryDescription="SELECT * FROM users" />,
+      {organization}
+    );
+
+    expect(screen.getByText('SELECT * FROM users')).toBeInTheDocument();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('shows full query from indexed span', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
       body: {
@@ -68,24 +93,7 @@ describe('DatabaseSpanDescription', function () {
             'transaction.id': eventId,
             project: project.slug,
             span_id: spanId,
-          },
-        ],
-      },
-    });
-
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/events/${project.slug}:${eventId}/`,
-      body: {
-        id: eventId,
-        entries: [
-          {
-            type: EntryType.SPANS,
-            data: [
-              {
-                span_id: spanId,
-                description: 'SELECT users FROM my_table LIMIT 1;',
-              },
-            ],
+            'span.description': 'SELECT users FROM my_table LIMIT 1;',
           },
         ],
       },
@@ -93,7 +101,7 @@ describe('DatabaseSpanDescription', function () {
 
     render(
       <DatabaseSpanDescription
-        groupId={groupId}
+        spanId={spanId}
         preliminaryDescription="SELECT USERS FRO*"
       />,
       {organization}
@@ -106,7 +114,7 @@ describe('DatabaseSpanDescription', function () {
     ).toBeInTheDocument();
   });
 
-  it('shows query source if available', async function () {
+  it('shows query source if available', async () => {
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
       body: {
@@ -115,28 +123,9 @@ describe('DatabaseSpanDescription', function () {
             'transaction.id': eventId,
             project: project.slug,
             span_id: spanId,
-          },
-        ],
-      },
-    });
-
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/events/${project.slug}:${eventId}/`,
-      body: {
-        id: eventId,
-        entries: [
-          {
-            type: EntryType.SPANS,
-            data: [
-              {
-                span_id: spanId,
-                description: 'SELECT users FROM my_table LIMIT 1;',
-                data: {
-                  'code.filepath': '/app/views/users.py',
-                  'code.lineno': 78,
-                },
-              },
-            ],
+            'code.filepath': '/app/views/users.py',
+            'code.lineno': 78,
+            'span.description': 'SELECT users FROM my_table LIMIT 1;',
           },
         ],
       },
@@ -144,7 +133,7 @@ describe('DatabaseSpanDescription', function () {
 
     render(
       <DatabaseSpanDescription
-        groupId={groupId}
+        spanId={spanId}
         preliminaryDescription="SELECT USERS FRO*"
       />,
       {organization}
@@ -160,38 +149,19 @@ describe('DatabaseSpanDescription', function () {
     ).toBeInTheDocument();
   });
 
-  it('correctly formats and displays MongoDB queries', async function () {
+  it('correctly formats and displays MongoDB queries', async () => {
+    const sampleMongoDBQuery = '{"a": "?", "insert": "documents"}';
+
     MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/events/`,
       body: {
         data: [
           {
-            'transaction.id': eventId,
+            'transaction.span_id': eventId,
             project: project.slug,
             span_id: spanId,
-          },
-        ],
-      },
-    });
-
-    const sampleMongoDBQuery = `{"a": "?", "insert": "documents"}`;
-
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/events/${project.slug}:${eventId}/`,
-      body: {
-        id: eventId,
-        entries: [
-          {
-            type: EntryType.SPANS,
-            data: [
-              {
-                span_id: spanId,
-                description: sampleMongoDBQuery,
-                data: {
-                  'db.system': 'mongodb',
-                },
-              },
-            ],
+            'span.description': sampleMongoDBQuery,
+            'db.system.name': 'mongodb',
           },
         ],
       },
@@ -199,7 +169,7 @@ describe('DatabaseSpanDescription', function () {
 
     render(
       <DatabaseSpanDescription
-        groupId={groupId}
+        spanId={spanId}
         preliminaryDescription={sampleMongoDBQuery}
       />,
       {organization}

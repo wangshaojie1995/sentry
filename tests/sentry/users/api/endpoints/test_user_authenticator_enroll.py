@@ -1,8 +1,9 @@
+from typing import Any
 from unittest import mock
 
 from django.core import mail
-from django.db import router
 from django.db.models import F
+from django.test import override_settings
 from django.urls import reverse
 
 from sentry import audit_log
@@ -13,7 +14,6 @@ from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
 from sentry.organizations.services.organization.serial import serialize_member
 from sentry.silo.base import SiloMode
-from sentry.silo.safety import unguarded_write
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers import override_options
 from sentry.testutils.outbox import outbox_runner
@@ -29,13 +29,13 @@ from tests.sentry.users.api.endpoints.test_user_authenticator_details import (
 class UserAuthenticatorEnrollTest(APITestCase):
     endpoint = "sentry-api-0-user-authenticator-enroll"
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
         self.org = self.create_organization(owner=self.user, name="foo")
 
     @mock.patch("sentry.auth.authenticators.TotpInterface.validate_otp", return_value=True)
-    def test_totp_can_enroll(self, validate_otp):
+    def test_totp_can_enroll(self, validate_otp: mock.MagicMock) -> None:
         # XXX: Pretend an unbound function exists.
         validate_otp.__func__ = None
 
@@ -85,7 +85,7 @@ class UserAuthenticatorEnrollTest(APITestCase):
         assert interface.config == {"secret": "secret56"}
 
     @mock.patch("sentry.auth.authenticators.TotpInterface.validate_otp", return_value=True)
-    def test_totp_no_verified_primary_email(self, validate_otp):
+    def test_totp_no_verified_primary_email(self, validate_otp: mock.MagicMock) -> None:
         from urllib.parse import quote
 
         user = self.create_user()
@@ -126,7 +126,7 @@ class UserAuthenticatorEnrollTest(APITestCase):
             }
 
     @override_options({"totp.disallow-new-enrollment": True})
-    def test_totp_disallow_new_enrollment(self):
+    def test_totp_disallow_new_enrollment(self) -> None:
         self.get_error_response(
             "me",
             "totp",
@@ -135,7 +135,7 @@ class UserAuthenticatorEnrollTest(APITestCase):
         )
 
     @mock.patch("sentry.auth.authenticators.TotpInterface.validate_otp", return_value=False)
-    def test_invalid_otp(self, validate_otp):
+    def test_invalid_otp(self, validate_otp: mock.MagicMock) -> None:
         # XXX: Pretend an unbound function exists.
         validate_otp.__func__ = None
 
@@ -156,8 +156,8 @@ class UserAuthenticatorEnrollTest(APITestCase):
 
     @mock.patch("sentry.auth.authenticators.SmsInterface.validate_otp", return_value=True)
     @mock.patch("sentry.auth.authenticators.SmsInterface.send_text", return_value=True)
-    @override_options({"sms.twilio-account": "twilio-account"})
-    def test_sms_can_enroll(self, send_text, validate_otp):
+    @override_settings(SENTRY_SMS_TWILIO_ACCOUNT="twilio-account")
+    def test_sms_can_enroll(self, send_text: mock.MagicMock, validate_otp: mock.MagicMock) -> None:
         # XXX: Pretend an unbound function exists.
         validate_otp.__func__ = None
 
@@ -187,15 +187,14 @@ class UserAuthenticatorEnrollTest(APITestCase):
 
         assert_security_email_sent("mfa-added")
 
-    @override_options(
-        {"sms.twilio-account": "test-twilio-account", "sms.disallow-new-enrollment": True}
-    )
-    def test_sms_disallow_new_enrollment(self):
+    @override_options({"sms.disallow-new-enrollment": True})
+    @override_settings(SENTRY_SMS_TWILIO_ACCOUNT="test-twilio-account")
+    def test_sms_disallow_new_enrollment(self) -> None:
         form_data = {"phone": "+12345678901"}
         self.get_error_response("me", "sms", method="post", status_code=403, **form_data)
 
-    @override_options({"sms.twilio-account": "twilio-account"})
-    def test_sms_invalid_otp(self):
+    @override_settings(SENTRY_SMS_TWILIO_ACCOUNT="twilio-account")
+    def test_sms_invalid_otp(self) -> None:
         # OTP as None
         self.get_error_response(
             "me",
@@ -213,8 +212,8 @@ class UserAuthenticatorEnrollTest(APITestCase):
             **{"secret": "secret12", "phone": "1231234", "otp": ""},
         )
 
-    @override_options({"sms.twilio-account": "twilio-account"})
-    def test_sms_no_verified_email(self):
+    @override_settings(SENTRY_SMS_TWILIO_ACCOUNT="twilio-account")
+    def test_sms_no_verified_email(self) -> None:
         user = self.create_user()
         UserEmail.objects.filter(user=user, email=user.email).update(is_verified=False)
 
@@ -241,7 +240,7 @@ class UserAuthenticatorEnrollTest(APITestCase):
     )
     @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll")
     @override_options({"system.url-prefix": "https://testserver"})
-    def test_rate_limited(self, try_enroll, is_limited):
+    def test_rate_limited(self, try_enroll: mock.MagicMock, is_limited: mock.MagicMock) -> None:
         self.get_success_response("me", "u2f")
         self.get_error_response(
             "me",
@@ -259,7 +258,7 @@ class UserAuthenticatorEnrollTest(APITestCase):
 
     @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll", return_value=True)
     @override_options({"system.url-prefix": "https://testserver"})
-    def test_u2f_can_enroll(self, try_enroll):
+    def test_u2f_can_enroll(self, try_enroll: mock.MagicMock) -> None:
         resp = self.get_success_response("me", "u2f")
         assert resp.data["form"]
         assert "secret" not in resp.data
@@ -293,7 +292,7 @@ class UserAuthenticatorEnrollTest(APITestCase):
         assert_security_email_sent("mfa-added")
 
     @override_options({"u2f.disallow-new-enrollment": True})
-    def test_u2f_disallow_new_enrollment(self):
+    def test_u2f_disallow_new_enrollment(self) -> None:
         self.get_error_response(
             "me",
             "u2f",
@@ -307,7 +306,9 @@ class UserAuthenticatorEnrollTest(APITestCase):
 
     @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll", return_value=True)
     @override_options({"system.url-prefix": "https://testserver"})
-    def test_u2f_superuser_and_staff_cannot_enroll_other_user(self, try_enroll):
+    def test_u2f_superuser_and_staff_cannot_enroll_other_user(
+        self, try_enroll: mock.MagicMock
+    ) -> None:
         elevated_user = self.create_user(is_superuser=True, is_staff=True)
         self.login_as(user=elevated_user, superuser=True, staff=True)
 
@@ -353,7 +354,7 @@ class UserAuthenticatorEnrollTest(APITestCase):
 class AcceptOrganizationInviteTest(APITestCase):
     endpoint = "sentry-api-0-user-authenticator-enroll"
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.organization = self.create_organization(owner=self.create_user("foo@example.com"))
         self.user = self.create_user("bar@example.com", is_superuser=False)
         self.login_as(user=self.user)
@@ -361,25 +362,23 @@ class AcceptOrganizationInviteTest(APITestCase):
         self.require_2fa_for_organization()
         self.assertFalse(self.user.has_2fa())
 
-    @assume_test_silo_mode(SiloMode.REGION)
-    def require_2fa_for_organization(self):
+    @assume_test_silo_mode(SiloMode.CELL)
+    def require_2fa_for_organization(self) -> None:
         self.organization.update(flags=F("flags").bitor(Organization.flags.require_2fa))
-        self.assertTrue(self.organization.flags.require_2fa.is_set)
+        self.assertTrue(self.organization.flags.require_2fa)
 
-    def _assert_pending_invite_details_in_session(self, om):
+    def _assert_pending_invite_details_in_session(self, om: OrganizationMember) -> None:
         assert self.client.session["invite_token"] == om.token
         assert self.client.session["invite_member_id"] == om.id
         assert self.client.session["invite_organization_id"] == om.organization_id
 
-    def create_existing_om(self):
-        with assume_test_silo_mode(SiloMode.REGION), outbox_runner():
-            OrganizationMember.objects.create(
-                user_id=self.user.id, role="member", organization=self.organization
-            )
+    def create_existing_om(self) -> None:
+        with assume_test_silo_mode(SiloMode.CELL), outbox_runner():
+            self.create_member(user=self.user, role="member", organization=self.organization)
 
-    def get_om_and_init_invite(self):
-        with assume_test_silo_mode(SiloMode.REGION), outbox_runner():
-            om = OrganizationMember.objects.create(
+    def get_om_and_init_invite(self) -> OrganizationMember:
+        with assume_test_silo_mode(SiloMode.CELL), outbox_runner():
+            om = self.create_member(
                 email="newuser@example.com",
                 role="member",
                 token="abc",
@@ -397,13 +396,13 @@ class AcceptOrganizationInviteTest(APITestCase):
 
         return om
 
-    def assert_invite_accepted(self, response, member_id: int) -> None:
-        with assume_test_silo_mode(SiloMode.REGION):
+    def assert_invite_accepted(self, response: Any, member_id: int) -> None:
+        with assume_test_silo_mode(SiloMode.CELL):
             om = OrganizationMember.objects.get(id=member_id)
         assert om.user_id == self.user.id
         assert om.email is None
 
-        with assume_test_silo_mode(SiloMode.REGION):
+        with assume_test_silo_mode(SiloMode.CELL):
             serialized_member = serialize_member(om).get_audit_log_metadata()
 
         AuditLogEntry.objects.get(
@@ -417,8 +416,21 @@ class AcceptOrganizationInviteTest(APITestCase):
         assert not self.client.session.get("invite_token")
         assert not self.client.session.get("invite_member_id")
 
+    def assert_invite_pending(self, member: OrganizationMember) -> None:
+        with assume_test_silo_mode(SiloMode.CELL):
+            member.refresh_from_db()
+
+        assert member.user_id is None
+        assert member.token is not None
+        self._assert_pending_invite_details_in_session(member)
+        assert not AuditLogEntry.objects.filter(
+            organization_id=self.organization.id,
+            target_object=member.id,
+            event=audit_log.get_event_id("MEMBER_ACCEPT"),
+        ).exists()
+
     @override_options({"system.url-prefix": "https://testserver"})
-    def setup_u2f(self, om):
+    def setup_u2f(self, om: OrganizationMember) -> Any:
         # We have to add the invite details back in to the session
         # prior to .save_session() since this re-creates the session property
         # when under test. See here for more details:
@@ -435,25 +447,27 @@ class AcceptOrganizationInviteTest(APITestCase):
             **{"deviceName": "device name", "challenge": "challenge", "response": "response"},
         )
 
-    def test_cannot_accept_invite_pending_invite__2fa_required(self):
+    def test_cannot_accept_invite_pending_invite__2fa_required(self) -> None:
         om = self.get_om_and_init_invite()
 
-        with assume_test_silo_mode(SiloMode.REGION):
+        with assume_test_silo_mode(SiloMode.CELL):
             om = OrganizationMember.objects.get(id=om.id)
         assert om.user_id is None
         assert om.email == "newuser@example.com"
 
     @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll", return_value=True)
-    def test_accept_pending_invite__u2f_enroll(self, try_enroll):
+    def test_invite_remains_pending_after_u2f_enrollment(self, try_enroll: mock.MagicMock) -> None:
         om = self.get_om_and_init_invite()
-        resp = self.setup_u2f(om)
+        self.setup_u2f(om)
 
-        self.assert_invite_accepted(resp, om.id)
+        self.assert_invite_pending(om)
 
     @mock.patch("sentry.auth.authenticators.SmsInterface.validate_otp", return_value=True)
     @mock.patch("sentry.auth.authenticators.SmsInterface.send_text", return_value=True)
-    @override_options({"sms.twilio-account": "twilio-account"})
-    def test_accept_pending_invite__sms_enroll(self, send_text, validate_otp):
+    @override_settings(SENTRY_SMS_TWILIO_ACCOUNT="twilio-account")
+    def test_invite_remains_pending_after_sms_enrollment(
+        self, send_text: mock.MagicMock, validate_otp: mock.MagicMock
+    ) -> None:
         # XXX: Pretend an unbound function exists.
         validate_otp.__func__ = None
 
@@ -463,7 +477,7 @@ class AcceptOrganizationInviteTest(APITestCase):
         self.get_success_response(
             "me", "sms", method="post", **{"secret": "secret12", "phone": "1231234"}
         )
-        resp = self.get_success_response(
+        self.get_success_response(
             "me",
             "sms",
             method="post",
@@ -483,10 +497,12 @@ class AcceptOrganizationInviteTest(APITestCase):
         assert isinstance(interface, SmsInterface)
         assert interface.phone_number == "1231234"
 
-        self.assert_invite_accepted(resp, om.id)
+        self.assert_invite_pending(om)
 
     @mock.patch("sentry.auth.authenticators.TotpInterface.validate_otp", return_value=True)
-    def test_accept_pending_invite__totp_enroll(self, validate_otp):
+    def test_invite_remains_pending_after_totp_enrollment(
+        self, validate_otp: mock.MagicMock
+    ) -> None:
         # XXX: Pretend an unbound function exists.
         validate_otp.__func__ = None
 
@@ -494,7 +510,7 @@ class AcceptOrganizationInviteTest(APITestCase):
 
         # setup totp
         self.get_success_response("me", "totp")
-        resp = self.get_success_response(
+        self.get_success_response(
             "me",
             "totp",
             method="post",
@@ -504,70 +520,43 @@ class AcceptOrganizationInviteTest(APITestCase):
         interface = Authenticator.objects.get_interface(user=self.user, interface_id="totp")
         assert interface
 
-        self.assert_invite_accepted(resp, om.id)
+        self.assert_invite_pending(om)
 
-    @mock.patch("sentry.users.api.endpoints.user_authenticator_enroll.logger")
+    @mock.patch("sentry.auth.authenticators.TotpInterface.validate_otp", return_value=True)
+    def test_explicit_invite_acceptance_after_totp_enrollment(
+        self, validate_otp: mock.MagicMock
+    ) -> None:
+        validate_otp.__func__ = None
+        member = self.get_om_and_init_invite()
+
+        self.get_success_response("me", "totp", method="post", secret="secret12", otp="1234")
+        self.assert_invite_pending(member)
+
+        response = self.client.post(
+            reverse(
+                "sentry-api-0-organization-accept-organization-invite",
+                args=[self.organization.slug, member.id, member.token],
+            )
+        )
+        assert response.status_code == 204
+        self.assert_invite_accepted(response, member.id)
+
     @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll", return_value=True)
-    def test_user_already_org_member(self, try_enroll, log):
+    def test_enrollment_leaves_existing_members_pending_invite_unchanged(
+        self, try_enroll: mock.MagicMock
+    ) -> None:
         om = self.get_om_and_init_invite()
         self.create_existing_om()
         self.setup_u2f(om)
 
-        with assume_test_silo_mode(SiloMode.REGION):
-            assert not OrganizationMember.objects.filter(id=om.id).exists()
-
-        log.info.assert_called_once_with(
-            "Pending org invite not accepted - User already org member",
-            extra={"organization_id": self.organization.id, "user_id": self.user.id},
-        )
-
-    @mock.patch("sentry.users.api.endpoints.user_authenticator_enroll.logger")
-    @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll", return_value=True)
-    def test_org_member_does_not_exist(self, try_enroll, log):
-        om = self.get_om_and_init_invite()
-
-        # Mutate the OrganizationMember, putting it out of sync with the
-        # pending member cookie.
-        with (
-            assume_test_silo_mode(SiloMode.REGION),
-            unguarded_write(using=router.db_for_write(OrganizationMember)),
-        ):
-            om.update(id=om.id + 1)
-
-        self.setup_u2f(om)
-
-        with assume_test_silo_mode(SiloMode.REGION):
-            om = OrganizationMember.objects.get(id=om.id)
-        assert om.user_id is None
-        assert om.email == "newuser@example.com"
-
-        assert log.exception.call_count == 1
-        assert log.exception.call_args[0][0] == "Invalid pending invite cookie"
-
-    @mock.patch("sentry.users.api.endpoints.user_authenticator_enroll.logger")
-    @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll", return_value=True)
-    def test_invalid_token(self, try_enroll, log):
-        om = self.get_om_and_init_invite()
-
-        # Mutate the OrganizationMember, putting it out of sync with the
-        # pending member cookie.
-        with (
-            assume_test_silo_mode(SiloMode.REGION),
-            unguarded_write(using=router.db_for_write(OrganizationMember)),
-        ):
-            om.update(token="123")
-
-        self.setup_u2f(om)
-
-        with assume_test_silo_mode(SiloMode.REGION):
-            om = OrganizationMember.objects.get(id=om.id)
-        assert om.user_id is None
-        assert om.email == "newuser@example.com"
+        self.assert_invite_pending(om)
 
     @mock.patch("sentry.users.api.endpoints.user_authenticator_enroll.logger")
     @mock.patch("sentry.auth.authenticators.U2fInterface.try_enroll", return_value=True)
     @override_options({"system.url-prefix": "https://testserver"})
-    def test_enroll_without_pending_invite__no_error(self, try_enroll, log):
+    def test_enroll_without_pending_invite__no_error(
+        self, try_enroll: mock.MagicMock, log: mock.MagicMock
+    ) -> None:
         self.session["webauthn_register_state"] = "state"
         self.save_session()
         self.get_success_response(

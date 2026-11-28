@@ -1,20 +1,10 @@
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
+import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import NotAvailable from 'sentry/components/notAvailable';
+import {NotAvailable} from './notAvailable';
 
-describe('NotAvailable', function () {
-  it('renders', function () {
+describe('NotAvailable', () => {
+  it('renders', () => {
     render(<NotAvailable />);
     expect(screen.getByText('\u2014')).toBeInTheDocument();
-  });
-
-  it('renders with tooltip', async function () {
-    render(<NotAvailable tooltip="Tooltip text" />);
-    expect(screen.getByText('\u2014')).toBeInTheDocument();
-    expect(screen.queryByText('Tooltip text')).not.toBeInTheDocument();
-
-    await userEvent.hover(screen.getByText('\u2014'));
-
-    expect(await screen.findByText('Tooltip text')).toBeInTheDocument();
   });
 });

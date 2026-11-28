@@ -1,5 +1,5 @@
 import * as Sentry from '@sentry/react';
-import merge from 'lodash/merge';
+import {parse} from '@sentry/search-syntax/grammar';
 import moment from 'moment-timezone';
 import type {LocationRange} from 'peggy';
 
@@ -11,8 +11,26 @@ import {
   measurementType,
 } from 'sentry/utils/discover/fields';
 
-import grammar from './grammar.pegjs';
+import {
+  BooleanOperator,
+  FilterType,
+  regexOperators,
+  TermOperator,
+  Token,
+  wildcardOperators,
+  type WildcardOperator,
+} from './tokens';
 import {getKeyName} from './utils';
+
+export {
+  BooleanOperator,
+  FilterType,
+  regexOperators,
+  TermOperator,
+  Token,
+  wildcardOperators,
+};
+export type {WildcardOperator};
 
 type TextFn = () => string;
 type LocationFn = () => LocationRange;
@@ -32,93 +50,46 @@ const listJoiner = <K,>([s1, comma, s2, value]: ListItem<K>) => {
 };
 
 /**
- * A token represents a node in the syntax tree. These are all extrapolated
- * from the grammar and may not be named exactly the same.
+ * These are the wildcard operators that can be used in the search query. We use the
+ * \uf00d unicode character to isolate the wildcard operator from the rest of the string,
+ * as this gives us more flexibility down the road to add more operators.
+ *
+ * Unicode Character: `\uf00d`
  */
-export enum Token {
-  SPACES = 'spaces',
-  FILTER = 'filter',
-  FREE_TEXT = 'freeText',
-  LOGIC_GROUP = 'logicGroup',
-  LOGIC_BOOLEAN = 'logicBoolean',
-  KEY_SIMPLE = 'keySimple',
-  KEY_EXPLICIT_TAG = 'keyExplicitTag',
-  KEY_EXPLICIT_NUMBER_TAG = 'keyExplicitNumberTag',
-  KEY_EXPLICIT_STRING_TAG = 'keyExplicitStringTag',
-  KEY_AGGREGATE = 'keyAggregate',
-  KEY_AGGREGATE_ARGS = 'keyAggregateArgs',
-  KEY_AGGREGATE_PARAMS = 'keyAggregateParam',
-  L_PAREN = 'lParen',
-  R_PAREN = 'rParen',
-  VALUE_ISO_8601_DATE = 'valueIso8601Date',
-  VALUE_RELATIVE_DATE = 'valueRelativeDate',
-  VALUE_DURATION = 'valueDuration',
-  VALUE_SIZE = 'valueSize',
-  VALUE_PERCENTAGE = 'valuePercentage',
-  VALUE_BOOLEAN = 'valueBoolean',
-  VALUE_NUMBER = 'valueNumber',
-  VALUE_TEXT = 'valueText',
-  VALUE_NUMBER_LIST = 'valueNumberList',
-  VALUE_TEXT_LIST = 'valueTextList',
+export enum WildcardOperators {
+  CONTAINS = '\uF00DContains\uF00D',
+  STARTS_WITH = '\uF00DStartsWith\uF00D',
+  ENDS_WITH = '\uF00DEndsWith\uF00D',
 }
 
-/**
- * An operator in a key value term
- */
-export enum TermOperator {
-  DEFAULT = '',
-  GREATER_THAN_EQUAL = '>=',
-  LESS_THAN_EQUAL = '<=',
-  GREATER_THAN = '>',
-  LESS_THAN = '<',
-  EQUAL = '=',
-  NOT_EQUAL = '!=',
-}
+const basicOperators = [TermOperator.DEFAULT, TermOperator.NOT_EQUAL] as const;
 
-/**
- * Logic operators
- */
-export enum BooleanOperator {
-  AND = 'AND',
-  OR = 'OR',
-}
-
-/**
- * The Token.Filter may be one of many types of filters. This enum declares the
- * each variant filter type.
- */
-export enum FilterType {
-  TEXT = 'text',
-  TEXT_IN = 'textIn',
-  DATE = 'date',
-  SPECIFIC_DATE = 'specificDate',
-  RELATIVE_DATE = 'relativeDate',
-  DURATION = 'duration',
-  SIZE = 'size',
-  NUMERIC = 'numeric',
-  NUMERIC_IN = 'numericIn',
-  BOOLEAN = 'boolean',
-  AGGREGATE_DURATION = 'aggregateDuration',
-  AGGREGATE_SIZE = 'aggregateSize',
-  AGGREGATE_PERCENTAGE = 'aggregatePercentage',
-  AGGREGATE_NUMERIC = 'aggregateNumeric',
-  AGGREGATE_DATE = 'aggregateDate',
-  AGGREGATE_RELATIVE_DATE = 'aggregateRelativeDate',
-  HAS = 'has',
-  IS = 'is',
-}
-
-export const allOperators = [
-  TermOperator.DEFAULT,
+export const comparisonOperators = [
   TermOperator.GREATER_THAN_EQUAL,
   TermOperator.LESS_THAN_EQUAL,
   TermOperator.GREATER_THAN,
   TermOperator.LESS_THAN,
   TermOperator.EQUAL,
-  TermOperator.NOT_EQUAL,
 ] as const;
 
-const basicOperators = [TermOperator.DEFAULT, TermOperator.NOT_EQUAL] as const;
+/**
+ * Kept in sync with MAX_REGEX_PATTERN_LENGTH and regex_pattern_length in
+ * src/sentry/api/event_search.py, which rejects longer patterns outright.
+ * fixtures/search-syntax/regex_operator.json pins the two together.
+ */
+const MAX_REGEX_PATTERN_LENGTH = 64;
+
+function getRegexPatternLength(pattern: string) {
+  return pattern.replaceAll(/\\./g, '_').length;
+}
+
+export const negationOperators: readonly TermOperator[] = [
+  TermOperator.NOT_EQUAL,
+  TermOperator.DOES_NOT_CONTAIN,
+  TermOperator.DOES_NOT_START_WITH,
+  TermOperator.DOES_NOT_END_WITH,
+  TermOperator.DOES_NOT_MATCH,
+];
 
 /**
  * Map of certain filter types to other filter types with applicable operators
@@ -129,11 +100,24 @@ export const interchangeableFilterOperators = {
   [FilterType.DATE]: [FilterType.SPECIFIC_DATE],
 };
 
+type InterchangeableFilterOperators = keyof typeof interchangeableFilterOperators;
+
+export const isInterchangeableFilterOperator = (
+  type: FilterType
+): type is InterchangeableFilterOperators => {
+  return type in interchangeableFilterOperators;
+};
+
 const textKeys = [
   Token.KEY_SIMPLE,
   Token.KEY_EXPLICIT_TAG,
   Token.KEY_EXPLICIT_STRING_TAG,
+  Token.KEY_EXPLICIT_ARRAY_TAG,
+  Token.KEY_EXPLICIT_FLAG,
+  Token.KEY_EXPLICIT_STRING_FLAG,
 ] as const;
+
+const arrayIncludesKeys = [Token.KEY_ARRAY_INCLUDES] as const;
 
 /**
  * This constant-type configuration object declares how each filter type
@@ -146,19 +130,19 @@ const textKeys = [
 export const filterTypeConfig = {
   [FilterType.TEXT]: {
     validKeys: textKeys,
-    validOps: basicOperators,
+    validOps: [...basicOperators, ...wildcardOperators, ...regexOperators],
     validValues: [Token.VALUE_TEXT],
     canNegate: true,
   },
   [FilterType.TEXT_IN]: {
     validKeys: textKeys,
-    validOps: basicOperators,
+    validOps: [...basicOperators, ...wildcardOperators],
     validValues: [Token.VALUE_TEXT_LIST],
     canNegate: true,
   },
   [FilterType.DATE]: {
     validKeys: [Token.KEY_SIMPLE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_ISO_8601_DATE],
     canNegate: false,
   },
@@ -176,19 +160,19 @@ export const filterTypeConfig = {
   },
   [FilterType.DURATION]: {
     validKeys: [Token.KEY_SIMPLE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_DURATION],
     canNegate: true,
   },
   [FilterType.SIZE]: {
     validKeys: [Token.KEY_SIMPLE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_SIZE],
     canNegate: true,
   },
   [FilterType.NUMERIC]: {
     validKeys: [Token.KEY_SIMPLE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_NUMBER],
     canNegate: true,
   },
@@ -206,37 +190,37 @@ export const filterTypeConfig = {
   },
   [FilterType.AGGREGATE_DURATION]: {
     validKeys: [Token.KEY_AGGREGATE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_DURATION],
     canNegate: true,
   },
   [FilterType.AGGREGATE_SIZE]: {
     validKeys: [Token.KEY_AGGREGATE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_SIZE],
     canNegate: true,
   },
   [FilterType.AGGREGATE_NUMERIC]: {
     validKeys: [Token.KEY_AGGREGATE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_NUMBER],
     canNegate: true,
   },
   [FilterType.AGGREGATE_PERCENTAGE]: {
     validKeys: [Token.KEY_AGGREGATE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_PERCENTAGE],
     canNegate: true,
   },
   [FilterType.AGGREGATE_DATE]: {
     validKeys: [Token.KEY_AGGREGATE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_ISO_8601_DATE],
     canNegate: true,
   },
   [FilterType.AGGREGATE_RELATIVE_DATE]: {
     validKeys: [Token.KEY_AGGREGATE],
-    validOps: allOperators,
+    validOps: [...basicOperators, ...comparisonOperators],
     validValues: [Token.VALUE_RELATIVE_DATE],
     canNegate: true,
   },
@@ -249,6 +233,12 @@ export const filterTypeConfig = {
   [FilterType.IS]: {
     validKeys: [Token.KEY_SIMPLE],
     validOps: basicOperators,
+    validValues: [Token.VALUE_TEXT],
+    canNegate: true,
+  },
+  [FilterType.ARRAY_INCLUDES]: {
+    validKeys: arrayIncludesKeys,
+    validOps: [...basicOperators, ...regexOperators],
     validValues: [Token.VALUE_TEXT],
     canNegate: true,
   },
@@ -278,6 +268,8 @@ export enum InvalidReason {
   INVALID_DURATION = 'invalid-duration',
   INVALID_DATE_FORMAT = 'invalid-date-format',
   PARENS_NOT_ALLOWED = 'parens-not-allowed',
+  REGEX_PATTERN_TOO_LONG = 'regex-pattern-too-long',
+  INVALID_REGEX = 'invalid-regex',
 }
 
 /**
@@ -356,11 +348,7 @@ type AggregateFilterType =
  */
 type FilterResult = FilterMap[FilterType];
 
-type TokenConverterOpts = {
-  config: SearchConfig;
-  location: LocationFn;
-  text: TextFn;
-};
+type TokenConverterOpts = {config: SearchConfig; location: LocationFn; text: TextFn};
 
 /**
  * Used to construct token results via the token grammar
@@ -383,7 +371,9 @@ export class TokenConverter {
     isNumeric: (key: string) =>
       this.config.numericKeys.has(key) ||
       isMeasurement(key) ||
-      isSpanOperationBreakdownField(key),
+      isSpanOperationBreakdownField(key) ||
+      this.keyValidation.isDuration(key) ||
+      this.keyValidation.isSize(key),
     isBoolean: (key: string) => this.config.booleanKeys.has(key),
     isPercentage: (key: string) => this.config.percentageKeys.has(key),
     isDate: (key: string) => this.config.dateKeys.has(key),
@@ -398,10 +388,7 @@ export class TokenConverter {
    * Creates shared `text` and `location` keys.
    */
   get defaultTokenFields() {
-    return {
-      text: this.text(),
-      location: this.location(),
-    };
+    return {text: this.text(), location: this.location()};
   }
 
   tokenSpaces = (value: string) => ({
@@ -415,23 +402,56 @@ export class TokenConverter {
     key: FilterMap[T]['key'],
     value: FilterMap[T]['value'],
     operator: FilterMap[T]['operator'] | undefined,
-    negated: FilterMap[T]['negated']
+    negated: FilterMap[T]['negated'],
+    wildcard: FilterMap[T]['operator'] | undefined
   ) => {
+    let operatorToUse = operator ?? TermOperator.DEFAULT;
+    if (wildcard && (filter === FilterType.TEXT || filter === FilterType.TEXT_IN)) {
+      operatorToUse = wildcard;
+    }
+
     const filterToken = {
       type: Token.FILTER as const,
       filter,
       key,
       value,
       negated,
-      operator: operator ?? TermOperator.DEFAULT,
-      invalid: this.checkInvalidFilter(filter, key, value, negated),
+      operator: operatorToUse,
+      invalid: this.checkInvalidFilter(filter, key, value, negated, operatorToUse),
       warning: this.checkFilterWarning(key),
     } as FilterResult;
 
-    return {
-      ...this.defaultTokenFields,
-      ...filterToken,
-    };
+    return {...this.defaultTokenFields, ...filterToken};
+  };
+
+  tokenRegexFilter = (
+    key: FilterMap[FilterType.TEXT | FilterType.ARRAY_INCLUDES]['key'],
+    literal: ReturnType<TokenConverter['tokenValueText']>,
+    pattern: ReturnType<TokenConverter['tokenValueText']>,
+    negated: boolean
+  ) => {
+    const filter =
+      key.type === Token.KEY_ARRAY_INCLUDES ? FilterType.ARRAY_INCLUDES : FilterType.TEXT;
+
+    if (!this.config.allowRegex) {
+      return this.tokenFilter(
+        filter,
+        key,
+        literal,
+        TermOperator.DEFAULT,
+        negated,
+        undefined
+      );
+    }
+
+    return this.tokenFilter(
+      filter,
+      key,
+      pattern,
+      TermOperator.MATCHES,
+      negated,
+      undefined
+    );
   };
 
   tokenLParen = (value: '(') => ({
@@ -462,11 +482,7 @@ export class TokenConverter {
       | ReturnType<TokenConverter['tokenFilter']>
       | ReturnType<TokenConverter['tokenFreeText']>
     >
-  ) => ({
-    ...this.defaultTokenFields,
-    type: Token.LOGIC_GROUP as const,
-    inner,
-  });
+  ) => ({...this.defaultTokenFields, type: Token.LOGIC_GROUP as const, inner});
 
   tokenLogicBoolean = (bool: BooleanOperator) => ({
     ...this.defaultTokenFields,
@@ -482,15 +498,40 @@ export class TokenConverter {
     quoted,
   });
 
-  tokenKeyExplicitTag = (
+  tokenKeyExplicitFlag = (
     prefix: string,
     key: ReturnType<TokenConverter['tokenKeySimple']>
   ) => ({
     ...this.defaultTokenFields,
-    type: Token.KEY_EXPLICIT_TAG as const,
+    type: Token.KEY_EXPLICIT_FLAG as const,
     prefix,
     key,
   });
+
+  tokenKeyExplicitStringFlag = (
+    prefix: string,
+    key: ReturnType<TokenConverter['tokenKeySimple']>
+  ) => ({
+    ...this.defaultTokenFields,
+    type: Token.KEY_EXPLICIT_STRING_FLAG as const,
+    prefix,
+    key,
+  });
+
+  tokenKeyExplicitNumberFlag = (
+    prefix: string,
+    key: ReturnType<TokenConverter['tokenKeySimple']>
+  ) => ({
+    ...this.defaultTokenFields,
+    type: Token.KEY_EXPLICIT_NUMBER_FLAG as const,
+    prefix,
+    key,
+  });
+
+  tokenKeyExplicitTag = (
+    prefix: string,
+    key: ReturnType<TokenConverter['tokenKeySimple']>
+  ) => ({...this.defaultTokenFields, type: Token.KEY_EXPLICIT_TAG as const, prefix, key});
 
   tokenKeyExplicitStringTag = (
     prefix: string,
@@ -510,6 +551,44 @@ export class TokenConverter {
     type: Token.KEY_EXPLICIT_NUMBER_TAG as const,
     prefix,
     key,
+  });
+
+  tokenKeyExplicitBooleanTag = (
+    prefix: string,
+    key: ReturnType<TokenConverter['tokenKeySimple']>
+  ) => ({
+    ...this.defaultTokenFields,
+    type: Token.KEY_EXPLICIT_BOOLEAN_TAG as const,
+    prefix,
+    key,
+  });
+
+  tokenKeyExplicitArrayTag = (
+    prefix: string,
+    key: ReturnType<TokenConverter['tokenKeySimple']>
+  ) => ({
+    ...this.defaultTokenFields,
+    // The `[*]` membership operator is consumed by the array-includes rule around
+    // this token, so derive `text` from the key instead of the raw match to keep
+    // the tag identity operator-free (`tags[name,array]`).
+    text: `${prefix}[${key.text},array]`,
+    type: Token.KEY_EXPLICIT_ARRAY_TAG as const,
+    prefix,
+    key,
+  });
+
+  // An array element-access key, eg. `foo[*]`. `index` is `*` for membership
+  // over any element (a future `[N]` would target a specific index).
+  tokenKeyArrayIncludes = (
+    key:
+      | ReturnType<TokenConverter['tokenKeySimple']>
+      | ReturnType<TokenConverter['tokenKeyExplicitArrayTag']>,
+    index: string
+  ) => ({
+    ...this.defaultTokenFields,
+    type: Token.KEY_ARRAY_INCLUDES as const,
+    key,
+    index,
   });
 
   tokenKeyAggregateParam = (value: string, quoted: boolean) => ({
@@ -660,12 +739,7 @@ export class TokenConverter {
   });
 
   tokenValueText = (value: string, quoted: boolean) => {
-    return {
-      ...this.defaultTokenFields,
-      type: Token.VALUE_TEXT as const,
-      value,
-      quoted,
-    };
+    return {...this.defaultTokenFields, type: Token.VALUE_TEXT as const, value, quoted};
   };
 
   /**
@@ -710,6 +784,9 @@ export class TokenConverter {
 
       case FilterType.AGGREGATE_DURATION:
         return checkAggregate(isDuration);
+
+      case FilterType.AGGREGATE_SIZE:
+        return checkAggregate(isSize);
 
       case FilterType.AGGREGATE_DATE:
         return checkAggregate(isDate);
@@ -795,28 +872,26 @@ export class TokenConverter {
   /**
    * Checks a filter against some non-grammar validation rules
    */
-  checkFilterWarning = <T extends FilterType>(key: FilterMap[T]['key']) => {
+  checkFilterWarning = (key: FilterMap[FilterType]['key']) => {
     if (
       ![
         Token.KEY_SIMPLE,
         Token.KEY_EXPLICIT_TAG,
         Token.KEY_AGGREGATE,
+        Token.KEY_EXPLICIT_BOOLEAN_TAG,
         Token.KEY_EXPLICIT_NUMBER_TAG,
         Token.KEY_EXPLICIT_STRING_TAG,
+        Token.KEY_EXPLICIT_ARRAY_TAG,
+        Token.KEY_ARRAY_INCLUDES,
+        Token.KEY_EXPLICIT_FLAG,
+        Token.KEY_EXPLICIT_NUMBER_FLAG,
+        Token.KEY_EXPLICIT_STRING_FLAG,
       ].includes(key.type)
     ) {
       return null;
     }
 
-    const keyName = getKeyName(
-      key as TokenResult<
-        | Token.KEY_SIMPLE
-        | Token.KEY_EXPLICIT_TAG
-        | Token.KEY_AGGREGATE
-        | Token.KEY_EXPLICIT_NUMBER_TAG
-        | Token.KEY_EXPLICIT_STRING_TAG
-      >
-    );
+    const keyName = getKeyName(key);
     return this.config.getFilterTokenWarning?.(keyName) ?? null;
   };
 
@@ -827,14 +902,15 @@ export class TokenConverter {
     filter: T,
     key: FilterMap[T]['key'],
     value: FilterMap[T]['value'],
-    negated: FilterMap[T]['negated']
+    negated: FilterMap[T]['negated'],
+    operator: FilterMap[T]['operator']
   ) => {
     // Text filter is the "fall through" filter that will match when other
     // filter predicates fail.
     if (
       this.config.validateKeys &&
       this.config.supportedTags &&
-      !this.config.supportedTags[getKeyName(key)]
+      !Object.hasOwn(this.config.supportedTags, getKeyName(key))
     ) {
       return {
         type: InvalidReason.INVALID_KEY,
@@ -842,17 +918,27 @@ export class TokenConverter {
       };
     }
 
-    if (this.config.disallowNegation && negated) {
+    if (
+      this.config.disallowNegation &&
+      (negated || negationOperators.includes(operator))
+    ) {
       return {
         type: InvalidReason.NEGATION_NOT_ALLOWED,
         reason: this.config.invalidMessages[InvalidReason.NEGATION_NOT_ALLOWED],
       };
     }
 
+    // An array membership filter skips the text checks below, so the pattern
+    // rule it shares with them is applied here.
+    if (filter === FilterType.ARRAY_INCLUDES && operator === TermOperator.MATCHES) {
+      return this.checkInvalidRegexPattern(value as TextFilter['value']);
+    }
+
     if (filter === FilterType.TEXT) {
       return this.checkInvalidTextFilter(
         key as TextFilter['key'],
-        value as TextFilter['value']
+        value as TextFilter['value'],
+        operator as TextFilter['operator']
       );
     }
 
@@ -874,13 +960,20 @@ export class TokenConverter {
   /**
    * Validates text filters which may have failed predication
    */
-  checkInvalidTextFilter = (key: TextFilter['key'], value: TextFilter['value']) => {
+  checkInvalidTextFilter = (
+    key: TextFilter['key'],
+    value: TextFilter['value'],
+    operator?: TextFilter['operator']
+  ) => {
     // Explicit tag keys will always be treated as text filters
     if (
       key.type === Token.KEY_EXPLICIT_TAG ||
-      key.type === Token.KEY_EXPLICIT_STRING_TAG
+      key.type === Token.KEY_EXPLICIT_STRING_TAG ||
+      key.type === Token.KEY_EXPLICIT_ARRAY_TAG ||
+      key.type === Token.KEY_EXPLICIT_FLAG ||
+      key.type === Token.KEY_EXPLICIT_STRING_FLAG
     ) {
-      return this.checkInvalidTextValue(value);
+      return this.checkInvalidTextValue(value, operator);
     }
 
     const keyName = getKeyName(key);
@@ -938,13 +1031,51 @@ export class TokenConverter {
       };
     }
 
-    return this.checkInvalidTextValue(value);
+    return this.checkInvalidTextValue(value, operator);
+  };
+
+  /**
+   * Validates the pattern of a regex filter
+   */
+  checkInvalidRegexPattern = (value: TextFilter['value']) => {
+    if (value.value === '') {
+      return {
+        type: InvalidReason.FILTER_MUST_HAVE_VALUE,
+        reason: this.config.invalidMessages[InvalidReason.FILTER_MUST_HAVE_VALUE],
+      };
+    }
+
+    if (getRegexPatternLength(value.value) > MAX_REGEX_PATTERN_LENGTH) {
+      return {
+        type: InvalidReason.REGEX_PATTERN_TOO_LONG,
+        reason: this.config.invalidMessages[InvalidReason.REGEX_PATTERN_TOO_LONG],
+      };
+    }
+
+    const invalidRegexReason = this.config.validateRegexPattern?.(value.value);
+    if (invalidRegexReason) {
+      return {
+        type: InvalidReason.INVALID_REGEX,
+        reason: `${this.config.invalidMessages[InvalidReason.INVALID_REGEX]}:\n${invalidRegexReason}`,
+      };
+    }
+
+    return null;
   };
 
   /**
    * Validates the value of a text filter
    */
-  checkInvalidTextValue = (value: TextFilter['value']) => {
+  checkInvalidTextValue = (
+    value: TextFilter['value'],
+    operator?: TextFilter['operator']
+  ) => {
+    // `*` and `"` are regex syntax rather than mistakes, so the checks below
+    // don't apply.
+    if (operator === TermOperator.MATCHES) {
+      return this.checkInvalidRegexPattern(value);
+    }
+
     if (this.config.disallowWildcard && value.value.includes('*')) {
       return {
         type: InvalidReason.WILDCARD_NOT_ALLOWED,
@@ -1025,7 +1156,7 @@ function parseRelativeDate(
   input: string,
   {sign, unit}: {sign: '-' | '+'; unit: string}
 ): {value: Date} {
-  let date = new Date().getTime();
+  let date = Date.now();
   const number = numeric(input);
 
   if (isNaN(date)) {
@@ -1099,9 +1230,7 @@ function parseDuration(
       throw new Error('Invalid unit');
   }
 
-  return {
-    value: number,
-  };
+  return {value: number};
 }
 function parseNumber(
   input: string,
@@ -1265,6 +1394,10 @@ export type AggregateFilter = AggregateFilterType & {
  */
 export type SearchConfig = {
   /**
+   * Whether key://pattern// values are parsed as regex filters rather than literals
+   */
+  allowRegex: boolean;
+  /**
    * Keys considered valid for boolean filter types
    */
   booleanKeys: Set<string>;
@@ -1337,6 +1470,11 @@ export type SearchConfig = {
    * If set to true, tag keys that don't exist in supportedTags will be consider invalid
    */
   validateKeys?: boolean;
+  /**
+   * Returns the reason a regex filter's pattern is not valid RE2, or null when it is.
+   * Undefined while the engine loads, which lets patterns through until it resolves.
+   */
+  validateRegexPattern?: (pattern: string) => string | null;
 };
 
 export const defaultConfig: SearchConfig = {
@@ -1375,10 +1513,12 @@ export const defaultConfig: SearchConfig = {
     'error.unhandled',
     'stack.in_app',
     'team_key_transaction',
+    'symbolicated_in_app',
   ]),
-  sizeKeys: new Set([]),
+  sizeKeys: new Set(),
   disallowedLogicalOperators: new Set(),
   disallowFreeText: false,
+  allowRegex: false,
   disallowWildcard: false,
   disallowNegation: false,
   disallowParens: false,
@@ -1408,21 +1548,21 @@ export const defaultConfig: SearchConfig = {
       'Lists should not have empty values'
     ),
     [InvalidReason.PARENS_NOT_ALLOWED]: t('Parentheses are not supported in this search'),
+    [InvalidReason.REGEX_PATTERN_TOO_LONG]: t(
+      'Regex patterns are limited to %s characters. To search for a literal value that starts with //, quote it: "//..."',
+      MAX_REGEX_PATTERN_LENGTH
+    ),
+    [InvalidReason.INVALID_REGEX]: t('Invalid regex (RE2 syntax)'),
   },
 };
 
-function tryParseSearch<T extends {config: SearchConfig}>(
-  query: string,
-  config: T
-): ParseResult | null {
+function tryParseSearch(query: string, config: SearchConfig): ParseResult | null {
   try {
-    return grammar.parse(query, config);
-  } catch (e) {
-    Sentry.withScope(scope => {
-      scope.setFingerprint(['search-syntax-parse-error']);
-      scope.setExtra('message', e.message?.slice(-100));
-      scope.setExtra('found', e.found);
-      Sentry.captureException(e);
+    return parse(query, {config, TokenConverter, TermOperator, FilterType});
+  } catch (e: any) {
+    Sentry.logger.error('Search syntax parse error', {
+      message: e.message?.slice(-100),
+      found: e.found,
     });
 
     return null;
@@ -1438,15 +1578,32 @@ export function parseSearch(
   additionalConfig?: Partial<SearchConfig>
 ): ParseResult | null {
   const config = additionalConfig
-    ? merge({...defaultConfig}, additionalConfig)
+    ? mergeSearchConfigWithDefaults(defaultConfig, additionalConfig)
     : defaultConfig;
 
-  return tryParseSearch(query, {
-    config,
-    TokenConverter,
-    TermOperator,
-    FilterType,
-  });
+  return tryParseSearch(query, config);
+}
+
+/**
+ * Applies a partial search configuration onto the default config. This is very
+ * similar to a simple `{...a, ...b}`, but it ignores any `undefined` values of
+ * `b`. This is important because `{...{key: false}, ...{key: undefined}}`
+ * results in `{key: undefined}`, which is not what we want. We want the values
+ * of the search config to override the default _only_ if they're actually
+ * defined.
+ */
+function mergeSearchConfigWithDefaults(
+  a: SearchConfig,
+  b: Partial<SearchConfig>
+): SearchConfig {
+  const newConfig: SearchConfig = {
+    ...a,
+    ...Object.fromEntries(
+      Object.entries(b).filter(([_key, value]) => value !== undefined)
+    ),
+  };
+
+  return newConfig;
 }
 
 /**
@@ -1460,7 +1617,7 @@ export function joinQuery(
   leadingSpace?: boolean,
   additionalSpaceBetween?: boolean
 ): string {
-  if (!parsedTerms || !parsedTerms.length) {
+  if (!parsedTerms?.length) {
     return '';
   }
 

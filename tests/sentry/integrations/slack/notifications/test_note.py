@@ -3,6 +3,7 @@ from unittest import mock
 import orjson
 
 from sentry.models.activity import Activity
+from sentry.models.group import Group
 from sentry.notifications.notifications.activity.note import NoteActivityNotification
 from sentry.testutils.cases import PerformanceIssueTestCase, SlackActivityNotificationTest
 from sentry.testutils.helpers.notifications import TEST_ISSUE_OCCURRENCE
@@ -13,7 +14,7 @@ pytestmark = [requires_snuba]
 
 
 class SlackNoteNotificationTest(SlackActivityNotificationTest, PerformanceIssueTestCase):
-    def create_notification(self, group):
+    def create_notification(self, group: Group) -> NoteActivityNotification:
         return NoteActivityNotification(
             Activity(
                 project=self.project,
@@ -24,7 +25,7 @@ class SlackNoteNotificationTest(SlackActivityNotificationTest, PerformanceIssueT
             )
         )
 
-    def test_note_block(self):
+    def test_note_block(self) -> None:
         """
         Tests that a Slack message is sent with the expected payload when a comment is made on an issue
         with block kit enabled.
@@ -49,12 +50,13 @@ class SlackNoteNotificationTest(SlackActivityNotificationTest, PerformanceIssueT
             == f"{self.project.slug} | <http://testserver/settings/account/notifications/workflow/?referrer=note_activity-slack-user&notification_uuid={notification_uuid}&organizationId={self.organization.id}|Notification Settings>"
         )
 
-    def test_note_performance_issue_block(self):
+    def test_note_performance_issue_block(self) -> None:
         """
         Tests that a Slack message is sent with the expected payload when a comment is made on a performance issue
         with block kit enabled.
         """
         event = self.create_performance_issue()
+        assert event.group is not None
         notification = self.create_notification(event.group)
 
         with self.tasks():
@@ -77,11 +79,11 @@ class SlackNoteNotificationTest(SlackActivityNotificationTest, PerformanceIssueT
         )
 
     @mock.patch(
-        "sentry.eventstore.models.GroupEvent.occurrence",
+        "sentry.services.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
     )
-    def test_note_generic_issue_block(self, occurrence):
+    def test_note_generic_issue_block(self, occurrence: mock.MagicMock) -> None:
         """
         Test that a Slack message is sent with the expected payload when a comment is made on a generic issue type
         """

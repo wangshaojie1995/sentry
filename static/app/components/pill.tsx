@@ -1,8 +1,6 @@
 import {memo} from 'react';
-import type {Theme} from '@emotion/react';
+import {css, type Theme} from '@emotion/react';
 import styled from '@emotion/styled';
-
-import {space} from 'sentry/styles/space';
 
 type PillType = 'positive' | 'negative' | 'error';
 
@@ -10,11 +8,15 @@ type Props = {
   children?: React.ReactNode;
   className?: string;
   name?: React.ReactNode;
-  type?: PillType;
   value?: number | string | boolean | null;
 };
 
-const Pill = memo(({name, value, children, type, className}: Props) => {
+export const Pill = memo(function PillComponent({
+  name,
+  value,
+  children,
+  className,
+}: Props) {
   const getTypeAndValue = (): Partial<{renderValue: string; valueType: PillType}> => {
     if (value === undefined) {
       return {};
@@ -23,34 +25,22 @@ const Pill = memo(({name, value, children, type, className}: Props) => {
     switch (value) {
       case 'true':
       case true:
-        return {
-          valueType: 'positive',
-          renderValue: 'true',
-        };
+        return {valueType: 'positive', renderValue: 'true'};
       case 'false':
       case false:
-        return {
-          valueType: 'negative',
-          renderValue: 'false',
-        };
+        return {valueType: 'negative', renderValue: 'false'};
       case null:
       case undefined:
-        return {
-          valueType: 'error',
-          renderValue: 'n/a',
-        };
+        return {valueType: 'error', renderValue: 'n/a'};
       default:
-        return {
-          valueType: undefined,
-          renderValue: String(value),
-        };
+        return {valueType: undefined, renderValue: String(value)};
     }
   };
 
   const {valueType, renderValue} = getTypeAndValue();
 
   return (
-    <StyledPill type={type ?? valueType} className={className}>
+    <StyledPill type={valueType} className={className}>
       <PillName>{name}</PillName>
       <PillValue>{children ?? renderValue}</PillValue>
     </StyledPill>
@@ -60,13 +50,13 @@ const Pill = memo(({name, value, children, type, className}: Props) => {
 const getPillStyle = ({type, theme}: {theme: Theme; type?: PillType}) => {
   switch (type) {
     case 'error':
-      return `
-        background: ${theme.red100};
-        border: 1px solid ${theme.red300};
+      return css`
+        background: ${theme.colors.red100};
+        border: 1px solid ${theme.colors.red400};
       `;
     default:
-      return `
-        border: 1px solid ${theme.border};
+      return css`
+        border: 1px solid ${theme.tokens.border.primary};
       `;
   }
 };
@@ -74,38 +64,35 @@ const getPillStyle = ({type, theme}: {theme: Theme; type?: PillType}) => {
 const getPillValueStyle = ({type, theme}: {theme: Theme; type?: PillType}) => {
   switch (type) {
     case 'positive':
-      return `
-        background: ${theme.green100};
-        border: 1px solid ${theme.green300};
-        border-left-color: ${theme.green300};
-        font-family: ${theme.text.familyMono};
+      return css`
+        background: ${theme.colors.green100};
+        border: 1px solid ${theme.colors.green400};
+        font-family: ${theme.font.family.mono};
         margin: -1px;
       `;
     case 'error':
-      return `
-        border-left-color: ${theme.red300};
-        background: ${theme.red100};
-        border: 1px solid ${theme.red300};
+      return css`
+        background: ${theme.colors.red100};
+        border: 1px solid ${theme.colors.red400};
         margin: -1px;
       `;
     case 'negative':
-      return `
-        border-left-color: ${theme.red300};
-        background: ${theme.red100};
-        border: 1px solid ${theme.red300};
-        font-family: ${theme.text.familyMono};
+      return css`
+        background: ${theme.colors.red100};
+        border: 1px solid ${theme.colors.red400};
+        font-family: ${theme.font.family.mono};
         margin: -1px;
       `;
     default:
-      return `
-        background: ${theme.backgroundSecondary};
-        font-family: ${theme.text.familyMono};
+      return css`
+        background: ${theme.tokens.background.secondary};
+        font-family: ${theme.font.family.mono};
       `;
   }
 };
 
 const PillName = styled('span')`
-  padding: ${space(0.5)} ${space(1)};
+  padding: ${p => p.theme.space.xs} ${p => p.theme.space.md};
   min-width: 0;
   white-space: nowrap;
   display: flex;
@@ -113,8 +100,8 @@ const PillName = styled('span')`
 `;
 
 const PillValue = styled(PillName)`
-  border-left: 1px solid ${p => p.theme.border};
-  border-radius: ${p => `0 ${p.theme.borderRadius} ${p.theme.borderRadius} 0`};
+  border-left: 1px solid ${p => p.theme.tokens.border.primary};
+  border-radius: ${p => `0 ${p.theme.radius.md} ${p.theme.radius.md} 0`};
   max-width: 100%;
   display: flex;
   align-items: center;
@@ -127,24 +114,14 @@ const PillValue = styled(PillName)`
     display: inline-block;
     vertical-align: text-bottom;
   }
-
-  .pill-icon,
-  .external-icon {
-    display: inline;
-    margin: 0 0 0 ${space(1)};
-    color: ${p => p.theme.gray300};
-    &:hover {
-      color: ${p => p.theme.textColor};
-    }
-  }
 `;
 
 const StyledPill = styled('li')<{type?: PillType}>`
   white-space: nowrap;
-  margin: 0 ${space(1)} ${space(1)} 0;
+  margin: 0 ${p => p.theme.space.md} ${p => p.theme.space.md} 0;
   display: flex;
-  border-radius: ${p => p.theme.borderRadius};
-  box-shadow: ${p => p.theme.dropShadowLight};
+  border-radius: ${p => p.theme.radius.md};
+  box-shadow: ${p => p.theme.shadow.low};
   line-height: 1.2;
   max-width: 100%;
   :last-child {
@@ -157,5 +134,3 @@ const StyledPill = styled('li')<{type?: PillType}>`
     ${getPillValueStyle};
   }
 `;
-
-export default Pill;

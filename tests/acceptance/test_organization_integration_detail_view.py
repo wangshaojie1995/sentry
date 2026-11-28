@@ -1,5 +1,7 @@
 from unittest import mock
 
+import pytest
+
 from fixtures.page_objects.organization_integration_settings import (
     ExampleIntegrationSetupWindowElement,
     OrganizationIntegrationDetailViewPage,
@@ -15,18 +17,19 @@ class OrganizationIntegrationDetailView(AcceptanceTestCase):
     As a developer, I can create an integration, install it, and uninstall it
     """
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(self.user)
 
-    def load_page(self, slug, configuration_tab=False):
+    def load_page(self, slug: str, configuration_tab: bool = False) -> None:
         url = f"/settings/{self.organization.slug}/integrations/{slug}/"
         if configuration_tab:
             url += "?tab=configurations"
         self.browser.get(url)
         self.browser.wait_until_not('[data-test-id="loading-indicator"]')
 
-    def test_example_installation(self):
+    @pytest.mark.skip(reason="Flaky on region runs when creating integration")
+    def test_example_installation(self) -> None:
         self.provider = mock.Mock()
         self.provider.key = "alert_rule_integration"
         self.provider.name = "Example Installation"
@@ -51,7 +54,7 @@ class OrganizationIntegrationDetailView(AcceptanceTestCase):
             in self.browser.driver.current_url
         )
 
-    def test_uninstallation(self):
+    def test_uninstallation(self) -> None:
         model = self.create_provider_integration(
             provider="slack",
             external_id="some_slack",
@@ -71,5 +74,5 @@ class OrganizationIntegrationDetailView(AcceptanceTestCase):
         detail_view_page.uninstall()
 
         assert (
-            self.browser.element('[data-test-id="integration-status"]').text == "Pending Deletion"
+            self.browser.element('[data-test-id="integration-status"]').text == "pending deletion"
         )

@@ -1,44 +1,75 @@
-import type {IndexedMembersByProject} from 'sentry/actionCreators/members';
 import type {GroupListColumn} from 'sentry/components/issues/groupList';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import PanelBody from 'sentry/components/panels/panelBody';
-import StreamGroup from 'sentry/components/stream/group';
-import GroupStore from 'sentry/stores/groupStore';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingStreamGroup, StreamGroup} from 'sentry/components/stream/group';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {GroupStore} from 'sentry/stores/groupStore';
 import type {Group} from 'sentry/types/group';
-import theme from 'sentry/utils/theme';
-import useApi from 'sentry/utils/useApi';
-import useMedia from 'sentry/utils/useMedia';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useSyncedLocalStorageState} from 'sentry/utils/useSyncedLocalStorageState';
-import type {IssueUpdateData} from 'sentry/views/issueList/types';
+import type {IndexedMembersByProject} from 'sentry/utils/members/shared';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import NoGroupsHandler from './noGroupsHandler';
-import {SAVED_SEARCHES_SIDEBAR_OPEN_LOCALSTORAGE_KEY} from './utils';
+import {NoGroupsHandler} from './noGroupsHandler';
+import type {IssueUpdateData} from './types';
 
 type GroupListBodyProps = {
+  canSelect: boolean;
   displayReprocessingLayout: boolean;
   error: string | null;
   groupIds: string[];
   groupStatsPeriod: string;
   loading: boolean;
-  memberList: IndexedMembersByProject;
+  memberList: IndexedMembersByProject | undefined;
   onActionTaken: (itemIds: string[], data: IssueUpdateData) => void;
+  pageSize: number;
   query: string;
   refetchGroups: () => void;
   selectedProjectIds: number[];
 };
 
 type GroupListProps = {
+  canSelect: boolean;
   displayReprocessingLayout: boolean;
   groupIds: string[];
   groupStatsPeriod: string;
-  memberList: IndexedMembersByProject;
+  memberList: IndexedMembersByProject | undefined;
   onActionTaken: (itemIds: string[], data: IssueUpdateData) => void;
   query: string;
 };
 
-function GroupListBody({
+export const ISSUE_LIST_COLUMNS: GroupListColumn[] = [
+  'graph',
+  'firstSeen',
+  'lastSeen',
+  'event',
+  'users',
+  'priority',
+  'assignee',
+];
+
+function LoadingSkeleton({
+  canSelect,
+  pageSize,
+  displayReprocessingLayout,
+}: {
+  canSelect: boolean;
+  displayReprocessingLayout: boolean;
+  pageSize: number;
+}) {
+  return (
+    <SimpleTable.Body>
+      {Array.from({length: pageSize}).map((_, index) => (
+        <LoadingStreamGroup
+          key={`loading-group-${index}`}
+          canSelect={canSelect}
+          displayReprocessingLayout={displayReprocessingLayout}
+          withColumns={ISSUE_LIST_COLUMNS}
+        />
+      ))}
+    </SimpleTable.Body>
+  );
+}
+
+export function GroupListBody({
+  canSelect,
   groupIds,
   memberList,
   query,
@@ -48,33 +79,49 @@ function GroupListBody({
   error,
   refetchGroups,
   selectedProjectIds,
+  pageSize,
   onActionTaken,
 }: GroupListBodyProps) {
-  const api = useApi();
   const organization = useOrganization();
 
   if (loading) {
-    return <LoadingIndicator hideMessage />;
+    return (
+      <LoadingSkeleton
+        canSelect={canSelect}
+        displayReprocessingLayout={displayReprocessingLayout}
+        pageSize={pageSize}
+      />
+    );
   }
 
   if (error) {
-    return <LoadingError message={error} onRetry={refetchGroups} />;
+    return (
+      <SimpleTable.Body>
+        <SimpleTable.FullWidthRow>
+          <LoadingError message={error} onRetry={refetchGroups} />
+        </SimpleTable.FullWidthRow>
+      </SimpleTable.Body>
+    );
   }
 
   if (!groupIds.length) {
     return (
-      <NoGroupsHandler
-        api={api}
-        organization={organization}
-        query={query}
-        selectedProjectIds={selectedProjectIds}
-        groupIds={groupIds}
-      />
+      <SimpleTable.Body>
+        <SimpleTable.FullWidthRow>
+          <NoGroupsHandler
+            organization={organization}
+            query={query}
+            selectedProjectIds={selectedProjectIds}
+            groupIds={groupIds}
+          />
+        </SimpleTable.FullWidthRow>
+      </SimpleTable.Body>
     );
   }
 
   return (
     <GroupList
+      canSelect={canSelect}
       groupIds={groupIds}
       memberList={memberList}
       query={query}
@@ -86,6 +133,7 @@ function GroupListBody({
 }
 
 function GroupList({
+  canSelect,
   groupIds,
   memberList,
   query,
@@ -93,56 +141,31 @@ function GroupList({
   groupStatsPeriod,
   onActionTaken,
 }: GroupListProps) {
-  const organization = useOrganization();
-  const [isSavedSearchesOpen] = useSyncedLocalStorageState(
-    SAVED_SEARCHES_SIDEBAR_OPEN_LOCALSTORAGE_KEY,
-    false
-  );
   const topIssue = groupIds[0];
-  const canSelect = !useMedia(
-    `(max-width: ${
-      isSavedSearchesOpen ? theme.breakpoints.xlarge : theme.breakpoints.medium
-    })`
-  );
-
-  const columns: GroupListColumn[] = [
-    'graph',
-    ...(organization.features.includes('issue-stream-table-layout')
-      ? ['firstSeen' as const, 'lastSeen' as const]
-      : []),
-    'event',
-    'users',
-    'priority',
-    'assignee',
-    'lastTriggered',
-  ];
 
   return (
-    <PanelBody>
-      {groupIds.map((id, index) => {
-        const hasGuideAnchor = id === topIssue;
+    <SimpleTable.Body>
+      {groupIds.map(id => {
         const group = GroupStore.get(id) as Group | undefined;
-
+        if (!group) {
+          return null;
+        }
         return (
           <StreamGroup
-            index={index}
             key={id}
-            id={id}
+            group={group}
             statsPeriod={groupStatsPeriod}
             query={query}
-            hasGuideAnchor={hasGuideAnchor}
-            memberList={group?.project ? memberList[group.project.slug] : undefined}
+            hasGuideAnchor={id === topIssue}
+            memberList={group.project ? memberList?.get(group.project.slug) : undefined}
             displayReprocessingLayout={displayReprocessingLayout}
             useFilteredStats
             canSelect={canSelect}
-            narrowGroups={isSavedSearchesOpen}
             onPriorityChange={priority => onActionTaken([id], {priority})}
-            withColumns={columns}
+            withColumns={ISSUE_LIST_COLUMNS}
           />
         );
       })}
-    </PanelBody>
+    </SimpleTable.Body>
   );
 }
-
-export default GroupListBody;

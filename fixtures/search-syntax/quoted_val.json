@@ -9,7 +9,11 @@
         "negated": false,
         "key": {"type": "keySimple", "value": "release", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": "a release", "quoted": true}
+        "value": {
+          "type": "valueText",
+          "value": "a release",
+          "quoted": true
+        }
       },
       {"type": "spaces", "value": ""}
     ]
@@ -24,7 +28,11 @@
         "negated": true,
         "key": {"type": "keySimple", "value": "release", "quoted": false},
         "operator": "",
-        "value": {"type": "valueText", "value": "a release", "quoted": true}
+        "value": {
+          "type": "valueText",
+          "value": "a release",
+          "quoted": true
+        }
       },
       {"type": "spaces", "value": ""}
     ]
@@ -44,7 +52,11 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "a release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "a release",
+                "quoted": true
+              }
             }
           ]
         }
@@ -67,11 +79,19 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "a release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "a release",
+                "quoted": true
+              }
             },
             {
               "separator": ",",
-              "value": {"type": "valueText", "value": "b release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "b release",
+                "quoted": true
+              }
             }
           ]
         }
@@ -94,15 +114,27 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "a release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "a release",
+                "quoted": true
+              }
             },
             {
               "separator": ",    ",
-              "value": {"type": "valueText", "value": "b release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "b release",
+                "quoted": true
+              }
             },
             {
               "separator": ", ",
-              "value": {"type": "valueText", "value": "c release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "c release",
+                "quoted": true
+              }
             }
           ]
         }
@@ -125,11 +157,19 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "a release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "a release",
+                "quoted": true
+              }
             },
             {
               "separator": ",",
-              "value": {"type": "valueText", "value": "b release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "b release",
+                "quoted": true
+              }
             }
           ]
         }
@@ -152,7 +192,11 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "a release", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "a release",
+                "quoted": true
+              }
             }
           ]
         }
@@ -169,7 +213,11 @@
           "items": [
             {
               "separator": "",
-              "value": {"type": "valueText", "value": "123", "quoted": true}
+              "value": {
+                "type": "valueText",
+                "value": "123",
+                "quoted": true
+              }
             }
           ]
         }

@@ -1,20 +1,25 @@
+from django.http import HttpRequest, HttpResponse
 from django.utils.safestring import mark_safe
 from django.views.generic import View
 
 from sentry.models.project import Project
-from sentry.models.rule import Rule
+from sentry.notifications.types import NotificationOrigin
 from sentry.notifications.utils import (
     get_interface_list,
     get_performance_issue_alert_subtitle,
     get_transaction_data,
 )
 from sentry.utils import json
+from sentry.web.frontend.base import internal_cell_silo_view
 
 from .mail import COMMIT_EXAMPLE, MailPreview, get_shared_context, make_performance_event
 
 
+@internal_cell_silo_view
 class DebugPerformanceIssueEmailView(View):
-    def get(self, request, sample_name="transaction-n-plus-one"):
+    def get(
+        self, request: HttpRequest, sample_name: str = "transaction-n-plus-one"
+    ) -> HttpResponse:
         project = Project.objects.get(id=1)
         org = project.organization
         perf_event = make_performance_event(project, sample_name)
@@ -22,13 +27,18 @@ class DebugPerformanceIssueEmailView(View):
             perf_event.group.id = 1
         perf_group = perf_event.group
 
-        rule = Rule(id=1, label="Example performance rule")
+        origin = NotificationOrigin(
+            label="Example performance rule",
+            environment_id=None,
+            workflow_id=1,
+            legacy_rule_id=None,
+        )
 
         transaction_data = get_transaction_data(perf_event)
         interface_list = get_interface_list(perf_event)
 
         context = {
-            **get_shared_context(rule, org, project, perf_group, perf_event),
+            **get_shared_context(origin, org, project, perf_group, perf_event),
             "interfaces": interface_list,
             "project_label": project.slug,
             "commits": json.loads(COMMIT_EXAMPLE),

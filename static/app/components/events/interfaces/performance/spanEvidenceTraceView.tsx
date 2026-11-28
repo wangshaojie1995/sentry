@@ -1,0 +1,119 @@
+import {lazy, Suspense, useMemo} from 'react';
+import styled from '@emotion/styled';
+
+import {getEventTimestampInSeconds} from 'sentry/components/events/interfaces/utils';
+import type {Event} from 'sentry/types/event';
+import type {Organization} from 'sentry/types/organization';
+import {useIssuesTraceTree} from 'sentry/views/performance/traceDetails/traceApi/useIssuesTraceTree';
+import {useTrace} from 'sentry/views/performance/traceDetails/traceApi/useTrace';
+import {useTraceRootEvent} from 'sentry/views/performance/traceDetails/traceApi/useTraceRootEvent';
+import {
+  getInitialTracePreferences,
+  type TracePreferencesState,
+} from 'sentry/views/performance/traceDetails/traceState/tracePreferences';
+import {TraceStateProvider} from 'sentry/views/performance/traceDetails/traceState/traceStateProvider';
+import {useTraceEventView} from 'sentry/views/performance/traceDetails/useTraceEventView';
+import {useTraceQueryParams} from 'sentry/views/performance/traceDetails/useTraceQueryParams';
+import {useTraceStateAnalytics} from 'sentry/views/performance/traceDetails/useTraceStateAnalytics';
+
+import {TRACE_WATERFALL_PREFERENCES_KEY} from './utils';
+
+const LazyIssuesTraceWaterfall = lazy(() =>
+  import('sentry/views/performance/traceDetails/issuesTraceWaterfall').then(module => ({
+    default: module.IssuesTraceWaterfall,
+  }))
+);
+
+const DEFAULT_ISSUE_DETAILS_TRACE_VIEW_PREFERENCES: TracePreferencesState = {
+  drawer: {
+    minimized: true,
+    sizes: {'drawer left': 0.33, 'drawer right': 0.33, 'drawer bottom': 0.4},
+    layoutOptions: [],
+  },
+  missing_instrumentation: true,
+  autogroup: {parent: true, sibling: true},
+  compressed_timeline: false,
+  layout: 'drawer bottom',
+  list: {width: 0.5},
+};
+
+interface SpanEvidenceTraceViewProps {
+  event: Event;
+  organization: Organization;
+  traceId: string;
+}
+
+export function SpanEvidenceTraceView(props: SpanEvidenceTraceViewProps) {
+  const preferences = useMemo(
+    () =>
+      getInitialTracePreferences(
+        TRACE_WATERFALL_PREFERENCES_KEY,
+        DEFAULT_ISSUE_DETAILS_TRACE_VIEW_PREFERENCES,
+        'issues'
+      ),
+    []
+  );
+
+  return (
+    <TraceStateProvider
+      initialPreferences={preferences}
+      preferencesStorageKey="issue-details-trace-view-preferences"
+    >
+      <SpanEvidenceTraceViewImpl {...props} />
+    </TraceStateProvider>
+  );
+}
+
+function SpanEvidenceTraceViewImpl({
+  event,
+  organization,
+  traceId,
+}: SpanEvidenceTraceViewProps) {
+  const timestamp = getEventTimestampInSeconds(event);
+
+  const trace = useTrace({
+    timestamp,
+    traceSlug: traceId,
+    limit: 10000,
+    targetEventId: event.id,
+  });
+  const tree = useIssuesTraceTree({trace, replay: null});
+
+  useTraceStateAnalytics({
+    trace,
+    organization,
+    traceTreeSource: 'issue_details_span_evidence',
+    tree,
+  });
+
+  const rootEventResults = useTraceRootEvent({tree, logs: undefined, timestamp, traceId});
+
+  const params = useTraceQueryParams({timestamp});
+  const traceEventView = useTraceEventView(traceId, params);
+
+  if (!traceId) {
+    return null;
+  }
+
+  return (
+    <IssuesTraceContainer>
+      <Suspense fallback={null}>
+        <LazyIssuesTraceWaterfall
+          tree={tree}
+          trace={trace}
+          traceSlug={traceId}
+          rootEventResults={rootEventResults}
+          organization={organization}
+          traceEventView={traceEventView}
+          source="issues"
+          replay={null}
+          event={event}
+        />
+      </Suspense>
+    </IssuesTraceContainer>
+  );
+}
+
+const IssuesTraceContainer = styled('div')`
+  position: relative;
+`;

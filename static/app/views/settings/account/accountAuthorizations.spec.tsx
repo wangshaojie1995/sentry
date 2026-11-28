@@ -2,19 +2,15 @@ import {ApiApplicationFixture} from 'sentry-fixture/apiApplication';
 
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import AccountAuthorizations from 'sentry/views/settings/account/accountAuthorizations';
+import AccountAuthorizations from './accountAuthorizations';
 
-describe('AccountAuthorizations', function () {
-  beforeEach(function () {
+describe('AccountAuthorizations', () => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
   });
 
-  it('renders empty', async function () {
-    MockApiClient.addMockResponse({
-      url: '/api-authorizations/',
-      method: 'GET',
-      body: [],
-    });
+  it('renders empty', async () => {
+    MockApiClient.addMockResponse({url: '/api-authorizations/', method: 'GET', body: []});
 
     render(<AccountAuthorizations />);
     expect(
@@ -22,7 +18,7 @@ describe('AccountAuthorizations', function () {
     ).toBeInTheDocument();
   });
 
-  it('revokes authorizations correctly', async function () {
+  it('revokes authorizations correctly', async () => {
     MockApiClient.addMockResponse({
       url: '/api-authorizations/',
       method: 'GET',
@@ -55,10 +51,7 @@ describe('AccountAuthorizations', function () {
 
     expect(deleteMock).toHaveBeenCalledWith(
       '/api-authorizations/',
-      expect.objectContaining({
-        method: 'DELETE',
-        data: {authorization: 'delete_shrimp'},
-      })
+      expect.objectContaining({method: 'DELETE', data: {authorization: 'delete_shrimp'}})
     );
 
     await waitFor(() =>

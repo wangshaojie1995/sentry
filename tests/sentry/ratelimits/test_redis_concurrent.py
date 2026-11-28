@@ -1,19 +1,26 @@
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from unittest import mock
+from typing import Any
+from unittest import TestCase, mock
 
-from sentry.ratelimits.concurrent import DEFAULT_MAX_TTL_SECONDS, ConcurrentRateLimiter
-from sentry.testutils.cases import TestCase
+from sentry.ratelimits.concurrent import (
+    DEFAULT_MAX_TTL_SECONDS,
+    ConcurrentLimitInfo,
+    ConcurrentRateLimiter,
+)
 from sentry.testutils.helpers.datetime import freeze_time
+from sentry.utils.concurrent import ContextPropagatingThreadPoolExecutor
+
+# must match the expiry the api_limiter.lua script sets on the key
+KEY_TTL_SECONDS = 86400
 
 
 class ConcurrentLimiterTest(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.backend = ConcurrentRateLimiter()
 
-    def test_add_and_remove(self):
+    def test_add_and_remove(self) -> None:
         """Test the basic adding and removal of requests to the concurrent
         rate limiter, no concurrency testing done here"""
         limit = 8
@@ -35,13 +42,13 @@ class ConcurrentLimiterTest(TestCase):
             self.backend.finish_request("foo", "request_id1")
             assert self.backend.get_concurrent_requests("foo") == limit - 1
 
-    def test_fails_open(self):
+    def test_fails_open(self) -> None:
         class FakeClient:
-            def __init__(self, real_client):
+            def __init__(self, real_client: Any) -> None:
                 self._client = real_client
 
-            def __getattr__(self, name):
-                def fail(*args, **kwargs):
+            def __getattr__(self, name: str) -> Any:
+                def fail(*args: Any, **kwargs: Any) -> Any:
                     raise Exception("OH NO")
 
                 return fail
@@ -53,7 +60,7 @@ class ConcurrentLimiterTest(TestCase):
             assert failed_request.limit_exceeded is False
             limiter.finish_request("key", "some_uid")
 
-    def test_cleanup_stale(self):
+    def test_cleanup_stale(self) -> None:
         limit = 10
         num_stale = 5
         request_date = datetime(2000, 1, 1)
@@ -71,19 +78,25 @@ class ConcurrentLimiterTest(TestCase):
                 self.backend.start_request("foo", limit, "updated_request").current_executions == 1
             )
 
-    def test_finish_non_existent(self):
+    def test_key_is_expired(self) -> None:
+        """A request that never finishes leaves a member behind, so the key must expire on its own"""
+        key = self.backend.namespaced_key("ttl_key")
+        self.backend.start_request("ttl_key", 1, "abandoned_request")
+        assert 0 < self.backend.client.ttl(key) <= KEY_TTL_SECONDS
+
+    def test_finish_non_existent(self) -> None:
         # this shouldn't crash
         self.backend.finish_request("fasdlfkdsalfkjlasdkjlasdkjflsakj", "fsdlkajflsdakjsda")
 
-    def test_concurrent(self):
-        def do_request():
+    def test_concurrent(self) -> None:
+        def do_request() -> ConcurrentLimitInfo:
             uid = uuid.uuid4().hex
             meta = self.backend.start_request("foo", 3, uid)
             time.sleep(0.2)
             self.backend.finish_request("foo", uid)
             return meta
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ContextPropagatingThreadPoolExecutor(max_workers=4) as executor:
             futures = []
             for _ in range(4):
                 futures.append(executor.submit(do_request))

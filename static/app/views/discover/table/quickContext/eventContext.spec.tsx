@@ -3,10 +3,9 @@ import {EventFixture} from 'sentry-fixture/event';
 import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {makeTestQueryClient} from 'sentry-test/queryClient';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {
   Event,
   EventError,
@@ -15,16 +14,12 @@ import type {
   Frame,
 } from 'sentry/types/event';
 import {EntryType, EventOrGroupType} from 'sentry/types/event';
-import type {EventData} from 'sentry/utils/discover/eventView';
-import type EventView from 'sentry/utils/discover/eventView';
-import {QueryClientProvider} from 'sentry/utils/queryClient';
+import type {EventData, EventView} from 'sentry/utils/discover/eventView';
 
-import EventContext from './eventContext';
+import {EventContext} from './eventContext';
 
 const mockedLocation = LocationFixture({
-  query: {
-    field: ['issue', 'transaction.duration'],
-  },
+  query: {field: ['issue', 'transaction.duration']},
 });
 
 const dataRow: EventData = {
@@ -38,19 +33,24 @@ const dataRow: EventData = {
 const renderEventContext = (location?: Location, eventView?: EventView) => {
   const organization = OrganizationFixture();
   render(
-    <QueryClientProvider client={makeTestQueryClient()}>
-      <EventContext
-        dataRow={dataRow}
-        organization={organization}
-        location={location}
-        eventView={eventView}
-      />
-    </QueryClientProvider>,
+    <EventContext
+      dataRow={dataRow}
+      organization={organization}
+      location={location}
+      eventView={eventView}
+    />,
     {organization}
   );
 };
 
-describe('Quick Context Content: Event ID Column', function () {
+describe('Quick Context Content: Event ID Column', () => {
+  beforeEach(() => {
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/sentry-app-components/',
+      body: [],
+    });
+  });
+
   afterEach(() => {
     MockApiClient.clearMockResponses();
   });
@@ -83,17 +83,8 @@ describe('Quick Context Content: Event ID Column', function () {
         entries: [],
         endTimestamp: currentTime,
         startTimestamp: currentTime - 2,
-        contexts: {
-          trace: {
-            status: 'ok',
-          },
-        },
-        tags: [
-          {
-            key: 'http.status_code',
-            value: '200',
-          },
-        ],
+        contexts: {trace: {status: 'ok'}},
+        tags: [{key: 'http.status_code', value: '200'}],
       }),
     });
     renderEventContext(mockedLocation);
@@ -141,7 +132,7 @@ describe('Quick Context Content: Event ID Column', function () {
       stacktrace: {
         hasSystemFrames: false,
         registers: {},
-        framesOmitted: 0,
+        framesOmitted: null,
         frames: [frame],
       },
       mechanism: null,
@@ -161,12 +152,7 @@ describe('Quick Context Content: Event ID Column', function () {
     const errorEvent: Event = {
       id: '6b43e285de834ec5b5fe30d62d549b20',
       type: EventOrGroupType.ERROR,
-      entries: [
-        {
-          type: EntryType.EXCEPTION,
-          data: exceptionValue,
-        },
-      ],
+      entries: [{type: EntryType.EXCEPTION, data: exceptionValue}],
     } as EventError;
 
     MockApiClient.addMockResponse({
@@ -176,6 +162,6 @@ describe('Quick Context Content: Event ID Column', function () {
 
     renderEventContext(mockedLocation);
 
-    expect(await screen.findByTestId('stack-trace-content')).toBeInTheDocument();
+    expect(await screen.findByTestId('core-stacktrace-frame-row')).toBeInTheDocument();
   });
 });

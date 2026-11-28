@@ -5,15 +5,9 @@ type Integration = Parameters<typeof addIntegration>[0];
 
 type State = Record<string, Integration | undefined>;
 
-type Context = {
-  setState: React.Dispatch<React.SetStateAction<State>>;
-  state: State;
-};
+type Context = {setState: React.Dispatch<React.SetStateAction<State>>; state: State};
 
-const context = createContext<Context>({
-  setState: () => {},
-  state: {},
-});
+const Context = createContext<Context>({setState: () => {}, state: {}});
 
 export function AsyncSDKIntegrationContextProvider({
   children,
@@ -21,9 +15,9 @@ export function AsyncSDKIntegrationContextProvider({
   children: React.ReactNode;
 }) {
   const [state, setState] = useState<State>({});
-  return <context.Provider value={{setState, state}}>{children}</context.Provider>;
+  return <Context value={{setState, state}}>{children}</Context>;
 }
 
-export default function useAsyncSDKIntegrationStore(): Context {
-  return useContext(context);
+export function useAsyncSDKIntegrationStore(): Context {
+  return useContext(Context);
 }

@@ -1,108 +1,155 @@
 import {Fragment} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconSentry} from '@sentry/icons/sentry';
+import {IconWarning} from '@sentry/icons/warning';
+import type {LocationDescriptor} from 'history';
 
-import ProjectBadge from 'sentry/components/idBadge/projectBadge';
-import Link from 'sentry/components/links/link';
-import {space} from 'sentry/styles/space';
-import type {AvatarProject} from 'sentry/types/project';
+import {Container, Flex} from '@sentry/scraps/layout';
+import {ExternalLink, Link} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import type {StatusWarning} from 'sentry/types/workflowEngine/automations';
+import {defined} from 'sentry/utils/defined';
+import * as qs from 'sentry/utils/url/qs';
 
 export type TitleCellProps = {
-  link: string;
+  link: LocationDescriptor | null;
   name: string;
-  project: AvatarProject;
-  details?: string[];
+  className?: string;
+  details?: React.ReactNode;
   disabled?: boolean;
+  openInNewTab?: boolean;
+  systemCreated?: string;
+  warning?: StatusWarning | null;
 };
 
 export function TitleCell({
   name,
-  project,
+  systemCreated,
   details,
   link,
   disabled = false,
+  className,
+  warning,
+  openInNewTab,
 }: TitleCellProps) {
+  const content = (
+    <Fragment>
+      <Name>
+        <NameText>{name}</NameText>
+        {systemCreated && (
+          <Tooltip title={systemCreated} skipWrapper>
+            <CreatedBySentryIcon size="xs" variant="muted" />
+          </Tooltip>
+        )}
+        {warning && (
+          <Fragment>
+            &mdash;
+            <Tooltip title={warning.message} skipWrapper>
+              <Flex gap="sm" align="center">
+                {warning.color === 'danger' && <Text variant="danger">Invalid</Text>}
+                <IconWarning variant={warning.color} />
+              </Flex>
+            </Tooltip>
+          </Fragment>
+        )}
+        {disabled && (
+          <Container as="span" flexShrink={0}>
+            &mdash; Disabled
+          </Container>
+        )}
+      </Name>
+      {defined(details) && <DetailsWrapper>{details}</DetailsWrapper>}
+    </Fragment>
+  );
+
+  if (!link) {
+    return (
+      <TitleBase className={className} noHover>
+        {content}
+      </TitleBase>
+    );
+  }
+
+  if (openInNewTab) {
+    let href: string;
+    if (typeof link === 'string') {
+      href = link;
+    } else {
+      const pathname = link.pathname ?? '';
+      const search = link.search ?? (link.query ? `?${qs.stringify(link.query)}` : '');
+      const hash = link.hash ?? '';
+      href = `${pathname}${search}${hash}`;
+    }
+    return (
+      <TitleWrapperAnchor
+        href={href}
+        className={className}
+        target="_blank"
+        rel="noreferrer noopener"
+      >
+        {content}
+      </TitleWrapperAnchor>
+    );
+  }
+
   return (
-    <div>
-      <TitleWrapper to={link} disabled={disabled}>
-        <Name disabled={disabled}>
-          <strong>{name}</strong>
-          {disabled && <span>&mdash; Disabled</span>}
-        </Name>
-        <DetailsWrapper>
-          <StyledProjectBadge
-            css={css`
-              && img {
-                box-shadow: none;
-              }
-            `}
-            project={project}
-            avatarSize={16}
-            disableLink
-          />
-          {details?.map((detail, index) => (
-            <Fragment key={index}>
-              <Separator />
-              {detail}
-            </Fragment>
-          ))}
-        </DetailsWrapper>
-      </TitleWrapper>
-    </div>
+    <TitleWrapper to={link} className={className}>
+      {content}
+    </TitleWrapper>
   );
 }
 
-const Name = styled('div')<{disabled: boolean}>`
-  color: ${p => p.theme.textColor};
+const Name = styled('div')`
+  color: ${p => p.theme.tokens.content.primary};
   display: flex;
-  flex-direction: row;
-  gap: ${space(0.5)};
-
-  ${p =>
-    p.disabled &&
-    `
-    color: ${p.theme.disabled};
-  `}
+  align-items: center;
+  gap: ${p => p.theme.space.xs};
 `;
 
-const TitleWrapper = styled(Link)<{disabled: boolean}>`
+const NameText = styled('span')`
+  font-weight: ${p => p.theme.font.weight.sans.medium};
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: fit-content;
+`;
+
+const CreatedBySentryIcon = styled(IconSentry)`
+  flex-shrink: 0;
+`;
+
+const TitleBase = styled('div')<{noHover?: boolean}>`
   display: flex;
   flex-direction: column;
-  gap: ${space(0.5)};
+  gap: ${p => p.theme.space.xs};
+  flex: 0 1 auto;
+  overflow: hidden;
+  min-height: 20px;
 
   ${p =>
-    !p.disabled &&
-    `
-    &:hover ${Name} {
-      color: ${p.theme.textColor};
-      text-decoration: underline;
-    }
-  `}
+    !p.noHover &&
+    css`
+      &:hover {
+        ${NameText} {
+          text-decoration: underline;
+        }
+      }
+    `}
 `;
+
+const TitleWrapper = TitleBase.withComponent(Link);
+const TitleWrapperAnchor = TitleBase.withComponent(ExternalLink);
 
 const DetailsWrapper = styled('div')`
   display: inline-grid;
   grid-auto-flow: column dense;
-  gap: ${space(0.75)};
+  gap: ${p => p.theme.space.sm};
   justify-content: start;
   align-items: center;
-  color: ${p => p.theme.subText};
-  min-width: 500px;
+  color: ${p => p.theme.tokens.content.secondary};
   white-space: nowrap;
-  line-height: 1.2;
-
-  @media (min-width: ${p => p.theme.breakpoints.xlarge}) {
-    line-height: 1;
-  }
-`;
-
-const StyledProjectBadge = styled(ProjectBadge)`
-  color: ${p => p.theme.subText};
-`;
-
-const Separator = styled('span')`
-  height: 10px;
-  width: 1px;
-  background-color: ${p => p.theme.innerBorder};
-  border-radius: 1px;
 `;

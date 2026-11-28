@@ -1,6 +1,9 @@
-import orjson
+from collections.abc import Mapping
+from typing import Any, cast
 
-from sentry import options
+import orjson
+from django.conf import settings
+
 from sentry.auth.exceptions import IdentityNotValid
 from sentry.auth.provider import MigratingIdentityId
 from sentry.identity.oauth2 import OAuth2Provider
@@ -13,6 +16,15 @@ from sentry.utils.signing import urlsafe_b64decode
 DEFAULT_GOOGLE_DOMAIN = "gmail.com"
 
 
+def normalize_email_verified(value: Any) -> bool:
+    """Coerce Google's email_verified claim to a bool.
+
+    Google's docs define this as a bool but their example (and the tokeninfo endpoint) show the string "true".
+    Only True or "true" counts as verified.
+    """
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+
+
 class GoogleIdentityProvider(OAuth2Provider):
     key = "google"
     name = "Google"
@@ -22,17 +34,19 @@ class GoogleIdentityProvider(OAuth2Provider):
 
     oauth_scopes = ("email",)
 
-    def get_oauth_client_id(self):
-        return options.get("auth-google.client-id")
+    def get_oauth_client_id(self) -> str:
+        client_id = settings.SENTRY_AUTH_GOOGLE_CLIENT_ID
+        return client_id
 
-    def get_oauth_client_secret(self):
-        return options.get("auth-google.client-secret")
+    def get_oauth_client_secret(self) -> str:
+        client_secret = settings.SENTRY_AUTH_GOOGLE_CLIENT_SECRET
+        return client_secret
 
-    def build_identity(self, state):
-        data = state.get("data", {})
+    def build_identity(self, state: Mapping[str, object]) -> Mapping[str, object]:
+        data = cast(Mapping[str, object], state.get("data", {}))
 
         try:
-            id_token = data["id_token"]
+            id_token = cast(str, data["id_token"])
         except KeyError:
             raise IdentityNotValid("Missing id_token in OAuth response: %s" % data)
 
@@ -56,7 +70,7 @@ class GoogleIdentityProvider(OAuth2Provider):
             "type": "google",
             "id": user_id,
             "email": user_data["email"],
-            "email_verified": user_data["email_verified"],
+            "email_verified": normalize_email_verified(user_data["email_verified"]),
             "name": user_data["email"],
             "domain": user_data.get("hd", DEFAULT_GOOGLE_DOMAIN),
             "scopes": sorted(self.oauth_scopes),

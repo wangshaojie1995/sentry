@@ -1,192 +1,33 @@
-import {Fragment, useMemo} from 'react';
-import styled from '@emotion/styled';
-import type {LocationDescriptor} from 'history';
+import {Fragment, useCallback, useEffect, useRef, useState} from 'react';
 
-import {LinkButton} from 'sentry/components/button';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Link from 'sentry/components/links/link';
-import {generateTraceTarget} from 'sentry/components/quickTrace/utils';
-import {IconOpen} from 'sentry/icons';
+import {Flex, Stack} from '@sentry/scraps/layout';
+import {SegmentedControl} from '@sentry/scraps/segmentedControl';
+
+import {ISSUE_DETAILS_LAZY_RENDER_OBSERVER_OPTIONS} from 'sentry/components/events/issueDetailsLazyRender';
+import {LazyRender} from 'sentry/components/lazyRender';
 import {t} from 'sentry/locale';
-import type {Event} from 'sentry/types/event';
-import {type Group, IssueCategory} from 'sentry/types/group';
+import {type Event} from 'sentry/types/event';
+import {type Group} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import useRouteAnalyticsParams from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
-import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
-import {TraceIssueEvent} from 'sentry/views/issueDetails/traceTimeline/traceIssue';
-import {useTraceTimelineEvents} from 'sentry/views/issueDetails/traceTimeline/useTraceTimelineEvents';
-import {IssuesTraceWaterfall} from 'sentry/views/performance/newTraceDetails/issuesTraceWaterfall';
-import {useIssuesTraceTree} from 'sentry/views/performance/newTraceDetails/traceApi/useIssuesTraceTree';
-import {useTrace} from 'sentry/views/performance/newTraceDetails/traceApi/useTrace';
-import {useTraceMeta} from 'sentry/views/performance/newTraceDetails/traceApi/useTraceMeta';
-import {useTraceRootEvent} from 'sentry/views/performance/newTraceDetails/traceApi/useTraceRootEvent';
-import {TraceViewSources} from 'sentry/views/performance/newTraceDetails/traceHeader/breadcrumbs';
+import {getConfigForIssueType} from 'sentry/utils/issueTypeConfig';
+import {useProjectFromId} from 'sentry/utils/useProjectFromId';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
+
 import {
-  loadTraceViewPreferences,
-  type TracePreferencesState,
-} from 'sentry/views/performance/newTraceDetails/traceState/tracePreferences';
-import {TraceStateProvider} from 'sentry/views/performance/newTraceDetails/traceState/traceStateProvider';
-import {useTraceEventView} from 'sentry/views/performance/newTraceDetails/useTraceEventView';
-import {useTraceQueryParams} from 'sentry/views/performance/newTraceDetails/useTraceQueryParams';
+  AgentActivityFullTraceButton,
+  EventAgentActivity,
+  TraceViewActionsSkeleton,
+  TraceViewSkeleton,
+} from './agentRun/eventAgentRun';
+import {useEventAgentRun} from './agentRun/useEventAgentRun';
+import {TraceLinkedIssues} from './traceLinkedIssues';
+import {TracePreview, TracePreviewFullTraceButton} from './tracePreview';
+import {useTraceLinkedIssues} from './useTraceLinkedIssues';
+import {eventHasSyntheticTrace} from './utils';
 
-const DEFAULT_ISSUE_DETAILS_TRACE_VIEW_PREFERENCES: TracePreferencesState = {
-  drawer: {
-    minimized: true,
-    sizes: {
-      'drawer left': 0.33,
-      'drawer right': 0.33,
-      'drawer bottom': 0.4,
-      'trace context height': 150,
-    },
-    layoutOptions: [],
-  },
-  missing_instrumentation: true,
-  autogroup: {
-    parent: true,
-    sibling: true,
-  },
-  layout: 'drawer bottom',
-  list: {
-    width: 0.5,
-  },
-};
-
-interface EventTraceViewInnerProps {
-  event: Event;
-  organization: Organization;
-  traceId: string;
-  traceTarget: LocationDescriptor;
-}
-
-function EventTraceViewInner({
-  event,
-  organization,
-  traceId,
-  traceTarget,
-}: EventTraceViewInnerProps) {
-  const timestamp = new Date(event.dateReceived).getTime() / 1e3;
-
-  const trace = useTrace({
-    timestamp,
-    traceSlug: traceId,
-    limit: 10000,
-  });
-  const params = useTraceQueryParams({
-    timestamp,
-  });
-  const meta = useTraceMeta([{traceSlug: traceId, timestamp}]);
-  const tree = useIssuesTraceTree({trace, meta, replay: null});
-
-  const shouldLoadTraceRoot = !trace.isPending && trace.data;
-
-  const rootEvent = useTraceRootEvent(shouldLoadTraceRoot ? trace.data : null);
-  const preferences = useMemo(
-    () =>
-      loadTraceViewPreferences('issue-details-trace-view-preferences') ||
-      DEFAULT_ISSUE_DETAILS_TRACE_VIEW_PREFERENCES,
-    []
-  );
-
-  const traceEventView = useTraceEventView(traceId, params);
-
-  if (!traceId) {
-    return null;
-  }
-
-  return (
-    <TraceStateProvider
-      initialPreferences={preferences}
-      preferencesStorageKey="issue-details-view-preferences"
-    >
-      <IssuesTraceContainer>
-        <IssuesTraceWaterfall
-          tree={tree}
-          trace={trace}
-          traceSlug={traceId}
-          rootEvent={rootEvent}
-          organization={organization}
-          traceEventView={traceEventView}
-          meta={meta}
-          source="issues"
-          replay={null}
-          event={event}
-        />
-        <IssuesTraceOverlayContainer
-          href={getHrefFromTraceTarget(traceTarget)}
-          onClick={() => {
-            trackAnalytics('issue_details.view_full_trace_waterfall_clicked', {
-              organization,
-            });
-          }}
-        />
-      </IssuesTraceContainer>
-    </TraceStateProvider>
-  );
-}
-
-function getHrefFromTraceTarget(traceTarget: LocationDescriptor) {
-  if (typeof traceTarget === 'string') {
-    return traceTarget;
-  }
-
-  const searchParams = new URLSearchParams();
-  for (const key in traceTarget.query) {
-    if (defined(traceTarget.query[key])) {
-      searchParams.append(key, traceTarget.query[key]);
-    }
-  }
-
-  return `${traceTarget.pathname}?${searchParams.toString()}`;
-}
-
-function OneOtherIssueEvent({event}: {event: Event}) {
-  const location = useLocation();
-  const organization = useOrganization();
-  const {isLoading, oneOtherIssueEvent} = useTraceTimelineEvents({event});
-  useRouteAnalyticsParams(oneOtherIssueEvent ? {has_related_trace_issue: true} : {});
-
-  if (isLoading || !oneOtherIssueEvent) {
-    return null;
-  }
-
-  const traceTarget = generateTraceTarget(
-    event,
-    organization,
-    {
-      ...location,
-      query: {
-        ...location.query,
-        groupId: event.groupID,
-      },
-    },
-    TraceViewSources.ISSUE_DETAILS
-  );
-
-  return (
-    <Fragment>
-      <span>
-        {t('One other issue appears in the same trace. ')}
-        <Link to={traceTarget}>{t('View Full Trace')}</Link>
-      </span>
-      <TraceIssueEvent event={oneOtherIssueEvent} />
-    </Fragment>
-  );
-}
-
-const IssuesTraceContainer = styled('div')`
-  position: relative;
-`;
-
-const IssuesTraceOverlayContainer = styled(ExternalLink)`
-  position: absolute;
-  inset: 0;
-  z-index: 10;
-`;
+type TraceView = 'agent-activity' | 'waterfall';
 
 interface EventTraceViewProps {
   event: Event;
@@ -194,59 +35,140 @@ interface EventTraceViewProps {
   organization: Organization;
 }
 
+function OnVisible({onVisible}: {onVisible: () => void}) {
+  useEffect(onVisible, [onVisible]);
+  return null;
+}
+
 export function EventTraceView({group, event, organization}: EventTraceViewProps) {
   const traceId = event.contexts.trace?.trace_id;
-  const location = useLocation();
+  const issueTypeConfig = getConfigForIssueType(group, group.project);
+  // Performance issues have a Span Evidence section that contains the trace view
+  const hasTracePreview =
+    !!traceId && !eventHasSyntheticTrace(event) && !issueTypeConfig.spanEvidence.enabled;
 
-  if (!traceId) {
+  const project = useProjectFromId({project_id: event.projectID});
+  const canHaveAgentRun =
+    hasTracePreview &&
+    organization.features.includes('issue-details-agent-run') &&
+    !!project?.hasInsightsAgentMonitoring;
+  // Like the waterfall, only look for the agent run once the section is near the viewport.
+  const [isInView, setIsInView] = useState(false);
+  const markInView = useCallback(() => setIsInView(true), []);
+  const agentRun = useEventAgentRun(event, {enabled: canHaveAgentRun && isInView});
+  // Both views show the trace's other issues first. Fetch them alongside the agent run
+  // so the section can appear once, instead of the issues pushing the view down later.
+  const linkedIssues = useTraceLinkedIssues({
+    event,
+    enabled: canHaveAgentRun && isInView,
+  });
+  const isLoading = agentRun.type === 'loading' || linkedIssues.isPending;
+  const [selectedView, setSelectedView] = useState<TraceView | null>(null);
+
+  const insideRun = agentRun.type === 'inside' ? agentRun : null;
+  const view: TraceView = insideRun ? (selectedView ?? 'agent-activity') : 'waterfall';
+
+  // Count each event once, so switching back from the waterfall isn't a second view.
+  const trackedEventId = useRef<string | null>(null);
+  const trackAgentRunViewed = useCallback(() => {
+    if (trackedEventId.current === event.id) {
+      return;
+    }
+    trackedEventId.current = event.id;
+    trackAnalytics('issue_details.agent_run.viewed', {organization});
+  }, [event.id, organization]);
+
+  if (!hasTracePreview) {
     return null;
   }
 
-  const traceTarget = generateTraceTarget(
-    event,
-    organization,
-    {
-      ...location,
-      query: {
-        ...location.query,
-        groupId: event.groupID,
-      },
-    },
-    TraceViewSources.ISSUE_DETAILS
-  );
+  let content: React.ReactNode;
+  if (canHaveAgentRun && !isInView) {
+    content = (
+      <LazyRender
+        observerOptions={ISSUE_DETAILS_LAZY_RENDER_OBSERVER_OPTIONS}
+        containerHeight={200}
+      >
+        <OnVisible onVisible={markInView} />
+      </LazyRender>
+    );
+  } else if (isLoading) {
+    // Wait for both so the preview neither opens on one view and switches, nor grows.
+    content = <TraceViewSkeleton />;
+  } else if (insideRun && view === 'agent-activity') {
+    // Tracked from inside the section so a collapsed section doesn't count as a view.
+    content = (
+      <Fragment>
+        <OnVisible onVisible={trackAgentRunViewed} />
+        <EventAgentActivity
+          event={event}
+          failingNode={insideRun.failingNode}
+          nodes={insideRun.nodes}
+        />
+      </Fragment>
+    );
+  } else {
+    content = (
+      <TracePreview
+        event={event}
+        organization={organization}
+        source="issues"
+        showLinkedIssues={!canHaveAgentRun}
+      />
+    );
+  }
 
-  const hasProfilingFeature = organization.features.includes('profiling');
-  const hasTracePreviewFeature =
-    hasProfilingFeature &&
-    // Only display this for error or default events since performance events are handled elsewhere
-    group.issueCategory !== IssueCategory.PERFORMANCE;
+  // The other issues don't change with the view, so they sit below it, outside the toggle.
+  const showLinkedIssuesBelow = canHaveAgentRun && isInView && !isLoading;
 
   return (
-    <InterimSection
-      type={SectionKey.TRACE}
+    <FoldSection
+      sectionKey={SectionKey.TRACE}
       title={t('Trace Preview')}
       actions={
-        <LinkButton
-          size="xs"
-          icon={<IconOpen />}
-          href={getHrefFromTraceTarget(traceTarget)}
-          external
-          analyticsEventName="Issue Details: View Full Trace Action Button Clicked"
-          analyticsEventKey="issue_details.view_full_trace_action_button_clicked"
-        >
-          {t('View Full Trace')}
-        </LinkButton>
+        isLoading ? (
+          <TraceViewActionsSkeleton />
+        ) : (
+          <Flex align="center" gap="md">
+            {insideRun && view === 'agent-activity' ? (
+              <AgentActivityFullTraceButton
+                event={event}
+                failingNodeId={insideRun.failingNode.id}
+              />
+            ) : (
+              <TracePreviewFullTraceButton
+                event={event}
+                organization={organization}
+                source="issues"
+              />
+            )}
+            {insideRun && (
+              <SegmentedControl<TraceView>
+                aria-label={t('Trace view')}
+                size="xs"
+                value={view}
+                onChange={setSelectedView}
+              >
+                <SegmentedControl.Item key="agent-activity">
+                  {t('Agent Activity')}
+                </SegmentedControl.Item>
+                <SegmentedControl.Item key="waterfall">
+                  {t('Waterfall')}
+                </SegmentedControl.Item>
+              </SegmentedControl>
+            )}
+          </Flex>
+        )
       }
     >
-      <OneOtherIssueEvent event={event} />
-      {hasTracePreviewFeature && (
-        <EventTraceViewInner
-          event={event}
-          organization={organization}
-          traceId={traceId}
-          traceTarget={traceTarget}
-        />
+      {showLinkedIssuesBelow ? (
+        <Stack gap="md">
+          {content}
+          <TraceLinkedIssues event={event} />
+        </Stack>
+      ) : (
+        content
       )}
-    </InterimSection>
+    </FoldSection>
   );
 }

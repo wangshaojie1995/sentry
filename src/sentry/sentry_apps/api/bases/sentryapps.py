@@ -1,54 +1,51 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from functools import wraps
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, cast
 
 import sentry_sdk
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.views import APIView
+from sentry_sdk import Scope
 
-from sentry.api.authentication import ClientIdSecretAuthentication
+from sentry import options
+from sentry.api.authentication import ClientIdSecretAuthentication, JWTClientSecretAuthentication
 from sentry.api.base import Endpoint
 from sentry.api.permissions import SentryPermission, StaffPermissionMixin
+from sentry.auth import access
+from sentry.auth.principal import acting_user_id, is_acting_user, require_user
+from sentry.auth.scope_declaration import update_permission_scope_declaration
 from sentry.auth.staff import is_active_staff
 from sentry.auth.superuser import is_active_superuser, superuser_has_permission
-from sentry.coreapi import APIError
 from sentry.integrations.api.bases.integration import PARANOID_GET
 from sentry.models.organization import OrganizationStatus
 from sentry.organizations.services.organization import (
+    RpcOrganization,
     RpcUserOrganizationContext,
     organization_service,
 )
 from sentry.sentry_apps.models.sentry_app import SentryApp
-from sentry.sentry_apps.services.app import RpcSentryApp, app_service
+from sentry.sentry_apps.models.sentry_app_installation import SentryAppInstallation
+from sentry.sentry_apps.services.app import RpcSentryApp, RpcSentryAppInstallation, app_service
+from sentry.sentry_apps.services.cell.model import RpcSentryAppError
 from sentry.sentry_apps.utils.errors import (
     SentryAppError,
     SentryAppIntegratorError,
+    SentryAppPublicErrorBody,
     SentryAppSentryError,
 )
+from sentry.service_accounts.auth import is_service_account_auth
 from sentry.users.models.user import User
 from sentry.users.services.user import RpcUser
 from sentry.users.services.user.service import user_service
-from sentry.utils.sdk import Scope
 from sentry.utils.strings import to_single_line_str
 
 COMPONENT_TYPES = ["stacktrace-link", "issue-link"]
 
 logger = logging.getLogger(__name__)
-
-
-def catch_raised_errors(func):
-    @wraps(func)
-    def wrapped(self, *args, **kwargs):
-        try:
-            return func(self, *args, **kwargs)
-        except APIError as e:
-            return Response({"detail": e.msg}, status=400)
-
-    return wrapped
 
 
 def ensure_scoped_permission(request: Request, allowed_scopes: Sequence[str] | None) -> bool:
@@ -80,7 +77,9 @@ class SentryAppsPermission(SentryPermission):
         "POST": ("org:write", "org:admin"),
     }
 
-    def has_object_permission(self, request: Request, view, context: RpcUserOrganizationContext):
+    def has_object_permission(
+        self, request: Request, view: APIView, context: RpcUserOrganizationContext
+    ) -> bool:
         if not hasattr(request, "user") or not request.user:
             return False
 
@@ -106,29 +105,63 @@ class SentryAppsAndStaffPermission(StaffPermissionMixin, SentryAppsPermission):
     staff_allowed_methods = {"GET"}
 
 
+def _check_sentry_app_disabled(
+    endpoint: IntegrationPlatformEndpoint,
+    request: Request,
+    sentry_app: SentryApp | RpcSentryApp,
+) -> None:
+    if not options.get("sentry-apps.disabled-enforcement"):
+        return
+
+    if not sentry_app.is_disabled:
+        return
+
+    if request.method in endpoint.allow_disabled_sentry_app_for_methods:
+        return
+
+    raise SentryAppError(
+        message="This Sentry App has been disabled",
+        status_code=403,
+    )
+
+
 class IntegrationPlatformEndpoint(Endpoint):
-    def handle_exception_with_details(self, request, exc, handler_context=None, scope=None):
+    allow_disabled_sentry_app_for_methods: set[str] = set()
+
+    def respond_rpc_sentry_app_error(
+        self, rpc_error: RpcSentryAppError
+    ) -> Response[SentryAppPublicErrorBody]:
+        """
+        Surfaces errors from the cell-side Sentry App RPC to the client.
+        """
+        response_body = rpc_error.get_public_dict()
+        status_code = rpc_error.status_code or 500
+        response = Response(response_body, status=status_code)
+        response.exception = True
+        return response
+
+    def handle_exception_with_details(
+        self,
+        request: Request,
+        exc: Exception,
+        handler_context: Mapping[str, object] | None = None,
+        scope: Scope | None = None,
+    ) -> Response:
         return self._handle_sentry_app_exception(
             exception=exc
         ) or super().handle_exception_with_details(request, exc, handler_context, scope)
 
-    def _handle_sentry_app_exception(self, exception: Exception):
-        if isinstance(exception, SentryAppIntegratorError) or isinstance(exception, SentryAppError):
-            response_body: dict[str, Any] = {"detail": exception.message}
-
-            if public_context := exception.public_context:
-                response_body.update({"context": public_context})
+    def _handle_sentry_app_exception(self, exception: Exception) -> Response | None:
+        if isinstance(exception, (SentryAppError, SentryAppIntegratorError)):
+            response_body = exception.to_public_dict()
 
             response = Response(response_body, status=exception.status_code)
             response.exception = True
             return response
 
         elif isinstance(exception, SentryAppSentryError):
-            error_id = sentry_sdk.capture_exception(exception)
             return Response(
-                {
-                    "detail": f"An issue occured during the integration platform process. Sentry error ID: {error_id}"
-                },
+                exception.to_public_dict(),
                 status=500,
             )
         # If not an audited sentry app error then default to using default error handler
@@ -138,7 +171,9 @@ class IntegrationPlatformEndpoint(Endpoint):
 class SentryAppsBaseEndpoint(IntegrationPlatformEndpoint):
     permission_classes: tuple[type[BasePermission], ...] = (SentryAppsAndStaffPermission,)
 
-    def _get_organization_slug(self, request: Request):
+    def _get_organization_slug(self, request: Request) -> str:
+        if not isinstance(request.data, dict):
+            raise SentryAppError(message="Request body must be a JSON object.")
         organization_slug = request.data.get("organization")
         if not organization_slug or not isinstance(organization_slug, str):
             error_message = "Please provide a valid value for the 'organization' field."
@@ -146,10 +181,13 @@ class SentryAppsBaseEndpoint(IntegrationPlatformEndpoint):
         return organization_slug
 
     def _get_organization_for_superuser_or_staff(
-        self, user: RpcUser | User, organization_slug: str
+        self, request: Request, user: RpcUser | User, organization_slug: str
     ) -> RpcUserOrganizationContext:
-        context = organization_service.get_organization_by_slug(
-            slug=organization_slug, only_visible=False, user_id=user.id
+        context = organization_service.get_access_context_by_slug(
+            slug=organization_slug,
+            only_visible=False,
+            user_id=user.id,
+            include_resource_ids=access.should_prefetch_organization_resources(request),
         )
 
         if context is None:
@@ -159,10 +197,13 @@ class SentryAppsBaseEndpoint(IntegrationPlatformEndpoint):
         return context
 
     def _get_organization_for_user(
-        self, user: RpcUser | User, organization_slug: str
+        self, request: Request, user: RpcUser | User, organization_slug: str
     ) -> RpcUserOrganizationContext:
-        context = organization_service.get_organization_by_slug(
-            slug=organization_slug, only_visible=True, user_id=user.id
+        context = organization_service.get_access_context_by_slug(
+            slug=organization_slug,
+            only_visible=True,
+            user_id=user.id,
+            include_resource_ids=access.should_prefetch_organization_resources(request),
         )
         if context is None or context.member is None:
             error_message = f"User does not belong to the '{organization_slug}' organization."
@@ -171,14 +212,19 @@ class SentryAppsBaseEndpoint(IntegrationPlatformEndpoint):
 
     def _get_org_context(self, request: Request) -> RpcUserOrganizationContext:
         organization_slug = self._get_organization_slug(request)
-        assert request.user.is_authenticated, "User must be authenticated to get organization"
+        user = require_user(request)
 
         if is_active_superuser(request) or is_active_staff(request):
-            return self._get_organization_for_superuser_or_staff(request.user, organization_slug)
+            return self._get_organization_for_superuser_or_staff(request, user, organization_slug)
         else:
-            return self._get_organization_for_user(request.user, organization_slug)
+            return self._get_organization_for_user(request, user, organization_slug)
 
-    def convert_args(self, request: Request, *args, **kwargs):
+    def convert_args(
+        self,
+        request: Request,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         """
         This baseclass is the SentryApp collection endpoints:
 
@@ -198,7 +244,7 @@ class SentryAppsBaseEndpoint(IntegrationPlatformEndpoint):
         objects from URI params, we're applying the same logic for a param in
         the request body.
         """
-        if not request.data:
+        if request.method != "POST":
             return (args, kwargs)
 
         context = self._get_org_context(request)
@@ -216,43 +262,46 @@ class SentryAppPermission(SentryPermission):
         "DELETE": ("org:admin",),
     }
 
-    published_scope_map = {
+    published_scope_map = scope_map = {
         "GET": PARANOID_GET,
         "PUT": ("org:write", "org:admin"),
         "POST": ("org:admin",),
         "DELETE": ("org:admin",),
     }
 
-    @property
-    def scope_map(self):
-        return self.published_scope_map
+    def has_object_permission(
+        self, request: Request, view: APIView, sentry_app: RpcSentryApp | SentryApp
+    ) -> bool:
+        scope_map = self._scopes_for_sentry_app(sentry_app)
 
-    def has_object_permission(self, request: Request, view, sentry_app: RpcSentryApp | SentryApp):
         if not hasattr(request, "user") or not request.user:
             return False
 
-        owner_app = organization_service.get_organization_by_id(
-            id=sentry_app.owner_id, user_id=request.user.id
+        owner_app = access.get_organization_access_context(
+            request, organization_id=sentry_app.owner_id
         )
-        assert owner_app, f"owner organization for {sentry_app.name} was not found"
+        if owner_app is None:
+            raise SentryAppError(message="Organization not found", status_code=404)
         self.determine_access(request, owner_app)
 
         if superuser_has_permission(request):
             return True
 
+        user_id = acting_user_id(request.user)
         organizations = (
-            user_service.get_organizations(user_id=request.user.id)
-            if request.user.id is not None
-            else ()
+            user_service.get_organizations(user_id=user_id) if user_id is not None else ()
+        )
+        is_owner_service_account = (
+            is_service_account_auth(request.auth)
+            and request.auth.organization_id == sentry_app.owner_id
         )
         # if app is unpublished, user must be in the Org who owns the app.
-        if not sentry_app.is_published:
+        if not sentry_app.is_published and not is_owner_service_account:
             if not any(sentry_app.owner_id == org.id for org in organizations):
                 raise SentryAppError(
                     message="User must be in the app owner's organization for unpublished apps",
                     status_code=403,
                     public_context={
-                        "integration": sentry_app.slug,
                         "user_organizations": [org.slug for org in organizations],
                     },
                 )
@@ -263,15 +312,18 @@ class SentryAppPermission(SentryPermission):
         if sentry_app.is_published and request.method == "GET":
             return True
 
-        return ensure_scoped_permission(
-            request, self._scopes_for_sentry_app(sentry_app).get(request.method)
-        )
+        return ensure_scoped_permission(request, scope_map.get(cast(str, request.method)))
 
-    def _scopes_for_sentry_app(self, sentry_app):
+    def _scopes_for_sentry_app(
+        self, sentry_app: RpcSentryApp | SentryApp
+    ) -> Mapping[str, Sequence[str]]:
+        scope_map: Mapping[str, Sequence[str]]
         if sentry_app.is_published:
-            return self.published_scope_map
+            scope_map = self.published_scope_map
         else:
-            return self.unpublished_scope_map
+            scope_map = self.unpublished_scope_map
+        update_permission_scope_declaration(self, scope_map)
+        return scope_map
 
 
 class SentryAppAndStaffPermission(StaffPermissionMixin, SentryAppPermission):
@@ -286,34 +338,17 @@ class SentryAppBaseEndpoint(IntegrationPlatformEndpoint):
 
     def convert_args(
         self, request: Request, sentry_app_id_or_slug: int | str, *args: Any, **kwargs: Any
-    ):
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         try:
             sentry_app = SentryApp.objects.get(slug__id_or_slug=sentry_app_id_or_slug)
         except SentryApp.DoesNotExist:
             raise SentryAppError(message="Could not find the requested sentry app", status_code=404)
 
         self.check_object_permissions(request, sentry_app)
+        _check_sentry_app_disabled(self, request, sentry_app)
 
-        Scope.get_isolation_scope().set_tag("sentry_app", sentry_app.slug)
-
-        kwargs["sentry_app"] = sentry_app
-        return (args, kwargs)
-
-
-class RegionSentryAppBaseEndpoint(IntegrationPlatformEndpoint):
-    def convert_args(
-        self, request: Request, sentry_app_id_or_slug: int | str, *args: Any, **kwargs: Any
-    ):
-        if str(sentry_app_id_or_slug).isdecimal():
-            sentry_app = app_service.get_sentry_app_by_id(id=int(sentry_app_id_or_slug))
-        else:
-            sentry_app = app_service.get_sentry_app_by_slug(slug=sentry_app_id_or_slug)
-        if sentry_app is None:
-            raise SentryAppError(message="Could not find the requested sentry app", status_code=404)
-
-        self.check_object_permissions(request, sentry_app)
-
-        Scope.get_isolation_scope().set_tag("sentry_app", sentry_app.slug)
+        sentry_sdk.get_isolation_scope().set_tag("sentry_app", sentry_app.slug)
+        sentry_sdk.get_isolation_scope().set_attribute("sentry_app", sentry_app.slug)
 
         kwargs["sentry_app"] = sentry_app
         return (args, kwargs)
@@ -325,19 +360,25 @@ class SentryAppInstallationsPermission(SentryPermission):
         "POST": ("org:integrations", "org:write", "org:admin"),
     }
 
-    def has_object_permission(self, request: Request, view, organization):
+    def has_object_permission(
+        self,
+        request: Request,
+        view: APIView,
+        organization: RpcUserOrganizationContext | RpcOrganization,
+    ) -> bool:
         if not hasattr(request, "user") or not request.user:
             return False
 
         self.determine_access(request, organization)
+        if isinstance(organization, RpcUserOrganizationContext):
+            organization = organization.organization
 
         if superuser_has_permission(request):
             return True
 
+        user_id = acting_user_id(request.user)
         organizations = (
-            user_service.get_organizations(user_id=request.user.id)
-            if request.user.id is not None
-            else ()
+            user_service.get_organizations(user_id=user_id) if user_id is not None else ()
         )
         if not any(organization.id == org.id for org in organizations):
             raise SentryAppError(
@@ -352,26 +393,36 @@ class SentryAppInstallationsPermission(SentryPermission):
 class SentryAppInstallationsBaseEndpoint(IntegrationPlatformEndpoint):
     permission_classes = (SentryAppInstallationsPermission,)
 
-    def convert_args(self, request: Request, organization_id_or_slug, *args, **kwargs):
-        extra_args = {}
-        # We need to pass user_id if the user is not a superuser
-        if not is_active_superuser(request):
-            extra_args["user_id"] = request.user.id
-
+    def convert_args(
+        self,
+        request: Request,
+        organization_id_or_slug: int | str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        user_id = acting_user_id(request.user)
         if str(organization_id_or_slug).isdecimal():
-            organization = organization_service.get_org_by_id(
-                id=int(organization_id_or_slug), **extra_args
+            context = access.get_organization_access_context(
+                request, organization_id=int(organization_id_or_slug)
             )
         else:
-            organization = organization_service.get_org_by_slug(
-                slug=str(organization_id_or_slug), **extra_args
+            context = organization_service.get_access_context_by_slug(
+                slug=str(organization_id_or_slug),
+                only_visible=False,
+                user_id=user_id,
+                include_resource_ids=access.should_prefetch_organization_resources(request),
             )
 
-        if organization is None:
+        # Preserve the summary lookup's visibility rules before checking permissions.
+        if context is None or (
+            not is_active_superuser(request)
+            and user_id is not None
+            and (context.member is None or context.organization.status != OrganizationStatus.ACTIVE)
+        ):
             raise SentryAppError(message="Could not find requested organization", status_code=404)
-        self.check_object_permissions(request, organization)
+        self.check_object_permissions(request, context)
 
-        kwargs["organization"] = organization
+        kwargs["organization"] = context.organization
         return (args, kwargs)
 
 
@@ -389,39 +440,42 @@ class SentryAppInstallationPermission(SentryPermission):
         "POST": ("org:integrations", "event:write", "event:admin"),
     }
 
-    def has_permission(self, request: Request, *args, **kwargs):
+    def has_permission(self, request: Request, *args: Any, **kwargs: Any) -> bool:
         # To let the app mark the installation as installed, we don't care about permissions
-        if (
-            hasattr(request, "user")
-            and hasattr(request.user, "is_sentry_app")
-            and request.user.is_sentry_app
-            and request.method == "PUT"
-        ):
+        if request.user.is_authenticated and request.user.is_sentry_app and request.method == "PUT":
             return True
         return super().has_permission(request, *args, **kwargs)
 
-    def has_object_permission(self, request: Request, view, installation):
+    def has_object_permission(
+        self,
+        request: Request,
+        view: APIView,
+        installation: RpcSentryAppInstallation | SentryAppInstallation,
+    ) -> bool:
         if not hasattr(request, "user") or not request.user or not request.user.is_authenticated:
             return False
 
-        self.determine_access(request, installation.organization_id)
+        org_context = access.get_organization_access_context(
+            request, organization_id=installation.organization_id
+        )
+        if org_context is None:
+            raise SentryAppError(message="Given organization is not valid", status_code=404)
+        self.determine_access(request, org_context)
 
         if superuser_has_permission(request):
             return True
 
         # if user is an app, make sure it's for that same app
         if request.user.is_sentry_app:
-            return request.user.id == installation.sentry_app.proxy_user_id
+            return is_acting_user(request.user, installation.sentry_app.proxy_user_id)
 
-        org_context = organization_service.get_organization_by_id(
-            id=installation.organization_id,
-            user_id=request.user.id,
-            include_teams=False,
-            include_projects=False,
+        # A service account has no membership; it belongs to its own organization.
+        is_org_service_account = (
+            is_service_account_auth(request.auth)
+            and request.auth.organization_id == installation.organization_id
         )
         if (
-            not org_context
-            or not org_context.member
+            not (org_context.member or is_org_service_account)
             or org_context.organization.status != OrganizationStatus.ACTIVE
         ):
             raise SentryAppError(message="Given organization is not valid", status_code=404)
@@ -433,8 +487,14 @@ class SentryAppInstallationPermission(SentryPermission):
 class SentryAppInstallationBaseEndpoint(IntegrationPlatformEndpoint):
     permission_classes: tuple[type[BasePermission], ...] = (SentryAppInstallationPermission,)
 
-    def convert_args(self, request: Request, uuid, *args, **kwargs):
-        installations = app_service.get_many(filter=dict(uuids=[uuid]))
+    def convert_args(
+        self,
+        request: Request,
+        uuid: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        installations = app_service.get_many(filter={"uuids": [uuid]})
         installation = installations[0] if installations else None
         if installation is None:
             raise SentryAppError(
@@ -443,8 +503,10 @@ class SentryAppInstallationBaseEndpoint(IntegrationPlatformEndpoint):
             )
 
         self.check_object_permissions(request, installation)
+        _check_sentry_app_disabled(self, request, installation.sentry_app)
 
-        Scope.get_isolation_scope().set_tag("sentry_app_installation", installation.uuid)
+        sentry_sdk.get_isolation_scope().set_tag("sentry_app_installation", installation.uuid)
+        sentry_sdk.get_isolation_scope().set_attribute("sentry_app_installation", installation.uuid)
 
         kwargs["installation"] = installation
         return (args, kwargs)
@@ -452,8 +514,8 @@ class SentryAppInstallationBaseEndpoint(IntegrationPlatformEndpoint):
 
 class SentryAppInstallationExternalIssuePermission(SentryAppInstallationPermission):
     scope_map = {
-        "POST": ("event:read", "event:write", "event:admin"),
-        "DELETE": ("event:admin",),
+        "POST": ("event:write", "event:admin"),
+        "DELETE": ("event:write", "event:admin"),
     }
 
 
@@ -462,14 +524,20 @@ class SentryAppInstallationExternalIssueBaseEndpoint(SentryAppInstallationBaseEn
 
 
 class SentryAppAuthorizationsPermission(SentryPermission):
-    def has_object_permission(self, request: Request, view, installation):
+    def has_object_permission(
+        self,
+        request: Request,
+        view: APIView,
+        installation: RpcSentryAppInstallation | SentryAppInstallation,
+    ) -> bool:
         if not hasattr(request, "user") or not request.user:
             return False
 
-        installation_org_context = organization_service.get_organization_by_id(
-            id=installation.organization_id, user_id=request.user.id
+        installation_org_context = access.get_organization_access_context(
+            request, organization_id=installation.organization_id
         )
-        assert installation_org_context, "organization for installation was not found"
+        if installation_org_context is None:
+            raise SentryAppError(message="Organization not found", status_code=404)
         self.determine_access(request, installation_org_context)
 
         if not request.user.is_authenticated or not request.user.is_sentry_app:
@@ -477,11 +545,11 @@ class SentryAppAuthorizationsPermission(SentryPermission):
 
         # Request must be made as the app's Proxy User, using their Client ID
         # and Secret.
-        return request.user.id == installation.sentry_app.proxy_user_id
+        return is_acting_user(request.user, installation.sentry_app.proxy_user_id)
 
 
 class SentryAppAuthorizationsBaseEndpoint(SentryAppInstallationBaseEndpoint):
-    authentication_classes = (ClientIdSecretAuthentication,)
+    authentication_classes = (JWTClientSecretAuthentication, ClientIdSecretAuthentication)
     permission_classes = (SentryAppAuthorizationsPermission,)
 
 
@@ -492,15 +560,18 @@ class SentryInternalAppTokenPermission(SentryPermission):
         "DELETE": ("org:write", "org:admin"),
     }
 
-    def has_object_permission(self, request: Request, view, sentry_app):
+    def has_object_permission(
+        self, request: Request, view: APIView, sentry_app: SentryApp | RpcSentryApp
+    ) -> bool:
         if not hasattr(request, "user") or not request.user:
             return False
 
-        owner_app = organization_service.get_organization_by_id(
-            id=sentry_app.owner_id, user_id=request.user.id
+        owner_app = access.get_organization_access_context(
+            request, organization_id=sentry_app.owner_id
         )
 
-        assert owner_app, "Failed to get organization/owner_app to check in has_object_permission"
+        if owner_app is None:
+            raise SentryAppError(message="Organization not found", status_code=404)
         self.determine_access(request, owner_app)
 
         if superuser_has_permission(request):
@@ -513,17 +584,16 @@ class SentryInternalAppTokenPermission(SentryPermission):
 class SentryAppStatsPermission(SentryPermission):
     scope_map = {
         "GET": ("org:read", "org:integrations", "org:write", "org:admin"),
-        # Anyone logged in can increment the stats, so leave the scopes empty
-        # Note: this only works for session-based auth so you cannot increment stats through API
-        "POST": (),
     }
 
-    def has_object_permission(self, request: Request, view, sentry_app: SentryApp | RpcSentryApp):
+    def has_object_permission(
+        self, request: Request, view: APIView, sentry_app: SentryApp | RpcSentryApp
+    ) -> bool:
         if not hasattr(request, "user") or not request.user:
             return False
 
-        owner_app = organization_service.get_organization_by_id(
-            id=sentry_app.owner_id, user_id=request.user.id
+        owner_app = access.get_organization_access_context(
+            request, organization_id=sentry_app.owner_id
         )
         if owner_app is None:
             logger.error(
@@ -531,7 +601,40 @@ class SentryAppStatsPermission(SentryPermission):
                 extra={
                     "sentry_app_id": sentry_app.id,
                     "owner_org_id": sentry_app.owner_id,
-                    "user_id": request.user.id,
+                    "user_id": acting_user_id(request.user),
+                },
+            )
+            return False
+        self.determine_access(request, owner_app)
+
+        if is_active_superuser(request):
+            return True
+
+        assert request.method, "method must be present in request to get permissions"
+        return ensure_scoped_permission(request, self.scope_map.get(request.method))
+
+
+class SentryAppWebhookRequestsPermission(SentryPermission):
+    scope_map = {
+        "GET": ("org:write", "org:admin"),
+    }
+
+    def has_object_permission(
+        self, request: Request, view: APIView, sentry_app: SentryApp | RpcSentryApp
+    ) -> bool:
+        if not hasattr(request, "user") or not request.user:
+            return False
+
+        owner_app = access.get_organization_access_context(
+            request, organization_id=sentry_app.owner_id
+        )
+        if owner_app is None:
+            logger.error(
+                "sentry_app_webhook_requests.permission_org_not_found",
+                extra={
+                    "sentry_app_id": sentry_app.id,
+                    "owner_org_id": sentry_app.owner_id,
+                    "user_id": acting_user_id(request.user),
                 },
             )
             return False

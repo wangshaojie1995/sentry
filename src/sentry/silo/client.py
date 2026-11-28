@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from hashlib import sha256
-from typing import Any
+from typing import Any, cast
 
 import sentry_sdk
 import urllib3
@@ -25,12 +26,13 @@ from sentry.silo.util import (
     clean_outbound_headers,
     clean_proxy_headers,
 )
-from sentry.types.region import (
-    Region,
-    RegionResolutionError,
-    find_all_region_addresses,
-    get_region_by_name,
+from sentry.types.cell import (
+    Cell,
+    CellResolutionError,
+    get_cell_by_name,
+    get_global_directory,
 )
+from sentry.utils import metrics
 
 REQUEST_ATTEMPTS_LIMIT = 10
 CACHE_TIMEOUT = 43200  # 12 hours = 60 * 60 * 12 seconds
@@ -40,58 +42,72 @@ class SiloClientError(Exception):
     """Indicates an error in processing a cross-silo HTTP request"""
 
 
-def get_region_ip_addresses() -> frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+def get_cell_ip_addresses() -> frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     """
-    Infers the Region Silo IP addresses from the SENTRY_REGION_CONFIG setting.
+    Infers the Cell Silo IP addresses from the SENTRY_CELLS setting.
     """
-    region_ip_addresses: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    cell_ip_addresses: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
 
-    for address in find_all_region_addresses():
-        url = urllib3.util.parse_url(address)
-        if url.host:
-            # This is an IPv4 address.
-            # In the future we can consider adding IPv4/v6 dual stack support if and when we start using IPv6 addresses.
-            ip = socket.gethostbyname(url.host)
-            region_ip_addresses.add(ipaddress.ip_address(force_str(ip, strings_only=True)))
-        else:
-            sentry_sdk.capture_exception(
-                RegionResolutionError(f"Unable to parse url to host for: {address}")
-            )
+    for cell in get_global_directory().cells:
+        addresses = [cell.address]
+        if cell.api_gateway_address:
+            addresses.append(cell.api_gateway_address)
+        for address in addresses:
+            url = urllib3.util.parse_url(address)
+            if url.host:
+                # This is an IPv4 address.
+                # In the future we can consider adding IPv4/v6 dual stack support if and when we start using IPv6 addresses.
+                try:
+                    ip = socket.gethostbyname(url.host)
+                except Exception:
+                    metrics.incr(
+                        "hybrid_cloud.silo_client.ip_address_resolution_error",
+                        tags={"cell": cell.name},
+                    )
+                    sentry_sdk.capture_exception(
+                        CellResolutionError(f"Unable to resolve cell host for: {url.host}")
+                    )
+                    continue
+                cell_ip_addresses.add(ipaddress.ip_address(force_str(ip, strings_only=True)))
+            else:
+                sentry_sdk.capture_exception(
+                    CellResolutionError(f"Unable to parse url to host for: {address}")
+                )
 
-    return frozenset(region_ip_addresses)
+    return frozenset(cell_ip_addresses)
 
 
-def validate_region_ip_address(ip: str) -> bool:
+def validate_cell_ip_address(ip: str) -> bool:
     """
-    Checks if the provided IP address is a Region Silo IP address.
+    Checks if the provided IP address is a Cell Silo IP address.
     """
-    allowed_region_ip_addresses = get_region_ip_addresses()
-    if not allowed_region_ip_addresses:
+    allowed_cell_ip_addresses = get_cell_ip_addresses()
+    if not allowed_cell_ip_addresses:
         sentry_sdk.capture_exception(
-            RegionResolutionError(f"allowed_region_ip_addresses is empty for: {ip}")
+            CellResolutionError(f"allowed_cell_ip_addresses is empty for: {ip}")
         )
         return False
 
     ip_address = ipaddress.ip_address(force_str(ip, strings_only=True))
-    result = ip_address in allowed_region_ip_addresses
+    result = ip_address in allowed_cell_ip_addresses
 
     if not result:
-        sentry_sdk.capture_exception(
-            RegionResolutionError(f"Disallowed Region Silo IP address: {ip}")
-        )
+        sentry_sdk.capture_exception(CellResolutionError(f"Disallowed Cell Silo IP address: {ip}"))
     return result
 
 
-class RegionSiloClient(BaseApiClient):
+class CellSiloClient(BaseApiClient):
     integration_type = "silo_client"
+
+    timeout = (2.0, 30.0)
 
     access_modes = [SiloMode.CONTROL]
 
-    metrics_prefix = "silo_client.region"
-    log_path = "sentry.silo.client.region"
-    silo_client_name = "region"
+    metrics_prefix = "silo_client.cell"
+    logger = logging.getLogger("sentry.silo.client.cell")
+    silo_client_name = "cell"
 
-    def __init__(self, region: Region, retry: bool = False) -> None:
+    def __init__(self, cell: Cell, retry: bool = False) -> None:
         super().__init__()
         if SiloMode.get_current_mode() not in self.access_modes:
             access_mode_str = ", ".join(str(m) for m in self.access_modes)
@@ -100,12 +116,15 @@ class RegionSiloClient(BaseApiClient):
                 f"Only available in: {access_mode_str}"
             )
 
-        if not isinstance(region, Region):
-            raise SiloClientError(f"Invalid region provided. Received {type(region)} type instead.")
+        if not isinstance(cell, Cell):
+            raise SiloClientError(f"Invalid cell provided. Received {type(cell)} type instead.")
 
-        # Ensure the region is registered
-        self.region = get_region_by_name(region.name)
-        self.base_url = self.region.address
+        # Ensure the cell is registered
+        self.cell = get_cell_by_name(cell.name)
+        self.base_url = self.cell.address
+
+        if self.cell.api_gateway_address:
+            self.base_url = self.cell.api_gateway_address
         self.retry = retry
 
     def proxy_request(self, incoming_request: HttpRequest) -> HttpResponse:
@@ -154,15 +173,17 @@ class RegionSiloClient(BaseApiClient):
         json: bool = True,
         raw_response: bool = False,
         prefix_hash: str | None = None,
+        timeout: int | tuple[float, float] | None = None,
     ) -> Any:
         """
-        Sends a request to the region silo.
+        Sends a request to the cell silo.
         If prefix_hash is provided, the request will be retries up to REQUEST_ATTEMPTS_LIMIT times.
         """
         if prefix_hash is not None:
-            hash = sha256(f"{prefix_hash}{self.region.name}{method}{path}".encode()).hexdigest()
+            hash = sha256(f"{prefix_hash}{self.cell.name}{method}{path}".encode()).hexdigest()
             self.check_request_attempts(hash=hash, method=method, path=path)
-        return self._request(
+        request = cast("Callable[..., Any]", self._request)
+        return request(
             method=method,
             path=path,
             headers=clean_proxy_headers(headers),
@@ -171,20 +192,21 @@ class RegionSiloClient(BaseApiClient):
             json=json,
             allow_text=True,
             raw_response=raw_response,
+            timeout=timeout,
         )
 
     def build_session(self) -> SafeSession:
         """
         Generates a safe Requests session for the API client to use.
-        This injects a custom is_ipaddress_permitted function to allow only connections to Region Silo IP addresses.
+        This injects a custom is_ipaddress_permitted function to allow only connections to Cell Silo IP addresses.
         """
         if not self.retry:
             return build_session(
-                is_ipaddress_permitted=validate_region_ip_address,
+                is_ipaddress_permitted=validate_cell_ip_address,
             )
 
         return build_session(
-            is_ipaddress_permitted=validate_region_ip_address,
+            is_ipaddress_permitted=validate_cell_ip_address,
             max_retries=Retry(
                 total=options.get("hybridcloud.regionsiloclient.retries"),
                 backoff_factor=0.1,

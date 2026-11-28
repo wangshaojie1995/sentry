@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import contextvars
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, TypedDict
 
 from django.conf import settings
 from django.db import models, router, transaction
@@ -9,10 +10,18 @@ from django.utils import timezone
 
 from sentry import features
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import FlexibleForeignKey, Model, region_silo_model, sane_repr
+from sentry.db.models import FlexibleForeignKey, Model, cell_silo_model, sane_repr
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
 from sentry.db.models.manager.base import BaseManager
+from sentry.inbox.types import SYSTEM_ACTOR, InboxActor
 from sentry.integrations.services.assignment_source import AssignmentSource
+from sentry.issues.derived.features import FIRST_ASSIGNMENT_ACTION_ID
+from sentry.issues.derived.framework import DerivedDataError
+from sentry.issues.derived.processing import PIPELINE
+from sentry.issues.derived.replay import FeatureHistoryLimitExceeded, replay_feature_from_log
+from sentry.issues.derived.reporting import report_derived_data_error
+from sentry.issues.derived.store import GroupDerivedDataStore
+from sentry.issues.models.groupderiveddata import GroupDerivedData
 from sentry.models.grouphistory import GroupHistoryStatus, record_group_history
 from sentry.models.groupowner import GroupOwner
 from sentry.models.groupsubscription import GroupSubscription
@@ -21,6 +30,7 @@ from sentry.signals import issue_assigned, issue_unassigned
 from sentry.types.activity import ActivityType
 from sentry.types.actor import Actor, ActorType
 from sentry.utils import metrics
+from sentry.utils.safe import safe_execute
 
 if TYPE_CHECKING:
     from sentry.models.group import Group
@@ -29,6 +39,18 @@ if TYPE_CHECKING:
     from sentry.users.services.user import RpcUser
 
 logger = logging.getLogger(__name__)
+
+
+class NewAssignee(NamedTuple):
+    id: int
+    type: str
+
+
+class GroupAssignmentState(TypedDict):
+    """The outcome of an assignment attempt."""
+
+    new_assignment: bool
+    updated_assignment: bool
 
 
 class GroupAssigneeManager(BaseManager["GroupAssignee"]):
@@ -41,6 +63,7 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
         data = {
             "assignee": str(assigned_to.id),
             "assigneeEmail": getattr(assigned_to, "email", None),
+            "assigneeName": getattr(assigned_to, "name", None),
             "assigneeType": assignee_type,
         }
         if extra:
@@ -70,36 +93,22 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
         self,
         group: Group,
         previous_assignee: GroupAssignee | None,
-        new_assignee_id: int | None = None,
-        new_assignee_type: str | None = None,
+        *,
+        new_assignee: NewAssignee | None = None,
     ) -> None:
         from sentry.models.team import Team
 
         if not previous_assignee:
             return
 
-        if (
-            features.has("organizations:team-workflow-notifications", group.organization)
-            and previous_assignee.team
-        ):
-            GroupSubscription.objects.filter(
-                group=group,
-                project=group.project,
-                team=previous_assignee.team,
-                reason=GroupSubscriptionReason.assigned,
-            ).delete()
-            logger.info(
-                "groupassignee.remove",
-                extra={"group_id": group.id, "team_id": previous_assignee.team.id},
-            )
-        elif previous_assignee.team:
+        if previous_assignee.team:
             team_members = list(previous_assignee.team.member_set.values_list("user_id", flat=True))
             if (
-                new_assignee_type
-                and new_assignee_type == "user"
-                and new_assignee_id in team_members
+                new_assignee is not None
+                and new_assignee.type == "user"
+                and new_assignee.id in team_members
             ):
-                team_members.remove(new_assignee_id)
+                team_members.remove(new_assignee.id)
 
             GroupSubscription.objects.filter(
                 group=group,
@@ -113,8 +122,8 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
             )
         else:
             # if the new assignee is a team that the old assignee (a user) is in, don't remove them
-            if new_assignee_type == "team":
-                team = Team.objects.get(id=new_assignee_id)
+            if new_assignee is not None and new_assignee.type == "team":
+                team = Team.objects.get(id=new_assignee.id)
                 team_members = list(team.member_set.values_list("user_id", flat=True))
                 if previous_assignee.user_id in team_members:
                     return
@@ -139,10 +148,44 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
         extra: dict[str, str] | None = None,
         force_autoassign: bool = False,
         assignment_source: AssignmentSource | None = None,
-    ) -> dict[str, bool]:
+    ) -> GroupAssignmentState:
+        from sentry.inbox.issue import ISSUE_TEAM_ASSIGNED, ISSUE_USER_ASSIGNED, IssueAssignedData
         from sentry.integrations.utils.sync import sync_group_assignee_outbound
-        from sentry.models.activity import Activity
+        from sentry.models.activity import Activity, ActivityIntegration
         from sentry.models.groupsubscription import GroupSubscription
+        from sentry.notifications.platform.inbox import create_inbox_items
+        from sentry.users.models.user import User as UserModel
+        from sentry.users.services.user import RpcUser
+
+        if isinstance(assigned_to, (UserModel, RpcUser)) and assigned_to.is_active is False:
+            return {"new_assignment": False, "updated_assignment": False}
+
+        is_first_assignment = False
+        if features.has(
+            "organizations:issue-summary-on-first-assignment", group.project.organization
+        ):
+            derived = GroupDerivedData.objects.get_or_none(group_id=group.id)
+            try:
+                if derived is None or derived.pipeline_hash != PIPELINE.pipeline_hash:
+                    is_first_assignment = (
+                        replay_feature_from_log(group.id, PIPELINE, FIRST_ASSIGNMENT_ACTION_ID)
+                        is None
+                    )
+                else:
+                    state = GroupDerivedDataStore.load(PIPELINE, derived)
+                    is_first_assignment = state[FIRST_ASSIGNMENT_ACTION_ID] is None
+            except FeatureHistoryLimitExceeded:
+                is_first_assignment = False
+            except DerivedDataError as error:
+                report_derived_data_error(
+                    error,
+                    derived=derived,
+                    group_id=group.id,
+                    operation="assign",
+                    pipeline_hash=PIPELINE.pipeline_hash,
+                )
+                # An optional summary must not prevent assignment or be sent twice.
+                is_first_assignment = False
 
         GroupSubscription.objects.subscribe_actor(
             group=group, actor=assigned_to, reason=GroupSubscriptionReason.assigned
@@ -171,21 +214,52 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
             affected = True
 
         if affected:
+            assignment_context = contextvars.copy_context()
             transaction.on_commit(
-                lambda: issue_assigned.send_robust(
-                    project=group.project, group=group, user=acting_user, sender=self.__class__
+                lambda: assignment_context.run(
+                    issue_assigned.send_robust,
+                    project=group.project,
+                    group=group,
+                    user=acting_user,
+                    is_first_assignment=is_first_assignment,
+                    sender=self.__class__,
                 ),
                 router.db_for_write(GroupAssignee),
             )
             data = self.get_assigned_to_data(assigned_to, assignee_type, extra)
 
-            Activity.objects.create_group_activity(
+            activity = Activity.objects.create_group_activity(
                 group,
                 ActivityType.ASSIGNED,
                 user=acting_user,
                 data=data,
             )
+            integration = extra.get("integration") if extra is not None else None
+            try:
+                inbox_assignment_source = (
+                    ActivityIntegration(integration) if integration is not None else None
+                )
+            except ValueError:
+                logger.exception("groupassignee.inbox.invalid_integration")
+            else:
+                is_team = assignee_type == "team"
+                safe_execute(
+                    create_inbox_items,
+                    event_type=ISSUE_TEAM_ASSIGNED if is_team else ISSUE_USER_ASSIGNED,
+                    subject=group,
+                    data=IssueAssignedData(
+                        assignment_source=inbox_assignment_source,
+                        activity_id=activity.id,
+                    ),
+                    user_ids=[] if is_team else [assigned_to.id],
+                    team_ids=[assigned_to.id] if is_team else [],
+                    actor=InboxActor.user(acting_user.id)
+                    if acting_user is not None
+                    else SYSTEM_ACTOR,
+                )
             record_group_history(group, GroupHistoryStatus.ASSIGNED, actor=acting_user)
+
+            GroupOwner.invalidate_assignee_exists_cache(group.id)
 
             metrics.incr("group.assignee.change", instance="assigned", skip_internal=True)
             # sync Sentry assignee to external issues
@@ -197,7 +271,9 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
                 )
 
             if not created:  # aka re-assignment
-                self.remove_old_assignees(group, assignee, assigned_to_id, assignee_type)
+                self.remove_old_assignees(
+                    group, assignee, new_assignee=NewAssignee(id=assigned_to_id, type=assignee_type)
+                )
 
         return {"new_assignment": created, "updated_assignment": bool(not created and affected)}
 
@@ -229,8 +305,8 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
             ownership = ProjectOwnership.get_ownership_cached(group.project.id)
             if not ownership:
                 ownership = ProjectOwnership(project_id=group.project.id)
-            GroupOwner.invalidate_assignee_exists_cache(group.project.id, group.id)
-            GroupOwner.invalidate_debounce_issue_owners_evaluation_cache(group.project.id, group.id)
+            GroupOwner.invalidate_assignee_exists_cache(group.id)
+            GroupOwner.invalidate_debounce_issue_owners_evaluation_cache(group.id)
 
             metrics.incr("group.assignee.change", instance="deassigned", skip_internal=True)
             # sync Sentry assignee to external issues
@@ -241,13 +317,19 @@ class GroupAssigneeManager(BaseManager["GroupAssignee"]):
                     group, None, assign=False, assignment_source=assignment_source
                 )
 
-            issue_unassigned.send_robust(
-                project=group.project, group=group, user=acting_user, sender=self.__class__
+            # Deferred for the same reasons `assign` defers `issue_assigned`: the receiver
+            # publishes a snapshot, which must not happen for a transaction that may still
+            # roll back, nor while a caller holds row locks.
+            transaction.on_commit(
+                lambda: issue_unassigned.send_robust(
+                    project=group.project, group=group, user=acting_user, sender=self.__class__
+                ),
+                router.db_for_write(GroupAssignee),
             )
             self.remove_old_assignees(group, previous_groupassignee)
 
 
-@region_silo_model
+@cell_silo_model
 class GroupAssignee(Model):
     """
     Identifies an assignment relationship between a user/team and an

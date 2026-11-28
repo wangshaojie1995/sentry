@@ -2,14 +2,17 @@ import {EventFixture} from 'sentry-fixture/event';
 
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
-import ContextCard from 'sentry/components/events/contexts/contextCard';
-import {getUnityContextData} from 'sentry/components/events/contexts/platformContext/unity';
+import {ContextCard} from 'sentry/components/events/contexts/contextCard';
+
+import {getUnityContextData} from './unity';
 
 const MOCK_UNITY_CONTEXT = {
   type: 'unity' as const,
+  active_scene_name: '2_NativeSupport',
   copy_texture_support: 'Basic, Copy3D, DifferentTypes, TextureToRT, RTToTexture',
   editor_version: '2022.1.23f1',
   install_mode: 'Store',
+  is_main_thread: true,
   rendering_threading_mode: 'LegacyJobified',
   target_frame_rate: '-1',
   // Extra data is still valid and preserved
@@ -17,53 +20,39 @@ const MOCK_UNITY_CONTEXT = {
   unknown_key: 123,
 };
 
-const MOCK_REDACTION = {
-  install_mode: {
-    '': {
-      rem: [['organization:0', 'x']],
-    },
-  },
-};
+const MOCK_REDACTION = {install_mode: {'': {rem: [['organization:0', 'x']]}}};
 
-describe('UnityContext', function () {
-  it('returns values and according to the parameters', function () {
+describe('UnityContext', () => {
+  it('returns values and according to the parameters', () => {
     expect(getUnityContextData({data: MOCK_UNITY_CONTEXT})).toEqual([
+      {key: 'active_scene_name', subject: 'Active Scene Name', value: '2_NativeSupport'},
       {
         key: 'copy_texture_support',
         subject: 'Copy Texture Support',
         value: 'Basic, Copy3D, DifferentTypes, TextureToRT, RTToTexture',
       },
-      {
-        key: 'editor_version',
-        subject: 'Editor Version',
-        value: '2022.1.23f1',
-      },
+      {key: 'editor_version', subject: 'Editor Version', value: '2022.1.23f1'},
       {key: 'install_mode', subject: 'Install Mode', value: 'Store'},
+      {key: 'is_main_thread', subject: 'Is Main Thread', value: true},
       {
         key: 'rendering_threading_mode',
         subject: 'Rendering Threading Mode',
         value: 'LegacyJobified',
       },
-      {
-        key: 'target_frame_rate',
-        subject: 'Target Frame Rate',
-        value: '-1',
-      },
+      {key: 'target_frame_rate', subject: 'Target Frame Rate', value: '-1'},
       {key: 'extra_data', subject: 'extra_data', value: 'something'},
       {key: 'unknown_key', subject: 'unknown_key', value: 123},
     ]);
   });
 
-  it('renders with meta annotations correctly', function () {
-    const event = EventFixture({
-      _meta: {contexts: {unity: MOCK_REDACTION}},
-    });
+  it('renders with meta annotations correctly', () => {
+    const event = EventFixture({_meta: {contexts: {unity: MOCK_REDACTION}}});
 
     render(
       <ContextCard
         event={event}
-        type={'unity'}
-        alias={'unity'}
+        type="unity"
+        alias="unity"
         value={{...MOCK_UNITY_CONTEXT, install_mode: ''}}
       />
     );

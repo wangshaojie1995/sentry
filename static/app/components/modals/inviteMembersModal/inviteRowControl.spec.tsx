@@ -3,39 +3,27 @@ import {TeamFixture} from 'sentry-fixture/team';
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
+import {TeamStore} from 'sentry/stores/teamStore';
+import type {DetailedTeam} from 'sentry/types/organization';
+
 import {
   defaultInviteProps,
   InviteMembersContext,
   type InviteMembersContextValue,
-} from 'sentry/components/modals/inviteMembersModal/inviteMembersContext';
-import InviteRowControlNew from 'sentry/components/modals/inviteMembersModal/inviteRowControl';
-import TeamStore from 'sentry/stores/teamStore';
-import type {DetailedTeam} from 'sentry/types/organization';
+} from './inviteMembersContext';
+import {InviteRowControl as InviteRowControlNew, parseEmails} from './inviteRowControl';
 
-describe('InviteRowControlNew', function () {
+describe('InviteRowControlNew', () => {
   const teamData = [
-    {
-      id: '1',
-      slug: 'moo-deng',
-      name: "Moo Deng's Team",
-      isMember: true,
-    },
-    {
-      id: '2',
-      slug: 'moo-waan',
-      name: "Moo Waan's Team",
-      isMember: false,
-    },
+    {id: '1', slug: 'moo-deng', name: "Moo Deng's Team", isMember: true},
+    {id: '2', slug: 'moo-waan', name: "Moo Waan's Team", isMember: false},
   ];
   const teams: DetailedTeam[] = teamData.map(data => TeamFixture(data));
 
-  const billingProps = {
-    ...defaultInviteProps,
-    isOverMemberLimit: true,
-  };
+  const billingProps = {...defaultInviteProps, isOverMemberLimit: true};
 
   const getComponent = (props: InviteMembersContextValue) => (
-    <InviteMembersContext.Provider value={props}>
+    <InviteMembersContext value={props}>
       <InviteRowControlNew
         roleDisabledUnallowed={false}
         roleOptions={[
@@ -55,14 +43,14 @@ describe('InviteRowControlNew', function () {
           },
         ]}
       />
-    </InviteMembersContext.Provider>
+    </InviteMembersContext>
   );
 
-  beforeEach(function () {
+  beforeEach(() => {
     TeamStore.loadInitialData(teams);
   });
 
-  it('renders', function () {
+  it('renders', () => {
     render(getComponent(defaultInviteProps));
 
     expect(screen.getByRole('textbox', {name: 'Email Addresses'})).toBeInTheDocument();
@@ -70,7 +58,7 @@ describe('InviteRowControlNew', function () {
     expect(screen.getByRole('textbox', {name: 'Add to Team'})).toBeInTheDocument();
   });
 
-  it('renders with invite-billing flag', function () {
+  it('renders with invite-billing flag', () => {
     render(getComponent(billingProps));
 
     expect(screen.getByRole('textbox', {name: 'Email Addresses'})).toBeInTheDocument();
@@ -105,7 +93,17 @@ describe('InviteRowControlNew', function () {
     });
   });
 
-  it('updates email addresses when new emails are inputted and input is unfocussed', async function () {
+  it('adds only the addresses from a pasted address list', async () => {
+    const setEmails = jest.fn();
+    render(getComponent({...defaultInviteProps, setEmails}));
+    const emailInput = screen.getByRole('textbox', {name: 'Email Addresses'});
+    await userEvent.click(emailInput);
+    await userEvent.paste('Jane Doe <jane@example.com>, John Smith <john@example.com>');
+    expect(setEmails).toHaveBeenCalledWith(['jane@example.com', 'john@example.com'], 0);
+    expect(emailInput).toHaveValue('');
+  });
+
+  it('updates email addresses when new emails are inputted and input is unfocussed', async () => {
     const mockSetEmails = jest.fn();
     render(getComponent({...defaultInviteProps, setEmails: mockSetEmails}));
     const emailInput = screen.getByRole('textbox', {name: 'Email Addresses'});
@@ -114,7 +112,7 @@ describe('InviteRowControlNew', function () {
     expect(mockSetEmails).toHaveBeenCalled();
   });
 
-  it('updates role value when new role is selected', async function () {
+  it('updates role value when new role is selected', async () => {
     const mockSetRole = jest.fn();
     render(getComponent({...defaultInviteProps, setRole: mockSetRole}));
     const roleInput = screen.getByRole('textbox', {name: 'Role'});
@@ -123,29 +121,44 @@ describe('InviteRowControlNew', function () {
     expect(mockSetRole).toHaveBeenCalled();
   });
 
-  it('disables team selection when team roles are not allowed', function () {
+  it('keeps unfinished email text when an existing email is removed', async () => {
+    const setEmails = jest.fn();
     render(
       getComponent({
         ...defaultInviteProps,
+        setEmails,
         pendingInvites: {
           ...defaultInviteProps.pendingInvites,
-          role: 'billing',
+          emails: new Set(['existing@example.com']),
         },
+      })
+    );
+    const input = screen.getByRole('textbox', {name: 'Email Addresses'});
+
+    await userEvent.type(input, 'unfinished');
+    await userEvent.click(screen.getByLabelText('Remove item'));
+
+    expect(setEmails).toHaveBeenLastCalledWith([], 0);
+    expect(input).toHaveValue('unfinished');
+  });
+
+  it('disables team selection when team roles are not allowed', () => {
+    render(
+      getComponent({
+        ...defaultInviteProps,
+        pendingInvites: {...defaultInviteProps.pendingInvites, role: 'billing'},
       })
     );
     const teamInput = screen.getByRole('textbox', {name: 'Add to Team'});
     expect(teamInput).toBeDisabled();
   });
 
-  it('enables team selection when team roles are allowed', async function () {
+  it('enables team selection when team roles are allowed', async () => {
     const mockSetTeams = jest.fn();
     render(
       getComponent({
         ...defaultInviteProps,
-        pendingInvites: {
-          ...defaultInviteProps.pendingInvites,
-          role: 'member',
-        },
+        pendingInvites: {...defaultInviteProps.pendingInvites, role: 'member'},
         setTeams: mockSetTeams,
       })
     );
@@ -157,7 +170,7 @@ describe('InviteRowControlNew', function () {
     expect(mockSetTeams).toHaveBeenCalledTimes(2);
   });
 
-  it('shows all teams if Open Membership is enabled', async function () {
+  it('shows all teams if Open Membership is enabled', async () => {
     const {organization: orgWithInviteAccess} = initializeOrg({
       organization: {
         access: ['member:invite'],
@@ -173,7 +186,7 @@ describe('InviteRowControlNew', function () {
     expect(screen.getByText('#moo-waan')).toBeInTheDocument();
   });
 
-  it('only shows member teams if Open Membership is disabled', async function () {
+  it('only shows member teams if Open Membership is disabled', async () => {
     const {organization: orgWithInviteAccess} = initializeOrg({
       organization: {
         access: ['member:invite'],
@@ -187,5 +200,27 @@ describe('InviteRowControlNew', function () {
     await userEvent.click(teamInput);
     expect(screen.getByText('#moo-deng')).toBeInTheDocument();
     expect(screen.queryByText('#moo-waan')).not.toBeInTheDocument();
+  });
+});
+
+describe('parseEmails', () => {
+  it.each([
+    ['jane@example.com', ['jane@example.com']],
+    ['jane@example.com, john@example.com', ['jane@example.com', 'john@example.com']],
+    ['jane@example.com\njohn@example.com', ['jane@example.com', 'john@example.com']],
+    ['Jane Doe <jane@example.com>', ['jane@example.com']],
+    [
+      '"Doe, Jane" <jane@example.com>; John <john@example.com>',
+      ['jane@example.com', 'john@example.com'],
+    ],
+    ['<mailto:jane@example.com>', ['jane@example.com']],
+    ["Jane O'Brien <jane.o'brien@example.com>", ["jane.o'brien@example.com"]],
+    ['[mailto:jane@example.com]', ['jane@example.com']],
+    ['not-an-email', ['not-an-email']],
+    ['not-an-email;', ['not-an-email']],
+    [';', []],
+    ['   ', []],
+  ])('parses %j', (input, expected) => {
+    expect(parseEmails(input)).toEqual(expected);
   });
 });

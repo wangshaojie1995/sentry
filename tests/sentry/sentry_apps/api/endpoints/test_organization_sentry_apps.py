@@ -1,12 +1,15 @@
+from typing import Any
+
 import orjson
 from django.urls import reverse
+from rest_framework.response import Response
 
 from sentry.sentry_apps.models.sentry_app import SentryApp
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.silo import control_silo_test
 
 
-def assert_response_json(response, data):
+def assert_response_json(response: Response, data: list[dict[str, Any]]) -> None:
     """
     Normalizes unicode strings by encoding/decoding expected output
     """
@@ -14,7 +17,7 @@ def assert_response_json(response, data):
 
 
 class OrganizationSentryAppsTest(APITestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.superuser = self.create_user(email="a@example.com", is_superuser=True)
         self.user = self.create_user(email="boop@example.com")
         self.org = self.create_organization(owner=self.user)
@@ -24,11 +27,16 @@ class OrganizationSentryAppsTest(APITestCase):
         )
         self.unpublished_app = self.create_sentry_app(name="Testin", organization=self.org)
         self.url = reverse("sentry-api-0-organization-sentry-apps", args=[self.org.slug])
+        application = self.unpublished_app.application
+        assert application is not None
+        assert application.client_secret is not None
+        self.unpublished_application = application
+        self.unpublished_client_secret = application.client_secret
 
 
 @control_silo_test
 class GetOrganizationSentryAppsTest(OrganizationSentryAppsTest):
-    def test_gets_all_apps_in_own_org(self):
+    def test_gets_all_apps_in_own_org(self) -> None:
         self.login_as(user=self.user)
         response = self.client.get(self.url, format="json")
 
@@ -43,16 +51,19 @@ class GetOrganizationSentryAppsTest(OrganizationSentryAppsTest):
                     "slug": self.unpublished_app.slug,
                     "scopes": [],
                     "events": [],
+                    "webhookEvents": [],
                     "uuid": self.unpublished_app.uuid,
                     "status": self.unpublished_app.get_status_display(),
                     "webhookUrl": self.unpublished_app.webhook_url,
                     "redirectUrl": self.unpublished_app.redirect_url,
                     "isAlertable": self.unpublished_app.is_alertable,
+                    "isDisabled": self.unpublished_app.is_disabled,
                     "verifyInstall": self.unpublished_app.verify_install,
-                    "clientId": self.unpublished_app.application.client_id,
-                    "clientSecret": self.unpublished_app.application.client_secret,
+                    "clientId": self.unpublished_application.client_id,
+                    "clientSecret": self.unpublished_client_secret,
                     "overview": self.unpublished_app.overview,
                     "allowedOrigins": [],
+                    "webhookHeaders": [],
                     "schema": {},
                     "owner": {"id": self.org.id, "slug": self.org.slug},
                     "featureData": [
@@ -69,7 +80,7 @@ class GetOrganizationSentryAppsTest(OrganizationSentryAppsTest):
             ],
         )
 
-    def test_includes_internal_integrations(self):
+    def test_includes_internal_integrations(self) -> None:
         self.create_project(organization=self.org)
         internal_integration = self.create_internal_integration(organization=self.org)
 
@@ -79,14 +90,21 @@ class GetOrganizationSentryAppsTest(OrganizationSentryAppsTest):
         assert response.status_code == 200
         assert internal_integration.uuid in [a["uuid"] for a in response.data]
 
-    def test_cannot_see_apps_in_other_orgs(self):
+    def test_cannot_see_apps_in_other_orgs(self) -> None:
         self.login_as(user=self.user)
         url = reverse("sentry-api-0-organization-sentry-apps", args=[self.super_org.slug])
         response = self.client.get(url, format="json")
 
         assert response.status_code == 403
 
-    def test_filter_for_internal(self):
+    def test_invalid_status(self) -> None:
+        self.login_as(self.user)
+        response = self.client.get(self.url, {"status": "invalid"})
+
+        assert response.status_code == 400
+        assert response.data == {"detail": "Invalid status"}
+
+    def test_filter_for_internal(self) -> None:
         self.login_as(user=self.user)
         self.create_project(organization=self.org)
         internal_integration = self.create_internal_integration(organization=self.org)

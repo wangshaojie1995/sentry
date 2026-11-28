@@ -1,22 +1,15 @@
-import {Component, useContext} from 'react';
-import {useQuery} from '@tanstack/react-query';
+import {Component} from 'react';
 import type {Location} from 'history';
 
 import type {EventQuery} from 'sentry/actionCreators/events';
-import type {ResponseMeta} from 'sentry/api';
 import {Client} from 'sentry/api';
 import {t} from 'sentry/locale';
-import type {ImmutableEventView, LocationQuery} from 'sentry/utils/discover/eventView';
-import type EventView from 'sentry/utils/discover/eventView';
-import {isAPIPayloadSimilar} from 'sentry/utils/discover/eventView';
-import type {QueryBatching} from 'sentry/utils/performance/contexts/genericQueryBatcher';
-import {PerformanceEventViewContext} from 'sentry/utils/performance/contexts/performanceEventViewContext';
-import type {UseQueryOptions} from 'sentry/utils/queryClient';
+import type {ResponseMeta} from 'sentry/types/api';
 
-import useApi from '../useApi';
-import useOrganization from '../useOrganization';
+import type {EventView, ImmutableEventView, LocationQuery} from './eventView';
+import {isAPIPayloadSimilar} from './eventView';
 
-export interface DiscoverQueryExtras {
+interface DiscoverQueryExtras {
   useOnDemandMetrics?: boolean;
 }
 
@@ -24,12 +17,10 @@ interface _DiscoverQueryExtras {
   queryExtras?: DiscoverQueryExtras;
 }
 export class QueryError extends Error {
-  message: string;
   private originalError: any; // For debugging in case parseError picks a value that doesn't make sense.
   constructor(errorMessage: string, originalError?: any) {
     super(errorMessage);
-
-    this.message = errorMessage;
+    this.name = 'QueryError';
     this.originalError = originalError;
   }
 
@@ -57,11 +48,6 @@ export type GenericChildrenProps<T> = {
   tableData: T | null;
 };
 
-type OptionalContextProps = {
-  eventView?: EventView | ImmutableEventView;
-  orgSlug?: string;
-};
-
 type BaseDiscoverQueryProps = {
   /**
    * Used as the default source for cursor values.
@@ -73,11 +59,6 @@ type BaseDiscoverQueryProps = {
    */
   cursor?: string;
   /**
-   * Appends a raw string to query to be able to sidestep the tokenizer.
-   * @deprecated
-   */
-  forceAppendRawQueryString?: string;
-  /**
    * Record limit to get.
    */
   limit?: number;
@@ -86,14 +67,6 @@ type BaseDiscoverQueryProps = {
    * passed, but cursor will be ignored.
    */
   noPagination?: boolean;
-  options?: Omit<
-    UseQueryOptions<[any, string | undefined, ResponseMeta<any> | undefined], QueryError>,
-    'queryKey' | 'queryFn'
-  >;
-  /**
-   * A container for query batching data and functions.
-   */
-  queryBatching?: QueryBatching;
   /**
    * Extra query parameters to be added.
    */
@@ -107,25 +80,14 @@ type BaseDiscoverQueryProps = {
    * A callback to set an error so that the error can be rendered in parent components
    */
   setError?: (errObject: QueryError | undefined) => void;
-  /**
-   * A flag to skip aborting the request when api.clear() is called, which happens
-   * frequently on component unmounts.
-   */
-  skipAbort?: boolean;
 };
 
-export type DiscoverQueryPropsWithContext = BaseDiscoverQueryProps & OptionalContextProps;
 export type DiscoverQueryProps = BaseDiscoverQueryProps & {
   eventView: EventView | ImmutableEventView;
   orgSlug: string;
 };
 
-type InnerRequestProps<P> = DiscoverQueryProps & P;
-type OuterRequestProps<P> = DiscoverQueryPropsWithContext & P;
-
-export type ReactProps<T> = {
-  children?: (props: GenericChildrenProps<T>) => React.ReactNode;
-};
+type ReactProps<T> = {children?: (props: GenericChildrenProps<T>) => React.ReactNode};
 
 type ComponentProps<T, P> = {
   /**
@@ -148,7 +110,6 @@ type ComponentProps<T, P> = {
    * Allows components to modify the payload before it is set.
    */
   getRequestPayload?: (props: Props<T, P>) => any;
-  options?: BaseDiscoverQueryProps['options'];
   /**
    * An external hook to parse errors in case there are differences for a specific api.
    */
@@ -159,13 +120,9 @@ type ComponentProps<T, P> = {
   shouldRefetchData?: (prevProps: Props<T, P>, props: Props<T, P>) => boolean;
 };
 
-type Props<T, P> = InnerRequestProps<P> & ReactProps<T> & ComponentProps<T, P>;
-type OuterProps<T, P> = OuterRequestProps<P> & ReactProps<T> & ComponentProps<T, P>;
+type Props<T, P> = DiscoverQueryProps & P & ReactProps<T> & ComponentProps<T, P>;
 
-type State<T> = {
-  api: Client;
-  tableFetchID: symbol | undefined;
-} & GenericChildrenProps<T>;
+type State<T> = {api: Client; tableFetchID: symbol | undefined} & GenericChildrenProps<T>;
 
 /**
  * Generic component for discover queries
@@ -191,7 +148,7 @@ class _GenericDiscoverQuery<T, P> extends Component<Props<T, P>, State<T>> {
 
     // or if we've moved from an invalid view state to a valid one,
     const eventViewValidation =
-      prevProps.eventView.isValid() === false && this.props.eventView.isValid();
+      !prevProps.eventView.isValid() && this.props.eventView.isValid();
 
     const shouldRefetchExternal = this.props.shouldRefetchData
       ? this.props.shouldRefetchData(prevProps, this.props)
@@ -226,16 +183,8 @@ class _GenericDiscoverQuery<T, P> extends Component<Props<T, P>, State<T>> {
   };
 
   fetchData = async () => {
-    const {
-      queryBatching,
-      beforeFetch,
-      afterFetch,
-      didFetch,
-      eventView,
-      orgSlug,
-      route,
-      setError,
-    } = this.props;
+    const {beforeFetch, afterFetch, didFetch, eventView, orgSlug, route, setError} =
+      this.props;
     const {api} = this.state;
 
     if (!eventView.isValid()) {
@@ -243,7 +192,7 @@ class _GenericDiscoverQuery<T, P> extends Component<Props<T, P>, State<T>> {
     }
 
     const url = `/organizations/${orgSlug}/${route}/`;
-    const tableFetchID = Symbol(`tableFetchID`);
+    const tableFetchID = Symbol('tableFetchID');
     const apiPayload: Partial<EventQuery & LocationQuery> = getPayload(this.props);
 
     this.setState({isLoading: true, tableFetchID});
@@ -256,9 +205,7 @@ class _GenericDiscoverQuery<T, P> extends Component<Props<T, P>, State<T>> {
     api.clear();
 
     try {
-      const [data, , resp] = await doDiscoverQuery<T>(api, url, apiPayload, {
-        queryBatching,
-      });
+      const [data, , resp] = await doDiscoverQuery<T>(api, url, apiPayload);
 
       if (this.state.tableFetchID !== tableFetchID) {
         // invariant: a different request was initiated after this request
@@ -276,12 +223,7 @@ class _GenericDiscoverQuery<T, P> extends Component<Props<T, P>, State<T>> {
       }));
     } catch (err) {
       const error = this._parseError(err);
-      this.setState({
-        isLoading: false,
-        tableFetchID: undefined,
-        error,
-        tableData: null,
-      });
+      this.setState({isLoading: false, tableFetchID: undefined, error, tableData: null});
       if (setError) {
         setError(error ?? undefined);
       }
@@ -297,151 +239,63 @@ class _GenericDiscoverQuery<T, P> extends Component<Props<T, P>, State<T>> {
       tableData,
       pageLinks,
     };
-    const children: ReactProps<T>['children'] = this.props.children; // Explicitly setting type due to issues with generics and React's children
+    const children = this.props.children; // Explicitly setting type due to issues with generics and React's children
     return children?.(childrenProps);
   }
 }
 
-// Shim to allow us to use generic discover query or any specialization with or without passing org slug or eventview, which are now contexts.
-// This will help keep tests working and we can remove extra uses of context-provided props and update tests as we go.
-export function GenericDiscoverQuery<T, P>(props: OuterProps<T, P>) {
-  const organizationSlug = useOrganization({allowNull: true})?.slug;
-  const performanceEventView = useContext(PerformanceEventViewContext)?.eventView;
-
-  const orgSlug = props.orgSlug ?? organizationSlug;
-  const eventView = props.eventView ?? performanceEventView;
-
-  if (orgSlug === undefined || eventView === undefined) {
-    throw new Error('GenericDiscoverQuery requires both an orgSlug and eventView');
-  }
-
-  const _props: Props<T, P> = {
-    ...props,
-    orgSlug,
-    eventView,
-  };
-  return <_GenericDiscoverQuery<T, P> {..._props} />;
+export function GenericDiscoverQuery<T, P>(props: Props<T, P>) {
+  // TODO(any): HoC prop types not working w/ emotion https://github.com/emotion-js/emotion/issues/3261
+  return <_GenericDiscoverQuery<T, P> {...(props as any)} />;
 }
 
 export type DiscoverQueryRequestParams = Partial<
   EventQuery & LocationQuery & _DiscoverQueryExtras
 >;
 
-type RetryOptions = {
-  statusCodes: number[];
-  tries: number;
-  baseTimeout?: number;
-  timeoutMultiplier?: number;
-};
-
-const BASE_TIMEOUT = 200;
-const TIMEOUT_MULTIPLIER = 2;
-const wait = (duration: any) => new Promise(resolve => setTimeout(resolve, duration));
-
 export async function doDiscoverQuery<T>(
   api: Client,
   url: string,
   params: DiscoverQueryRequestParams,
-  options: {
-    queryBatching?: QueryBatching;
-    retry?: RetryOptions;
-    skipAbort?: boolean;
-  } = {}
+  options: {skipAbort?: boolean} = {}
 ): Promise<[T, string | undefined, ResponseMeta<T> | undefined]> {
-  const {queryBatching, retry, skipAbort} = options;
-  if (queryBatching?.batchRequest) {
-    return queryBatching.batchRequest(api, url, {
-      query: params,
-      includeAllArgs: true,
-    });
-  }
+  const {skipAbort} = options;
 
-  const baseTimeout = retry?.baseTimeout ?? BASE_TIMEOUT;
-  const timeoutMultiplier = retry?.timeoutMultiplier ?? TIMEOUT_MULTIPLIER;
-  const statusCodes = retry?.statusCodes ?? [];
-  const maxTries = retry?.tries ?? 1;
-  let tries = 0;
-  let timeout = 0;
-  let error: any;
-
-  while (tries < maxTries && (!error || statusCodes.includes(error.status))) {
-    if (timeout > 0) {
-      await wait(timeout);
-    }
-    try {
-      tries++;
-      return await api.requestPromise(url, {
-        method: 'GET',
-        includeAllArgs: true,
-        query: {
-          // marking params as any so as to not cause typescript errors
-          ...(params as any),
-        },
-        skipAbort,
-      });
-    } catch (err) {
-      error = err;
-      timeout = baseTimeout * timeoutMultiplier ** (tries - 1);
-    }
-  }
-  throw error;
+  return api.requestPromise(url, {
+    method: 'GET',
+    includeAllArgs: true,
+    query: {
+      // marking params as any so as to not cause typescript errors
+      ...(params as any),
+    },
+    skipAbort,
+  });
 }
 
 function getPayload<T, P>(props: Props<T, P>) {
-  const {
-    cursor,
-    limit,
-    noPagination,
-    referrer,
-    getRequestPayload,
-    eventView,
-    location,
-    forceAppendRawQueryString,
-  } = props;
-  const payload = getRequestPayload
-    ? getRequestPayload(props)
-    : eventView.getEventsAPIPayload(location, forceAppendRawQueryString);
-
-  if (cursor !== undefined) {
-    payload.cursor = cursor;
-  }
-  if (limit) {
-    payload.per_page = limit;
-  }
-  if (noPagination) {
-    payload.noPagination = noPagination;
-  }
-  if (referrer) {
-    payload.referrer = referrer;
-  }
-
-  Object.assign(payload, props.queryExtras ?? {});
-
-  return payload;
+  return addPayloadParams(
+    props,
+    props.getRequestPayload
+      ? props.getRequestPayload(props)
+      : props.eventView.getEventsAPIPayload(props.location)
+  );
 }
 
-export function useGenericDiscoverQuery<T, P>(props: Props<T, P>) {
-  const api = useApi();
-  const {orgSlug, route, options} = props;
-  const url = `/organizations/${orgSlug}/${route}/`;
-  const apiPayload = getPayload<T, P>(props);
+export function getDiscoverQueryPayload(props: DiscoverQueryProps) {
+  return addPayloadParams(props, props.eventView.getEventsAPIPayload(props.location));
+}
 
-  const res = useQuery<[T, string | undefined, ResponseMeta<T> | undefined], QueryError>({
-    queryKey: [route, apiPayload],
-    queryFn: ({signal: _signal}) =>
-      doDiscoverQuery<T>(api, url, apiPayload, {
-        queryBatching: props.queryBatching,
-        skipAbort: props.skipAbort,
-      }),
-    ...options,
-  });
-
+function addPayloadParams<TPayload extends Record<PropertyKey, unknown>>(
+  {cursor, limit, noPagination, referrer, queryExtras}: DiscoverQueryProps,
+  payload: TPayload
+) {
   return {
-    ...res,
-    data: res.data?.[0] ?? undefined,
-    error: parseError(res.error),
-    statusCode: res.data?.[1] ?? undefined,
-    response: res.data?.[2] ?? undefined,
+    ...payload,
+    ...(cursor === undefined ? {} : {cursor}),
+    ...(limit ? {per_page: limit} : {}),
+    ...(noPagination ? {noPagination} : {}),
+    ...(referrer ? {referrer} : {}),
+    ...queryExtras,
   };
 }
 
@@ -463,4 +317,20 @@ export const parseError = (error: any): QueryError | null => {
   return new QueryError(t('An unknown error occurred.'), error);
 };
 
-export default GenericDiscoverQuery;
+export function getQueryErrorMessage(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object' || !('message' in error)) {
+    return undefined;
+  }
+
+  const {message} = error;
+  if (typeof message !== 'string') {
+    return undefined;
+  }
+
+  const trimmed = message.trim();
+  if (!trimmed || trimmed === t('An unknown error occurred.')) {
+    return undefined;
+  }
+
+  return trimmed;
+}

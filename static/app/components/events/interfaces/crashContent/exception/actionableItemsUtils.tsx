@@ -1,7 +1,10 @@
-import type {EventErrorData} from 'sentry/components/events/errorItem';
-import findBestThread from 'sentry/components/events/interfaces/threads/threadSelector/findBestThread';
-import getThreadException from 'sentry/components/events/interfaces/threads/threadSelector/getThreadException';
-import ExternalLink from 'sentry/components/links/externalLink';
+import {useQuery} from '@tanstack/react-query';
+
+import {ExternalLink} from '@sentry/scraps/link';
+
+import {findBestThread} from 'sentry/components/events/interfaces/threads/threadSelector/findBestThread';
+import {getThreadException} from 'sentry/components/events/interfaces/threads/threadSelector/getThreadException';
+import type {EventErrorData} from 'sentry/components/events/interfaces/types';
 import type {HttpProcessingErrors} from 'sentry/constants/eventErrors';
 import {
   CocoaProcessingErrors,
@@ -16,35 +19,21 @@ import type {Image} from 'sentry/types/debugImage';
 import type {Event, ExceptionValue, Thread} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
 import type {Project} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import useOrganization from 'sentry/utils/useOrganization';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {semverCompare} from 'sentry/utils/versions/semverCompare';
 
 const MINIFIED_DATA_JAVA_EVENT_REGEX_MATCH =
-  /^(([\w\$]\.[\w\$]{1,2})|([\w\$]{2}\.[\w\$]\.[\w\$]))(\.|$)/g;
+  /^(([\w$]\.[\w$]{1,2})|([\w$]{2}\.[\w$]\.[\w$]))(\.|$)/g;
 
-export type ActionableItemTypes =
+type ActionableItemTypes =
   | JavascriptProcessingErrors
   | HttpProcessingErrors
   | GenericSchemaErrors
   | ProguardProcessingErrors
   | NativeProcessingErrors;
-
-export const ActionableItemWarning = [
-  ProguardProcessingErrors.PROGUARD_MISSING_LINENO,
-  NativeProcessingErrors.NATIVE_MISSING_OPTIONALLY_BUNDLED_DSYM,
-  NativeProcessingErrors.NATIVE_SYMBOLICATOR_FAILED,
-  NativeProcessingErrors.NATIVE_INTERNAL_FAILURE,
-  GenericSchemaErrors.FUTURE_TIMESTAMP,
-  GenericSchemaErrors.CLOCK_DRIFT,
-  GenericSchemaErrors.PAST_TIMESTAMP,
-  GenericSchemaErrors.VALUE_TOO_LONG,
-  GenericSchemaErrors.INVALID_DATA,
-  GenericSchemaErrors.INVALID_ATTRIBUTE,
-  GenericSchemaErrors.MISSING_ATTRIBUTE,
-];
 
 interface BaseActionableItem {
   data: any;
@@ -224,22 +213,18 @@ export const useFetchProguardMappingFiles = ({
     data: proguardMappingFiles,
     isSuccess,
     isPending,
-  } = useApiQuery<DebugFile[]>(
-    [
-      `/projects/${organization.slug}/${project.slug}/files/dsyms/`,
+  } = useQuery({
+    ...apiOptions.as<DebugFile[]>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/files/dsyms/',
       {
-        query: {
-          query: proGuardImageUuid,
-          file_formats: 'proguard',
-        },
-      },
-    ],
-    {
-      staleTime: Infinity,
-      enabled: shouldFetch,
-      retry: false,
-    }
-  );
+        path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: project.slug},
+        query: {query: proGuardImageUuid, file_formats: 'proguard'},
+        staleTime: Infinity,
+      }
+    ),
+    enabled: shouldFetch,
+    retry: false,
+  });
 
   function getProguardErrorsFromMappingFiles(): EventErrorData[] {
     if (isShare) {

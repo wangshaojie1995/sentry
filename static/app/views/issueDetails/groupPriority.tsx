@@ -1,29 +1,42 @@
+import {useQueryClient} from '@tanstack/react-query';
+
+import {toast} from '@sentry/scraps/toast';
+
 import {bulkUpdate} from 'sentry/actionCreators/group';
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  clearIndicators,
-} from 'sentry/actionCreators/indicator';
 import {GroupPriorityDropdown} from 'sentry/components/badge/groupPriority';
+import {IconCellSignal} from 'sentry/components/badge/iconCellSignal';
+import {CMDKAction} from 'sentry/components/commandPalette/ui/cmdk';
 import {t} from 'sentry/locale';
-import IssueListCacheStore from 'sentry/stores/IssueListCacheStore';
-import {type Group, PriorityLevel} from 'sentry/types/group';
+import {IssueListCacheStore} from 'sentry/stores/IssueListCacheStore';
+import {PriorityLevel, type Group} from 'sentry/types/group';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {getAnalyticsDataForGroup} from 'sentry/utils/events';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useApi} from 'sentry/utils/useApi';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {groupQueryFilter} from './useGroup';
 
 type GroupDetailsPriorityProps = {
   group: Group;
   onChange?: (priority: PriorityLevel) => void;
 };
 
-function GroupPriority({group, onChange}: GroupDetailsPriorityProps) {
+const PRIORITY_BARS: Record<PriorityLevel, 1 | 2 | 3> = {
+  [PriorityLevel.HIGH]: 3,
+  [PriorityLevel.MEDIUM]: 2,
+  [PriorityLevel.LOW]: 1,
+};
+
+const getPriorityUpdateSuccessMessage = (priority: PriorityLevel) =>
+  t('Priority updated to %s', priority);
+
+function useChangePriority(group: Group, onChange?: (priority: PriorityLevel) => void) {
   const api = useApi({persistInFlight: true});
   const organization = useOrganization();
+  const queryClient = useQueryClient();
 
-  const onChangePriority = (priority: PriorityLevel) => {
-    if (priority === group.priority) {
+  return async (nextPriority: PriorityLevel) => {
+    if (nextPriority === group.priority) {
       return;
     }
 
@@ -31,40 +44,43 @@ function GroupPriority({group, onChange}: GroupDetailsPriorityProps) {
       organization,
       ...getAnalyticsDataForGroup(group),
       from_priority: group.priority,
-      to_priority: priority,
+      to_priority: nextPriority,
     });
 
-    addLoadingMessage(t('Saving changes\u2026'));
+    toast.loading(t('Saving changes\u2026'));
     IssueListCacheStore.reset();
 
-    bulkUpdate(
-      api,
-      {
+    try {
+      await bulkUpdate(api, {
         orgId: organization.slug,
         itemIds: [group.id],
-        data: {priority},
+        data: {priority: nextPriority},
         failSilently: true,
         project: [group.project.id],
-      },
-      {
-        success: () => {
-          clearIndicators();
-          onChange?.(priority);
-        },
-        error: () => {
-          clearIndicators();
-          addErrorMessage(t('Unable to update issue priority'));
-        },
-      }
-    );
+      });
+      queryClient.invalidateQueries(
+        groupQueryFilter({organizationSlug: organization.slug, groupId: group.id})
+      );
+      toast.dismiss();
+      toast.success(getPriorityUpdateSuccessMessage(nextPriority));
+      onChange?.(nextPriority);
+    } catch {
+      toast.dismiss();
+      toast.error(t('Unable to update issue priority'));
+    }
   };
+}
+
+export function GroupPriority({group, onChange}: GroupDetailsPriorityProps) {
+  const onChangePriority = useChangePriority(group, onChange);
 
   // We can assume that when there is not `priorityLockedAt`, there were no
   // user edits to the priority.
-  const lastEditedBy = !group.priorityLockedAt ? 'system' : undefined;
+  const lastEditedBy = group.priorityLockedAt ? undefined : 'system';
 
   return (
     <GroupPriorityDropdown
+      disabled={group.issueType === 'metric_issue'}
       groupId={group.id}
       onChange={onChangePriority}
       value={group.priority ?? PriorityLevel.MEDIUM}
@@ -73,4 +89,31 @@ function GroupPriority({group, onChange}: GroupDetailsPriorityProps) {
   );
 }
 
-export default GroupPriority;
+export function GroupPriorityCommandPaletteAction({
+  group,
+}: Pick<GroupDetailsPriorityProps, 'group'>) {
+  const onChangePriority = useChangePriority(group);
+  const priority = group.priority ?? PriorityLevel.MEDIUM;
+
+  return (
+    <CMDKAction
+      display={{
+        label: t('Set Priority'),
+        icon: <IconCellSignal bars={PRIORITY_BARS[priority]} />,
+      }}
+    >
+      <CMDKAction
+        display={{label: t('High'), icon: <IconCellSignal />}}
+        onAction={() => onChangePriority(PriorityLevel.HIGH)}
+      />
+      <CMDKAction
+        display={{label: t('Medium'), icon: <IconCellSignal bars={2} />}}
+        onAction={() => onChangePriority(PriorityLevel.MEDIUM)}
+      />
+      <CMDKAction
+        display={{label: t('Low'), icon: <IconCellSignal bars={1} />}}
+        onAction={() => onChangePriority(PriorityLevel.LOW)}
+      />
+    </CMDKAction>
+  );
+}

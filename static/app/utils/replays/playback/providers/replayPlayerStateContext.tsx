@@ -1,15 +1,11 @@
 import type {Dispatch, ReactNode} from 'react';
 import {createContext, useCallback, useContext, useReducer} from 'react';
-import type {Replayer} from '@sentry-internal/rrweb';
-import {ReplayerEvents} from '@sentry-internal/rrweb';
-import type {
-  PlayerState,
-  SpeedState,
-} from '@sentry-internal/rrweb/typings/replay/machine';
+import type {PlayerState, Replayer, SpeedState} from '@sentry/rrweb';
+import {ReplayerEvents} from '@sentry/rrweb';
 
 import type {ReplayPrefs} from 'sentry/components/replays/preferences/replayPreferences';
 import {uniq} from 'sentry/utils/array/uniq';
-import clamp from 'sentry/utils/number/clamp';
+import {clamp} from 'sentry/utils/number/clamp';
 import type {Dimensions} from 'sentry/utils/replays/types';
 
 type ReplayerAction =
@@ -58,7 +54,7 @@ function createInitialState(): State {
   };
 }
 
-const StateContext = createContext<State>(createInitialState());
+const StateContext = createContext(createInitialState());
 const DispatchContext = createContext<Dispatch<ReplayerAction>>(() => {});
 const UserActionContext = createContext((_action: UserAction) => {});
 
@@ -73,13 +69,11 @@ export function ReplayPlayerStateContextProvider({children}: {children: ReactNod
   );
 
   return (
-    <StateContext.Provider value={state}>
-      <DispatchContext.Provider value={dispatch}>
-        <UserActionContext.Provider value={handleUserAction}>
-          {children}
-        </UserActionContext.Provider>
-      </DispatchContext.Provider>
-    </StateContext.Provider>
+    <StateContext value={state}>
+      <DispatchContext value={dispatch}>
+        <UserActionContext value={handleUserAction}>{children}</UserActionContext>
+      </DispatchContext>
+    </StateContext>
   );
 }
 
@@ -104,10 +98,7 @@ function stateReducer(state: State, replayerAction: ReplayerAction): State {
       );
       applyStateToReplayer(state, replayerAction.replayer, state.replayers.at(0));
 
-      return {
-        ...state,
-        replayers: uniq([...state.replayers, replayerAction.replayer]),
-      };
+      return {...state, replayers: uniq([...state.replayers, replayerAction.replayer])};
     }
     case 'didUnmountPlayer': {
       state.replayerCleanup.get(replayerAction.replayer)?.();
@@ -157,7 +148,7 @@ function stateReducer(state: State, replayerAction: ReplayerAction): State {
       return {...state, currentSpeed: replayerAction.speedState.context.timer.speed};
     default:
       // @ts-expect-error TS(2339): Property 'type' does not exist on type 'never'.
-      throw Error('Unknown action: ' + replayerAction.type);
+      throw new Error('Unknown action: ' + replayerAction.type);
   }
 }
 
@@ -170,14 +161,10 @@ function invokeUserAction(replayer: Replayer, userAction: UserAction): void {
       replayer.pause(replayer.getCurrentTime());
       return;
     case 'setConfigIsSkippingInactive':
-      replayer.setConfig({
-        skipInactive: userAction.isSkippingInactive,
-      });
+      replayer.setConfig({skipInactive: userAction.isSkippingInactive});
       return;
     case 'setConfigPlaybackSpeed':
-      replayer.setConfig({
-        speed: userAction.playbackSpeed,
-      });
+      replayer.setConfig({speed: userAction.playbackSpeed});
       return;
 
     case 'jumpToOffset': {
@@ -201,7 +188,7 @@ function invokeUserAction(replayer: Replayer, userAction: UserAction): void {
       return;
     }
     default:
-      throw Error('Unknown action: ' + (userAction as any).type);
+      throw new Error('Unknown action: ' + (userAction as any).type);
   }
 }
 

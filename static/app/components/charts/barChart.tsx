@@ -1,25 +1,25 @@
 import {useMemo} from 'react';
 import type {BarSeriesOption} from 'echarts';
 
-import type {Series} from 'sentry/types/echarts';
+import type {ReactEchartsRef, Series} from 'sentry/types/echarts';
 
-import BarSeries from './series/barSeries';
+import {createBarSeries} from './series/barSeries';
 import type {BaseChartProps} from './baseChart';
-import BaseChart from './baseChart';
+import {BaseChart} from './baseChart';
 
 export interface BarChartSeries
-  extends Omit<BarSeriesOption, 'data' | 'color' | 'id'>,
-    Series {}
+  extends Omit<BarSeriesOption, 'data' | 'color' | 'id'>, Series {}
 
 export interface BarChartProps extends BaseChartProps {
   series: BarChartSeries[];
   animation?: boolean;
   barOpacity?: number;
   hideZeros?: boolean;
+  ref?: React.Ref<ReactEchartsRef>;
   stacked?: boolean;
 }
 
-export function transformToBarSeries({
+function transformToBarSeries({
   barOpacity = 1,
   series,
   stacked,
@@ -27,7 +27,7 @@ export function transformToBarSeries({
   animation,
 }: Pick<BarChartProps, 'barOpacity' | 'hideZeros' | 'series' | 'stacked' | 'animation'>) {
   return series.map(({seriesName, data, ...options}) =>
-    BarSeries({
+    createBarSeries({
       name: seriesName,
       stack: stacked ? 'stack1' : undefined,
       data: data?.map(({value, name, itemStyle}) => {
@@ -61,6 +61,7 @@ export function transformToBarSeries({
 
 const EMPTY_AXIS = {};
 export function BarChart({
+  ref,
   barOpacity,
   hideZeros,
   series,
@@ -78,5 +79,13 @@ export function BarChart({
     return option;
   }, [xAxis]);
 
-  return <BaseChart {...props} xAxis={xAxisOptions} series={transformedSeries} />;
+  return (
+    <BaseChart
+      {...props}
+      animation={animation}
+      ref={ref}
+      xAxis={xAxisOptions}
+      series={transformedSeries}
+    />
+  );
 }

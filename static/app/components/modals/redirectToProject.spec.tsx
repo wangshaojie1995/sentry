@@ -1,41 +1,30 @@
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {act, renderGlobalModal} from 'sentry-test/reactTestingLibrary';
 
-import {openModal} from 'sentry/actionCreators/modal';
-import {RedirectToProjectModal} from 'sentry/components/modals/redirectToProject';
+import {openModal} from '@sentry/scraps/modal';
 
-jest.unmock('sentry/utils/recreateRoute');
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
 
-describe('RedirectToProjectModal', function () {
-  jest.useFakeTimers();
+import {RedirectToProjectModal} from './redirectToProject';
 
-  it('has timer to redirect to new slug after mounting', function () {
-    const {routerProps} = initializeOrg({
-      router: {
-        routes: [
-          {path: '/', childRoutes: []},
-          {name: 'Organizations', path: ':orgId/', childRoutes: []},
-          {name: 'Projects', path: ':projectId/', childRoutes: []},
-        ],
-        params: {orgId: 'org-slug', projectId: 'project-slug'},
-      },
-    });
+jest.mock('sentry/utils/recreateRoute', () => ({
+  recreateRoute: jest.fn(() => '/org-slug/new-slug/'),
+}));
 
-    jest.spyOn(window.location, 'assign').mockImplementation(() => {});
+describe('RedirectToProjectModal', () => {
+  it('has timer to redirect to new slug after mounting', () => {
+    jest.useFakeTimers();
 
     renderGlobalModal();
 
     act(() =>
-      openModal(modalProps => (
-        <RedirectToProjectModal {...modalProps} {...routerProps} slug="new-slug" />
-      ))
+      openModal(modalProps => <RedirectToProjectModal {...modalProps} slug="new-slug" />)
     );
 
     act(() => jest.advanceTimersByTime(4900));
-    expect(window.location.assign).not.toHaveBeenCalled();
+    expect(testableWindowLocation.assign).not.toHaveBeenCalled();
 
     act(() => jest.advanceTimersByTime(200));
-    expect(window.location.assign).toHaveBeenCalledTimes(1);
-    expect(window.location.assign).toHaveBeenCalledWith('/org-slug/new-slug/');
+    expect(testableWindowLocation.assign).toHaveBeenCalledTimes(1);
+    expect(testableWindowLocation.assign).toHaveBeenCalledWith('/org-slug/new-slug/');
   });
 });

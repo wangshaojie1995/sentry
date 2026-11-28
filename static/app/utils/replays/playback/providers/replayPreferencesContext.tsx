@@ -24,19 +24,14 @@ export function ReplayPreferencesContextProvider({
 
   const setPrefs = useCallback(
     (config: Partial<ReplayPrefs>) => {
-      const updated = {
-        ...prefsStrategy.get(),
-        ...config,
-      };
+      const updated = {...prefsStrategy.get(), ...config};
       prefsStrategy.set(updated);
       setState(updated);
     },
     [prefsStrategy]
   );
 
-  return (
-    <StateContext.Provider value={[state, setPrefs]}>{children}</StateContext.Provider>
-  );
+  return <StateContext value={[state, setPrefs]}>{children}</StateContext>;
 }
 
 export function useReplayPrefs() {

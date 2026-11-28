@@ -1,24 +1,20 @@
 import {useCallback, useEffect} from 'react';
 
-import {SidebarPanelKey} from 'sentry/components/sidebar/types';
-import SidebarPanelStore from 'sentry/stores/sidebarPanelStore';
-import useSelectedProjectsHaveField from 'sentry/utils/project/useSelectedProjectsHaveField';
+import {
+  OnboardingDrawerKey,
+  OnboardingDrawerStore,
+} from 'sentry/stores/onboardingDrawerStore';
+import {useSelectedProjectsHaveField} from 'sentry/utils/project/useSelectedProjectsHaveField';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 export const CRASH_REPORT_HASH = '#crashreport-sidequest';
-export const FEEDBACK_HASH = '#feedback-sidequest';
+const FEEDBACK_HASH = '#feedback-sidequest';
 
-export default function useHaveSelectedProjectsSetupFeedback() {
+export function useHaveSelectedProjectsSetupFeedback() {
   const {hasField: hasSetupOneFeedback, fetching} =
     useSelectedProjectsHaveField('hasFeedbacks');
   return {hasSetupOneFeedback, fetching};
-}
-
-export function useHaveSelectedProjectsSetupNewFeedback() {
-  const {hasField: hasSetupNewFeedback, fetching} =
-    useSelectedProjectsHaveField('hasNewFeedbacks');
-  return {hasSetupNewFeedback, fetching};
 }
 
 export function useFeedbackOnboardingSidebarPanel() {
@@ -27,21 +23,22 @@ export function useFeedbackOnboardingSidebarPanel() {
 
   useEffect(() => {
     if (location.hash === FEEDBACK_HASH || location.hash === CRASH_REPORT_HASH) {
-      SidebarPanelStore.activatePanel(SidebarPanelKey.FEEDBACK_ONBOARDING);
+      OnboardingDrawerStore.open(OnboardingDrawerKey.FEEDBACK_ONBOARDING);
     }
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
   }, [location.hash, organization]);
 
   const activateSidebar = useCallback((event: {preventDefault: () => void}) => {
     event.preventDefault();
     window.location.hash = FEEDBACK_HASH;
-    SidebarPanelStore.activatePanel(SidebarPanelKey.FEEDBACK_ONBOARDING);
+    OnboardingDrawerStore.open(OnboardingDrawerKey.FEEDBACK_ONBOARDING);
   }, []);
 
   const activateSidebarIssueDetails = useCallback(
     (event: {preventDefault: () => void}) => {
       event.preventDefault();
       window.location.hash = CRASH_REPORT_HASH;
-      SidebarPanelStore.activatePanel(SidebarPanelKey.FEEDBACK_ONBOARDING);
+      OnboardingDrawerStore.open(OnboardingDrawerKey.FEEDBACK_ONBOARDING);
     },
     []
   );

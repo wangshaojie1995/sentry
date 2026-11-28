@@ -1,12 +1,13 @@
-import {useCallback} from 'react';
+import {useCallback, useMemo} from 'react';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
 
 import type {Client} from 'sentry/api';
 import type {Organization, OrganizationSummary} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {defined} from 'sentry/utils/defined';
 import {promptIsDismissed} from 'sentry/utils/promptIsDismissed';
-import type {ApiQueryKey, UseApiQueryOptions} from 'sentry/utils/queryClient';
-import {setApiQueryData, useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
+import {useApi} from 'sentry/utils/useApi';
 
 type PromptsUpdateParams = {
   /**
@@ -25,7 +26,9 @@ type PromptsUpdateParams = {
  * Update the status of a prompt
  */
 export function promptsUpdate(api: Client, params: PromptsUpdateParams) {
-  const url = `/organizations/${params.organization.slug}/prompts-activity/`;
+  const url = getApiUrl('/organizations/$organizationIdOrSlug/prompts-activity/', {
+    path: {organizationIdOrSlug: params.organization.slug},
+  });
   return api.requestPromise(url, {
     method: 'PUT',
     data: {
@@ -42,17 +45,19 @@ type PromptCheckParams = {
    * The prompt feature name
    */
   feature: string | string[];
+  organization: OrganizationSummary;
+};
+
+type PromptCheckHookParams = {
+  feature: string | string[];
   organization: OrganizationSummary | null;
-  /**
-   * The numeric project ID as a string
-   */
   projectId?: string;
 };
 
 /**
  * Raw response data from the endpoint
  */
-export type PromptResponseItem = {
+type PromptResponseItem = {
   /**
    * Time since dismissed
    */
@@ -62,9 +67,9 @@ export type PromptResponseItem = {
    */
   snoozed_ts?: number;
 };
-export type PromptResponse = {
+type PromptResponse = {
   data?: PromptResponseItem;
-  features?: {[key: string]: PromptResponseItem};
+  features?: Record<string, PromptResponseItem>;
 };
 
 /**
@@ -88,15 +93,9 @@ export async function promptsCheck(
   api: Client,
   params: PromptCheckParams
 ): Promise<PromptData> {
-  const query = {
-    feature: params.feature,
-    organization_id: params.organization?.id,
-    ...(params.projectId === undefined ? {} : {project_id: params.projectId}),
-  };
-  const url = `/organizations/${params.organization?.slug}/prompts-activity/`;
-  const response: PromptResponse = await api.requestPromise(url, {
-    query,
-  });
+  const query = {feature: params.feature};
+  const url = `/organizations/${params.organization.slug}/prompts-activity/`;
+  const response: PromptResponse = await api.requestPromise(url, {query});
 
   if (response?.data) {
     return {
@@ -108,31 +107,159 @@ export async function promptsCheck(
   return null;
 }
 
-export const makePromptsCheckQueryKey = ({
+const makePromptsCheckApiOptions = ({
   feature,
   organization,
   projectId,
-}: PromptCheckParams): ApiQueryKey => {
-  const url = `/organizations/${organization?.slug}/prompts-activity/`;
-  return [
-    url,
-    {query: {feature, organization_id: organization?.id, project_id: projectId}},
-  ];
-};
-
-export function usePromptsCheck(
-  {feature, organization, projectId}: PromptCheckParams,
-  {enabled = true, ...options}: Partial<UseApiQueryOptions<PromptResponse>> = {}
-) {
-  return useApiQuery<PromptResponse>(
-    makePromptsCheckQueryKey({feature, organization, projectId}),
+}: PromptCheckHookParams) => {
+  return apiOptions.as<PromptResponse>()(
+    '/organizations/$organizationIdOrSlug/prompts-activity/',
     {
+      path: {organizationIdOrSlug: organization?.slug!},
+      query: {feature, project_id: projectId},
       staleTime: 120000,
-      retry: false,
-      enabled: defined(organization) && enabled,
-      ...options,
     }
   );
+};
+
+function usePromptsCheck(
+  {feature, organization, projectId}: PromptCheckHookParams,
+  {enabled = true}: PromptQueryOptions = {}
+) {
+  return useQuery({
+    ...makePromptsCheckApiOptions({feature, organization, projectId}),
+    retry: false,
+    enabled: defined(organization) && enabled,
+  });
+}
+
+/**
+ * Get the status of many prompts in a single query
+ */
+export function usePrompts({
+  features,
+  organization,
+  daysToSnooze,
+  options,
+  isDismissed = promptIsDismissed,
+}: {
+  features: string[];
+  organization: Organization | null;
+  daysToSnooze?: number;
+  isDismissed?: (prompt: PromptData, daysToSnooze?: number) => boolean;
+  options?: PromptQueryOptions;
+}) {
+  const api = useApi({persistInFlight: true});
+  const prompts = usePromptsCheck({feature: features, organization}, options);
+  const queryClient = useQueryClient();
+  const isPromptDismissed = useMemo(() => {
+    if (prompts.isSuccess) {
+      return features.reduce<Record<string, boolean>>((acc, feature) => {
+        const prompt = prompts.data.features?.[feature];
+        acc[feature] = isDismissed(
+          {dismissedTime: prompt?.dismissed_ts, snoozedTime: prompt?.snoozed_ts},
+          daysToSnooze
+        );
+        return acc;
+      }, {});
+    }
+    return {};
+  }, [prompts.isSuccess, prompts.data, features, daysToSnooze, isDismissed]);
+
+  const dismissPrompt = useCallback(
+    (feature: string) => {
+      if (!organization) {
+        return;
+      }
+      promptsUpdate(api, {organization, feature, status: 'dismissed'});
+
+      // Update cached query data
+      // Will set prompt to dismissed
+      queryClient.setQueryData(
+        makePromptsCheckApiOptions({organization, feature: features}).queryKey,
+        previous => {
+          const existingData = previous?.json;
+
+          const dismissedTs = Date.now() / 1000;
+          return {
+            ...previous,
+            headers: previous?.headers ?? {},
+            json: {
+              data: {dismissed_ts: dismissedTs},
+              features: {
+                ...existingData?.features,
+                [feature]: {dismissed_ts: dismissedTs},
+              },
+            },
+          };
+        }
+      );
+    },
+    [api, organization, queryClient, features]
+  );
+
+  const snoozePrompt = useCallback(
+    (feature: string) => {
+      if (!organization) {
+        return;
+      }
+      promptsUpdate(api, {organization, feature, status: 'snoozed'});
+
+      // Update cached query data
+      // Will set prompt to snoozed
+      queryClient.setQueryData(
+        makePromptsCheckApiOptions({organization, feature: features}).queryKey,
+        previous => {
+          const existingData = previous?.json;
+
+          const snoozedTs = Date.now() / 1000;
+          return {
+            ...previous,
+            headers: previous?.headers ?? {},
+            json: {
+              data: {snoozed_ts: snoozedTs},
+              features: {...existingData?.features, [feature]: {snoozed_ts: snoozedTs}},
+            },
+          };
+        }
+      );
+    },
+    [api, organization, queryClient, features]
+  );
+
+  const showPrompt = useCallback(
+    (feature: string) => {
+      if (!organization) {
+        return;
+      }
+      promptsUpdate(api, {organization, feature, status: 'visible'});
+
+      // Update cached query data
+      // Will clear the status/timestamps of a prompt that is dismissed or snoozed
+      queryClient.setQueryData(
+        makePromptsCheckApiOptions({organization, feature: features}).queryKey,
+        previous => {
+          const existingData = previous?.json;
+
+          return {
+            ...previous,
+            headers: previous?.headers ?? {},
+            json: {data: {}, features: {...existingData?.features, [feature]: {}}},
+          };
+        }
+      );
+    },
+    [api, organization, queryClient, features]
+  );
+
+  return {
+    isLoading: prompts.isPending,
+    isError: prompts.isError,
+    isPromptDismissed,
+    dismissPrompt,
+    snoozePrompt,
+    showPrompt,
+  };
 }
 
 export function usePrompt({
@@ -145,7 +272,7 @@ export function usePrompt({
   feature: string;
   organization: Organization | null;
   daysToSnooze?: number;
-  options?: Partial<UseApiQueryOptions<PromptResponse>>;
+  options?: PromptQueryOptions;
   projectId?: string;
 }) {
   const api = useApi({persistInFlight: true});
@@ -166,27 +293,22 @@ export function usePrompt({
     if (!organization) {
       return;
     }
-    promptsUpdate(api, {
-      organization,
-      projectId,
-      feature,
-      status: 'dismissed',
-    });
+
+    promptsUpdate(api, {organization, projectId, feature, status: 'dismissed'});
 
     // Update cached query data
     // Will set prompt to dismissed
-    setApiQueryData<PromptResponse>(
-      queryClient,
-      makePromptsCheckQueryKey({
-        organization,
-        feature,
-        projectId,
-      }),
-      () => {
-        const dimissedTs = new Date().getTime() / 1000;
+    queryClient.setQueryData(
+      makePromptsCheckApiOptions({organization, feature, projectId}).queryKey,
+      previous => {
+        const dismissedTs = Date.now() / 1000;
         return {
-          data: {dismissed_ts: dimissedTs},
-          features: {[feature]: {dismissed_ts: dimissedTs}},
+          ...previous,
+          headers: previous?.headers ?? {},
+          json: {
+            data: {dismissed_ts: dismissedTs},
+            features: {[feature]: {dismissed_ts: dismissedTs}},
+          },
         };
       }
     );
@@ -196,27 +318,21 @@ export function usePrompt({
     if (!organization) {
       return;
     }
-    promptsUpdate(api, {
-      organization,
-      projectId,
-      feature,
-      status: 'snoozed',
-    });
+    promptsUpdate(api, {organization, projectId, feature, status: 'snoozed'});
 
     // Update cached query data
     // Will set prompt to snoozed
-    setApiQueryData<PromptResponse>(
-      queryClient,
-      makePromptsCheckQueryKey({
-        organization,
-        feature,
-        projectId,
-      }),
-      () => {
-        const snoozedTs = new Date().getTime() / 1000;
+    queryClient.setQueryData(
+      makePromptsCheckApiOptions({organization, feature, projectId}).queryKey,
+      previous => {
+        const snoozedTs = Date.now() / 1000;
         return {
-          data: {snoozed_ts: snoozedTs},
-          features: {[feature]: {snoozed_ts: snoozedTs}},
+          ...previous,
+          headers: previous?.headers ?? {},
+          json: {
+            data: {snoozed_ts: snoozedTs},
+            features: {[feature]: {snoozed_ts: snoozedTs}},
+          },
         };
       }
     );
@@ -226,26 +342,17 @@ export function usePrompt({
     if (!organization) {
       return;
     }
-    promptsUpdate(api, {
-      organization,
-      projectId,
-      feature,
-      status: 'visible',
-    });
+    promptsUpdate(api, {organization, projectId, feature, status: 'visible'});
 
     // Update cached query data
     // Will clear the status/timestamps of a prompt that is dismissed or snoozed
-    setApiQueryData<PromptResponse>(
-      queryClient,
-      makePromptsCheckQueryKey({
-        organization,
-        feature,
-        projectId,
-      }),
-      () => {
+    queryClient.setQueryData(
+      makePromptsCheckApiOptions({organization, feature, projectId}).queryKey,
+      previous => {
         return {
-          data: {},
-          features: {[feature]: {}},
+          ...previous,
+          headers: previous?.headers ?? {},
+          json: {data: {}, features: {[feature]: {}}},
         };
       }
     );
@@ -254,6 +361,7 @@ export function usePrompt({
   return {
     isLoading: prompt.isPending,
     isError: prompt.isError,
+    data: prompt.data?.data,
     isPromptDismissed,
     dismissPrompt,
     snoozePrompt,
@@ -267,25 +375,16 @@ export function usePrompt({
 export async function batchedPromptsCheck<T extends readonly string[]>(
   api: Client,
   features: T,
-  params: {
-    organization: OrganizationSummary;
-    projectId?: string;
-  }
-): Promise<{[key in T[number]]: PromptData}> {
-  const query = {
-    feature: features,
-    organization_id: params.organization.id,
-    ...(params.projectId === undefined ? {} : {project_id: params.projectId}),
-  };
+  params: {organization: OrganizationSummary}
+): Promise<Record<T[number], PromptData>> {
+  const query = {feature: features};
   const url = `/organizations/${params.organization.slug}/prompts-activity/`;
-  const response: PromptResponse = await api.requestPromise(url, {
-    query,
-  });
+  const response: PromptResponse = await api.requestPromise(url, {query});
   const responseFeatures = response?.features;
 
-  const result: {[key in T[number]]?: PromptData} = {};
+  const result: Partial<Record<T[number], PromptData>> = {};
   if (!responseFeatures) {
-    return result as {[key in T[number]]: PromptData};
+    return result as Record<T[number], PromptData>;
   }
   for (const featureName of features) {
     const item = responseFeatures[featureName];
@@ -298,5 +397,7 @@ export async function batchedPromptsCheck<T extends readonly string[]>(
       (result as any)[featureName] = null;
     }
   }
-  return result as {[key in T[number]]: PromptData};
+  return result as Record<T[number], PromptData>;
 }
+
+type PromptQueryOptions = {enabled?: boolean};

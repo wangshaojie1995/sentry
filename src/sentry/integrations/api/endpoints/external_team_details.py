@@ -1,6 +1,7 @@
 import logging
 from typing import Any
 
+from django.http import Http404
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.request import Request
@@ -8,31 +9,37 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.team import TeamEndpoint
 from sentry.api.serializers import serialize
+from sentry.api.utils import to_valid_int_id
 from sentry.apidocs.constants import RESPONSE_BAD_REQUEST, RESPONSE_FORBIDDEN, RESPONSE_NO_CONTENT
 from sentry.apidocs.examples.integration_examples import IntegrationExamples
 from sentry.apidocs.parameters import GlobalParams, OrganizationParams
+from sentry.apidocs.response_types import ValidationErrorResponse, as_validation_errors
 from sentry.integrations.api.bases.external_actor import (
     ExternalActorEndpointMixin,
     ExternalTeamSerializer,
 )
-from sentry.integrations.api.serializers.models.external_actor import ExternalActorSerializer
+from sentry.integrations.api.serializers.models.external_actor import (
+    ExternalActorResponse,
+    ExternalActorSerializer,
+)
 from sentry.integrations.models.external_actor import ExternalActor
 from sentry.models.team import Team
 
 logger = logging.getLogger(__name__)
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 @extend_schema(tags=["Integrations"])
 class ExternalTeamDetailsEndpoint(TeamEndpoint, ExternalActorEndpointMixin):
     publish_status = {
         "DELETE": ApiPublishStatus.PUBLIC,
         "PUT": ApiPublishStatus.PUBLIC,
     }
-    owner = ApiOwner.ENTERPRISE
+    idempotent_methods = frozenset({"PUT"})
+    owner = ApiOwner.INTEGRATION_PLATFORM
 
     def convert_args(
         self,
@@ -46,13 +53,31 @@ class ExternalTeamDetailsEndpoint(TeamEndpoint, ExternalActorEndpointMixin):
         args, kwargs = super().convert_args(
             request, organization_id_or_slug, team_id_or_slug, *args, **kwargs
         )
-        kwargs["external_team"] = self.get_external_actor_or_404(
-            external_team_id, kwargs["team"].organization
+        team = kwargs["team"]
+        external_teams = ExternalActor.objects.filter(
+            organization_id=team.organization_id, team__isnull=False
         )
+        # The settings UI remaps via PUT to the destination team's URL with the existing
+        # mapping ID. Allow that lookup, then check the current team's permissions below.
+        # DELETE must only operate on mappings belonging to the URL team.
+        if request.method != "PUT":
+            external_teams = external_teams.filter(team_id=team.id)
+
+        try:
+            external_team = external_teams.select_related("team__organization").get(
+                id=to_valid_int_id("external_team_id", external_team_id, raise_404=True)
+            )
+        except ExternalActor.DoesNotExist:
+            raise Http404
+
+        if external_team.team_id != team.id:
+            self.check_object_permissions(request, external_team.team)
+        kwargs["external_team"] = external_team
         return args, kwargs
 
     @extend_schema(
-        operation_id="Update an External Team",
+        operation_id="updateTeamExternalTeam",
+        summary="Update an External Team",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             GlobalParams.TEAM_ID_OR_SLUG,
@@ -66,11 +91,16 @@ class ExternalTeamDetailsEndpoint(TeamEndpoint, ExternalActorEndpointMixin):
         },
         examples=IntegrationExamples.EXTERNAL_TEAM_CREATE,
     )
-    def put(self, request: Request, team: Team, external_team: ExternalActor) -> Response:
+    def put(
+        self, request: Request, team: Team, external_team: ExternalActor
+    ) -> Response[ExternalActorResponse] | Response[ValidationErrorResponse]:
         """
         Update a team in an external provider that is currently linked to a Sentry team.
         """
         self.assert_has_feature(request, team.organization)
+
+        if "teamId" in request.data:
+            del request.data["teamId"]
 
         serializer = ExternalTeamSerializer(
             instance=external_team,
@@ -79,16 +109,20 @@ class ExternalTeamDetailsEndpoint(TeamEndpoint, ExternalActorEndpointMixin):
             context={"organization": team.organization},
         )
         if serializer.is_valid():
-            updated_external_team = serializer.save()
+            updated_external_team: ExternalActor = serializer.save()
 
             return Response(
-                serialize(updated_external_team, request.user), status=status.HTTP_200_OK
+                serialize(
+                    updated_external_team, request.user, serializer=ExternalActorSerializer()
+                ),
+                status=status.HTTP_200_OK,
             )
 
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return Response(as_validation_errors(serializer), status=status.HTTP_400_BAD_REQUEST)
 
     @extend_schema(
-        operation_id="Delete an External Team",
+        operation_id="deleteTeamExternalTeam",
+        summary="Delete an External Team",
         parameters=[
             GlobalParams.ORG_ID_OR_SLUG,
             GlobalParams.TEAM_ID_OR_SLUG,
@@ -101,7 +135,7 @@ class ExternalTeamDetailsEndpoint(TeamEndpoint, ExternalActorEndpointMixin):
             403: RESPONSE_FORBIDDEN,
         },
     )
-    def delete(self, request: Request, team: Team, external_team: ExternalActor) -> Response:
+    def delete(self, request: Request, team: Team, external_team: ExternalActor) -> Response[None]:
         """
         Delete the link between a team from an external provider and a Sentry team.
         """

@@ -1,7 +1,5 @@
 ---
-created: '2024-11-08T22:03:16.573246+00:00'
-creator: sentry
-source: tests/sentry/grouping/test_fingerprinting.py
+source: tests/sentry/grouping/test_fingerprinting.py::test_event_hash_variant
 ---
 config:
   rules:
@@ -12,15 +10,18 @@ config:
     matchers:
     - - message
       - \{\[\*\?\]\}
-    text: message:"\{\[\*\?\]\}" -> "escaped{{ message }}"
+    text: message:"\{\[\*\?\]\}" -> "escaped", "{{ message }}"
   version: 1
 fingerprint:
 - escaped
 - '{{ message }}'
 title: '{[*?]}'
 variants:
-  custom_fingerprint:
-    matched_rule: message:"\{\[\*\?\]\}" -> "escaped{{ message }}"
+  custom_server_fingerprint:
+    contributes: true
+    hint: null
+    key: custom_server_fingerprint
+    matched_rule: message:"\{\[\*\?\]\}" -> "escaped", "{{ message }}"
     type: custom_fingerprint
     values:
     - escaped
@@ -28,5 +29,8 @@ variants:
   default:
     component:
       contributes: false
-      hint: custom fingerprint takes precedence
+      hint: ignored because custom server fingerprint takes precedence
+    contributes: false
+    hint: ignored because custom server fingerprint takes precedence
+    key: message
     type: component

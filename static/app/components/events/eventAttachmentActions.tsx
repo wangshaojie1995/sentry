@@ -1,12 +1,21 @@
+import {IconDelete} from '@sentry/icons/delete';
+import {IconDownload} from '@sentry/icons/download';
+import {IconShow} from '@sentry/icons/show';
+
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {Grid} from '@sentry/scraps/layout';
+
 import {useRole} from 'sentry/components/acl/useRole';
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import Confirm from 'sentry/components/confirm';
-import {hasInlineAttachmentRenderer} from 'sentry/components/events/attachmentViewers/previewAttachmentTypes';
-import {IconDelete, IconDownload, IconShow} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import type {IssueAttachment} from 'sentry/types/group';
-import useOrganization from 'sentry/utils/useOrganization';
+import {resolveHostname} from 'sentry/utils/api/resolveHostname';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+import {
+  hasInlineAttachmentRenderer,
+  isAttachmentTooLargeForPreview,
+} from './attachmentViewers/previewAttachmentTypes';
 
 type Props = {
   attachment: IssueAttachment;
@@ -17,7 +26,7 @@ type Props = {
   withPreviewButton?: boolean;
 };
 
-function EventAttachmentActions({
+export function EventAttachmentActions({
   attachment,
   projectSlug,
   withPreviewButton,
@@ -27,25 +36,33 @@ function EventAttachmentActions({
 }: Props) {
   const organization = useOrganization();
   const {hasRole: hasAttachmentRole} = useRole({role: 'attachmentsRole'});
-  const url = `/api/0/projects/${organization.slug}/${projectSlug}/events/${attachment.event_id}/attachments/${attachment.id}/`;
+  const url = resolveHostname(
+    `/api/0/projects/${organization.slug}/${projectSlug}/events/${attachment.event_id}/attachments/${attachment.id}/`
+  );
   const hasPreview = hasInlineAttachmentRenderer(attachment);
+  const isTooLarge = isAttachmentTooLargeForPreview(attachment);
+  const canPreview = hasPreview && !isTooLarge;
 
   return (
-    <ButtonBar gap={1}>
+    <Grid flow="column" align="center" gap="md">
       {withPreviewButton && (
         <Button
           size="xs"
-          disabled={!hasAttachmentRole || !hasPreview}
-          priority={previewIsOpen ? 'primary' : 'default'}
+          disabled={!hasAttachmentRole || !canPreview}
+          variant={previewIsOpen ? 'primary' : 'secondary'}
           icon={<IconShow />}
           onClick={onPreviewClick}
-          title={
-            !hasAttachmentRole
-              ? t('Insufficient permissions to preview attachments')
-              : !hasPreview
-                ? t('This attachment cannot be previewed')
-                : undefined
-          }
+          tooltipProps={{
+            title: hasAttachmentRole
+              ? canPreview
+                ? undefined
+                : hasPreview
+                  ? isTooLarge
+                    ? t('This file is too large to preview')
+                    : t('This attachment cannot be previewed')
+                  : t('This attachment cannot be previewed')
+              : t('Insufficient permissions to preview attachments'),
+          }}
         >
           {t('Preview')}
         </Button>
@@ -55,11 +72,11 @@ function EventAttachmentActions({
         icon={<IconDownload />}
         href={hasAttachmentRole ? `${url}?download=1` : ''}
         disabled={!hasAttachmentRole}
-        title={
-          hasAttachmentRole
+        tooltipProps={{
+          title: hasAttachmentRole
             ? t('Download')
-            : t('Insufficient permissions to download attachments')
-        }
+            : t('Insufficient permissions to download attachments'),
+        }}
         aria-label={t('Download')}
       />
       <Confirm
@@ -74,15 +91,13 @@ function EventAttachmentActions({
           icon={<IconDelete />}
           aria-label={t('Delete')}
           disabled={!hasAttachmentRole}
-          title={
-            hasAttachmentRole
+          tooltipProps={{
+            title: hasAttachmentRole
               ? t('Delete')
-              : t('Insufficient permissions to delete attachments')
-          }
+              : t('Insufficient permissions to delete attachments'),
+          }}
         />
       </Confirm>
-    </ButtonBar>
+    </Grid>
   );
 }
-
-export default EventAttachmentActions;

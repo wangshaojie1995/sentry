@@ -1,36 +1,41 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useQueryClient, type Query, type UseQueryOptions} from '@tanstack/react-query';
 
-import type {ApiResult} from 'sentry/api';
-import {defined} from 'sentry/utils';
 import {uniq} from 'sentry/utils/array/uniq';
-import type {ApiQueryKey} from 'sentry/utils/queryClient';
-import {fetchDataQuery, QueryObserver, useQueryClient} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
+import {defined} from 'sentry/utils/defined';
+
+import {type ApiResponse} from './apiFetch';
+import {
+  parseQueryKey,
+  safeParseQueryKey,
+  type ApiQueryKey,
+  type ParsedQueryKey,
+} from './apiQueryKey';
 
 const BUFFER_WAIT_MS = 20;
 
-type Subscription = () => void;
-
-interface Props<AggregatableQueryKey, Data> {
+interface Props<AggregatableQueryKey, Data, ResponseData = Data> {
   /**
    * The queryKey reducer
    *
-   * Takes the buffered "aggregates" and outputs an ApiQueryKey.
+   * Takes the buffered "aggregates" and outputs queryOptions.
    * Must not have side-effects.
    */
-  getQueryKey: (ids: readonly AggregatableQueryKey[]) => ApiQueryKey;
+  getQueryOptions: (
+    ids: readonly AggregatableQueryKey[]
+  ) => UseQueryOptions<ApiResponse<ResponseData>, Error, ResponseData, ApiQueryKey>;
 
   /**
    * Data reducer, to integrate new requests with the previous state
    */
   responseReducer: (
     prevState: undefined | Data,
-    result: ApiResult,
+    result: ApiResponse<ResponseData>,
     aggregates: readonly AggregatableQueryKey[]
   ) => undefined | Data;
 
   /**
-   * Maximun number of items to keep in the buffer before flushing
+   * Maximum number of items to keep in the buffer before flushing
    *
    * Default: 50
    */
@@ -38,9 +43,10 @@ interface Props<AggregatableQueryKey, Data> {
 
   /**
    * Optional key for caching requested and in-flight aggregates.
-   * Cache keys shoudl be unique across every useAggregatedQueryKeys callsites.
+   * Cache keys should be unique across every useAggregatedQueryKeys callsite.
    *
-   * Defaults to the first index of the queryKey result.
+   * Callsites without a cacheKey share their queue with every other
+   * keyless callsite for the same url.
    */
   cacheKey?: string;
 
@@ -48,10 +54,20 @@ interface Props<AggregatableQueryKey, Data> {
    * Optional callback, should an error happen while fetching or reducing the data
    */
   onError?: (error: Error) => void;
+
+  /** Restrict which query keys can contribute cached responses. */
+  queryFilter?: (parsedQueryKey: ParsedQueryKey) => boolean;
 }
 
-function isQueryKeyInList<AggregatableQueryKey>(queryList: AggregatableQueryKey[]) {
-  return ({queryKey}: any) => queryList.includes(queryKey[4] as AggregatableQueryKey);
+/**
+ * Sentinel entries are keyed `['aggregate', cacheKey, url, status, aggregate]`
+ */
+function getAggregate(query: Query): unknown {
+  return query.queryKey[4];
+}
+
+function isAggregateInList(list: readonly unknown[]) {
+  return (query: Query) => list.includes(getAggregate(query));
 }
 
 /**
@@ -68,109 +84,92 @@ function isQueryKeyInList<AggregatableQueryKey>(queryList: AggregatableQueryKey[
  * multiple ids.
  *
  * How it works:
- * - This hook returns a method called `buffer(aggregates: Array<any>)` and the
- *   value `data`.
- * - You will implement the props `getQueryKey(aggregates: Array<any>)` which
+ * - This hook returns a method called `buffer(aggregates: Array<any>)`, the
+ *   value `data`, and `read(aggregates: Array<any>)` to read the cache directly.
+ * - You will implement the prop `getQueryOptions(aggregates: Array<any>)` which
  *   takes the unique list of `aggregates` that have been passed into `buffer()`.
- *   The returned queryKey must have a stable url as the first array item.
+ *   The returned queryKey must have a stable url.
  * - After `buffer()` has stopped being called for BUFFER_WAIT_MS, or if
- *   bufferLimit items are queued, then `getQueryKey()` function will be called.
- * - The new queryKey will be used to fetch some data.
- * - You will implement `responseReducer(prev: Data, result: ApiResult)` which
- *   combines `defaultData` with the data that was fetched with the queryKey.
+ *   bufferLimit items are queued, then `getQueryOptions()` will be called.
+ * - The new queryOptions will be used to fetch some data.
+ * - You will implement `responseReducer(prev: Data, result: ApiResponse<Data>)` which
+ *   folds every cached response for the url into one `data` value.
  */
-export default function useAggregatedQueryKeys<AggregatableQueryKey, Data>({
+export function useAggregatedQueryKeys<AggregatableQueryKey, Data, ResponseData = Data>({
   cacheKey,
-  getQueryKey,
+  getQueryOptions,
   onError,
+  queryFilter,
   responseReducer,
   bufferLimit = 50,
-}: Props<AggregatableQueryKey, Data>) {
-  const api = useApi({persistInFlight: true});
+}: Props<AggregatableQueryKey, Data, ResponseData>) {
   const queryClient = useQueryClient();
   const cache = queryClient.getQueryCache();
 
-  const key = getQueryKey([]).at(0);
+  const url = parseQueryKey(getQueryOptions([]).queryKey).url;
 
-  const subscriptions = useRef<Subscription[]>([]);
-  useEffect(() => {
-    const subs = subscriptions.current;
-    return () => {
-      subs.forEach(unsubscribe => unsubscribe());
-    };
-  }, []);
+  // Sentinels live in the shared query cache, rather than in this hook, so
+  // every instance can see what is already queued or in flight.
+  const sentinelKey = useMemo(() => ['aggregate', cacheKey, url], [cacheKey, url]);
+  const queuedKey = useMemo(() => [...sentinelKey, 'queued'], [sentinelKey]);
+  const inFlightKey = useMemo(() => [...sentinelKey, 'inFlight'], [sentinelKey]);
 
-  // The query keys that this instance cares about
-  const prevQueryKeys = useRef<AggregatableQueryKey[]>([]);
-
-  const readCache = useCallback(
-    () =>
-      cache
-        .findAll({queryKey: [key]})
-        .map(({queryKey}) => queryClient.getQueryData<ApiResult>(queryKey))
-        .filter(defined)
-        .reduce(
-          (prevValue, val) => responseReducer(prevValue, val, prevQueryKeys.current),
-          undefined as Data | undefined
-        ),
-    [cache, key, queryClient, responseReducer]
+  const isApiQueryKeyForUrl = useCallback(
+    (queryKey: readonly unknown[]): boolean => {
+      const parsedQueryKey = safeParseQueryKey(queryKey);
+      if (parsedQueryKey?.url !== url) {
+        return false;
+      }
+      return queryFilter?.(parsedQueryKey) ?? true;
+    },
+    [queryFilter, url]
   );
 
-  // The counts for each query key that this instance cares about
-  const [data, setData] = useState<undefined | Data>(readCache);
+  const readCache = useCallback(
+    (aggregates: readonly AggregatableQueryKey[]) =>
+      queryClient
+        .getQueriesData<ApiResponse<ResponseData>>({
+          predicate: ({queryKey}) => isApiQueryKeyForUrl(queryKey),
+        })
+        .flatMap(([, val]) => (defined(val) ? [val] : []))
+        .reduce<Data | undefined>(
+          (prevValue, val) => responseReducer(prevValue, val, aggregates),
+          undefined
+        ),
+    [isApiQueryKeyForUrl, queryClient, responseReducer]
+  );
+
+  // The aggregates that this instance cares about
+  const prevAggregates = useRef<AggregatableQueryKey[]>([]);
+
+  const [data, setData] = useState(() => readCache([]));
 
   const timer = useRef<null | NodeJS.Timeout>(null);
 
   const fetchData = useCallback(() => {
-    const allQueuedQueries = cache.findAll({
-      queryKey: ['aggregate', cacheKey, key, 'queued'],
-    });
+    const queued = cache
+      .findAll({queryKey: queuedKey})
+      .map(query => getAggregate(query) as AggregatableQueryKey);
 
-    const queuedQueriesBatch = allQueuedQueries.slice(0, bufferLimit);
-    if (!queuedQueriesBatch.length) {
-      return;
-    }
+    for (let start = 0; start < queued.length; start += bufferLimit) {
+      const batch = queued.slice(start, start + bufferLimit);
+      const isInBatch = isAggregateInList(batch);
 
-    const queuedAggregatableBatch = queuedQueriesBatch.map(
-      ({queryKey}) => queryKey[4] as AggregatableQueryKey
-    );
-
-    const isQueryKeyInBatch = isQueryKeyInList(queuedAggregatableBatch);
-
-    try {
-      queryClient.removeQueries({
-        queryKey: ['aggregate', cacheKey, key, 'queued'],
-        predicate: isQueryKeyInBatch,
-      });
-      queuedAggregatableBatch.forEach(queryKey => {
-        queryClient.setQueryData<boolean>(
-          ['aggregate', cacheKey, key, 'inFlight', queryKey],
-          true
-        );
-      });
-
-      const queryKey = getQueryKey(queuedAggregatableBatch);
-      queryClient.fetchQuery({
-        queryKey,
-        queryFn: fetchDataQuery(api),
-      });
-
-      const observer = new QueryObserver(queryClient, {queryKey});
-      const unsubscribe = observer.subscribe(_result => {
-        queryClient.removeQueries({
-          queryKey: ['aggregate', cacheKey, key, 'inFlight'],
-          predicate: isQueryKeyInBatch,
+      try {
+        queryClient.removeQueries({queryKey: queuedKey, predicate: isInBatch});
+        batch.forEach(aggregate => {
+          queryClient.setQueryData([...inFlightKey, aggregate], true);
         });
-      });
-      subscriptions.current.push(unsubscribe);
 
-      if (allQueuedQueries.length > queuedQueriesBatch.length) {
-        fetchData();
+        queryClient.fetchQuery(getQueryOptions(batch)).finally(() => {
+          queryClient.removeQueries({queryKey: inFlightKey, predicate: isInBatch});
+        });
+      } catch (error) {
+        onError?.(error as Error);
+        return;
       }
-    } catch (error) {
-      onError?.(error);
     }
-  }, [api, bufferLimit, cache, cacheKey, getQueryKey, key, onError, queryClient]);
+  }, [bufferLimit, cache, getQueryOptions, inFlightKey, onError, queryClient, queuedKey]);
 
   const clearTimer = useCallback(() => {
     if (timer.current) {
@@ -179,6 +178,8 @@ export default function useAggregatedQueryKeys<AggregatableQueryKey, Data>({
     }
   }, []);
 
+  // The timer is not cleared on unmount: other instances may be waiting on
+  // aggregates that only this instance queued.
   const setTimer = useCallback(() => {
     clearTimer();
     timer.current = setTimeout(() => {
@@ -189,64 +190,55 @@ export default function useAggregatedQueryKeys<AggregatableQueryKey, Data>({
 
   const buffer = useCallback(
     (aggregates: readonly AggregatableQueryKey[]) => {
-      // Track AggregatableQueryKey that we care about in this hook instance
-      const queryKeys = uniq([...prevQueryKeys.current, ...aggregates]);
-      if (queryKeys.length === prevQueryKeys.current.length) {
+      const allAggregates = uniq([...prevAggregates.current, ...aggregates]);
+      if (allAggregates.length === prevAggregates.current.length) {
         return;
       }
-      prevQueryKeys.current = queryKeys;
+      prevAggregates.current = allAggregates;
 
-      // Get queryKeys for any cached data related to these aggregates.
-      const existingQueryKeys = cache
-        .findAll({
-          queryKey: ['aggregate', cacheKey, key],
-          predicate: isQueryKeyInList(prevQueryKeys.current),
-        })
-        .map(({queryKey}) => queryKey[4] as AggregatableQueryKey);
+      // Don't request aggregates that are already queued or in flight.
+      const trackedAggregates = cache
+        .findAll({queryKey: sentinelKey, predicate: isAggregateInList(allAggregates)})
+        .map(getAggregate);
+      const newAggregates = allAggregates.filter(
+        aggregate => !trackedAggregates.includes(aggregate)
+      );
+      if (!newAggregates.length) {
+        return;
+      }
 
-      // Don't request aggregates multiple times.
-      const newQueryKeys = queryKeys.filter(agg => !existingQueryKeys.includes(agg));
+      newAggregates.forEach(aggregate => {
+        queryClient.setQueryData([...queuedKey, aggregate], true);
+      });
+      setData(readCache(allAggregates));
 
-      // Cache sentinel data for the new cacheKeys
-      newQueryKeys
-        .map(agg => ['aggregate', cacheKey, key, 'queued', agg])
-        .forEach(queryKey => queryClient.setQueryData<boolean>(queryKey, true));
-
-      if (newQueryKeys.length) {
-        setData(readCache());
-        // Grab anything in the queue, including the newQueryKeys
-        const existingQueuedQueries = cache.findAll({
-          queryKey: ['aggregate', cacheKey, key, 'queued'],
-        });
-        if (existingQueuedQueries.length >= bufferLimit) {
-          clearTimer();
-          fetchData();
-        } else {
-          setTimer();
-        }
+      if (cache.findAll({queryKey: queuedKey}).length >= bufferLimit) {
+        clearTimer();
+        fetchData();
+      } else {
+        setTimer();
       }
     },
     [
       bufferLimit,
       cache,
-      cacheKey,
       clearTimer,
       fetchData,
-      key,
       queryClient,
+      queuedKey,
       readCache,
+      sentinelKey,
       setTimer,
     ]
   );
 
   useEffect(() => {
-    const unsubscribe = cache.subscribe(result => {
-      if (result.type === 'updated' && result.query.queryKey.at(0) === key) {
-        setData(readCache());
+    return cache.subscribe(result => {
+      if (result.type === 'updated' && isApiQueryKeyForUrl(result.query.queryKey)) {
+        setData(readCache(prevAggregates.current));
       }
     });
-    return unsubscribe;
-  }, [key, cache, queryClient, readCache]);
+  }, [cache, isApiQueryKeyForUrl, readCache]);
 
-  return useMemo(() => ({buffer, data}), [buffer, data]);
+  return useMemo(() => ({buffer, data, read: readCache}), [buffer, data, readCache]);
 }

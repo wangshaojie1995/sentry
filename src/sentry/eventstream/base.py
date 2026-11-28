@@ -3,10 +3,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Mapping, MutableMapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict
 
-from sentry.issues.issue_occurrence import IssueOccurrence
-from sentry.queue.routers import SplitQueueRouter
 from sentry.tasks.post_process import post_process_group
 from sentry.utils.cache import cache_key_for_event
 from sentry.utils.services import Service
@@ -17,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
-    from sentry.eventstore.models import Event, GroupEvent
+    from sentry.services.eventstore.models import Event, GroupEvent
 
 
 class ForwarderNotRequired(NotImplementedError):
@@ -56,7 +54,7 @@ class EventStream(Service):
     )
 
     def __init__(self, **options: Any) -> None:
-        self.__celery_router = SplitQueueRouter()
+        pass
 
     def _dispatch_post_process_group_task(
         self,
@@ -67,7 +65,6 @@ class EventStream(Service):
         is_regression: bool,
         is_new_group_environment: bool,
         primary_hash: str | None,
-        queue: str,
         skip_consume: bool = False,
         group_states: GroupStates | None = None,
         occurrence_id: str | None = None,
@@ -77,9 +74,9 @@ class EventStream(Service):
             logger.info("post_process.skip.raw_event", extra={"event_id": event_id})
         else:
             cache_key = cache_key_for_event({"project": project_id, "event_id": event_id})
-
             post_process_group.apply_async(
                 kwargs={
+                    "event_id": event_id,
                     "is_new": is_new,
                     "is_regression": is_regression,
                     "is_new_group_environment": is_new_group_environment,
@@ -91,25 +88,14 @@ class EventStream(Service):
                     "project_id": project_id,
                     "eventstream_type": eventstream_type,
                 },
-                queue=queue,
+                headers={"sentry-propagate-traces": False},
             )
 
-    def _get_queue_for_post_process(self, event: Event | GroupEvent) -> str:
-        event_type = self._get_event_type(event)
-        if event_type == EventStreamEventType.Transaction:
-            default_queue = "post_process_transactions"
-        elif event_type == EventStreamEventType.Generic:
-            default_queue = "post_process_issue_platform"
-        else:
-            default_queue = "post_process_errors"
-
-        return self.__celery_router.route_for_queue(default_queue)
-
     def _get_occurrence_data(self, event: Event | GroupEvent) -> MutableMapping[str, Any]:
-        occurrence = cast(Optional[IssueOccurrence], getattr(event, "occurrence", None))
+        occurrence = getattr(event, "occurrence", None)
         occurrence_data: MutableMapping[str, Any] = {}
         if occurrence:
-            occurrence_data = cast(MutableMapping[str, Any], occurrence.to_dict())
+            occurrence_data = occurrence.to_dict()
             del occurrence_data["evidence_data"]
             del occurrence_data["evidence_display"]
         return occurrence_data
@@ -134,7 +120,6 @@ class EventStream(Service):
             is_regression,
             is_new_group_environment,
             primary_hash,
-            self._get_queue_for_post_process(event),
             skip_consume,
             group_states,
             occurrence_id=event.occurrence_id if isinstance(event, GroupEvent) else None,
@@ -148,7 +133,11 @@ class EventStream(Service):
         pass
 
     def start_merge(
-        self, project_id: int, previous_group_ids: Sequence[int], new_group_id: int
+        self,
+        project_id: int,
+        previous_group_ids: Sequence[int],
+        new_group_id: int,
+        new_group_first_seen: datetime | None = None,
     ) -> dict[str, Any]:
         raise NotImplementedError
 

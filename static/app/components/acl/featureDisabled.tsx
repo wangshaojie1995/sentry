@@ -1,16 +1,17 @@
 import {Fragment, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
+import {IconCopy} from '@sentry/icons/copy';
 
-import type {AlertProps} from 'sentry/components/alert';
-import {Alert} from 'sentry/components/alert';
-import {Button, ButtonLabel} from 'sentry/components/button';
-import ExternalLink from 'sentry/components/links/externalLink';
+import type {AlertProps} from '@sentry/scraps/alert';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {ExternalLink} from '@sentry/scraps/link';
+
 import {CONFIG_DOCS_URL} from 'sentry/constants';
-import {IconChevron, IconCopy} from 'sentry/icons';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import {selectText} from 'sentry/utils/selectText';
-import useCopyToClipboard from 'sentry/utils/useCopyToClipboard';
+import {useCopyToClipboard} from 'sentry/utils/useCopyToClipboard';
 
 const installText = (features: Props['features'], featureName: string): string => {
   const featuresList = Array.isArray(features) ? features : [features];
@@ -56,7 +57,7 @@ type Props = {
  * information about why the feature is disabled, showing the missing feature
  * flag and linking to documentation for managing sentry server feature flags.
  */
-function FeatureDisabled({
+export function FeatureDisabled({
   features,
   featureName,
   alert,
@@ -66,32 +67,32 @@ function FeatureDisabled({
   const [showHelp, setShowHelp] = useState(false);
 
   const snippet = installText(features, featureName);
-  const {onClick} = useCopyToClipboard({text: snippet});
+  const {copy} = useCopyToClipboard();
 
-  function renderHelp() {
-    return (
-      <Fragment>
-        <HelpText>
-          {tct(
-            `Enable this feature on your sentry installation by adding the
-              following configuration into your [configFile:sentry.conf.py].
-              See [configLink:the configuration documentation] for more
-              details.`,
-            {
-              configFile: <code />,
-              configLink: <ExternalLink href={CONFIG_DOCS_URL} />,
-            }
-          )}
-        </HelpText>
-        <CopyButton borderless icon={<IconCopy />} onClick={onClick} size="xs">
-          {t('Copy to Clipboard')}
-        </CopyButton>
-        <Pre onClick={e => selectText(e.target as HTMLElement)}>
-          <code>{snippet}</code>
-        </Pre>
-      </Fragment>
-    );
-  }
+  const help = (
+    <Fragment>
+      <HelpText>
+        {tct(
+          `Enable this feature on your sentry installation by adding the
+            following configuration into your [configFile:sentry.conf.py].
+            See [configLink:the configuration documentation] for more
+            details.`,
+          {configFile: <code />, configLink: <ExternalLink href={CONFIG_DOCS_URL} />}
+        )}
+      </HelpText>
+      <CopyButton
+        variant="transparent"
+        icon={<IconCopy />}
+        onClick={() => copy(snippet)}
+        size="xs"
+      >
+        {t('Copy to Clipboard')}
+      </CopyButton>
+      <Pre onClick={e => selectText(e.target as HTMLElement)}>
+        <code>{snippet}</code>
+      </Pre>
+    </Fragment>
+  );
 
   if (!alert) {
     const showDescription = hideHelpToggle || showHelp;
@@ -100,37 +101,35 @@ function FeatureDisabled({
         <FeatureDisabledMessage>
           {message}
           {!hideHelpToggle && (
-            <ToggleButton
-              priority="link"
-              size="xs"
-              onClick={() => setShowHelp(!showHelp)}
-            >
+            <ToggleButton variant="link" size="xs" onClick={() => setShowHelp(!showHelp)}>
               {t('Help')}
-              <IconChevron direction={showDescription ? 'up' : 'down'} />
+              <StyledIconChevron direction={showDescription ? 'up' : 'down'} />
             </ToggleButton>
           )}
         </FeatureDisabledMessage>
-        {showDescription && <HelpDescription>{renderHelp()}</HelpDescription>}
+        {showDescription && <HelpDescription>{help}</HelpDescription>}
       </Fragment>
     );
   }
 
   const AlertComponent = typeof alert === 'boolean' ? Alert : alert;
   return (
-    <AlertComponent type="warning" showIcon expand={renderHelp()}>
-      {message}
-    </AlertComponent>
+    <Alert.Container>
+      <AlertComponent variant="warning" expand={help}>
+        {message}
+      </AlertComponent>
+    </Alert.Container>
   );
 }
 
 const FeatureDisabledMessage = styled('div')`
   display: flex;
   justify-content: space-between;
-  line-height: ${p => p.theme.text.lineHeightBody};
+  line-height: ${p => p.theme.font.lineHeight.comfortable};
 `;
 
 const HelpDescription = styled('div')`
-  margin-top: ${space(1)};
+  margin-top: ${p => p.theme.space.md};
 
   pre,
   code {
@@ -139,27 +138,25 @@ const HelpDescription = styled('div')`
   }
 
   button {
-    margin-bottom: ${space(0.5)};
+    margin-bottom: ${p => p.theme.space.xs};
   }
 `;
 
 const HelpText = styled('p')`
-  margin-bottom: ${space(1)};
+  margin-bottom: ${p => p.theme.space.md};
+`;
+
+const StyledIconChevron = styled(IconChevron)`
+  margin-left: ${p => p.theme.space.md};
 `;
 
 const ToggleButton = styled(Button)`
-  color: ${p => p.theme.active};
-  height: ${p => p.theme.text.lineHeightBody}em;
-  min-height: ${p => p.theme.text.lineHeightBody}em;
+  color: ${p => p.theme.tokens.interactive.link.accent.active};
+  height: ${p => p.theme.font.lineHeight.comfortable}em;
+  min-height: ${p => p.theme.font.lineHeight.comfortable}em;
 
   &:hover {
-    color: ${p => p.theme.activeHover};
-  }
-
-  ${ButtonLabel} {
-    display: grid;
-    grid-auto-flow: column;
-    gap: ${space(1)};
+    color: ${p => p.theme.tokens.interactive.link.accent.hover};
   }
 `;
 
@@ -171,5 +168,3 @@ const Pre = styled('pre')`
   margin-bottom: 0;
   overflow: auto;
 `;
-
-export default FeatureDisabled;

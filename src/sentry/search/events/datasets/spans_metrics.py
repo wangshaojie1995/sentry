@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import TypedDict
 
 import sentry_sdk
-from snuba_sdk import Column, Condition, Function, Identifier, Op, OrderBy
+from snuba_sdk import Column, Condition, Direction, Function, Identifier, Op, OrderBy
 
 from sentry.api.event_search import SearchFilter
 from sentry.exceptions import IncompatibleMetricsQuery, InvalidSearchQuery
@@ -62,6 +62,12 @@ class SpansMetricsDatasetConfig(DatasetConfig):
             constants.PROJECT_NAME_ALIAS: lambda alias: field_aliases.resolve_project_slug_alias(
                 self.builder, alias
             ),
+            constants.MESSAGING_OPERATION_TYPE_ALIAS: lambda alias: field_aliases.resolve_column_if_exists(
+                self.builder, alias
+            ),
+            constants.MESSAGING_OPERATION_NAME_ALIAS: lambda alias: field_aliases.resolve_column_if_exists(
+                self.builder, alias
+            ),
         }
 
     def resolve_metric(self, value: str) -> int:
@@ -81,8 +87,6 @@ class SpansMetricsDatasetConfig(DatasetConfig):
         """While the final functions in clickhouse must have their -Merge combinators in order to function, we don't
         need to add them here since snuba has a FunctionMapper that will add it for us. Basically it turns expressions
         like quantiles(0.9)(value) into quantilesMerge(0.9)(percentiles)
-        Make sure to update METRIC_FUNCTION_LIST_BY_TYPE when adding functions here, can't be a dynamic list since the
-        Metric Layer will actually handle which dataset each function goes to
         """
         resolve_metric_id = {
             "name": "metric_id",
@@ -248,6 +252,7 @@ class SpansMetricsDatasetConfig(DatasetConfig):
                         ],
                         alias,
                     ),
+                    result_type_fn=self.reflective_result_type(),
                     default_result_type="duration",
                 ),
                 fields.MetricsFunction(
@@ -321,7 +326,8 @@ class SpansMetricsDatasetConfig(DatasetConfig):
                         ),
                     ],
                     calculated_args=[resolve_metric_id],
-                    snql_distribution=lambda args, alias: function_aliases.resolve_metrics_percentile(
+                    snql_distribution=lambda args,
+                    alias: function_aliases.resolve_metrics_percentile(
                         args=args, alias=alias, fixed_percentile=0.50
                     ),
                     is_percentile=True,
@@ -340,7 +346,8 @@ class SpansMetricsDatasetConfig(DatasetConfig):
                         ),
                     ],
                     calculated_args=[resolve_metric_id],
-                    snql_distribution=lambda args, alias: function_aliases.resolve_metrics_percentile(
+                    snql_distribution=lambda args,
+                    alias: function_aliases.resolve_metrics_percentile(
                         args=args, alias=alias, fixed_percentile=0.75
                     ),
                     is_percentile=True,
@@ -359,7 +366,8 @@ class SpansMetricsDatasetConfig(DatasetConfig):
                         ),
                     ],
                     calculated_args=[resolve_metric_id],
-                    snql_distribution=lambda args, alias: function_aliases.resolve_metrics_percentile(
+                    snql_distribution=lambda args,
+                    alias: function_aliases.resolve_metrics_percentile(
                         args=args, alias=alias, fixed_percentile=0.95
                     ),
                     is_percentile=True,
@@ -378,7 +386,8 @@ class SpansMetricsDatasetConfig(DatasetConfig):
                         ),
                     ],
                     calculated_args=[resolve_metric_id],
-                    snql_distribution=lambda args, alias: function_aliases.resolve_metrics_percentile(
+                    snql_distribution=lambda args,
+                    alias: function_aliases.resolve_metrics_percentile(
                         args=args, alias=alias, fixed_percentile=0.99
                     ),
                     is_percentile=True,
@@ -397,7 +406,8 @@ class SpansMetricsDatasetConfig(DatasetConfig):
                         ),
                     ],
                     calculated_args=[resolve_metric_id],
-                    snql_distribution=lambda args, alias: function_aliases.resolve_metrics_percentile(
+                    snql_distribution=lambda args,
+                    alias: function_aliases.resolve_metrics_percentile(
                         args=args, alias=alias, fixed_percentile=1
                     ),
                     is_percentile=True,
@@ -645,6 +655,46 @@ class SpansMetricsDatasetConfig(DatasetConfig):
                     default_result_type="integer",
                 ),
                 fields.MetricsFunction(
+                    "count_publish",
+                    snql_distribution=self._resolve_count_publish,
+                    default_result_type="integer",
+                ),
+                fields.MetricsFunction(
+                    "count_process",
+                    snql_distribution=self._resolve_count_process,
+                    default_result_type="integer",
+                ),
+                fields.MetricsFunction(
+                    "avg_if_publish",
+                    required_args=[
+                        fields.MetricArg(
+                            "column",
+                            allowed_columns=constants.SPAN_METRIC_DURATION_COLUMNS
+                            | constants.SPAN_METRIC_COUNT_COLUMNS,
+                        ),
+                    ],
+                    calculated_args=[resolve_metric_id],
+                    snql_gauge=self._resolve_avg_if_publish,
+                    snql_distribution=self._resolve_avg_if_publish,
+                    result_type_fn=self.reflective_result_type(),
+                    default_result_type="duration",
+                ),
+                fields.MetricsFunction(
+                    "avg_if_process",
+                    required_args=[
+                        fields.MetricArg(
+                            "column",
+                            allowed_columns=constants.SPAN_METRIC_DURATION_COLUMNS
+                            | constants.SPAN_METRIC_COUNT_COLUMNS,
+                        ),
+                    ],
+                    calculated_args=[resolve_metric_id],
+                    snql_gauge=self._resolve_avg_if_process,
+                    snql_distribution=self._resolve_avg_if_process,
+                    result_type_fn=self.reflective_result_type(),
+                    default_result_type="duration",
+                ),
+                fields.MetricsFunction(
                     "trace_status_rate",
                     required_args=[
                         SnQLStringArg("status"),
@@ -804,6 +854,7 @@ class SpansMetricsDatasetConfig(DatasetConfig):
             selected_columns=[f"sum({column})"],
         )
         sentry_sdk.set_tag("query.resolved_total", scope)
+        sentry_sdk.set_attribute("query.resolved_total", scope)
 
         total_results = total_query.run_query(
             Referrer.API_DISCOVER_TOTAL_SUM_TRANSACTION_DURATION_FIELD.value
@@ -839,7 +890,6 @@ class SpansMetricsDatasetConfig(DatasetConfig):
         _: Mapping[str, str | Column | SelectType | int | float],
         alias: str | None = None,
     ) -> SelectType:
-
         return self._resolve_count_if(
             Function(
                 "equals",
@@ -863,7 +913,6 @@ class SpansMetricsDatasetConfig(DatasetConfig):
         _: Mapping[str, str | Column | SelectType | int | float],
         alias: str | None = None,
     ) -> SelectType:
-
         return self._resolve_count_if(
             Function(
                 "equals",
@@ -887,7 +936,6 @@ class SpansMetricsDatasetConfig(DatasetConfig):
         _: Mapping[str, str | Column | SelectType | int | float],
         alias: str | None = None,
     ) -> SelectType:
-
         statuses = [self.builder.resolve_tag_value(status) for status in constants.CACHE_HIT_STATUS]
 
         return self._resolve_count_if(
@@ -1239,7 +1287,125 @@ class SpansMetricsDatasetConfig(DatasetConfig):
             alias,
         )
 
-    def _resolve_sum(self, metric_name: str, alias: str | None = None):
+    def _is_messaging_op(self, op: str, operation_name: str, operation_type: str) -> Function:
+        hasOperationNameColumn = self.builder.resolve_tag_key("messaging.operation.name")
+        hasOperationTypeColumn = self.builder.resolve_tag_key("messaging.operation.type")
+        return Function(
+            "or",
+            [
+                Function(
+                    "equals",
+                    [
+                        self.builder.column("span.op"),
+                        self.builder.resolve_tag_value(op),
+                    ],
+                ),
+                hasOperationTypeColumn
+                and Function(
+                    "equals",
+                    [
+                        self.builder.column("messaging.operation.type"),
+                        self.builder.resolve_tag_value(operation_type),
+                    ],
+                ),
+                hasOperationNameColumn
+                and Function(
+                    "equals",
+                    [
+                        self.builder.column("messaging.operation.name"),
+                        self.builder.resolve_tag_value(operation_name),
+                    ],
+                ),
+            ],
+        )
+
+    def _resolve_count_publish(self, args: Mapping[str, object], alias: str | None) -> SelectType:
+        op = "queue.publish"
+        operation_name = "publish"
+        operation_type = "create"
+        return self._resolve_count_if(
+            Function(
+                "equals",
+                [
+                    Column("metric_id"),
+                    self.resolve_metric("span.self_time"),
+                ],
+            ),
+            self._is_messaging_op(op, operation_name, operation_type),
+            alias,
+        )
+
+    def _resolve_count_process(self, args: Mapping[str, object], alias: str | None) -> SelectType:
+        op = "queue.process"
+        operation_name = "process"
+        operation_type = "process"
+        return self._resolve_count_if(
+            Function(
+                "equals",
+                [
+                    Column("metric_id"),
+                    self.resolve_metric("span.self_time"),
+                ],
+            ),
+            self._is_messaging_op(op, operation_name, operation_type),
+            alias,
+        )
+
+    def _resolve_avg_if_publish(
+        self, args: Mapping[str, str | Column | SelectType], alias: str | None
+    ) -> SelectType:
+        op = "queue.publish"
+        operation_name = "publish"
+        operation_type = "create"
+        return Function(
+            "avgIf",
+            [
+                Column("value"),
+                Function(
+                    "and",
+                    [
+                        Function(
+                            "equals",
+                            [
+                                Column("metric_id"),
+                                args["metric_id"],
+                            ],
+                        ),
+                        self._is_messaging_op(op, operation_name, operation_type),
+                    ],
+                ),
+            ],
+            alias,
+        )
+
+    def _resolve_avg_if_process(
+        self, args: Mapping[str, str | Column | SelectType], alias: str | None
+    ) -> SelectType:
+        op = "queue.process"
+        operation_name = "process"
+        operation_type = "process"
+        return Function(
+            "avgIf",
+            [
+                Column("value"),
+                Function(
+                    "and",
+                    [
+                        Function(
+                            "equals",
+                            [
+                                Column("metric_id"),
+                                args["metric_id"],
+                            ],
+                        ),
+                        self._is_messaging_op(op, operation_name, operation_type),
+                    ],
+                ),
+            ],
+            alias,
+        )
+
+    def _resolve_sum(self, metric_name: str, alias: str | None = None) -> SelectType:
         return Function(
             "sumIf",
             [
@@ -1255,7 +1421,9 @@ class SpansMetricsDatasetConfig(DatasetConfig):
             alias,
         )
 
-    def _resolve_avg(self, args, alias):
+    def _resolve_avg(
+        self, args: Mapping[str, str | Column | SelectType], alias: str | None
+    ) -> SelectType:
         return Function(
             "avgIf",
             [
@@ -1265,7 +1433,9 @@ class SpansMetricsDatasetConfig(DatasetConfig):
             alias,
         )
 
-    def _resolve_avg_if(self, args, alias):
+    def _resolve_avg_if(
+        self, args: Mapping[str, str | Column | SelectType], alias: str | None
+    ) -> SelectType:
         return Function(
             "avgIf",
             [
@@ -1343,7 +1513,9 @@ class SpansMetricsDatasetConfig(DatasetConfig):
             alias,
         )
 
-    def _resolve_avg_compare(self, args, alias):
+    def _resolve_avg_compare(
+        self, args: Mapping[str, str | Column | SelectType], alias: str | None
+    ) -> SelectType:
         return function_aliases.resolve_avg_compare(self.builder.column, args, alias)
 
     def _resolve_trace_status_count(
@@ -1403,5 +1575,10 @@ class SpansMetricsDatasetConfig(DatasetConfig):
         )
 
     @property
-    def orderby_converter(self) -> Mapping[str, OrderBy]:
-        return {}
+    def orderby_converter(self) -> Mapping[str, Callable[[Direction], OrderBy]]:
+        return {
+            constants.DEVICE_CLASS_ALIAS: self._device_class_orderby_converter,
+        }
+
+    def _device_class_orderby_converter(self, direction: Direction) -> OrderBy:
+        return OrderBy(self.builder.column("device.class"), direction)

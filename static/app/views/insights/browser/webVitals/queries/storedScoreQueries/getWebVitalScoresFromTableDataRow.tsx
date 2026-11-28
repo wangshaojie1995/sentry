@@ -1,32 +1,52 @@
-import type {TableDataRow} from 'sentry/utils/discover/discoverQuery';
 import type {
   ProjectScore,
   WebVitals,
 } from 'sentry/views/insights/browser/webVitals/types';
+import type {SpanResponse} from 'sentry/views/insights/types';
 
-function getWebVitalScore(data: TableDataRow, webVital: WebVitals): number {
-  return (data[`performance_score(measurements.score.${webVital})`] as number) * 100;
+type PerformanceScores = Pick<
+  SpanResponse,
+  | 'performance_score(measurements.score.cls)'
+  | 'performance_score(measurements.score.fcp)'
+  | 'performance_score(measurements.score.inp)'
+  | 'performance_score(measurements.score.lcp)'
+  | 'performance_score(measurements.score.ttfb)'
+>;
+
+type CountScores = Pick<
+  SpanResponse,
+  | 'count_scores(measurements.score.cls)'
+  | 'count_scores(measurements.score.fcp)'
+  | 'count_scores(measurements.score.inp)'
+  | 'count_scores(measurements.score.lcp)'
+  | 'count_scores(measurements.score.ttfb)'
+  | 'count_scores(measurements.score.total)'
+>;
+
+type TotalPerformanceScore = {'performance_score(measurements.score.total)': number};
+
+export type WebVitalScores = CountScores & PerformanceScores & TotalPerformanceScore;
+
+function getWebVitalScore(data: PerformanceScores, webVital: WebVitals): number {
+  return data[`performance_score(measurements.score.${webVital})`] * 100;
 }
 
-function getTotalScore(data: TableDataRow): number {
-  return (data[`avg(measurements.score.total)`] as number) * 100;
+function getTotalScore(data: TotalPerformanceScore): number {
+  return data['performance_score(measurements.score.total)'] * 100;
 }
 
-function getWebVitalScoreCount(
-  data: TableDataRow,
-  webVital: WebVitals | 'total'
-): number {
-  return data[`count_scores(measurements.score.${webVital})`] as number;
+function getWebVitalScoreCount(data: CountScores, webVital: WebVitals | 'total'): number {
+  return data[`count_scores(measurements.score.${webVital})`];
 }
 
-function hasWebVitalScore(data: TableDataRow, webVital: WebVitals): boolean {
-  if (data.hasOwnProperty(`count_scores(measurements.score.${webVital})`)) {
+function hasWebVitalScore(data: CountScores, webVital: WebVitals): boolean {
+  if (Object.hasOwn(data, `count_scores(measurements.score.${webVital})`)) {
     return getWebVitalScoreCount(data, webVital) > 0;
   }
   return false;
 }
 
-export function getWebVitalScoresFromTableDataRow(data?: TableDataRow): ProjectScore {
+export function getWebVitalScoresFromTableDataRow(data?: WebVitalScores): ProjectScore {
   if (!data) {
     return {};
   }

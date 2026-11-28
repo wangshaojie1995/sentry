@@ -1,25 +1,25 @@
 import {Fragment, useEffect, useState} from 'react';
 import {useTheme} from '@emotion/react';
+import {useQuery} from '@tanstack/react-query';
 import type {LineSeriesOption} from 'echarts';
 
-import LineSeries from 'sentry/components/charts/series/lineSeries';
+import {createLineSeries} from 'sentry/components/charts/series/lineSeries';
 import {shouldFetchPreviousPeriod} from 'sentry/components/charts/utils';
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
 import {t} from 'sentry/locale';
 import type {Series} from 'sentry/types/echarts';
 import type {SessionApiResponse} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {defined} from 'sentry/utils/defined';
 import {getPeriod} from 'sentry/utils/duration/getPeriod';
-import {useApiQuery} from 'sentry/utils/queryClient';
 import {filterSessionsInTimeWindow, getSessionsInterval} from 'sentry/utils/sessions';
-
-import {DisplayModes} from '../projectCharts';
+import {DisplayModes} from 'sentry/views/projectDetail/displayModes';
 
 import type {ProjectSessionsChartRequestProps} from './projectSessionsChartRequest';
 
 const BAD_BEHAVIOUR_THRESHOLD = 0.47;
 
-function ProjectSessionsAnrRequest({
+export function ProjectSessionsAnrRequest({
   children,
   organization,
   disablePrevious,
@@ -53,20 +53,14 @@ function ProjectSessionsAnrRequest({
   function getParams(): Record<string, any> {
     const baseParams = {
       field: [yAxis, 'count_unique(user)'],
-      interval: getSessionsInterval(datetime, {
-        highFidelity: organization.features.includes('minute-resolution-sessions'),
-        dailyInterval: true,
-      }),
+      interval: getSessionsInterval(datetime, {dailyInterval: true}),
       project: projects[0],
       environment,
       query,
     };
 
     if (!shouldFetchWithPrevious) {
-      return {
-        ...baseParams,
-        ...normalizeDateTimeParams(datetime),
-      };
+      return {...baseParams, ...normalizeDateTimeParams(datetime)};
     }
 
     const {period} = selection.datetime;
@@ -75,19 +69,16 @@ function ProjectSessionsAnrRequest({
       {shouldDoublePeriod: true}
     ).statsPeriod;
 
-    return {
-      ...baseParams,
-      statsPeriod: doubledPeriod,
-    };
+    return {...baseParams, statsPeriod: doubledPeriod};
   }
 
   const queryParams = getParams();
 
-  const {data, isRefetching, isError} = useApiQuery<SessionApiResponse>(
-    [`/organizations/${organization.slug}/sessions/`, {query: queryParams}],
-    {
-      staleTime: 0,
-    }
+  const {data, isRefetching, isError} = useQuery(
+    apiOptions.as<SessionApiResponse>()(
+      '/organizations/$organizationIdOrSlug/sessions/',
+      {path: {organizationIdOrSlug: organization.slug}, query: queryParams, staleTime: 0}
+    )
   );
 
   useEffect(() => {
@@ -109,6 +100,7 @@ function ProjectSessionsAnrRequest({
         0
       );
 
+      // oxlint-disable-next-line react/set-state-in-effect
       setTotalSessions(totalUsers);
       onTotalValuesChange(totalUsers);
 
@@ -155,13 +147,13 @@ function ProjectSessionsAnrRequest({
       const badBehaviourSeries_ =
         yAxis === 'foreground_anr_rate()'
           ? [
-              LineSeries({
+              createLineSeries({
                 name: t('Overall Bad Behaviour Threshold'),
                 data: filteredResponse.intervals
                   .slice(shouldFetchWithPrevious ? dataMiddleIndex : 0)
                   .map(interval => [interval, BAD_BEHAVIOUR_THRESHOLD]),
-                lineStyle: {color: theme.red200, width: 2, type: 'dotted'},
-                itemStyle: {color: theme.red200},
+                lineStyle: {color: theme.colors.red200, width: 2, type: 'dotted'},
+                itemStyle: {color: theme.colors.red200},
                 animation: false,
                 stack: 'bad_behaviour_threshold',
               }),
@@ -194,8 +186,10 @@ function ProjectSessionsAnrRequest({
         : null;
 
       setTimeseriesData(timeseriesData_);
+      // eslint-disable react-you-might-not-need-an-effect/no-derived-state
       setPreviousTimeseriesData(previousTimeseriesData_);
       setBadBehaviourSeries(badBehaviourSeries_);
+      // eslint-enable react-you-might-not-need-an-effect/no-derived-state
     }
   }, [
     data,
@@ -203,7 +197,7 @@ function ProjectSessionsAnrRequest({
     queryParams.end,
     queryParams.start,
     shouldFetchWithPrevious,
-    theme.red200,
+    theme.colors.red200,
     yAxis,
   ]);
 
@@ -221,5 +215,3 @@ function ProjectSessionsAnrRequest({
     </Fragment>
   );
 }
-
-export default ProjectSessionsAnrRequest;

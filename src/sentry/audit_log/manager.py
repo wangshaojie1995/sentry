@@ -67,13 +67,15 @@ class AuditLogEvent:
     # subclass AuditLogEvent and override the render method.
     template: str | None = None
 
-    def __init__(self, event_id, name, api_name, template=None):
+    def __init__(
+        self, event_id: int, name: str, api_name: str, template: str | None = None
+    ) -> None:
         self.event_id = event_id
         self.name = name
         self.api_name = api_name
         self.template = template
 
-    def render(self, audit_log_entry: AuditLogEntry):
+    def render(self, audit_log_entry: AuditLogEntry) -> str:
         if not self.template:
             return ""
         return self.template.format(**audit_log_entry.data)

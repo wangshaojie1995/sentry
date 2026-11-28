@@ -1,11 +1,17 @@
-import type {CSSProperties} from 'react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import styled from '@emotion/styled';
 import {vec2} from 'gl-matrix';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {FlamegraphTooltip} from 'sentry/components/profiling/flamegraph/flamegraphTooltip';
+import type {CSS} from '@sentry/scraps/cssTypes';
+import {Stack} from '@sentry/scraps/layout';
+import {toast} from '@sentry/scraps/toast';
+
 import {t} from 'sentry/locale';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import type {
+  AggregateProfileSource,
+  ProfileSource,
+} from 'sentry/utils/analytics/profilingAnalyticsEvents';
 import type {
   CanvasPoolManager,
   CanvasScheduler,
@@ -36,6 +42,7 @@ import {GridRenderer} from 'sentry/utils/profiling/renderers/gridRenderer';
 import {SampleTickRenderer} from 'sentry/utils/profiling/renderers/sampleTickRenderer';
 import {SelectedFrameRenderer} from 'sentry/utils/profiling/renderers/selectedFrameRenderer';
 import {Rect} from 'sentry/utils/profiling/speedscope';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 import {useCanvasScroll} from './interactions/useCanvasScroll';
 import {useCanvasZoomOrScroll} from './interactions/useCanvasZoomOrScroll';
@@ -44,6 +51,7 @@ import {useDrawSelectedBorderEffect} from './interactions/useDrawSelectedBorderE
 import {useInteractionViewCheckPoint} from './interactions/useInteractionViewCheckPoint';
 import {useWheelCenterZoom} from './interactions/useWheelCenterZoom';
 import type {FlamegraphContextMenuProps} from './flamegraphContextMenu';
+import {FlamegraphTooltip} from './flamegraphTooltip';
 
 function isHighlightingAllOccurrences(
   node: FlamegraphFrame | null,
@@ -74,7 +82,6 @@ function makeSourceCodeLink(frame: FlamegraphFrame['frame']): string | undefined
 }
 
 interface FlamegraphZoomViewProps {
-  canvasBounds: Rect;
   canvasPoolManager: CanvasPoolManager;
   contextMenu: (props: FlamegraphContextMenuProps) => React.ReactElement | null;
   flamegraph: Flamegraph | DifferentialFlamegraph;
@@ -84,6 +91,7 @@ interface FlamegraphZoomViewProps {
   flamegraphRenderer: FlamegraphRenderer | null;
   flamegraphView: CanvasView<Flamegraph> | null;
   profileGroup: ProfileGroup;
+  profileType: ProfileSource | AggregateProfileSource;
   scheduler: CanvasScheduler;
   setFlamegraphCanvasRef: React.Dispatch<React.SetStateAction<HTMLCanvasElement | null>>;
   setFlamegraphOverlayCanvasRef: React.Dispatch<
@@ -92,13 +100,10 @@ interface FlamegraphZoomViewProps {
   disableCallOrderSort?: boolean;
   disableColorCoding?: boolean;
   disableGrid?: boolean;
-  disablePanX?: boolean;
-  disableZoom?: boolean;
 }
 
 function FlamegraphZoomView({
   canvasPoolManager,
-  canvasBounds,
   flamegraphRenderer,
   flamegraph,
   flamegraphCanvas,
@@ -106,16 +111,16 @@ function FlamegraphZoomView({
   flamegraphOverlayCanvasRef,
   flamegraphView,
   profileGroup,
+  profileType,
   setFlamegraphCanvasRef,
   setFlamegraphOverlayCanvasRef,
   contextMenu,
   scheduler,
-  disablePanX = false,
-  disableZoom = false,
   disableGrid = false,
   disableCallOrderSort = false,
   disableColorCoding = false,
 }: FlamegraphZoomViewProps): React.ReactElement {
+  const organization = useOrganization();
   const flamegraphTheme = useFlamegraphTheme();
   const flamegraphSearch = useFlamegraphSearch();
   const isInternalFlamegraphDebugModeEnabled = useInternalFlamegraphDebugMode();
@@ -133,7 +138,7 @@ function FlamegraphZoomView({
 
   const selectedFramesRef = useRef<FlamegraphFrame[] | null>(null);
 
-  const textRenderer: FlamegraphTextRenderer | null = useMemo(() => {
+  const textRenderer = useMemo(() => {
     if (!flamegraphOverlayCanvasRef) {
       return null;
     }
@@ -144,7 +149,7 @@ function FlamegraphZoomView({
     );
   }, [flamegraph, flamegraphOverlayCanvasRef, flamegraphTheme]);
 
-  const gridRenderer: GridRenderer | null = useMemo(() => {
+  const gridRenderer = useMemo(() => {
     if (!flamegraphOverlayCanvasRef || disableGrid) {
       return null;
     }
@@ -155,25 +160,30 @@ function FlamegraphZoomView({
     );
   }, [flamegraphOverlayCanvasRef, flamegraph, flamegraphTheme, disableGrid]);
 
-  const sampleTickRenderer: SampleTickRenderer | null = useMemo(() => {
+  // CanvasView reassigns configSpace on the same instance, so the view identity is
+  // not a usable dependency. Reading the rect out here keeps the memo keyed on the
+  // value that actually changes.
+  const flamegraphConfigSpace = flamegraphView?.configSpace;
+
+  const sampleTickRenderer = useMemo(() => {
     if (!isInternalFlamegraphDebugModeEnabled) {
       return null;
     }
 
-    if (!flamegraphOverlayCanvasRef || !flamegraphView?.configSpace) {
+    if (!flamegraphOverlayCanvasRef || !flamegraphConfigSpace) {
       return null;
     }
     return new SampleTickRenderer(
       flamegraphOverlayCanvasRef,
       flamegraph,
-      flamegraphView.configSpace,
+      flamegraphConfigSpace,
       flamegraphTheme
     );
   }, [
     isInternalFlamegraphDebugModeEnabled,
     flamegraphOverlayCanvasRef,
     flamegraph,
-    flamegraphView?.configSpace,
+    flamegraphConfigSpace,
     flamegraphTheme,
   ]);
 
@@ -188,12 +198,13 @@ function FlamegraphZoomView({
   const hoveredNodeOnContextMenuOpen = useRef<FlamegraphFrame | null>(null);
   const contextMenuState = useContextMenu({container: flamegraphCanvasRef});
   const [highlightingAllOccurrences, setHighlightingAllOccurrences] = useState(
+    // oxlint-disable-next-line react/refs
     isHighlightingAllOccurrences(hoveredNode, selectedFramesRef.current)
   );
 
   useEffect(() => {
     if (!flamegraphCanvas || !flamegraphView || !textRenderer || !flamegraphRenderer) {
-      return undefined;
+      return;
     }
 
     const clearOverlayCanvas = () => {
@@ -267,6 +278,7 @@ function FlamegraphZoomView({
     flamegraphView,
     scheduler,
     flamegraph,
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
     flamegraphTheme,
     textRenderer,
     gridRenderer,
@@ -325,10 +337,7 @@ function FlamegraphZoomView({
     flamegraphState.search.highlightFrames,
   ]);
 
-  useInteractionViewCheckPoint({
-    view: flamegraphView,
-    lastInteraction,
-  });
+  useInteractionViewCheckPoint({view: flamegraphView, lastInteraction});
 
   useDrawSelectedBorderEffect({
     scheduler,
@@ -345,7 +354,8 @@ function FlamegraphZoomView({
     hoveredNode: hoveredNode
       ? hoveredNode
       : contextMenuState.open
-        ? hoveredNodeOnContextMenuOpen.current
+        ? // oxlint-disable-next-line react/refs
+          hoveredNodeOnContextMenuOpen.current
         : null,
     canvas: flamegraphCanvas,
     view: flamegraphView,
@@ -355,7 +365,7 @@ function FlamegraphZoomView({
 
   useEffect(() => {
     if (!flamegraphCanvas || !flamegraphView) {
-      return undefined;
+      return;
     }
 
     const onResetZoom = () => {
@@ -391,12 +401,10 @@ function FlamegraphZoomView({
       scheduler.off('zoom at frame', onZoomIntoFrame);
       scheduler.off('highlight frame', onHighlightFrame);
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
   }, [flamegraphCanvas, canvasPoolManager, dispatch, scheduler, flamegraphView]);
 
-  const previousKeyPress = useRef<{at: number; key: string | null}>({
-    key: null,
-    at: 0,
-  });
+  const previousKeyPress = useRef<{at: number; key: string | null}>({key: null, at: 0});
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
       if (!flamegraphView) {
@@ -488,6 +496,7 @@ function FlamegraphZoomView({
     nextState,
     previousState,
     flamegraphView,
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
     scheduler,
     flamegraphCanvasRef,
     flamegraph.inverted,
@@ -603,9 +612,16 @@ function FlamegraphZoomView({
       'selected',
     ]);
 
+    if (hoveredNode) {
+      trackAnalytics('profiling_views.flamegraph.click.highlight_frame', {
+        organization,
+        profile_type: profileType,
+      });
+    }
+
     setLastInteraction(null);
     setStartInteractionVector(null);
-  }, [hoveredNode, canvasPoolManager]);
+  }, [hoveredNode, canvasPoolManager, organization, profileType]);
 
   const onCanvasMouseLeave = useCallback(() => {
     setConfigSpaceCursor(null);
@@ -617,14 +633,12 @@ function FlamegraphZoomView({
   const onWheelCenterZoom = useWheelCenterZoom(
     flamegraphCanvas,
     flamegraphView,
-    canvasPoolManager,
-    disableZoom
+    canvasPoolManager
   );
   const onCanvasScroll = useCanvasScroll(
     flamegraphCanvas,
     flamegraphView,
-    canvasPoolManager,
-    disablePanX
+    canvasPoolManager
   );
 
   useCanvasZoomOrScroll({
@@ -658,6 +672,7 @@ function FlamegraphZoomView({
     return () => {
       document.removeEventListener('click', onClickOutside);
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
   }, [canvasContainerRef, contextMenuState, canvasPoolManager]);
 
   const handleContextMenuOpen = useCallback(
@@ -700,10 +715,7 @@ function FlamegraphZoomView({
 
     dispatch({
       type: 'set highlight all frames',
-      payload: {
-        name: frameName,
-        package: packageName,
-      },
+      payload: {name: frameName, package: packageName},
     });
 
     let frames = flamegraph.findAllMatchingFrames(frameName, packageName);
@@ -744,10 +756,10 @@ function FlamegraphZoomView({
     navigator.clipboard
       .writeText(hoveredNodeOnContextMenuOpen.current.frame.name)
       .then(() => {
-        addSuccessMessage(t('Function name copied to clipboard'));
+        toast.success(t('Function name copied to clipboard'));
       })
       .catch(() => {
-        addErrorMessage(t('Failed to copy function name to clipboard'));
+        toast.error(t('Failed to copy function name to clipboard'));
       });
   }, []);
 
@@ -760,22 +772,22 @@ function FlamegraphZoomView({
     const link = makeSourceCodeLink(frame);
 
     if (!link) {
-      addErrorMessage(t('Failed to resolve path for this function frame.'));
+      toast.error(t('Failed to resolve path for this function frame.'));
       return;
     }
 
     navigator.clipboard
       .writeText(link)
       .then(() => {
-        addSuccessMessage(t('Function source copied to clipboard'));
+        toast.success(t('Function source copied to clipboard'));
       })
       .catch(() => {
-        addErrorMessage(t('Failed to copy function source to clipboard'));
+        toast.error(t('Failed to copy function source to clipboard'));
       });
   }, []);
 
   return (
-    <CanvasContainer ref={canvasContainerRef}>
+    <Stack width="100%" height="100%" position="relative" ref={canvasContainerRef}>
       <Canvas
         ref={setFlamegraphCanvasRef}
         onMouseDown={onCanvasMouseDown}
@@ -791,6 +803,8 @@ function FlamegraphZoomView({
       {contextMenu({
         contextMenu: contextMenuState,
         profileGroup,
+        profileType,
+        // oxlint-disable-next-line react/refs
         hoveredNode: hoveredNodeOnContextMenuOpen.current,
         isHighlightingAllOccurrences: highlightingAllOccurrences,
         onCopyFunctionNameClick: handleCopyFunctionName,
@@ -811,25 +825,16 @@ function FlamegraphZoomView({
           flamegraphCanvas={flamegraphCanvas}
           flamegraphRenderer={flamegraphRenderer}
           flamegraphView={flamegraphView}
-          canvasBounds={canvasBounds}
           platform={profileGroup.metadata.platform}
         />
       ) : null}
-    </CanvasContainer>
+    </Stack>
   );
 }
 
-const CanvasContainer = styled('div')`
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  width: 100%;
-  position: relative;
-`;
-
 const Canvas = styled('canvas')<{
-  cursor?: CSSProperties['cursor'];
-  pointerEvents?: CSSProperties['pointerEvents'];
+  cursor?: CSS['cursor'];
+  pointerEvents?: CSS['pointerEvents'];
 }>`
   left: 0;
   top: 0;

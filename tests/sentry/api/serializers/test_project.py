@@ -1,6 +1,7 @@
 import datetime
 from datetime import UTC, timedelta
 from functools import cached_property
+from typing import Any, cast
 from unittest import mock
 
 from django.conf import settings
@@ -19,7 +20,8 @@ from sentry.api.serializers.models.project import (
     bulk_fetch_project_latest_releases,
 )
 from sentry.app import env
-from sentry.features.base import ProjectFeature
+from sentry.conf.types.sentry_config import SentryMode
+from sentry.features.base import Feature, ProjectFeature
 from sentry.models.deploy import Deploy
 from sentry.models.environment import Environment, EnvironmentProject
 from sentry.models.options.project_option import ProjectOption
@@ -27,34 +29,45 @@ from sentry.models.project import Project
 from sentry.models.release import Release
 from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
 from sentry.models.userreport import UserReport
-from sentry.testutils.cases import SnubaTestCase, TestCase
+from sentry.service_accounts.principal import ServiceAccountPrincipal
+from sentry.snuba import metrics_enhanced_performance
+from sentry.testutils.cases import SnubaTestCase, SpanTestCase, TestCase
 from sentry.testutils.helpers import with_feature
 from sentry.testutils.helpers.datetime import before_now
-from sentry.utils.samples import load_data
 
 TEAM_CONTRIBUTOR = settings.SENTRY_TEAM_ROLES[0]
 TEAM_ADMIN = settings.SENTRY_TEAM_ROLES[1]
+TEAM_CONTRIBUTOR_SCOPES = sorted(TEAM_CONTRIBUTOR["scopes"])
+TEAM_ADMIN_SCOPES = sorted(TEAM_ADMIN["scopes"])
 
 
 class ProjectSerializerTest(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.user = self.create_user()
         self.organization = self.create_organization()
         self.team = self.create_team(organization=self.organization)
         self.project = self.create_project(teams=[self.team], organization=self.organization)
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         result = serialize(self.project, self.user)
         assert result["slug"] == self.project.slug
         assert result["name"] == self.project.name
         assert result["id"] == str(self.project.id)
 
-    def test_member(self):
+    def test_service_account(self) -> None:
+        principal: Any = ServiceAccountPrincipal(
+            service_account_id=1, organization_id=self.organization.id, name="deploy-bot"
+        )
+        result = serialize(self.project, principal)
+        assert result["isMember"] is False
+        assert result["isBookmarked"] is False
+
+    def test_member(self) -> None:
         self.create_member(user=self.user, organization=self.organization)
 
         result = serialize(self.project, self.user)
-        assert result["access"] == TEAM_CONTRIBUTOR["scopes"]
+        assert result["access"] == TEAM_CONTRIBUTOR_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is False
 
@@ -62,23 +75,23 @@ class ProjectSerializerTest(TestCase):
         self.organization.save()
         result = serialize(self.project, self.user)
         # after changing to allow_joinleave=False
-        assert result["access"] == set()
+        assert result["access"] == []
         assert result["hasAccess"] is False
         assert result["isMember"] is False
 
         self.create_team_membership(user=self.user, team=self.team)
         result = serialize(self.project, self.user)
         # after giving them access to team
-        assert result["access"] == TEAM_CONTRIBUTOR["scopes"]
+        assert result["access"] == TEAM_CONTRIBUTOR_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is True
 
     @with_feature("organizations:team-roles")
-    def test_member_with_team_role(self):
+    def test_member_with_team_role(self) -> None:
         self.create_member(user=self.user, organization=self.organization)
 
         result = serialize(self.project, self.user)
-        assert result["access"] == TEAM_CONTRIBUTOR["scopes"]
+        assert result["access"] == TEAM_CONTRIBUTOR_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is False
 
@@ -86,22 +99,22 @@ class ProjectSerializerTest(TestCase):
         self.organization.save()
         result = serialize(self.project, self.user)
         # after changing to allow_joinleave=False
-        assert result["access"] == set()
+        assert result["access"] == []
         assert result["hasAccess"] is False
         assert result["isMember"] is False
 
         self.create_team_membership(user=self.user, team=self.team, role="admin")
         result = serialize(self.project, self.user)
         # after giving them access to team
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is True
 
-    def test_admin(self):
+    def test_admin(self) -> None:
         self.create_member(user=self.user, organization=self.organization, role="admin")
 
         result = serialize(self.project, self.user)
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is False
 
@@ -109,22 +122,22 @@ class ProjectSerializerTest(TestCase):
         self.organization.save()
         result = serialize(self.project, self.user)
         # after changing to allow_joinleave=False
-        assert result["access"] == set()
+        assert result["access"] == []
         assert result["hasAccess"] is False
         assert result["isMember"] is False
 
         self.create_team_membership(user=self.user, team=self.team)
         result = serialize(self.project, self.user)
         # after giving them access to team
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is True
 
-    def test_manager(self):
+    def test_manager(self) -> None:
         self.create_member(user=self.user, organization=self.organization, role="manager")
 
         result = serialize(self.project, self.user)
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is False
 
@@ -132,22 +145,22 @@ class ProjectSerializerTest(TestCase):
         self.organization.save()
         result = serialize(self.project, self.user)
         # after changing to allow_joinleave=False
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is False
 
         self.create_team_membership(user=self.user, team=self.team)
         result = serialize(self.project, self.user)
         # after giving them access to team
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is True
 
-    def test_owner(self):
+    def test_owner(self) -> None:
         self.create_member(user=self.user, organization=self.organization, role="owner")
 
         result = serialize(self.project, self.user)
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is False
 
@@ -155,26 +168,26 @@ class ProjectSerializerTest(TestCase):
         self.organization.save()
         result = serialize(self.project, self.user)
         # after changing to allow_joinleave=False
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is False
 
         self.create_team_membership(user=self.user, team=self.team)
         result = serialize(self.project, self.user)
         # after giving them access to team
-        assert result["access"] == TEAM_ADMIN["scopes"]
+        assert result["access"] == TEAM_ADMIN_SCOPES
         assert result["hasAccess"] is True
         assert result["isMember"] is True
 
-    def test_superuser(self):
+    def test_superuser(self) -> None:
         self.user = self.create_user(username="foo", is_superuser=True)
         req = self.make_request()
         req.user = self.user
         req.superuser.set_logged_in(req.user)
 
-        with mock.patch.object(env, "request", req):
+        with env.active_request(req):
             result = serialize(self.project, self.user)
-            assert result["access"] == TEAM_ADMIN["scopes"]
+            assert result["access"] == TEAM_ADMIN_SCOPES
             assert result["hasAccess"] is True
             assert result["isMember"] is False
 
@@ -182,12 +195,12 @@ class ProjectSerializerTest(TestCase):
             self.organization.save()
             result = serialize(self.project, self.user)
             # after changing to allow_joinleave=False
-            assert result["access"] == TEAM_ADMIN["scopes"]
+            assert result["access"] == TEAM_ADMIN_SCOPES
             assert result["hasAccess"] is True
             assert result["isMember"] is False
 
     @mock.patch("sentry.features.batch_has")
-    def test_project_batch_has(self, mock_batch):
+    def test_project_batch_has(self, mock_batch: mock.MagicMock) -> None:
         mock_batch.return_value = {
             f"project:{self.project.id}": {
                 "projects:test-feature": True,
@@ -199,7 +212,7 @@ class ProjectSerializerTest(TestCase):
         assert "disabled-feature" not in result["features"]
 
     @mock.patch("sentry.api.serializers.project.features")
-    def test_project_features(self, mock_features):
+    def test_project_features(self, mock_features: mock.MagicMock) -> None:
         test_features = features.FeatureManager()
         mock_features.all = test_features.all
         mock_features.has = test_features.has
@@ -221,20 +234,30 @@ class ProjectSerializerTest(TestCase):
         class EarlyAdopterFeatureHandler(features.BatchFeatureHandler):
             features = {early_flag}
 
-            def _check_for_batch(self, feature_name, organization, actor):
+            def _check_for_batch(
+                self, feature_name: str, organization: object, actor: object
+            ) -> bool:
                 return organization == early_adopter
 
-            def batch_has(self, *a, **k):
+            def batch_has(self, *a: object, **k: object) -> None:
                 raise NotImplementedError("unreachable")
 
-        def create_color_handler(color_flag, included_projects):
+        def create_color_handler(
+            color_flag: str, included_projects: list[Project]
+        ) -> features.FeatureHandler:
             class ProjectColorFeatureHandler(features.FeatureHandler):
                 features = {color_flag}
 
-                def has(self, feature, actor, skip_entity: bool | None = False):
-                    return feature.project in included_projects
+                def has(
+                    self,
+                    feature: Feature,
+                    actor: object,
+                    skip_entity: bool | None = False,
+                    skip_experiment_exposure: bool = False,
+                ) -> bool:
+                    return cast(ProjectFeature, feature).project in included_projects
 
-                def batch_has(self, *a, **k):
+                def batch_has(self, *a: object, **k: object) -> None:
                     raise NotImplementedError("unreachable")
 
             return ProjectColorFeatureHandler()
@@ -247,12 +270,12 @@ class ProjectSerializerTest(TestCase):
         for handler in (EarlyAdopterFeatureHandler(), red_handler, blue_handler):
             test_features.add_handler(handler)
 
-        def api_form(flag):
+        def api_form(flag: str) -> str:
             return flag[len("projects:") :]
 
         flags_to_find = {api_form(f) for f in [early_flag, red_flag, blue_flag]}
 
-        def assert_has_features(project, expected_features):
+        def assert_has_features(project: Project, expected_features: list[str]) -> None:
             serialized = serialize(project)
             actual_features = {f for f in serialized["features"] if f in flags_to_find}
             assert actual_features == {api_form(f) for f in expected_features}
@@ -262,9 +285,27 @@ class ProjectSerializerTest(TestCase):
         assert_has_features(late_red, [red_flag])
         assert_has_features(late_blue, [blue_flag])
 
+    @mock.patch.object(settings, "SENTRY_MODE", SentryMode.SELF_HOSTED)
+    def test_has_logs_self_hosted_mode(self) -> None:
+        current_flags = self.project.flags
+        current_flags.has_logs = False
+        self.project.update(flags=current_flags)
+
+        result = serialize(self.project, self.user)
+        assert result["hasLogs"] is True
+
+    @mock.patch.object(settings, "SENTRY_MODE", SentryMode.SELF_HOSTED)
+    def test_has_trace_metrics_self_hosted_mode(self) -> None:
+        current_flags = self.project.flags
+        current_flags.has_trace_metrics = False
+        self.project.update(flags=current_flags)
+
+        result = serialize(self.project, self.user)
+        assert result["hasTraceMetrics"] is True
+
 
 class ProjectWithTeamSerializerTest(TestCase):
-    def test_simple(self):
+    def test_simple(self) -> None:
         user = self.create_user(username="foo")
         organization = self.create_organization(owner=user)
         team = self.create_team(organization=organization)
@@ -282,8 +323,8 @@ class ProjectWithTeamSerializerTest(TestCase):
         }
 
 
-class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
-    def setUp(self):
+class ProjectSummarySerializerTest(SnubaTestCase, SpanTestCase, TestCase):
+    def setUp(self) -> None:
         super().setUp()
         self.date = datetime.datetime(2018, 1, 12, 3, 8, 25, tzinfo=UTC)
         self.user = self.create_user(username="foo")
@@ -320,7 +361,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
             last_deploy_id=deploy.id,
         )
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
 
         assert result["id"] == str(self.project.id)
@@ -336,7 +377,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert result["latestRelease"] == {"version": self.release.version}
         assert result["environments"] == ["production", "staging"]
 
-    def test_first_event_properties(self):
+    def test_first_event_properties(self) -> None:
         project = self.create_project(
             teams=[self.team], organization=self.organization, name="foobar", flags=None
         )
@@ -351,7 +392,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert result["firstEvent"]
         assert result["firstTransactionEvent"] is True
 
-    def test_user_reports(self):
+    def test_user_reports(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasUserReports"] is False
 
@@ -373,7 +414,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasUserReports"] is True
 
-    def test_has_sessions_flag(self):
+    def test_has_sessions_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasSessions"] is False
 
@@ -383,7 +424,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasSessions"] is True
 
-    def test_has_profiles_flag(self):
+    def test_has_profiles_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasProfiles"] is False
 
@@ -393,7 +434,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasProfiles"] is True
 
-    def test_has_replays_flag(self):
+    def test_has_replays_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasReplays"] is False
 
@@ -403,7 +444,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasReplays"] is True
 
-    def test_has_feedbacks_flag(self):
+    def test_has_feedbacks_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasFeedbacks"] is False
 
@@ -413,7 +454,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasFeedbacks"] is True
 
-    def test_has_new_feedbacks_flag(self):
+    def test_has_new_feedbacks_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasNewFeedbacks"] is False
 
@@ -423,17 +464,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasNewFeedbacks"] is True
 
-    def test_has_custom_metrics_flag(self):
-        result = serialize(self.project, self.user, ProjectSummarySerializer())
-        assert result["hasCustomMetrics"] is False
-
-        self.project.first_event = timezone.now()
-        self.project.update(flags=F("flags").bitor(Project.flags.has_custom_metrics))
-
-        result = serialize(self.project, self.user, ProjectSummarySerializer())
-        assert result["hasCustomMetrics"] is True
-
-    def test_has_monitors_flag(self):
+    def test_has_monitors_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasMonitors"] is False
 
@@ -443,7 +474,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasMonitors"] is True
 
-    def test_has_minified_stracktrace_flag(self):
+    def test_has_minified_stracktrace_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasMinifiedStackTrace"] is False
 
@@ -453,7 +484,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasMinifiedStackTrace"] is True
 
-    def test_has_insight_module_flags(self):
+    def test_has_insight_module_flags(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
 
         assert result["hasInsightsHttp"] is False
@@ -464,7 +495,8 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert result["hasInsightsVitals"] is False
         assert result["hasInsightsCaches"] is False
         assert result["hasInsightsQueues"] is False
-        assert result["hasInsightsLlmMonitoring"] is False
+        assert result["hasInsightsAgentMonitoring"] is False
+        assert result["hasInsightsMCP"] is False
 
         self.project.first_event = timezone.now()
         self.project.update(flags=F("flags").bitor(Project.flags.has_insights_http))
@@ -475,7 +507,8 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         self.project.update(flags=F("flags").bitor(Project.flags.has_insights_vitals))
         self.project.update(flags=F("flags").bitor(Project.flags.has_insights_caches))
         self.project.update(flags=F("flags").bitor(Project.flags.has_insights_queues))
-        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_llm_monitoring))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_agent_monitoring))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_mcp))
 
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasInsightsHttp"] is True
@@ -486,9 +519,10 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert result["hasInsightsVitals"] is True
         assert result["hasInsightsCaches"] is True
         assert result["hasInsightsQueues"] is True
-        assert result["hasInsightsLlmMonitoring"] is True
+        assert result["hasInsightsAgentMonitoring"] is True
+        assert result["hasInsightsMCP"] is True
 
-    def test_has_flags_flag(self):
+    def test_has_flags_flag(self) -> None:
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasFlags"] is False
 
@@ -498,7 +532,18 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasFlags"] is True
 
-    def test_no_environments(self):
+    @mock.patch.object(settings, "SENTRY_MODE", SentryMode.SAAS)
+    def test_has_logs_flag(self) -> None:
+        result = serialize(self.project, self.user, ProjectSummarySerializer())
+        assert result["hasLogs"] is False
+
+        self.project.first_event = timezone.now()
+        self.project.update(flags=F("flags").bitor(Project.flags.has_logs))
+
+        result = serialize(self.project, self.user, ProjectSummarySerializer())
+        assert result["hasLogs"] is True
+
+    def test_no_environments(self) -> None:
         # remove environments and related models
         Deploy.objects.all().delete()
         Release.objects.all().delete()
@@ -517,7 +562,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert result["latestRelease"] is None
         assert result["environments"] == []
 
-    def test_avoid_hidden_and_no_env(self):
+    def test_avoid_hidden_and_no_env(self) -> None:
         hidden_env = Environment.objects.create(
             organization_id=self.organization.id, name="staging 2"
         )
@@ -544,7 +589,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert result["latestRelease"] == {"version": self.release.version}
         assert result["environments"] == ["production", "staging"]
 
-    def test_multiple_environments_deploys(self):
+    def test_multiple_environments_deploys(self) -> None:
         env_1_release = self.create_release(self.project)
         env_1_deploy = Deploy.objects.create(
             environment_id=self.environment_1.id,
@@ -612,7 +657,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
             }
         }
 
-    def test_stats_errors(self):
+    def test_stats_errors(self) -> None:
         two_min_ago = before_now(minutes=2)
         self.store_event(
             data={"event_id": "d" * 32, "message": "oh no", "timestamp": two_min_ago.isoformat()},
@@ -624,14 +669,15 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert 24 == len(results[0]["stats"])
         assert [1] == [v[1] for v in results[0]["stats"] if v[1] > 0]
 
-    def test_stats_with_transactions(self):
+    def test_stats_with_transactions(self) -> None:
         two_min_ago = before_now(minutes=2)
         self.store_event(
             data={"event_id": "d" * 32, "message": "oh no", "timestamp": two_min_ago.isoformat()},
             project_id=self.project.id,
         )
-        transaction = load_data("transaction", timestamp=two_min_ago)
-        self.store_event(data=transaction, project_id=self.project.id)
+        self.store_span(
+            self.create_span({"is_segment": True}, project=self.project, start_ts=two_min_ago)
+        )
         serializer = ProjectSummarySerializer(stats_period="24h", expand=["transaction_stats"])
         results = serialize([self.project], self.user, serializer)
         assert "stats" in results[0]
@@ -643,6 +689,28 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert 24 == len(results[0]["transactionStats"])
         assert [1] == [v[1] for v in results[0]["transactionStats"] if v[1] > 0]
 
+    def test_stats_with_transactions_ignores_dataset(self) -> None:
+        self.store_span(
+            self.create_span(
+                {"is_segment": True}, project=self.project, start_ts=before_now(minutes=2)
+            )
+        )
+        serializer = ProjectSummarySerializer(
+            stats_period="24h",
+            expand=["transaction_stats"],
+            dataset=metrics_enhanced_performance,
+        )
+        results = serialize([self.project], self.user, serializer)
+
+        assert [1] == [v[1] for v in results[0]["transactionStats"] if v[1] > 0]
+
+    def test_stats_with_transactions_no_spans(self) -> None:
+        serializer = ProjectSummarySerializer(stats_period="24h", expand=["transaction_stats"])
+        results = serialize([self.project], self.user, serializer)
+
+        assert 24 == len(results[0]["transactionStats"])
+        assert 0 == sum(v[1] for v in results[0]["transactionStats"])
+
     @mock.patch(
         "sentry.api.serializers.models.project.release_health.backend.check_has_health_data"
     )
@@ -650,8 +718,10 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         "sentry.api.serializers.models.project.release_health.backend.get_current_and_previous_crash_free_rates"
     )
     def test_stats_with_sessions(
-        self, get_current_and_previous_crash_free_rates, check_has_health_data
-    ):
+        self,
+        get_current_and_previous_crash_free_rates: mock.MagicMock,
+        check_has_health_data: mock.MagicMock,
+    ) -> None:
         get_current_and_previous_crash_free_rates.return_value = {
             self.project.id: {
                 "currentCrashFreeRate": 75.63453,
@@ -675,8 +745,10 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         "sentry.api.serializers.models.project.release_health.backend.get_current_and_previous_crash_free_rates"
     )
     def test_stats_with_sessions_and_none_crash_free_rates(
-        self, get_current_and_previous_crash_free_rates, check_has_health_data
-    ):
+        self,
+        get_current_and_previous_crash_free_rates: mock.MagicMock,
+        check_has_health_data: mock.MagicMock,
+    ) -> None:
         """
         Test that ensures if both `currentCrashFreeRate` and `previousCrashFreeRate` are None, then
         we need to make a call to `check_has_health_data` to know if we have health data in that
@@ -699,7 +771,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
 
         assert check_has_health_data.call_count == 1
 
-    def test_project_with_collapsed_unused_frontend_flags(self):
+    def test_project_with_collapsed_unused_frontend_flags(self) -> None:
         result_with_unused_flags = serialize(
             self.project,
             self.user,
@@ -723,7 +795,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
 
 
 class ProjectWithOrganizationSerializerTest(TestCase):
-    def test_simple(self):
+    def test_simple(self) -> None:
         user = self.create_user(username="foo")
         organization = self.create_organization(owner=user)
         team = self.create_team(organization=organization)
@@ -738,7 +810,7 @@ class ProjectWithOrganizationSerializerTest(TestCase):
 
 
 class DetailedProjectSerializerTest(TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.date = datetime.datetime(2018, 1, 12, 3, 8, 25, tzinfo=UTC)
         self.user = self.create_user(username="foo")
@@ -750,7 +822,16 @@ class DetailedProjectSerializerTest(TestCase):
 
         self.release = self.create_release(self.project)
 
-    def test_truncated_latest_release(self):
+    def test_security_token_requires_access_context(self) -> None:
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["securityToken"] == ""
+        assert self.project.get_option("sentry:token") is None
+
+        self.project.update_option("sentry:token", "source-token")
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["securityToken"] == ""
+
+    def test_truncated_latest_release(self) -> None:
         result = serialize(self.project, self.user, DetailedProjectSerializer())
 
         assert result["id"] == str(self.project.id)
@@ -761,7 +842,7 @@ class DetailedProjectSerializerTest(TestCase):
         assert result["platform"] == self.project.platform
         assert result["latestRelease"] == {"version": self.release.version}
 
-    def test_symbol_sources(self):
+    def test_symbol_sources(self) -> None:
         ProjectOption.objects.set_value(
             project=self.project,
             key="sentry:symbol_sources",
@@ -772,7 +853,7 @@ class DetailedProjectSerializerTest(TestCase):
         assert "sentry:token" not in result["options"]
         assert "sentry:symbol_sources" not in result["options"]
 
-    def test_feedback_flag_with_epochs(self):
+    def test_feedback_flag_with_epochs(self) -> None:
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         # new projects with default epoch should have feedback_user_report_notifications enabled
         assert result["options"]["sentry:feedback_user_report_notifications"] is True
@@ -789,7 +870,7 @@ class DetailedProjectSerializerTest(TestCase):
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         assert result["options"]["sentry:feedback_user_report_notifications"] is False
 
-    def test_replay_rage_click_flag(self):
+    def test_replay_rage_click_flag(self) -> None:
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         # default should be true
         assert result["options"]["sentry:replay_rage_click_issues"] is True
@@ -798,7 +879,7 @@ class DetailedProjectSerializerTest(TestCase):
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         assert result["options"]["sentry:replay_rage_click_issues"] is False
 
-    def test_replay_hydration_error_flag(self):
+    def test_replay_hydration_error_flag(self) -> None:
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         # default should be true
         assert result["options"]["sentry:replay_hydration_error_issues"] is True
@@ -807,7 +888,7 @@ class DetailedProjectSerializerTest(TestCase):
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         assert result["options"]["sentry:replay_hydration_error_issues"] is False
 
-    def test_toolbar_allowed_origins(self):
+    def test_toolbar_allowed_origins(self) -> None:
         # Does not allow trailing newline or extra whitespace.
         # Default is empty:
         result = serialize(self.project, self.user, DetailedProjectSerializer())
@@ -818,20 +899,40 @@ class DetailedProjectSerializerTest(TestCase):
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         assert result["options"]["sentry:toolbar_allowed_origins"].split("\n") == origins
 
+    def test_autofix_automation_tuning_flag(self) -> None:
+        # Default is "off"
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["autofixAutomationTuning"] == "off"
+
+        # Update the value
+        self.project.update_option("sentry:autofix_automation_tuning", "high")
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["autofixAutomationTuning"] == "high"
+
+    def test_seer_scanner_automation_flag(self) -> None:
+        # Default is "on"
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["seerScannerAutomation"] is True
+
+        # Update the value
+        self.project.update_option("sentry:seer_scanner_automation", False)
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["seerScannerAutomation"] is False
+
 
 class BulkFetchProjectLatestReleases(TestCase):
     @cached_property
-    def project(self):
+    def project(self) -> Project:
         return self.create_project(teams=[self.team], organization=self.organization)
 
     @cached_property
-    def other_project(self):
+    def other_project(self) -> Project:
         return self.create_project(teams=[self.team], organization=self.organization)
 
-    def test_single_no_release(self):
+    def test_single_no_release(self) -> None:
         assert bulk_fetch_project_latest_releases([self.project]) == []
 
-    def test_single_release(self):
+    def test_single_release(self) -> None:
         release = self.create_release(
             self.project, date_added=timezone.now() - timedelta(minutes=5)
         )
@@ -839,16 +940,16 @@ class BulkFetchProjectLatestReleases(TestCase):
         newer_release = self.create_release(self.project)
         assert bulk_fetch_project_latest_releases([self.project]) == [newer_release]
 
-    def test_multi_no_release(self):
+    def test_multi_no_release(self) -> None:
         assert bulk_fetch_project_latest_releases([self.project, self.other_project]) == []
 
-    def test_multi_mixed_releases(self):
+    def test_multi_mixed_releases(self) -> None:
         release = self.create_release(self.project)
         assert set(bulk_fetch_project_latest_releases([self.project, self.other_project])) == {
             release
         }
 
-    def test_multi_releases(self):
+    def test_multi_releases(self) -> None:
         release = self.create_release(
             self.project, date_added=timezone.now() - timedelta(minutes=5)
         )

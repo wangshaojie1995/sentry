@@ -3,16 +3,18 @@ from __future__ import annotations
 import functools
 import importlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Any, cast
 
 from django.conf import settings
 from django.core.exceptions import ViewDoesNotExist
 from django.core.management import CommandError
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandParser
 from django.urls import URLPattern, URLResolver
 
 from sentry.silo.base import SiloMode
+from sentry.web.frontend.react_page import GenericReactPageView, ReactPageView
 
 # There are a handful of catchall routes
 # that we don't want to handle in controlsilo
@@ -24,7 +26,7 @@ IGNORED_PATTERN_NAMES = {
 
 @dataclass
 class PatternInfo:
-    callable: Callable
+    callable: Callable[..., object]
     pattern: str
     name: str | None
 
@@ -33,7 +35,7 @@ class PatternInfo:
         return self.name or ""
 
 
-def describe_pattern(pattern):
+def describe_pattern(pattern: Any) -> str:
     return str(pattern.pattern)
 
 
@@ -60,7 +62,7 @@ def simplify_regex(pattern: str) -> str:
 class Command(BaseCommand):
     help = "Generate a list of URL patterns served by control silo endpoints"
 
-    def add_arguments(self, parser):
+    def add_arguments(self, parser: CommandParser) -> None:
         parser.add_argument(
             "--format",
             choices=["text", "js"],
@@ -82,9 +84,9 @@ class Command(BaseCommand):
             help="The settings attribute with URL configuration.",
         )
 
-    def handle(self, **options):
+    def handle(self, **options: object) -> None:
         try:
-            urlconf = importlib.import_module(getattr(settings, options["urlconf"]))
+            urlconf = importlib.import_module(getattr(settings, cast(str, options["urlconf"])))
         except ImportError as e:
             self.stdout.write(f"Failed to load URL configuration {e}")
             raise CommandError("Could not load URL configuration")
@@ -95,7 +97,7 @@ class Command(BaseCommand):
             func = info.callable
             if isinstance(func, functools.partial):
                 func = func.func
-            if hasattr(func, "view_class"):
+            elif hasattr(func, "view_class"):
                 func = func.view_class
 
             if hasattr(func, "__name__"):
@@ -114,23 +116,39 @@ class Command(BaseCommand):
             except ImportError as err:
                 raise CommandError(f"Could not load view in {module}: {err}")
 
-            if not hasattr(view_func, "silo_limit"):
+            # If a view/endpoint doesn't have a silo_limit it is likely a basic django view.
+            # We have tests in tests/sentry/silo/test_base.py that ensure all views/endpoints
+            # have silo annotations on them. We skip including URLs for react views
+            # as the UI doesn't make requests to them, but the UI code *does* make
+            # requests to other HTML views
+            if not hasattr(view_func, "silo_limit") or (
+                isinstance(view_func, type)
+                and issubclass(
+                    view_func,
+                    (
+                        ReactPageView,
+                        GenericReactPageView,
+                    ),
+                )
+            ):
                 continue
 
             silo_limit = view_func.silo_limit
-            if SiloMode.CONTROL not in silo_limit.modes:
-                continue
+            if (
+                len(silo_limit.modes) == 1
+                and SiloMode.CONTROL in silo_limit.modes
+                and not silo_limit.internal
+            ):
+                simple_pattern = simplify_regex(info.pattern)
+                url_patterns.append(simple_pattern)
 
-            simple_pattern = simplify_regex(info.pattern)
-            url_patterns.append(simple_pattern)
-
-        contents = self.render(url_patterns, options["format"])
+        contents = self.render(url_patterns, cast(str, options["format"]))
 
         if not options["output"]:
             self.stdout.write(contents)
         else:
             self.stdout.write(f"Writing {options['output']} file..")
-            with open(options["output"], "w") as fh:
+            with open(cast(str, options["output"]), "w") as fh:
                 fh.write(contents)
             self.stdout.write("All done")
 
@@ -142,18 +160,19 @@ class Command(BaseCommand):
             pattern_code = "\n  ".join(js_regex)
             ts_code = f"""// This is generated code.
 // To update it run `getsentry django generate_controlsilo_urls --format=js --output=/path/to/thisfile.ts`
-const patterns: RegExp[] = [
+export const controlsiloUrlPatterns: RegExp[] = [
   {pattern_code}
 ];
-
-export default patterns;
 """
             return ts_code
 
         raise TypeError(f"Invalid format chosen {format}")
 
     def extract_views_from_urlpatterns(
-        self, urlpatterns, base: str = "", namespace: str | None = None
+        self,
+        urlpatterns: Iterable[Any],
+        base: str = "",
+        namespace: str | None = None,
     ) -> list[PatternInfo]:
         # Inspired by
         # https://github.com/django-extensions/django-extensions/blob/main/django_extensions/management/commands/show_urls.py

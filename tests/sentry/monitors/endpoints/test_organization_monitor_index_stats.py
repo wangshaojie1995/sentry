@@ -1,6 +1,14 @@
+import uuid
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
-from sentry.monitors.models import CheckInStatus, MonitorCheckIn
+from sentry.monitors.endpoints.base_monitor_stats import MAX_STATS_BUCKETS
+from sentry.monitors.endpoints.organization_monitor_index_stats import MAX_STATS_MONITORS
+from sentry.monitors.models import (
+    CheckInStatus,
+    Monitor,
+    MonitorEnvironment,
+)
 from sentry.testutils.cases import MonitorTestCase
 from sentry.testutils.helpers.datetime import freeze_time
 
@@ -9,21 +17,25 @@ from sentry.testutils.helpers.datetime import freeze_time
 class OrganizationMonitorIndexStatsTest(MonitorTestCase):
     endpoint = "sentry-api-0-organization-monitor-index-stats"
 
-    def add_checkin(self, monitor, offset, env=None, status=None):
+    def add_checkin(
+        self,
+        monitor: Monitor,
+        offset: Mapping[str, int],
+        env: MonitorEnvironment | None = None,
+        status: int | None = None,
+    ) -> None:
         if status is None:
             status = CheckInStatus.OK
         if env is None:
             env = self.env_prod
 
-        MonitorCheckIn.objects.create(
-            monitor=monitor,
+        self.create_monitor_checkin(
             monitor_environment=env,
-            project_id=self.project.id,
             date_added=self.monitor1.date_added + timedelta(**offset),
             status=status,
         )
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.login_as(user=self.user)
         self.monitor1 = self._create_monitor()
@@ -72,7 +84,7 @@ class OrganizationMonitorIndexStatsTest(MonitorTestCase):
         self.add_checkin(self.monitor2, env=self.env_prod_2, offset={"minutes": 1})
         self.add_checkin(self.monitor2, env=self.env_prod_2, offset={"minutes": 2})
 
-    def test_simple(self):
+    def test_simple(self) -> None:
         resp = self.get_success_response(
             self.organization.slug,
             **{
@@ -146,7 +158,7 @@ class OrganizationMonitorIndexStatsTest(MonitorTestCase):
             },
         ]
 
-    def test_filtered(self):
+    def test_filtered(self) -> None:
         resp = self.get_success_response(
             self.organization.slug,
             **{
@@ -175,7 +187,7 @@ class OrganizationMonitorIndexStatsTest(MonitorTestCase):
             },
         ]
 
-    def test_custom_resolution(self):
+    def test_custom_resolution(self) -> None:
         two_min_later = self.since + timedelta(minutes=2)
 
         resp = self.get_success_response(
@@ -214,7 +226,7 @@ class OrganizationMonitorIndexStatsTest(MonitorTestCase):
             {},
         ]
 
-    def test_disallow_stats_when_no_project_access(self):
+    def test_disallow_stats_when_no_project_access(self) -> None:
         # disable Open Membership
         self.organization.flags.allow_joinleave = False
         self.organization.save()
@@ -239,3 +251,45 @@ class OrganizationMonitorIndexStatsTest(MonitorTestCase):
         )
         assert resp.status_code == 200
         assert resp.data == {}
+
+    def test_negative_resolution(self) -> None:
+        self.get_error_response(
+            self.organization.slug,
+            **{
+                "monitor": [str(self.monitor1.guid)],
+                "since": self.since.timestamp(),
+                "until": self.until.timestamp(),
+                "resolution": "-1s",
+            },
+            status_code=400,
+        )
+
+    def test_bucket_limit(self) -> None:
+        params = {
+            "monitor": [str(self.monitor1.guid)],
+            "until": self.until.timestamp(),
+            "resolution": "1m",
+        }
+        at_limit = self.until - timedelta(minutes=MAX_STATS_BUCKETS - 1)
+        resp = self.get_success_response(
+            self.organization.slug, **params, since=at_limit.timestamp()
+        )
+        assert len(resp.data[str(self.monitor1.guid)]) == MAX_STATS_BUCKETS
+
+        over_limit = self.until - timedelta(minutes=MAX_STATS_BUCKETS)
+        self.get_error_response(
+            self.organization.slug, **params, since=over_limit.timestamp(), status_code=400
+        )
+
+    def test_monitor_limit(self) -> None:
+        params = {
+            "since": self.since.timestamp(),
+            "until": self.until.timestamp(),
+            "resolution": "1h",
+        }
+        duplicated = [str(self.monitor1.guid)] * (MAX_STATS_MONITORS + 1)
+        resp = self.get_success_response(self.organization.slug, monitor=duplicated, **params)
+        assert list(resp.data.keys()) == [str(self.monitor1.guid)]
+
+        too_many = [str(uuid.uuid4()) for _ in range(MAX_STATS_MONITORS + 1)]
+        self.get_error_response(self.organization.slug, monitor=too_many, **params, status_code=400)

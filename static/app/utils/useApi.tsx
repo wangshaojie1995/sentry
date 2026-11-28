@@ -25,15 +25,17 @@ type Options = {
  * Returns an API client that will have its requests canceled when the owning
  * React component is unmounted (may be disabled via options).
  */
-function useApi({persistInFlight, api: providedApi}: Options = {}) {
-  const localApi = useRef<Client>();
+export function useApi({persistInFlight, api: providedApi}: Options = {}) {
+  const localApi = useRef<Client | undefined>(undefined);
 
   // Lazily construct the client if we weren't provided with one
+  // oxlint-disable-next-line react/refs
   if (localApi.current === undefined && providedApi === undefined) {
     localApi.current = new Client();
   }
 
   // Use the provided client if available
+  // oxlint-disable-next-line react/refs
   const api = providedApi ?? localApi.current!;
 
   // Clear API calls on unmount (if persistInFlight is disabled
@@ -47,5 +49,3 @@ function useApi({persistInFlight, api: providedApi}: Options = {}) {
 
   return api;
 }
-
-export default useApi;

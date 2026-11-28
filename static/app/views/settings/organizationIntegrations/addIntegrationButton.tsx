@@ -1,22 +1,33 @@
-import type {ButtonProps} from 'sentry/components/button';
-import {Button} from 'sentry/components/button';
-import {Tooltip} from 'sentry/components/tooltip';
+import {useContext} from 'react';
+
+import type {ButtonProps} from '@sentry/scraps/button';
+import {Button} from '@sentry/scraps/button';
+
 import {t} from 'sentry/locale';
 import type {IntegrationWithConfig} from 'sentry/types/integrations';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import type {AddIntegrationParams} from 'sentry/utils/integrations/useAddIntegration';
+import {useAddIntegration} from 'sentry/utils/integrations/useAddIntegration';
+import {useAutoOpenInstallModal} from 'sentry/utils/integrations/useAutoOpenInstallModal';
 
-import AddIntegration from './addIntegration';
+import {IntegrationContext} from './integrationContext';
 
 interface AddIntegrationButtonProps
-  extends Omit<ButtonProps, 'children' | 'analyticsParams'>,
+  extends
+    Omit<ButtonProps, 'children' | 'analyticsParams' | 'onError'>,
     Pick<
-      React.ComponentProps<typeof AddIntegration>,
-      'provider' | 'organization' | 'analyticsParams' | 'modalParams'
+      AddIntegrationParams,
+      | 'provider'
+      | 'organization'
+      | 'analyticsParams'
+      | 'suppressSuccessMessage'
+      | 'modalParams'
+      | 'onCancel'
+      | 'onError'
     > {
   onAddIntegration: (data: IntegrationWithConfig) => void;
   buttonText?: string;
   installStatus?: string;
-  reinstall?: boolean;
 }
 
 export function AddIntegrationButton({
@@ -24,50 +35,67 @@ export function AddIntegrationButton({
   buttonText,
   onAddIntegration,
   organization,
-  reinstall,
   analyticsParams,
-  modalParams,
   installStatus,
+  suppressSuccessMessage,
+  modalParams,
+  onCancel,
+  onError,
   ...buttonProps
 }: AddIntegrationButtonProps) {
   const label =
-    buttonText ?? reinstall
-      ? t('Enable')
-      : installStatus === 'Disabled'
-        ? t('Reinstall')
-        : t('Add %s', provider.metadata.noun);
+    buttonText ??
+    (installStatus === 'Disabled' ? t('Reinstall') : t('Add %s', provider.metadata.noun));
+
+  const {startFlow} = useAddIntegration();
+  const {configurations} = useContext(IntegrationContext) ?? {};
+
+  // This is hooked to the button since the button is only rendered when all the flags/plan checks pass.
+  useAutoOpenInstallModal({
+    provider,
+    organization,
+    onInstall: onAddIntegration,
+    analyticsParams,
+    suppressSuccessMessage,
+    startFlow,
+    configurations,
+  });
 
   return (
-    <Tooltip
-      disabled={provider.canAdd}
-      title={`Integration cannot be added on Sentry. Enable this integration via the ${provider.name} instance.`}
+    <Button
+      tooltipProps={
+        provider.canAdd
+          ? undefined
+          : {
+              title: t(
+                'Integration cannot be added on Sentry. Enable this integration via the %s instance.',
+                provider.name
+              ),
+            }
+      }
+      aria-label={t('Add integration')}
+      {...buttonProps}
+      disabled={!provider.canAdd || buttonProps.disabled}
+      onClick={() => {
+        if (label === t('Reinstall')) {
+          trackAnalytics('integrations.integration_reinstall_clicked', {
+            organization,
+            provider: provider.metadata.noun,
+          });
+        }
+        startFlow({
+          provider,
+          organization,
+          onInstall: onAddIntegration,
+          analyticsParams,
+          suppressSuccessMessage,
+          modalParams,
+          onCancel,
+          onError,
+        });
+      }}
     >
-      <AddIntegration
-        provider={provider}
-        onInstall={onAddIntegration}
-        organization={organization}
-        analyticsParams={analyticsParams}
-        modalParams={modalParams}
-      >
-        {onClick => (
-          <Button
-            disabled={!provider.canAdd}
-            {...buttonProps}
-            onClick={() => {
-              if (label === t('Reinstall')) {
-                trackAnalytics('integrations.integration_reinstall_clicked', {
-                  organization,
-                  provider: provider.metadata.noun,
-                });
-              }
-              onClick();
-            }}
-            aria-label={t('Add integration')}
-          >
-            {label}
-          </Button>
-        )}
-      </AddIntegration>
-    </Tooltip>
+      {label}
+    </Button>
   );
 }

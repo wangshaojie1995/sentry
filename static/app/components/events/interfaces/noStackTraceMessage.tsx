@@ -1,12 +1,15 @@
-import {Alert} from 'sentry/components/alert';
+import {Alert} from '@sentry/scraps/alert';
+
 import {t} from 'sentry/locale';
 
-type Props = {
-  message?: React.ReactNode;
-};
+type Props = {message?: React.ReactNode};
 
-function NoStackTraceMessage({message}: Props) {
-  return <Alert type="muted">{message ?? t('No stacktrace found.')}</Alert>;
+export function NoStackTraceMessage({message}: Props) {
+  return (
+    <Alert.Container>
+      <Alert variant="muted" showIcon={false}>
+        {message ?? t('No stacktrace found.')}
+      </Alert>
+    </Alert.Container>
+  );
 }
-
-export default NoStackTraceMessage;

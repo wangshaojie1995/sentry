@@ -1,24 +1,28 @@
-import {Fragment} from 'react';
+import {Fragment, useEffect} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
+import {IconFlag} from '@sentry/icons/flag';
+import {useMutation, useQuery} from '@tanstack/react-query';
 
-import Access from 'sentry/components/acl/access';
-import Tag from 'sentry/components/badge/tag';
-import {Button} from 'sentry/components/button';
-import CircleIndicator from 'sentry/components/circleIndicator';
-import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
-import SentryAppIcon from 'sentry/components/sentryAppIcon';
-import {IconFlag} from 'sentry/icons';
+import {SentryAppAvatar} from '@sentry/scraps/avatar';
+import {Tag} from '@sentry/scraps/badge';
+import {Button} from '@sentry/scraps/button';
+import {Flex, Stack, Grid} from '@sentry/scraps/layout';
+import {singleLineRenderer} from '@sentry/scraps/markdown';
+
+import {Access} from 'sentry/components/acl/access';
+import {CircleIndicator} from 'sentry/components/circleIndicator';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {IntegrationFeature, SentryApp} from 'sentry/types/integrations';
 import type {Organization} from 'sentry/types/organization';
-import {toPermissions} from 'sentry/utils/consolidatedScopes';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getSpecialPermissions, toPermissions} from 'sentry/utils/consolidatedScopes';
 import {
   getIntegrationFeatureGate,
   trackIntegrationAnalytics,
 } from 'sentry/utils/integrationUtil';
-import marked, {singleLineRenderer} from 'sentry/utils/marked';
-import {recordInteraction} from 'sentry/utils/recordSentryAppInteraction';
 
 type Props = {
   closeModal: () => void;
@@ -26,33 +30,15 @@ type Props = {
   onInstall: () => Promise<void>;
   organization: Organization;
   sentryApp: SentryApp;
-} & DeprecatedAsyncComponent['props'];
-
-type State = {
-  featureData: IntegrationFeature[];
-} & DeprecatedAsyncComponent['state'];
+};
 
 // No longer a modal anymore but yea :)
-export default class SentryAppDetailsModal extends DeprecatedAsyncComponent<
-  Props,
-  State
-> {
-  componentDidUpdate(prevProps: Props) {
+export function SentryAppDetailsModal(props: Props) {
+  const theme = useTheme();
+  const {closeModal, organization, sentryApp, isInstalled, onInstall} = props;
+
+  useEffect(() => {
     // if the user changes org, count this as a fresh event to track
-    if (this.props.organization.id !== prevProps.organization.id) {
-      this.trackOpened();
-    }
-  }
-
-  componentDidMount() {
-    super.componentDidMount();
-    this.trackOpened();
-  }
-
-  trackOpened() {
-    const {sentryApp, organization, isInstalled} = this.props;
-    recordInteraction(sentryApp.slug, 'sentry_app_viewed');
-
     trackIntegrationAnalytics(
       'integrations.install_modal_opened',
       {
@@ -65,49 +51,61 @@ export default class SentryAppDetailsModal extends DeprecatedAsyncComponent<
       },
       {startSession: true}
     );
+  }, [organization, isInstalled, sentryApp.slug, sentryApp.status]);
+
+  const {
+    data: featureData,
+    isPending,
+    isError,
+    refetch,
+  } = useQuery(
+    apiOptions.as<IntegrationFeature[]>()('/sentry-apps/$sentryAppIdOrSlug/features/', {
+      path: {sentryAppIdOrSlug: sentryApp.slug},
+      staleTime: 0,
+    })
+  );
+
+  const installMutation = useMutation({
+    mutationFn: onInstall,
+    onError: () => {
+      // We are only calling the closeModal (onClose) modal function on error because currently the onInstall already calls onClose
+      // TODO(christinarlong): Verify that the redirect behavior of external-install is the same if we onSuccess
+      closeModal();
+    },
+  });
+
+  if (isPending) {
+    return <LoadingIndicator />;
   }
 
-  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
-    const {sentryApp} = this.props;
-    return [['featureData', `/sentry-apps/${sentryApp.slug}/features/`]];
+  if (isError) {
+    return <LoadingError onRetry={refetch} />;
   }
 
-  featureTags(features: Array<Pick<IntegrationFeature, 'featureGate'>>) {
+  const featureTags = (features: Array<Pick<IntegrationFeature, 'featureGate'>>) => {
     return features.map(feature => {
       const feat = feature.featureGate.replace(/integrations/g, '');
-      return <StyledTag key={feat}>{feat.replace(/-/g, ' ')}</StyledTag>;
+      return (
+        <StyledTag key={feat} variant="muted">
+          {feat.replace(/-/g, ' ')}
+        </StyledTag>
+      );
     });
-  }
+  };
 
-  get permissions() {
-    return toPermissions(this.props.sentryApp.scopes);
-  }
+  const permissions = toPermissions(sentryApp.scopes);
+  const specialPermissions = getSpecialPermissions(sentryApp.scopes);
+  const hasStandardPermissions =
+    permissions.read.length > 0 ||
+    permissions.write.length > 0 ||
+    permissions.admin.length > 0;
 
-  async onInstall() {
-    const {onInstall} = this.props;
-    // we want to make sure install finishes before we close the modal
-    // and we should close the modal if there is an error as well
-    try {
-      await onInstall();
-    } catch (_err) {
-      /* stylelint-disable-next-line no-empty-block */
-    }
-  }
-
-  renderPermissions() {
-    const permissions = this.permissions;
-    if (
-      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-      Object.keys(permissions).filter(scope => permissions[scope].length > 0).length === 0
-    ) {
-      return null;
-    }
-
-    return (
+  const permissionsContent =
+    !hasStandardPermissions && specialPermissions.length === 0 ? null : (
       <Fragment>
         <Title>Permissions</Title>
         {permissions.read.length > 0 && (
-          <Permission>
+          <Flex>
             <Indicator />
             <Text key="read">
               {tct('[read] access to [resources] resources', {
@@ -115,10 +113,10 @@ export default class SentryAppDetailsModal extends DeprecatedAsyncComponent<
                 resources: permissions.read.join(', '),
               })}
             </Text>
-          </Permission>
+          </Flex>
         )}
         {permissions.write.length > 0 && (
-          <Permission>
+          <Flex>
             <Indicator />
             <Text key="write">
               {tct('[read] and [write] access to [resources] resources', {
@@ -127,10 +125,10 @@ export default class SentryAppDetailsModal extends DeprecatedAsyncComponent<
                 resources: permissions.write.join(', '),
               })}
             </Text>
-          </Permission>
+          </Flex>
         )}
         {permissions.admin.length > 0 && (
-          <Permission>
+          <Flex>
             <Indicator />
             <Text key="admin">
               {tct('[admin] access to [resources] resources', {
@@ -138,112 +136,100 @@ export default class SentryAppDetailsModal extends DeprecatedAsyncComponent<
                 resources: permissions.admin.join(', '),
               })}
             </Text>
-          </Permission>
+          </Flex>
         )}
+        {specialPermissions.map(permission => (
+          <Flex key={permission.scope}>
+            <Indicator />
+            <Text>
+              {tct('[label]: [summary]', {
+                label: <strong>{permission.label}</strong>,
+                summary: permission.summary,
+              })}
+            </Text>
+          </Flex>
+        ))}
       </Fragment>
     );
-  }
 
-  renderBody() {
-    const {sentryApp, closeModal, isInstalled, organization} = this.props;
-    const {featureData} = this.state;
-    // Prepare the features list
-    const features = (featureData || []).map(f => ({
-      featureGate: f.featureGate,
-      description: (
-        <span dangerouslySetInnerHTML={{__html: singleLineRenderer(f.description)}} />
-      ),
-    }));
+  // Prepare the features list
+  const features = (featureData || []).map(f => ({
+    featureGate: f.featureGate,
+    description: (
+      <span dangerouslySetInnerHTML={{__html: singleLineRenderer(f.description)}} />
+    ),
+  }));
 
-    const {FeatureList, IntegrationFeatures} = getIntegrationFeatureGate();
+  const {FeatureList, IntegrationFeatures} = getIntegrationFeatureGate();
 
-    const overview = sentryApp.overview || '';
-    const featureProps = {organization, features};
+  const overview = sentryApp.overview || '';
+  const featureProps = {organization, features};
 
-    return (
-      <Fragment>
-        <Heading>
-          <SentryAppIcon sentryApp={sentryApp} size={50} />
-          <HeadingInfo>
-            <Name>{sentryApp.name}</Name>
-            {!!features.length && <Features>{this.featureTags(features)}</Features>}
-          </HeadingInfo>
-        </Heading>
-        <Description dangerouslySetInnerHTML={{__html: marked(overview)}} />
-        <FeatureList {...featureProps} provider={{...sentryApp, key: sentryApp.slug}} />
-        <IntegrationFeatures {...featureProps}>
-          {({disabled, disabledReason}) => (
-            <Fragment>
-              {!disabled && this.renderPermissions()}
-              <Footer>
-                <Author>{t('Authored By %s', sentryApp.author)}</Author>
-                <div>
-                  {disabled && <DisabledNotice reason={disabledReason} />}
-                  <Button size="sm" onClick={closeModal}>
-                    {t('Cancel')}
-                  </Button>
+  return (
+    <Fragment>
+      <Grid align="center" marginBottom="xl" gap="md" columns="max-content 1fr">
+        <SentryAppAvatar sentryApp={sentryApp} size={50} />
+        <Stack gap="sm">
+          <Name>{sentryApp.name}</Name>
+          {!!features.length && <Features>{featureTags(features)}</Features>}
+        </Stack>
+      </Grid>
+      <Description>{overview}</Description>
+      <FeatureList {...featureProps} provider={{...sentryApp, key: sentryApp.slug}} />
+      <IntegrationFeatures {...featureProps}>
+        {({disabled, disabledReason}) => (
+          <Fragment>
+            {!disabled && permissionsContent}
+            <Footer>
+              <Author>{t('Authored By %s', sentryApp.author)}</Author>
+              <div>
+                {disabled && <DisabledNotice reason={disabledReason} />}
+                <Button size="sm" onClick={closeModal}>
+                  {t('Cancel')}
+                </Button>
 
-                  <Access access={['org:integrations']} organization={organization}>
-                    {({hasAccess}) =>
-                      hasAccess && (
-                        <Button
-                          size="sm"
-                          priority="primary"
-                          disabled={isInstalled || disabled}
-                          onClick={() => this.onInstall()}
-                          style={{marginLeft: space(1)}}
-                          data-test-id="install"
-                        >
-                          {t('Accept & Install')}
-                        </Button>
-                      )
-                    }
-                  </Access>
-                </div>
-              </Footer>
-            </Fragment>
-          )}
-        </IntegrationFeatures>
-      </Fragment>
-    );
-  }
+                <Access access={['org:integrations']} organization={organization}>
+                  {({hasAccess}) =>
+                    hasAccess && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={isInstalled || disabled}
+                        onClick={() => installMutation.mutate()}
+                        style={{marginLeft: theme.space.md}}
+                        data-test-id="install"
+                      >
+                        {t('Accept & Install')}
+                      </Button>
+                    )
+                  }
+                </Access>
+              </div>
+            </Footer>
+          </Fragment>
+        )}
+      </IntegrationFeatures>
+    </Fragment>
+  );
 }
 
-const Heading = styled('div')`
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: ${space(1)};
-  align-items: center;
-  margin-bottom: ${space(2)};
-`;
-
-const HeadingInfo = styled('div')`
-  display: flex;
-  flex-direction: column;
-  align-items: start;
-  gap: ${space(0.75)};
-`;
-
 const Name = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
   font-size: 1.4em;
 `;
 
 const Description = styled('div')`
-  margin-bottom: ${space(2)};
-
-  li {
-    margin-bottom: 6px;
-  }
+  margin-bottom: ${p => p.theme.space.xl};
+  white-space: pre-wrap;
 `;
 
 const Author = styled('div')`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const DisabledNotice = styled(({reason, ...p}: {reason: React.ReactNode}) => (
   <div {...p}>
-    <IconFlag color="errorText" size="md" />
+    <IconFlag variant="danger" size="md" />
     {reason}
   </div>
 ))`
@@ -251,7 +237,7 @@ const DisabledNotice = styled(({reason, ...p}: {reason: React.ReactNode}) => (
   align-items: center;
   flex: 1;
   grid-template-columns: max-content 1fr;
-  color: ${p => p.theme.errorText};
+  color: ${p => p.theme.tokens.content.danger};
   font-size: 0.9em;
 `;
 
@@ -259,33 +245,29 @@ const Text = styled('p')`
   margin: 0px 6px;
 `;
 
-const Permission = styled('div')`
-  display: flex;
-`;
-
 const Footer = styled('div')`
   display: flex;
   align-items: center;
   padding: 20px 30px;
-  border-top: 1px solid #e2dee6;
+  border-top: 1px solid ${p => p.theme.tokens.border.secondary};
   margin: 20px -30px -30px;
   justify-content: space-between;
 `;
 
 const Title = styled('p')`
-  margin-bottom: ${space(1)};
-  font-weight: ${p => p.theme.fontWeightBold};
+  margin-bottom: ${p => p.theme.space.md};
+  font-weight: ${p => p.theme.font.weight.sans.medium};
 `;
 
 const Indicator = styled((p: any) => <CircleIndicator size={7} {...p} />)`
   margin-top: 7px;
-  color: ${p => p.theme.success};
+  color: ${p => p.theme.tokens.content.success};
 `;
 
 const Features = styled('div')`
-  margin: -${space(0.5)};
+  margin: -${p => p.theme.space.xs};
 `;
 
 const StyledTag = styled(Tag)`
-  padding: ${space(0.5)};
+  padding: ${p => p.theme.space.xs};
 `;

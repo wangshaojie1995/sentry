@@ -1,58 +1,57 @@
 import type React from 'react';
-import {Component, Fragment, type ReactNode} from 'react';
+import {Fragment, useCallback, useMemo, useState, type ReactNode} from 'react';
+import {useMatches} from 'react-router';
 import styled from '@emotion/styled';
-import type {Location, LocationDescriptor, LocationDescriptorObject} from 'history';
+import {IconProfiling} from '@sentry/icons/profiling';
+import type {Location, LocationDescriptor} from 'history';
 import groupBy from 'lodash/groupBy';
 
-import {Client} from 'sentry/api';
-import {LinkButton} from 'sentry/components/button';
-import type {GridColumn} from 'sentry/components/gridEditable';
-import GridEditable, {COL_WIDTH_UNDEFINED} from 'sentry/components/gridEditable';
-import SortLink from 'sentry/components/gridEditable/sortLink';
-import Link from 'sentry/components/links/link';
-import Pagination from 'sentry/components/pagination';
-import QuestionTooltip from 'sentry/components/questionTooltip';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconProfiling} from 'sentry/icons';
+import {LinkButton} from '@sentry/scraps/button';
+import {Link} from '@sentry/scraps/link';
+import {Pagination} from '@sentry/scraps/pagination';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {QuestionTooltip} from 'sentry/components/questionTooltip';
+import {DataGrid} from 'sentry/components/tables/dataGrid';
 import {t, tct} from 'sentry/locale';
 import type {IssueAttachment} from 'sentry/types/group';
-import type {RouteContextInterface} from 'sentry/types/legacyReactRouter';
 import type {Organization} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import toArray from 'sentry/utils/array/toArray';
-import {browserHistory} from 'sentry/utils/browserHistory';
+import {toArray} from 'sentry/utils/array/toArray';
 import type {TableData, TableDataRow} from 'sentry/utils/discover/discoverQuery';
-import DiscoverQuery from 'sentry/utils/discover/discoverQuery';
-import type EventView from 'sentry/utils/discover/eventView';
-import {isFieldSortable} from 'sentry/utils/discover/eventView';
-import {getFieldRenderer} from 'sentry/utils/discover/fieldRenderers';
+import {DiscoverQuery} from 'sentry/utils/discover/discoverQuery';
+import type {EventView} from 'sentry/utils/discover/eventView';
 import {
-  fieldAlignment,
   getAggregateAlias,
   isSpanOperationBreakdownField,
   SPAN_OP_RELATIVE_BREAKDOWN_FIELD,
 } from 'sentry/utils/discover/fields';
+import type {QueryError} from 'sentry/utils/discover/genericDiscoverQuery';
 import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
-import ViewReplayLink from 'sentry/utils/discover/viewReplayLink';
+import {ViewReplayLink} from 'sentry/utils/discover/viewReplayLink';
 import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
-import parseLinkHeader from 'sentry/utils/parseLinkHeader';
+import {getPaginationProps} from 'sentry/utils/pagination';
+import {parseLinkHeader} from 'sentry/utils/parseLinkHeader';
 import {VisuallyCompleteWithData} from 'sentry/utils/performanceForSentry';
-import CellAction, {Actions, updateQuery} from 'sentry/views/discover/table/cellAction';
+import {useApi} from 'sentry/utils/useApi';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {Actions, updateQuery} from 'sentry/views/discover/table/cellAction';
 import type {TableColumn} from 'sentry/views/discover/table/types';
-import type {DomainViewFilters} from 'sentry/views/insights/pages/useFilters';
-
-import {COLUMN_TITLES} from '../../data';
-import {TraceViewSources} from '../../newTraceDetails/traceHeader/breadcrumbs';
-import Tab from '../tabs';
+import {
+  useEventViewTable,
+  type RenderCellOptions,
+} from 'sentry/views/discover/table/useEventViewTable';
+import {COLUMN_TITLES} from 'sentry/views/performance/data';
+import {TraceViewSources} from 'sentry/views/performance/traceDetails/traceHeader/traceViewSources';
 import {
   generateProfileLink,
   generateReplayLink,
   generateTraceLink,
   normalizeSearchConditions,
-} from '../utils';
+} from 'sentry/views/performance/transactionSummary/utils';
 
 import type {TitleProps} from './operationSort';
-import OperationSort from './operationSort';
+import {OperationSort} from './operationSort';
 
 function shouldRenderColumn(containsSpanOpsBreakdown: boolean, col: string): boolean {
   if (containsSpanOpsBreakdown && isSpanOperationBreakdownField(col)) {
@@ -71,15 +70,25 @@ function shouldRenderColumn(containsSpanOpsBreakdown: boolean, col: string): boo
   return true;
 }
 
+function makeCustomColumn(name: 'attachments' | 'minidump'): TableColumn<string> {
+  return {
+    isSortable: false,
+    key: name,
+    name,
+    type: 'never',
+    column: {field: name, kind: 'field', alias: undefined},
+  };
+}
+
 function OperationTitle({onClick}: TitleProps) {
   return (
     <div onClick={onClick}>
-      <span>{t('operation duration')}</span>
+      <span>{t('Operation duration')}</span>
       <StyledIconQuestion
         size="xs"
         position="top"
         title={t(
-          `Span durations are summed over the course of an entire transaction. Any overlapping spans are only counted once.`
+          'Span durations are summed over the course of an entire transaction. Any overlapping spans are only counted once.'
         )}
       />
     </div>
@@ -90,198 +99,155 @@ type Props = {
   eventView: EventView;
   location: Location;
   organization: Organization;
-  routes: RouteContextInterface['routes'];
-  setError: (msg: string | undefined) => void;
   transactionName: string;
   applyEnvironmentFilter?: boolean;
   columnTitles?: string[];
   customColumns?: Array<'attachments' | 'minidump'>;
-  domainViewFilters?: DomainViewFilters;
   excludedTags?: string[];
   hidePagination?: boolean;
-  isEventLoading?: boolean;
-  isRegressionIssue?: boolean;
   issueId?: string;
   projectSlug?: string;
   referrer?: string;
+  renderError?: (error: QueryError) => ReactNode;
   renderTableHeader?: (props: {
     isPending: boolean;
     pageEventsCount: number;
     pageLinks: string | null;
-    totalEventsCount: ReactNode;
+    totalEventsCount: string | number;
   }) => ReactNode;
+  setError?: (msg: string | undefined) => void;
 };
 
-type State = {
-  attachments: IssueAttachment[];
-  hasMinidumps: boolean;
-  lastFetchedCursor: string;
-  widths: number[];
-};
+const UNSORTABLE_FIELDS = new Set([
+  'id',
+  'trace',
+  'replayId',
+  SPAN_OP_RELATIVE_BREAKDOWN_FIELD,
+]);
 
-class EventsTable extends Component<Props, State> {
-  state: State = {
-    widths: [],
-    lastFetchedCursor: '',
-    attachments: [],
-    hasMinidumps: false,
-  };
+export function EventsTable({
+  eventView,
+  location,
+  organization,
+  setError,
+  transactionName,
+  applyEnvironmentFilter,
+  columnTitles: initialColumnTitles,
+  customColumns,
+  excludedTags,
+  hidePagination,
+  issueId,
+  projectSlug,
+  referrer,
+  renderError,
+  renderTableHeader,
+}: Props) {
+  const matches = useMatches();
+  const navigate = useNavigate();
+  const api = useApi({persistInFlight: true});
+  const [lastFetchedCursor, setLastFetchedCursor] = useState('');
+  const [attachments, setAttachments] = useState<IssueAttachment[]>([]);
+  const [hasMinidumps, setHasMinidumps] = useState(false);
 
-  api = new Client();
-  replayLinkGenerator = generateReplayLink(this.props.routes);
+  const replayLinkGenerator = useMemo(() => generateReplayLink(matches), [matches]);
 
-  handleCellAction = (column: TableColumn<keyof TableDataRow>) => {
-    return (action: Actions, value: React.ReactText) => {
-      const {eventView, location, organization, excludedTags, applyEnvironmentFilter} =
-        this.props;
-
-      trackAnalytics('performance_views.transactionEvents.cellaction', {
-        organization,
-        action,
-      });
-
-      const searchConditions = normalizeSearchConditions(eventView.query);
-
-      if (excludedTags) {
-        excludedTags.forEach(tag => {
-          searchConditions.removeFilter(tag);
+  const handleCellAction = useCallback(
+    (column: TableColumn<keyof TableDataRow>) => {
+      return (action: Actions, value: string | number) => {
+        trackAnalytics('performance_views.transactionEvents.cellaction', {
+          organization,
+          action,
         });
-      }
 
-      updateQuery(searchConditions, action, column, value);
+        const searchConditions = normalizeSearchConditions(eventView.query);
 
-      if (applyEnvironmentFilter && column.key === 'environment') {
-        let newEnvs = toArray(location.query.environment);
-
-        if (action === Actions.ADD) {
-          if (!newEnvs.includes(String(value))) {
-            newEnvs.push(String(value));
-          }
-        } else {
-          newEnvs = newEnvs.filter(env => env !== value);
+        if (excludedTags) {
+          excludedTags.forEach(tag => {
+            searchConditions.removeFilter(tag);
+          });
         }
 
-        // Updates the environment filter, instead of relying on the search query
-        browserHistory.push({
+        updateQuery(searchConditions, action, column, value);
+
+        if (applyEnvironmentFilter && column.key === 'environment') {
+          let newEnvs = toArray(location.query.environment);
+
+          if (action === Actions.ADD) {
+            if (!newEnvs.includes(String(value))) {
+              newEnvs.push(String(value));
+            }
+          } else {
+            newEnvs = newEnvs.filter(env => env !== value);
+          }
+
+          navigate({
+            pathname: location.pathname,
+            query: {...location.query, cursor: undefined, environment: newEnvs},
+          });
+          return;
+        }
+
+        navigate({
           pathname: location.pathname,
           query: {
             ...location.query,
             cursor: undefined,
-            environment: newEnvs,
+            query: searchConditions.formatString(),
           },
         });
-        return;
-      }
+      };
+    },
+    [organization, eventView, excludedTags, applyEnvironmentFilter, location, navigate]
+  );
 
-      browserHistory.push({
-        pathname: location.pathname,
-        query: {
-          ...location.query,
-          cursor: undefined,
-          query: searchConditions.formatString(),
-        },
-      });
-    };
-  };
-
-  renderBodyCell(
-    tableData: TableData | null,
-    column: TableColumn<keyof TableDataRow>,
-    dataRow: TableDataRow
-  ): React.ReactNode {
-    const {eventView, organization, location, transactionName, projectSlug} = this.props;
-
-    if (!tableData || !tableData.meta) {
-      return dataRow[column.key];
-    }
-    const tableMeta = tableData.meta;
-    const field = String(column.key);
-    const fieldRenderer = getFieldRenderer(field, tableMeta);
-    const rendered = fieldRenderer(dataRow, {
-      organization,
-      location,
-      eventView,
-      projectSlug,
-    });
-
-    const allowActions = [
-      Actions.ADD,
-      Actions.EXCLUDE,
-      Actions.SHOW_GREATER_THAN,
-      Actions.SHOW_LESS_THAN,
-    ];
-
+  function renderCell({dataRow, field, rendered, wrap}: RenderCellOptions) {
     if (['attachments', 'minidump'].includes(field)) {
       return rendered;
     }
 
     if (field === 'id' || field === 'trace') {
-      const {issueId, isRegressionIssue} = this.props;
-      const isIssue: boolean = !!issueId;
-      let target: LocationDescriptor = {};
-      const locationWithTab = {...location, query: {...location.query, tab: Tab.EVENTS}};
-      // TODO: set referrer properly
-      if (isIssue && !isRegressionIssue && field === 'id') {
-        target.pathname = `/organizations/${organization.slug}/issues/${issueId}/events/${dataRow.id}/`;
-      } else {
-        if (field === 'id') {
-          target = generateLinkToEventInTraceView({
-            traceSlug: dataRow.trace?.toString()!,
-            projectSlug: dataRow['project.name']?.toString()!,
-            eventId: dataRow.id,
-            timestamp: dataRow.timestamp!,
-            location: locationWithTab,
-            organization,
-            transactionName,
-            source: TraceViewSources.PERFORMANCE_TRANSACTION_SUMMARY,
-            view: this.props.domainViewFilters?.view,
-          });
-        } else {
-          target = generateTraceLink(transactionName, this.props.domainViewFilters?.view)(
-            organization,
-            dataRow,
-            locationWithTab
-          );
-        }
+      const isIssue = !!issueId;
+      let target: LocationDescriptor | null = null;
+      if (isIssue && field === 'id') {
+        target = {
+          pathname: `/organizations/${organization.slug}/issues/${issueId}/events/${dataRow.id}/`,
+        };
+      } else if (field === 'id') {
+        target = generateLinkToEventInTraceView({
+          traceSlug: dataRow.trace?.toString()!,
+          eventId: dataRow.id,
+          timestamp: dataRow.timestamp!,
+          location,
+          organization,
+          source: TraceViewSources.PERFORMANCE_TRANSACTION_SUMMARY,
+        });
+      } else if (dataRow.trace) {
+        target = generateTraceLink(transactionName)(organization, dataRow, location);
       }
 
-      return (
-        <CellAction
-          column={column}
-          dataRow={dataRow}
-          handleCellAction={this.handleCellAction(column)}
-          allowActions={allowActions}
-        >
-          <Link to={target}>{rendered}</Link>
-        </CellAction>
-      );
+      return wrap(target ? <Link to={target}>{rendered}</Link> : rendered);
     }
 
     if (field === 'replayId') {
-      const target: LocationDescriptor | null = dataRow.replayId
-        ? this.replayLinkGenerator(organization, dataRow, undefined)
+      const target = dataRow.replayId
+        ? replayLinkGenerator(organization, dataRow, undefined)
         : null;
 
-      return (
-        <CellAction
-          column={column}
-          dataRow={dataRow}
-          handleCellAction={this.handleCellAction(column)}
-          allowActions={allowActions}
-        >
-          {target ? (
-            <ViewReplayLink replayId={dataRow.replayId!} to={target}>
-              {rendered}
-            </ViewReplayLink>
-          ) : (
-            rendered
-          )}
-        </CellAction>
+      return wrap(
+        target ? (
+          <ViewReplayLink replayId={dataRow.replayId!} to={target}>
+            {rendered}
+          </ViewReplayLink>
+        ) : (
+          rendered
+        )
       );
     }
 
     if (field === 'profile.id') {
       const target = generateProfileLink()(organization, dataRow, undefined);
+      const isEmptyTarget =
+        typeof target === 'object' && target !== null && isEmptyObject(target);
       const transactionMeetsProfilingRequirements =
         typeof dataRow['transaction.duration'] === 'number' &&
         dataRow['transaction.duration'] > 20;
@@ -294,329 +260,229 @@ class EventsTable extends Component<Props, State> {
               : null
           }
         >
-          <CellAction
-            column={column}
-            dataRow={dataRow}
-            handleCellAction={this.handleCellAction(column)}
-            allowActions={allowActions}
-          >
+          {wrap(
             <div>
-              <LinkButton
-                disabled={!target || isEmptyObject(target)}
-                to={target || {}}
-                size="xs"
-              >
+              <LinkButton disabled={!target || isEmptyTarget} to={target || {}} size="xs">
                 <IconProfiling size="xs" />
               </LinkButton>
             </div>
-          </CellAction>
+          )}
         </Tooltip>
       );
     }
 
-    const fieldName = getAggregateAlias(field);
-    const value = dataRow[fieldName];
-    if (tableMeta[fieldName] === 'integer' && typeof value === 'number' && value > 999) {
-      return (
-        <Tooltip
-          title={value.toLocaleString()}
-          containerDisplayMode="block"
-          position="right"
-        >
-          <CellAction
-            column={column}
-            dataRow={dataRow}
-            handleCellAction={this.handleCellAction(column)}
-            allowActions={allowActions}
-          >
-            {rendered}
-          </CellAction>
-        </Tooltip>
-      );
-    }
+    return wrap(rendered);
+  }
 
-    return (
-      <CellAction
-        column={column}
-        dataRow={dataRow}
-        handleCellAction={this.handleCellAction(column)}
-        allowActions={allowActions}
-      >
-        {rendered}
-      </CellAction>
+  const containsSpanOpsBreakdown = eventView
+    .getColumns()
+    .some(
+      (col: TableColumn<string | number>) => col.name === SPAN_OP_RELATIVE_BREAKDOWN_FIELD
     );
-  }
 
-  renderBodyCellWithData = (tableData: TableData | null) => {
-    return (
+  const {columnOrder: eventViewColumnOrder, getGrid} = useEventViewTable({
+    allowActions: [
+      Actions.ADD,
+      Actions.EXCLUDE,
+      Actions.SHOW_GREATER_THAN,
+      Actions.SHOW_LESS_THAN,
+    ],
+    canSort: column => !UNSORTABLE_FIELDS.has(column.name),
+    eventView,
+    fieldRendererOptions: {eventView, projectSlug},
+    filterColumn: column => shouldRenderColumn(containsSpanOpsBreakdown, column.name),
+    getCellActionHandler: handleCellAction,
+    getValueKey: getAggregateAlias,
+    location,
+    onSort: currentSort =>
+      trackAnalytics('performance_views.transactionEvents.sort', {
+        organization,
+        field: currentSort?.field,
+        direction: currentSort?.kind,
+      }),
+    renderCell,
+  });
+
+  const renderHeadCell = useCallback(
+    (
+      tableMeta: TableData['meta'],
       column: TableColumn<keyof TableDataRow>,
-      dataRow: TableDataRow
-    ): React.ReactNode => this.renderBodyCell(tableData, column, dataRow);
-  };
-
-  onSortClick(currentSortKind?: string, currentSortField?: string) {
-    const {organization} = this.props;
-    trackAnalytics('performance_views.transactionEvents.sort', {
-      organization,
-      field: currentSortField,
-      direction: currentSortKind,
-    });
-  }
-
-  renderHeadCell(
-    tableMeta: TableData['meta'],
-    column: TableColumn<keyof TableDataRow>,
-    title: React.ReactNode
-  ): React.ReactNode {
-    const {eventView, location} = this.props;
-
-    const align = fieldAlignment(column.name, column.type, tableMeta);
-    const field = {field: column.name, width: column.width};
-
-    function generateSortLink(): LocationDescriptorObject | undefined {
-      if (!tableMeta) {
-        return undefined;
+      title: React.ReactNode
+    ): React.ReactNode => {
+      if (column.name === SPAN_OP_RELATIVE_BREAKDOWN_FIELD) {
+        return (
+          <OperationSort
+            title={OperationTitle}
+            eventView={eventView}
+            tableMeta={tableMeta}
+            location={location}
+          />
+        );
       }
 
-      const nextEventView = eventView.sortOnField(field, tableMeta);
-      const queryStringObject = nextEventView.generateQueryStringObject();
+      return title || column.name;
+    },
+    [eventView, location]
+  );
 
-      return {
-        ...location,
-        query: {...location.query, sort: queryStringObject.sort},
-      };
-    }
-    const currentSort = eventView.sortForField(field, tableMeta);
-    // EventId, TraceId, and ReplayId are technically sortable but we don't want to sort them here since sorting by a uuid value doesn't make sense
-    const canSort =
-      field.field !== 'id' &&
-      field.field !== 'trace' &&
-      field.field !== 'replayId' &&
-      field.field !== SPAN_OP_RELATIVE_BREAKDOWN_FIELD &&
-      isFieldSortable(field, tableMeta);
+  const renderHeadCellWithMeta = useCallback(
+    (tableMeta: TableData['meta']) => {
+      const columnTitles = initialColumnTitles ?? COLUMN_TITLES;
+      return (column: TableColumn<keyof TableDataRow>, index: number): React.ReactNode =>
+        renderHeadCell(tableMeta, column, columnTitles[index]);
+    },
+    [renderHeadCell, initialColumnTitles]
+  );
 
-    const currentSortKind = currentSort ? currentSort.kind : undefined;
-    const currentSortField = currentSort ? currentSort.field : undefined;
-
-    if (field.field === SPAN_OP_RELATIVE_BREAKDOWN_FIELD) {
-      title = (
-        <OperationSort
-          title={OperationTitle}
-          eventView={eventView}
-          tableMeta={tableMeta}
-          location={location}
-        />
-      );
-    }
-
-    const sortLink = (
-      <SortLink
-        align={align}
-        title={title || field.field}
-        direction={currentSortKind}
-        canSort={canSort}
-        generateSortLink={generateSortLink}
-        onClick={() => this.onSortClick(currentSortKind, currentSortField)}
-      />
-    );
-    return sortLink;
-  }
-
-  renderHeadCellWithMeta = (tableMeta: TableData['meta']) => {
-    const columnTitles = this.props.columnTitles ?? COLUMN_TITLES;
-    return (column: TableColumn<keyof TableDataRow>, index: number): React.ReactNode =>
-      this.renderHeadCell(tableMeta, column, columnTitles[index]);
-  };
-
-  handleResizeColumn = (columnIndex: number, nextColumn: GridColumn) => {
-    const widths: number[] = [...this.state.widths];
-    widths[columnIndex] = nextColumn.width
-      ? Number(nextColumn.width)
-      : COL_WIDTH_UNDEFINED;
-    this.setState({...this.state, widths});
-  };
-
-  render() {
-    const {eventView, organization, location, setError, referrer, isEventLoading} =
-      this.props;
-
-    const totalEventsView = eventView.clone();
-    totalEventsView.sorts = [];
-    totalEventsView.fields = [{field: 'count()', width: -1}];
-
-    const {widths} = this.state;
-    const containsSpanOpsBreakdown = !!eventView
-      .getColumns()
-      .find(
-        (col: TableColumn<React.ReactText>) =>
-          col.name === SPAN_OP_RELATIVE_BREAKDOWN_FIELD
-      );
-
-    const columnOrder = eventView
-      .getColumns()
-      .filter((col: TableColumn<React.ReactText>) =>
-        shouldRenderColumn(containsSpanOpsBreakdown, col.name)
-      )
-      .map((col: TableColumn<React.ReactText>, i: number) => {
-        if (typeof widths[i] === 'number') {
-          return {...col, width: widths[i]};
-        }
-        return col;
-      });
-
-    if (
-      this.props.customColumns?.includes('attachments') &&
-      this.state.attachments.length
-    ) {
-      columnOrder.push({
-        isSortable: false,
-        key: 'attachments',
-        name: 'attachments',
-        type: 'never',
-        column: {field: 'attachments', kind: 'field', alias: undefined},
-      });
-    }
-
-    if (this.props.customColumns?.includes('minidump') && this.state.hasMinidumps) {
-      columnOrder.push({
-        isSortable: false,
-        key: 'minidump',
-        name: 'minidump',
-        type: 'never',
-        column: {field: 'minidump', kind: 'field', alias: undefined},
-      });
-    }
-
-    const joinCustomData = ({data}: TableData) => {
-      const attachmentsByEvent = groupBy(this.state.attachments, 'event_id');
-      data.forEach(event => {
+  const joinCustomData = useCallback(
+    (tableData: TableData | null) => {
+      if (!tableData?.data) {
+        return;
+      }
+      const attachmentsByEvent = groupBy(attachments, 'event_id');
+      tableData.data.forEach(event => {
         event.attachments = (attachmentsByEvent[event.id] || []) as any;
       });
-    };
+    },
+    [attachments]
+  );
 
-    const fetchAttachments = async ({data}: TableData, cursor: string) => {
-      const eventIds = data.map(value => value.id);
-      const fetchOnlyMinidumps = !this.props.customColumns?.includes('attachments');
+  const fetchAttachments = useCallback(
+    async (tableData: TableData, cursor: string) => {
+      const eventIds = tableData.data.map(value => value.id);
+      const fetchOnlyMinidumps = !customColumns?.includes('attachments');
 
-      const queries: string = [
+      const queries = [
         'per_page=50',
         ...(fetchOnlyMinidumps ? ['types=event.minidump'] : []),
         ...eventIds.map(eventId => `event_id=${eventId}`),
       ].join('&');
 
-      const res: IssueAttachment[] = await this.api.requestPromise(
-        `/api/0/issues/${this.props.issueId}/attachments/?${queries}`
+      const res: IssueAttachment[] = await api.requestPromise(
+        `/organizations/${organization.slug}/issues/${issueId}/attachments/?${queries}`
       );
 
-      let hasMinidumps = false;
+      let newHasMinidumps = false;
 
       res.forEach(attachment => {
         if (attachment.type === 'event.minidump') {
-          hasMinidumps = true;
+          newHasMinidumps = true;
         }
       });
 
-      this.setState({
-        ...this.state,
-        lastFetchedCursor: cursor,
-        attachments: res,
-        hasMinidumps,
-      });
-    };
+      setLastFetchedCursor(cursor);
+      setAttachments(res);
+      setHasMinidumps(newHasMinidumps);
+    },
+    [api, customColumns, issueId, organization.slug]
+  );
 
-    return (
-      <div data-test-id="events-table">
-        <DiscoverQuery
-          eventView={totalEventsView}
-          orgSlug={organization.slug}
-          location={location}
-          setError={error => setError(error?.message)}
-          referrer="api.performance.transaction-summary"
-          cursor="0:0:0"
-        >
-          {({isLoading: isTotalEventsLoading, tableData: table}) => {
-            const totalEventsCount = table?.data[0]?.['count()'] ?? 0;
+  const totalEventsView = eventView.clone();
+  totalEventsView.sorts = [];
+  totalEventsView.fields = [{field: 'count()', width: -1}];
 
-            return (
-              <DiscoverQuery
-                eventView={eventView}
-                orgSlug={organization.slug}
-                location={location}
-                setError={error => setError(error?.message)}
-                referrer={referrer || 'api.performance.transaction-events'}
-              >
-                {({pageLinks, isLoading: isDiscoverQueryLoading, tableData}) => {
-                  tableData ??= {data: []};
-                  const pageEventsCount = tableData?.data?.length ?? 0;
-                  const parsedPageLinks = parseLinkHeader(pageLinks);
-                  const cursor = parsedPageLinks?.next?.cursor;
-                  const shouldFetchAttachments: boolean =
-                    organization.features.includes('event-attachments') &&
-                    !!this.props.issueId &&
-                    !!cursor &&
-                    this.state.lastFetchedCursor !== cursor; // Only fetch on issue details page
+  const columnOrder = [
+    ...eventViewColumnOrder,
+    ...(customColumns?.includes('attachments') && attachments.length
+      ? [makeCustomColumn('attachments')]
+      : []),
+    ...(customColumns?.includes('minidump') && hasMinidumps
+      ? [makeCustomColumn('minidump')]
+      : []),
+  ];
 
-                  const paginationCaption =
-                    totalEventsCount && pageEventsCount
-                      ? tct('Showing [pageEventsCount] of [totalEventsCount] events', {
-                          pageEventsCount: pageEventsCount.toLocaleString(),
-                          totalEventsCount: totalEventsCount.toLocaleString(),
-                        })
-                      : undefined;
-                  if (cursor && shouldFetchAttachments) {
-                    fetchAttachments(tableData, cursor);
-                  }
-                  joinCustomData(tableData);
-                  return (
-                    <Fragment>
-                      <VisuallyCompleteWithData
-                        id="TransactionEvents-EventsTable"
-                        hasData={!!tableData?.data?.length}
-                      >
-                        {this.props.renderTableHeader
-                          ? this.props.renderTableHeader({
-                              isPending: isDiscoverQueryLoading,
-                              pageLinks,
-                              pageEventsCount,
-                              totalEventsCount,
-                            })
-                          : null}
-                        <GridEditable
-                          isLoading={
-                            isTotalEventsLoading ||
-                            isDiscoverQueryLoading ||
-                            shouldFetchAttachments ||
-                            isEventLoading
-                          }
-                          data={tableData?.data ?? []}
-                          columnOrder={columnOrder}
-                          columnSortBy={eventView.getSorts()}
-                          grid={{
-                            onResizeColumn: this.handleResizeColumn,
-                            renderHeadCell: this.renderHeadCellWithMeta(
-                              tableData?.meta
-                            ) as any,
-                            renderBodyCell: this.renderBodyCellWithData(tableData) as any,
-                          }}
-                        />
-                      </VisuallyCompleteWithData>
-                      {this.props.hidePagination ? null : (
-                        <Pagination
-                          disabled={isDiscoverQueryLoading}
-                          caption={paginationCaption}
-                          pageLinks={pageLinks}
-                        />
-                      )}
-                    </Fragment>
-                  );
-                }}
-              </DiscoverQuery>
-            );
-          }}
-        </DiscoverQuery>
-      </div>
-    );
-  }
+  return (
+    <div data-test-id="events-table">
+      <DiscoverQuery
+        eventView={totalEventsView}
+        orgSlug={organization.slug}
+        location={location}
+        setError={error => setError?.(error?.message)}
+        referrer="api.insights.transaction-summary"
+        cursor="0:0:0"
+      >
+        {({isLoading: isTotalEventsLoading, tableData: table, error: countError}) => {
+          const totalEventsCount = table?.data[0]?.['count()'] ?? 0;
+
+          return (
+            <DiscoverQuery
+              eventView={eventView}
+              orgSlug={organization.slug}
+              location={location}
+              setError={error => setError?.(error?.message)}
+              referrer={referrer || 'api.insights.transaction-events'}
+            >
+              {({pageLinks, isLoading: isDiscoverQueryLoading, tableData, error}) => {
+                const queryError = error ?? countError;
+                if (queryError && renderError) {
+                  return renderError(queryError);
+                }
+
+                tableData ??= {data: []};
+                const pageEventsCount = tableData?.data?.length ?? 0;
+                const parsedPageLinks = parseLinkHeader(pageLinks);
+                const cursor = parsedPageLinks?.next?.cursor;
+                const shouldFetchAttachments =
+                  organization.features.includes('event-attachments') &&
+                  !!issueId &&
+                  !!cursor &&
+                  lastFetchedCursor !== cursor; // Only fetch on issue details page
+
+                const paginationCaption =
+                  totalEventsCount && pageEventsCount
+                    ? tct('Showing [pageEventsCount] of [totalEventsCount] events', {
+                        pageEventsCount: pageEventsCount.toLocaleString(),
+                        totalEventsCount: totalEventsCount.toLocaleString(),
+                      })
+                    : undefined;
+                if (cursor && shouldFetchAttachments) {
+                  fetchAttachments(tableData, cursor);
+                }
+                joinCustomData(tableData);
+                return (
+                  <Fragment>
+                    <VisuallyCompleteWithData
+                      id="TransactionEvents-EventsTable"
+                      hasData={!!tableData?.data?.length}
+                    >
+                      {renderTableHeader
+                        ? renderTableHeader({
+                            isPending: isDiscoverQueryLoading,
+                            pageLinks,
+                            pageEventsCount,
+                            totalEventsCount,
+                          })
+                        : null}
+                      <DataGrid
+                        isLoading={
+                          isTotalEventsLoading ||
+                          isDiscoverQueryLoading ||
+                          shouldFetchAttachments
+                        }
+                        data={tableData?.data ?? []}
+                        columnOrder={columnOrder}
+                        grid={{
+                          ...getGrid(tableData?.meta),
+                          renderHeadCell: renderHeadCellWithMeta(tableData?.meta) as any,
+                        }}
+                      />
+                    </VisuallyCompleteWithData>
+                    {hidePagination ? null : (
+                      <Pagination
+                        disabled={isDiscoverQueryLoading}
+                        caption={paginationCaption}
+                        {...getPaginationProps(pageLinks)}
+                      />
+                    )}
+                  </Fragment>
+                );
+              }}
+            </DiscoverQuery>
+          );
+        }}
+      </DiscoverQuery>
+    </div>
+  );
 }
 
 const StyledIconQuestion = styled(QuestionTooltip)`
@@ -624,5 +490,3 @@ const StyledIconQuestion = styled(QuestionTooltip)`
   top: 1px;
   left: 4px;
 `;
-
-export default EventsTable;

@@ -1,54 +1,64 @@
-import {Fragment, useState} from 'react';
-import styled from '@emotion/styled';
+import {Fragment, useMemo, useState} from 'react';
+import {IconMail} from '@sentry/icons/mail';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+import {parseAsString, useQueryStates} from 'nuqs';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {Button} from '@sentry/scraps/button';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {Pagination} from '@sentry/scraps/pagination';
+import type {TableColumnConfig} from '@sentry/scraps/table';
+import {toast} from '@sentry/scraps/toast';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {resendMemberInvite} from 'sentry/actionCreators/members';
 import {openInviteMembersModal} from 'sentry/actionCreators/modal';
 import {redirectToRemainingOrganization} from 'sentry/actionCreators/organizations';
-import FeatureDisabled from 'sentry/components/acl/featureDisabled';
-import {Button} from 'sentry/components/button';
-import EmptyMessage from 'sentry/components/emptyMessage';
-import HookOrDefault from 'sentry/components/hookOrDefault';
+import {FeatureDisabled} from 'sentry/components/acl/featureDisabled';
 import {Hovercard} from 'sentry/components/hovercard';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Pagination from 'sentry/components/pagination';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SearchBar from 'sentry/components/searchBar';
-import {Tooltip} from 'sentry/components/tooltip';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
+import {SearchBar} from 'sentry/components/searchBar';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {ORG_ROLES} from 'sentry/constants';
-import {IconMail} from 'sentry/icons';
 import {t, tct} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import {space} from 'sentry/styles/space';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {OrganizationAuthProvider} from 'sentry/types/auth';
-import type {Member} from 'sentry/types/organization';
+import type {Member, Organization} from 'sentry/types/organization';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {
-  type ApiQueryKey,
-  setApiQueryData,
-  useApiQuery,
-  useQueryClient,
-} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import {useLocation} from 'sentry/utils/useLocation';
+import {apiOptions, selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {isDemoModeActive} from 'sentry/utils/demoMode';
+import {getPaginationProps} from 'sentry/utils/pagination';
+import {useApi} from 'sentry/utils/useApi';
 import {useNavigate} from 'sentry/utils/useNavigate';
-import useOrganization from 'sentry/utils/useOrganization';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import InviteBanner from 'sentry/views/settings/organizationMembers/inviteBanner';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
 
-import MembersFilter from './components/membersFilter';
-import InviteRequestRow from './inviteRequestRow';
-import OrganizationMemberRow from './organizationMemberRow';
+import {MembersFilter} from './components/membersFilter';
+import {InviteBanner} from './inviteBanner';
+import {InviteRequestRow} from './inviteRequestRow';
+import {OrganizationMemberRow} from './organizationMemberRow';
 
-const MemberListHeader = HookOrDefault({
-  hookName: 'component:member-list-header',
-  defaultComponent: () => <PanelHeader>{t('Active Members')}</PanelHeader>,
+const MemberListHeader = OverrideOrDefault({
+  overrideName: 'component:member-list-header',
+  defaultComponent: () => null,
 });
 
-const InviteMembersButtonHook = HookOrDefault({
-  hookName: 'member-invite-button:customization',
+const MEMBER_COLUMNS: TableColumnConfig[] = [
+  {key: 'member', width: 'minmax(150px, 1fr)'},
+  {key: 'role', width: 'max-content'},
+  {key: 'status', width: 'max-content'},
+  {key: 'actions', width: 'max-content'},
+];
+
+const INVITE_REQUEST_COLUMNS: TableColumnConfig[] = [
+  {key: 'member', width: 'minmax(150px, 2fr)'},
+  {key: 'role', width: 'minmax(170px, 1fr)'},
+  {key: 'teams', width: 'minmax(170px, 1.5fr)'},
+  {key: 'actions', width: 'max-content'},
+];
+
+const InviteMembersButtonHook = OverrideOrDefault({
+  overrideName: 'member-invite-button:customization',
   defaultComponent: ({children, organization, onTriggerModal}) => {
     const isSsoRequired = organization.requiresSso;
     const disabled = isSsoRequired || !organization.features.includes('invite-members');
@@ -56,70 +66,87 @@ const InviteMembersButtonHook = HookOrDefault({
   },
 });
 
-const getMembersQueryKey = ({
+function membersApiOptions({
   orgSlug,
   query,
 }: {
   orgSlug: string;
-  query: Record<string, string>;
-}): ApiQueryKey => [`/organizations/${orgSlug}/members/`, {query}];
+  query?: Partial<Record<'query' | 'cursor', unknown>>;
+}) {
+  return apiOptions.as<Member[]>()('/organizations/$organizationIdOrSlug/members/', {
+    path: {organizationIdOrSlug: orgSlug},
+    query,
+    staleTime: 0,
+  });
+}
 
-const getInviteRequestsQueryKey = ({organization}: any): ApiQueryKey => [
-  `/organizations/${organization.slug}/invite-requests/`,
-];
+const inviteRequestsOptions = ({organization}: {organization: Organization}) =>
+  apiOptions.as<Member[]>()('/organizations/$organizationIdOrSlug/invite-requests/', {
+    path: {organizationIdOrSlug: organization.slug},
+    staleTime: 0,
+  });
 
 function OrganizationMembersList() {
   const queryClient = useQueryClient();
   const api = useApi({persistInFlight: true});
   const organization = useOrganization();
   const navigate = useNavigate();
-  const location = useLocation();
-  const {data: inviteRequests = [], refetch: refetchInviteRequests} = useApiQuery<
-    Member[]
-  >(getInviteRequestsQueryKey({organization}), {staleTime: 0});
-  const {data: authProvider} = useApiQuery<OrganizationAuthProvider>(
-    [`/organizations/${organization.slug}/auth-provider/`],
-    {staleTime: 0}
+  const [{query, cursor}, setQueryParams] = useQueryStates({
+    query: parseAsString,
+    cursor: parseAsString,
+  });
+  const {data: inviteRequests = [], refetch: refetchInviteRequests} = useQuery(
+    inviteRequestsOptions({organization})
   );
-  const {data: currentMember} = useApiQuery<Member>(
-    [`/organizations/${organization.slug}/members/me/`],
-    {staleTime: 0}
+  const {data: authProvider} = useQuery(
+    apiOptions.as<OrganizationAuthProvider>()(
+      '/organizations/$organizationIdOrSlug/auth-provider/',
+      {path: {organizationIdOrSlug: organization.slug}, staleTime: 0}
+    )
   );
+  const {data: currentMember} = useQuery(
+    apiOptions.as<Member>()('/organizations/$organizationIdOrSlug/members/$memberId/', {
+      path: {organizationIdOrSlug: organization.slug, memberId: 'me'},
+      staleTime: 30000,
+    })
+  );
+  const membersQueryOptions = membersApiOptions({
+    orgSlug: organization.slug,
+    query: {query: query ?? undefined, cursor: cursor ?? undefined},
+  });
   const {
-    data: members = [],
-    isLoading: isLoadingMembers,
+    data: membersResponse,
+    isPending: isPendingMembers,
     refetch: refetchMembers,
-    getResponseHeader,
-  } = useApiQuery<Member[]>(
-    getMembersQueryKey({
+  } = useQuery({...membersQueryOptions, select: selectJsonWithHeaders});
+  const members = useMemo(() => membersResponse?.json ?? [], [membersResponse?.json]);
+  const {data: activeOwnerMembers = [], isPending: isPendingOwners} = useQuery({
+    ...membersApiOptions({
       orgSlug: organization.slug,
-      query: {
-        query: location.query.query as string,
-        cursor: location.query.cursor as string,
-      },
+      // Ignore search queries since this isn't displayed, it's okay not to paginate.
+      // This is only used to determine if the current user is the only owner.
+      // We also filter out active invites, so only active users are included.
+      query: {query: 'role:owner isInvited:false'},
     }),
-    {staleTime: 0}
+    staleTime: 30_000,
+  });
+
+  const [invited, setInvited] = useState<Record<string, 'loading' | 'success' | null>>(
+    {}
   );
-  const [invited, setInvited] = useState<{
-    [memberId: string]: 'loading' | 'success' | null;
-  }>({});
 
   const removeMember = async (id: string) => {
-    await api.requestPromise(`/organizations/${organization.slug}/members/${id}/`, {
-      method: 'DELETE',
-      data: {},
-    });
-
-    setApiQueryData<Member[]>(
-      queryClient,
-      getMembersQueryKey({
-        orgSlug: organization.slug,
-        query: {
-          query: location.query.query as string,
-          cursor: location.query.cursor as string,
-        },
+    await api.requestPromise(
+      getApiUrl('/organizations/$organizationIdOrSlug/members/$memberId/', {
+        path: {organizationIdOrSlug: organization.slug, memberId: id},
       }),
-      currentMembers => currentMembers?.filter(member => member.id !== id)
+      {method: 'DELETE', data: {}}
+    );
+
+    queryClient.setQueryData(membersQueryOptions.queryKey, prevData =>
+      prevData
+        ? {...prevData, json: prevData.json.filter(member => member.id !== id)}
+        : prevData
     );
   };
 
@@ -129,18 +156,18 @@ function OrganizationMembersList() {
     try {
       await removeMember(id);
     } catch {
-      addErrorMessage(tct('Error removing [name] from [orgName]', {name, orgName}));
+      toast.error(tct('Error removing [name] from [orgName]', {name, orgName}));
       return;
     }
 
-    addSuccessMessage(tct('Removed [name] from [orgName]', {name, orgName}));
+    toast.success(tct('Removed [name] from [orgName]', {name, orgName}));
   };
 
   const handleLeave = async ({id}: Member) => {
     try {
       await removeMember(id);
     } catch {
-      addErrorMessage(tct('Error leaving [orgName]', {orgName: organization.slug}));
+      toast.error(tct('Error leaving [orgName]', {orgName: organization.slug}));
       return;
     }
 
@@ -149,7 +176,7 @@ function OrganizationMembersList() {
       orgId: organization.slug,
       removeOrg: true,
     });
-    addSuccessMessage(tct('You left [orgName]', {orgName: organization.slug}));
+    toast.success(tct('You left [orgName]', {orgName: organization.slug}));
   };
 
   const handleSendInvite = async ({id, expired}: any) => {
@@ -163,7 +190,7 @@ function OrganizationMembersList() {
       });
     } catch {
       setInvited(state => ({...state, [id]: null}));
-      addErrorMessage(t('Error sending invite'));
+      toast.error(t('Error sending invite'));
       return;
     }
 
@@ -171,27 +198,25 @@ function OrganizationMembersList() {
   };
 
   const updateInviteRequest = (id: string, data: Partial<Member>) => {
-    setApiQueryData<Member[]>(
-      queryClient,
-      getInviteRequestsQueryKey({organization}),
-      curentInviteRequests => {
-        const newInviteRequests = curentInviteRequests.map(request => {
-          if (request.id === id) {
-            return {...request, ...data};
-          }
-
-          return request;
-        });
-        return newInviteRequests;
+    queryClient.setQueryData(inviteRequestsOptions({organization}).queryKey, oldData => {
+      if (!oldData) {
+        return oldData;
       }
-    );
+
+      return {
+        ...oldData,
+        json: oldData.json.map(request =>
+          request.id === id ? {...request, ...data} : request
+        ),
+      };
+    });
   };
 
   const removeInviteRequest = (id: string) => {
-    setApiQueryData<Member[]>(
-      queryClient,
-      getInviteRequestsQueryKey({organization}),
-      curentInviteRequests => curentInviteRequests?.filter(request => request.id !== id)
+    queryClient.setQueryData(inviteRequestsOptions({organization}).queryKey, oldData =>
+      oldData
+        ? {...oldData, json: oldData.json.filter(request => request.id !== id)}
+        : oldData
     );
   };
 
@@ -205,22 +230,21 @@ function OrganizationMembersList() {
   }: any) => {
     try {
       await api.requestPromise(
-        `/organizations/${organization.slug}/invite-requests/${inviteRequest.id}/`,
-        {
-          method,
-          data,
-        }
+        getApiUrl('/organizations/$organizationIdOrSlug/invite-requests/$memberId/', {
+          path: {organizationIdOrSlug: organization.slug, memberId: inviteRequest.id},
+        }),
+        {method, data}
       );
 
       removeInviteRequest(inviteRequest.id);
-      addSuccessMessage(successMessage);
+      toast.success(successMessage);
       trackAnalytics(eventKey, {
         member_id: parseInt(inviteRequest.id, 10),
         invite_status: inviteRequest.inviteStatus,
         organization,
       });
     } catch {
-      addErrorMessage(errorMessage);
+      toast.error(errorMessage);
     }
   };
 
@@ -228,11 +252,7 @@ function OrganizationMembersList() {
     handleInviteRequestAction({
       inviteRequest,
       method: 'PUT',
-      data: {
-        role: inviteRequest.role,
-        teams: inviteRequest.teams,
-        approve: 1,
-      },
+      data: {role: inviteRequest.role, teams: inviteRequest.teams, approve: 1},
       successMessage: tct('[email] has been invited', {email: inviteRequest.email}),
       errorMessage: tct('Error inviting [email]', {email: inviteRequest.email}),
       eventKey: 'invite_request.approved',
@@ -254,11 +274,8 @@ function OrganizationMembersList() {
     });
   };
 
-  const handleQueryChange = (query: string) => {
-    navigate({
-      pathname: location.pathname,
-      query: {...location.query, query, cursor: undefined},
-    });
+  const handleQueryChange = (newQuery: string) => {
+    setQueryParams({query: newQuery, cursor: null}, {history: 'push'});
   };
 
   const canAddMembers = organization.access.includes('member:write');
@@ -266,17 +283,27 @@ function OrganizationMembersList() {
   const currentUser = ConfigStore.get('user');
 
   // Find out if current user is the only owner
-  const isOnlyOwner = !members.find(
-    ({role, email, pending}) =>
-      role === 'owner' && email !== currentUser.email && !pending
-  );
+  // Filter to members with valid users (user_id set and user exists)
+  // Members with user: null during eventual consistency window are excluded
+  const isOnlyOwner = !activeOwnerMembers
+    .filter(member => member.user !== null)
+    .some(member => member.email !== currentUser.email);
 
   // Only admins/owners can remove members
   const requireLink = !!authProvider && authProvider.require_link;
 
-  const searchQuery = (location.query.query as string) || '';
+  const searchQuery = query ?? '';
 
-  const membersPageLinks = getResponseHeader?.('Link');
+  const membersPageLinks = membersResponse?.headers.Link;
+
+  // hides other users in demo mode
+  const membersToShow = useMemo(
+    () =>
+      isDemoModeActive()
+        ? members.filter(Boolean).filter(({email}) => email === currentUser.email)
+        : members.filter(Boolean),
+    [members, currentUser.email]
+  );
 
   const action = (
     <InviteMembersButtonHook
@@ -303,7 +330,7 @@ function OrganizationMembersList() {
 
   return (
     <Fragment>
-      <SettingsPageHeader title="Members" action={action} />
+      <SettingsPageHeader title="Members" />
       <InviteBanner
         onSendInvite={() => {
           refetchMembers();
@@ -314,16 +341,21 @@ function OrganizationMembersList() {
         }}
         allowedRoles={currentMember?.orgRoleList ?? currentMember?.roles ?? ORG_ROLES}
       />
-      {inviteRequests.length > 0 && (
-        <Panel>
-          <PanelHeader>
-            <StyledPanelItem>
-              <div>{t('Pending Members')}</div>
-              <div>{t('Role')}</div>
-              <div>{t('Teams')}</div>
-            </StyledPanelItem>
-          </PanelHeader>
-          <PanelBody>
+      <Stack gap="lg">
+        {!isDemoModeActive() && inviteRequests.length > 0 && (
+          <SimpleTable
+            aria-label={t('Pending Members')}
+            columns={INVITE_REQUEST_COLUMNS}
+            scrollable
+            header={
+              <SimpleTable.HeaderRow>
+                <SimpleTable.HeaderCell>{t('Pending Members')}</SimpleTable.HeaderCell>
+                <SimpleTable.HeaderCell>{t('Role')}</SimpleTable.HeaderCell>
+                <SimpleTable.HeaderCell>{t('Teams')}</SimpleTable.HeaderCell>
+                <SimpleTable.HeaderCell aria-label={t('Actions')} />
+              </SimpleTable.HeaderRow>
+            }
+          >
             {inviteRequests.map(inviteRequest => (
               <InviteRequestRow
                 key={inviteRequest.id}
@@ -336,78 +368,76 @@ function OrganizationMembersList() {
                 onUpdate={data => updateInviteRequest(inviteRequest.id, data)}
               />
             ))}
-          </PanelBody>
-        </Panel>
-      )}
-      <SearchWrapperWithFilter>
-        <MembersFilter
-          roles={currentMember?.orgRoleList ?? currentMember?.roles ?? ORG_ROLES}
-          query={searchQuery}
-          onChange={handleQueryChange}
-        />
-        <SearchBar
-          placeholder={t('Search Members')}
-          query={searchQuery}
-          onSearch={handleQueryChange}
-        />
-      </SearchWrapperWithFilter>
-      <Panel data-test-id="org-member-list">
-        <MemberListHeader members={members} organization={organization} />
-        <PanelBody>
-          {isLoadingMembers ? (
-            <LoadingIndicator />
+          </SimpleTable>
+        )}
+        <Flex align="center" gap="lg">
+          <MembersFilter
+            roles={currentMember?.orgRoleList ?? currentMember?.roles ?? ORG_ROLES}
+            query={searchQuery}
+            onChange={handleQueryChange}
+          />
+          <Container flex={1}>
+            {containerProps => (
+              <SearchBar
+                {...containerProps}
+                placeholder={t('Search Members')}
+                query={searchQuery}
+                onSearch={handleQueryChange}
+              />
+            )}
+          </Container>
+          {action}
+        </Flex>
+        <SimpleTable
+          aria-label={t('Members')}
+          columns={MEMBER_COLUMNS}
+          data-test-id="org-member-list"
+          scrollable
+          header={
+            <SimpleTable.HeaderRow>
+              <SimpleTable.HeaderCell>{t('Members')}</SimpleTable.HeaderCell>
+              <SimpleTable.HeaderCell>{t('Role')}</SimpleTable.HeaderCell>
+              <SimpleTable.HeaderCell>{t('Status')}</SimpleTable.HeaderCell>
+              <SimpleTable.HeaderCell aria-label={t('Actions')} />
+            </SimpleTable.HeaderRow>
+          }
+        >
+          <MemberListHeader members={membersToShow} organization={organization} />
+          {isPendingMembers || isPendingOwners ? (
+            <SimpleTable.Loading />
+          ) : membersToShow.length === 0 ? (
+            <SimpleTable.Empty>{t('No members found.')}</SimpleTable.Empty>
           ) : (
-            <Fragment>
-              {members.map(member => (
-                <OrganizationMemberRow
-                  key={member.id}
-                  organization={organization}
-                  member={member}
-                  status={invited[member.id]!}
-                  memberCanLeave={
-                    !(
-                      isOnlyOwner ||
-                      member.flags['idp:provisioned'] ||
-                      member.flags['partnership:restricted']
-                    )
-                  }
-                  currentUser={currentUser}
-                  canRemoveMembers={canRemove}
-                  canAddMembers={canAddMembers}
-                  requireLink={requireLink}
-                  onSendInvite={handleSendInvite}
-                  onRemove={handleRemove}
-                  onLeave={handleLeave}
-                />
-              ))}
-              {members.length === 0 && (
-                <EmptyMessage>{t('No members found.')}</EmptyMessage>
-              )}
-            </Fragment>
+            membersToShow.map(member => (
+              <OrganizationMemberRow
+                key={member.id}
+                organization={organization}
+                member={member}
+                status={invited[member.id]!}
+                memberCanLeave={
+                  !(
+                    isOnlyOwner ||
+                    member.flags['idp:provisioned'] ||
+                    member.flags['partnership:restricted']
+                  )
+                }
+                currentUser={currentUser}
+                canRemoveMembers={canRemove}
+                canAddMembers={canAddMembers}
+                requireLink={requireLink}
+                onSendInvite={handleSendInvite}
+                onRemove={handleRemove}
+                onLeave={handleLeave}
+              />
+            ))
           )}
-        </PanelBody>
-      </Panel>
+        </SimpleTable>
+      </Stack>
 
-      <Pagination pageLinks={membersPageLinks} />
+      <Pagination {...getPaginationProps(membersPageLinks)} />
     </Fragment>
   );
 }
-
-const SearchWrapperWithFilter = styled('div')`
-  position: relative;
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: ${space(1.5)};
-  margin-bottom: ${space(1.5)};
-`;
-
-const StyledPanelItem = styled('div')`
-  display: grid;
-  grid-template-columns: minmax(150px, auto) minmax(100px, 140px) 420px;
-  gap: ${space(2)};
-  align-items: center;
-  width: 100%;
-`;
 
 export default OrganizationMembersList;
 
@@ -422,7 +452,7 @@ function InviteMembersButton({
 }) {
   const action = (
     <Button
-      priority="primary"
+      variant="primary"
       size="sm"
       onClick={onTriggerModal}
       data-test-id="email-invite"
@@ -438,7 +468,7 @@ function InviteMembersButton({
       <Tooltip
         skipWrapper
         title={t(
-          `Your organization must use its single sign-on provider to register new members.`
+          'Your organization must use its single sign-on provider to register new members.'
         )}
       >
         {action}

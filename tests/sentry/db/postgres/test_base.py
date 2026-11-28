@@ -1,64 +1,63 @@
+from unittest import mock
+
+import pytest
+from django.db import connection, transaction
+from django.db.utils import DataError
+from django.http import HttpRequest
+from django.urls import resolve
+
+from sentry.app import env
 from sentry.constants import MAX_CULPRIT_LENGTH
-from sentry.testutils.cases import TestCase
+from sentry.testutils.cases import TestCase, TransactionTestCase
+from sentry.testutils.pytest.fixtures import django_db_all
 
 
 class CursorWrapperTestCase(TestCase):
-    def test_null_bytes(self):
-        from django.db import connection
-
+    def test_null_byte(self) -> None:
         cursor = connection.cursor()
         cursor.execute("SELECT %s", [b"Ma\x00tt"])
-        assert bytes(cursor.fetchone()[0]) == b"Matt"
+        assert bytes(cursor.fetchone()[0]) == b"Ma\x00tt"
+
+        cursor = connection.cursor()
+        cursor.execute("SELECT %(name)s", {"name": b"Ma\x00tt"})
+        assert bytes(cursor.fetchone()[0]) == b"Ma\x00tt"
+
+    def test_null_character(self) -> None:
+        cursor = connection.cursor()
 
         cursor.execute("SELECT %s", ["Ma\x00tt"])
         assert cursor.fetchone()[0] == "Matt"
 
-        cursor = connection.cursor()
-        cursor.execute("SELECT %(name)s", {"name": b"Ma\x00tt"})
-        assert bytes(cursor.fetchone()[0]) == b"Matt"
-
         cursor.execute("SELECT %(name)s", {"name": "Ma\x00tt"})
         assert cursor.fetchone()[0] == "Matt"
 
-    def test_null_bytes_at_max_len_bytes(self):
-        from django.db import connection
-
+    def test_null_byte_at_max_len_bytes(self) -> None:
         cursor = connection.cursor()
 
-        long_str = (b"a" * (MAX_CULPRIT_LENGTH - 1)) + b"\x00"
-        assert len(long_str) <= MAX_CULPRIT_LENGTH
+        long_bytes = (b"a" * (MAX_CULPRIT_LENGTH - 1)) + b"\x00"
 
-        cursor.execute("SELECT %s", [long_str])
-        long_str_from_db = bytes(cursor.fetchone()[0])
-        assert long_str_from_db == (b"a" * (MAX_CULPRIT_LENGTH - 1))
-        assert len(long_str_from_db) <= MAX_CULPRIT_LENGTH
+        cursor.execute("SELECT %s", [long_bytes])
+        long_bytes_from_db = bytes(cursor.fetchone()[0])
+        assert long_bytes_from_db == long_bytes
 
-        cursor.execute("SELECT %(long_str)s", {"long_str": long_str})
-        long_str_from_db = bytes(cursor.fetchone()[0])
-        assert long_str_from_db == (b"a" * (MAX_CULPRIT_LENGTH - 1))
-        assert len(long_str_from_db) <= MAX_CULPRIT_LENGTH
+        cursor.execute("SELECT %(long_bytes)s", {"long_bytes": long_bytes})
+        long_bytes_from_db = bytes(cursor.fetchone()[0])
+        assert long_bytes_from_db == long_bytes
 
-    def test_null_bytes_at_max_len_unicode(self):
-        from django.db import connection
-
+    def test_null_character_at_max_len_str(self) -> None:
         cursor = connection.cursor()
 
         long_str = ("a" * (MAX_CULPRIT_LENGTH - 1)) + "\x00"
-        assert len(long_str) <= MAX_CULPRIT_LENGTH
 
         cursor.execute("SELECT %s", [long_str])
         long_str_from_db = cursor.fetchone()[0]
         assert long_str_from_db == ("a" * (MAX_CULPRIT_LENGTH - 1))
-        assert len(long_str_from_db) <= MAX_CULPRIT_LENGTH
 
         cursor.execute("SELECT %(long_str)s", {"long_str": long_str})
         long_str_from_db = cursor.fetchone()[0]
         assert long_str_from_db == ("a" * (MAX_CULPRIT_LENGTH - 1))
-        assert len(long_str_from_db) <= MAX_CULPRIT_LENGTH
 
-    def test_lone_surrogates(self):
-        from django.db import connection
-
+    def test_lone_surrogates(self) -> None:
         cursor = connection.cursor()
 
         bad_str = "Hello\ud83dWorld🇦🇹!"
@@ -69,3 +68,80 @@ class CursorWrapperTestCase(TestCase):
         cursor.execute("SELECT %(bad_str)s", {"bad_str": bad_str})
         bad_str_from_db = cursor.fetchone()[0]
         assert bad_str_from_db == "HelloWorld🇦🇹!"
+
+
+def _open_savepoints(count: int) -> None:
+    for _ in range(count):
+        with transaction.atomic(using="default"):
+            pass
+
+
+def _request_resolved_to(path: str) -> HttpRequest:
+    request = HttpRequest()
+    request.resolver_match = resolve(path)
+    return request
+
+
+class SavepointMetricsTest(TransactionTestCase):
+    @mock.patch("sentry.db.postgres.base.current_task")
+    @mock.patch("sentry.db.postgres.base.metrics")
+    def test_reports_savepoints_per_transaction(
+        self, metrics: mock.MagicMock, current_task: mock.MagicMock
+    ) -> None:
+        current_task.return_value = mock.Mock(taskname="sentry.tasks.example")
+        metrics.incr.side_effect = RuntimeError
+        metrics.distribution.side_effect = RuntimeError
+        tags = {"taskname": "sentry.tasks.example", "view": "none", "alias": "default"}
+        api_tags = {**tags, "view": "sentry-api-0-organization-teams"}
+        rpc_tags = {**tags, "view": "rpc:organization.get_organization_by_id"}
+        api_request = _request_resolved_to("/api/0/organizations/example/teams/")
+        rpc_request = _request_resolved_to(
+            "/api/0/internal/rpc/organization/get_organization_by_id/"
+        )
+        overflow = mock.call("db.transaction.savepoint_overflow", tags=tags, sample_rate=1.0)
+
+        with transaction.atomic(using="default"):
+            _open_savepoints(64)
+            assert metrics.incr.call_args_list == []
+            _open_savepoints(1)
+            assert metrics.incr.call_args_list == [overflow]
+            _open_savepoints(5)
+
+        with transaction.atomic(using="default"):
+            _open_savepoints(9)
+
+        with transaction.atomic(using="default"):
+            with transaction.atomic(using="default"):
+                _open_savepoints(40)
+                transaction.set_rollback(True, using="default")
+            for _ in range(70):
+                with pytest.raises(ValueError):
+                    with transaction.atomic(using="default"):
+                        raise ValueError
+            _open_savepoints(40)
+
+        with env.active_request(api_request), pytest.raises(ValueError):
+            with transaction.atomic(using="default"):
+                _open_savepoints(10)
+                raise ValueError
+
+        with env.active_request(rpc_request):
+            transaction.set_autocommit(False, using="default")
+            for _ in range(10):
+                transaction.savepoint(using="default")
+            connection.close()
+
+        assert metrics.incr.call_args_list == [overflow]
+        assert metrics.distribution.call_args_list == [
+            mock.call("db.transaction.savepoints", 70, tags=tags, sample_rate=1.0),
+            mock.call("db.transaction.savepoints", 41, tags=tags, sample_rate=1.0),
+            mock.call("db.transaction.savepoints", 10, tags=api_tags, sample_rate=1.0),
+            mock.call("db.transaction.savepoints", 10, tags=rpc_tags, sample_rate=1.0),
+        ]
+
+
+@django_db_all
+def test_sql_note() -> None:
+    with pytest.raises(DataError) as excinfo:
+        connection.cursor().execute("select 1/0")
+    assert excinfo.value.__notes__ == ["SQL: select 1/0"]

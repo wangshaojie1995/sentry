@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import logging
+import zoneinfo
 from collections import defaultdict
 from collections.abc import Mapping, MutableMapping, Sequence
+from datetime import UTC, tzinfo
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+
+import sentry_sdk
 
 from sentry import analytics, features
+from sentry.analytics.events.alert_sent import AlertSentEvent
 from sentry.db.models import Model
 from sentry.digests.notifications import DigestInfo
 from sentry.digests.utils import (
@@ -15,24 +19,26 @@ from sentry.digests.utils import (
     get_personalized_digests,
     should_get_personalized_digests,
 )
-from sentry.eventstore.models import Event
-from sentry.integrations.types import ExternalProviders
+from sentry.integrations.types import ExternalProviders, IntegrationProviderSlug
 from sentry.notifications.notifications.base import ProjectNotification
 from sentry.notifications.notify import notify
 from sentry.notifications.types import ActionTargetType, FallthroughChoiceType, UnsubscribeContext
-from sentry.notifications.utils import (
-    NotificationRuleDetails,
-    get_email_link_extra_params,
-    get_integration_link,
-    get_rules,
-    has_alert_integration,
-)
+from sentry.notifications.utils import has_alert_integration
 from sentry.notifications.utils.digest import (
     get_digest_subject,
     send_as_alert_notification,
     should_send_as_alert_notification,
 )
+from sentry.notifications.utils.links import (
+    get_email_link_extra_params,
+    get_integration_link,
+    get_rules,
+)
+from sentry.services.eventstore.models import Event, GroupEvent
 from sentry.types.actor import Actor
+from sentry.types.rules import NotificationRuleDetails
+from sentry.users.services.user_option import user_option_service
+from sentry.users.services.user_option.service import get_option_from_list
 
 if TYPE_CHECKING:
     from sentry.models.organization import Organization
@@ -74,7 +80,12 @@ class DigestNotification(ProjectNotification):
             # This shouldn't be possible but adding a message just in case.
             return "Digest Report"
 
-        return get_digest_subject(context["group"], context["counts"], context["start"])
+        # Use timezone and clock format from context (added by get_recipient_context)
+        timezone = context.get("timezone")
+        clock_24_hours = context.get("clock_24_hours", False)
+        return get_digest_subject(
+            context["group"], context["counts"], context["start"], timezone, clock_24_hours
+        )
 
     def get_notification_title(
         self, provider: ExternalProviders, context: Mapping[str, Any] | None = None
@@ -105,28 +116,42 @@ class DigestNotification(ProjectNotification):
     def reference(self) -> Model | None:
         return self.project
 
+    def get_recipient_context(
+        self, recipient: Actor, extra_context: Mapping[str, Any]
+    ) -> MutableMapping[str, Any]:
+        tz: tzinfo = UTC
+        clock_24_hours = False
+        if recipient.is_user:
+            user_options = user_option_service.get_many(
+                filter={"user_ids": [recipient.id], "keys": ["timezone", "clock_24_hours"]}
+            )
+            user_tz = get_option_from_list(user_options, key="timezone", default="UTC")
+            clock_24_hours = bool(
+                get_option_from_list(user_options, key="clock_24_hours", default=False)
+            )
+            try:
+                tz = zoneinfo.ZoneInfo(user_tz)
+            except (ValueError, zoneinfo.ZoneInfoNotFoundError):
+                pass
+        return {
+            **super().get_recipient_context(recipient, extra_context),
+            "timezone": tz,
+            "clock_24_hours": clock_24_hours,
+        }
+
     def get_context(self) -> MutableMapping[str, Any]:
-        rule_details = get_rules(list(self.digest.digest), self.project.organization, self.project)
-        context = DigestNotification.build_context(
+        rule_details = get_rules(
+            list(self.digest.digest),
+            self.project.organization,
+            self.project,
+        )
+        return DigestNotification.build_context(
             self.digest,
             self.project,
             self.project.organization,
             rule_details,
             notification_uuid=self.notification_uuid,
         )
-
-        sentry_query_params = self.get_sentry_query_params(ExternalProviders.EMAIL)
-
-        snooze_alert = len(rule_details) > 0
-        snooze_alert_urls = {
-            rule.id: f"{rule.status_url}{sentry_query_params}&{urlencode({'mute': '1'})}"
-            for rule in rule_details
-        }
-
-        context["snooze_alert"] = snooze_alert
-        context["snooze_alert_urls"] = snooze_alert_urls
-
-        return context
 
     @staticmethod
     def build_context(
@@ -138,14 +163,13 @@ class DigestNotification(ProjectNotification):
         notification_uuid: str | None = None,
     ) -> MutableMapping[str, Any]:
         has_session_replay = features.has("organizations:session-replay", organization)
-        show_replay_link = features.has("organizations:session-replay-issue-emails", organization)
         return {
             **get_digest_as_context(digest.digest),
             "event_counts": digest.event_counts,
             "user_counts": digest.user_counts,
             "has_alert_integration": has_alert_integration(project),
             "project": project,
-            "slack_link": get_integration_link(organization, "slack"),
+            "slack_link": get_integration_link(organization, IntegrationProviderSlug.SLACK.value),
             "rules_details": {rule.id: rule for rule in rule_details},
             "link_params_for_rule": get_email_link_extra_params(
                 "digest_email",
@@ -154,12 +178,14 @@ class DigestNotification(ProjectNotification):
                 alert_timestamp,
                 notification_uuid=notification_uuid,
             ),
-            "show_replay_links": has_session_replay and show_replay_link,
+            "show_replay_links": has_session_replay,
         }
 
     def get_extra_context(
         self,
-        participants_by_provider_by_event: Mapping[Event, Mapping[ExternalProviders, set[Actor]]],
+        participants_by_provider_by_event: Mapping[
+            Event | GroupEvent, Mapping[ExternalProviders, set[Actor]]
+        ],
     ) -> Mapping[Actor, Mapping[str, Any]]:
         personalized_digests = get_personalized_digests(
             self.digest.digest, participants_by_provider_by_event
@@ -210,6 +236,8 @@ class DigestNotification(ProjectNotification):
                 "team_ids": team_ids,
                 "user_ids": user_ids,
                 "notification_uuid": self.notification_uuid,
+                "number_of_rules": len(shared_context.get("rules_details", [])),
+                "group_count": len(shared_context.get("counts", [])),
             },
         )
 
@@ -232,7 +260,7 @@ class DigestNotification(ProjectNotification):
 
     def get_log_params(self, recipient: Actor) -> Mapping[str, Any]:
         try:
-            alert_id = list(self.digest.digest)[0].id
+            alert_id = list(self.digest.digest)[0].link_id
         except Exception:
             alert_id = None
 
@@ -246,13 +274,17 @@ class DigestNotification(ProjectNotification):
     def record_notification_sent(self, recipient: Actor, provider: ExternalProviders) -> None:
         super().record_notification_sent(recipient, provider)
         log_params = self.get_log_params(recipient)
-        analytics.record(
-            "alert.sent",
-            organization_id=self.organization.id,
-            project_id=self.project.id,
-            provider=provider.name,
-            alert_id=log_params["alert_id"] if log_params["alert_id"] else "",
-            alert_type="issue_alert",
-            external_id=str(recipient.id),
-            notification_uuid=self.notification_uuid,
-        )
+        try:
+            analytics.record(
+                AlertSentEvent(
+                    organization_id=self.organization.id,
+                    project_id=self.project.id,
+                    provider=provider.name,
+                    alert_id=log_params["alert_id"] if log_params["alert_id"] else "",
+                    alert_type="issue_alert",
+                    external_id=str(recipient.id),
+                    notification_uuid=self.notification_uuid,
+                )
+            )
+        except Exception as e:
+            sentry_sdk.capture_exception(e)

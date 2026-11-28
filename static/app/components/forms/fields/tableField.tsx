@@ -1,17 +1,19 @@
-import {Component, Fragment} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconAdd} from '@sentry/icons/add';
+import {IconDelete} from '@sentry/icons/delete';
 
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import FormField from 'sentry/components/forms/formField';
+import {Alert} from '@sentry/scraps/alert';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {Input} from '@sentry/scraps/input';
+import {Flex} from '@sentry/scraps/layout';
+import {singleLineRenderer} from '@sentry/scraps/markdown';
+
+import {FormField} from 'sentry/components/forms/formField';
 import type {TableType} from 'sentry/components/forms/types';
-import Input from 'sentry/components/input';
-import {IconAdd, IconDelete} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {defined} from 'sentry/utils';
-import {singleLineRenderer} from 'sentry/utils/marked';
+import {defined} from 'sentry/utils/defined';
 import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
 
 // XXX(epurkhiser): This is wrong, it should not be inheriting these props
@@ -22,46 +24,43 @@ interface DefaultProps {
    * Text used for the 'add' button. An empty string can be used
    * to just render the "+" icon.
    */
-  addButtonText: string;
+  addButtonText?: string;
   /**
    * Automatically save even if fields are empty
    */
-  allowEmpty: boolean;
+  allowEmpty?: boolean;
 }
 
 export interface TableFieldProps extends Omit<InputFieldProps, 'type'> {}
 
 interface RenderProps extends TableFieldProps, DefaultProps, Omit<TableType, 'type'> {}
 
-const DEFAULT_PROPS: DefaultProps = {
-  addButtonText: t('Add Item'),
-  allowEmpty: false,
-};
+function hasValue(value: any) {
+  return defined(value) && !isEmptyObject(value);
+}
 
-export default class TableField extends Component<InputFieldProps> {
-  static defaultProps = DEFAULT_PROPS;
-
-  hasValue = (value: any) => defined(value) && !isEmptyObject(value);
-
-  renderField = (props: RenderProps) => {
+export function TableField({
+  addButtonText = t('Add Item'),
+  allowEmpty = false,
+  ...props
+}: InputFieldProps & DefaultProps) {
+  const renderField = (fieldProps: RenderProps) => {
     const {
       onChange,
       onBlur,
-      addButtonText,
       columnLabels,
       columnKeys,
       disabled: rawDisabled,
-      allowEmpty,
       confirmDeleteMessage,
-    } = props;
+    } = fieldProps;
 
     const mappedKeys = columnKeys || [];
     const emptyValue = mappedKeys.reduce((a, v) => ({...a, [v]: null}), {id: ''});
 
-    const valueIsEmpty = this.hasValue(props.value);
-    const value = valueIsEmpty ? (props.value as any[]) : [];
+    const valueIsEmpty = hasValue(fieldProps.value);
+    const value = valueIsEmpty ? (fieldProps.value as any[]) : [];
 
-    const saveChanges = (nextValue: object[]) => {
+    const saveChanges = (nextValue: Array<Record<PropertyKey, unknown>>) => {
       onChange?.(nextValue, []);
 
       // nextValue is an array of ObservableObjectAdministration objects
@@ -103,7 +102,7 @@ export default class TableField extends Component<InputFieldProps> {
     const disabled = typeof rawDisabled === 'function' ? false : rawDisabled;
 
     const button = (
-      <Button icon={<IconAdd isCircled />} onClick={addRow} size="xs" disabled={disabled}>
+      <Button icon={<IconAdd />} onClick={addRow} size="xs" disabled={disabled}>
         {addButtonText}
       </Button>
     );
@@ -114,10 +113,10 @@ export default class TableField extends Component<InputFieldProps> {
       return <div>{button}</div>;
     }
 
-    const renderConfirmMessage = () => {
-      return (
-        <Fragment>
-          <Alert type="error">
+    const confirmMessage = (
+      <Fragment>
+        <Alert.Container>
+          <Alert variant="danger" showIcon={false}>
             <span
               dangerouslySetInnerHTML={{
                 __html: singleLineRenderer(
@@ -126,30 +125,30 @@ export default class TableField extends Component<InputFieldProps> {
               }}
             />
           </Alert>
-        </Fragment>
-      );
-    };
+        </Alert.Container>
+      </Fragment>
+    );
 
     return (
       <Fragment>
-        <HeaderContainer>
+        <Flex align="center">
           {mappedKeys.map((fieldKey, i) => (
-            <Header key={fieldKey}>
-              <HeaderLabel>
-                {columnLabels?.[fieldKey as keyof typeof columnLabels]}
-              </HeaderLabel>
+            <Flex justify="between" align="center" flex="1 0 0" key={fieldKey}>
+              <HeaderLabel>{columnLabels?.[fieldKey]}</HeaderLabel>
               {i === mappedKeys.length - 1 && button}
-            </Header>
+            </Flex>
           ))}
-        </HeaderContainer>
+        </Flex>
         {value.map((row, rowIndex) => (
-          <RowContainer data-test-id="field-row" key={rowIndex}>
+          <Flex align="center" marginTop="md" data-test-id="field-row" key={rowIndex}>
             {mappedKeys.map((fieldKey: string, i: number) => (
-              <Row key={fieldKey}>
+              <Flex align="center" flex="1 0 0" marginTop="md" key={fieldKey}>
                 <RowInput>
                   <Input
                     onChange={v => setValue(rowIndex, fieldKey, v)}
-                    value={!defined(row[fieldKey]) ? '' : row[fieldKey]}
+                    value={defined(row[fieldKey]) ? row[fieldKey] : ''}
+                    // Do not forward required to `input` to avoid default browser behavior
+                    required={undefined}
                   />
                 </RowInput>
                 {i === mappedKeys.length - 1 && (
@@ -157,7 +156,7 @@ export default class TableField extends Component<InputFieldProps> {
                     priority="danger"
                     disabled={disabled}
                     onConfirm={() => removeRow(rowIndex)}
-                    message={renderConfirmMessage()}
+                    message={confirmMessage}
                   >
                     <RemoveButton>
                       <Button
@@ -169,67 +168,40 @@ export default class TableField extends Component<InputFieldProps> {
                     </RemoveButton>
                   </Confirm>
                 )}
-              </Row>
+              </Flex>
             ))}
-          </RowContainer>
+          </Flex>
         ))}
       </Fragment>
     );
   };
 
-  render() {
-    // We need formatMessageValue=false since we're saving an object
-    // and there isn't a great way to render the
-    // change within the toast. Just turn off displaying the from/to portion of
-    // the message
-    return (
-      <FormField
-        {...this.props}
-        formatMessageValue={false}
-        inline={({model}: any) => !this.hasValue(model.getValue(this.props.name))}
-      >
-        {this.renderField}
-      </FormField>
-    );
-  }
+  // We need formatMessageValue=false since we're saving an object
+  // and there isn't a great way to render the
+  // change within the toast. Just turn off displaying the from/to portion of
+  // the message
+  return (
+    <FormField
+      {...props}
+      formatMessageValue={false}
+      inline={({model}: any) => !hasValue(model.getValue(props.name))}
+    >
+      {renderField}
+    </FormField>
+  );
 }
 
 const HeaderLabel = styled('div')`
   font-size: 0.8em;
   text-transform: uppercase;
-  color: ${p => p.theme.subText};
-`;
-
-const HeaderContainer = styled('div')`
-  display: flex;
-  align-items: center;
-`;
-
-const Header = styled('div')`
-  display: flex;
-  flex: 1 0 0;
-  align-items: center;
-  justify-content: space-between;
-`;
-
-const RowContainer = styled('div')`
-  display: flex;
-  align-items: center;
-  margin-top: ${space(1)};
-`;
-
-const Row = styled('div')`
-  display: flex;
-  flex: 1 0 0;
-  align-items: center;
-  margin-top: ${space(1)};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const RowInput = styled('div')`
   flex: 1;
-  margin-right: ${space(1)};
+  margin-right: ${p => p.theme.space.md};
 `;
 
 const RemoveButton = styled('div')`
-  margin-left: ${space(1)};
+  margin-left: ${p => p.theme.space.md};
 `;

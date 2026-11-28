@@ -5,9 +5,6 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from django.db.models import Q
-
-from sentry.eventstore.models import GroupEvent
 from sentry.integrations.types import ExternalProviders
 from sentry.integrations.utils.providers import get_provider_enum_from_string
 from sentry.models.commit import Commit
@@ -20,8 +17,6 @@ from sentry.models.organizationmemberteam import OrganizationMemberTeam
 from sentry.models.project import Project
 from sentry.models.projectownership import ProjectOwnership
 from sentry.models.release import Release
-from sentry.models.rule import Rule
-from sentry.models.rulesnooze import RuleSnooze
 from sentry.models.team import Team
 from sentry.notifications.services import notifications_service
 from sentry.notifications.types import (
@@ -40,7 +35,7 @@ from sentry.utils import json, metrics
 from sentry.utils.committers import AuthorCommitsSerialized, get_serialized_event_file_committers
 
 if TYPE_CHECKING:
-    from sentry.eventstore.models import Event
+    from sentry.services.eventstore.models import Event, GroupEvent
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +194,7 @@ def get_participants_for_release(
 
 def get_owners(
     project: Project,
-    event: Event | None = None,
+    event: Event | GroupEvent | None = None,
     fallthrough_choice: FallthroughChoiceType | None = None,
 ) -> tuple[list[Actor], str]:
     """
@@ -211,30 +206,29 @@ def get_owners(
 
     if event:
         owners, _ = ProjectOwnership.get_owners(project.id, event.data)
+        if not owners:
+            outcome = "empty"
+            recipients = []
+        else:
+            outcome = "match"
+            recipients = owners[-1:]
     else:
-        owners = ProjectOwnership.Everyone
-
-    if not owners:
-        outcome = "empty"
-        recipients: list[Actor] = list()
-
-    elif owners == ProjectOwnership.Everyone:
         outcome = "everyone"
         users = user_service.get_many_by_id(
-            ids=list(project.member_set.values_list("user_id", flat=True))
+            ids=[
+                user_id
+                for user_id in project.member_set.values_list("user_id", flat=True)
+                if user_id is not None
+            ]
         )
         recipients = Actor.many_from_object(users)
-
-    else:
-        outcome = "match"
-        recipients = owners[-1:]
     return (recipients, outcome)
 
 
 def get_owner_reason(
     project: Project,
     target_type: ActionTargetType,
-    event: Event | None = None,
+    event: Event | GroupEvent | None = None,
     fallthrough_choice: FallthroughChoiceType | None = None,
 ) -> str | None:
     """
@@ -289,7 +283,7 @@ def determine_eligible_recipients(
     project: Project,
     target_type: ActionTargetType,
     target_identifier: int | None = None,
-    event: Event | None = None,
+    event: Event | GroupEvent | None = None,
     fallthrough_choice: FallthroughChoiceType | None = None,
 ) -> Iterable[Actor]:
     """
@@ -317,9 +311,11 @@ def determine_eligible_recipients(
 
         # We're adding the current assignee to the list of suggested assignees because
         # a new issue could have multiple codeowners and one of them got auto-assigned.
-        group_assignee: GroupAssignee | None = GroupAssignee.objects.filter(
-            group_id=event.group_id
-        ).first()
+        group_assignee = (
+            GroupAssignee.objects.get_or_none(group_id=event.group_id)
+            if event.group_id is not None
+            else None
+        )
         if group_assignee:
             outcome = "match"
             assignee_actor = group_assignee.assigned_actor()
@@ -359,29 +355,17 @@ def get_send_to(
     project: Project,
     target_type: ActionTargetType,
     target_identifier: int | None = None,
-    event: Event | None = None,
+    event: Event | GroupEvent | None = None,
     notification_type_enum: NotificationSettingEnum = NotificationSettingEnum.ISSUE_ALERTS,
     fallthrough_choice: FallthroughChoiceType | None = None,
-    rules: Iterable[Rule] | None = None,
     notification_uuid: str | None = None,
 ) -> Mapping[ExternalProviders, set[Actor]]:
-    recipients = determine_eligible_recipients(
-        project, target_type, target_identifier, event, fallthrough_choice
+    recipients = list(
+        determine_eligible_recipients(
+            project, target_type, target_identifier, event, fallthrough_choice
+        )
     )
 
-    if rules:
-        rule_snoozes = RuleSnooze.objects.filter(Q(rule__in=rules))
-        muted_user_ids = []
-        for rule_snooze in rule_snoozes:
-            if rule_snooze.user_id is None:
-                return {}
-            else:
-                muted_user_ids.append(rule_snooze.user_id)
-
-        if muted_user_ids:
-            recipients = filter(
-                lambda x: x.actor_type != ActorType.USER or x.id not in muted_user_ids, recipients
-            )
     return _get_recipients_by_provider(
         project,
         recipients,
@@ -404,12 +388,20 @@ def get_fallthrough_recipients(
 
     elif fallthrough_choice == FallthroughChoiceType.ALL_MEMBERS:
         return user_service.get_many_by_id(
-            ids=list(project.member_set.values_list("user_id", flat=True))
+            ids=[
+                user_id
+                for user_id in project.member_set.values_list("user_id", flat=True)
+                if user_id is not None
+            ]
         )
 
     elif fallthrough_choice == FallthroughChoiceType.ACTIVE_MEMBERS:
         member_users = user_service.get_many_by_id(
-            ids=list(project.member_set.values_list("user_id", flat=True)),
+            ids=[
+                user_id
+                for user_id in project.member_set.values_list("user_id", flat=True)
+                if user_id is not None
+            ],
         )
         member_users.sort(
             key=lambda u: u.last_active.isoformat() if u.last_active else "", reverse=True
@@ -440,7 +432,7 @@ def get_user_from_identifier(
     team_ids = [t.id for t in project.teams.all()]
     omt = OrganizationMemberTeam.objects.filter(
         organizationmember_id=organization_member_team.id, team_id__in=team_ids
-    ).first()
+    ).first()  # noqa: S035
     if omt is None:
         return None
     return user_service.get_user(ident)
@@ -523,23 +515,6 @@ def get_notification_recipients(
         key = get_provider_enum_from_string(provider)
         out[key] = actors
     return out
-
-
-# TODO(Steve): Remove once reference is gone from getsentry
-def get_notification_recipients_v2(
-    recipients: Iterable[Actor],
-    type: NotificationSettingEnum,
-    organization_id: int | None = None,
-    project_ids: list[int] | None = None,
-    actor_type: ActorType | None = None,
-) -> Mapping[ExternalProviders, set[Actor]]:
-    return get_notification_recipients(
-        recipients=recipients,
-        type=type,
-        organization_id=organization_id,
-        project_ids=project_ids,
-        actor_type=actor_type,
-    )
 
 
 def _get_recipients_by_provider(

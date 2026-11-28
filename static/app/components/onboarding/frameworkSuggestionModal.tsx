@@ -1,27 +1,43 @@
-import {Fragment, useCallback, useEffect, useState} from 'react';
+import {Fragment, useCallback, useEffect, useMemo} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
+import debounce from 'lodash/debounce';
 import partition from 'lodash/partition';
 import sortBy from 'lodash/sortBy';
 import {PlatformIcon} from 'platformicons';
+import {z} from 'zod';
 
-import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
+import {defaultFormOptions, useScrapsForm} from '@sentry/scraps/form';
+import {Container} from '@sentry/scraps/layout';
+import type {ModalRenderProps} from '@sentry/scraps/modal';
+import {Radio} from '@sentry/scraps/radio';
+
+import {COLLAPSE_COUNT, CollapsePanel} from 'sentry/components/collapsePanel';
 import {RadioLineItem} from 'sentry/components/forms/controls/radioGroup';
-import List from 'sentry/components/list';
-import ListItem from 'sentry/components/list/listItem';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import Radio from 'sentry/components/radio';
-import categoryList, {createablePlatforms} from 'sentry/data/platformPickerCategories';
-import platforms from 'sentry/data/platforms';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {List} from 'sentry/components/list';
+import {ListItem} from 'sentry/components/list/listItem';
+import {Panel} from 'sentry/components/panels/panel';
+import {PanelBody} from 'sentry/components/panels/panelBody';
+import {categoryList, createablePlatforms} from 'sentry/data/platformPickerCategories';
+import {allPlatforms as platforms} from 'sentry/data/platforms';
+import {t, tn} from 'sentry/locale';
 import type {OnboardingSelectedSDK} from 'sentry/types/onboarding';
 import type {Organization} from 'sentry/types/organization';
-import type {PlatformIntegration, PlatformKey} from 'sentry/types/project';
+import type {PlatformKey} from 'sentry/types/platform';
+import type {PlatformIntegration} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
+import {TextBlock} from 'sentry/views/settings/components/text/textBlock';
+
+import {
+  type ScmAnalyticsFlow,
+  scmFlowVariantParams,
+  trackScmPlatformSelected,
+} from './scm/scmAnalyticsFlow';
+import {ProjectCreationErrorAlert} from './projectCreationErrorAlert';
+import {
+  useCreateProjectAndRulesError,
+  useIsCreatingProjectAndRules,
+} from './useCreateProjectAndRules';
 
 export enum SupportedLanguages {
   JAVASCRIPT = 'javascript',
@@ -31,6 +47,13 @@ export enum SupportedLanguages {
   JAVA = 'java',
   GO = 'go',
 }
+
+// SCM onboarding fires its modal-rendered and platform-selected events routed by
+// the active flow (new-org onboarding vs SCM-first project creation).
+const SCM_FRAMEWORK_MODAL_RENDERED_EVENT = {
+  onboarding: 'onboarding.scm_select_framework_modal_rendered',
+  'project-creation': 'project_creation.select_framework_modal_rendered',
+} as const;
 
 const topGoFrameworks: PlatformKey[] = [
   'go-echo',
@@ -45,6 +68,7 @@ const topGoFrameworks: PlatformKey[] = [
 export const topJavascriptFrameworks: PlatformKey[] = [
   'javascript-nextjs',
   'javascript-react',
+  'javascript-react-router',
   'javascript-vue',
   'javascript-nuxt',
   'javascript-angular',
@@ -79,7 +103,6 @@ const topDotNetFrameworks: PlatformKey[] = [
   'dotnet-wpf',
   'dotnet-winforms',
   'dotnet-xamarin',
-  'dotnet-uwp',
   'dotnet-gcpfunctions',
   'dotnet-awslambda',
 ];
@@ -112,13 +135,19 @@ export const languageDescriptions: Partial<Record<PlatformKey, string>> = {
   ),
 };
 
-type Props = ModalRenderProps & {
+interface FrameworkSuggestionModalProps extends ModalRenderProps {
   onConfigure: (selectedFramework: OnboardingSelectedSDK) => void;
   onSkip: () => void;
   organization: Organization;
   selectedPlatform: OnboardingSelectedSDK;
+  /**
+   * Whether the modal was opened from a shared SCM flow. `analyticsFlow`
+   * distinguishes new-org onboarding from SCM-first project creation.
+   */
+  analyticsFlow?: ScmAnalyticsFlow;
+  isScmFlow?: boolean;
   newOrg?: boolean;
-};
+}
 
 export function FrameworkSuggestionModal({
   Body,
@@ -130,10 +159,11 @@ export function FrameworkSuggestionModal({
   CloseButton,
   organization,
   newOrg,
-}: Props) {
-  const [selectedFramework, setSelectedFramework] = useState<
-    OnboardingSelectedSDK | undefined
-  >(selectedPlatform);
+  isScmFlow,
+  analyticsFlow = 'onboarding',
+}: FrameworkSuggestionModalProps) {
+  const isCreatingProjectAndRules = useIsCreatingProjectAndRules();
+  const createProjectAndRulesError = useCreateProjectAndRulesError();
 
   const frameworks = platforms.filter(
     platform =>
@@ -182,48 +212,102 @@ export function FrameworkSuggestionModal({
   });
 
   useEffect(() => {
-    trackAnalytics(
-      newOrg
-        ? 'onboarding.select_framework_modal_rendered'
-        : 'project_creation.select_framework_modal_rendered',
-      {
+    if (isScmFlow) {
+      trackAnalytics(SCM_FRAMEWORK_MODAL_RENDERED_EVENT[analyticsFlow], {
         platform: selectedPlatform.key,
         organization,
-      }
-    );
-  }, [selectedPlatform.key, organization, newOrg]);
-
-  const handleConfigure = useCallback(() => {
-    if (!selectedFramework) {
-      return;
+        ...scmFlowVariantParams(analyticsFlow),
+      });
+    } else if (newOrg) {
+      trackAnalytics('onboarding.select_framework_modal_rendered', {
+        platform: selectedPlatform.key,
+        organization,
+      });
+    } else {
+      // Legacy project-creation variant shares the base
+      // project_creation.select_framework_modal_rendered name with the SCM
+      // variant above; stamp variant:'legacy' so it isn't dropped from
+      // variant-filtered queries.
+      trackAnalytics('project_creation.select_framework_modal_rendered', {
+        platform: selectedPlatform.key,
+        organization,
+        variant: 'legacy',
+      });
     }
+  }, [selectedPlatform.key, organization, newOrg, isScmFlow, analyticsFlow]);
 
-    trackAnalytics(
-      newOrg
-        ? 'onboarding.select_framework_modal_configure_sdk_button_clicked'
-        : 'project_creation.select_framework_modal_configure_sdk_button_clicked',
-      {
-        platform: selectedPlatform.key,
-        framework: selectedFramework.key,
-        organization,
+  const handleConfigure = useCallback(
+    (selectedFramework: OnboardingSelectedSDK) => {
+      if (isScmFlow) {
+        trackScmPlatformSelected(
+          analyticsFlow,
+          organization,
+          selectedFramework.key,
+          'manual'
+        );
+      } else if (newOrg) {
+        trackAnalytics('onboarding.select_framework_modal_configure_sdk_button_clicked', {
+          platform: selectedPlatform.key,
+          framework: selectedFramework.key,
+          organization,
+        });
+      } else {
+        trackAnalytics(
+          'project_creation.select_framework_modal_configure_sdk_button_clicked',
+          {
+            platform: selectedPlatform.key,
+            framework: selectedFramework.key,
+            organization,
+            variant: 'legacy',
+          }
+        );
       }
-    );
 
-    onConfigure(selectedFramework);
-  }, [selectedPlatform, selectedFramework, organization, onConfigure, newOrg]);
+      onConfigure(selectedFramework);
+    },
+    [selectedPlatform, organization, onConfigure, newOrg, isScmFlow, analyticsFlow]
+  );
 
   const handleSkip = useCallback(() => {
-    trackAnalytics(
-      newOrg
-        ? 'onboarding.select_framework_modal_skip_button_clicked'
-        : 'project_creation.select_framework_modal_skip_button_clicked',
-      {
+    if (isScmFlow) {
+      trackScmPlatformSelected(
+        analyticsFlow,
+        organization,
+        selectedPlatform.key,
+        'manual'
+      );
+    } else if (newOrg) {
+      trackAnalytics('onboarding.select_framework_modal_skip_button_clicked', {
         platform: selectedPlatform.key,
         organization,
-      }
-    );
+      });
+    } else {
+      trackAnalytics('project_creation.select_framework_modal_skip_button_clicked', {
+        platform: selectedPlatform.key,
+        organization,
+        variant: 'legacy',
+      });
+    }
     onSkip();
-  }, [selectedPlatform, organization, onSkip, newOrg]);
+  }, [selectedPlatform, organization, onSkip, newOrg, isScmFlow, analyticsFlow]);
+
+  const handleSubmit = useCallback(
+    (selectedFramework: OnboardingSelectedSDK) => {
+      if (selectedFramework.key === selectedPlatform.key) {
+        handleSkip();
+      } else {
+        handleConfigure(selectedFramework);
+      }
+    },
+    [handleSkip, handleConfigure, selectedPlatform]
+  );
+
+  const debouncedSubmit = useMemo(
+    () => debounce(handleSubmit, 2000, {leading: true, trailing: false}),
+    [handleSubmit]
+  );
+
+  useEffect(() => () => debouncedSubmit.cancel(), [debouncedSubmit]);
 
   const listEntries: PlatformIntegration[] = [
     ...topFrameworksOrdered,
@@ -241,65 +325,141 @@ export function FrameworkSuggestionModal({
     ...listEntries,
   ];
 
+  const form = useScrapsForm({
+    ...defaultFormOptions,
+    defaultValues: {framework: selectedPlatform.key},
+    validators: {
+      onDynamic: z.object({
+        framework: z.enum(listEntriesWithVanilla.map(platform => platform.id)),
+      }),
+    },
+    onSubmit: ({value}) => {
+      if (isCreatingProjectAndRules) {
+        return;
+      }
+      const platform = listEntriesWithVanilla.find(entry => entry.id === value.framework);
+      if (!platform) {
+        return;
+      }
+      debouncedSubmit({
+        key: platform.id,
+        type: platform.type,
+        language: platform.language,
+        category:
+          categoryList.find(category => category.platforms?.has(platform.id))?.id ??
+          'all',
+        link: platform.link,
+        name: platform.name,
+      });
+    },
+  });
+
+  useEffect(() => {
+    const documentElement = document.querySelector('[role="dialog"] [role="document"]');
+    if (
+      !(documentElement instanceof HTMLElement) ||
+      listEntriesWithVanilla.length <= COLLAPSE_COUNT
+    ) {
+      return;
+    }
+    documentElement.style.minHeight = '631px';
+  }, [listEntriesWithVanilla.length]);
+
   return (
-    <Fragment>
-      <Header>
+    <form.AppForm form={form}>
+      <Container
+        as="header"
+        position="relative"
+        height="30px"
+        css={theme => css`
+          margin: -${theme.space['3xl']} -${theme.space.xl} 0 -${theme.space['2xl']};
+
+          @container (min-width: ${theme.container['3xl']}) {
+            margin-inline: -${theme.space['3xl']};
+          }
+        `}
+      >
         <CloseButton onClick={closeModal} />
-      </Header>
+      </Container>
       <Body>
         <TopFrameworksImage frameworks={listEntries} />
         <Heading>{t('Do you use a framework?')}</Heading>
         <Description>{languageDescriptions[selectedPlatform.key]}</Description>
+        <ProjectCreationErrorAlert error={createProjectAndRulesError} />
         <StyledPanel>
-          <StyledPanelBody>
-            <PlatformList>
-              {listEntriesWithVanilla.map((platform, index) => {
-                const platformCategory =
-                  categoryList.find(category => {
-                    return category.platforms?.has(platform.id);
-                  })?.id ?? 'all';
-
-                return (
-                  <PlatformListItem key={platform.id}>
-                    <RadioLabel
-                      index={index}
-                      onClick={() =>
-                        setSelectedFramework({
-                          key: platform.id,
-                          type: platform.type,
-                          language: platform.language,
-                          category: platformCategory,
-                          link: platform.link,
-                          name: platform.name,
-                        })
-                      }
-                    >
-                      <RadioBox
-                        radioSize="small"
-                        checked={selectedFramework?.key === platform.id}
-                        readOnly
-                      />
-                      <PlatformListItemIcon size={24} platform={platform.id} />
-                      {platform.name}
-                    </RadioLabel>
-                  </PlatformListItem>
-                );
-              })}
-            </PlatformList>
+          <StyledPanelBody role="radiogroup" aria-label={t('Framework')}>
+            <form.AppField name="framework">
+              {field => (
+                <CollapsePanel
+                  items={listEntriesWithVanilla.length}
+                  collapseCount={COLLAPSE_COUNT}
+                  buttonTitle={tn(
+                    'Hidden Framework',
+                    'Hidden Frameworks',
+                    listEntriesWithVanilla.length - COLLAPSE_COUNT
+                  )}
+                >
+                  {({isExpanded, showMoreButton}) => {
+                    const items = isExpanded
+                      ? listEntriesWithVanilla
+                      : listEntriesWithVanilla.slice(0, COLLAPSE_COUNT);
+                    return (
+                      <Fragment>
+                        <PlatformList>
+                          {items.map((platform, index) => (
+                            <PlatformListItem key={platform.id}>
+                              <RadioLabel index={index}>
+                                <field.Base<HTMLInputElement>>
+                                  {baseProps => (
+                                    <RadioBox
+                                      {...baseProps}
+                                      id={`${baseProps.id}-${platform.id}`}
+                                      size="sm"
+                                      autoFocus={platform.id === selectedPlatform.key}
+                                      value={platform.id}
+                                      checked={field.state.value === platform.id}
+                                      onChange={() => field.handleChange(platform.id)}
+                                      onKeyDown={event => {
+                                        // Radios do not consistently submit on Enter across browsers.
+                                        if (event.key === 'Enter') {
+                                          event.preventDefault();
+                                          event.currentTarget.form?.requestSubmit();
+                                        }
+                                      }}
+                                    />
+                                  )}
+                                </field.Base>
+                                <PlatformListItemIcon
+                                  size={24}
+                                  platform={platform.id}
+                                  alt=""
+                                />
+                                {platform.name}
+                              </RadioLabel>
+                            </PlatformListItem>
+                          ))}
+                        </PlatformList>
+                        {showMoreButton && (
+                          <ShowMoreButtonWrapper>{showMoreButton}</ShowMoreButtonWrapper>
+                        )}
+                      </Fragment>
+                    );
+                  }}
+                </CollapsePanel>
+              )}
+            </form.AppField>
           </StyledPanelBody>
         </StyledPanel>
       </Body>
       <Footer>
-        <Button
-          priority="primary"
-          onClick={
-            selectedFramework?.key === selectedPlatform.key ? handleSkip : handleConfigure
-          }
+        <form.SubmitButton
+          busy={isCreatingProjectAndRules}
+          disabled={isCreatingProjectAndRules}
         >
           {t('Configure SDK')}
-        </Button>
+        </form.SubmitButton>
       </Footer>
-    </Fragment>
+    </form.AppForm>
   );
 }
 
@@ -318,6 +478,7 @@ function TopFrameworksImage({frameworks}: {frameworks: PlatformIntegration[]}) {
         radius={8}
         offset={-74}
         format="lg"
+        alt=""
       />
       <TopFrameworkIcon
         size={84}
@@ -326,6 +487,7 @@ function TopFrameworksImage({frameworks}: {frameworks: PlatformIntegration[]}) {
         radius={8}
         offset={+74}
         format="lg"
+        alt=""
       />
       <TopFrameworkIcon
         size={84}
@@ -334,20 +496,11 @@ function TopFrameworksImage({frameworks}: {frameworks: PlatformIntegration[]}) {
         radius={8}
         offset={0}
         format="lg"
+        alt=""
       />
     </TopFrameworksImageWrapper>
   );
 }
-
-const Header = styled('header')`
-  position: relative;
-  height: 30px;
-
-  margin: -${space(4)} -${space(2)} 0 -${space(3)};
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    margin: -${space(4)} -${space(4)} 0 -${space(4)};
-  }
-`;
 
 const TopFrameworkIcon = styled(PlatformIcon, {
   shouldForwardProp: prop => prop !== 'angle' && prop !== 'offset',
@@ -356,30 +509,33 @@ const TopFrameworkIcon = styled(PlatformIcon, {
   position: absolute;
   top: 50%;
   left: 50%;
-  border: 1px solid ${p => p.theme.gray200};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
 `;
 
 const TopFrameworksImageWrapper = styled('div')`
   position: relative;
   width: 256px;
   height: 108px;
-  margin: 0px auto ${space(2)};
+  min-height: 108px;
+  margin: 0px auto ${p => p.theme.space.xl};
 `;
 
 const Heading = styled('h6')`
-  margin-bottom: ${space(1)};
+  margin-bottom: ${p => p.theme.space.md};
   text-align: center;
 `;
 
 const Description = styled(TextBlock)`
-  margin-bottom: ${space(2)};
+  margin-bottom: ${p => p.theme.space.xl};
   text-align: center;
 `;
 
 const PlatformList = styled(List)`
+  margin: 0 !important;
+  gap: 0;
   display: block; /* Needed to prevent list item from stretching if the list is scrollable (Safari) */
   overflow-y: auto;
-  max-height: 550px;
+  max-height: 631px;
 `;
 
 const StyledPanel = styled(Panel)`
@@ -394,33 +550,43 @@ const StyledPanelBody = styled(PanelBody)`
   min-height: 0;
 `;
 
+const ShowMoreButtonWrapper = styled('div')`
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  > :first-child {
+    flex: 1;
+  }
+`;
+
 const PlatformListItem = styled(ListItem)`
   min-height: 40px;
   display: grid;
   text-align: left;
   cursor: pointer;
   :not(:last-child) {
-    border-bottom: 1px solid ${p => p.theme.border};
+    border-bottom: 1px solid ${p => p.theme.tokens.border.primary};
   }
 `;
 
 const PlatformListItemIcon = styled(PlatformIcon)`
-  border: 1px solid ${p => p.theme.innerBorder};
+  border: 1px solid ${p => p.theme.tokens.border.secondary};
 `;
 
 const RadioLabel = styled(RadioLineItem)`
   display: inline-grid;
   grid-template-columns: max-content max-content 1fr;
   align-items: center;
-  padding: ${space(1)} ${space(1.5)};
-  gap: ${space(1.5)};
+  padding: ${p => p.theme.space.md} ${p => p.theme.space.lg};
+  gap: ${p => p.theme.space.lg};
   input {
     cursor: pointer;
   }
 `;
 
 const RadioBox = styled(Radio)`
-  padding: ${space(0.5)};
+  padding: ${p => p.theme.space.xs};
 `;
 
 // Style the modals document and section elements as flex containers
@@ -430,7 +596,12 @@ export const modalCss = css`
     display: flex;
     flex-direction: column;
     max-height: 80vh;
-    min-height: 500px;
+    min-height: 550px;
+  }
+  [role='document'] > form {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
   }
   section {
     display: flex;

@@ -1,33 +1,29 @@
-import {Fragment} from 'react';
 import styled from '@emotion/styled';
-import color from 'color';
+import {IconCheckmark} from '@sentry/icons/checkmark';
+import {IconFatal} from '@sentry/icons/fatal';
+import {IconFire} from '@sentry/icons/fire';
+import {IconInfo} from '@sentry/icons/info';
+import {IconOpen} from '@sentry/icons/open';
+import {IconWarning} from '@sentry/icons/warning';
 import sortBy from 'lodash/sortBy';
 import startCase from 'lodash/startCase';
 
-import {LinkButton} from 'sentry/components/button';
-import {DateTime} from 'sentry/components/dateTime';
-import List from 'sentry/components/list';
-import ListItem from 'sentry/components/list/listItem';
-import Text from 'sentry/components/text';
-import TimeSince from 'sentry/components/timeSince';
-import {Tooltip} from 'sentry/components/tooltip';
-import {
-  IconCheckmark,
-  IconFatal,
-  IconFire,
-  IconInfo,
-  IconOpen,
-  IconWarning,
-} from 'sentry/icons';
+import {DateTime} from '@sentry/scraps/dateTime';
+import {Container, Flex, Grid, Stack} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {sanitizedMarked} from '@sentry/scraps/markdown';
+import {StatusIndicator} from '@sentry/scraps/statusIndicator';
+import {Prose, Text} from '@sentry/scraps/text';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {
   StatuspageIncident,
   StatusPageIncidentUpdate,
   StatusPageServiceStatus,
 } from 'sentry/types/system';
-import marked from 'sentry/utils/marked';
-import type {ColorOrAlias} from 'sentry/utils/theme';
+
+import {TimeSince} from './timeSince';
 
 interface Props {
   incident: StatuspageIncident;
@@ -43,11 +39,30 @@ const COMPONENT_STATUS_SORT: StatusPageServiceStatus[] = [
 export function ServiceIncidentDetails({incident}: Props) {
   const isResolved = incident.status === 'resolved';
   const start = incident.started_at ?? incident.created_at;
+  const hasComponents = incident.components.length > 0;
 
   const affectedText = isResolved
-    ? tct(
-        'From [start] until [end] we experienced problems with the following services',
-        {
+    ? hasComponents
+      ? tct(
+          'From [start] until [end] we experienced problems with the following services',
+          {
+            start: (
+              <strong>
+                <DateTime date={start} />
+              </strong>
+            ),
+            end: (
+              <strong>
+                {incident.resolved_at ? (
+                  <DateTime date={incident.resolved_at} />
+                ) : (
+                  t('Unknown')
+                )}
+              </strong>
+            ),
+          }
+        )
+      : tct('From [start] until [end] we experienced problems.', {
           start: (
             <strong>
               <DateTime date={start} />
@@ -55,53 +70,86 @@ export function ServiceIncidentDetails({incident}: Props) {
           ),
           end: (
             <strong>
-              <DateTime date={incident.resolved_at} />
+              {incident.resolved_at ? (
+                <DateTime date={incident.resolved_at} />
+              ) : (
+                t('Unknown')
+              )}
             </strong>
           ),
-        }
-      )
-    : tct(
-        "This incident started [timeAgo]. We're experiencing problems with the following services",
-        {
+        })
+    : hasComponents
+      ? tct(
+          "This incident started [timeAgo]. We're experiencing problems with the following services",
+          {
+            timeAgo: (
+              <strong>
+                <TimeSince date={start} />
+              </strong>
+            ),
+          }
+        )
+      : tct('This incident started [timeAgo].', {
           timeAgo: (
             <strong>
               <TimeSince date={start} />
             </strong>
           ),
-        }
-      );
+        });
 
   return (
-    <Fragment>
-      <Title>{incident.name}</Title>
-      <LinkButton
-        size="xs"
-        icon={<IconOpen />}
-        priority="link"
-        href={incident.shortlink}
-        external
-      >
-        {t('Full Incident Details')}
-      </LinkButton>
-      <AffectedServices>
-        {affectedText}
-        <ComponentList>
-          {sortBy(incident.components, i => COMPONENT_STATUS_SORT.indexOf(i.status)).map(
-            ({name, status}, key) => (
-              <ComponentStatus key={key} padding="20px" symbol={getStatusSymbol(status)}>
-                {name}
-              </ComponentStatus>
-            )
+    <Stack gap="md">
+      <Stack gap="xs">
+        <Text size="lg" bold>
+          {incident.name}{' '}
+        </Text>
+        <Flex align="center" gap="sm">
+          {p => (
+            <ExternalLink {...p} href={incident.shortlink}>
+              <IconOpen size="sm" /> {t('view incident details')}
+            </ExternalLink>
           )}
-        </ComponentList>
-      </AffectedServices>
+        </Flex>
+      </Stack>
+      <Container padding="md 0">
+        <Stack gap="md">
+          <Text size="md">{affectedText}</Text>
+          {incident.components.length > 0 && (
+            <Grid columns="1fr 1fr" gap="xs md">
+              {sortBy(incident.components, i =>
+                COMPONENT_STATUS_SORT.indexOf(i.status)
+              ).map(({name, status}, key) => (
+                <Flex key={key} align="center" gap="sm">
+                  {getStatusSymbol(status)}
+                  <Text size="sm">{name}</Text>
+                </Flex>
+              ))}
+            </Grid>
+          )}
+        </Stack>
+      </Container>
 
-      <UpdatesList>
+      <UpdatesList
+        as="ul"
+        columns="auto 1fr"
+        rows={`repeat(${incident.incident_updates.length}, auto)`}
+        gap="lg md"
+      >
         {incident.incident_updates.map(({status, body, display_at, created_at}, key) => (
-          <ListItem key={key}>
-            <UpdateHeading status={status}>
-              <StatusTitle>{startCase(status)}</StatusTitle>
-              <StatusDate>
+          <Grid
+            as="li"
+            key={key}
+            column="1 / -1"
+            row={`${key + 1}`}
+            columns="subgrid"
+            rows="auto auto"
+            align="center"
+            gap="xs md"
+          >
+            <StatusIndicator variant={STATUS_VARIANT[status]} />
+            <Flex column="2" row="1" align="center" gap="md">
+              <Text bold>{startCase(status)}</Text>
+              <Text variant="muted">
                 {tct('([time])', {
                   time: isResolved ? (
                     <DateTime date={display_at ?? created_at} />
@@ -109,13 +157,15 @@ export function ServiceIncidentDetails({incident}: Props) {
                     <TimeSince date={display_at ?? created_at} />
                   ),
                 })}
-              </StatusDate>
-            </UpdateHeading>
-            <Text dangerouslySetInnerHTML={{__html: marked(body)}} />
-          </ListItem>
+              </Text>
+            </Flex>
+            <Container column="2" row="2">
+              <Prose dangerouslySetInnerHTML={{__html: sanitizedMarked(body)}} />
+            </Container>
+          </Grid>
         ))}
       </UpdatesList>
-    </Fragment>
+    </Stack>
   );
 }
 
@@ -123,105 +173,47 @@ function getStatusSymbol(status: StatusPageServiceStatus) {
   return (
     <Tooltip skipWrapper title={startCase(status)}>
       {status === 'operational' ? (
-        <IconCheckmark size="sm" isCircled color="successText" />
+        <IconCheckmark size="sm" variant="success" />
       ) : status === 'major_outage' ? (
-        <IconFatal size="sm" color="errorText" />
+        <IconFatal size="sm" variant="danger" />
       ) : status === 'degraded_performance' ? (
-        <IconWarning size="sm" color="warningText" />
+        <IconWarning size="sm" variant="warning" />
       ) : status === 'partial_outage' ? (
-        <IconFire size="sm" color="warningText" />
+        <IconFire size="sm" variant="warning" />
       ) : (
-        <IconInfo size="sm" color="subText" />
+        <IconInfo size="sm" variant="muted" />
       )}
     </Tooltip>
   );
 }
 
-const Title = styled('h2')`
-  font-size: ${p => p.theme.fontSizeLarge};
-  margin-bottom: ${space(1)};
-`;
+const STATUS_VARIANT: Record<
+  StatusPageIncidentUpdate['status'],
+  React.ComponentProps<typeof StatusIndicator>['variant']
+> = {
+  investigating: 'danger',
+  identified: 'accent',
+  monitoring: 'warning',
+  resolved: 'success',
+};
 
-const AffectedServices = styled('div')`
-  margin: ${space(2)} 0;
-`;
-
-const UpdatesList = styled(List)`
-  gap: ${space(3)};
-  margin-left: ${space(1.5)};
-  position: relative;
-
-  &::before {
-    content: '';
-    display: block;
-    position: absolute;
-    height: 100%;
-    width: 2px;
-    margin: ${space(1)} 0 ${space(1)} -${space(1.5)};
-    background: ${p => p.theme.gray100};
-  }
+const UpdatesList = styled(Grid)`
+  list-style: none;
+  padding: 0;
+  margin: 0;
 
   &::after {
     content: '';
-    display: block;
-    position: absolute;
-    bottom: -${space(1)};
-    margin-left: -${space(1.5)};
-    height: 30px;
+    grid-column: 1;
+    grid-row: 1 / -1;
+    justify-self: center;
     width: 2px;
+    margin-top: 0.5lh;
     background: linear-gradient(
-      0deg,
-      ${p => p.theme.background},
-      ${p => color(p.theme.background).alpha(0).string()}
+      to bottom,
+      ${p => p.theme.tokens.background.tertiary} 0,
+      ${p => p.theme.tokens.background.tertiary} calc(100% - 30px),
+      transparent 100%
     );
   }
-`;
-
-type UpdateStatus = StatusPageIncidentUpdate['status'];
-
-const indicatorColor: Record<UpdateStatus, ColorOrAlias> = {
-  investigating: 'red200',
-  identified: 'blue200',
-  monitoring: 'yellow200',
-  resolved: 'green200',
-};
-
-const UpdateHeading = styled('div')<{status: UpdateStatus}>`
-  margin-bottom: ${space(0.5)};
-  display: flex;
-  align-items: center;
-  gap: ${space(1)};
-  position: relative;
-
-  &::before {
-    content: '';
-    display: block;
-    position: absolute;
-    height: 8px;
-    width: 8px;
-    margin-left: -15px;
-    border-radius: 50%;
-    background: ${p => p.theme[indicatorColor[p.status]]};
-  }
-`;
-
-const StatusTitle = styled('div')`
-  color: ${p => p.theme.headingColor};
-  font-weight: ${p => p.theme.fontWeightBold};
-`;
-
-const StatusDate = styled('div')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeRelativeSmall};
-`;
-
-const ComponentList = styled(List)`
-  margin-top: ${space(1)};
-  display: block;
-  column-count: 2;
-`;
-
-const ComponentStatus = styled(ListItem)`
-  font-size: ${p => p.theme.fontSizeSmall};
-  line-height: 2;
 `;

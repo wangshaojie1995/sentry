@@ -1,99 +1,169 @@
+import {useRef} from 'react';
+import {Outlet, ScrollRestoration} from 'react-router';
 import styled from '@emotion/styled';
 
-import Footer from 'sentry/components/footer';
-import HookOrDefault from 'sentry/components/hookOrDefault';
-import Nav from 'sentry/components/nav';
-import {NavContextProvider} from 'sentry/components/nav/context';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import Sidebar from 'sentry/components/sidebar';
+import {GlobalDrawer} from '@sentry/scraps/drawer';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+
+import {DemoHeader} from 'sentry/components/demo/demoHeader';
+import {useFeatureFlagOnboardingDrawer} from 'sentry/components/events/featureFlags/onboarding/featureFlagOnboardingSidebar';
+import {useFeedbackOnboardingDrawer} from 'sentry/components/feedback/feedbackOnboarding/sidebar';
+import * as Layout from 'sentry/components/layouts/thirds';
+import {Override} from 'sentry/components/override';
+import {OverrideOrDefault} from 'sentry/components/overrideOrDefault';
+import {usePerformanceOnboardingDrawer} from 'sentry/components/performanceOnboarding/sidebar';
+import {useProfilingOnboardingDrawer} from 'sentry/components/profiling/profilingOnboardingSidebar';
+import {useReplaysOnboardingDrawer} from 'sentry/components/replaysOnboarding/sidebar';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {getOverride} from 'sentry/overrideRegistry';
+import {SentryOverlayProvider} from 'sentry/scrapsProviders/overlay';
+import {SentryPictureInPictureProvider} from 'sentry/scrapsProviders/pictureInPicture';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {Organization} from 'sentry/types/organization';
-import useRouteAnalyticsHookSetup from 'sentry/utils/routeAnalytics/useRouteAnalyticsHookSetup';
-import useDevToolbar from 'sentry/utils/useDevToolbar';
-import {useIsSentryEmployee} from 'sentry/utils/useIsSentryEmployee';
-import useOrganization from 'sentry/utils/useOrganization';
-import OrganizationContainer from 'sentry/views/organizationContainer';
+import {isActiveSuperuser} from 'sentry/utils/isActiveSuperuser';
+import {useRouteAnalyticsHookSetup} from 'sentry/utils/routeAnalytics/useRouteAnalyticsHookSetup';
+import {useDimensions} from 'sentry/utils/useDimensions';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SystemAlerts} from 'sentry/views/app/systemAlerts';
+import {useReleasesDrawer} from 'sentry/views/explore/releases/drawer/useReleasesDrawer';
+import {useRegisterDomainViewUsage} from 'sentry/views/insights/common/utils/domainRedirect';
+import {Navigation} from 'sentry/views/navigation';
+import {PrimaryNavigationContextProvider} from 'sentry/views/navigation/primaryNavigationContext';
+import {TopBar} from 'sentry/views/navigation/topBar';
+import {OrganizationContainer} from 'sentry/views/organizationContainer';
+import {useConnectScmModalFromUrl} from 'sentry/views/seerExplorer/components/connectScmModal';
+import {SeerExplorerSidebarLayout} from 'sentry/views/seerExplorer/components/sidebar/seerExplorerSidebarLayout';
+import {useSeerExplorerDocumentTitle} from 'sentry/views/seerExplorer/components/useSeerExplorerDocumentTitle';
+import {SeerExplorerChatStateProvider} from 'sentry/views/seerExplorer/seerExplorerChatStateContext';
+import {SeerExplorerContextProvider} from 'sentry/views/seerExplorer/seerExplorerContextProvider';
+import {SeerExplorerSessionsProvider} from 'sentry/views/seerExplorer/seerExplorerSessionContext';
 
-import Body from './body';
+import {OrganizationDetailsBody} from './body';
 
-interface Props {
-  children: React.ReactNode;
-}
-
-const OrganizationHeader = HookOrDefault({
-  hookName: 'component:organization-header',
+const OrganizationHeader = OverrideOrDefault({
+  overrideName: 'component:organization-header',
 });
 
-function DevToolInit() {
-  const isEmployee = useIsSentryEmployee();
-  const organization = useOrganization();
-  const showDevToolbar = organization.features.includes('devtoolbar');
-  useDevToolbar({enabled: showDevToolbar && isEmployee});
-  return null;
-}
-
-function OrganizationLayout({children}: Props) {
-  useRouteAnalyticsHookSetup();
-
+export function OrganizationLayout() {
   // XXX(epurkhiser): The OrganizationContainer is responsible for ensuring the
   // oganization is loaded before rendering children. Organization may not be
   // loaded yet when this first renders.
   const organization = useOrganization({allowNull: true});
-  const hasNavigationV2 = organization?.features.includes('navigation-sidebar-v2');
-  const App = hasNavigationV2 ? AppLayout : LegacyAppLayout;
 
   return (
     <SentryDocumentTitle noSuffix title={organization?.name ?? 'Sentry'}>
+      <GlobalAnalytics />
       <OrganizationContainer>
-        <App organization={organization}>{children}</App>
+        <SentryOverlayProvider>
+          <SeerExplorerSessionsProvider>
+            <SeerExplorerChatStateProvider>
+              <SentryPictureInPictureProvider>
+                <GlobalDrawer>
+                  <SeerExplorerContextProvider>
+                    <AppLayout organization={organization} />
+                  </SeerExplorerContextProvider>
+                </GlobalDrawer>
+              </SentryPictureInPictureProvider>
+            </SeerExplorerChatStateProvider>
+          </SeerExplorerSessionsProvider>
+        </SentryOverlayProvider>
       </OrganizationContainer>
+      <ScrollRestoration getKey={location => location.pathname} />
     </SentryDocumentTitle>
   );
 }
 
-interface LayoutProps extends Props {
+interface LayoutProps {
   organization: Organization | null;
 }
 
-function AppLayout({children, organization}: LayoutProps) {
+function AppDrawers() {
+  useFeedbackOnboardingDrawer();
+  useReplaysOnboardingDrawer();
+  usePerformanceOnboardingDrawer();
+  useProfilingOnboardingDrawer();
+  useFeatureFlagOnboardingDrawer();
+  useReleasesDrawer();
+
+  return null;
+}
+
+function AppUrlModals() {
+  useConnectScmModalFromUrl();
+
+  return null;
+}
+
+function AppLayout({organization}: LayoutProps) {
+  useSeerExplorerDocumentTitle();
+  const pageBannerRef = useRef<HTMLDivElement>(null);
+  const {height: pageBannerHeight} = useDimensions({elementRef: pageBannerRef});
+  const showSuperuserWarning =
+    isActiveSuperuser() &&
+    !ConfigStore.get('isSelfHosted') &&
+    !getOverride('component:superuser-warning-excluded')?.(organization);
+
   return (
-    <NavContextProvider>
-      <AppContainer className="app">
-        <Nav />
-        {/* The `#main` selector is used to make the app content `inert` when an overlay is active */}
-        <BodyContainer id="main">
-          {organization && <OrganizationHeader organization={organization} />}
-          {organization && <DevToolInit />}
-          <Body>{children}</Body>
-          <Footer />
-        </BodyContainer>
-      </AppContainer>
-    </NavContextProvider>
+    <PrimaryNavigationContextProvider>
+      <Stack flex="1" minWidth="0" minHeight="100dvh">
+        <Container ref={pageBannerRef}>
+          {showSuperuserWarning && (
+            <Override name="component:superuser-warning" organization={organization} />
+          )}
+          <SystemAlerts className="messages-container" />
+        </Container>
+        <Flex
+          flex="1"
+          minWidth="0"
+          minHeight="0"
+          direction={{'screen:sm': 'column', 'screen:md': 'row'}}
+          position="relative"
+        >
+          <Navigation pageBannerHeight={pageBannerHeight} />
+          <SeerExplorerSidebarLayout pageBannerHeight={pageBannerHeight}>
+            {/* The `#main` selector is used to make the app content `inert` when an overlay is active */}
+            <ContentStack
+              id="main"
+              tabIndex={-1}
+              flex="1"
+              minWidth="0"
+              background="secondary"
+              containerType="inline-size"
+            >
+              <DemoHeader />
+              {organization && <OrganizationHeader organization={organization} />}
+              <OrganizationDetailsBody>
+                <TopBar.Slot.Provider>
+                  <TopBar />
+                  <Layout.Page>
+                    <Outlet />
+                  </Layout.Page>
+                </TopBar.Slot.Provider>
+              </OrganizationDetailsBody>
+            </ContentStack>
+          </SeerExplorerSidebarLayout>
+        </Flex>
+      </Stack>
+      {organization ? <AppDrawers /> : null}
+      {organization ? <AppUrlModals /> : null}
+    </PrimaryNavigationContextProvider>
   );
 }
 
-function LegacyAppLayout({children, organization}: LayoutProps) {
-  return (
-    <div className="app">
-      {organization && <OrganizationHeader organization={organization} />}
-      {organization && <DevToolInit />}
-      <Sidebar />
-      <Body>{children}</Body>
-      <Footer />
-    </div>
-  );
-}
-
-const AppContainer = styled('div')`
-  display: flex;
-  @media (min-width: ${p => p.theme.breakpoints.medium}) {
-    flex-direction: row;
+const ContentStack = styled(Stack)`
+  &:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 `;
 
-const BodyContainer = styled('div')`
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-`;
+/**
+ * Pulled into its own component to avoid re-rendering the OrganizationLayout
+ * TODO: figure out why these analytics hooks trigger rerenders
+ */
+function GlobalAnalytics() {
+  useRouteAnalyticsHookSetup();
+  useRegisterDomainViewUsage();
 
-export default OrganizationLayout;
+  return null;
+}

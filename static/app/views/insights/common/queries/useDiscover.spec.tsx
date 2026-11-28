@@ -1,64 +1,29 @@
-import type {ReactNode} from 'react';
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {PageFiltersFixture} from 'sentry-fixture/pageFilters';
 
-import {makeTestQueryClient} from 'sentry-test/queryClient';
-import {renderHook, waitFor} from 'sentry-test/reactTestingLibrary';
+import {renderHookWithProviders, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import {QueryClientProvider} from 'sentry/utils/queryClient';
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import {useLocation} from 'sentry/utils/useLocation';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {
-  useSpanMetrics,
-  useSpansIndexed,
-} from 'sentry/views/insights/common/queries/useDiscover';
-import {
-  SpanIndexedField,
-  type SpanIndexedProperty,
-  type SpanMetricsProperty,
-} from 'sentry/views/insights/types';
-import {OrganizationContext} from 'sentry/views/organizationContext';
+import {SAMPLING_MODE} from 'sentry/views/explore/hooks/useProgressiveQuery';
+import type {SpanProperty} from 'sentry/views/insights/types';
+import {SpanFields} from 'sentry/views/insights/types';
 
-jest.mock('sentry/utils/useLocation');
-jest.mock('sentry/utils/usePageFilters');
+import {useSpans} from './useDiscover';
 
-function Wrapper({children}: {children?: ReactNode}) {
-  return (
-    <QueryClientProvider client={makeTestQueryClient()}>
-      <OrganizationContext.Provider value={OrganizationFixture()}>
-        {children}
-      </OrganizationContext.Provider>
-    </QueryClientProvider>
-  );
-}
+const initialRouterConfig = {location: {pathname: '/', query: {statsPeriod: '10d'}}};
 
 describe('useDiscover', () => {
-  describe('useSpanMetrics', () => {
+  describe('useSpans', () => {
     const organization = OrganizationFixture();
 
-    jest.mocked(usePageFilters).mockReturnValue({
-      isReady: true,
-      desyncedFilters: new Set(),
-      pinnedFilters: new Set(),
-      shouldPersist: true,
-      selection: {
-        datetime: {
-          period: '10d',
-          start: null,
-          end: null,
-          utc: false,
-        },
-        environments: [],
-        projects: [],
-      },
+    beforeEach(() => {
+      PageFiltersStore.onInitializeUrlState(
+        PageFiltersFixture({
+          datetime: {period: '10d', start: null, end: null, utc: false},
+        })
+      );
     });
-
-    jest.mocked(useLocation).mockReturnValue(
-      LocationFixture({
-        query: {statsPeriod: '10d'},
-      })
-    );
 
     it('respects the `enabled` prop', () => {
       const eventsRequest = MockApiClient.addMockResponse({
@@ -67,14 +32,11 @@ describe('useDiscover', () => {
         body: {data: []},
       });
 
-      const {result} = renderHook(
-        ({fields, enabled}) => useSpanMetrics({fields, enabled}, 'span-metrics-series'),
+      const {result} = renderHookWithProviders(
+        ({fields, enabled}) => useSpans({fields, enabled}, 'span-metrics-series'),
         {
-          wrapper: Wrapper,
-          initialProps: {
-            fields: ['spm()'] as SpanMetricsProperty[],
-            enabled: false,
-          },
+          initialProps: {fields: ['epm()'] as SpanProperty[], enabled: false},
+          initialRouterConfig,
         }
       );
 
@@ -87,19 +49,13 @@ describe('useDiscover', () => {
         url: `/organizations/${organization.slug}/events/`,
         method: 'GET',
         body: {
-          data: [
-            {
-              'span.op': 'db',
-              'spm()': 1486.3201388888888,
-              'count()': 2140301,
-            },
-          ],
+          data: [{'span.op': 'db', 'epm()': 1486.3201388888888, 'count()': 2140301}],
         },
       });
 
-      const {result} = renderHook(
+      const {result} = renderHookWithProviders(
         ({filters, fields, sorts, limit, cursor, referrer}) =>
-          useSpanMetrics(
+          useSpans(
             {
               search: MutableSearch.fromQueryObject(filters),
               fields,
@@ -110,7 +66,6 @@ describe('useDiscover', () => {
             referrer
           ),
         {
-          wrapper: Wrapper,
           initialProps: {
             filters: {
               'span.group': '221aa7ebd216',
@@ -118,12 +73,13 @@ describe('useDiscover', () => {
               release: '0.0.1',
               environment: undefined,
             },
-            fields: ['spm()'] as SpanMetricsProperty[],
-            sorts: [{field: 'spm()', kind: 'desc' as const}],
+            fields: ['epm()'] as SpanProperty[],
+            sorts: [{field: 'epm()', kind: 'desc' as const}],
             limit: 10,
             referrer: 'api-spec',
             cursor: undefined,
           },
+          initialRouterConfig,
         }
       );
 
@@ -134,14 +90,15 @@ describe('useDiscover', () => {
         expect.objectContaining({
           method: 'GET',
           query: {
-            dataset: 'spansMetrics',
+            dataset: 'spans',
             environment: [],
-            field: ['spm()'],
+            field: ['epm()'],
             per_page: 10,
             project: [],
-            sort: '-spm()',
-            query: `span.group:221aa7ebd216 transaction:/api/details release:0.0.1`,
+            sort: '-epm()',
+            query: 'span.group:221aa7ebd216 transaction:/api/details release:0.0.1',
             referrer: 'api-spec',
+            sampling: SAMPLING_MODE.NORMAL,
             statsPeriod: '10d',
           },
         })
@@ -149,11 +106,7 @@ describe('useDiscover', () => {
 
       await waitFor(() => expect(result.current.isPending).toBe(false));
       expect(result.current.data).toEqual([
-        {
-          'span.op': 'db',
-          'spm()': 1486.3201388888888,
-          'count()': 2140301,
-        },
+        {'span.op': 'db', 'epm()': 1486.3201388888888, 'count()': 2140301},
       ]);
     });
   });
@@ -161,31 +114,13 @@ describe('useDiscover', () => {
   describe('useSpanIndexed', () => {
     const organization = OrganizationFixture();
 
-    jest.mocked(usePageFilters).mockReturnValue({
-      isReady: true,
-      desyncedFilters: new Set(),
-      pinnedFilters: new Set(),
-      shouldPersist: true,
-      selection: {
-        datetime: {
-          period: '10d',
-          start: null,
-          end: null,
-          utc: false,
-        },
-        environments: [],
-        projects: [],
-      },
-    });
-
-    jest.mocked(useLocation).mockReturnValue(
-      LocationFixture({
-        query: {statsPeriod: '10d'},
-      })
-    );
-
     beforeEach(() => {
       jest.clearAllMocks();
+      PageFiltersStore.onInitializeUrlState(
+        PageFiltersFixture({
+          datetime: {period: '10d', start: null, end: null, utc: false},
+        })
+      );
     });
 
     it('respects the `enabled` prop', () => {
@@ -195,14 +130,14 @@ describe('useDiscover', () => {
         body: {data: []},
       });
 
-      const {result} = renderHook(
-        ({fields, enabled}) => useSpansIndexed({fields, enabled}, 'referrer'),
+      const {result} = renderHookWithProviders(
+        ({fields, enabled}) => useSpans({fields, enabled}, 'referrer'),
         {
-          wrapper: Wrapper,
           initialProps: {
-            fields: [SpanIndexedField.SPAN_DESCRIPTION] as SpanIndexedProperty[],
+            fields: [SpanFields.SPAN_DESCRIPTION] as SpanProperty[],
             enabled: false,
           },
+          initialRouterConfig,
         }
       );
 
@@ -232,9 +167,9 @@ describe('useDiscover', () => {
         },
       });
 
-      const {result} = renderHook(
+      const {result} = renderHookWithProviders(
         ({filters, fields, sorts, limit, cursor, referrer}) =>
-          useSpansIndexed(
+          useSpans(
             {
               search: MutableSearch.fromQueryObject(filters),
               fields,
@@ -245,7 +180,6 @@ describe('useDiscover', () => {
             referrer
           ),
         {
-          wrapper: Wrapper,
           initialProps: {
             filters: {
               'span.group': '221aa7ebd216',
@@ -254,15 +188,16 @@ describe('useDiscover', () => {
               release: '0.0.1',
             },
             fields: [
-              SpanIndexedField.SPAN_OP,
-              SpanIndexedField.SPAN_GROUP,
-              SpanIndexedField.SPAN_DESCRIPTION,
-            ] as SpanIndexedProperty[],
+              SpanFields.SPAN_OP,
+              SpanFields.SPAN_GROUP,
+              SpanFields.SPAN_DESCRIPTION,
+            ] as SpanProperty[],
             sorts: [{field: 'span.group', kind: 'desc' as const}],
             limit: 10,
             referrer: 'api-spec',
             cursor: undefined,
           },
+          initialRouterConfig,
         }
       );
 
@@ -273,13 +208,15 @@ describe('useDiscover', () => {
         expect.objectContaining({
           method: 'GET',
           query: {
-            dataset: 'spansIndexed',
+            dataset: 'spans',
+            sampling: SAMPLING_MODE.NORMAL,
             environment: [],
             field: ['span.op', 'span.group', 'span.description'],
             per_page: 10,
             project: [],
             sort: '-span.group',
-            query: `span.group:221aa7ebd216 measurements.inp:<50 measurements.inp:>0 transaction:/api/details release:0.0.1`,
+            query:
+              'span.group:221aa7ebd216 measurements.inp:<50 measurements.inp:>0 transaction:/api/details release:0.0.1',
             referrer: 'api-spec',
             statsPeriod: '10d',
           },

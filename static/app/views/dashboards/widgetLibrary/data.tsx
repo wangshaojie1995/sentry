@@ -1,28 +1,29 @@
 import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {Organization} from 'sentry/types/organization';
 import {TOP_N} from 'sentry/utils/discover/types';
+import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
 import {hasDatasetSelector} from 'sentry/views/dashboards/utils';
 
-import type {Widget} from '../types';
-import {DisplayType, WidgetType} from '../types';
-
-export type WidgetTemplate = Widget & {
-  description: string;
-};
+import {RAGE_AND_DEAD_CLICKS_WIDGET_TEMPLATE} from './rageAndDeadClicksWidget';
+import {SERVER_TREE_WIDGET_TEMPLATE} from './serverTreeWidget';
+import type {WidgetTemplate} from './types';
+import {
+  SCORE_BREAKDOWN_WHEEL_TRACE_METRICS_WIDGET,
+  SCORE_BREAKDOWN_WHEEL_WIDGET,
+} from './webVitalsWidgets';
 
 export const getDefaultWidgets = (organization: Organization) => {
   const isSelfHostedErrorsOnly = ConfigStore.get('isSelfHostedErrorsOnly');
-  const transactionsWidgets = [
+  const transactionsWidgets: WidgetTemplate[] = [
     {
       id: 'duration-distribution',
       title: t('Duration Distribution'),
       description: t('Compare transaction durations across different percentiles.'),
       displayType: DisplayType.LINE,
-      widgetType: organization.features.includes('performance-discover-dataset-selector')
-        ? WidgetType.TRANSACTIONS
-        : WidgetType.DISCOVER,
+      widgetType: WidgetType.TRANSACTIONS,
       interval: '5m',
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -46,11 +47,11 @@ export const getDefaultWidgets = (organization: Organization) => {
       id: 'high-throughput-transactions',
       title: t('High Throughput Transactions'),
       description: t('Top 5 transactions with the largest volume.'),
-      displayType: DisplayType.TOP_N,
-      widgetType: organization.features.includes('performance-discover-dataset-selector')
-        ? WidgetType.TRANSACTIONS
-        : WidgetType.DISCOVER,
+      displayType: DisplayType.AREA,
+      widgetType: WidgetType.TRANSACTIONS,
       interval: '5m',
+      limit: TOP_N,
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -70,6 +71,7 @@ export const getDefaultWidgets = (organization: Organization) => {
       widgetType: WidgetType.RELEASE,
       interval: '5m',
       limit: 8,
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -88,6 +90,7 @@ export const getDefaultWidgets = (organization: Organization) => {
       displayType: DisplayType.TABLE,
       widgetType: WidgetType.RELEASE,
       interval: '5m',
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -104,10 +107,9 @@ export const getDefaultWidgets = (organization: Organization) => {
       title: t('LCP by Country'),
       description: t('Table showing page load times by country.'),
       displayType: DisplayType.TABLE,
-      widgetType: organization.features.includes('performance-discover-dataset-selector')
-        ? WidgetType.TRANSACTIONS
-        : WidgetType.DISCOVER,
+      widgetType: WidgetType.TRANSACTIONS,
       interval: '5m',
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -124,10 +126,9 @@ export const getDefaultWidgets = (organization: Organization) => {
       title: t('Miserable Users'),
       description: t('Unique users who have experienced slow load times.'),
       displayType: DisplayType.BIG_NUMBER,
-      widgetType: organization.features.includes('performance-discover-dataset-selector')
-        ? WidgetType.TRANSACTIONS
-        : WidgetType.DISCOVER,
+      widgetType: WidgetType.TRANSACTIONS,
       interval: '5m',
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -146,10 +147,9 @@ export const getDefaultWidgets = (organization: Organization) => {
         'Percentage breakdown of transaction durations over and under 300ms.'
       ),
       displayType: DisplayType.BAR,
-      widgetType: organization.features.includes('performance-discover-dataset-selector')
-        ? WidgetType.TRANSACTIONS
-        : WidgetType.DISCOVER,
+      widgetType: WidgetType.TRANSACTIONS,
       interval: '5m',
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -168,34 +168,150 @@ export const getDefaultWidgets = (organization: Organization) => {
       ],
     },
   ];
-  const errorsWidgets = [
+  const spanWidgets: WidgetTemplate[] = [
     {
-      id: 'issue-for-review',
-      title: t('Issues For Review'),
-      description: t('Most recently seen unresolved issues for review.'),
-      displayType: DisplayType.TABLE,
-      widgetType: WidgetType.ISSUE,
+      id: 'duration-distribution',
+      title: t('Duration Distribution'),
+      description: t('Compare transaction durations across different percentiles.'),
+      displayType: DisplayType.LINE,
+      widgetType: WidgetType.SPANS,
       interval: '5m',
+      isCustomizable: true,
       queries: [
         {
           name: '',
-          conditions: 'is:unresolved is:for_review',
-          fields: ['issue', 'assignee', 'events', 'title'],
-          aggregates: [],
-          columns: ['issue', 'assignee', 'events', 'title'],
-          orderby: 'date',
+          conditions: 'is_transaction:True',
+          fields: ['p50(span.duration)', 'p75(span.duration)', 'p95(span.duration)'],
+          aggregates: ['p50(span.duration)', 'p75(span.duration)', 'p95(span.duration)'],
+          columns: [],
+          orderby: '',
         },
       ],
     },
     {
+      id: 'high-throughput-transactions',
+      title: t('High Throughput Transactions'),
+      description: t('Top 5 transactions with the largest volume.'),
+      displayType: DisplayType.AREA,
+      widgetType: WidgetType.SPANS,
+      interval: '5m',
+      limit: TOP_N,
+      isCustomizable: true,
+      queries: [
+        {
+          name: '',
+          conditions: 'is_transaction:True',
+          fields: ['transaction', 'count(span.duration)'],
+          aggregates: ['count(span.duration)'],
+          columns: ['transaction'],
+          orderby: '-count(span.duration)',
+        },
+      ],
+    },
+    {
+      id: 'crash-rates-recent-releases',
+      title: t('Crash Rates for Recent Releases'),
+      description: t('Percentage of crashed sessions for latest releases.'),
+      displayType: DisplayType.LINE,
+      widgetType: WidgetType.RELEASE,
+      interval: '5m',
+      limit: 8,
+      isCustomizable: true,
+      queries: [
+        {
+          name: '',
+          conditions: '',
+          fields: ['crash_rate(session)', 'release'],
+          aggregates: ['crash_rate(session)'],
+          columns: ['release'],
+          orderby: '-release',
+        },
+      ],
+    },
+    {
+      id: 'session-health',
+      title: t('Session Health'),
+      description: t('Number of abnormal, crashed, errored and healthy sessions.'),
+      displayType: DisplayType.TABLE,
+      widgetType: WidgetType.RELEASE,
+      interval: '5m',
+      isCustomizable: true,
+      queries: [
+        {
+          name: '',
+          conditions: '',
+          fields: ['session.status', 'sum(session)'],
+          aggregates: ['sum(session)'],
+          columns: ['session.status'],
+          orderby: '-sum(session)',
+        },
+      ],
+    },
+    {
+      id: 'lcp-country',
+      title: t('LCP by Country'),
+      description: t('Table showing page load times by country.'),
+      displayType: DisplayType.TABLE,
+      widgetType: WidgetType.SPANS,
+      interval: '5m',
+      isCustomizable: true,
+      queries: [
+        {
+          name: '',
+          conditions: 'is_transaction:True span.op:pageload has:user.geo.country_code',
+          fields: ['user.geo.country_code', 'user.geo.region', 'p75(measurements.lcp)'],
+          aggregates: ['p75(measurements.lcp)'],
+          columns: ['user.geo.country_code', 'user.geo.region'],
+          orderby: '-p75(measurements.lcp)',
+        },
+      ],
+    },
+    {
+      id: 'slow-vs-fast',
+      title: t('Slow vs. Fast Transactions'),
+      description: t('Count breakdown of transaction durations over and under 300ms.'),
+      displayType: DisplayType.BAR,
+      widgetType: WidgetType.SPANS,
+      interval: '5m',
+      isCustomizable: true,
+      queries: [
+        {
+          name: 'Slow Transactions',
+          fields: ['count(span.duration)'],
+          columns: [],
+          fieldAliases: [],
+          aggregates: ['count(span.duration)'],
+          conditions: 'span.duration:>300ms is_transaction:true',
+          orderby: 'count(span.duration)',
+        },
+        {
+          name: 'Fast Transactions',
+          fields: ['count(span.duration)'],
+          columns: [],
+          fieldAliases: [],
+          aggregates: ['count(span.duration)'],
+          conditions: 'span.duration:<=300ms is_transaction:true',
+          orderby: 'count(span.duration)',
+        },
+      ],
+    },
+    organization.features.includes('dashboards-web-vitals-trace-metrics')
+      ? SCORE_BREAKDOWN_WHEEL_TRACE_METRICS_WIDGET
+      : SCORE_BREAKDOWN_WHEEL_WIDGET,
+  ];
+
+  spanWidgets.push(SERVER_TREE_WIDGET_TEMPLATE, RAGE_AND_DEAD_CLICKS_WIDGET_TEMPLATE);
+
+  const errorsWidgets: WidgetTemplate[] = [
+    {
       id: 'top-unhandled',
       title: t('Top Unhandled Error Types'),
       description: t('Most frequently encountered unhandled errors.'),
-      displayType: DisplayType.TOP_N,
-      widgetType: organization.features.includes('performance-discover-dataset-selector')
-        ? WidgetType.ERRORS
-        : WidgetType.DISCOVER,
+      displayType: DisplayType.AREA,
+      widgetType: WidgetType.ERRORS,
       interval: '5m',
+      limit: TOP_N,
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -212,10 +328,9 @@ export const getDefaultWidgets = (organization: Organization) => {
       title: t('Users Affected by Errors'),
       description: t('Footprint of unique users affected by errors.'),
       displayType: DisplayType.LINE,
-      widgetType: organization.features.includes('performance-discover-dataset-selector')
-        ? WidgetType.ERRORS
-        : WidgetType.DISCOVER,
+      widgetType: WidgetType.ERRORS,
       interval: '5m',
+      isCustomizable: true,
       queries: [
         {
           name: '',
@@ -227,23 +342,31 @@ export const getDefaultWidgets = (organization: Organization) => {
         },
       ],
     },
+    {
+      id: 'error-count-by-transaction',
+      title: t('Error Count By Transaction'),
+      description: t('Compare error volume across your top transactions.'),
+      displayType: DisplayType.CATEGORICAL_BAR,
+      widgetType: WidgetType.ERRORS,
+      interval: '5m',
+      isCustomizable: true,
+      limit: 20,
+      queries: [
+        {
+          name: '',
+          conditions: '',
+          fields: ['transaction', 'count()'],
+          aggregates: ['count()'],
+          columns: ['transaction'],
+          orderby: '-count()',
+        },
+      ],
+    },
   ];
+
   return isSelfHostedErrorsOnly
     ? errorsWidgets
-    : [...transactionsWidgets, ...errorsWidgets];
+    : organization.features.includes('visibility-explore-view')
+      ? [...spanWidgets, ...errorsWidgets]
+      : [...transactionsWidgets, ...errorsWidgets];
 };
-
-export function getTopNConvertedDefaultWidgets(
-  organization: Organization
-): readonly WidgetTemplate[] {
-  return getDefaultWidgets(organization).map(widget => {
-    if (widget.displayType === DisplayType.TOP_N) {
-      return {
-        ...widget,
-        displayType: DisplayType.AREA,
-        limit: TOP_N,
-      };
-    }
-    return widget;
-  });
-}

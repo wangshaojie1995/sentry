@@ -1,15 +1,19 @@
-import {Fragment} from 'react';
+import {Fragment, useEffect, useRef} from 'react';
 import cloneDeep from 'lodash/cloneDeep';
 
 import {t, tct} from 'sentry/locale';
-import {defined} from 'sentry/utils';
+import {defined} from 'sentry/utils/defined';
+import {usesTimeSeriesData} from 'sentry/views/dashboards/utils';
 import {
   HighlightedText,
   Thresholds,
-} from 'sentry/views/dashboards/widgetBuilder/buildSteps/thresholdsStep/thresholdsStep';
-import {SectionHeader} from 'sentry/views/dashboards/widgetBuilder/components/common/sectionHeader';
+} from 'sentry/views/dashboards/widgetBuilder/buildSteps/thresholdsStep/thresholds';
 import {useWidgetBuilderContext} from 'sentry/views/dashboards/widgetBuilder/contexts/widgetBuilderContext';
 import {BuilderStateAction} from 'sentry/views/dashboards/widgetBuilder/hooks/useWidgetBuilderState';
+import {convertBuilderStateToWidget} from 'sentry/views/dashboards/widgetBuilder/utils/convertBuilderStateToWidget';
+import {canScaleThresholds} from 'sentry/views/dashboards/widgetCard/canScaleThresholds';
+
+import {SectionHeader} from './common/sectionHeader';
 
 type ThresholdsSectionProps = {
   dataType?: string;
@@ -18,13 +22,50 @@ type ThresholdsSectionProps = {
   setError?: (error: Record<string, any>) => void;
 };
 
-function ThresholdsSection({
+export function ThresholdsSection({
   dataType,
   dataUnit,
   error,
   setError,
 }: ThresholdsSectionProps) {
   const {state, dispatch} = useWidgetBuilderContext();
+  const isTimeSeriesWidget = Boolean(
+    state.displayType && usesTimeSeriesData(state.displayType)
+  );
+  const showThresholdTimeWindow =
+    isTimeSeriesWidget && canScaleThresholds(convertBuilderStateToWidget(state));
+  const hasThresholdValues = Boolean(
+    defined(state.thresholds?.max_values?.max1) ||
+    defined(state.thresholds?.max_values?.max2)
+  );
+
+  const prevDataTypeRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const prevDataType = prevDataTypeRef.current;
+    prevDataTypeRef.current = dataType;
+    // When the data type changes and there's a stored unit, reset it so the
+    // unit selector shows the correct options for the new data type.
+    if (
+      prevDataType !== undefined &&
+      prevDataType !== dataType &&
+      state.thresholds?.unit
+    ) {
+      dispatch({
+        type: BuilderStateAction.SET_THRESHOLDS,
+        payload: {...state.thresholds, unit: null},
+      });
+    }
+  }, [dataType, dispatch, state.thresholds]);
+
+  useEffect(() => {
+    if (state.thresholds?.timeWindow && !showThresholdTimeWindow) {
+      dispatch({
+        type: BuilderStateAction.SET_THRESHOLDS,
+        payload: {...state.thresholds, timeWindow: undefined},
+      });
+    }
+  }, [dispatch, showThresholdTimeWindow, state.thresholds]);
+
   return (
     <Fragment>
       <SectionHeader
@@ -42,6 +83,18 @@ function ThresholdsSection({
       />
       <Thresholds
         thresholdsConfig={state.thresholds ?? null}
+        preferredPolarity={state.thresholds?.preferredPolarity ?? '-'}
+        onPolarityChange={polarity => {
+          dispatch({
+            type: BuilderStateAction.SET_THRESHOLDS,
+            payload: {
+              ...state.thresholds,
+              max_values: state.thresholds?.max_values ?? {},
+              unit: state.thresholds?.unit ?? null,
+              preferredPolarity: polarity,
+            },
+          });
+        }}
         onThresholdChange={(maxKey, value) => {
           let newThresholds = cloneDeep(state.thresholds);
 
@@ -50,8 +103,14 @@ function ThresholdsSection({
           }
 
           if (newThresholds) {
+            newThresholds.max_values ??= {};
             if (value) {
-              newThresholds.max_values[maxKey] = parseInt(value, 10);
+              // Match the displayed unit on first entry without reinterpreting
+              // existing unitless thresholds, which use the base unit.
+              if (!hasThresholdValues) {
+                newThresholds.unit ??= dataUnit || null;
+              }
+              newThresholds.max_values[maxKey] = Number(value);
             } else {
               delete newThresholds.max_values[maxKey];
             }
@@ -59,29 +118,47 @@ function ThresholdsSection({
 
           // Check if the value cleared all of the max values
           if (
-            newThresholds &&
+            newThresholds?.max_values &&
             Object.values(newThresholds.max_values).every(
               nextMaxValue => !defined(nextMaxValue)
             )
           ) {
-            newThresholds = undefined;
+            const {preferredPolarity} = newThresholds;
+            newThresholds = preferredPolarity
+              ? {max_values: {}, unit: null, preferredPolarity}
+              : null;
           }
 
           setError?.({...error, thresholds: {[maxKey]: ''}});
 
-          dispatch({
-            type: BuilderStateAction.SET_THRESHOLDS,
-            payload: newThresholds,
-          });
+          dispatch({type: BuilderStateAction.SET_THRESHOLDS, payload: newThresholds});
         }}
         onUnitChange={unit => {
           dispatch({
             type: BuilderStateAction.SET_THRESHOLDS,
             payload: {
+              ...state.thresholds,
               max_values: state.thresholds?.max_values ?? {},
               unit,
+              preferredPolarity: state.thresholds?.preferredPolarity,
             },
           });
+        }}
+        showThresholdTimeWindow={showThresholdTimeWindow}
+        thresholdTimeWindowDisabled={!hasThresholdValues}
+        onThresholdTimeWindowChange={timeWindow => {
+          if (!state.thresholds) {
+            return;
+          }
+
+          const nextThresholds = cloneDeep(state.thresholds);
+          if (timeWindow) {
+            nextThresholds.timeWindow = timeWindow;
+          } else {
+            delete nextThresholds.timeWindow;
+          }
+
+          dispatch({type: BuilderStateAction.SET_THRESHOLDS, payload: nextThresholds});
         }}
         dataType={dataType}
         dataUnit={dataUnit}
@@ -90,5 +167,3 @@ function ThresholdsSection({
     </Fragment>
   );
 }
-
-export default ThresholdsSection;

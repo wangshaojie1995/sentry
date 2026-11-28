@@ -1,10 +1,14 @@
+import type {UseMutationOptions, UseQueryOptions} from '@tanstack/react-query';
+import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
 import type {LocationDescriptor} from 'history';
 import pick from 'lodash/pick';
 
-import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import type {ApiResult, Client, ResponseMeta} from 'sentry/api';
+import {toast} from '@sentry/scraps/toast';
+
+import type {Client} from 'sentry/api';
 import {canIncludePreviousPeriod} from 'sentry/components/charts/utils';
 import {t} from 'sentry/locale';
+import type {ApiResult} from 'sentry/types/api';
 import type {DateString} from 'sentry/types/core';
 import type {IssueAttachment} from 'sentry/types/group';
 import type {
@@ -12,26 +16,18 @@ import type {
   MultiSeriesEventsStats,
   OrganizationSummary,
 } from 'sentry/types/organization';
+import type {ApiResponse} from 'sentry/utils/api/apiFetch';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import type {ApiQueryKey} from 'sentry/utils/api/apiQueryKey';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
 import type {LocationQuery} from 'sentry/utils/discover/eventView';
 import type {DiscoverDatasets} from 'sentry/utils/discover/types';
 import {getPeriod} from 'sentry/utils/duration/getPeriod';
 import {PERFORMANCE_URL_PARAM} from 'sentry/utils/performance/constants';
-import type {QueryBatching} from 'sentry/utils/performance/contexts/genericQueryBatcher';
-import type {
-  ApiQueryKey,
-  UseApiQueryOptions,
-  UseMutationOptions,
-} from 'sentry/utils/queryClient';
-import {
-  getApiQueryData,
-  setApiQueryData,
-  useApiQuery,
-  useMutation,
-  useQueryClient,
-} from 'sentry/utils/queryClient';
-import type RequestError from 'sentry/utils/requestError/requestError';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {RequestError} from 'sentry/utils/requestError/requestError';
+import {useApi} from 'sentry/utils/useApi';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import type {SamplingMode} from 'sentry/views/explore/hooks/useProgressiveQuery';
 
 type Options = {
   organization: OrganizationSummary;
@@ -41,6 +37,7 @@ type Options = {
   end?: DateString;
   environment?: readonly string[];
   excludeOther?: boolean;
+  extrapolationMode?: string;
   field?: string[];
   generatePathname?: (org: OrganizationSummary) => string;
   includePrevious?: boolean;
@@ -50,18 +47,17 @@ type Options = {
   period?: string | null;
   project?: readonly number[];
   query?: string;
-  queryBatching?: QueryBatching;
-  queryExtras?: Record<string, string | boolean | number>;
+  queryExtras?: Record<string, string | boolean | number | string[]>;
   referrer?: string;
+  sampling?: SamplingMode;
   start?: DateString;
   team?: Readonly<string | string[]>;
   topEvents?: number;
-  useRpc?: boolean;
   withoutZerofill?: boolean;
   yAxis?: string | string[];
 };
 
-export type EventsStatsOptions<T extends boolean> = {includeAllArgs?: T} & Options;
+export type EventsStatsOptions<T extends boolean> = {includeAllArgs: T} & Options;
 
 /**
  * Make requests to `events-stats` endpoint
@@ -79,11 +75,10 @@ export type EventsStatsOptions<T extends boolean> = {includeAllArgs?: T} & Optio
  * @param {Boolean} options.includePrevious Should request also return reqsults for previous period?
  * @param {Number} options.limit The number of rows to return
  * @param {String} options.query Search query
- * @param {QueryBatching} options.queryBatching A container for batching functions from a provider
  * @param {Record<string, string>} options.queryExtras A list of extra query parameters
  * @param {(org: OrganizationSummary) => string} options.generatePathname A function that returns an override for the pathname
  */
-export const doEventsRequest = <IncludeAllArgsType extends boolean = false>(
+export const doEventsRequest = <IncludeAllArgsType extends boolean>(
   api: Client,
   {
     organization,
@@ -104,18 +99,16 @@ export const doEventsRequest = <IncludeAllArgsType extends boolean = false>(
     partial,
     withoutZerofill,
     referrer,
-    queryBatching,
     generatePathname,
     queryExtras,
     excludeOther,
     includeAllArgs,
     dataset,
-    useRpc,
+    sampling,
+    extrapolationMode,
   }: EventsStatsOptions<IncludeAllArgsType>
 ): IncludeAllArgsType extends true
-  ? Promise<
-      [EventsStats | MultiSeriesEventsStats, string | undefined, ResponseMeta | undefined]
-    >
+  ? Promise<ApiResult<EventsStats | MultiSeriesEventsStats>>
   : Promise<EventsStats | MultiSeriesEventsStats> => {
   const pathname =
     generatePathname?.(organization) ??
@@ -139,8 +132,9 @@ export const doEventsRequest = <IncludeAllArgsType extends boolean = false>(
       referrer: referrer ? referrer : 'api.organization-event-stats',
       excludeOther: excludeOther ? '1' : undefined,
       dataset,
-      useRpc: useRpc ? '1' : undefined,
-    }).filter(([, value]) => typeof value !== 'undefined')
+      sampling,
+      extrapolationMode,
+    }).filter(([, value]) => value !== undefined)
   );
 
   // Doubling period for absolute dates is not accurate unless starting and
@@ -150,16 +144,8 @@ export const doEventsRequest = <IncludeAllArgsType extends boolean = false>(
 
   const queryObject = {
     includeAllArgs,
-    query: {
-      ...urlQuery,
-      ...periodObj,
-      ...queryExtras,
-    },
+    query: {...urlQuery, ...periodObj, ...queryExtras},
   };
-
-  if (queryBatching?.batchRequest) {
-    return queryBatching.batchRequest(api, pathname, queryObject);
-  }
 
   return api.requestPromise<IncludeAllArgsType>(pathname, queryObject);
 };
@@ -178,7 +164,7 @@ export type EventQuery = {
   referrer?: string;
   sort?: string | string[];
   team?: string | string[];
-  useRpc?: '1';
+  truncate?: number;
 };
 
 export type TagSegment = {
@@ -190,28 +176,7 @@ export type TagSegment = {
   key?: string;
 };
 
-export type Tag = {
-  key: string;
-  topValues: TagSegment[];
-};
-
-/**
- * Fetches tag facets for a query
- */
-export function fetchTagFacets(
-  api: Client,
-  orgSlug: string,
-  query: EventQuery
-): Promise<ApiResult<Tag[]>> {
-  const urlParams = pick(query, [...Object.values(PERFORMANCE_URL_PARAM), 'cursor']);
-
-  const queryOption = {...urlParams, query: query.query};
-
-  return api.requestPromise(`/organizations/${orgSlug}/events-facets/`, {
-    query: queryOption,
-    includeAllArgs: true,
-  });
-}
+export type Tag = {key: string; topValues: TagSegment[]};
 
 /**
  * Fetches total count of events for a given query
@@ -225,14 +190,15 @@ export function fetchTotalCount(
 
   const queryOption = {...urlParams, query: query.query};
 
-  type Response = {
-    count: number;
-  };
+  type Response = {count: number};
 
   return api
-    .requestPromise(`/organizations/${orgSlug}/events-meta/`, {
-      query: queryOption,
-    })
+    .requestPromise(
+      getApiUrl('/organizations/$organizationIdOrSlug/events-meta/', {
+        path: {organizationIdOrSlug: orgSlug},
+      }),
+      {query: queryOption}
+    )
     .then((res: Response) => res.count);
 }
 
@@ -244,30 +210,42 @@ type FetchEventAttachmentParameters = {
 
 type FetchEventAttachmentResponse = IssueAttachment[];
 
-export const makeFetchEventAttachmentsQueryKey = ({
+const fetchEventAttachmentsOptions = ({
   orgSlug,
   projectSlug,
   eventId,
-}: FetchEventAttachmentParameters): ApiQueryKey => [
-  `/projects/${orgSlug}/${projectSlug}/events/${eventId}/attachments/`,
-];
+}: FetchEventAttachmentParameters) =>
+  apiOptions.as<FetchEventAttachmentResponse>()(
+    '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/attachments/',
+    {
+      path: {organizationIdOrSlug: orgSlug, projectIdOrSlug: projectSlug!, eventId},
+      staleTime: Infinity,
+    }
+  );
 
 export const useFetchEventAttachments = (
   params: FetchEventAttachmentParameters,
-  options: Partial<UseApiQueryOptions<FetchEventAttachmentResponse>> = {}
+  options: Partial<
+    Omit<
+      UseQueryOptions<
+        ApiResponse<FetchEventAttachmentResponse>,
+        Error,
+        FetchEventAttachmentResponse,
+        ApiQueryKey
+      >,
+      'queryKey' | 'queryFn' | 'select'
+    >
+  > = {}
 ) => {
   const organization = useOrganization();
-  return useApiQuery<FetchEventAttachmentResponse>(
-    makeFetchEventAttachmentsQueryKey(params),
-    {
-      staleTime: Infinity,
-      ...options,
-      enabled:
-        (organization.features.includes('event-attachments') ?? false) &&
-        options.enabled !== false &&
-        params.projectSlug !== undefined,
-    }
-  );
+  return useQuery({
+    ...fetchEventAttachmentsOptions(params),
+    ...options,
+    enabled:
+      (organization.features.includes('event-attachments') ?? false) &&
+      options.enabled !== false &&
+      params.projectSlug !== undefined,
+  });
 };
 
 type DeleteEventAttachmentVariables = {
@@ -280,7 +258,7 @@ type DeleteEventAttachmentVariables = {
 type DeleteEventAttachmentResponse = unknown;
 
 type DeleteEventAttachmentContext = {
-  previous?: IssueAttachment[];
+  previous?: ApiResponse<FetchEventAttachmentResponse>;
 };
 
 type DeleteEventAttachmentOptions = UseMutationOptions<
@@ -290,58 +268,63 @@ type DeleteEventAttachmentOptions = UseMutationOptions<
   DeleteEventAttachmentContext
 >;
 
-export const useDeleteEventAttachmentOptimistic = (
-  incomingOptions: Partial<DeleteEventAttachmentOptions> = {}
-) => {
+export const useDeleteEventAttachmentOptimistic = () => {
   const api = useApi({persistInFlight: true});
   const queryClient = useQueryClient();
 
   const options: DeleteEventAttachmentOptions = {
-    ...incomingOptions,
     mutationFn: ({orgSlug, projectSlug, eventId, attachmentId}) => {
       return api.requestPromise(
-        `/projects/${orgSlug}/${projectSlug}/events/${eventId}/attachments/${attachmentId}/`,
+        getApiUrl(
+          '/projects/$organizationIdOrSlug/$projectIdOrSlug/events/$eventId/attachments/$attachmentId/',
+          {
+            path: {
+              organizationIdOrSlug: orgSlug,
+              projectIdOrSlug: projectSlug,
+              eventId,
+              attachmentId,
+            },
+          }
+        ),
         {method: 'DELETE'}
       );
     },
     onMutate: async variables => {
       await queryClient.cancelQueries({
-        queryKey: makeFetchEventAttachmentsQueryKey(variables),
+        queryKey: fetchEventAttachmentsOptions(variables).queryKey,
       });
 
-      const previous = getApiQueryData<FetchEventAttachmentResponse>(
-        queryClient,
-        makeFetchEventAttachmentsQueryKey(variables)
+      const previous = queryClient.getQueryData(
+        fetchEventAttachmentsOptions(variables).queryKey
       );
 
-      setApiQueryData<FetchEventAttachmentResponse>(
-        queryClient,
-        makeFetchEventAttachmentsQueryKey(variables),
+      queryClient.setQueryData(
+        fetchEventAttachmentsOptions(variables).queryKey,
         oldData => {
-          if (!Array.isArray(oldData)) {
+          if (!Array.isArray(oldData?.json)) {
             return oldData;
           }
 
-          return oldData.filter(attachment => attachment?.id !== variables.attachmentId);
+          return {
+            ...oldData,
+            json: oldData.json.filter(
+              attachment => attachment?.id !== variables.attachmentId
+            ),
+          };
         }
       );
 
-      incomingOptions.onMutate?.(variables);
-
       return {previous};
     },
-    onError: (error, variables, context) => {
-      addErrorMessage(t('An error occurred while deleting the attachment'));
+    onError: (_error, variables, onMutateResult) => {
+      toast.error(t('An error occurred while deleting the attachment'));
 
-      if (context) {
-        setApiQueryData(
-          queryClient,
-          makeFetchEventAttachmentsQueryKey(variables),
-          context.previous
+      if (onMutateResult) {
+        queryClient.setQueryData(
+          fetchEventAttachmentsOptions(variables).queryKey,
+          onMutateResult.previous
         );
       }
-
-      incomingOptions.onError?.(error, variables, context);
     },
   };
 

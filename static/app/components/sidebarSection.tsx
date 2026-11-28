@@ -1,25 +1,36 @@
 import styled from '@emotion/styled';
 
-import {space} from 'sentry/styles/space';
+import {Container, type ContainerProps} from '@sentry/scraps/layout';
+import {Heading} from '@sentry/scraps/text';
 
-export const Wrap = styled('div')`
-  margin-bottom: ${space(4)};
-`;
+export function Wrap(props: ContainerProps) {
+  return <Container marginBottom="3xl" {...props} />;
+}
 
-export const Title = styled('h6')`
-  color: ${p => p.theme.subText};
+interface TitleProps {
+  children: React.ReactNode;
+  className?: string;
+  style?: React.CSSProperties;
+  variant?: React.ComponentProps<typeof Heading>['variant'];
+}
+
+export function Title(props: TitleProps) {
+  return <StyledHeading as="h6" size="md" variant="muted" {...props} />;
+}
+
+// Titles often carry a trailing InfoTip or icon that needs to sit centered next to the text
+const StyledHeading = styled(Heading)`
   display: flex;
   align-items: center;
-  gap: ${space(0.5)};
-  font-size: ${p => p.theme.fontSizeMedium};
-  margin: ${space(1)} 0 0;
+  gap: ${p => p.theme.space.xs};
+  margin-top: ${p => p.theme.space.md};
 `;
 
 export const IconWrapper = styled('div')`
-  color: ${p => p.theme.subText};
-  margin-left: ${space(0.5)};
+  color: ${p => p.theme.tokens.content.secondary};
+  margin-left: ${p => p.theme.space.xs};
 `;
 
-export const Content = styled('div')`
-  margin-top: ${space(1)};
-`;
+export function Content(props: ContainerProps) {
+  return <Container marginTop="md" {...props} />;
+}

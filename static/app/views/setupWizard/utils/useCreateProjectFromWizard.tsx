@@ -1,28 +1,53 @@
-import type {Project} from 'sentry/types/project';
-import {useMutation} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import type {OrganizationWithRegion} from 'sentry/views/setupWizard/types';
+import {useMutation} from '@tanstack/react-query';
 
+import {toast} from '@sentry/scraps/toast';
+
+import {fetchOrganizationDetails} from 'sentry/actionCreators/organization';
+import {t} from 'sentry/locale';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import type {Project} from 'sentry/types/project';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {useApi} from 'sentry/utils/useApi';
+import type {OrganizationSummaryWithLocality} from 'sentry/views/setupWizard/types';
 export function useCreateProjectFromWizard() {
   const api = useApi();
   return useMutation({
     mutationFn: (params: {
       name: string;
-      organization: OrganizationWithRegion;
+      organization: OrganizationSummaryWithLocality;
       platform: string;
-      team: string;
+      team: string | null;
     }): Promise<Project> => {
-      const url = `/teams/${params.organization.slug}/${params.team}/projects/`;
-      return api.requestPromise(url, {
-        method: 'POST',
-        host: params.organization.region.url,
-        data: {
-          name: params.name,
-          platform: params.platform,
-          default_rules: true,
-          origin: 'ui',
-        },
-      });
+      return api.requestPromise(
+        params.team
+          ? getApiUrl('/teams/$organizationIdOrSlug/$teamIdOrSlug/projects/', {
+              path: {
+                organizationIdOrSlug: params.organization.slug,
+                teamIdOrSlug: params.team,
+              },
+            })
+          : getApiUrl('/organizations/$organizationIdOrSlug/projects/', {
+              path: {organizationIdOrSlug: params.organization.slug},
+            }),
+        {
+          method: 'POST',
+          host: params.organization.region.url,
+          data: {
+            name: params.name,
+            platform: params.platform,
+            default_rules: true,
+            origin: 'wizard-ui',
+          },
+        }
+      );
+    },
+    onSuccess: (response, params) => {
+      ProjectsStore.onCreateSuccess(response);
+      // Reload organization details since we've created a new project
+      fetchOrganizationDetails(api, params.organization.slug);
+    },
+    onError: () => {
+      toast.error(t('Failed to create project! Please try again'));
     },
   });
 }

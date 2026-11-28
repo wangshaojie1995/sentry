@@ -1,10 +1,11 @@
 import styled from '@emotion/styled';
 
-import Alert from 'sentry/components/alert';
-import {LinkButton} from 'sentry/components/button';
-import LoadingError from 'sentry/components/loadingError';
+import {Alert} from '@sentry/scraps/alert';
+import {LinkButton} from '@sentry/scraps/button';
+
+import {LoadingError} from 'sentry/components/loadingError';
 import {t} from 'sentry/locale';
-import type RequestError from 'sentry/utils/requestError/requestError';
+import type {RequestError} from 'sentry/utils/requestError/requestError';
 
 function getSsoLoginUrl(error: RequestError) {
   const detail = error?.responseJSON?.detail as any;
@@ -38,9 +39,8 @@ export function ProjectLoadingError({
 
   if (code === 'sso-required' && ssoLoginUrl) {
     return (
-      <AlertWithoutMargin
-        type="error"
-        showIcon
+      <Alert
+        variant="danger"
         trailingItems={
           <LinkButton href={ssoLoginUrl} size="xs">
             {t('Log in')}
@@ -48,7 +48,7 @@ export function ProjectLoadingError({
         }
       >
         {t('This organization requires Single Sign-On.')}
-      </AlertWithoutMargin>
+      </Alert>
     );
   }
 
@@ -61,10 +61,6 @@ export function ProjectLoadingError({
     />
   );
 }
-
-const AlertWithoutMargin = styled(Alert)`
-  margin: 0;
-`;
 
 const LoadingErrorWithoutMargin = styled(LoadingError)`
   margin: 0;

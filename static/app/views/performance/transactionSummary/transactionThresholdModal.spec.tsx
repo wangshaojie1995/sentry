@@ -2,20 +2,24 @@ import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
-import selectEvent from 'sentry-test/selectEvent';
+import {selectEvent} from 'sentry-test/selectEvent';
 
 import {
   makeClosableHeader,
   makeCloseButton,
   ModalBody,
   ModalFooter,
-} from 'sentry/components/globalModal/components';
-import ProjectsStore from 'sentry/stores/projectsStore';
+} from '@sentry/scraps/modal';
+import {toast} from '@sentry/scraps/toast';
+
+import {ProjectsStore} from 'sentry/stores/projectsStore';
 import type {Organization} from 'sentry/types/organization';
-import EventView from 'sentry/utils/discover/eventView';
-import TransactionThresholdModal, {
+import {EventView} from 'sentry/utils/discover/eventView';
+
+import {
   TransactionThresholdMetric,
-} from 'sentry/views/performance/transactionSummary/transactionThresholdModal';
+  TransactionThresholdModal,
+} from './transactionThresholdModal';
 
 function mountModal(
   eventView: EventView,
@@ -39,8 +43,8 @@ function mountModal(
   );
 }
 
-describe('TransactionThresholdModal', function () {
-  const organization = OrganizationFixture({features: ['performance-view']});
+describe('TransactionThresholdModal', () => {
+  const organization = OrganizationFixture();
   const project = ProjectFixture();
   const eventView = EventView.fromSavedQuery({
     id: '1',
@@ -58,19 +62,18 @@ describe('TransactionThresholdModal', function () {
   const onApply = jest.fn();
   let postTransactionThresholdMock: any;
 
-  beforeEach(function () {
+  beforeEach(() => {
+    jest.spyOn(toast, 'error');
     MockApiClient.clearMockResponses();
     ProjectsStore.loadInitialData([project]);
     postTransactionThresholdMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/project-transaction-threshold-override/',
       method: 'POST',
-      body: {
-        data: [],
-      },
+      body: {data: []},
     });
   });
 
-  it('can update threshold', async function () {
+  it('can update threshold', async () => {
     mountModal(eventView, organization, onApply);
 
     await userEvent.clear(await screen.findByRole('spinbutton'));
@@ -86,9 +89,29 @@ describe('TransactionThresholdModal', function () {
         })
       );
     });
+    await waitFor(() => expect(onApply).toHaveBeenCalledWith('1000', 'lcp'));
   });
 
-  it('can update metric', async function () {
+  it('shows the API error when applying fails', async () => {
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/project-transaction-threshold-override/',
+      method: 'POST',
+      statusCode: 400,
+      body: {threshold: ['Ensure this value is less than or equal to 60000.']},
+    });
+    mountModal(eventView, organization, onApply);
+
+    await userEvent.click(await screen.findByTestId('apply-threshold'));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        'Ensure this value is less than or equal to 60000.'
+      )
+    );
+    expect(onApply).not.toHaveBeenCalled();
+  });
+
+  it('can update metric', async () => {
     mountModal(eventView, organization, onApply);
 
     await selectEvent.select(
@@ -112,7 +135,7 @@ describe('TransactionThresholdModal', function () {
     });
   });
 
-  it('can clear metrics', async function () {
+  it('can clear metrics', async () => {
     mountModal(eventView, organization, onApply);
 
     const deleteTransactionThresholdMock = MockApiClient.addMockResponse({
@@ -123,10 +146,7 @@ describe('TransactionThresholdModal', function () {
     const getProjectThresholdMock = MockApiClient.addMockResponse({
       url: '/projects/org-slug/project-slug/transaction-threshold/configure/',
       method: 'GET',
-      body: {
-        threshold: '200',
-        metric: 'duration',
-      },
+      body: {threshold: '200', metric: 'duration'},
     });
 
     await userEvent.click(await screen.findByTestId('reset-all'));
@@ -136,5 +156,6 @@ describe('TransactionThresholdModal', function () {
     await waitFor(() => {
       expect(getProjectThresholdMock).toHaveBeenCalledTimes(1);
     });
+    await waitFor(() => expect(onApply).toHaveBeenCalledWith('200', 'duration'));
   });
 });

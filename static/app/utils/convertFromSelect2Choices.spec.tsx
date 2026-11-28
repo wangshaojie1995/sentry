@@ -1,24 +1,15 @@
-import convertFromSelect2Choices from 'sentry/utils/convertFromSelect2Choices';
+import {convertFromSelect2Choices} from './convertFromSelect2Choices';
 
-describe('convertFromSelect2Choices', function () {
-  it('changes a flat array of strings into array of {label, value}', function () {
+describe('convertFromSelect2Choices', () => {
+  it('changes a flat array of strings into array of {label, value}', () => {
     expect(convertFromSelect2Choices(['a', 'b', 'c'])).toEqual([
-      {
-        label: 'a',
-        value: 'a',
-      },
-      {
-        label: 'b',
-        value: 'b',
-      },
-      {
-        label: 'c',
-        value: 'c',
-      },
+      {label: 'a', value: 'a'},
+      {label: 'b', value: 'b'},
+      {label: 'c', value: 'c'},
     ]);
   });
 
-  it('changes a paired array of strings into array of {label, value}', function () {
+  it('changes a paired array of strings into array of {label, value}', () => {
     expect(
       convertFromSelect2Choices([
         ['a', 'A'],
@@ -26,22 +17,13 @@ describe('convertFromSelect2Choices', function () {
         ['c', 'C'],
       ])
     ).toEqual([
-      {
-        label: 'A',
-        value: 'a',
-      },
-      {
-        label: 'B',
-        value: 'b',
-      },
-      {
-        label: 'C',
-        value: 'c',
-      },
+      {label: 'A', value: 'a'},
+      {label: 'B', value: 'b'},
+      {label: 'C', value: 'c'},
     ]);
   });
 
-  it('returns null on invalid values', function () {
+  it('returns null on invalid values', () => {
     expect(convertFromSelect2Choices('test')).toBeUndefined();
     expect(convertFromSelect2Choices(1)).toBeUndefined();
     expect(convertFromSelect2Choices({})).toBeUndefined();

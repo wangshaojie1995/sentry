@@ -1,8 +1,8 @@
 import moment from 'moment-timezone';
 
 import {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
+import type {Frame} from 'sentry/utils/profiling/frame';
 
-import type {Frame} from './../frame';
 import {Profile} from './profile';
 import type {createSentrySampleProfileFrameIndex} from './utils';
 import {sortProfileSamples} from './utils';
@@ -15,10 +15,7 @@ export class SentrySampledProfile extends Profile {
   static FromProfile(
     sampledProfile: Profiling.SentrySampledProfile,
     frameIndex: ReturnType<typeof createSentrySampleProfileFrameIndex>,
-    options: {
-      type: 'flamechart' | 'flamegraph';
-      frameFilter?: (frame: Frame) => boolean;
-    }
+    options: {type: 'flamechart' | 'flamegraph'; frameFilter?: (frame: Frame) => boolean}
   ): Profile {
     const weightedSamples: WeightedSample[] = sampledProfile.profile.samples.map(
       (sample, i) => {
@@ -54,7 +51,7 @@ export class SentrySampledProfile extends Profile {
     const startedAt = samples[0]!.elapsed_since_start_ns;
     const endedAt = samples[samples.length - 1]!.elapsed_since_start_ns;
     if (Number.isNaN(startedAt) || Number.isNaN(endedAt)) {
-      throw TypeError('startedAt or endedAt is NaN');
+      throw new TypeError('startedAt or endedAt is NaN');
     }
 
     const {threadId, threadName} = getThreadData(sampledProfile);
@@ -71,8 +68,7 @@ export class SentrySampledProfile extends Profile {
       type: options.type,
     });
 
-    for (let i = 0; i < samples.length; i++) {
-      const sample = samples[i]!;
+    for (const sample of samples) {
       let stack = stacks[sample.stack_id].map(resolveFrame);
 
       if (options.frameFilter) {
@@ -139,10 +135,7 @@ export class SentrySampledProfile extends Profile {
       child.lock();
     }
 
-    node.frame.selfWeight += weight;
-
     for (const stackNode of framesInStack) {
-      stackNode.frame.totalWeight += weight;
       stackNode.count++;
     }
 
@@ -155,7 +148,7 @@ export class SentrySampledProfile extends Profile {
     }
   }
 
-  build(): Profile {
+  build(): this {
     this.duration = Math.max(
       this.duration,
       this.weights.reduce((a, b) => a + b, 0)

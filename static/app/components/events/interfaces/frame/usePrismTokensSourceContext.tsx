@@ -3,20 +3,16 @@ import * as Sentry from '@sentry/react';
 import isEqual from 'lodash/isEqual';
 import Prism from 'prismjs';
 
+import {getPrismLanguage, loadPrismLanguage} from '@sentry/scraps/codeBlock';
+
+import type {Frame} from 'sentry/types/event';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {getPrismLanguage, loadPrismLanguage} from 'sentry/utils/prism';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {breakTokensByLine} from 'sentry/utils/usePrismTokens';
 
-type ComplexSyntax = {
-  example: string;
-  search: RegExp;
-};
+type ComplexSyntax = {example: string; search: RegExp};
 
-type BlockCommentSyntax = {
-  end: string | ComplexSyntax;
-  start: string | ComplexSyntax;
-};
+type BlockCommentSyntax = {end: string | ComplexSyntax; start: string | ComplexSyntax};
 
 // Most languages use C-style block comments, so we default to that unless otherwise specified.
 const DEFAULT_BLOCK_COMMENT_SYNTAX = [{start: '/*', end: '*/'}];
@@ -38,7 +34,7 @@ const BLOCK_COMMENT_SYNTAX_BY_LANGUAGE: Record<string, BlockCommentSyntax[]> = {
   haskell: [{start: '{-', end: '-}'}],
   julia: [{start: '#=', end: '=#'}],
   lua: [{start: '--[[', end: ']]'}],
-  perl: [{start: {example: '=comment', search: /^\s*?=\S+/m}, end: '=cut'}],
+  perl: [{start: {example: '=comment', search: /^\s*=\S+/m}, end: '=cut'}],
   powershell: [{start: '<#', end: '#>'}],
   python: [
     {start: '"""', end: '"""'},
@@ -203,12 +199,12 @@ const tokenizeSourceContext = ({
 
 // Some events have context lines with newline characters at the end,
 // so we need to remove them to be consistent.
-const normalizeLineEndings = (line?: string) => {
+const normalizeLineEndings = (line?: string | null) => {
   return line?.replaceAll(/\r?\n/g, '') ?? '';
 };
 
 const convertContextLines = (
-  contextLines: Array<[number, string]>,
+  contextLines: Frame['context'],
   executedLineNo: number | null
 ) => {
   if (!executedLineNo) {
@@ -249,7 +245,7 @@ export const usePrismTokensSourceContext = ({
 }: {
   fileExtension: string;
   lineNo: number | null;
-  contextLines?: Array<[number, string]>;
+  contextLines?: Frame['context'];
 }) => {
   const organization = useOrganization({allowNull: true});
 

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import itertools
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, MutableMapping, Sequence
-from typing import Any, Generic, TypeVar
+from datetime import datetime
+from typing import Annotated, Any, Generic, NotRequired, TypeVar
+from typing import TypedDict as TypingTypedDict
 
 from django.http import QueryDict
 from snuba_sdk import Request
@@ -13,14 +16,16 @@ from snuba_sdk.expressions import Granularity, Limit, Offset
 from snuba_sdk.function import Function
 from snuba_sdk.query import Query
 
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.constants import DataCategory
+from sentry.models.project import Project
 from sentry.release_health.base import AllowedResolution
 from sentry.search.utils import InvalidQuery
 from sentry.snuba.sessions_v2 import (
     InvalidField,
     SimpleGroupBy,
     get_constrained_date_range,
-    massage_sessions_result,
+    isoformat_z,
 )
 from sentry.utils.outcomes import Outcome
 from sentry.utils.snuba import raw_snql_query
@@ -183,7 +188,7 @@ class KeyDimension(Dimension[int]):
         pass
 
 
-class ReasonDimension(Dimension):
+class ReasonDimension(Dimension[str]):
     def resolve_filter(self, raw_filter: Sequence[str]) -> list[str]:
         return [
             "smart_rate_limit" if reason == "spike_protection" else reason for reason in raw_filter
@@ -201,7 +206,7 @@ COLUMN_MAP = {
     "sum(times_seen)": TimesSeenField(),
 }
 
-DIMENSION_MAP: Mapping[str, Dimension] = {
+DIMENSION_MAP: Mapping[str, Dimension[Any]] = {
     "outcome": OutcomeDimension("outcome"),
     "category": CategoryDimension("category"),
     "reason": ReasonDimension("reason"),
@@ -448,15 +453,354 @@ def _outcomes_dataset(rollup: int) -> tuple[Dataset, str]:
     return dataset, match
 
 
+dropped_outcomes = [
+    Outcome.INVALID.api_name(),
+    Outcome.RATE_LIMITED.api_name(),
+    Outcome.CARDINALITY_LIMITED.api_name(),
+]
+
+
+def _split_rows_groupby(
+    rows: list[dict[str, Any]] | None, groupby: Sequence[SimpleGroupBy]
+) -> dict[frozenset[tuple[str, Any]], list[dict[str, Any]]]:
+    groups: dict[frozenset[tuple[str, Any]], list[dict[str, Any]]] = {}
+    if rows is None:
+        return groups
+    for row in rows:
+        key_parts = (group.get_keys_for_row(row) for group in groupby)
+        keys = itertools.product(*key_parts)
+
+        for key_tup in keys:
+            key = frozenset(key_tup)
+
+            groups.setdefault(key, []).append(row)
+
+    return groups
+
+
+class _RawSessionsResult(TypingTypedDict):
+    start: str
+    end: str
+    query: list[Any]
+    intervals: list[str]
+    groups: list[_StatsGroup]
+
+
+def massage_sessions_result(
+    query: QueryDefinition,
+    result_totals: ResultSet,
+    result_timeseries: ResultSet | None,
+    ts_col: str = "bucketed_started",
+) -> _RawSessionsResult:
+    """
+    Post-processes the query result.
+
+    Given the `query` as defined by [`QueryDefinition`] and its totals and
+    timeseries results from snuba, groups and transforms the result into the
+    expected format.
+
+    For example:
+    ```json
+    {
+      "intervals": [
+        "2020-12-16T00:00:00Z",
+        "2020-12-16T12:00:00Z",
+        "2020-12-17T00:00:00Z"
+      ],
+      "groups": [
+        {
+          "by": { "release": "99b8edc5a3bb49d01d16426d7bb9c511ec41f81e" },
+          "series": { "sum(session)": [0, 1, 0] },
+          "totals": { "sum(session)": 1 }
+        },
+        {
+          "by": { "release": "test-example-release" },
+          "series": { "sum(session)": [0, 10, 20] },
+          "totals": { "sum(session)": 30 }
+        }
+      ]
+    }
+    ```
+    """
+    timestamps = get_timestamps(query)
+
+    total_groups = _split_rows_groupby(result_totals, query.groupby)
+    timeseries_groups = _split_rows_groupby(result_timeseries, query.groupby)
+
+    def make_timeseries(
+        rows: list[dict[str, Any]], group: Mapping[str, Any]
+    ) -> dict[str, list[int]]:
+        for span_row in rows:
+            span_row[ts_col] = span_row[ts_col][:19] + "Z"
+
+        rows.sort(key=lambda row: row[ts_col])
+        fields: list[tuple[str, Field, list[int]]]
+        fields = [(name, field, []) for name, field in query.fields.items()]
+        group_index = 0
+        row: dict[str, Any] | None
+
+        while group_index < len(rows):
+            row = rows[group_index]
+            if row[ts_col] < timestamps[0]:
+                group_index += 1
+            else:
+                break
+
+        for ts in timestamps:
+            row = rows[group_index] if group_index < len(rows) else None
+            if row is not None and row[ts_col] == ts:
+                group_index += 1
+            else:
+                row = None
+
+            for name, field, series in fields:
+                series.append(field.extract_from_row(row, group))
+
+        return {name: series for (name, field, series) in fields}
+
+    def make_totals(
+        totals: Sequence[dict[str, Any] | None], group: Mapping[str, Any]
+    ) -> dict[str, int]:
+        return {
+            name: field.extract_from_row(totals[0], group) for name, field in query.fields.items()
+        }
+
+    groups: list[_StatsGroup] = []
+    keys = set(total_groups.keys()) | set(timeseries_groups.keys())
+    for key in keys:
+        by = dict(key)
+        group: _StatsGroup = {
+            "by": by,
+            "totals": make_totals(total_groups.get(key, [None]), by),
+        }
+        if result_timeseries is not None:
+            group["series"] = make_timeseries(timeseries_groups.get(key, []), by)
+
+        groups.append(group)
+
+    return {
+        "start": isoformat_z(query.start),
+        "end": isoformat_z(query.end),
+        "query": query.query,
+        "intervals": timestamps,
+        "groups": groups,
+    }
+
+
+class _StatsGroup(TypingTypedDict):
+    by: Annotated[
+        dict[str, str | int], ApiDescription("Values of the group-by columns of the group")
+    ]
+    totals: Annotated[
+        dict[str, int],
+        ApiDescription("Value of each requested field over the whole time range, by field"),
+    ]
+    series: NotRequired[
+        Annotated[
+            dict[str, list[int]],
+            ApiDescription("Value of each requested field for each interval, by field"),
+        ]
+    ]
+
+
+class StatsApiResponse(TypingTypedDict):
+    start: Annotated[str, ApiDescription("Start of the queried time range (ISO 8601)")]
+    end: Annotated[str, ApiDescription("End of the queried time range (ISO 8601)")]
+    intervals: NotRequired[
+        Annotated[list[str], ApiDescription("Start of each interval in the series (ISO 8601)")]
+    ]
+    groups: Annotated[list[_StatsGroup], ApiDescription("Result for each group")]
+
+
 def massage_outcomes_result(
     query: QueryDefinition,
     result_totals: ResultSet,
     result_timeseries: ResultSet | None,
-) -> dict[str, list[Any]]:
-    result: dict[str, list[Any]] = massage_sessions_result(
-        query, result_totals, result_timeseries, ts_col=TS_COL
-    )
-    if result_timeseries is None:
-        del result["intervals"]
-    del result["query"]
+) -> StatsApiResponse:
+    raw = massage_sessions_result(query, result_totals, result_timeseries, ts_col=TS_COL)
+    result: StatsApiResponse = {
+        "start": raw["start"],
+        "end": raw["end"],
+        "groups": raw["groups"],
+    }
+    if result_timeseries is not None:
+        result["intervals"] = raw["intervals"]
     return result
+
+
+class _CategoryStats(TypingTypedDict):
+    category: Annotated[str, ApiDescription("Data category of the counts, such as error")]
+    outcomes: Annotated[
+        dict[str, int],
+        ApiDescription("Quantity of each outcome, such as accepted or rate_limited"),
+    ]
+    totals: Annotated[
+        dict[str, int],
+        ApiDescription(
+            "Totals of the requested fields, such as sum(quantity). Also has dropped, the quantity of the dropped outcomes, unless the outcome filter leaves them all out"
+        ),
+    ]
+    reason: NotRequired[
+        Annotated[
+            str, ApiDescription("Reason for the outcomes. Only present when grouped by reason")
+        ]
+    ]
+
+
+class _Project(TypingTypedDict):
+    id: int
+    slug: str
+    stats: list[_CategoryStats]
+
+
+class _Period(TypingTypedDict):
+    start: str
+    end: str
+    projects: list[_Project]
+
+
+def massage_sessions_result_summary(
+    query: QueryDefinition,
+    result_totals: ResultSet,
+    outcome_query: Sequence[str] | None = None,
+) -> tuple[dict[int, dict[str, dict[str, _CategoryStats]]], _Period]:
+    """
+    Post-processes the query result.
+
+    Given the `query` as defined by [`QueryDefinition`] and its totals and
+    timeseries results from snuba, groups and transforms the result into the
+    expected format.
+
+    For example:
+    ```json
+    {
+      "start": "2020-12-16T00:00:00Z",
+      "end": "2020-12-16T12:00:00Z",
+      "projects": [
+        {
+          "id": 1,
+          "stats": [
+            {
+              "category": "error",
+              "outcomes": {
+                "accepted": 6,
+                "filtered": 0,
+                "rate_limited": 1,
+                "invalid": 0,
+                "abuse": 0,
+                "client_discard": 0,
+                "cardinality_limited": 0,
+              },
+              "totals": {
+                "dropped": 1,
+                "sum(quantity)": 7,
+              },
+            }
+          ]
+        }
+      ]
+    }
+    ```
+    """
+    total_groups = _split_rows_groupby(result_totals, query.groupby)
+
+    def make_totals(
+        totals: Sequence[dict[str, Any] | None], group: Mapping[str, Any]
+    ) -> dict[str, int]:
+        return {
+            name: field.extract_from_row(totals[0], group) for name, field in query.fields.items()
+        }
+
+    def get_category_stats(
+        reason: str | None,
+        totals: Mapping[str, int],
+        outcome: str,
+        category: str,
+        category_stats: _CategoryStats | None = None,
+    ) -> _CategoryStats:
+        if not category_stats:
+            category_stats = {
+                "category": category,
+                "outcomes": (
+                    {o.api_name(): 0 for o in Outcome}
+                    if not outcome_query
+                    else {o: 0 for o in outcome_query}
+                ),
+                "totals": {},
+            }
+            if not outcome_query or any([o in dropped_outcomes for o in outcome_query]):
+                category_stats["totals"] = {"dropped": 0}
+            if reason:
+                category_stats["reason"] = reason
+
+        for k, v in totals.items():
+            if k in category_stats["totals"]:
+                category_stats["totals"][k] += v
+            else:
+                category_stats["totals"][k] = v
+
+            category_stats["outcomes"][outcome] += v
+            if outcome in dropped_outcomes:
+                category_stats["totals"]["dropped"] += v
+
+        return category_stats
+
+    keys = set(total_groups.keys())
+    projects: dict[int, dict[str, dict[str, _CategoryStats]]] = {}
+
+    for group_key in keys:
+        by = dict(group_key)
+        project_id = by["project"]
+        outcome = by["outcome"]
+        category = by["category"]
+        reason = by.get("reason")  # optional
+
+        totals = make_totals(total_groups.get(group_key, [None]), by)
+
+        projects.setdefault(project_id, {"categories": {}})
+
+        if category in projects[project_id]["categories"]:
+            # update stats dict for category
+            projects[project_id]["categories"][category] = get_category_stats(
+                reason, totals, outcome, category, projects[project_id]["categories"][category]
+            )
+        else:
+            # create stats dict for category
+            projects[project_id]["categories"][category] = get_category_stats(
+                reason, totals, outcome, category
+            )
+
+    projects = dict(sorted(projects.items()))
+    ids = projects.keys()
+    project_id_to_slug = dict(Project.objects.filter(id__in=ids).values_list("id", "slug"))
+    formatted_projects = []
+
+    # format stats for each project
+    for key, values in projects.items():
+        categories = values["categories"]
+        project_dict: _Project = {"id": key, "slug": project_id_to_slug[key], "stats": []}
+
+        for category_key, stats in categories.items():
+            project_dict["stats"].append(stats)
+
+        project_dict["stats"].sort(key=lambda d: d["category"])
+
+        formatted_projects.append(project_dict)
+
+    return projects, {
+        "start": isoformat_z(query.start),
+        "end": isoformat_z(query.end),
+        "projects": formatted_projects,
+    }
+
+
+def get_timestamps(query: QueryDefinition) -> list[str]:
+    """
+    Generates a list of timestamps according to `query`.
+    The timestamps are returned as ISO strings for now.
+    """
+    rollup = query.rollup
+    start = int(query.start.timestamp())
+    end = int(query.end.timestamp())
+
+    return [datetime.fromtimestamp(ts).isoformat() + "Z" for ts in range(start, end, rollup)]

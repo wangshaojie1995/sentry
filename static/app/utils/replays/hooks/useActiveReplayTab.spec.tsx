@@ -1,59 +1,197 @@
-import * as qs from 'query-string';
+import type {OnUrlUpdateFunction} from 'nuqs/adapters/testing';
+import {AutofixSetupFixture} from 'sentry-fixture/autofixSetupFixture';
+import {OrganizationFixture} from 'sentry-fixture/organization';
 
-import {renderHook} from 'sentry-test/reactTestingLibrary';
+import {act, renderHookWithProviders, waitFor} from 'sentry-test/reactTestingLibrary';
+import {setWindowLocation} from 'sentry-test/utils';
 
-import {browserHistory} from 'sentry/utils/browserHistory';
-import useActiveReplayTab, {TabKey} from 'sentry/utils/replays/hooks/useActiveReplayTab';
-
-function mockLocation(query: string = '') {
-  window.location.search = qs.stringify({query});
-}
+import {TabKey, useActiveReplayTab} from './useActiveReplayTab';
 
 describe('useActiveReplayTab', () => {
   beforeEach(() => {
-    mockLocation();
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/seer/setup-check/',
+      body: AutofixSetupFixture({}),
+    });
   });
 
-  it('should use Breadcrumbs as a default', () => {
-    const {result} = renderHook(useActiveReplayTab, {initialProps: {}});
+  describe('when AI features are allowed', () => {
+    describe('AI summary tab is default', () => {
+      it('should use AI summary as a default', () => {
+        const {result} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {},
+          organization: OrganizationFixture({features: ['replay-ai-summaries']}),
+        });
 
-    expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
+        expect(result.current.getActiveTab()).toBe(TabKey.AI);
+      });
+
+      it('should use Breadcrumbs as a default, when there is a click search in the url', () => {
+        setWindowLocation('http://localhost/?query=click.tag:button');
+
+        const {result} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {},
+          organization: OrganizationFixture({features: ['replay-ai-summaries']}),
+        });
+
+        expect(result.current.getActiveTab()).toBe(TabKey.AI);
+      });
+
+      it('should set the default tab if the name is invalid', async () => {
+        const {result, router} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {},
+          initialRouterConfig: {
+            location: {pathname: '/mock-pathname/', query: {query: 'click.tag:button'}},
+          },
+          organization: OrganizationFixture({features: ['replay-ai-summaries']}),
+        });
+        expect(result.current.getActiveTab()).toBe(TabKey.AI);
+
+        act(() => result.current.setActiveTab('foo bar'));
+        await waitFor(() => {
+          expect(router.location.query).toEqual({
+            query: 'click.tag:button',
+            t_main: 'ai',
+          });
+        });
+      });
+
+      it('should use AI as default for video replays when replay-ai-summaries-mobile is enabled', () => {
+        const {result} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {isVideoReplay: true},
+          organization: OrganizationFixture({
+            features: ['replay-ai-summaries', 'replay-ai-summaries-mobile'],
+          }),
+        });
+
+        expect(result.current.getActiveTab()).toBe(TabKey.AI);
+      });
+
+      it('should use Breadcrumbs as default for video replays when replay-ai-summaries-mobile is NOT enabled', () => {
+        const {result} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {isVideoReplay: true},
+          organization: OrganizationFixture({features: ['replay-ai-summaries']}),
+        });
+
+        expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
+      });
+    });
   });
 
-  it('should use Breadcrumbs as a default, when there is a click search in the url', () => {
-    mockLocation('click.tag:button');
+  describe('when AI features are not allowed', () => {
+    describe('breadcrumbs tab is default', () => {
+      it('should use Breadcrumbs as a default', () => {
+        const {result} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {},
+          organization: OrganizationFixture({features: []}),
+        });
 
-    const {result} = renderHook(useActiveReplayTab, {
+        expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
+      });
+
+      it('should use Breadcrumbs as a default, when there is a click search in the url', () => {
+        setWindowLocation('http://localhost/?query=click.tag:button');
+
+        const {result} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {},
+          organization: OrganizationFixture({features: []}),
+        });
+
+        expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
+      });
+
+      it('should set the default tab if the name is invalid', async () => {
+        const {result, router} = renderHookWithProviders(useActiveReplayTab, {
+          initialProps: {},
+          initialRouterConfig: {
+            location: {pathname: '/mock-pathname/', query: {query: 'click.tag:button'}},
+          },
+          organization: OrganizationFixture({features: []}),
+        });
+        expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
+
+        act(() => result.current.setActiveTab('foo bar'));
+        await waitFor(() => {
+          expect(router.location.query).toEqual({
+            query: 'click.tag:button',
+            t_main: 'breadcrumbs',
+          });
+        });
+      });
+    });
+  });
+
+  it('should allow case-insensitive tab names', async () => {
+    const {result, router} = renderHookWithProviders(useActiveReplayTab, {
       initialProps: {},
-    });
-
-    expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
-  });
-
-  it('should allow case-insensitive tab names', () => {
-    const {result} = renderHook(useActiveReplayTab, {
-      initialProps: {},
+      initialRouterConfig: {
+        location: {pathname: '/mock-pathname/', query: {query: 'click.tag:button'}},
+      },
+      organization: OrganizationFixture({features: []}),
     });
     expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
 
-    result.current.setActiveTab('nEtWoRk');
-    expect(browserHistory.push).toHaveBeenLastCalledWith({
-      pathname: '/',
-      state: undefined,
-      query: {query: '', t_main: TabKey.NETWORK},
+    act(() => result.current.setActiveTab('nEtWoRk'));
+    await waitFor(() => {
+      expect(router.location.query).toEqual({
+        query: 'click.tag:button',
+        t_main: 'network',
+      });
     });
   });
 
-  it('should set the default tab if the name is invalid', () => {
-    const {result} = renderHook(useActiveReplayTab, {
+  it('should clear replay detail filters when changing tabs', async () => {
+    const {result, router} = renderHookWithProviders(useActiveReplayTab, {
       initialProps: {},
+      initialRouterConfig: {
+        location: {
+          pathname: '/mock-pathname/',
+          query: {
+            query: 'click.tag:button',
+            f_c_logLevel: ['error'],
+            f_n_search: 'pokemon',
+            n_detail_row: '0',
+            n_detail_tab: 'response',
+          },
+        },
+      },
+      organization: OrganizationFixture({features: []}),
     });
-    expect(result.current.getActiveTab()).toBe(TabKey.BREADCRUMBS);
 
-    result.current.setActiveTab('foo bar');
-    expect(browserHistory.push).toHaveBeenLastCalledWith({
-      pathname: '/',
-      query: {query: '', t_main: TabKey.BREADCRUMBS},
+    act(() => result.current.setActiveTab('network'));
+
+    await waitFor(() => {
+      expect(router.location.query).toEqual({
+        query: 'click.tag:button',
+        t_main: 'network',
+      });
     });
+  });
+
+  it('should update the tab query parameter shallowly', async () => {
+    const onUrlUpdate = jest.fn<
+      ReturnType<OnUrlUpdateFunction>,
+      Parameters<OnUrlUpdateFunction>
+    >();
+
+    const {result, router} = renderHookWithProviders(useActiveReplayTab, {
+      initialProps: {},
+      initialRouterConfig: {location: {pathname: '/mock-pathname/', query: {}}},
+      organization: OrganizationFixture({features: []}),
+      onNuqsUrlUpdate: onUrlUpdate,
+    });
+
+    act(() => result.current.setActiveTab('network'));
+
+    await waitFor(() => {
+      expect(router.location.query.t_main).toBe('network');
+    });
+
+    expect(onUrlUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queryString: '?t_main=network',
+        options: expect.objectContaining({shallow: true}),
+      })
+    );
   });
 });

@@ -7,14 +7,14 @@ from sentry.utils.registry import AlreadyRegisteredError, NoRegistrationExistsEr
 
 
 class RegistryTest(TestCase):
-    def test(self):
-        test_registry = Registry[Callable]()
+    def test(self) -> None:
+        test_registry = Registry[Callable[[], None]]()
 
         @test_registry.register("something")
-        def registered_func():
+        def registered_func() -> None:
             raise NotImplementedError
 
-        def unregistered_func():
+        def unregistered_func() -> None:
             raise NotImplementedError
 
         assert test_registry.get("something") == registered_func
@@ -34,12 +34,12 @@ class RegistryTest(TestCase):
         test_registry.register("something else")(unregistered_func)
         assert test_registry.get("something else") == unregistered_func
 
-    def test_allow_duplicate_values(self):
-        test_registry = Registry[str](enable_reverse_lookup=False)
+    def test_allow_duplicate_values(self) -> None:
+        test_registry = Registry[Callable[[], None]](enable_reverse_lookup=False)
 
         @test_registry.register("something")
         @test_registry.register("something 2")
-        def registered_func():
+        def registered_func() -> None:
             raise NotImplementedError
 
         assert test_registry.get("something") == registered_func

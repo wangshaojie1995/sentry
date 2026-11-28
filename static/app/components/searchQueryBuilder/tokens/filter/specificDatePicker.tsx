@@ -1,33 +1,29 @@
-import {
-  type ForwardedRef,
-  forwardRef,
-  Fragment,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import {Fragment, useEffect, useMemo, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import styled from '@emotion/styled';
+import {mergeRefs} from '@react-aria/utils';
+import {IconArrow} from '@sentry/icons/arrow';
 import moment from 'moment-timezone';
 
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import {DatePicker} from 'sentry/components/calendar';
-import Checkbox from 'sentry/components/checkbox';
-import type {SelectOptionWithKey} from 'sentry/components/compactSelect/types';
-import {inputStyles} from 'sentry/components/input';
-import {Overlay} from 'sentry/components/overlay';
-import type {CustomComboboxMenuProps} from 'sentry/components/searchQueryBuilder/tokens/combobox';
-import {parseFilterValueDate} from 'sentry/components/searchQueryBuilder/tokens/filter/parsers/date/parser';
-import {Token} from 'sentry/components/searchSyntax/parser';
-import {IconArrow} from 'sentry/icons';
-import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {DEFAULT_DAY_START_TIME, getInternalDate} from 'sentry/utils/dates';
-import mergeRefs from 'sentry/utils/mergeRefs';
+import {Button} from '@sentry/scraps/button';
+import {Checkbox} from '@sentry/scraps/checkbox';
+import type {SelectOptionWithKey} from '@sentry/scraps/compactSelect';
+import {Input} from '@sentry/scraps/input';
+import {Flex, Grid} from '@sentry/scraps/layout';
+import {Overlay} from '@sentry/scraps/overlay';
 
-interface SearchBarDatePickerProps
-  extends CustomComboboxMenuProps<SelectOptionWithKey<string>> {
+import {DatePicker} from 'sentry/components/calendar';
+import {useSearchQueryBuilderLayout} from 'sentry/components/searchQueryBuilder/context';
+import type {CustomComboboxMenuProps} from 'sentry/components/searchQueryBuilder/tokens/combobox';
+import {Token} from 'sentry/components/searchSyntax/parser';
+import {t} from 'sentry/locale';
+import {DEFAULT_DAY_START_TIME, getInternalDate} from 'sentry/utils/dates';
+
+import {parseFilterValueDate} from './parsers/date/parser';
+
+interface SearchBarDatePickerProps extends CustomComboboxMenuProps<
+  SelectOptionWithKey<string>
+> {
   handleSelectDateTime: (value: string) => void;
   isOpen: boolean;
   dateString?: string;
@@ -39,6 +35,7 @@ type TimeInputProps = {
   disabled: boolean;
   setTime: (newTime: string) => void;
   time: string;
+  ref?: React.Ref<HTMLInputElement>;
 };
 
 const ISO_DATE_FORMAT = 'YYYY-MM-DD';
@@ -67,7 +64,7 @@ function createDateStringFromSelection({
   return dateWithTimeString + moment().format('Z');
 }
 
-function SpecificDatePicker({
+export function SpecificDatePicker({
   popoverRef,
   dateString,
   handleSelectDateTime,
@@ -76,6 +73,7 @@ function SpecificDatePicker({
   isOpen,
   overlayProps,
 }: SearchBarDatePickerProps) {
+  const {menuPresentation, portalTarget} = useSearchQueryBuilderLayout();
   const parsedToken = useMemo(() => {
     if (!dateString) {
       return null;
@@ -93,7 +91,7 @@ function SpecificDatePicker({
   // display the wrong date due to timezone differences.
   const internalDate = useMemo<Date | undefined>(() => {
     if (!parsedToken) {
-      return undefined;
+      return;
     }
 
     return getInternalDate(parsedToken.date, true);
@@ -103,10 +101,11 @@ function SpecificDatePicker({
   const utc = !parsedToken?.tz || parsedToken?.tz === 'Z' ? true : false;
   const hasTime = Boolean(parsedToken?.time);
 
-  return (
+  const datePicker = (
     <StyledPositionWrapper {...overlayProps} visible={isOpen}>
       <SearchBarDatePickerOverlay
         data-test-id="specific-date-picker"
+        data-menu-presentation={menuPresentation}
         ref={popoverRef}
         // Otherwise clicks will propagate to the grid and close the dropdown
         onClick={e => e.stopPropagation()}
@@ -118,11 +117,7 @@ function SpecificDatePicker({
               onChange={newDate => {
                 if (newDate instanceof Date) {
                   handleSelectDateTime(
-                    createDateStringFromSelection({
-                      date: getInternalDate(newDate, utc),
-                      time,
-                      utc,
-                    })
+                    createDateStringFromSelection({date: newDate, time, utc})
                   );
                 }
               }}
@@ -142,17 +137,14 @@ function SpecificDatePicker({
                       );
                     } else {
                       handleSelectDateTime(
-                        createDateStringFromSelection({
-                          date: internalDate,
-                          utc: true,
-                        })
+                        createDateStringFromSelection({date: internalDate, utc: true})
                       );
                     }
                   }}
                 />
                 {t('Include time')}
               </CheckboxLabel>
-              <TimeUtcWrapper>
+              <Flex align="center" marginTop="md" gap="xl">
                 <TimeInput
                   disabled={!hasTime}
                   time={time ?? DEFAULT_DAY_START_TIME}
@@ -182,10 +174,10 @@ function SpecificDatePicker({
                     checked={utc}
                   />
                 </UtcPickerLabel>
-              </TimeUtcWrapper>
+              </Flex>
             </ControlsWrapper>
             <ButtonsFooter>
-              <ButtonBar gap={1}>
+              <Grid flow="column" align="center" gap="md">
                 <Button
                   size="xs"
                   icon={<IconArrow direction="left" />}
@@ -195,7 +187,7 @@ function SpecificDatePicker({
                 </Button>
                 <Button
                   size="xs"
-                  priority="primary"
+                  variant="primary"
                   disabled={!dateString}
                   onClick={() => {
                     handleSave?.(dateString!);
@@ -203,13 +195,17 @@ function SpecificDatePicker({
                 >
                   {t('Save')}
                 </Button>
-              </ButtonBar>
+              </Grid>
             </ButtonsFooter>
           </Fragment>
         ) : null}
       </SearchBarDatePickerOverlay>
     </StyledPositionWrapper>
   );
+
+  return menuPresentation === 'panel' && portalTarget
+    ? createPortal(datePicker, portalTarget)
+    : datePicker;
 }
 
 /**
@@ -217,52 +213,51 @@ function SpecificDatePicker({
  * back to the search bar. We make sure to keep focus within the input
  * until the user is done making changes.
  */
-const TimeInput = forwardRef(
-  ({disabled, time, setTime}: TimeInputProps, ref: ForwardedRef<HTMLInputElement>) => {
-    const [localTime, setLocalTime] = useState(time);
-    const [isFocused, setIsFocused] = useState(false);
-    const timeInputRef = useRef<HTMLInputElement | null>(null);
+function TimeInput({ref, disabled, time, setTime}: TimeInputProps) {
+  const [localTime, setLocalTime] = useState(time);
+  const [isFocused, setIsFocused] = useState(false);
+  const timeInputRef = useRef<HTMLInputElement | null>(null);
 
-    useEffect(() => {
-      setLocalTime(time);
-    }, [time]);
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-derived-state, react/set-state-in-effect, react/no-deriving-state-in-effects
+    setLocalTime(time);
+  }, [time]);
 
-    return (
-      <Input
-        ref={mergeRefs([ref, timeInputRef])}
-        aria-label={t('Time')}
-        disabled={disabled}
-        type="time"
-        data-test-id="search-bar-date-picker-time-input"
-        onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
-          const newStartTime = e.target.value || DEFAULT_DAY_START_TIME;
-          setLocalTime(newStartTime);
+  return (
+    <StyledInput
+      ref={mergeRefs(ref, timeInputRef)}
+      aria-label={t('Time')}
+      disabled={disabled}
+      type="time"
+      data-test-id="search-bar-date-picker-time-input"
+      onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+        const newStartTime = e.target.value || DEFAULT_DAY_START_TIME;
+        setLocalTime(newStartTime);
 
-          if (!isFocused) {
-            setTime(newStartTime);
-          }
-        }}
-        onBlur={() => {
+        if (!isFocused) {
+          setTime(newStartTime);
+        }
+      }}
+      onBlur={() => {
+        setTime(localTime);
+        setIsFocused(false);
+      }}
+      onFocus={() => setIsFocused(true)}
+      onKeyDown={e => {
+        if (e.key === 'Enter') {
           setTime(localTime);
-          setIsFocused(false);
-        }}
-        onFocus={() => setIsFocused(true)}
-        onKeyDown={e => {
-          if (e.key === 'Enter') {
-            setTime(localTime);
-            timeInputRef.current?.blur();
-          }
-          e.stopPropagation();
-        }}
-        onClick={e => {
-          e.stopPropagation();
-        }}
-        value={localTime}
-        step={1}
-      />
-    );
-  }
-);
+          timeInputRef.current?.blur();
+        }
+        e.stopPropagation();
+      }}
+      onClick={e => {
+        e.stopPropagation();
+      }}
+      value={localTime}
+      step={1}
+    />
+  );
+}
 
 const StyledPositionWrapper = styled('div')<{visible?: boolean}>`
   display: ${p => (p.visible ? 'block' : 'none')};
@@ -273,40 +268,39 @@ const SearchBarDatePickerOverlay = styled(Overlay)`
   min-width: 332px;
   min-height: 380px;
   cursor: default;
+
+  &[data-menu-presentation='panel'] {
+    .rdrCalendarWrapper,
+    .rdrMonth {
+      width: 100%;
+    }
+  }
 `;
 
-const Input = styled('input')`
-  ${inputStyles};
+const StyledInput = styled(Input)`
   resize: none;
 `;
 
 const ControlsWrapper = styled('div')`
-  padding: ${space(1.5)} ${space(2)};
-  border-top: 1px solid ${p => p.theme.innerBorder};
-`;
-
-const TimeUtcWrapper = styled('div')`
-  display: flex;
-  align-items: center;
-  gap: ${space(2)};
-  margin-top: ${space(1)};
+  padding: ${p => p.theme.space.lg} ${p => p.theme.space.xl};
+  border-top: 1px solid ${p => p.theme.tokens.border.secondary};
 `;
 
 const UtcPickerLabel = styled('label')`
-  color: ${p => p.theme.textColor};
+  color: ${p => p.theme.tokens.content.primary};
   white-space: nowrap;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   margin: 0;
-  font-weight: ${p => p.theme.fontWeightNormal};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
   user-select: none;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   cursor: pointer;
 
   &:has(:disabled) {
     cursor: not-allowed;
-    color: ${p => p.theme.disabled};
+    color: ${p => p.theme.tokens.content.disabled};
   }
 `;
 
@@ -314,9 +308,9 @@ const CheckboxLabel = styled('label')`
   display: inline-flex;
   align-items: center;
   margin: 0;
-  gap: ${space(1)};
-  font-weight: ${p => p.theme.fontWeightNormal};
-  color: ${p => p.theme.textColor};
+  gap: ${p => p.theme.space.md};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
+  color: ${p => p.theme.tokens.content.primary};
   cursor: pointer;
 `;
 
@@ -324,5 +318,3 @@ const ButtonsFooter = styled(ControlsWrapper)`
   display: flex;
   justify-content: flex-end;
 `;
-
-export default SpecificDatePicker;

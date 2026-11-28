@@ -2,23 +2,26 @@ import {useEffect} from 'react';
 import * as Sentry from '@sentry/react';
 
 import {ChartType} from 'sentry/chartcuterie/types';
-import Chart from 'sentry/components/events/eventStatisticalDetector/lineChart';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
-import {defined} from 'sentry/utils';
+import type {Group} from 'sentry/types/group';
+import {defined} from 'sentry/utils/defined';
 import {useProfileEventsStats} from 'sentry/utils/profiling/hooks/useProfileEventsStats';
 import {useRelativeDateTime} from 'sentry/utils/profiling/hooks/useRelativeDateTime';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
-import type {NormalizedTrendsTransaction} from 'sentry/views/performance/trends/types';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
 
+import {type BreakpointEvidenceData} from './breakpointChartOptions';
 import {RELATIVE_DAYS_WINDOW} from './consts';
+import {getResolvedAt} from './getResolvedAt';
+import {LineChart as Chart} from './lineChart';
 
-type EventFunctionBreakpointChartProps = {
-  event: Event;
-};
+type EventFunctionBreakpointChartProps = {event: Event; group: Group};
 
-export function EventFunctionBreakpointChart({event}: EventFunctionBreakpointChartProps) {
+export function EventFunctionBreakpointChart({
+  event,
+  group,
+}: EventFunctionBreakpointChartProps) {
   const evidenceData = event.occurrence?.evidenceData;
   const fingerprint = evidenceData?.fingerprint;
   const breakpoint = evidenceData?.breakpoint;
@@ -31,10 +34,7 @@ export function EventFunctionBreakpointChart({event}: EventFunctionBreakpointCha
     }
 
     Sentry.withScope(scope => {
-      scope.setContext('evidence data fields', {
-        fingerprint,
-        breakpoint,
-      });
+      scope.setContext('evidence data fields', {fingerprint, breakpoint});
 
       Sentry.captureException(
         new Error('Missing required evidence data on function regression issue.')
@@ -47,6 +47,7 @@ export function EventFunctionBreakpointChart({event}: EventFunctionBreakpointCha
       breakpoint={breakpoint}
       evidenceData={evidenceData!}
       fingerprint={fingerprint}
+      resolvedAt={getResolvedAt(group)}
     />
   );
 }
@@ -55,6 +56,7 @@ type EventFunctionBreakpointChartInnerProps = {
   breakpoint: number;
   evidenceData: Record<string, any>;
   fingerprint: number;
+  resolvedAt?: number;
 };
 
 const SERIES = ['p95()'];
@@ -63,13 +65,14 @@ function EventFunctionBreakpointChartInner({
   breakpoint,
   evidenceData,
   fingerprint,
+  resolvedAt,
 }: EventFunctionBreakpointChartInnerProps) {
   const datetime = useRelativeDateTime({
     anchor: breakpoint,
     relativeDays: RELATIVE_DAYS_WINDOW,
   });
 
-  const functionStats = useProfileEventsStats({
+  const {data: functionPercentileData} = useProfileEventsStats({
     dataset: 'profileFunctions',
     datetime,
     query: `fingerprint:${fingerprint}`,
@@ -77,23 +80,24 @@ function EventFunctionBreakpointChartInner({
     yAxes: SERIES,
   });
 
-  const normalizedOccurrenceEvent = {
+  const normalizedOccurrenceEvent: BreakpointEvidenceData = {
     aggregate_range_1: evidenceData.aggregateRange1 / 1e6,
     aggregate_range_2: evidenceData.aggregateRange2 / 1e6,
     breakpoint: evidenceData.breakpoint,
-  } as NormalizedTrendsTransaction;
+  };
 
   return (
-    <InterimSection
-      type={SectionKey.REGRESSION_BREAKPOINT_CHART}
+    <FoldSection
+      sectionKey={SectionKey.REGRESSION_BREAKPOINT_CHART}
       title={t('Regression Breakpoint Chart')}
     >
       <Chart
-        percentileData={functionStats}
+        percentileData={functionPercentileData}
         evidenceData={normalizedOccurrenceEvent}
         datetime={datetime}
+        resolvedAt={resolvedAt}
         chartType={ChartType.SLACK_PERFORMANCE_FUNCTION_REGRESSION}
       />
-    </InterimSection>
+    </FoldSection>
   );
 }

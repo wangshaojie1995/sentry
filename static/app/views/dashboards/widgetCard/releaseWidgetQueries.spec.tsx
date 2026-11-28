@@ -4,20 +4,32 @@ import {
 } from 'sentry-fixture/metrics';
 import {SessionsFieldFixture} from 'sentry-fixture/sessions';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
 import {resetMockDate, setMockDate} from 'sentry-test/utils';
 
+import {PageFiltersStore} from 'sentry/components/pageFilters/store';
+import type {Series} from 'sentry/types/echarts';
 import {
   DashboardFilterKeys,
   DisplayType,
   WidgetType,
 } from 'sentry/views/dashboards/types';
-import ReleaseWidgetQueries from 'sentry/views/dashboards/widgetCard/releaseWidgetQueries';
 
-describe('Dashboards > ReleaseWidgetQueries', function () {
-  const {organization} = initializeOrg();
+import {ReleaseWidgetQueries} from './releaseWidgetQueries';
 
+// Matches a widget time series that plots the same points as the legacy series
+function matchesLegacySeries({seriesName, data}: Series) {
+  return expect.objectContaining({
+    seriesName,
+    timeSeries: expect.objectContaining({
+      values: data.map(({name, value}) =>
+        expect.objectContaining({timestamp: Date.parse(String(name)), value})
+      ),
+    }),
+  });
+}
+
+describe('Dashboards > ReleaseWidgetQueries', () => {
   const badMessage = 'Bad request data';
 
   const multipleQueryWidget = {
@@ -27,16 +39,16 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     queries: [
       {
         conditions: '',
-        fields: [`sum(session)`],
-        aggregates: [`sum(session)`],
+        fields: ['sum(session)'],
+        aggregates: ['sum(session)'],
         columns: [],
         name: 'sessions',
         orderby: '',
       },
       {
         conditions: 'environment:prod',
-        fields: [`sum(session)`],
-        aggregates: [`sum(session)`],
+        fields: ['sum(session)'],
+        aggregates: ['sum(session)'],
         columns: [],
         name: 'users',
         orderby: '',
@@ -51,8 +63,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     queries: [
       {
         conditions: '',
-        fields: [`count_unique(user)`],
-        aggregates: [`count_unique(user)`],
+        fields: ['count_unique(user)'],
+        aggregates: ['count_unique(user)'],
         columns: [],
         name: 'sessions',
         orderby: '-count_unique(user)',
@@ -63,40 +75,28 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
   const selection = {
     projects: [1],
     environments: ['prod'],
-    datetime: {
-      period: '14d',
-      start: null,
-      end: null,
-      utc: null,
-    },
+    datetime: {period: '14d', start: null, end: null, utc: null},
   };
 
-  const api = new MockApiClient();
-
-  beforeEach(function () {
+  beforeEach(() => {
     setMockDate(new Date('2022-08-02'));
+    PageFiltersStore.init();
+    PageFiltersStore.onInitializeUrlState(selection);
   });
-  afterEach(function () {
+  afterEach(() => {
     MockApiClient.clearMockResponses();
     resetMockDate();
   });
 
-  it('can send chart requests', async function () {
+  it('can send chart requests', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
-      body: MetricsFieldFixture(`session.all`),
+      body: MetricsFieldFixture('session.all'),
     });
     const children = jest.fn(() => <div />);
 
     render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={singleQueryWidget}
-        organization={organization}
-        selection={selection}
-      >
-        {children}
-      </ReleaseWidgetQueries>
+      <ReleaseWidgetQueries widget={singleQueryWidget}>{children}</ReleaseWidgetQueries>
     );
 
     expect(mock).toHaveBeenCalledTimes(1);
@@ -106,29 +106,39 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
         expect.objectContaining({
           tableResults: undefined,
           timeseriesResults: [
-            {
-              data: expect.arrayContaining([
-                {name: '2021-12-01T16:15:00Z', value: 443.6200417187068},
-                {name: '2021-12-01T16:30:00Z', value: 471.7512262596214},
-                {name: '2021-12-01T16:45:00Z', value: 632.5356294251225},
-                {name: '2021-12-01T17:00:00Z', value: 538.6063865509535},
-              ]),
+            expect.objectContaining({
               seriesName: 'sessions > sum(session)',
-            },
+              timeSeries: expect.objectContaining({
+                values: expect.arrayContaining([
+                  expect.objectContaining({
+                    timestamp: Date.parse('2021-12-01T16:15:00Z'),
+                    value: 443.6200417187068,
+                  }),
+                  expect.objectContaining({
+                    timestamp: Date.parse('2021-12-01T16:30:00Z'),
+                    value: 471.7512262596214,
+                  }),
+                  expect.objectContaining({
+                    timestamp: Date.parse('2021-12-01T16:45:00Z'),
+                    value: 632.5356294251225,
+                  }),
+                  expect.objectContaining({
+                    timestamp: Date.parse('2021-12-01T17:00:00Z'),
+                    value: 538.6063865509535,
+                  }),
+                ]),
+              }),
+            }),
           ],
         })
       )
     );
   });
 
-  it('fetches release data when sorting on release for metrics api', async function () {
+  it('fetches release data when sorting on release for metrics api', async () => {
     const mockRelease = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/releases/',
-      body: [
-        {
-          version: 'be1ddfb18126dd2cbde26bfe75488503280e716e',
-        },
-      ],
+      body: [{version: 'be1ddfb18126dd2cbde26bfe75488503280e716e'}],
     });
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
@@ -138,8 +148,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     const queries = [
       {
         conditions: '',
-        fields: [`count_unique(user)`],
-        aggregates: [`count_unique(user)`],
+        fields: ['count_unique(user)'],
+        aggregates: ['count_unique(user)'],
         columns: ['release'],
         name: 'sessions',
         orderby: '-release',
@@ -147,12 +157,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     ];
 
     render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={{...singleQueryWidget, queries}}
-        organization={organization}
-        selection={selection}
-      >
+      <ReleaseWidgetQueries widget={{...singleQueryWidget, queries}} widgetInterval="3h">
         {children}
       </ReleaseWidgetQueries>
     );
@@ -161,15 +166,10 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     expect(mockRelease).toHaveBeenCalledWith(
       '/organizations/org-slug/releases/',
       expect.objectContaining({
-        data: {
-          environment: ['prod'],
-          per_page: 50,
-          project: [1],
-          sort: 'date',
-        },
+        query: {environment: ['prod'], per_page: 50, project: [1], sort: 'date'},
       })
     );
-    expect(mock).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mock).toHaveBeenCalledTimes(1));
     expect(mock).toHaveBeenCalledWith(
       '/organizations/org-slug/metrics/data/',
       expect.objectContaining({
@@ -180,26 +180,31 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
           includeSeries: 1,
           includeTotals: 1,
           interval: '1h',
-          per_page: 100,
+          per_page: 28,
           project: [1],
           query: ' release:be1ddfb18126dd2cbde26bfe75488503280e716e',
           statsPeriod: '14d',
         },
       })
     );
+    await waitFor(() =>
+      expect(children).toHaveBeenLastCalledWith(
+        expect.objectContaining({timeseriesInterval: '1h'})
+      )
+    );
   });
 
-  it('calls session api when session.status is a group by', async function () {
+  it('calls session api when session.status is a group by', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/sessions/',
-      body: MetricsFieldFixture(`count_unique(user)`),
+      body: MetricsFieldFixture('count_unique(user)'),
     });
     const children = jest.fn(() => <div />);
     const queries = [
       {
         conditions: '',
-        fields: [`count_unique(user)`],
-        aggregates: [`count_unique(user)`],
+        fields: ['count_unique(user)'],
+        aggregates: ['count_unique(user)'],
         columns: ['session.status'],
         name: 'sessions',
         orderby: '-count_unique(user)',
@@ -207,12 +212,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     ];
 
     render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={{...singleQueryWidget, queries}}
-        organization={organization}
-        selection={selection}
-      >
+      <ReleaseWidgetQueries widget={{...singleQueryWidget, queries}}>
         {children}
       </ReleaseWidgetQueries>
     );
@@ -234,7 +234,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     });
   });
 
-  it('appends dashboard filters to releases request', async function () {
+  it('appends dashboard filters to releases request', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
       body: MetricsSessionUserCountByStatusByReleaseFixture(),
@@ -242,10 +242,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
 
     render(
       <ReleaseWidgetQueries
-        api={api}
         widget={singleQueryWidget}
-        organization={organization}
-        selection={selection}
         dashboardFilters={{[DashboardFilterKeys.RELEASE]: ['abc@1.3.0']}}
       >
         {() => <div data-test-id="child" />}
@@ -257,14 +254,12 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     expect(mock).toHaveBeenCalledWith(
       '/organizations/org-slug/metrics/data/',
       expect.objectContaining({
-        query: expect.objectContaining({
-          query: ' release:"abc@1.3.0" ',
-        }),
+        query: expect.objectContaining({query: ' release:"abc@1.3.0" '}),
       })
     );
   });
 
-  it('strips injected sort columns', async function () {
+  it('strips injected sort columns', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
       body: MetricsSessionUserCountByStatusByReleaseFixture(),
@@ -278,8 +273,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
       queries: [
         {
           conditions: '',
-          fields: [`sum(session)`],
-          aggregates: [`sum(session)`],
+          fields: ['sum(session)'],
+          aggregates: ['sum(session)'],
           columns: [],
           name: 'sessions',
           orderby: '-count_unique(user)',
@@ -289,14 +284,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     };
 
     render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={injectedOrderby}
-        organization={organization}
-        selection={selection}
-      >
-        {children}
-      </ReleaseWidgetQueries>
+      <ReleaseWidgetQueries widget={injectedOrderby}>{children}</ReleaseWidgetQueries>
     );
     expect(mock).toHaveBeenCalledTimes(1);
 
@@ -306,7 +294,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
           errorMessage: undefined,
           loading: false,
           timeseriesResults: [
-            {
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 0},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -324,8 +312,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > crashed, 1 : sum(session)',
-            },
-            {
+            }),
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 1},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -343,8 +331,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > abnormal, 1 : sum(session)',
-            },
-            {
+            }),
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 0},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -362,8 +350,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > errored, 1 : sum(session)',
-            },
-            {
+            }),
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 0},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -381,8 +369,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > healthy, 1 : sum(session)',
-            },
-            {
+            }),
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 1},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -400,8 +388,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > crashed, 2 : sum(session)',
-            },
-            {
+            }),
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 1},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -419,8 +407,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > abnormal, 2 : sum(session)',
-            },
-            {
+            }),
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 1},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -438,8 +426,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > errored, 2 : sum(session)',
-            },
-            {
+            }),
+            matchesLegacySeries({
               data: [
                 {name: '2022-01-15T00:00:00Z', value: 1},
                 {name: '2022-01-16T00:00:00Z', value: 0},
@@ -457,14 +445,14 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
                 {name: '2022-01-28T00:00:00Z', value: 0},
               ],
               seriesName: 'sessions > healthy, 2 : sum(session)',
-            },
+            }),
           ],
         })
       )
     );
   });
 
-  it('can send table requests', async function () {
+  it('can send table requests', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
       body: MetricsSessionUserCountByStatusByReleaseFixture(),
@@ -473,10 +461,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
 
     render(
       <ReleaseWidgetQueries
-        api={api}
         widget={{...singleQueryWidget, displayType: DisplayType.TABLE}}
-        organization={organization}
-        selection={selection}
       >
         {children}
       </ReleaseWidgetQueries>
@@ -569,19 +554,16 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     );
   });
 
-  it('can send big number requests', async function () {
+  it('can send big number requests', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
-      body: MetricsFieldFixture(`count_unique(sentry.sessions.user)`),
+      body: MetricsFieldFixture('count_unique(sentry.sessions.user)'),
     });
     const children = jest.fn(() => <div />);
 
     render(
       <ReleaseWidgetQueries
-        api={api}
         widget={{...singleQueryWidget, displayType: DisplayType.BIG_NUMBER}}
-        organization={organization}
-        selection={selection}
       >
         {children}
       </ReleaseWidgetQueries>
@@ -617,23 +599,14 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     );
   });
 
-  it('can send multiple API requests', async function () {
+  it('can send multiple API requests', async () => {
     const metricsMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
-      body: SessionsFieldFixture(`session.all`),
-      match: [
-        MockApiClient.matchQuery({
-          field: [`session.all`],
-        }),
-      ],
+      body: SessionsFieldFixture('session.all'),
+      match: [MockApiClient.matchQuery({field: ['session.all']})],
     });
     render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={multipleQueryWidget}
-        organization={organization}
-        selection={selection}
-      >
+      <ReleaseWidgetQueries widget={multipleQueryWidget}>
         {() => <div data-test-id="child" />}
       </ReleaseWidgetQueries>
     );
@@ -677,28 +650,17 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     );
   });
 
-  it('sets errorMessage when the first request fails', async function () {
+  it('sets errorMessage when the first request fails', async () => {
     const failMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
       statusCode: 400,
       body: {detail: badMessage},
-      match: [
-        MockApiClient.matchQuery({
-          field: [`session.all`],
-        }),
-      ],
+      match: [MockApiClient.matchQuery({field: ['session.all']})],
     });
     const children = jest.fn(() => <div data-test-id="child" />);
 
     render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={multipleQueryWidget}
-        organization={organization}
-        selection={selection}
-      >
-        {children}
-      </ReleaseWidgetQueries>
+      <ReleaseWidgetQueries widget={multipleQueryWidget}>{children}</ReleaseWidgetQueries>
     );
 
     // Child should be rendered and 2 requests should be sent.
@@ -711,19 +673,19 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     );
   });
 
-  it('adjusts interval based on date window', async function () {
+  it('adjusts interval based on date window', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
-      body: SessionsFieldFixture(`session.all`),
+      body: SessionsFieldFixture('session.all'),
+    });
+
+    PageFiltersStore.onInitializeUrlState({
+      ...selection,
+      datetime: {...selection.datetime, period: '14d'},
     });
 
     render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={{...singleQueryWidget, interval: '1m'}}
-        organization={organization}
-        selection={{...selection, datetime: {...selection.datetime, period: '14d'}}}
-      >
+      <ReleaseWidgetQueries widget={{...singleQueryWidget, interval: '1m'}}>
         {() => <div data-test-id="child" />}
       </ReleaseWidgetQueries>
     );
@@ -746,19 +708,12 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
   it('does not re-fetch when renaming legend alias / adding falsy fields', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
-      body: SessionsFieldFixture(`session.all`),
+      body: SessionsFieldFixture('session.all'),
     });
     const children = jest.fn(() => <div />);
 
     const {rerender} = render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={singleQueryWidget}
-        organization={organization}
-        selection={selection}
-      >
-        {children}
-      </ReleaseWidgetQueries>
+      <ReleaseWidgetQueries widget={singleQueryWidget}>{children}</ReleaseWidgetQueries>
     );
 
     await waitFor(() => {
@@ -767,7 +722,6 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
 
     rerender(
       <ReleaseWidgetQueries
-        api={api}
         widget={{
           ...singleQueryWidget,
           queries: [
@@ -778,8 +732,6 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
             },
           ],
         }}
-        organization={organization}
-        selection={selection}
       >
         {children}
       </ReleaseWidgetQueries>
@@ -794,16 +746,13 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
   it('does not re-fetch when dashboard filter remains the same', async () => {
     const mock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
-      body: SessionsFieldFixture(`session.all`),
+      body: SessionsFieldFixture('session.all'),
     });
     const children = jest.fn(() => <div />);
 
     const {rerender} = render(
       <ReleaseWidgetQueries
-        api={api}
         widget={singleQueryWidget}
-        organization={organization}
-        selection={selection}
         dashboardFilters={{[DashboardFilterKeys.RELEASE]: ['abc@1.3.0']}}
       >
         {children}
@@ -816,10 +765,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
 
     rerender(
       <ReleaseWidgetQueries
-        api={api}
         widget={singleQueryWidget}
-        organization={organization}
-        selection={selection}
         dashboardFilters={{[DashboardFilterKeys.RELEASE]: ['abc@1.3.0']}}
       >
         {children}
@@ -835,7 +781,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
   it('fetches releases if required', async () => {
     const dataMock = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/metrics/data/',
-      body: SessionsFieldFixture(`session.all`),
+      body: SessionsFieldFixture('session.all'),
     });
 
     const releasesMock = MockApiClient.addMockResponse({
@@ -854,8 +800,8 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
         {
           name: '',
           conditions: '',
-          fields: [`count_unique(user)`],
-          aggregates: [`count_unique(user)`],
+          fields: ['count_unique(user)'],
+          aggregates: ['count_unique(user)'],
           columns: ['release'],
           orderby: '-count_unique(user)',
         },
@@ -866,14 +812,7 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     const children = jest.fn(() => <div />);
 
     const {rerender} = render(
-      <ReleaseWidgetQueries
-        api={api}
-        widget={releasesWidget}
-        organization={organization}
-        selection={selection}
-      >
-        {children}
-      </ReleaseWidgetQueries>
+      <ReleaseWidgetQueries widget={releasesWidget}>{children}</ReleaseWidgetQueries>
     );
 
     await waitFor(() => {
@@ -884,18 +823,10 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
 
     rerender(
       <ReleaseWidgetQueries
-        api={api}
         widget={{
           ...releasesWidget,
-          queries: [
-            {
-              ...releasesWidget.queries[0]!,
-              orderby: '-release',
-            },
-          ],
+          queries: [{...releasesWidget.queries[0]!, orderby: '-release'}],
         }}
-        organization={organization}
-        selection={selection}
       >
         {children}
       </ReleaseWidgetQueries>
@@ -906,5 +837,53 @@ describe('Dashboards > ReleaseWidgetQueries', function () {
     });
 
     expect(releasesMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('escapes release versions with spaces and special characters', async () => {
+    const mock = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/metrics/data/',
+      body: MetricsFieldFixture('session.status'),
+    });
+    MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/releases/',
+      body: [
+        {id: 1, version: 'this release has spaces'},
+        {id: 2, version: 'this_release_has_no_spaces'},
+        {id: 3, version: 'this release has (parens)'},
+        {id: 3, version: 'this_release_has_(parens)'},
+      ],
+    });
+    const queries = [
+      {
+        conditions: '',
+        fields: ['count_unique(user)'],
+        aggregates: ['count_unique(user)'],
+        columns: ['release'],
+        name: 'sessions',
+        orderby: '-release',
+      },
+    ];
+
+    const children = jest.fn(() => <div />);
+
+    render(
+      <ReleaseWidgetQueries widget={{...singleQueryWidget, queries}}>
+        {children}
+      </ReleaseWidgetQueries>
+    );
+
+    await waitFor(() => {
+      expect(mock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(mock).toHaveBeenCalledWith(
+      '/organizations/org-slug/metrics/data/',
+      expect.objectContaining({
+        query: expect.objectContaining({
+          query:
+            ' release:["this release has spaces",this_release_has_no_spaces,"this release has (parens)","this_release_has_(parens)"]',
+        }),
+      })
+    );
   });
 });

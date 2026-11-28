@@ -8,19 +8,27 @@ from typing import IO
 
 
 def is_unsafe_path(path: str) -> bool:
-    if os.path.isabs(path):
+    # Normalize backslashes to forward slashes so traversal attacks using
+    # Windows-style separators (e.g. "..\..\..\evil.png") are caught even
+    # when this runs on Linux where os.path.sep is "/".
+    normalized = path.replace("\\", "/")
+    if os.path.isabs(path) or normalized.startswith("/"):
         return True
-    for segment in path.split(os.path.sep):
-        if segment == os.path.pardir:
+    if len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":":
+        return True
+    for segment in normalized.split("/"):
+        if segment == "..":
             return True
     return False
 
 
-def safe_extract_zip(f: str | IO[bytes] | zipfile.ZipFile, path: str) -> None:
-    """Safely extract a given zip file to a path.  The zipfile can either
-    be an open file or a filename.  If the zip is unsafe an exception is
-    raised.
+def safe_extract_zip(f: IO[bytes] | zipfile.ZipFile, path: str) -> None:
+    """Safely extract a given zip file to a path.  The zipfile must be an
+    open file or a ``ZipFile``.  If the zip is unsafe an exception is raised.
     """
+    if isinstance(f, (str, bytes, os.PathLike)):
+        raise TypeError("safe_extract_zip requires an open file, not a path")
+
     with contextlib.ExitStack() as ctx:
         if not isinstance(f, zipfile.ZipFile):
             zf = ctx.enter_context(zipfile.ZipFile(f, "r"))

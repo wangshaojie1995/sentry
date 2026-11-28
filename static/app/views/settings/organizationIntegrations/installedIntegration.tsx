@@ -1,263 +1,278 @@
-import {Component, Fragment} from 'react';
-import {useTheme} from '@emotion/react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
+import {IconDelete} from '@sentry/icons/delete';
+import {IconSettings} from '@sentry/icons/settings';
+import {IconWarning} from '@sentry/icons/warning';
 
-import Access from 'sentry/components/acl/access';
-import {Alert} from 'sentry/components/alert';
-import {Button, LinkButton} from 'sentry/components/button';
-import CircleIndicator from 'sentry/components/circleIndicator';
-import Confirm from 'sentry/components/confirm';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconDelete, IconSettings, IconWarning} from 'sentry/icons';
+import {Alert} from '@sentry/scraps/alert';
+import {Tag} from '@sentry/scraps/badge';
+import {Button, LinkButton} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {Flex} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {Access} from 'sentry/components/acl/access';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {ObjectStatus} from 'sentry/types/core';
-import type {Integration, IntegrationProvider} from 'sentry/types/integrations';
+import type {
+  IntegrationProvider,
+  OrganizationIntegration,
+} from 'sentry/types/integrations';
 import type {Organization} from 'sentry/types/organization';
-import type {IntegrationAnalyticsKey} from 'sentry/utils/analytics/integrations';
+import {getSlackUpgradeModalParams} from 'sentry/utils/integrations/slackUpgradeModalParams';
+import {openGithubPermissionsUpdateModal} from 'sentry/utils/integrations/useAutoOpenPermissionsModal';
 import {getIntegrationStatus} from 'sentry/utils/integrationUtil';
+import {isActiveSuperuser} from 'sentry/utils/isActiveSuperuser';
 
 import {AddIntegrationButton} from './addIntegrationButton';
-import IntegrationItem from './integrationItem';
+import {IntegrationItem} from './integrationItem';
 
 type Props = {
-  integration: Integration;
-  onDisable: (integration: Integration) => void;
-  onRemove: (integration: Integration) => void;
+  integration: OrganizationIntegration;
+  onDisable: (integration: OrganizationIntegration) => void;
+  onRemove: (integration: OrganizationIntegration) => void;
   organization: Organization;
   provider: IntegrationProvider;
-  trackIntegrationAnalytics: (eventKey: IntegrationAnalyticsKey) => void; // analytics callback
+  trackIntegrationAnalytics: (
+    eventKey: 'integrations.uninstall_clicked' | 'integrations.uninstall_completed'
+  ) => void; // analytics callback
   requiresUpgrade?: boolean;
 };
 
-export default class InstalledIntegration extends Component<Props> {
-  handleUninstallClick = () => {
-    this.props.trackIntegrationAnalytics('integrations.uninstall_clicked');
-  };
-
-  getRemovalBodyAndText(aspects: Integration['provider']['aspects']) {
-    if (aspects?.removal_dialog) {
-      return {
-        body: aspects.removal_dialog.body,
-        actionText: aspects.removal_dialog.actionText,
-      };
-    }
+function getRemovalBodyAndText(aspects: OrganizationIntegration['provider']['aspects']) {
+  if (aspects?.removal_dialog) {
     return {
-      body: t(
-        'Deleting this integration will remove any project associated data. This action cannot be undone. Are you sure you want to delete this integration?'
-      ),
-      actionText: t('Delete'),
+      body: aspects.removal_dialog.body,
+      actionText: aspects.removal_dialog.actionText,
     };
   }
+  return {
+    body: t(
+      'Deleting this integration will remove any project associated data such as repositories, external tickets, team links. This will also disable all notifications sent by this integration. This action cannot be undone. Are you sure you want to delete this integration?'
+    ),
+    actionText: t('Delete'),
+  };
+}
 
-  handleRemove(integration: Integration) {
-    this.props.onRemove(integration);
-    this.props.trackIntegrationAnalytics('integrations.uninstall_completed');
-  }
+export function InstalledIntegration({
+  integration,
+  onDisable,
+  onRemove,
+  organization,
+  provider,
+  trackIntegrationAnalytics,
+  requiresUpgrade,
+}: Props) {
+  const integrationStatus = getIntegrationStatus(integration);
 
-  get integrationStatus() {
-    const {integration} = this.props;
-    return getIntegrationStatus(integration);
-  }
+  const handleUninstallClick = () => {
+    trackIntegrationAnalytics('integrations.uninstall_clicked');
+  };
 
-  get removeConfirmProps() {
-    const {integration} = this.props;
-    const {body, actionText} = this.getRemovalBodyAndText(integration.provider.aspects);
+  const handleUpdatePermissionsClick = () => {
+    openGithubPermissionsUpdateModal(integration);
+  };
 
+  const handleRemove = () => {
+    onRemove(integration);
+    trackIntegrationAnalytics('integrations.uninstall_completed');
+  };
+
+  const getRemoveConfirmProps = () => {
+    const {body, actionText} = getRemovalBodyAndText(integration.provider.aspects);
     const message = (
       <Fragment>
-        <Alert type="error" showIcon>
-          {t('Deleting this integration has consequences!')}
-        </Alert>
+        <Alert.Container>
+          <Alert variant="danger">
+            {t('Deleting this integration has consequences!')}
+          </Alert>
+        </Alert.Container>
         {body}
       </Fragment>
     );
-    return {
-      message,
-      confirmText: actionText,
-      onConfirm: () => this.handleRemove(integration),
-    };
-  }
+    return {message, confirmText: actionText, onConfirm: handleRemove};
+  };
 
-  get disableConfirmProps() {
-    const {integration} = this.props;
+  const getDisableConfirmProps = () => {
     const {body, actionText} = integration.provider.aspects.disable_dialog || {};
     const message = (
       <Fragment>
-        <Alert type="error" showIcon>
-          {t('This integration cannot be removed in Sentry')}
-        </Alert>
+        <Alert.Container>
+          <Alert variant="danger">
+            {t('This integration cannot be removed in Sentry')}
+          </Alert>
+        </Alert.Container>
         {body}
       </Fragment>
     );
+    return {message, confirmText: actionText, onConfirm: () => onDisable(integration)};
+  };
 
-    return {
-      message,
-      confirmText: actionText,
-      onConfirm: () => this.props.onDisable(integration),
-    };
-  }
+  const removeConfirmProps =
+    integrationStatus === 'active' && integration.provider.canDisable
+      ? getDisableConfirmProps()
+      : getRemoveConfirmProps();
 
-  render() {
-    const {integration, organization, provider, requiresUpgrade} = this.props;
+  const allowMemberConfiguration = ['github', 'gitlab'].includes(provider.key);
 
-    const removeConfirmProps =
-      this.integrationStatus === 'active' && integration.provider.canDisable
-        ? this.disableConfirmProps
-        : this.removeConfirmProps;
-
-    const allowMemberConfiguration = ['github', 'gitlab'].includes(
-      this.props.provider.key
-    );
-
-    return (
-      <Access access={['org:integrations']}>
-        {({hasAccess}) => {
-          const disableAction = !(hasAccess && this.integrationStatus === 'active');
-          return (
-            <Fragment>
-              <IntegrationItemBox>
-                <IntegrationItem integration={integration} />
-              </IntegrationItemBox>
-              <div>
+  return (
+    <Access access={['org:integrations']}>
+      {({hasAccess}) => {
+        const superuser = isActiveSuperuser();
+        const canUpdate = hasAccess || superuser;
+        const canConfigure = canUpdate && integrationStatus === 'active';
+        const disableAction = !canConfigure;
+        const isPendingDeletion = integrationStatus === 'pending_deletion';
+        return (
+          <Fragment>
+            <IntegrationItemBox>
+              <IntegrationItem
+                integration={integration}
+                requiresUpgrade={requiresUpgrade}
+              />
+            </IntegrationItemBox>
+            <div>
+              {requiresUpgrade && (
                 <Tooltip
-                  disabled={allowMemberConfiguration || hasAccess}
+                  disabled={canUpdate}
                   position="left"
                   title={t(
-                    'You must be an organization owner, manager or admin to configure'
+                    'You must be an organization owner, manager or admin to update'
                   )}
                 >
-                  {requiresUpgrade && (
+                  {provider.key === 'github' ? (
+                    <Button
+                      data-test-id="integration-upgrade-button"
+                      disabled={disableAction}
+                      icon={<IconWarning />}
+                      onClick={handleUpdatePermissionsClick}
+                      variant="primary"
+                      size="sm"
+                    >
+                      {t('Update Now')}
+                    </Button>
+                  ) : (
                     <AddIntegrationButton
                       analyticsParams={{
                         view: 'integrations_directory_integration_detail',
                         already_installed: true,
                       }}
-                      buttonText={t('Update Now')}
+                      modalParams={
+                        provider.key === 'slack'
+                          ? getSlackUpgradeModalParams(integration.missingFeatures)
+                          : undefined
+                      }
+                      buttonText={t('Update %s', provider.name)}
                       data-test-id="integration-upgrade-button"
                       disabled={disableAction}
-                      icon={<IconWarning />}
                       onAddIntegration={() => {}}
                       organization={organization}
                       provider={provider}
-                      priority="primary"
+                      variant="primary"
                       size="sm"
                     />
                   )}
+                </Tooltip>
+              )}
+              {!provider.metadata.aspects?.directEnable && (
+                <Tooltip
+                  disabled={allowMemberConfiguration || hasAccess || superuser}
+                  position="left"
+                  title={t(
+                    'You must be an organization owner, manager or admin to configure'
+                  )}
+                >
                   <StyledLinkButton
-                    borderless
+                    variant="transparent"
                     icon={<IconSettings />}
-                    disabled={!allowMemberConfiguration && disableAction}
+                    disabled={!allowMemberConfiguration && !canConfigure}
                     to={`/settings/${organization.slug}/integrations/${provider.key}/${integration.id}/`}
                     data-test-id="integration-configure-button"
                   >
                     {t('Configure')}
                   </StyledLinkButton>
                 </Tooltip>
-              </div>
-              <div>
-                <Tooltip
-                  disabled={hasAccess}
-                  title={t(
-                    'You must be an organization owner, manager or admin to uninstall'
-                  )}
+              )}
+            </div>
+            <div>
+              <Tooltip
+                disabled={hasAccess}
+                title={t(
+                  'You must be an organization owner, manager or admin to uninstall'
+                )}
+              >
+                <Confirm
+                  priority="danger"
+                  onConfirming={handleUninstallClick}
+                  disabled={!hasAccess || isPendingDeletion}
+                  {...removeConfirmProps}
                 >
-                  <Confirm
-                    priority="danger"
-                    onConfirming={this.handleUninstallClick}
-                    disabled={!hasAccess}
-                    {...removeConfirmProps}
+                  <Button
+                    disabled={!hasAccess || isPendingDeletion}
+                    variant="transparent"
+                    icon={<IconDelete />}
+                    data-test-id="integration-remove-button"
                   >
-                    <StyledButton
-                      disabled={!hasAccess}
-                      borderless
-                      icon={<IconDelete />}
-                      data-test-id="integration-remove-button"
-                    >
-                      {t('Uninstall')}
-                    </StyledButton>
-                  </Confirm>
-                </Tooltip>
-              </div>
-              <StyledIntegrationStatus
-                status={this.integrationStatus}
-                // Let the hook handle the alert for disabled org integrations
-                hideTooltip={integration.organizationIntegrationStatus === 'disabled'}
-              />
-            </Fragment>
-          );
-        }}
-      </Access>
-    );
-  }
+                    {t('Uninstall')}
+                  </Button>
+                </Confirm>
+              </Tooltip>
+            </div>
+            <IntegrationStatus
+              status={integrationStatus}
+              // Let the hook handle the alert for disabled org integrations
+              hideTooltip={integration.organizationIntegrationStatus === 'disabled'}
+            />
+          </Fragment>
+        );
+      }}
+    </Access>
+  );
 }
 
-const StyledButton = styled(Button)`
-  color: ${p => p.theme.gray300};
-`;
-
 const StyledLinkButton = styled(LinkButton)`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const IntegrationItemBox = styled('div')`
   flex: 1;
 `;
 
-function IntegrationStatus(
-  props: React.HTMLAttributes<HTMLDivElement> & {
-    status: ObjectStatus;
-    hideTooltip?: boolean;
-  }
-) {
-  const theme = useTheme();
-  const {status, hideTooltip, ...p} = props;
-  const color = status === 'active' ? theme.success : theme.gray300;
-  const inner = (
-    <div {...p}>
-      <CircleIndicator size={6} color={color} />
-      <IntegrationStatusText data-test-id="integration-status">{`${
-        status === 'active'
-          ? t('enabled')
-          : status === 'pending_deletion'
-            ? t('pending deletion')
-            : status === 'disabled'
-              ? t('disabled')
-              : t('unknown')
-      }`}</IntegrationStatusText>
-    </div>
-  );
-  return hideTooltip ? (
-    inner
-  ) : (
+function IntegrationStatus({
+  status,
+  hideTooltip,
+}: {
+  status: ObjectStatus;
+  hideTooltip?: boolean;
+}) {
+  const label = {
+    active: <Tag variant="success">{t('enabled')}</Tag>,
+    pending_deletion: <Tag variant="info">{t('pending deletion')}</Tag>,
+    disabled: <Tag variant="muted">{t('disabled')}</Tag>,
+    deletion_in_progress: <Tag variant="muted">{t('unknown')}</Tag>,
+  }[status] ?? <Tag variant="muted">{t('unknown')}</Tag>;
+
+  return (
     <Tooltip
+      disabled={hideTooltip}
       title={
         status === 'active'
           ? t('This integration can be disabled by clicking the Uninstall button')
           : status === 'disabled'
             ? t('This integration has been disconnected from the external provider')
-            : t('This integration is pending deletion.')
+            : t('Deletion takes a few minutes to complete.')
       }
+      skipWrapper
     >
-      {inner}
+      <Flex align="center">
+        <IntegrationStatusText data-test-id="integration-status">
+          {label}
+        </IntegrationStatusText>
+      </Flex>
     </Tooltip>
   );
 }
 
-const StyledIntegrationStatus = styled(IntegrationStatus)`
-  display: flex;
-  align-items: center;
-  color: ${p => p.theme.gray300};
-  font-weight: light;
-  text-transform: capitalize;
-  &:before {
-    content: '|';
-    color: ${p => p.theme.gray200};
-    margin-right: ${space(1)};
-    font-weight: ${p => p.theme.fontWeightNormal};
-  }
-`;
-
 const IntegrationStatusText = styled('div')`
-  margin: 0 ${space(0.75)} 0 ${space(0.5)};
+  margin: 0 ${p => p.theme.space.sm} 0 ${p => p.theme.space.xs};
 `;

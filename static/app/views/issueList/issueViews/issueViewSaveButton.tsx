@@ -1,0 +1,214 @@
+import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
+
+import {Button, ButtonBar} from '@sentry/scraps/button';
+import {DropdownMenu} from '@sentry/scraps/dropdownMenu';
+import {useModal} from '@sentry/scraps/modal';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+import {toast} from '@sentry/scraps/toast';
+
+import {Feature} from 'sentry/components/acl/feature';
+import {FeatureDisabled} from 'sentry/components/acl/featureDisabled';
+import {Hovercard} from 'sentry/components/hovercard';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import {t} from 'sentry/locale';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {useUser} from 'sentry/utils/useUser';
+import {useUpdateGroupSearchView} from 'sentry/views/issueList/mutations/useUpdateGroupSearchView';
+import type {IssueSortOptions} from 'sentry/views/issueList/utils';
+
+import {createIssueViewFromUrl} from './createIssueViewFromUrl';
+import {CreateIssueViewModal} from './createIssueViewModal';
+import {getIssueViewQueryParams} from './getIssueViewQueryParams';
+import {useIssueViewUnsavedChanges} from './useIssueViewUnsavedChanges';
+import {useSelectedGroupSearchView} from './useSelectedGroupSeachView';
+import {canEditIssueView} from './utils';
+
+type IssueViewSaveButtonProps = {query: string; sort: IssueSortOptions};
+
+function SegmentedIssueViewSaveButton({
+  openCreateIssueViewModal,
+}: {
+  openCreateIssueViewModal: () => void;
+}) {
+  const organization = useOrganization();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const {hasUnsavedChanges} = useIssueViewUnsavedChanges();
+  const {data: view} = useSelectedGroupSearchView();
+  const {mutate: updateGroupSearchView, isPending: isSaving} = useUpdateGroupSearchView();
+  const user = useUser();
+  const canEdit = view
+    ? canEditIssueView({user, groupSearchView: view, organization})
+    : false;
+  const discardUnsavedChanges = () => {
+    if (view) {
+      trackAnalytics('issue_views.reset.clicked', {organization});
+      navigate({pathname: location.pathname, query: getIssueViewQueryParams({view})});
+    }
+  };
+
+  const saveView = () => {
+    if (view) {
+      trackAnalytics('issue_views.save.clicked', {organization, source: 'button'});
+      updateGroupSearchView(
+        {
+          id: view.id,
+          name: view.name,
+          ...createIssueViewFromUrl({query: location.query}),
+        },
+        {
+          onSuccess: () => {
+            toast.success(t('Saved changes'));
+          },
+        }
+      );
+    }
+  };
+
+  return (
+    <Feature
+      features="organizations:issue-views"
+      overrideName="feature-disabled:issue-views"
+      renderDisabled={props => (
+        <Hovercard
+          body={
+            <FeatureDisabled
+              features={props.features}
+              hideHelpToggle
+              featureName={t('Issue Views')}
+            />
+          }
+        >
+          {typeof props.children === 'function' ? props.children(props) : props.children}
+        </Hovercard>
+      )}
+    >
+      {({hasFeature}) => (
+        <ButtonBar>
+          <PrimarySaveButton
+            variant="primary"
+            data-test-id={hasUnsavedChanges ? 'save-button-unsaved' : 'save-button'}
+            onClick={() => {
+              if (canEdit) {
+                saveView();
+              } else {
+                openCreateIssueViewModal();
+              }
+            }}
+            disabled={isSaving || !hasFeature}
+          >
+            {canEdit ? t('Save') : t('Save as')}
+          </PrimarySaveButton>
+          <DropdownMenu
+            items={[
+              {
+                key: 'reset',
+                label: t('Reset'),
+                disabled: !hasUnsavedChanges,
+                onAction: () => {
+                  discardUnsavedChanges();
+                },
+              },
+              {
+                key: 'save-as',
+                label: t('Save as new view'),
+                onAction: () => {
+                  openCreateIssueViewModal();
+                },
+                hidden: !canEdit,
+              },
+            ]}
+            trigger={props => (
+              <DropdownTrigger
+                {...props}
+                disabled={!hasFeature || isSaving}
+                icon={<IconChevron direction="down" />}
+                aria-label={t('More save options')}
+                variant="primary"
+              />
+            )}
+            position="bottom-end"
+          />
+        </ButtonBar>
+      )}
+    </Feature>
+  );
+}
+
+export function IssueViewSaveButton({query, sort}: IssueViewSaveButtonProps) {
+  const {openModal} = useModal();
+
+  const {viewId} = useParams();
+  const {selection} = usePageFilters();
+  const {data: view} = useSelectedGroupSearchView();
+  const organization = useOrganization();
+
+  const openCreateIssueViewModal = () => {
+    trackAnalytics('issue_views.save_as.clicked', {organization, source: 'button'});
+    openModal(props => (
+      <CreateIssueViewModal
+        {...props}
+        analyticsSurface={viewId ? 'issue-view-details' : 'issues-feed'}
+        name={view ? `${view.name} (Copy)` : undefined}
+        query={query}
+        querySort={sort}
+        projects={selection.projects}
+        environments={selection.environments}
+        timeFilters={selection.datetime}
+      />
+    ));
+  };
+
+  if (!viewId) {
+    return (
+      <Feature
+        features="organizations:issue-views"
+        overrideName="feature-disabled:issue-views"
+        renderDisabled={props => (
+          <Hovercard
+            body={
+              <FeatureDisabled
+                features={props.features}
+                hideHelpToggle
+                featureName={t('Issue Views')}
+              />
+            }
+          >
+            {typeof props.children === 'function'
+              ? props.children(props)
+              : props.children}
+          </Hovercard>
+        )}
+      >
+        {({hasFeature}) => (
+          <Button
+            variant="primary"
+            onClick={openCreateIssueViewModal}
+            disabled={!hasFeature}
+          >
+            {t('Save as')}
+          </Button>
+        )}
+      </Feature>
+    );
+  }
+
+  return (
+    <SegmentedIssueViewSaveButton openCreateIssueViewModal={openCreateIssueViewModal} />
+  );
+}
+
+const PrimarySaveButton = Button;
+
+const DropdownTrigger = styled(OverlayTrigger.IconButton)`
+  box-shadow: none;
+  border-radius: 0 ${p => p.theme.radius.md} ${p => p.theme.radius.md} 0;
+  padding-left: ${p => p.theme.space.md};
+  padding-right: ${p => p.theme.space.md};
+  border-left: none;
+`;

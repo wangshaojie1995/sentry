@@ -1,68 +1,55 @@
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import ProjectCspReports from 'sentry/views/settings/projectSecurityHeaders/csp';
+import ProjectCspReports from './csp';
 
-describe('ProjectCspReports', function () {
+describe('ProjectCspReports', () => {
   const {project, organization} = initializeOrg();
 
   const projectUrl = `/projects/${organization.slug}/${project.slug}/`;
 
-  beforeEach(function () {
+  const initialRouterConfig = {
+    location: {
+      pathname: `/settings/${organization.slug}/projects/${project.slug}/settings/security-headers/csp/`,
+    },
+    route: '/settings/:orgId/projects/:projectId/settings/security-headers/csp/',
+  };
+
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
       url: `/projects/${organization.slug}/${project.slug}/keys/`,
       method: 'GET',
       body: [],
     });
-    MockApiClient.addMockResponse({
-      url: projectUrl,
-      method: 'GET',
-      body: {
-        options: {},
-      },
-    });
+    MockApiClient.addMockResponse({url: projectUrl, method: 'GET', body: {options: {}}});
   });
 
-  it('renders', async function () {
-    render(<ProjectCspReports />, {
-      organization,
-    });
+  it('renders', async () => {
+    render(<ProjectCspReports />, {organization, initialRouterConfig});
 
-    // Renders the loading indication initially
-    expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
-
-    // Heading
-    expect(
-      await screen.findByText('Content Security Policy', {selector: 'h4'})
-    ).toBeInTheDocument();
+    // Panel heading
+    expect(await screen.findByText('About')).toBeInTheDocument();
   });
 
-  it('renders loading error', async function () {
+  it('renders loading error', async () => {
     MockApiClient.addMockResponse({
       url: projectUrl,
       method: 'GET',
       statusCode: 400,
       body: {},
     });
-    render(<ProjectCspReports />, {
-      organization,
-    });
+    render(<ProjectCspReports />, {organization, initialRouterConfig});
 
     expect(
       await screen.findByText('There was an error loading data.')
     ).toBeInTheDocument();
   });
 
-  it('can enable default ignored sources', async function () {
-    render(<ProjectCspReports />, {
-      organization,
-    });
+  it('can enable default ignored sources', async () => {
+    render(<ProjectCspReports />, {organization, initialRouterConfig});
 
-    const mock = MockApiClient.addMockResponse({
-      url: projectUrl,
-      method: 'PUT',
-    });
+    const mock = MockApiClient.addMockResponse({url: projectUrl, method: 'PUT'});
 
     expect(mock).not.toHaveBeenCalled();
 
@@ -74,24 +61,15 @@ describe('ProjectCspReports', function () {
       projectUrl,
       expect.objectContaining({
         method: 'PUT',
-        data: {
-          options: {
-            'sentry:csp_ignored_sources_defaults': true,
-          },
-        },
+        data: {options: {'sentry:csp_ignored_sources_defaults': true}},
       })
     );
   });
 
-  it('can set additional ignored sources', async function () {
-    render(<ProjectCspReports />, {
-      organization,
-    });
+  it('can set additional ignored sources', async () => {
+    render(<ProjectCspReports />, {organization, initialRouterConfig});
 
-    const mock = MockApiClient.addMockResponse({
-      url: projectUrl,
-      method: 'PUT',
-    });
+    const mock = MockApiClient.addMockResponse({url: projectUrl, method: 'PUT'});
 
     expect(mock).not.toHaveBeenCalled();
 
@@ -109,9 +87,7 @@ describe('ProjectCspReports', function () {
         method: 'PUT',
         data: {
           // XXX: Org details endpoints accept these multiline inputs as a list, where as it looks like project details accepts it as a string with newlines
-          options: {
-            'sentry:csp_ignored_sources': `test\ntest2`,
-          },
+          options: {'sentry:csp_ignored_sources': 'test\ntest2'},
         },
       })
     );

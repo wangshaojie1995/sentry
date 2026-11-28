@@ -1,76 +1,98 @@
-import styled from '@emotion/styled';
+import {
+  BreadcrumbList,
+  type BreadcrumbCurrentItem,
+  type BreadcrumbListProps,
+} from '@sentry/scraps/breadcrumbList';
+import {DrawerBody} from '@sentry/scraps/drawer';
+import {InputGroup} from '@sentry/scraps/input';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
 
-import {Breadcrumbs as NavigationBreadcrumbs} from 'sentry/components/breadcrumbs';
-import {DrawerBody, DrawerHeader} from 'sentry/components/globalDrawer/components';
-import {InputGroup} from 'sentry/components/inputGroup';
-import {space} from 'sentry/styles/space';
-import {MIN_NAV_HEIGHT} from 'sentry/views/issueDetails/streamline/eventTitle';
+import {t} from 'sentry/locale';
+import {PRIMARY_HEADER_HEIGHT} from 'sentry/views/navigation/constants';
 
-export const Header = styled('h3')`
-  display: block;
-  font-size: ${p => p.theme.fontSizeExtraLarge};
-  font-weight: ${p => p.theme.fontWeightBold};
-  margin: 0;
-`;
+export const SearchInput = InputGroup.Input;
 
-export const SearchInput = styled(InputGroup.Input)`
-  border: 0;
-  box-shadow: unset;
-  color: inherit;
-`;
+interface DrawerBreadcrumbsProps {
+  current: BreadcrumbCurrentItem;
+  items?: BreadcrumbListProps['items'];
+}
 
-export const NavigationCrumbs = styled(NavigationBreadcrumbs)`
-  margin: 0;
-  padding: 0;
-`;
+/**
+ * Breadcrumbs for drawers and panels. The page already owns the `<h1>` in the
+ * TopBar, so the current location renders without a heading. Unlike the TopBar
+ * trail, these are rendered in a `<nav>` landmark.
+ */
+export function DrawerBreadcrumbs({items = [], current}: DrawerBreadcrumbsProps) {
+  return (
+    <Flex containerType="inline-size" align="center" flex="1" minWidth="0">
+      <Flex as="nav" aria-label={t('Breadcrumbs')} align="center" gap="sm" minWidth="0">
+        {items.length > 0 ? (
+          <Flex minWidth="0" flex="0 1 auto">
+            <BreadcrumbList items={items} />
+          </Flex>
+        ) : null}
+        <Flex minWidth="0">
+          <BreadcrumbList.Current item={current} />
+        </Flex>
+      </Flex>
+    </Flex>
+  );
+}
 
-export const CrumbContainer = styled('div')`
-  display: flex;
-  gap: ${space(1)};
-  align-items: center;
-`;
+export function EventDrawerContainer({children}: {children: React.ReactNode}) {
+  return <Stack height="100%">{children}</Stack>;
+}
 
-export const ShortId = styled('div')`
-  font-family: ${p => p.theme.text.family};
-  font-size: ${p => p.theme.fontSizeMedium};
-  line-height: 1;
-`;
+interface EventNavigatorProps {
+  /**
+   * The drawer's main control: its search, or its main filter or selector when
+   * it has no search. Fills the space on the left; content keeps its natural
+   * width unless it stretches itself.
+   */
+  leadingItems?: React.ReactNode;
+  /**
+   * Secondary controls and actions, such as sorting, pickers, export, or links
+   * to another view. Always right-aligned, even when they are the only control.
+   */
+  trailingItems?: React.ReactNode;
+}
 
-export const EventDrawerContainer = styled('div')`
-  height: 100%;
-  display: grid;
-  grid-template-rows: auto auto 1fr;
-`;
+/**
+ * The toolbar between the drawer header and the drawer body.
+ */
+export function EventNavigator({leadingItems, trailingItems}: EventNavigatorProps) {
+  return (
+    <Flex
+      align="center"
+      gap="md"
+      padding="0 2xl"
+      height={`${PRIMARY_HEADER_HEIGHT}px`}
+      background="primary"
+      borderBottom="primary"
+      flexShrink={0}
+    >
+      {leadingItems ? (
+        <Container flex="1" minWidth="0">
+          {leadingItems}
+        </Container>
+      ) : null}
+      {trailingItems ? (
+        <Flex align="center" gap="md" flexShrink={0} marginLeft="auto">
+          {trailingItems}
+        </Flex>
+      ) : null}
+    </Flex>
+  );
+}
 
-export const EventDrawerHeader = styled(DrawerHeader)`
-  position: unset;
-  max-height: ${MIN_NAV_HEIGHT}px;
-  box-shadow: none;
-  border-bottom: 1px solid ${p => p.theme.border};
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
-`;
-
-export const EventNavigator = styled('div')`
-  display: grid;
-  grid-template-columns: 1fr auto;
-  align-items: center;
-  column-gap: ${space(1)};
-  padding: ${space(0.75)} 24px;
-  background: ${p => p.theme.background};
-  z-index: 1;
-  min-height: ${MIN_NAV_HEIGHT}px;
-  box-shadow: ${p => p.theme.translucentBorder} 0 1px;
-`;
-
-export const EventDrawerBody = styled(DrawerBody)`
-  overflow: auto;
-  overscroll-behavior: contain;
-  /* Move the scrollbar to the left edge */
-  scroll-margin: 0 ${space(2)};
-  direction: rtl;
-  * {
-    direction: ltr;
-  }
-`;
+/**
+ * The scrollable content of an event drawer. Fills the remaining height of the
+ * `EventDrawerContainer`, so the header and navigator stay in place.
+ */
+export function EventDrawerBody(props: React.ComponentProps<typeof DrawerBody>) {
+  return (
+    <Stack gap="xl" flex="1" minHeight="0" overflow="auto" overscrollBehavior="contain">
+      {stackProps => <DrawerBody {...props} {...stackProps} />}
+    </Stack>
+  );
+}

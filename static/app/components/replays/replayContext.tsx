@@ -1,24 +1,36 @@
-import {createContext, useCallback, useContext, useEffect, useRef, useState} from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from 'react';
 import {useTheme} from '@emotion/react';
-import {Replayer, ReplayerEvents} from '@sentry-internal/rrweb';
+import * as Sentry from '@sentry/react';
+import {Replayer, ReplayerEvents} from '@sentry/rrweb';
+import type {Mirror} from '@sentry/rrweb-snapshot';
+import isEqual from 'lodash/isEqual';
 
-import useReplayHighlighting from 'sentry/components/replays/useReplayHighlighting';
-import {VideoReplayerWithInteractions} from 'sentry/components/replays/videoReplayerWithInteractions';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import clamp from 'sentry/utils/number/clamp';
-import type useInitialOffsetMs from 'sentry/utils/replays/hooks/useInitialTimeOffsetMs';
-import useTouchEventsCheck from 'sentry/utils/replays/playback/hooks/useTouchEventsCheck';
+import {resolveHostname} from 'sentry/utils/api/resolveHostname';
+import {clamp} from 'sentry/utils/number/clamp';
+import type {useInitialTimeOffsetMs} from 'sentry/utils/replays/hooks/useInitialTimeOffsetMs';
+import {useTouchEventsCheck} from 'sentry/utils/replays/playback/hooks/useTouchEventsCheck';
 import {useReplayPrefs} from 'sentry/utils/replays/playback/providers/replayPreferencesContext';
 import {ReplayCurrentTimeContextProvider} from 'sentry/utils/replays/playback/providers/useCurrentHoverTime';
-import type ReplayReader from 'sentry/utils/replays/replayReader';
-import type {Dimensions} from 'sentry/utils/replays/types';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePrevious from 'sentry/utils/usePrevious';
-import useProjectFromId from 'sentry/utils/useProjectFromId';
-import useRAF from 'sentry/utils/useRAF';
+import type {ReplayReader} from 'sentry/utils/replays/replayReader';
+import type {Dimensions, RecordingFrame} from 'sentry/utils/replays/types';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {usePrevious} from 'sentry/utils/usePrevious';
+import {useProjectFromId} from 'sentry/utils/useProjectFromId';
+import {useRAF} from 'sentry/utils/useRAF';
 import {useUser} from 'sentry/utils/useUser';
 
-import {CanvasReplayerPlugin} from './canvasReplayerPlugin';
+import {canvasReplayerPlugin} from './canvasReplayerPlugin';
+import {useReplayHighlighting} from './useReplayHighlighting';
+import {VideoReplayerWithInteractions} from './videoReplayerWithInteractions';
 
 type RootElem = null | HTMLDivElement;
 
@@ -29,6 +41,7 @@ type HighlightCallbacks = ReturnType<typeof useReplayHighlighting>;
 // Instead only expose methods that wrap `Replayer` and manage state.
 interface ReplayPlayerContextProps extends HighlightCallbacks {
   /**
+   * DEPRECATED - use `useAnalyticsArea` instead.
    * The context in which the replay is being viewed.
    */
   analyticsContext: string;
@@ -50,6 +63,11 @@ interface ReplayPlayerContextProps extends HighlightCallbacks {
    * The speed is automatically determined by the length of each idle period
    */
   fastForwardSpeed: number;
+
+  /**
+   * Returns the replay DOM mirror
+   */
+  getMirror: () => Mirror | null;
 
   /**
    * Set to true while the library is reconstructing the DOM
@@ -85,7 +103,6 @@ interface ReplayPlayerContextProps extends HighlightCallbacks {
   /**
    * The core replay data
    */
-  replay: ReplayReader | null;
 
   /**
    * Restart the replay
@@ -93,7 +110,7 @@ interface ReplayPlayerContextProps extends HighlightCallbacks {
   restart: () => void;
 
   /**
-   * Jump the video to a specific time
+   * Jump the video to a specific time. Input is in ms.
    */
   setCurrentTime: (time: number) => void;
 
@@ -127,15 +144,16 @@ const ReplayPlayerContext = createContext<ReplayPlayerContextProps>({
   isPlaying: false,
   isVideoReplay: false,
   removeHighlight: () => {},
-  replay: null,
   restart: () => {},
   setCurrentTime: () => {},
   setRoot: () => {},
   togglePlayPause: () => {},
+  getMirror: () => null,
 });
 
 type Props = {
   /**
+   * DEPRECATED - use `useAnalyticsArea` instead.
    * The context in which the replay is being viewed.
    * Attached to certain analytics events.
    */
@@ -158,13 +176,44 @@ type Props = {
   /**
    * Time, in seconds, when the video should start
    */
-  initialTimeOffsetMs?: ReturnType<typeof useInitialOffsetMs>;
-
-  /**
-   * Override return fields for testing
-   */
-  value?: Partial<ReplayPlayerContextProps>;
+  initialTimeOffsetMs?: ReturnType<typeof useInitialTimeOffsetMs>;
 };
+
+/**
+ * Rebuilding the `ReplayReader` re-collects the rrweb frames into a new array,
+ * so a reference check reports new events whenever unrelated replay data
+ * changes — errors and feedback events keep paging in after the player has
+ * mounted. Acting on that tears down the `Replayer` and restarts playback at
+ * 0:00 while the user is watching.
+ *
+ * Recorded frames carry over by reference; only the few frames the reader
+ * synthesizes around them are rebuilt, and those compare cheaply because they
+ * are tiny or share their payloads with the frames they were derived from.
+ *
+ * The comparison skips `delay`: rrweb's `Replayer` writes it onto every frame
+ * it holds once playback starts, so a freshly synthesized frame never matches
+ * the copy the running `Replayer` holds.
+ */
+function hasSameFrames(
+  events: undefined | RecordingFrame[],
+  oldEvents: undefined | RecordingFrame[]
+) {
+  if (events === oldEvents) {
+    return true;
+  }
+  if (!events || !oldEvents || events.length !== oldEvents.length) {
+    return false;
+  }
+  return events.every((frame, i) => {
+    const oldFrame = oldEvents[i]!;
+    return (
+      frame === oldFrame ||
+      (frame.type === oldFrame.type &&
+        frame.timestamp === oldFrame.timestamp &&
+        isEqual(frame.data, oldFrame.data))
+    );
+  });
+}
 
 function useCurrentTime(callback: () => number) {
   const [currentTime, setCurrentTime] = useState(0);
@@ -179,7 +228,6 @@ export function Provider({
   isFetching,
   replay,
   autoStart,
-  value = {},
 }: Props) {
   const user = useUser();
   const organization = useOrganization();
@@ -194,11 +242,11 @@ export function Provider({
   const theme = useTheme();
   const oldEvents = usePrevious(events);
   // Note we have to check this outside of hooks, see `usePrevious` comments
-  const hasNewEvents = events !== oldEvents;
-  const replayerRef = useRef<Replayer>(null);
-  const [dimensions, setDimensions] = useState<Dimensions>({height: 0, width: 0});
+  const hasNewEvents = !hasSameFrames(events, oldEvents);
+  const replayerRef = useRef<Replayer | null>(null);
+  const [dimensions, setDimensions] = useState({height: 0, width: 0});
   const [isPlaying, setIsPlaying] = useState(false);
-  const [finishedAtMS, setFinishedAtMS] = useState<number>(-1);
+  const [finishedAtMS, setFinishedAtMS] = useState(-1);
 
   const [fastForwardSpeed, setFFSpeed] = useState(0);
   const [buffer, setBufferTime] = useState({target: -1, previous: -1});
@@ -223,6 +271,7 @@ export function Provider({
     []
   );
 
+  // oxlint-disable-next-line react/refs
   const isFinished = getCurrentPlayerTime() === finishedAtMS;
   const setReplayFinished = useCallback(() => {
     setFinishedAtMS(getCurrentPlayerTime());
@@ -324,12 +373,25 @@ export function Provider({
         return;
       }
 
+      // rrweb's Replayer throws with fewer than 2 events. On the replay details
+      // page this happens when navigating to a replay whose segments failed to
+      // load or are empty: ReplayLoadingState handles that case, but it renders
+      // below this context, so it can't stop a Replayer that's already mounted
+      // from being rebuilt. Restructuring the contexts a replay needs, so that
+      // ReplayLoadingState sits above ReplayContext and its error handling
+      // gates player initialization, would make this guard unnecessary.
+      if (events.length < 2) {
+        replayerRef.current?.destroy();
+        replayerRef.current = null;
+        return;
+      }
+
       if (replayerRef.current) {
         if (!hasNewEvents) {
           return;
         }
 
-        if (replayerRef.current.iframe.contentDocument?.body.childElementCount === 0) {
+        if (replayerRef.current.iframe.contentDocument?.body?.childElementCount === 0) {
           // If this is true, then no need to clear old iframe as nothing was rendered
           return;
         }
@@ -344,15 +406,14 @@ export function Provider({
       const inst = new Replayer(events, {
         root,
         blockClass: 'sentry-block',
+        showWarning: false,
         mouseTail: {
           duration: 0.75 * 1000,
           lineCap: 'round',
           lineWidth: 2,
-          strokeStyle: theme.purple200,
+          strokeStyle: theme.tokens.border.accent.moderate,
         },
-        plugins: organization.features.includes('session-replay-enable-canvas-replayer')
-          ? [CanvasReplayerPlugin(events)]
-          : [],
+        plugins: [canvasReplayerPlugin(events)],
         skipInactive: initialPrefsRef.current.isSkippingInactive,
         speed: initialPrefsRef.current.playbackSpeed,
       });
@@ -373,7 +434,6 @@ export function Provider({
       // `.current` is marked as readonly, but it's safe to set the value from
       // inside a `useEffect` hook.
       // See: https://reactjs.org/docs/hooks-faq.html#is-there-something-like-instance-variables
-      // @ts-expect-error TS(2540): Cannot assign to 'current' because it is a read-on... Remove this comment to see the full error message
       replayerRef.current = inst;
 
       applyInitialOffset();
@@ -383,9 +443,8 @@ export function Provider({
       events,
       hasNewEvents,
       isFetching,
-      organization.features,
       setReplayFinished,
-      theme.purple200,
+      theme.tokens.border.accent.moderate,
     ]
   );
 
@@ -407,9 +466,9 @@ export function Provider({
       const inst = new VideoReplayerWithInteractions({
         // video specific
         videoEvents,
-        videoApiPrefix: `/api/0/projects/${
-          organization.slug
-        }/${projectSlug}/replays/${replay?.getReplay().id}/videos/`,
+        videoApiPrefix: resolveHostname(
+          `/api/0/projects/${organization.slug}/${projectSlug}/replays/${replay?.getReplay().id}/videos/`
+        ),
         start: startTimestampMs,
         onFinished: setReplayFinished,
         onLoaded: event => {
@@ -417,10 +476,7 @@ export function Provider({
           if (!videoHeight || !videoWidth) {
             return;
           }
-          setDimensions({
-            height: videoHeight,
-            width: videoWidth,
-          });
+          setDimensions({height: videoHeight, width: videoWidth});
         },
         onBuffer: buffering => {
           setVideoBuffering(buffering);
@@ -474,8 +530,29 @@ export function Provider({
     }
   }, [getCurrentPlayerTime, isPlaying, prefs.playbackSpeed]);
 
+  const replayId = replay?.getReplay().id;
+  const projectId = replay?.getReplay().project_id;
+
+  const onLoadAllEvents = useEffectEvent(() => {
+    const attributes = {projectId: String(projectId), replayId};
+
+    Sentry.metrics.distribution('replay.eventCount', events?.length ?? 0, {attributes});
+
+    Sentry.metrics.distribution('replay.videoEventCount', videoEvents?.length ?? 0, {
+      attributes,
+    });
+  });
+
+  useEffect(() => {
+    if (isFetching || !replayId) {
+      return;
+    }
+
+    onLoadAllEvents();
+  }, [replayId, isFetching]);
+
   const togglePlayPause = useCallback(
-    (play: boolean) => {
+    (play: boolean, {seek = true} = {}) => {
       const replayer = replayerRef.current;
       if (!replayer) {
         return;
@@ -483,8 +560,10 @@ export function Provider({
 
       if (play) {
         replayer.play(getCurrentPlayerTime());
-      } else {
+      } else if (seek) {
         replayer.pause(getCurrentPlayerTime());
+      } else {
+        replayer.pause();
       }
       setIsPlaying(play);
 
@@ -499,10 +578,18 @@ export function Provider({
     [organization, user.email, analyticsContext, getCurrentPlayerTime, isVideoReplay]
   );
 
+  // Pause the replay when the tab loses focus
   useEffect(() => {
+    if (!isPlaying) {
+      return () => {};
+    }
+
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible' && replayerRef.current) {
-        togglePlayPause(false);
+        togglePlayPause(false, {seek: isVideoReplay});
+        // Pausing without a seek skips rrweb's `backToNormal()`, so `SkipEnd`
+        // never fires to clear this
+        setFFSpeed(0);
       }
     };
 
@@ -511,19 +598,24 @@ export function Provider({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [togglePlayPause]);
+  }, [togglePlayPause, isPlaying, isVideoReplay]);
 
   // Initialize replayer for Video Replays
   useEffect(() => {
     const instance =
-      isVideoReplay && rootEl && !replayerRef.current && initVideoRoot(rootEl);
+      isVideoReplay &&
+      rootEl &&
+      !replay?.isFetching() &&
+      !replayerRef.current &&
+      initVideoRoot(rootEl);
 
     return () => {
       if (instance && !rootEl) {
         instance.destroy();
       }
     };
-  }, [rootEl, isVideoReplay, initVideoRoot, videoEvents]);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
+  }, [rootEl, isVideoReplay, initVideoRoot, videoEvents, replay]);
 
   // For non-video (e.g. rrweb) replays, initialize the player
   useEffect(() => {
@@ -543,7 +635,6 @@ export function Provider({
     return () => {
       if (rootEl && replayerRef.current) {
         replayerRef.current.destroy();
-        // @ts-expect-error TS(2540): Cannot assign to 'current' because it is a read-on... Remove this comment to see the full error message
         replayerRef.current = null;
       }
     };
@@ -585,13 +676,14 @@ export function Provider({
 
   useEffect(() => {
     if (!isBuffering && buffer.target !== -1) {
+      // oxlint-disable-next-line react/set-state-in-effect
       setBufferTime({target: -1, previous: -1});
     }
   }, [isBuffering, buffer.target]);
 
   return (
     <ReplayCurrentTimeContextProvider>
-      <ReplayPlayerContext.Provider
+      <ReplayPlayerContext
         value={{
           analyticsContext,
           clearAllHighlights,
@@ -607,15 +699,14 @@ export function Provider({
           isFinished,
           isPlaying,
           removeHighlight,
-          replay,
           restart,
           setCurrentTime,
           togglePlayPause,
-          ...value,
+          getMirror: () => replayerRef.current?.getMirror() ?? null,
         }}
       >
         {children}
-      </ReplayPlayerContext.Provider>
+      </ReplayPlayerContext>
     </ReplayCurrentTimeContextProvider>
   );
 }

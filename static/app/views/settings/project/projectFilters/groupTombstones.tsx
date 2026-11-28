@@ -1,28 +1,44 @@
 import {Fragment} from 'react';
-import styled from '@emotion/styled';
+import {IconDelete} from '@sentry/icons/delete';
+import {useMutation, useQuery} from '@tanstack/react-query';
 
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
-import Access from 'sentry/components/acl/access';
-import Avatar from 'sentry/components/avatar';
-import {Button} from 'sentry/components/button';
-import Confirm from 'sentry/components/confirm';
-import EmptyMessage from 'sentry/components/emptyMessage';
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import EventOrGroupHeader from 'sentry/components/eventOrGroupHeader';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Pagination from 'sentry/components/pagination';
-import Panel from 'sentry/components/panels/panel';
-import PanelItem from 'sentry/components/panels/panelItem';
-import {IconDelete} from 'sentry/icons';
+import {UserAvatar} from '@sentry/scraps/avatar';
+import {Button} from '@sentry/scraps/button';
+import {Confirm} from '@sentry/scraps/confirm';
+import {Pagination} from '@sentry/scraps/pagination';
+import type {TableColumnConfig} from '@sentry/scraps/table';
+import {Heading} from '@sentry/scraps/text';
+import {toast} from '@sentry/scraps/toast';
+
+import {Access} from 'sentry/components/acl/access';
+import {Count} from 'sentry/components/count';
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {EventMessage} from 'sentry/components/events/eventMessage';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {Panel} from 'sentry/components/panels/panel';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
+import {TimeSince} from 'sentry/components/timeSince';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {GroupTombstone} from 'sentry/types/group';
 import type {Project} from 'sentry/types/project';
-import {useApiQuery} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
+import {apiOptions, selectJsonWithHeaders} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {defined} from 'sentry/utils/defined';
+import {getMessage, getTitle} from 'sentry/utils/events';
+import {getPaginationProps} from 'sentry/utils/pagination';
+import {fetchMutation} from 'sentry/utils/queryClient';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
+
+const TOMBSTONE_COLUMNS: TableColumnConfig[] = [
+  {key: 'issue', width: 'minmax(220px, 1fr)'},
+  {key: 'dateDiscarded', width: 'max-content'},
+  {key: 'lastSeen', width: 'max-content'},
+  {key: 'events', width: 'max-content'},
+  {key: 'member', width: 'max-content'},
+  {key: 'actions', width: 'max-content'},
+];
 
 interface GroupTombstoneRowProps {
   data: GroupTombstone;
@@ -32,26 +48,57 @@ interface GroupTombstoneRowProps {
 
 function GroupTombstoneRow({data, disabled, onUndiscard}: GroupTombstoneRowProps) {
   const actor = data.actor;
+  const tombstone = {...data, isTombstone: true as const};
+  const {title} = getTitle(tombstone);
 
   return (
-    <PanelItem center>
-      <StyledBox>
-        <EventOrGroupHeader
-          hideIcons
-          data={{...data, isTombstone: true}}
-          source="group-tombstome"
-        />
-      </StyledBox>
-      <AvatarContainer>
-        {actor && (
-          <Avatar
+    <SimpleTable.Row>
+      <SimpleTable.RowCell>
+        <div>
+          <Heading as="h5" size="lg">
+            {title}
+          </Heading>
+          <EventMessage
+            level={data.level}
+            message={getMessage(tombstone)}
+            type={data.type}
+          />
+        </div>
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell justify="end">
+        {data.dateAdded ? (
+          <TimeSince date={data.dateAdded} unitStyle="short" suffix="ago" />
+        ) : (
+          '-'
+        )}
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell justify="end">
+        {data.lastSeen && defined(data.timesSeen) && data.timesSeen > 0 ? (
+          <TimeSince
+            date={data.lastSeen}
+            unitStyle="short"
+            suffix="ago"
+            disabledAbsoluteTooltip
+          />
+        ) : (
+          '-'
+        )}
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell justify="end">
+        {defined(data.timesSeen) ? <Count value={data.timesSeen} /> : '-'}
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell justify="center">
+        {actor ? (
+          <UserAvatar
             user={actor}
             hasTooltip
             tooltip={t('Discarded by %s', actor.name || actor.email)}
           />
+        ) : (
+          '-'
         )}
-      </AvatarContainer>
-      <ActionContainer>
+      </SimpleTable.RowCell>
+      <SimpleTable.RowCell justify="center">
         <Confirm
           message={t(
             'Undiscarding this issue means that incoming events that match this will no longer be discarded. New incoming events will count toward your event quota and will display on your issues dashboard. Are you sure you wish to continue?'
@@ -60,20 +107,19 @@ function GroupTombstoneRow({data, disabled, onUndiscard}: GroupTombstoneRowProps
           disabled={disabled}
         >
           <Button
-            type="button"
             aria-label={t('Undiscard')}
-            title={
-              disabled
+            tooltipProps={{
+              title: disabled
                 ? t('You do not have permission to perform this action')
-                : t('Undiscard')
-            }
-            size="xs"
+                : t('Undiscard'),
+            }}
+            size="sm"
             icon={<IconDelete />}
             disabled={disabled}
           />
         </Confirm>
-      </ActionContainer>
-    </PanelItem>
+      </SimpleTable.RowCell>
+    </SimpleTable.Row>
   );
 }
 
@@ -81,42 +127,56 @@ interface GroupTombstonesProps {
   project: Project;
 }
 
-function GroupTombstones({project}: GroupTombstonesProps) {
-  const api = useApi();
+export function GroupTombstones({project}: GroupTombstonesProps) {
   const location = useLocation();
   const organization = useOrganization();
   const {
-    data: tombstones,
+    data: tombstonesResp,
     isPending,
     isError,
     refetch,
-    getResponseHeader,
-  } = useApiQuery<GroupTombstone[]>(
-    [
-      `/projects/${organization.slug}/${project.slug}/tombstones/`,
-      {query: {...location.query}},
-    ],
-    {staleTime: 0}
-  );
-  const tombstonesPageLinks = getResponseHeader?.('Link');
+  } = useQuery({
+    ...apiOptions.as<GroupTombstone[]>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/tombstones/',
+      {
+        path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: project.slug},
+        query: {...location.query},
+        staleTime: 0,
+      }
+    ),
+    select: selectJsonWithHeaders,
+  });
+  const tombstones = tombstonesResp?.json;
+  const tombstonesPageLinks = tombstonesResp?.headers.Link;
+
+  const {mutate: undiscard} = useMutation({
+    mutationFn: (tombstoneId: GroupTombstone['id']) =>
+      fetchMutation({
+        url: getApiUrl(
+          '/projects/$organizationIdOrSlug/$projectIdOrSlug/tombstones/$tombstoneId/',
+          {
+            path: {
+              organizationIdOrSlug: organization.slug,
+              projectIdOrSlug: project.slug,
+              tombstoneId,
+            },
+          }
+        ),
+        method: 'DELETE',
+      }),
+    onSuccess: () => {
+      toast.success(t('Events similar to these will no longer be filtered'));
+    },
+    onError: () => {
+      toast.error(t('We were unable to undiscard this issue'));
+    },
+    onSettled: () => {
+      refetch();
+    },
+  });
 
   const handleUndiscard = (tombstoneId: GroupTombstone['id']) => {
-    api
-      .requestPromise(
-        `/projects/${organization.slug}/${project.slug}/tombstones/${tombstoneId}/`,
-        {
-          method: 'DELETE',
-        }
-      )
-      .then(() => {
-        addSuccessMessage(t('Events similar to these will no longer be filtered'));
-      })
-      .catch(() => {
-        addErrorMessage(t('We were unable to undiscard this issue'));
-      })
-      .finally(() => {
-        refetch();
-      });
+    undiscard(tombstoneId);
   };
 
   if (isPending) {
@@ -131,52 +191,51 @@ function GroupTombstones({project}: GroupTombstonesProps) {
     return <LoadingError onRetry={refetch} />;
   }
 
-  if (!tombstones?.length) {
-    return (
-      <Panel>
-        <EmptyMessage>{t('You have no discarded issues')}</EmptyMessage>
-      </Panel>
-    );
-  }
-
   return (
     <ErrorBoundary>
       <Access access={['project:write']} project={project}>
         {({hasAccess}) => (
           <Fragment>
-            <Panel>
-              {tombstones.map(data => (
-                <GroupTombstoneRow
-                  key={data.id}
-                  data={data}
-                  disabled={!hasAccess}
-                  onUndiscard={handleUndiscard}
-                />
-              ))}
-            </Panel>
-            {tombstonesPageLinks && <Pagination pageLinks={tombstonesPageLinks} />}
+            <SimpleTable
+              columns={TOMBSTONE_COLUMNS}
+              header={
+                <SimpleTable.HeaderRow>
+                  <SimpleTable.HeaderCell>{t('Issue')}</SimpleTable.HeaderCell>
+                  <SimpleTable.HeaderCell align="right">
+                    {t('Date Discarded')}
+                  </SimpleTable.HeaderCell>
+                  <SimpleTable.HeaderCell align="right">
+                    {t('Last Seen')}
+                  </SimpleTable.HeaderCell>
+                  <SimpleTable.HeaderCell align="right">
+                    {t('Events')}
+                  </SimpleTable.HeaderCell>
+                  <SimpleTable.HeaderCell align="center">
+                    {t('Member')}
+                  </SimpleTable.HeaderCell>
+                  <SimpleTable.HeaderCell />
+                </SimpleTable.HeaderRow>
+              }
+            >
+              {tombstones?.length ? (
+                tombstones.map(data => (
+                  <GroupTombstoneRow
+                    key={data.id}
+                    data={data}
+                    disabled={!hasAccess}
+                    onUndiscard={handleUndiscard}
+                  />
+                ))
+              ) : (
+                <SimpleTable.Empty>{t('You have no discarded issues')}</SimpleTable.Empty>
+              )}
+            </SimpleTable>
+            {tombstonesPageLinks && (
+              <Pagination {...getPaginationProps(tombstonesPageLinks)} />
+            )}
           </Fragment>
         )}
       </Access>
     </ErrorBoundary>
   );
 }
-
-const StyledBox = styled('div')`
-  flex: 1;
-  align-items: center;
-  min-width: 0; /* keep child content from stretching flex item */
-`;
-
-const AvatarContainer = styled('div')`
-  margin: 0 ${space(3)};
-  flex-shrink: 1;
-  align-items: center;
-`;
-
-const ActionContainer = styled('div')`
-  flex-shrink: 1;
-  align-items: center;
-`;
-
-export default GroupTombstones;

@@ -1,25 +1,27 @@
-import Feature from 'sentry/components/acl/feature';
-import {Alert} from 'sentry/components/alert';
-import * as Layout from 'sentry/components/layouts/thirds';
+import {useStore} from 'zustand';
+
+import {Alert} from '@sentry/scraps/alert';
+import {Stack} from '@sentry/scraps/layout';
+
 import {t} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
+import {ConfigStore} from 'sentry/stores/configStore';
 
-import RelocationOnboarding from './relocation';
+import {RelocationOnboarding} from './relocation';
 
-type Props = RouteComponentProps<{step: string}, {}>;
+export default function RelocationOnboardingContainer() {
+  const features = useStore(ConfigStore, state => state.features);
 
-export default function RelocationOnboardingContainer(props: Props) {
-  return (
-    <Feature
-      features={['relocation:enabled']}
-      organizationAllowNull
-      renderDisabled={() => (
-        <Layout.Page withPadding>
-          <Alert type="warning">{t("You don't have access to this feature")}</Alert>
-        </Layout.Page>
-      )}
-    >
-      <RelocationOnboarding {...props} />
-    </Feature>
-  );
+  if (!features.has('relocation:enabled')) {
+    return (
+      <Stack flex={1} padding="2xl 3xl">
+        <Alert.Container>
+          <Alert variant="warning" showIcon={false}>
+            {t("You don't have access to this feature")}
+          </Alert>
+        </Alert.Container>
+      </Stack>
+    );
+  }
+
+  return <RelocationOnboarding />;
 }

@@ -1,14 +1,17 @@
 import styled from '@emotion/styled';
 
-import ContextIcon, {NAMES} from 'sentry/components/events/contexts/contextIcon';
-import JSXNode from 'sentry/components/stories/jsxNode';
-import {Tooltip} from 'sentry/components/tooltip';
-import storyBook from 'sentry/stories/storyBook';
-import {space} from 'sentry/styles/space';
+import {Grid} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
 
-export default storyBook('ContextIcon', story => {
+import * as Storybook from 'sentry/stories';
+
+import {ContextIcon, NAMES} from './contextIcon';
+
+export default Storybook.story('ContextIcon', story => {
   story('All', () => (
     <Grid
+      align="center"
+      gap="md"
       style={{
         gridAutoFlow: 'column',
         gridTemplateRows: `repeat(${Math.ceil(NAMES.length / 4)}, 1fr)`,
@@ -19,9 +22,8 @@ export default storyBook('ContextIcon', story => {
         return (
           <Tooltip
             key={name}
-            isHoverable
-            overlayStyle={{maxWidth: 440}}
-            title={<JSXNode name="ContextIcon" props={props} />}
+            maxWidth={440}
+            title={<Storybook.JSXNode name="ContextIcon" props={props} />}
           >
             <Cell>
               <ContextIcon {...props} />
@@ -34,22 +36,16 @@ export default storyBook('ContextIcon', story => {
   ));
 });
 
-const Grid = styled('div')`
-  display: grid;
-  gap: ${space(1)};
-  align-items: center;
-`;
-
 const Cell = styled('div')`
   display: flex;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   align-items: center;
   border: 1px solid transparent;
-  border-radius: ${p => p.theme.borderRadius};
-  padding: ${space(1)};
+  border-radius: ${p => p.theme.radius.md};
+  padding: ${p => p.theme.space.md};
   cursor: pointer;
 
   &:hover {
-    border-color: ${p => p.theme.border};
+    border-color: ${p => p.theme.tokens.border.primary};
   }
 `;

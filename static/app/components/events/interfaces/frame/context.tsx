@@ -1,39 +1,35 @@
 import {Fragment, useMemo} from 'react';
 import styled from '@emotion/styled';
-import keyBy from 'lodash/keyBy';
+import {IconFlag} from '@sentry/icons/flag';
 
-import ClippedBox from 'sentry/components/clippedBox';
-import {IconFlag} from 'sentry/icons';
+import {parseAssembly} from 'sentry/components/events/interfaces/utils';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {FrameVariablesGrid} from 'sentry/components/stackTrace/frame/frameVariablesGrid';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Event, Frame} from 'sentry/types/event';
 import type {
-  LineCoverage,
   SentryAppComponent,
   SentryAppSchemaStacktraceLink,
 } from 'sentry/types/integrations';
-import {CodecovStatusCode, Coverage} from 'sentry/types/integrations';
-import type {PlatformKey} from 'sentry/types/project';
-import {defined} from 'sentry/utils';
+import type {PlatformKey} from 'sentry/types/platform';
+import type {StacktraceType} from 'sentry/types/stacktrace';
+import {defined} from 'sentry/utils/defined';
 import {getFileExtension} from 'sentry/utils/fileExtension';
-import useRouteAnalyticsParams from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
-
-import {parseAssembly} from '../utils';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
 
 import {Assembly} from './assembly';
-import ContextLineNumber from './contextLineNumber';
+import {ContextLineNumber} from './contextLineNumber';
 import {FrameRegisters} from './frameRegisters';
-import {FrameVariables} from './frameVariables';
 import {usePrismTokensSourceContext} from './usePrismTokensSourceContext';
-import {useStacktraceCoverage} from './useStacktraceCoverage';
+import {useSourceContext} from './useSourceContext';
+import {hasPotentialSourceContext} from './utils';
 
 type Props = {
   components: Array<SentryAppComponent<SentryAppSchemaStacktraceLink>>;
   event: Event;
   frame: Frame;
-  registers: {[key: string]: string};
+  registers: StacktraceType['registers'];
   className?: string;
   emptySourceNotation?: boolean;
   frameMeta?: Record<any, any>;
@@ -41,34 +37,20 @@ type Props = {
   hasContextRegisters?: boolean;
   hasContextSource?: boolean;
   hasContextVars?: boolean;
+  hasScmSourceContext?: boolean;
   isExpanded?: boolean;
-  isFirst?: boolean;
   platform?: PlatformKey;
   registersMeta?: Record<any, any>;
 };
 
-export function getLineCoverage(
-  lines: Array<[number, string]>,
-  lineCov: LineCoverage[]
-): [Array<Coverage | undefined>, boolean] {
-  const keyedCoverage = keyBy(lineCov, 0);
-  const lineCoverage = lines.map<Coverage | undefined>(
-    ([lineNo]) => keyedCoverage[lineNo]?.[1]
-  );
-  const hasCoverage = lineCoverage.some(
-    coverage => coverage !== Coverage.NOT_APPLICABLE && coverage !== undefined
-  );
-
-  return [lineCoverage, hasCoverage];
-}
-
-function Context({
+export function Context({
   hasContextVars = false,
   hasContextSource = false,
   hasContextRegisters = false,
   isExpanded = false,
   hasAssembly = false,
   emptySourceNotation = false,
+  hasScmSourceContext = false,
   registers,
   frame,
   event,
@@ -85,54 +67,53 @@ function Context({
     [projects, event]
   );
 
-  const {data: coverage, isPending: isLoadingCoverage} = useStacktraceCoverage(
-    {
-      event,
-      frame,
-      orgSlug: organization?.slug || '',
-      projectSlug: project?.slug,
-    },
-    {
-      enabled:
-        defined(organization) &&
-        defined(project) &&
-        !!organization.codecovAccess &&
-        isExpanded,
-    }
+  const shouldFetchSourceContext =
+    hasScmSourceContext &&
+    defined(project) &&
+    !hasContextSource &&
+    isExpanded &&
+    hasPotentialSourceContext(frame);
+
+  const {data: sourceContextData, isPending: isLoadingSourceContext} = useSourceContext(
+    {event, frame, orgSlug: organization?.slug || '', projectSlug: project?.slug},
+    {enabled: shouldFetchSourceContext}
   );
+
+  const scmContext: Frame['context'] | undefined = useMemo(() => {
+    if (!sourceContextData?.context?.length) {
+      return;
+    }
+    return sourceContextData.context;
+  }, [sourceContextData]);
+
+  // Use SCM-fetched context when the frame has no embedded context
+  const effectiveContext = hasContextSource ? frame?.context : scmContext;
+  const effectiveHasContextSource = hasContextSource || !!scmContext?.length;
 
   /**
    * frame.lineNo is the highlighted frame in the middle of the context
    */
   const activeLineNumber = frame.lineNo;
   const contextLines = isExpanded
-    ? frame?.context
-    : frame?.context?.filter(l => l[0] === activeLineNumber);
+    ? effectiveContext
+    : effectiveContext?.filter(l => l[0] === activeLineNumber);
 
-  const hasCoverageData =
-    !isLoadingCoverage && coverage?.status === CodecovStatusCode.COVERAGE_EXISTS;
-
-  const [lineCoverage = [], hasCoverage] =
-    hasCoverageData && coverage?.lineCoverage && !!activeLineNumber! && contextLines
-      ? getLineCoverage(contextLines, coverage.lineCoverage)
-      : [];
-
-  useRouteAnalyticsParams(
-    hasCoverageData
-      ? {
-          has_line_coverage: hasCoverage,
-        }
-      : {}
-  );
-
-  const fileExtension = getFileExtension(frame.filename || '') ?? '';
+  const fileExtension = getFileExtension(frame.filename || frame.absPath || '') ?? '';
   const lines = usePrismTokensSourceContext({
     contextLines,
     lineNo: frame.lineNo,
     fileExtension,
   });
 
-  if (!hasContextSource && !hasContextVars && !hasContextRegisters && !hasAssembly) {
+  const isLoadingScmContext = shouldFetchSourceContext && isLoadingSourceContext;
+
+  if (
+    !isLoadingScmContext &&
+    !effectiveHasContextSource &&
+    !hasContextVars &&
+    !hasContextRegisters &&
+    !hasAssembly
+  ) {
     return emptySourceNotation ? (
       <EmptyContext>
         <StyledIconFlag size="xs" />
@@ -141,7 +122,7 @@ function Context({
     ) : null;
   }
 
-  const startLineNo = hasContextSource ? frame.context[0]![0] : 0;
+  const startLineNo = effectiveHasContextSource ? (effectiveContext?.[0]?.[0] ?? 0) : 0;
 
   const prismClassName = fileExtension ? `language-${fileExtension}` : '';
 
@@ -152,12 +133,17 @@ function Context({
       className={`${className} context ${isExpanded ? 'expanded' : ''}`}
       data-test-id="frame-context"
     >
-      {frame.context && lines.length > 0 ? (
+      {isLoadingScmContext ? (
+        <EmptyContext>
+          <LoadingIndicator mini size={16} />
+          {t('Loading source context…')}
+        </EmptyContext>
+      ) : effectiveContext && lines.length > 0 ? (
         <CodeWrapper className={prismClassName}>
           <pre className={prismClassName}>
             <code className={prismClassName}>
               {lines.map((line, i) => {
-                const contextLine = contextLines[i]!;
+                const contextLine = contextLines![i]!;
                 const isActive = activeLineNumber === contextLine[0];
 
                 return (
@@ -166,7 +152,6 @@ function Context({
                       <ContextLineNumber
                         lineNumber={contextLine[0]}
                         isActive={isActive}
-                        coverage={lineCoverage[i]}
                       />
                       <ContextLineCode>
                         {line.map((token, key) => (
@@ -185,18 +170,22 @@ function Context({
       ) : null}
 
       {hasContextVars && (
-        <StyledClippedBox clipHeight={100}>
-          <FrameVariables
-            platform={platform}
-            data={frame.vars ?? {}}
-            meta={frameMeta?.vars}
-          />
-        </StyledClippedBox>
+        <FrameVariablesGrid
+          clipHeight={100}
+          platform={platform}
+          data={frame.vars}
+          meta={frameMeta?.vars}
+        />
       )}
 
       {hasContextRegisters && (
         <FrameRegisters
-          registers={registers}
+          registers={registers!}
+          // Extracted variables answer most of what the registers are read for.
+          collapsedByDefault={
+            hasContextVars &&
+            !!organization?.features.includes('native-variable-extraction')
+          }
           meta={registersMeta}
           deviceArch={event.contexts?.device?.arch}
         />
@@ -207,14 +196,8 @@ function Context({
   );
 }
 
-export default Context;
-
-const StyledClippedBox = styled(ClippedBox)`
-  padding: 0;
-`;
-
 const StyledIconFlag = styled(IconFlag)`
-  margin-right: ${space(1)};
+  margin-right: ${p => p.theme.space.md};
 `;
 
 const Wrapper = styled('ol')<{startLineNo: number}>`
@@ -231,11 +214,11 @@ const CodeWrapper = styled('div')`
 
   && pre,
   && code {
-    font-size: ${p => p.theme.fontSizeSmall};
+    font-size: ${p => p.theme.font.size.sm};
     white-space: pre-wrap;
     margin: 0;
     overflow: hidden;
-    background: ${p => p.theme.background};
+    background: ${p => p.theme.tokens.background.primary};
     padding: 0;
     border-radius: 0;
   }
@@ -244,19 +227,19 @@ const CodeWrapper = styled('div')`
 const EmptyContext = styled('div')`
   display: flex;
   align-items: center;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   padding: 20px;
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeMedium};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.md};
 `;
 
 const ContextLineWrapper = styled('div')<{isActive: boolean}>`
   display: grid;
   grid-template-columns: 58px 1fr;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   background: ${p =>
-    p.isActive ? 'var(--prism-highlight-background)' : p.theme.background};
-  padding-right: ${space(2)};
+    p.isActive ? 'var(--prism-highlight-background)' : p.theme.tokens.background.primary};
+  padding-right: ${p => p.theme.space.xl};
 `;
 
 const ContextLineCode = styled('div')`

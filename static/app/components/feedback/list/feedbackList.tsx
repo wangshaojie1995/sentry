@@ -1,196 +1,141 @@
-import {Fragment, useMemo, useRef} from 'react';
-import type {ListRowProps} from 'react-virtualized';
-import {
-  AutoSizer,
-  CellMeasurer,
-  InfiniteLoader,
-  List as ReactVirtualizedList,
-} from 'react-virtualized';
-import styled from '@emotion/styled';
+import {useMemo} from 'react';
+import {useInfiniteQuery} from '@tanstack/react-query';
+import uniqBy from 'lodash/uniqBy';
 
 import waitingForEventImg from 'sentry-images/spot/waiting-for-event.svg';
 
-import ErrorBoundary from 'sentry/components/errorBoundary';
-import FeedbackListHeader from 'sentry/components/feedback/list/feedbackListHeader';
-import FeedbackListItem from 'sentry/components/feedback/list/feedbackListItem';
-import useListItemCheckboxState from 'sentry/components/feedback/list/useListItemCheckboxState';
-import useFeedbackQueryKeys from 'sentry/components/feedback/useFeedbackQueryKeys';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {Tooltip} from 'sentry/components/tooltip';
+import {LinkButton} from '@sentry/scraps/button';
+import {EmptyState} from '@sentry/scraps/emptyState';
+import {Image} from '@sentry/scraps/image';
+import {Container, Stack} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {ErrorBoundary} from 'sentry/components/errorBoundary';
+import {useFeedbackApiOptions} from 'sentry/components/feedback/useFeedbackApiOptions';
+import {InfiniteListItems} from 'sentry/components/infiniteList/infiniteListItems';
+import {InfiniteListState} from 'sentry/components/infiniteList/infiniteListState';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import useFetchInfiniteListData from 'sentry/utils/api/useFetchInfiniteListData';
+import type {ApiResponse} from 'sentry/utils/api/apiFetch';
+import {parseQueryKey} from 'sentry/utils/api/apiQueryKey';
 import type {FeedbackIssueListItem} from 'sentry/utils/feedback/types';
-import useVirtualizedList from 'sentry/views/replays/detail/useVirtualizedList';
+import {ListItemCheckboxProvider} from 'sentry/utils/list/useListItemCheckboxState';
+import {RequestError} from 'sentry/utils/requestError/requestError';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-// Ensure this object is created once as it is an input to
-// `useVirtualizedList`'s memoization
-const cellMeasurer = {
-  fixedWidth: true,
-  minHeight: 24,
-};
+import {FeedbackListHeader} from './feedbackListHeader';
+import {FeedbackListItem} from './feedbackListItem';
 
-function NoFeedback({title, subtitle}: {subtitle: string; title: string}) {
+function NoFeedback() {
   return (
-    <Wrapper>
-      <img src={waitingForEventImg} alt="No feedback found spot illustration" />
-      <EmptyMessage>{title}</EmptyMessage>
-      <p>{subtitle}</p>
-    </Wrapper>
+    <EmptyState
+      padding="3xl"
+      align="center"
+      justify="center"
+      illustration={
+        <Image src={waitingForEventImg} alt={t('A person waiting for a phone to ring')} />
+      }
+      title={t('Inbox Zero')}
+      description={t('You have two options: take a nap or be productive.')}
+    />
   );
 }
 
-export default function FeedbackList() {
-  const {listQueryKey} = useFeedbackQueryKeys();
-  const {
-    isFetchingNextPage,
-    isFetchingPreviousPage,
-    isLoading, // If anything is loaded yet
-    getRow,
-    isRowLoaded,
-    issues,
-    loadMoreRows,
-    hits,
-  } = useFetchInfiniteListData<FeedbackIssueListItem>({
-    queryKey: listQueryKey ?? [''],
-    uniqueField: 'id',
-    enabled: Boolean(listQueryKey),
-  });
+function FeedbackListError({error, onRetry}: {error: Error; onRetry: () => void}) {
+  const organization = useOrganization();
 
-  const checkboxState = useListItemCheckboxState({
-    hits,
-    knownIds: issues.map(issue => issue.id),
-  });
-
-  const listRef = useRef<ReactVirtualizedList>(null);
-
-  const deps = useMemo(() => [isLoading, issues.length], [isLoading, issues.length]);
-  const {cache, updateList} = useVirtualizedList({
-    cellMeasurer,
-    ref: listRef,
-    deps,
-  });
-
-  const renderRow = ({index, key, style, parent}: ListRowProps) => {
-    const item = getRow({index});
-    if (!item) {
-      return null;
-    }
-
+  if (error instanceof RequestError && error.status === 403) {
     return (
-      <CellMeasurer
-        cache={cache}
-        columnIndex={0}
-        key={key}
-        parent={parent}
-        rowIndex={index}
-      >
-        <ErrorBoundary mini>
-          <FeedbackListItem
-            feedbackItem={item}
-            isSelected={checkboxState.isSelected(item.id)}
-            onSelect={() => {
-              checkboxState.toggleSelected(item.id);
-            }}
-            style={style}
-          />
-        </ErrorBoundary>
-      </CellMeasurer>
+      <EmptyState
+        padding="3xl"
+        align="center"
+        justify="center"
+        title={t("You don't have access to this feedback")}
+        description={t(
+          "You may not be a member of a team with access to one or more of the selected projects. Try selecting different projects, or ask an organization admin to add you to the project's team."
+        )}
+        action={
+          <LinkButton size="sm" to={`/settings/${organization.slug}/teams/`}>
+            {t('View Teams')}
+          </LinkButton>
+        }
+      />
     );
-  };
+  }
 
   return (
-    <Fragment>
-      <FeedbackListHeader {...checkboxState} />
-      <FeedbackListItems>
-        <InfiniteLoader
-          isRowLoaded={isRowLoaded}
-          loadMoreRows={loadMoreRows}
-          rowCount={hits}
-        >
-          {({onRowsRendered, registerChild}) => (
-            <AutoSizer onResize={updateList}>
-              {({width, height}) => (
-                <ReactVirtualizedList
-                  deferredMeasurementCache={cache}
-                  height={height}
-                  noRowsRenderer={() =>
-                    isLoading ? (
-                      <LoadingIndicator />
-                    ) : (
-                      <NoFeedback
-                        title={t('Inbox Zero')}
-                        subtitle={t('You have two options: take a nap or be productive.')}
-                      />
-                    )
-                  }
-                  onRowsRendered={onRowsRendered}
-                  overscanRowCount={5}
-                  ref={e => {
-                    // @ts-expect-error TS(2540): Cannot assign to 'current' because it is a read-on... Remove this comment to see the full error message
-                    listRef.current = e;
-                    registerChild(e);
-                  }}
-                  rowCount={issues.length}
-                  rowHeight={cache.rowHeight}
-                  rowRenderer={renderRow}
-                  width={width}
-                />
-              )}
-            </AutoSizer>
-          )}
-        </InfiniteLoader>
-        <FloatingContainer style={{top: '2px'}}>
-          {isFetchingPreviousPage ? (
-            <Tooltip title={t('Loading more feedback...')}>
-              <LoadingIndicator mini />
-            </Tooltip>
-          ) : null}
-        </FloatingContainer>
-        <FloatingContainer style={{bottom: '2px'}}>
-          {isFetchingNextPage ? (
-            <Tooltip title={t('Loading more feedback...')}>
-              <LoadingIndicator mini />
-            </Tooltip>
-          ) : null}
-        </FloatingContainer>
-      </FeedbackListItems>
-    </Fragment>
+    <Container padding="md">
+      <LoadingError
+        message={t('There was an error loading feedback.')}
+        onRetry={onRetry}
+      />
+    </Container>
   );
 }
 
-const FeedbackListItems = styled('div')`
-  display: grid;
-  flex-grow: 1;
-  min-height: 300px;
-`;
+interface Props {
+  onItemSelect: (itemIndex?: number) => void;
+}
 
-const FloatingContainer = styled('div')`
-  position: absolute;
-  justify-self: center;
-`;
+export function FeedbackList({onItemSelect}: Props) {
+  const {listApiOptions} = useFeedbackApiOptions();
+  const queryResult = useInfiniteQuery(listApiOptions);
 
-const Wrapper = styled('div')`
-  display: flex;
-  padding: ${space(4)} ${space(4)};
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  color: ${p => p.theme.subText};
+  // Deduplicated issues. In case one page overlaps with another.
+  const issues = useMemo(
+    () => uniqBy(queryResult.data?.pages.flatMap(page => page.json) ?? [], 'id'),
+    [queryResult.data?.pages]
+  );
 
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    font-size: ${p => p.theme.fontSizeMedium};
-  }
-  position: relative;
-  top: 50%;
-  transform: translateY(-50%);
-`;
-
-const EmptyMessage = styled('div')`
-  font-weight: ${p => p.theme.fontWeightBold};
-  color: ${p => p.theme.gray400};
-
-  @media (min-width: ${p => p.theme.breakpoints.small}) {
-    font-size: ${p => p.theme.fontSizeExtraLarge};
-  }
-`;
+  return (
+    <ListItemCheckboxProvider
+      hits={Number(queryResult.data?.pages[0]?.headers['X-Hits'] ?? issues.length)}
+      knownIds={issues.map(issue => issue.id)}
+      endpointOptions={parseQueryKey(listApiOptions.queryKey).options}
+    >
+      <FeedbackListHeader />
+      <Stack flexGrow={1} paddingBottom="xs">
+        <InfiniteListState
+          queryResult={queryResult}
+          backgroundUpdatingMessage={() => null}
+          errorMessage={({error}) => (
+            <FeedbackListError error={error} onRetry={() => queryResult.refetch()} />
+          )}
+          loadingMessage={() => <LoadingIndicator />}
+        >
+          <InfiniteListItems<FeedbackIssueListItem, ApiResponse<FeedbackIssueListItem[]>>
+            deduplicateItems={pages =>
+              uniqBy(
+                pages.flatMap(page => page.json),
+                'id'
+              )
+            }
+            estimateSize={() => 80}
+            queryResult={queryResult}
+            itemRenderer={({item, virtualItem}) => {
+              const itemIndex = virtualItem.index;
+              return (
+                <ErrorBoundary mini>
+                  <FeedbackListItem
+                    feedbackItem={item}
+                    onItemSelect={() => onItemSelect(itemIndex)}
+                  />
+                </ErrorBoundary>
+              );
+            }}
+            emptyMessage={() => <NoFeedback />}
+            loadingMoreMessage={() => (
+              <Container justifySelf="center">
+                <Tooltip title={t('Loading more feedback...')}>
+                  <LoadingIndicator mini />
+                </Tooltip>
+              </Container>
+            )}
+            loadingCompleteMessage={() => null}
+          />
+        </InfiniteListState>
+      </Stack>
+    </ListItemCheckboxProvider>
+  );
+}

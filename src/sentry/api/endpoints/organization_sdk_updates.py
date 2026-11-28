@@ -1,5 +1,7 @@
+from collections.abc import Sequence
 from datetime import timedelta
 from itertools import chain, groupby
+from typing import TypedDict, cast
 
 import sentry_sdk
 from django.utils import timezone
@@ -10,26 +12,53 @@ from rest_framework.response import Response
 
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import region_silo_endpoint
+from sentry.api.base import cell_silo_endpoint
 from sentry.api.bases.organization import OrganizationEndpoint
 from sentry.api.utils import handle_query_errors
-from sentry.sdk_updates import SdkIndexState, SdkSetupState, get_sdk_index, get_suggested_updates
+from sentry.models.organization import Organization
+from sentry.models.project import Project
+from sentry.sdk_updates import (
+    SdkIndexState,
+    SdkSetupState,
+    SdkUpdateSuggestionResponse,
+    get_sdk_index,
+    get_suggested_updates,
+)
 from sentry.search.events.types import SnubaParams
 from sentry.snuba import discover
 from sentry.utils.numbers import format_grouped_length
 
+SdkUsageRow = TypedDict(
+    "SdkUsageRow",
+    {
+        "project.id": int,
+        "sdk.name": str,
+        "sdk.version": str,
+    },
+)
 
-def by_sdk_name(sdk):
+
+class SdkLatest(TypedDict):
+    projectId: str
+    sdkName: str
+    sdkVersion: str
+
+
+class SdkUpdate(SdkLatest):
+    suggestions: list[SdkUpdateSuggestionResponse]
+
+
+def by_sdk_name(sdk: SdkUsageRow) -> str:
     return sdk["sdk.name"]
 
 
-def by_project_id(sdk):
+def by_project_id(sdk: SdkUsageRow) -> int:
     return sdk["project.id"]
 
 
-def serialize(data, projects):
+def serialize(data: Sequence[SdkUsageRow], projects: Sequence[Project]) -> list[SdkUpdate]:
     # filter out SDKs with empty sdk.name or sdk.version or invalid version
-    nonempty_sdks = []
+    nonempty_sdks: list[SdkUsageRow] = []
     for sdk in data:
         if not sdk["sdk.name"] or not sdk["sdk.version"]:
             continue
@@ -59,8 +88,10 @@ def serialize(data, projects):
     index_state = SdkIndexState()
 
     updates_list = [
-        dict(
-            **latest,
+        SdkUpdate(
+            projectId=latest["projectId"],
+            sdkName=latest["sdkName"],
+            sdkVersion=latest["sdkVersion"],
             suggestions=list(
                 get_suggested_updates(
                     # TODO: In the future it would be nice to also add
@@ -80,7 +111,7 @@ def serialize(data, projects):
     return [update for update in updates_list if len(update["suggestions"]) > 0]
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class OrganizationSdkUpdatesEndpoint(OrganizationEndpoint):
     owner = ApiOwner.TELEMETRY_EXPERIENCE
 
@@ -88,12 +119,14 @@ class OrganizationSdkUpdatesEndpoint(OrganizationEndpoint):
         "GET": ApiPublishStatus.PRIVATE,
     }
 
-    def get(self, request: Request, organization) -> Response:
+    def get(self, request: Request, organization: Organization) -> Response:
         projects = self.get_projects(request, organization)
 
         len_projects = len(projects)
         sentry_sdk.set_tag("query.num_projects", len_projects)
+        sentry_sdk.set_attribute("query.num_projects", len_projects)
         sentry_sdk.set_tag("query.num_projects.grouped", format_grouped_length(len_projects))
+        sentry_sdk.set_attribute("query.num_projects.grouped", format_grouped_length(len_projects))
 
         if len(projects) == 0:
             return Response([])
@@ -118,17 +151,17 @@ class OrganizationSdkUpdatesEndpoint(OrganizationEndpoint):
                 referrer="api.organization-sdk-updates",
             )
 
-        return Response(serialize(result["data"], projects))
+        return Response(serialize(cast(Sequence[SdkUsageRow], result["data"]), projects))
 
 
-@region_silo_endpoint
+@cell_silo_endpoint
 class OrganizationSdksEndpoint(OrganizationEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,
     }
     owner = ApiOwner.TELEMETRY_EXPERIENCE
 
-    def get(self, request: Request, organization) -> Response:
+    def get(self, request: Request, organization: Organization) -> Response:
         try:
             sdks = get_sdk_index()
         except Exception as e:

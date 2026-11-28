@@ -1,5 +1,5 @@
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from django.db import router, transaction
@@ -24,7 +24,7 @@ from sentry.utils.snowflake import MaxSnowflakeRetryError
 
 
 class CaseMixin:
-    def test_collect_transaction_queries(self):
+    def test_collect_transaction_queries(self) -> None:
         with collect_transaction_queries() as queries, outbox_context(flush=False):
             Organization.objects.filter(name="org1").first()
             User.objects.filter(username="user1").first()
@@ -37,13 +37,12 @@ class CaseMixin:
                 Organization.objects.create(name="org3")
 
             with transaction.atomic(using=router.db_for_write(User)):
-                User.objects.create(username="user2")
-                User.objects.create(username="user3")
+                User.objects.create(username="user2", email="user2.email")
+                User.objects.create(username="user3", email="user3.email")
 
         assert [(s["transaction"]) for s in queries] == [None, "default", "default", "control"]
 
-    def test_bad_transaction_boundaries(self):
-
+    def test_bad_transaction_boundaries(self) -> None:
         org = Factories.create_organization()
         Factories.create_project(organization=org)
         Factories.create_user()
@@ -52,7 +51,7 @@ class CaseMixin:
             with transaction.atomic(using=router.db_for_write(User)):
                 Factories.create_project(organization=org)
 
-    def test_safe_transaction_boundaries(self):
+    def test_safe_transaction_boundaries(self) -> None:
         org = Factories.create_organization()
         Factories.create_project(organization=org)
         Factories.create_user()
@@ -82,8 +81,8 @@ class CaseMixin:
             with django_test_transaction_water_mark():
                 Factories.create_user()
 
-    def test_in_test_assert_no_transaction(self):
-        def do_assertions():
+    def test_in_test_assert_no_transaction(self) -> None:
+        def do_assertions() -> None:
             in_test_assert_no_transaction("Not, in transaction, should not fail")
 
             with pytest.raises(AssertionError):
@@ -98,8 +97,8 @@ class CaseMixin:
         with transaction.atomic("default"), django_test_transaction_water_mark():
             do_assertions()
 
-    def test_transaction_on_commit(self):
-        def do_assertions():
+    def test_transaction_on_commit(self) -> None:
+        def do_assertions() -> None:
             calls = []
             transaction.on_commit(lambda: calls.append("a"), "default")
 
@@ -127,34 +126,34 @@ class TestDjangoTestCaseTransactions(CaseMixin, TestCase):
 
 @no_silo_test
 class TestDjangoTransactionTestCaseTransactions(CaseMixin, TransactionTestCase):
-    def test_collect_transaction_queries(self):
+    def test_collect_transaction_queries(self) -> None:
         return
 
 
 class TestPytestDjangoDbAll(CaseMixin):
     @no_silo_test
     @django_db_all
-    def test_in_test_assert_no_transaction(self):
+    def test_in_test_assert_no_transaction(self) -> None:
         super().test_in_test_assert_no_transaction()
 
     @no_silo_test
     @django_db_all
-    def test_transaction_on_commit(self):
+    def test_transaction_on_commit(self) -> None:
         super().test_transaction_on_commit()
 
     @no_silo_test
     @django_db_all
-    def test_safe_transaction_boundaries(self):
+    def test_safe_transaction_boundaries(self) -> None:
         super().test_safe_transaction_boundaries()
 
     @no_silo_test
     @django_db_all
-    def test_bad_transaction_boundaries(self):
+    def test_bad_transaction_boundaries(self) -> None:
         super().test_bad_transaction_boundaries()
 
     @no_silo_test
     @django_db_all
-    def test_collect_transaction_queries(self):
+    def test_collect_transaction_queries(self) -> None:
         super().test_collect_transaction_queries()
 
 
@@ -170,11 +169,11 @@ class FakeRegionService:
 
 @no_silo_test
 class TestDelegatedByOpenTransaction(TestCase):
-    def test_selects_mode_in_transaction_or_default(self):
+    def test_selects_mode_in_transaction_or_default(self) -> None:
         service: Any = silo_mode_delegation(
             {
                 SiloMode.CONTROL: lambda: FakeControlService(),
-                SiloMode.REGION: lambda: FakeRegionService(),
+                SiloMode.CELL: lambda: FakeRegionService(),
                 SiloMode.MONOLITH: lambda: FakeRegionService(),
             }
         )
@@ -184,7 +183,7 @@ class TestDelegatedByOpenTransaction(TestCase):
             with transaction.atomic(router.db_for_write(User)):
                 assert service.a() == FakeControlService().a()
 
-        with override_settings(SILO_MODE=SiloMode.REGION):
+        with override_settings(SILO_MODE=SiloMode.CELL):
             assert service.a() == FakeRegionService().a()
             with transaction.atomic(router.db_for_write(Organization)):
                 assert service.a() == FakeRegionService().a()
@@ -198,11 +197,11 @@ class TestDelegatedByOpenTransaction(TestCase):
 @no_silo_test
 class TestDelegatedByOpenTransactionProduction(TransactionTestCase):
     @patch("sentry.hybridcloud.rpc.in_test_environment", return_value=False)
-    def test_selects_mode_in_transaction_or_default(self, patch):
+    def test_selects_mode_in_transaction_or_default(self, patch: MagicMock) -> None:
         service: Any = silo_mode_delegation(
             {
                 SiloMode.CONTROL: lambda: FakeControlService(),
-                SiloMode.REGION: lambda: FakeRegionService(),
+                SiloMode.CELL: lambda: FakeRegionService(),
                 SiloMode.MONOLITH: lambda: FakeRegionService(),
             }
         )
@@ -212,7 +211,7 @@ class TestDelegatedByOpenTransactionProduction(TransactionTestCase):
             with transaction.atomic(router.db_for_write(User)):
                 assert service.a() == FakeControlService().a()
 
-        with override_settings(SILO_MODE=SiloMode.REGION):
+        with override_settings(SILO_MODE=SiloMode.CELL):
             assert service.a() == FakeRegionService().a()
             with transaction.atomic(router.db_for_write(Organization)):
                 assert service.a() == FakeRegionService().a()

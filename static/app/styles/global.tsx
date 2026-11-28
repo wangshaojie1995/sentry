@@ -1,23 +1,41 @@
 import type {Theme} from '@emotion/react';
 import {css, Global} from '@emotion/react';
 
-import {space} from 'sentry/styles/space';
+import {useInvertedTheme} from '@sentry/scraps/theme';
 
-const prismStyles = (theme: Theme) => css`
+const generateThemePrismVariables = (theme: Theme, blockBackground: string) => ({
+  '--prism-base': theme.tokens.syntax.base,
+  '--prism-inline-code': theme.tokens.syntax.inlineCode,
+  '--prism-inline-code-background': theme.tokens.syntax.codeBackground,
+  '--prism-highlight-background': theme.tokens.syntax.hightlightBackground,
+  '--prism-highlight-accent': theme.tokens.syntax.hightlightAccent,
+  '--prism-comment': theme.tokens.syntax.comment,
+  '--prism-punctuation': theme.tokens.syntax.punctuation,
+  '--prism-property': theme.tokens.syntax.property,
+  '--prism-selector': theme.tokens.syntax.selector,
+  '--prism-operator': theme.tokens.syntax.operator,
+  '--prism-variable': theme.tokens.syntax.variable,
+  '--prism-function': theme.tokens.syntax.function,
+  '--prism-keyword': theme.tokens.syntax.keyWord,
+  // block background differs based on light/dark mode
+  '--prism-block-background': blockBackground,
+});
+
+const prismStyles = (theme: Theme, darkTheme: Theme) => css`
   :root {
-    ${theme.prismVariables};
+    ${generateThemePrismVariables(theme, theme.tokens.background.secondary)};
   }
 
   /* Use dark Prism theme for code snippets imported from Sentry Docs */
   .gatsby-highlight,
   .prism-dark {
-    ${theme.prismDarkVariables};
+    ${generateThemePrismVariables(darkTheme, darkTheme.tokens.background.secondary)};
   }
 
   pre[class*='language-'] {
     overflow-x: auto;
-    padding: ${space(1)} ${space(2)};
-    border-radius: ${theme.borderRadius};
+    padding: ${theme.space.md} ${theme.space.xl};
+    border-radius: ${theme.radius.md};
     box-shadow: none;
 
     code {
@@ -29,9 +47,9 @@ const prismStyles = (theme: Theme) => css`
   code[class*='language-'] {
     color: var(--prism-base);
     background: var(--prism-block-background);
-    font-size: ${theme.codeFontSize};
+    font-size: ${theme.font.size.sm};
     text-shadow: none;
-    font-family: ${theme.text.familyMono};
+    font-family: ${theme.font.family.mono};
     direction: ltr;
     text-align: left;
     white-space: pre;
@@ -97,7 +115,7 @@ const prismStyles = (theme: Theme) => css`
     }
     .token.important,
     .token.bold {
-      font-weight: ${theme.fontWeightBold};
+      font-weight: ${theme.font.weight.sans.medium};
     }
     .token.italic {
       font-style: italic;
@@ -107,7 +125,7 @@ const prismStyles = (theme: Theme) => css`
     }
     .line-highlight {
       position: absolute;
-      left: -${space(2)};
+      left: -${theme.space.xl};
       right: 0;
       background: var(--prism-highlight-background);
       box-shadow: inset 5px 0 0 var(--prism-highlight-accent);
@@ -128,48 +146,87 @@ const prismStyles = (theme: Theme) => css`
   }
 `;
 
-const styles = (theme: Theme, isDark: boolean) => css`
+const styles = (theme: Theme, darkTheme: Theme) => css`
+  *,
+  *::before,
+  *::after {
+    scrollbar-width: thin;
+    /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+    scrollbar-color: ${theme.tokens.graphics.neutral.moderate} transparent;
+  }
+
+  html {
+    /* oxlint-disable-next-line @sentry/scraps/use-semantic-token -- The scrollbar track matches the page background. */
+    scrollbar-color: ${theme.tokens.graphics.neutral.moderate}
+      ${theme.tokens.background.secondary};
+  }
+
   body {
     .sentry-error-embed-wrapper {
       z-index: ${theme.zIndex.sentryErrorEmbed};
     }
 
-    color: ${theme.textColor};
-    background: ${theme.backgroundSecondary};
+    .loading .loading-indicator {
+      background: transparent;
+    }
+
+    color: ${theme.tokens.content.primary};
+    background: ${theme.tokens.background.primary};
+  }
+
+  ${
+    theme.type === 'dark' &&
+    css`
+      /*this updates styles set by base.less to match our theme*/
+      body.theme-dark {
+        background: ${theme.tokens.background.primary};
+        color: ${theme.tokens.content.primary};
+      }
+      body.theme-system {
+        @media (prefers-color-scheme: dark) {
+          background: ${theme.tokens.background.primary};
+          color: ${theme.tokens.content.primary};
+        }
+      }
+      /*this updates styles set by shared-components.less to match our theme*/
+      .theme-dark .loading .loading-indicator {
+        background: transparent;
+      }
+    `
   }
 
   abbr {
-    ${theme.tooltipUnderline()};
+    text-decoration: underline;
+    text-decoration-thickness: 0.75px;
+    text-underline-offset: 1.25px;
+    text-decoration-color: ${theme.tokens.content.secondary};
+    text-decoration-style: dotted;
   }
 
   a {
-    color: ${theme.linkColor};
+    color: ${theme.tokens.interactive.link.accent.rest};
     &:focus-visible,
     &:hover {
-      color: ${theme.linkHoverColor};
+      color: ${theme.tokens.interactive.link.accent.hover};
     }
   }
 
-  .group-detail:before {
-    background: ${theme.border};
-  }
-
   .form-actions {
-    border-top-color: ${theme.border};
+    border-top-color: ${theme.tokens.border.primary};
   }
 
   pre,
   code {
-    color: ${theme.textColor};
+    color: ${theme.tokens.content.primary};
   }
 
   pre {
-    background-color: ${theme.backgroundSecondary};
+    background-color: ${theme.tokens.background.secondary};
     white-space: pre-wrap;
     overflow-x: auto;
 
     &:focus-visible {
-      outline: ${theme.focusBorder} auto 1px;
+      outline: ${theme.tokens.focus.default} auto 1px;
     }
   }
 
@@ -177,7 +234,32 @@ const styles = (theme: Theme, isDark: boolean) => css`
     background-color: transparent;
   }
 
-  ${prismStyles(theme)}
+  /* Reset heading styles inside TanStack Devtools to prevent global style leaking */
+  #tanstack_devtools {
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6 {
+      margin: revert;
+      line-height: revert;
+      font-weight: revert;
+      font-size: revert;
+    }
+  }
+
+  /* TanStack Query has a fixed height but inside TanStack Devtools we want it to grow */
+  .tsqd-parent-container {
+    height: unset !important;
+  }
+  .tsqd-queries-container code {
+    /* Don't override colors inside @tanstack/react-query-devtools */
+    background-color: unset;
+    color: inherit;
+  }
+
+  ${prismStyles(theme, darkTheme)}
 
   /**
    * See https://web.dev/prefers-reduced-motion/
@@ -196,179 +278,110 @@ const styles = (theme: Theme, isDark: boolean) => css`
     }
   }
 
-  .ReactVirtualized__Grid:focus-visible,
-  .ReactVirtualized__List:focus-visible {
-    outline: ${theme.focusBorder} auto 1px;
-  }
-
   /* Override css in LESS files here as we want to manually control dark mode for now */
-  ${isDark
-    ? css`
-        .box,
-        .box.box-modal {
-          background: ${theme.background};
-          border-color: ${theme.border};
+  ${
+    theme.type === 'dark'
+      ? css`
+          .box,
+          .box.box-modal {
+            background: ${theme.tokens.background.primary};
+            border-color: ${theme.tokens.border.primary};
 
-          .box-content,
-          .box-header {
-            background: ${theme.background};
+            .box-content,
+            .box-header {
+              background: ${theme.tokens.background.primary};
 
-            h1,
-            h2,
-            h3,
-            h4,
-            h5,
-            h6 {
-              color: ${theme.headingColor};
+              h1,
+              h2,
+              h3,
+              h4,
+              h5,
+              h6 {
+                color: ${theme.tokens.content.primary};
+              }
             }
 
-            a {
-              color: ${theme.textColor};
-            }
-          }
+            .box-header {
+              border-bottom-color: ${theme.tokens.border.primary};
 
-          .box-header {
-            border-bottom-color: ${theme.border};
-          }
-        }
-        .loading .loading-indicator {
-          border-color: ${theme.backgroundSecondary};
-          border-left-color: ${theme.purple300};
-        }
-
-        .pattern-bg {
-          opacity: 1;
-          filter: invert(1) brightness(0.6);
-        }
-
-        .nav-tabs {
-          & > li {
-            &.active {
               a {
-                color: ${theme.textColor} !important;
-                border-bottom-color: ${theme.active} !important;
+                color: ${theme.tokens.content.primary};
+
+                &:hover {
+                  color: ${theme.tokens.interactive.link.accent.hover};
+                }
               }
             }
+          }
+          .loading .loading-indicator {
+            border-color: ${theme.tokens.border.transparent.neutral.muted};
+            border-left-color: ${theme.tokens.border.accent.vibrant};
+          }
 
-            a:hover {
-              color: ${theme.textColor} !important;
+          .pattern-bg {
+            opacity: 1;
+            filter: invert(1) brightness(0.6);
+          }
+
+          .nav-tabs {
+            & > li {
+              &.active {
+                a {
+                  color: ${theme.tokens.content.primary} !important;
+                  border-bottom-color: ${theme.tokens.border.accent.vibrant} !important;
+                }
+              }
+
+              a:hover {
+                color: ${theme.tokens.content.primary} !important;
+              }
+            }
+            &.border-bottom {
+              border-color: ${theme.tokens.border.primary};
             }
           }
-          &.border-bottom {
-            border-color: ${theme.border};
+
+          .exception {
+            border-color: ${theme.tokens.border.secondary};
           }
-        }
 
-        ul.crumbs li .table.key-value pre {
-          color: ${theme.subText};
-        }
+          .traceback {
+            border-color: ${theme.tokens.border.primary};
 
-        .exception {
-          border-color: ${theme.innerBorder};
-        }
-
-        .traceback {
-          border-color: ${theme.border};
-
-          &.in-app-traceback {
             .frame {
-              &.leads-to-app {
-                &.collapsed {
-                  .title {
-                    border-color: ${theme.border};
-                    background: ${theme.background};
-                  }
-                }
+              border-top-color: ${theme.tokens.border.primary};
+
+              .context {
+                background: ${theme.tokens.background.primary};
               }
             }
           }
+          .event-details-container {
+            background-color: ${theme.tokens.background.primary};
+          }
 
-          .frame,
-          .frame.system-frame {
-            border-top-color: ${theme.border};
-
-            &.is-expandable .title:hover {
-              background-color: ${theme.background};
-            }
-            .btn-toggle {
-              color: ${theme.textColor};
-              background: transparent;
-            }
-            .title {
-              background-color: ${theme.backgroundSecondary};
-            }
-            &.is-expandable .title {
-              background-color: ${theme.backgroundSecondary};
-            }
-            .context {
-              background: ${theme.background};
-
-              table.key-value {
-                border-color: ${theme.border};
-                td {
-                  border-color: ${theme.border} !important;
-                }
-              }
-            }
+          /* Global Selection header date picker */
+          .rdrCalendarWrapper {
+            background: ${theme.tokens.background.primary};
+            color: ${theme.tokens.content.primary};
           }
-        }
-        .group-detail h3 em {
-          color: ${theme.subText};
-        }
-        .event-details-container {
-          background-color: ${theme.background};
-          .secondary {
-            border-left-color: ${theme.border};
+          .rdrDayDisabled {
+            background-color: ${theme.tokens.background.secondary};
+            color: ${theme.tokens.content.disabled};
           }
-        }
-        /* Group Details - User context */
-        .user-widget .avatar {
-          box-shadow: 0 0 0 5px ${theme.background};
-          background: ${theme.background};
-        }
-        .nav-header a.help-link,
-        .nav-header span.help-link a {
-          color: ${theme.subText};
-        }
-
-        /* Global Selection header date picker */
-        .rdrCalendarWrapper {
-          background: ${theme.background};
-          color: ${theme.textColor};
-        }
-        .rdrDayDisabled {
-          background-color: ${theme.backgroundSecondary};
-          color: ${theme.disabled};
-        }
-        .rdrMonthAndYearPickers select {
-          color: ${theme.textColor};
-        }
-        .dropdown-menu {
-          color: ${theme.textColor};
-          background-color: ${theme.background} !important;
-          border: 1px solid ${theme.border};
-          &:before {
-            border-bottom-color: ${theme.border};
+          .rdrMonthAndYearPickers select {
+            color: ${theme.tokens.content.primary};
           }
-          &:after {
-            border-bottom-color: ${theme.background};
-          }
-          &.inverted:before {
-            border-top-color: ${theme.border};
-          }
-          &.inverted:after {
-            border-top-color: ${theme.background};
-          }
-        }
-      `
-    : ''}
+        `
+      : ''
+  }
 `;
 
 /**
  * Renders an emotion global styles injection component
  */
-function GlobalStyles({theme, isDark}: {isDark: boolean; theme: Theme}) {
-  return <Global styles={styles(theme, isDark)} />;
+export function GlobalStyles({theme}: {theme: Theme}) {
+  const invertedTheme = useInvertedTheme();
+  const darkTheme = theme.type === 'dark' ? theme : invertedTheme;
+  return <Global styles={styles(theme, darkTheme)} />;
 }
-
-export default GlobalStyles;

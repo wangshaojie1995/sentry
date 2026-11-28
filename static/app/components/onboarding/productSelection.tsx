@@ -1,73 +1,63 @@
 import type {ReactNode} from 'react';
-import {useCallback, useEffect, useMemo} from 'react';
-import {css} from '@emotion/react';
-import styled from '@emotion/styled';
+import {useEffect, useEffectEvent, useMemo} from 'react';
+import {IconInfo} from '@sentry/icons/info';
+import {IconLock} from '@sentry/icons/lock';
 
-import {openModal} from 'sentry/actionCreators/modal';
-import {FeatureDisabledModal} from 'sentry/components/acl/featureDisabledModal';
-import {Button} from 'sentry/components/button';
-import Checkbox from 'sentry/components/checkbox';
-import ExternalLink from 'sentry/components/links/externalLink';
-import {ProductSolution} from 'sentry/components/onboarding/gettingStartedDoc/types';
-import {Tooltip} from 'sentry/components/tooltip';
-import {IconQuestion} from 'sentry/icons';
+import {Button} from '@sentry/scraps/button';
+import {Checkbox} from '@sentry/scraps/checkbox';
+import {Flex, Stack, Grid} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {t, tct} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import HookStore from 'sentry/stores/hookStore';
-import {space} from 'sentry/styles/space';
+import {ConfigStore} from 'sentry/stores/configStore';
 import type {Organization} from 'sentry/types/organization';
-import type {PlatformKey} from 'sentry/types/project';
-import {useOnboardingQueryParams} from 'sentry/views/onboarding/components/useOnboardingQueryParams';
+import type {PlatformKey} from 'sentry/types/platform';
+
+import {ProductSolution} from './gettingStartedDoc/types';
+import {useOnboardingQueryParams} from './useOnboardingQueryParams';
 
 interface DisabledProduct {
   reason: ReactNode;
   onClick?: () => void;
+  requiresUpgrade?: boolean;
 }
 
 export type DisabledProducts = Partial<Record<ProductSolution, DisabledProduct>>;
 
-function getDisabledProducts(organization: Organization): DisabledProducts {
+export function getDisabledProducts(organization: Organization): DisabledProducts {
   const disabledProducts: DisabledProducts = {};
   const hasSessionReplay = organization.features.includes('session-replay');
-  const hasPerformance = organization.features.includes('performance-view');
   const hasProfiling = organization.features.includes('profiling-view');
+  const hasLogs = organization.features.includes('ourlogs-enabled');
+  const hasMetrics = organization.features.includes('tracemetrics-enabled');
   const isSelfHostedErrorsOnly = ConfigStore.get('isSelfHostedErrorsOnly');
 
-  let reason = t('This feature is not enabled on your Sentry installation.');
-  const createClickHandler = (feature: string, featureName: string) => () => {
-    openModal(deps => (
-      <FeatureDisabledModal {...deps} features={[feature]} featureName={featureName} />
-    ));
-  };
-
   if (isSelfHostedErrorsOnly) {
-    reason = t('This feature is disabled for errors only self-hosted');
+    const reason = t('This feature is disabled for errors only self-hosted');
     return Object.values(ProductSolution)
       .filter(product => product !== ProductSolution.ERROR_MONITORING)
-      .reduce((acc, prod) => {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+      .reduce<DisabledProducts>((acc, prod) => {
         acc[prod] = {reason};
         return acc;
       }, {});
   }
 
+  const reason = ConfigStore.get('isSelfHosted')
+    ? t('This feature is not enabled on your Sentry installation.')
+    : t("This feature isn't enabled for your organization.");
+
   if (!hasSessionReplay) {
-    disabledProducts[ProductSolution.SESSION_REPLAY] = {
-      reason,
-      onClick: createClickHandler('organizations:session-replay', 'Session Replay'),
-    };
-  }
-  if (!hasPerformance) {
-    disabledProducts[ProductSolution.PERFORMANCE_MONITORING] = {
-      reason,
-      onClick: createClickHandler('organizations:performance-view', 'Tracing'),
-    };
+    disabledProducts[ProductSolution.SESSION_REPLAY] = {reason};
   }
   if (!hasProfiling) {
-    disabledProducts[ProductSolution.PROFILING] = {
-      reason,
-      onClick: createClickHandler('organizations:profiling-view', 'Profiling'),
-    };
+    disabledProducts[ProductSolution.PROFILING] = {reason};
+  }
+  if (!hasLogs) {
+    disabledProducts[ProductSolution.LOGS] = {reason};
+  }
+  if (!hasMetrics) {
+    disabledProducts[ProductSolution.METRICS] = {reason};
   }
   return disabledProducts;
 }
@@ -76,121 +66,449 @@ function getDisabledProducts(organization: Organization): DisabledProducts {
 // Since the ProductSelection component is rendered in the onboarding/project creation flow only, it is ok to have this list here
 // NOTE: Please keep the prefix in alphabetical order
 export const platformProductAvailability = {
-  android: [ProductSolution.PERFORMANCE_MONITORING],
-  'apple-ios': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
   'apple-macos': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  bun: [ProductSolution.PERFORMANCE_MONITORING],
-  capacitor: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.SESSION_REPLAY],
-  dotnet: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'dotnet-aspnet': [ProductSolution.PERFORMANCE_MONITORING],
-  'dotnet-aspnetcore': [ProductSolution.PERFORMANCE_MONITORING],
-  'dotnet-awslambda': [ProductSolution.PERFORMANCE_MONITORING],
-  'dotnet-gcpfunctions': [ProductSolution.PERFORMANCE_MONITORING],
-  'dotnet-maui': [ProductSolution.PERFORMANCE_MONITORING],
-  'dotnet-uwp': [ProductSolution.PERFORMANCE_MONITORING],
-  'dotnet-winforms': [ProductSolution.PERFORMANCE_MONITORING],
-  'dotnet-wpf': [ProductSolution.PERFORMANCE_MONITORING],
+  bun: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  capacitor: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.LOGS],
+  deno: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  dotnet: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'dotnet-aspnet': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'dotnet-aspnetcore': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'dotnet-awslambda': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'dotnet-gcpfunctions': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'dotnet-maui': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'dotnet-winforms': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'dotnet-wpf': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
   'dotnet-xamarin': [ProductSolution.PERFORMANCE_MONITORING],
-  flutter: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
+  dart: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.LOGS],
   kotlin: [ProductSolution.PERFORMANCE_MONITORING],
-  go: [ProductSolution.PERFORMANCE_MONITORING],
-  'go-echo': [ProductSolution.PERFORMANCE_MONITORING],
-  'go-fasthttp': [ProductSolution.PERFORMANCE_MONITORING],
-  'go-gin': [ProductSolution.PERFORMANCE_MONITORING],
-  'go-http': [ProductSolution.PERFORMANCE_MONITORING],
-  'go-iris': [ProductSolution.PERFORMANCE_MONITORING],
-  'go-martini': [ProductSolution.PERFORMANCE_MONITORING],
-  'go-negroni': [ProductSolution.PERFORMANCE_MONITORING],
+  go: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'go-echo': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'go-fasthttp': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'go-fiber': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'go-gin': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'go-http': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'go-iris': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'go-negroni': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  godot: [ProductSolution.LOGS],
   ionic: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.SESSION_REPLAY],
-  java: [ProductSolution.PERFORMANCE_MONITORING],
-  'java-log4j2': [ProductSolution.PERFORMANCE_MONITORING],
-  'java-logback': [ProductSolution.PERFORMANCE_MONITORING],
-  'java-spring': [ProductSolution.PERFORMANCE_MONITORING],
-  'java-spring-boot': [ProductSolution.PERFORMANCE_MONITORING],
-  javascript: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.SESSION_REPLAY],
+  java: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+    ProductSolution.PROFILING,
+  ],
+  'java-log4j2': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+    ProductSolution.PROFILING,
+  ],
+  'java-logback': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+    ProductSolution.PROFILING,
+  ],
+  'java-spring': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+    ProductSolution.PROFILING,
+  ],
+  'java-spring-boot': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+    ProductSolution.PROFILING,
+  ],
+  javascript: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
   'javascript-react': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-vue': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-angular': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-ember': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-gatsby': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-solid': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-solidstart': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-svelte': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'javascript-tanstackstart-react': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
   'javascript-astro': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.SESSION_REPLAY,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
-  node: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
+  native: [ProductSolution.LOGS],
+  node: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
   'node-azurefunctions': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
-  'node-awslambda': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'node-connect': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'node-express': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'node-fastify': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
+  'node-awslambda': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.METRICS,
+  ],
+  'node-connect': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-eve': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-express': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-fastify': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-flue': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
   'node-gcpfunctions': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
-  'node-hapi': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'node-koa': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'node-nestjs': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  php: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'php-laravel': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  ['php-symfony']: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  python: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-aiohttp': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-asgi': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-awslambda': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-bottle': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-celery': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-chalice': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-django': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-falcon': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-fastapi': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-flask': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
+  'node-hapi': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-hono': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-koa': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-mastra': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-nestjs': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-pi-durable': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-cloudflare-workers': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'node-cloudflare-pages': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  php: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'php-laravel': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'php-symfony': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  python: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-aiohttp': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-asgi': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-awslambda': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-bottle': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-celery': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-chalice': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-django': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-falcon': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-fastapi': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-flask': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-litestar': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
   'python-gcpfunctions': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
-  'python-quart': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-rq': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
+  'python-quart': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-rq': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
   'python-serverless': [
     ProductSolution.PERFORMANCE_MONITORING,
     ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
   ],
-  'python-tornado': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-starlette': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'python-wsgi': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'react-native': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  ruby: [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'ruby-rack': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
-  'ruby-rails': [ProductSolution.PERFORMANCE_MONITORING, ProductSolution.PROFILING],
+  'python-tornado': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-starlette': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  'python-wsgi': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+    ProductSolution.METRICS,
+  ],
+  ruby: [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+  ],
+  'ruby-rack': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+  ],
+  'ruby-rails': [
+    ProductSolution.PERFORMANCE_MONITORING,
+    ProductSolution.PROFILING,
+    ProductSolution.LOGS,
+  ],
+  unity: [ProductSolution.LOGS, ProductSolution.METRICS],
+  unreal: [ProductSolution.LOGS],
 } as Record<PlatformKey, ProductSolution[]>;
 
 type ProductProps = {
@@ -218,59 +536,52 @@ type ProductProps = {
    * Click handler. If the product is enabled, by clicking on the button, the product is added or removed from the URL.
    */
   onClick?: () => void;
-  /**
-   * A permanent disabled product is always disabled and cannot be enabled.
-   */
-  permanentDisabled?: boolean;
 };
 
 function Product({
   disabled,
-  permanentDisabled,
   checked,
   label,
   onClick,
   docLink,
   description,
 }: ProductProps) {
-  const ProductWrapper = permanentDisabled
-    ? PermanentDisabledProductWrapper
-    : disabled
-      ? DisabledProductWrapper
-      : ProductButtonWrapper;
-
+  const isDisabled = !!disabled && !disabled.requiresUpgrade;
+  const isLocked = !!disabled && !checked;
   return (
     <Tooltip
       title={
         disabled?.reason ??
         (description && (
-          <TooltipDescription>
+          <Stack gap="xs" justify="start">
             {description}
             {docLink && <ExternalLink href={docLink}>{t('Read the Docs')}</ExternalLink>}
-          </TooltipDescription>
+          </Stack>
         ))
       }
-      delay={500}
-      isHoverable
     >
-      <ProductWrapper
+      <ProductButton
         onClick={disabled?.onClick ?? onClick}
-        disabled={disabled?.onClick ?? permanentDisabled ? false : !!disabled}
-        priority={permanentDisabled || checked ? 'primary' : 'default'}
+        variant={checked ? 'primary' : 'secondary'}
+        disabled={isDisabled}
         aria-label={label}
       >
-        <ProductButtonInner>
+        <Grid align="center" gap="md" columns="repeat(3, max-content)">
           <Checkbox
-            checked={checked}
-            disabled={permanentDisabled ? false : !!disabled}
-            aria-label={label}
-            size="xs"
             readOnly
+            size="xs"
+            // Dont allow focus on the checkbox, as it is part of a button and
+            // used mostly for a presentation purpose
+            tabIndex={-1}
+            role="presentation"
+            checked={checked}
+            aria-label={label}
+            disabled={isDisabled}
           />
-          <span>{label}</span>
-          <IconQuestion size="xs" color="subText" />
-        </ProductButtonInner>
-      </ProductWrapper>
+          {label}
+          {isLocked ? <IconLock locked size="xs" /> : <IconInfo size="xs" />}
+        </Grid>
+      </ProductButton>
     </Tooltip>
   );
 }
@@ -287,7 +598,10 @@ export type ProductSelectionProps = {
   /**
    * Fired when the product selection changes
    */
-  onChange?: (products: ProductSolution[]) => void;
+  onChange?: (params: {
+    previousProducts: ProductSolution[];
+    products: ProductSolution[];
+  }) => void;
   /**
    * Triggered when the component is loaded
    */
@@ -296,80 +610,63 @@ export type ProductSelectionProps = {
    * The platform key of the project (e.g. javascript-react, python-django, etc.)
    */
   platform?: PlatformKey;
-  /**
-   * A custom list of products per platform. If not provided, the default list is used.
-   */
-  productsPerPlatform?: Record<PlatformKey, ProductSolution[]>;
 };
 
 export function ProductSelection({
   disabledProducts: disabledProductsProp,
   organization,
   platform,
-  productsPerPlatform = platformProductAvailability,
   onChange,
   onLoad,
 }: ProductSelectionProps) {
-  const [params, setParams] = useOnboardingQueryParams();
-  const urlProducts = useMemo(() => params.product ?? [], [params.product]);
-
-  const products: ProductSolution[] | undefined = platform
-    ? productsPerPlatform[platform]
-    : undefined;
+  const products = platform ? platformProductAvailability[platform] : undefined;
 
   const disabledProducts = useMemo(
     () => disabledProductsProp ?? getDisabledProducts(organization),
     [organization, disabledProductsProp]
   );
-  const defaultProducts = useMemo(() => {
-    return products?.filter(product => !(product in disabledProducts)) ?? [];
-  }, [products, disabledProducts]);
 
+  const [{product: selectedProducts}, setParams] = useOnboardingQueryParams({
+    disabledProducts,
+  });
+
+  // Use useEffectEvent to pass selectedProducts without adding it as a dependency
+  const initializeProducts = useEffectEvent(() => {
+    onLoad?.(selectedProducts);
+  });
+
+  // Call onLoad once on mount
   useEffect(() => {
-    onLoad?.(defaultProducts);
-    setParams({
-      product: defaultProducts,
-    });
-    // Adding defaultProducts to the dependency array causes an max-depth error
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    initializeProducts();
   }, []);
 
-  const handleClickProduct = useCallback(
-    (product: ProductSolution) => {
-      const newProduct = new Set(
-        urlProducts.includes(product)
-          ? urlProducts.filter(p => p !== product)
-          : [...urlProducts, product]
-      );
+  const handleClickProduct = (product: ProductSolution) => {
+    const newProduct = new Set(
+      selectedProducts.includes(product)
+        ? selectedProducts.filter(p => p !== product)
+        : [...selectedProducts, product]
+    );
 
-      if (defaultProducts?.includes(ProductSolution.PROFILING)) {
-        // Ensure that if profiling is enabled, tracing is also enabled
-        if (
-          product === ProductSolution.PROFILING &&
-          newProduct.has(ProductSolution.PROFILING)
-        ) {
-          newProduct.add(ProductSolution.PERFORMANCE_MONITORING);
-        } else if (
-          product === ProductSolution.PERFORMANCE_MONITORING &&
-          !newProduct.has(ProductSolution.PERFORMANCE_MONITORING)
-        ) {
-          newProduct.delete(ProductSolution.PROFILING);
-        }
+    if (products?.includes(ProductSolution.PROFILING)) {
+      // Ensure that if profiling is enabled, tracing is also enabled
+      if (
+        product === ProductSolution.PROFILING &&
+        newProduct.has(ProductSolution.PROFILING)
+      ) {
+        newProduct.add(ProductSolution.PERFORMANCE_MONITORING);
+      } else if (
+        product === ProductSolution.PERFORMANCE_MONITORING &&
+        !newProduct.has(ProductSolution.PERFORMANCE_MONITORING)
+      ) {
+        newProduct.delete(ProductSolution.PROFILING);
       }
+    }
 
-      const selectedProducts = [...newProduct] as ProductSolution[];
+    const nextProducts = Array.from(newProduct);
 
-      onChange?.(selectedProducts);
-      setParams({product: selectedProducts});
-
-      if (organization.features.includes('project-create-replay-feedback')) {
-        HookStore.get('callback:on-create-project-product-selection').map(cb =>
-          cb({defaultProducts, organization, selectedProducts})
-        );
-      }
-    },
-    [defaultProducts, organization, setParams, urlProducts, onChange]
-  );
+    onChange?.({previousProducts: selectedProducts, products: nextProducts});
+    setParams({product: nextProducts});
+  };
 
   if (!products) {
     // if the platform does not support any product, we don't render anything
@@ -377,23 +674,34 @@ export function ProductSelection({
   }
 
   return (
-    <Products>
+    <Flex wrap="wrap" gap="md">
       <Product
         label={t('Error Monitoring')}
         disabled={{reason: t("Let's admit it, we all have errors.")}}
         checked
-        permanentDisabled
       />
-      {products.includes(ProductSolution.PERFORMANCE_MONITORING) && (
+      {products.includes(ProductSolution.LOGS) && (
         <Product
-          label={t('Tracing')}
+          label={t('Logs')}
           description={t(
-            'Automatic performance issue detection across services and context on who is impacted, outliers, regressions, and the root cause of your slowdown.'
+            'Structured application logs for debugging and troubleshooting. Automatically gets associated with errors and traces.'
           )}
-          docLink="https://docs.sentry.io/platforms/javascript/guides/react/tracing/"
-          onClick={() => handleClickProduct(ProductSolution.PERFORMANCE_MONITORING)}
-          disabled={disabledProducts[ProductSolution.PERFORMANCE_MONITORING]}
-          checked={urlProducts.includes(ProductSolution.PERFORMANCE_MONITORING)}
+          docLink="https://docs.sentry.io/product/logs/"
+          onClick={() => handleClickProduct(ProductSolution.LOGS)}
+          disabled={disabledProducts[ProductSolution.LOGS]}
+          checked={selectedProducts.includes(ProductSolution.LOGS)}
+        />
+      )}
+      {products.includes(ProductSolution.METRICS) && (
+        <Product
+          label={t('Application Metrics')}
+          description={t(
+            'Custom metrics for tracking application performance and usage, automatically trace-connected.'
+          )}
+          docLink="https://docs.sentry.io/product/metrics/"
+          onClick={() => handleClickProduct(ProductSolution.METRICS)}
+          disabled={disabledProducts[ProductSolution.METRICS]}
+          checked={selectedProducts.includes(ProductSolution.METRICS)}
         />
       )}
       {products.includes(ProductSolution.SESSION_REPLAY) && (
@@ -402,10 +710,22 @@ export function ProductSelection({
           description={t(
             'Video-like reproductions of user sessions with debugging context to help you confirm issue impact and troubleshoot faster.'
           )}
-          docLink="https://docs.sentry.io/platforms/javascript/guides/react/session-replay/"
+          docLink="https://docs.sentry.io/product/session-replay/"
           onClick={() => handleClickProduct(ProductSolution.SESSION_REPLAY)}
           disabled={disabledProducts[ProductSolution.SESSION_REPLAY]}
-          checked={urlProducts.includes(ProductSolution.SESSION_REPLAY)}
+          checked={selectedProducts.includes(ProductSolution.SESSION_REPLAY)}
+        />
+      )}
+      {products.includes(ProductSolution.PERFORMANCE_MONITORING) && (
+        <Product
+          label={t('Tracing')}
+          description={t(
+            'Automatic performance issue detection across services and context on who is impacted, outliers, regressions, and the root cause of your slowdown.'
+          )}
+          docLink="https://docs.sentry.io/concepts/key-terms/tracing/"
+          onClick={() => handleClickProduct(ProductSolution.PERFORMANCE_MONITORING)}
+          disabled={disabledProducts[ProductSolution.PERFORMANCE_MONITORING]}
+          checked={selectedProducts.includes(ProductSolution.PERFORMANCE_MONITORING)}
         />
       )}
       {products.includes(ProductSolution.PROFILING) && (
@@ -413,73 +733,16 @@ export function ProductSelection({
           label={t('Profiling')}
           description={tct(
             '[strong:Requires Tracing]\nSee the exact lines of code causing your performance bottlenecks, for faster troubleshooting and resource optimization.',
-            {
-              strong: <strong />,
-            }
+            {strong: <strong />}
           )}
-          docLink="https://docs.sentry.io/platforms/python/profiling/"
+          docLink="https://docs.sentry.io/product/profiling/getting-started/#continuous-profiling"
           onClick={() => handleClickProduct(ProductSolution.PROFILING)}
           disabled={disabledProducts[ProductSolution.PROFILING]}
-          checked={urlProducts.includes(ProductSolution.PROFILING)}
+          checked={selectedProducts.includes(ProductSolution.PROFILING)}
         />
       )}
-    </Products>
+    </Flex>
   );
 }
 
-const Products = styled('div')`
-  display: flex;
-  flex-wrap: wrap;
-  gap: ${space(1)};
-`;
-
-const ProductButtonWrapper = styled(Button)`
-  ${p =>
-    p.priority === 'primary' &&
-    css`
-      &,
-      :hover {
-        background: ${p.theme.purple100};
-        color: ${p.theme.purple300};
-      }
-    `}
-`;
-
-const DisabledProductWrapper = styled(Button)`
-  && {
-    cursor: ${p => (p.disabled ? 'not-allowed' : 'pointer')};
-    input {
-      cursor: ${p =>
-        p.disabled || p.priority === 'default' ? 'not-allowed' : 'pointer'};
-    }
-  }
-`;
-
-const PermanentDisabledProductWrapper = styled(Button)`
-  && {
-    &,
-    :hover {
-      background: ${p => p.theme.purple100};
-      color: ${p => p.theme.purple300};
-      opacity: 0.5;
-      cursor: not-allowed;
-      input {
-        cursor: not-allowed;
-      }
-    }
-  }
-`;
-
-const ProductButtonInner = styled('div')`
-  display: grid;
-  grid-template-columns: repeat(3, max-content);
-  gap: ${space(1)};
-  align-items: center;
-`;
-
-const TooltipDescription = styled('div')`
-  display: flex;
-  flex-direction: column;
-  gap: ${space(0.5)};
-  justify-content: flex-start;
-`;
+const ProductButton = Button;

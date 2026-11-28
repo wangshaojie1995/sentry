@@ -1,14 +1,13 @@
-import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import {defined} from 'sentry/utils';
+import {normalizeDateTimeParams} from 'sentry/components/pageFilters/parse';
+import {defined} from 'sentry/utils/defined';
 import type {TableData, TableDataRow} from 'sentry/utils/discover/discoverQuery';
 import type {GenericChildrenProps} from 'sentry/utils/discover/genericDiscoverQuery';
 import {DEFAULT_STATS_PERIOD} from 'sentry/views/performance/data';
-
 import type {
   QueryDefinitionWithKey,
   WidgetDataConstraint,
   WidgetPropUnion,
-} from '../types';
+} from 'sentry/views/performance/landing/widgets/types';
 
 /**
  * Cleans up lists to remove 'null' transactions rows from metrics-backed data.
@@ -31,9 +30,7 @@ export function transformDiscoverToList<T extends WidgetDataConstraint>(
 ) {
   const {start, end, utc, interval, statsPeriod} = normalizeDateTimeParams(
     widgetProps.location.query,
-    {
-      defaultStatsPeriod: DEFAULT_STATS_PERIOD,
-    }
+    {defaultStatsPeriod: DEFAULT_STATS_PERIOD}
   );
 
   const _data = results.tableData?.data ?? [];

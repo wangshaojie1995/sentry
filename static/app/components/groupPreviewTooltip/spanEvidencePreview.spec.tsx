@@ -10,14 +10,12 @@ import {SpanEvidencePreview} from './spanEvidencePreview';
 describe('SpanEvidencePreview', () => {
   beforeEach(() => {
     MockApiClient.clearMockResponses();
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/issues/group-id/',
-    });
+    MockApiClient.addMockResponse({url: '/organizations/org-slug/issues/group-id/'});
   });
 
   it('does not fetch before hover', async () => {
     const mock = MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/issues/group-id/events/recommended/`,
+      url: '/organizations/org-slug/issues/group-id/events/recommended/',
       body: {},
     });
 
@@ -30,7 +28,7 @@ describe('SpanEvidencePreview', () => {
 
   it('shows error when request fails', async () => {
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/issues/group-id/events/recommended/`,
+      url: '/organizations/org-slug/issues/group-id/events/recommended/',
       body: {},
       statusCode: 500,
     });
@@ -97,7 +95,7 @@ describe('SpanEvidencePreview', () => {
       .getEventFixture();
 
     MockApiClient.addMockResponse({
-      url: `/organizations/org-slug/issues/group-id/events/recommended/`,
+      url: '/organizations/org-slug/issues/group-id/events/recommended/',
       body: event,
     });
 
@@ -107,15 +105,21 @@ describe('SpanEvidencePreview', () => {
 
     await screen.findByTestId('span-evidence-preview-body');
 
-    expect(screen.getByRole('cell', {name: 'Transaction'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: event.title})).toBeInTheDocument();
+    expect(screen.getByText('Transaction')).toBeInTheDocument();
+    expect(
+      screen.getByTestId('span-evidence-key-value-list.transaction')
+    ).toHaveTextContent(event.title);
 
-    expect(screen.getByRole('cell', {name: 'Parent Span'})).toBeInTheDocument();
-    expect(screen.getByRole('cell', {name: 'connect'})).toBeInTheDocument();
+    expect(screen.getByText('Parent Span')).toBeInTheDocument();
+    expect(
+      screen.getByTestId('span-evidence-key-value-list.parent-span')
+    ).toHaveTextContent('connect');
 
-    expect(screen.getByRole('cell', {name: 'Repeating Spans (9)'})).toBeInTheDocument();
+    expect(screen.getByText('Repeating Spans (9)')).toBeInTheDocument();
 
     // SQLish formatter uppercases group
-    expect(screen.getByRole('cell', {name: 'GROUP me'})).toBeInTheDocument();
+    expect(
+      screen.getByTestId('span-evidence-key-value-list.repeating-spans-9')
+    ).toHaveTextContent('GROUP me');
   });
 });

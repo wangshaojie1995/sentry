@@ -1,20 +1,35 @@
 import {EventFixture} from 'sentry-fixture/event';
 
-import {
-  getCurlCommand,
-  getCurrentThread,
-  getThreadById,
-  objectToSortedTupleArray,
-  stringifyQueryList,
-  userContextToActor,
-} from 'sentry/components/events/interfaces/utils';
 import {MetaProxy, withMeta} from 'sentry/components/events/meta/metaProxy';
 import {FILTER_MASK} from 'sentry/constants';
 import {EntryType} from 'sentry/types/event';
 
-describe('components/interfaces/utils', function () {
-  describe('getCurlCommand()', function () {
-    it('should convert an http request object to an equivalent unix curl command string', function () {
+import {
+  getCurlCommand,
+  getCurrentThread,
+  getThreadById,
+  isAndroidAnrMechanism,
+  stringifyQueryList,
+  userContextToActor,
+} from './utils';
+
+describe('components/interfaces/utils', () => {
+  describe('isAndroidAnrMechanism()', () => {
+    it('returns true for android ANR mechanisms', () => {
+      expect(isAndroidAnrMechanism('ANR')).toBe(true);
+      expect(isAndroidAnrMechanism('AppExitInfo')).toBe(true);
+      expect(isAndroidAnrMechanism('NonFatalANR')).toBe(true);
+    });
+
+    it('returns false for other mechanisms', () => {
+      expect(isAndroidAnrMechanism('AppHang')).toBe(false);
+      expect(isAndroidAnrMechanism('onerror')).toBe(false);
+      expect(isAndroidAnrMechanism(undefined)).toBe(false);
+    });
+  });
+
+  describe('getCurlCommand()', () => {
+    it('should convert an http request object to an equivalent unix curl command string', () => {
       expect(
         getCurlCommand({
           apiTarget: null,
@@ -31,9 +46,7 @@ describe('components/interfaces/utils', function () {
             ],
             ['Content-Type', 'application/json'],
           ],
-          env: {
-            ENV: 'prod',
-          },
+          env: {ENV: 'prod'},
           fragment: '',
           query: [['foo', 'bar']],
           data: '{"hello": "world"}',
@@ -58,9 +71,7 @@ describe('components/interfaces/utils', function () {
             ['Referer', 'http://example.com'],
             ['Accept-Encoding', 'gzip'],
           ],
-          env: {
-            ENV: 'prod',
-          },
+          env: {ENV: 'prod'},
           fragment: '',
           query: [['foo', 'bar']],
           data: '{"hello": "world"}',
@@ -82,9 +93,7 @@ describe('components/interfaces/utils', function () {
           apiTarget: null,
           url: 'http://example.com/foo',
           headers: [],
-          env: {
-            ENV: 'prod',
-          },
+          env: {ENV: 'prod'},
           fragment: '',
           query: [['foo', 'bar']],
           method: 'GET',
@@ -97,9 +106,7 @@ describe('components/interfaces/utils', function () {
           apiTarget: null,
           url: 'http://example.com/foo',
           headers: [],
-          env: {
-            ENV: 'prod',
-          },
+          env: {ENV: 'prod'},
           inferredContentType: null,
           fragment: '',
           data: {},
@@ -166,9 +173,7 @@ describe('components/interfaces/utils', function () {
             ],
             ['Content-Type', 'application/json'],
           ],
-          env: {
-            ENV: 'prod',
-          },
+          env: {ENV: 'prod'},
           fragment: '',
           query: [],
           data: '{"a":"b\\"c"}',
@@ -211,18 +216,14 @@ describe('components/interfaces/utils', function () {
       );
     });
 
-    it('works with a Proxy', function () {
+    it('works with a Proxy', () => {
       const spy = jest.spyOn(MetaProxy.prototype, 'get');
       const data = {
         apiTarget: null,
         fragment: '',
         cookies: [],
         inferredContentType: null,
-        env: {
-          SERVER_NAME: 'sentry',
-          SERVER_PORT: '443',
-          REMOTE_ADDR: '127.0.0.1',
-        },
+        env: {SERVER_NAME: 'sentry', SERVER_PORT: '443', REMOTE_ADDR: '127.0.0.1'},
         headers: [
           ['Accept-Language', 'en'],
           ['Referer', 'http://example.com'],
@@ -247,41 +248,24 @@ describe('components/interfaces/utils', function () {
     });
   });
 
-  describe('objectToSortedTupleArray()', function () {
-    it('should convert a key/value object to a sorted array of key/value tuples', function () {
-      expect(
-        objectToSortedTupleArray({
-          foo: ['bar', 'baz'],
-        })
-      ).toEqual([
-        ['foo', 'bar'],
-        ['foo', 'baz'],
-      ]);
-    });
-  });
-
-  describe('removeFilterMaskedEntries()', function () {
+  describe('removeFilterMaskedEntries()', () => {
     const rawData = {
       id: '26',
       name: FILTER_MASK,
       username: 'maiseythedog',
       email: FILTER_MASK,
     };
-    it('should remove filtered values', function () {
+    it('should remove filtered values', () => {
       const result = userContextToActor(rawData);
       expect(result).not.toHaveProperty('name');
       expect(result).not.toHaveProperty('email');
     });
-    it('should remove boolean values', function () {
-      const result = userContextToActor({
-        ...rawData,
-        name: true,
-        email: false,
-      });
+    it('should remove boolean values', () => {
+      const result = userContextToActor({...rawData, name: true, email: false});
       expect(result).not.toHaveProperty('name');
       expect(result).not.toHaveProperty('email');
     });
-    it('should preserve unfiltered values', function () {
+    it('should preserve unfiltered values', () => {
       const result = userContextToActor(rawData);
       expect(result).toHaveProperty('id');
       expect(result.id).toBe('26');
@@ -290,12 +274,12 @@ describe('components/interfaces/utils', function () {
     });
   });
 
-  describe('stringifyQueryList()', function () {
-    it('should return query if it is a string', function () {
+  describe('stringifyQueryList()', () => {
+    it('should return query if it is a string', () => {
       const query = stringifyQueryList('query');
       expect(query).toBe('query');
     });
-    it('should parse query tuples', function () {
+    it('should parse query tuples', () => {
       const query = stringifyQueryList([
         ['field', 'ops.http'],
         ['field', 'ops.db'],
@@ -306,8 +290,8 @@ describe('components/interfaces/utils', function () {
     });
   });
 
-  describe('getCurrentThread()', function () {
-    it('should return current thread if available', function () {
+  describe('getCurrentThread()', () => {
+    it('should return current thread if available', () => {
       const thread = getCurrentThread(
         EventFixture({
           entries: [
@@ -334,8 +318,8 @@ describe('components/interfaces/utils', function () {
     });
   });
 
-  describe('getThreadById()', function () {
-    it('should return thread by given id if available', function () {
+  describe('getThreadById()', () => {
+    it('should return thread by given id if available', () => {
       const thread = getThreadById(
         EventFixture({
           entries: [

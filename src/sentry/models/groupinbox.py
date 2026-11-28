@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterable
 from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Annotated, TypedDict
 
-import jsonschema
-import sentry_sdk
 from django.db import models
 from django.utils import timezone
+from sentry_sdk import traces
 
+from sentry.apidocs.descriptions import ApiDescription
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import FlexibleForeignKey, JSONField, Model, region_silo_model
+from sentry.db.models import FlexibleForeignKey, Model, cell_silo_model
+from sentry.db.models.fields.jsonfield import LegacyTextJSONField
 from sentry.db.models.manager.base_query_set import BaseQuerySet
 from sentry.models.activity import Activity
 from sentry.models.group import Group
@@ -27,19 +27,6 @@ if TYPE_CHECKING:
     from sentry.models.team import Team
     from sentry.users.models.user import User
     from sentry.users.services.user import RpcUser
-
-INBOX_REASON_DETAILS = {
-    "type": ["object", "null"],
-    "properties": {
-        "until": {"type": ["string", "null"], "format": "date-time"},
-        "count": {"type": ["integer", "null"]},
-        "window": {"type": ["integer", "null"]},
-        "user_count": {"type": ["integer", "null"]},
-        "user_window": {"type": ["integer", "null"]},
-    },
-    "required": [],
-    "additionalProperties": False,
-}
 
 
 class GroupInboxReason(Enum):
@@ -60,7 +47,7 @@ class GroupInboxRemoveAction(Enum):
     MARK_REVIEWED = "mark_reviewed"
 
 
-@region_silo_model
+@cell_silo_model
 class GroupInbox(Model):
     """
     A Group that is in the inbox.
@@ -72,7 +59,7 @@ class GroupInbox(Model):
     project = FlexibleForeignKey("sentry.Project", null=True, db_constraint=False)
     organization = FlexibleForeignKey("sentry.Organization", null=True, db_constraint=False)
     reason = models.PositiveSmallIntegerField(null=False, default=GroupInboxReason.NEW.value)
-    reason_details = JSONField(null=True)
+    reason_details = LegacyTextJSONField(default=dict, null=True)
     date_added = models.DateTimeField(default=timezone.now, db_index=True)
 
     class Meta:
@@ -86,15 +73,6 @@ def add_group_to_inbox(
     reason: GroupInboxReason,
     reason_details: InboxReasonDetails | None = None,
 ) -> GroupInbox:
-    if reason_details is not None and reason_details["until"] is not None:
-        reason_details["until"] = reason_details["until"].replace(microsecond=0)
-
-    try:
-        jsonschema.validate(reason_details, INBOX_REASON_DETAILS)
-    except jsonschema.ValidationError:
-        logging.exception("GroupInbox invalid jsonschema: %s", reason_details)
-        reason_details = None
-
     group_inbox, _ = GroupInbox.objects.get_or_create(
         group=group,
         defaults={
@@ -125,6 +103,7 @@ def remove_group_from_inbox(
                 user_id=user.id,
             )
             record_group_history(group, GroupHistoryStatus.REVIEWED, actor=user)
+
     except GroupInbox.DoesNotExist:
         pass
 
@@ -134,7 +113,7 @@ def bulk_remove_groups_from_inbox(
     action: GroupInboxRemoveAction | None = None,
     user: User | RpcUser | Team | None = None,
 ) -> None:
-    with sentry_sdk.start_span(name="bulk_remove_groups_from_inbox"):
+    with traces.start_span(name="bulk_remove_groups_from_inbox"):
         try:
             group_inbox = GroupInbox.objects.filter(group__in=groups)
             group_inbox.delete()
@@ -158,17 +137,37 @@ def bulk_remove_groups_from_inbox(
 
 
 class InboxReasonDetails(TypedDict):
-    until: datetime | None
-    count: int | None
-    window: int | None
-    user_count: int | None
-    user_window: int | None
+    until: Annotated[
+        str | None, ApiDescription("When the ignore that ended was set to expire (ISO 8601)")
+    ]
+    count: Annotated[
+        int | None,
+        ApiDescription("Number of occurrences the ignore that ended was set to wait for"),
+    ]
+    window: Annotated[int | None, ApiDescription("Window in minutes for count")]
+    user_count: Annotated[
+        int | None,
+        ApiDescription("Number of affected users the ignore that ended was set to wait for"),
+    ]
+    user_window: Annotated[int | None, ApiDescription("Window in minutes for user_count")]
 
 
 class InboxDetails(TypedDict):
-    reason: int
-    reason_details: InboxReasonDetails | None
-    date_added: datetime
+    reason: Annotated[
+        int,
+        ApiDescription(
+            "Why the issue is in the inbox: 0 new, 1 unignored, 2 regression, 3 manual, 4 reprocessed, 5 escalating or 6 ongoing"
+        ),
+    ]
+    reason_details: Annotated[
+        InboxReasonDetails | None,
+        ApiDescription(
+            "Details of the ignore that ended when the issue came back to the inbox. Null otherwise"
+        ),
+    ]
+    date_added: Annotated[
+        datetime, ApiDescription("When the issue was added to the inbox (ISO 8601)")
+    ]
 
 
 def get_inbox_details(group_list: Iterable[Group]) -> dict[int, InboxDetails]:

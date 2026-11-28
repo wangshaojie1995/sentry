@@ -1,44 +1,34 @@
-import {Fragment, useLayoutEffect, useRef, useState} from 'react';
+import {useLayoutEffect, useRef, useState} from 'react';
 import styled from '@emotion/styled';
 import {useFocusWithin} from '@react-aria/interactions';
 import {mergeProps} from '@react-aria/utils';
 import type {ListState} from '@react-stately/list';
 import type {Node} from '@react-types/shared';
 
-import InteractionStateLayer from 'sentry/components/interactionStateLayer';
-import {useSearchQueryBuilder} from 'sentry/components/searchQueryBuilder/context';
-import {SearchQueryBuilderParametersCombobox} from 'sentry/components/searchQueryBuilder/tokens/filter/parametersCombobox';
-import {UnstyledButton} from 'sentry/components/searchQueryBuilder/tokens/filter/unstyledButton';
-import {useFilterButtonProps} from 'sentry/components/searchQueryBuilder/tokens/filter/useFilterButtonProps';
+import {InteractionStateLayer} from 'sentry/components/interactionStateLayer';
+import {
+  useSearchQueryBuilderConfig,
+  useSearchQueryBuilderState,
+} from 'sentry/components/searchQueryBuilder/context';
 import type {
   AggregateFilter,
   ParseResultToken,
 } from 'sentry/components/searchSyntax/parser';
-import {getKeyName} from 'sentry/components/searchSyntax/utils';
+import {getKeyLabel} from 'sentry/components/searchSyntax/utils';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+
+import {AggregateKeyVisual, Parameters} from './aggregateKeyVisual';
+import {SearchQueryBuilderParametersCombobox} from './parametersCombobox';
+import {UnstyledButton} from './unstyledButton';
+import {useFilterButtonProps} from './useFilterButtonProps';
 
 type AggregateKeyProps = {
-  filterRef: React.RefObject<HTMLDivElement>;
+  filterRef: React.RefObject<HTMLDivElement | null>;
   item: Node<ParseResultToken>;
   onActiveChange: (active: boolean) => void;
   state: ListState<ParseResultToken>;
   token: AggregateFilter;
 };
-
-export function AggregateKeyVisual({token}: {token: AggregateFilter}) {
-  const fnName = getKeyName(token.key);
-  const fnParams = token.key.args?.text ?? '';
-
-  return (
-    <Fragment>
-      <FnName>{fnName}</FnName>
-      {'('}
-      <Parameters>{fnParams}</Parameters>
-      {')'}
-    </Fragment>
-  );
-}
 
 export function AggregateKey({
   item,
@@ -48,7 +38,8 @@ export function AggregateKey({
   filterRef,
 }: AggregateKeyProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const {dispatch, focusOverride, disabled} = useSearchQueryBuilder();
+  const {dispatch, focusOverride} = useSearchQueryBuilderState();
+  const {disabled} = useSearchQueryBuilderConfig();
 
   const [isEditing, setIsEditing] = useState(false);
 
@@ -59,6 +50,7 @@ export function AggregateKey({
       focusOverride?.itemKey === item.key &&
       focusOverride.part === 'key'
     ) {
+      // oxlint-disable-next-line react/set-state-in-effect
       setIsEditing(true);
       onActiveChange(true);
       dispatch({type: 'RESET_FOCUS_OVERRIDE'});
@@ -73,7 +65,7 @@ export function AggregateKey({
 
   const filterButtonProps = useFilterButtonProps({state, item});
 
-  const fnName = getKeyName(token.key);
+  const fnName = getKeyLabel(token.key);
 
   if (isEditing) {
     return (
@@ -84,6 +76,7 @@ export function AggregateKey({
         </UnfocusedText>
         <Parameters>
           <SearchQueryBuilderParametersCombobox
+            state={state}
             token={token}
             onDelete={() => {
               filterRef.current?.focus();
@@ -98,6 +91,13 @@ export function AggregateKey({
                 state.selectionManager.setFocusedKey(
                   state.collection.getKeyAfter(item.key)
                 );
+              }
+            }}
+            onKeyDown={(e, {state: passedState}) => {
+              // we need to force this open for aggregate filters e.g. count_if()
+              if (e.key === ',') {
+                passedState.open();
+                return;
               }
             }}
           />
@@ -124,33 +124,25 @@ export function AggregateKey({
 }
 
 const KeyButton = styled(UnstyledButton)`
-  padding: 0 ${space(0.25)} 0 ${space(0.5)};
+  padding: 0 ${p => p.theme.space['2xs']} 0 ${p => p.theme.space.xs};
   height: 100%;
   border-left: 1px solid transparent;
   border-right: 1px solid transparent;
   border-radius: 3px 0 0 3px;
 
   :focus {
-    background-color: ${p => p.theme.translucentGray100};
-    border-right: 1px solid ${p => p.theme.innerBorder};
-    border-left: 1px solid ${p => p.theme.innerBorder};
+    background-color: ${p => p.theme.colors.gray100};
+    border-right: 1px solid ${p => p.theme.tokens.border.secondary};
+    border-left: 1px solid ${p => p.theme.tokens.border.secondary};
   }
 `;
 
-const FnName = styled('span')`
-  color: ${p => p.theme.green400};
-`;
-
 const UnfocusedText = styled('span')`
-  color: ${p => p.theme.subText};
-`;
-
-const Parameters = styled('span')`
-  height: 100%;
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const KeyEditing = styled('div')`
-  padding: 0 ${space(0.25)} 0 ${space(0.5)};
+  padding: 0 ${p => p.theme.space['2xs']} 0 ${p => p.theme.space.xs};
   max-width: 100%;
   display: flex;
   align-items: center;
@@ -160,7 +152,7 @@ const KeyEditing = styled('div')`
 
   :focus-within {
     ${Parameters} {
-      background-color: ${p => p.theme.purple100};
+      background-color: ${p => p.theme.tokens.background.transparent.accent.muted};
       height: 100%;
     }
   }

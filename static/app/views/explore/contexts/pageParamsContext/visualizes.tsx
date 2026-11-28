@@ -1,92 +1,197 @@
-import type {Location} from 'history';
-
-import {defined} from 'sentry/utils';
-import {parseFunction} from 'sentry/utils/discover/fields';
+import {Expression} from 'sentry/components/arithmeticBuilder/expression';
+import {defined} from 'sentry/utils/defined';
 import {
+  isEquation,
+  parseFunction,
+  stripEquationPrefix,
+} from 'sentry/utils/discover/fields';
+import {
+  AggregationKey,
   ALLOWED_EXPLORE_VISUALIZE_AGGREGATES,
   ALLOWED_EXPLORE_VISUALIZE_FIELDS,
+  FieldValueType,
+  getFieldDefinition,
+  NO_ARGUMENT_SPAN_AGGREGATES,
 } from 'sentry/utils/fields';
-import {decodeList} from 'sentry/utils/queryString';
+import {
+  HEATMAP_AGGREGATE,
+  HEATMAP_FIELD_DEFINITION,
+} from 'sentry/views/explore/utils/heatMapAggregate';
+import {parseConditionalAggregate} from 'sentry/views/explore/utils/parseConditionalAggregate';
 import {ChartType} from 'sentry/views/insights/common/components/chart';
+import {SpanFields} from 'sentry/views/insights/types';
 
-export const MAX_VISUALIZES = 4;
-
-export const DEFAULT_VISUALIZATION_AGGREGATE = ALLOWED_EXPLORE_VISUALIZE_AGGREGATES[0];
-export const DEFAULT_VISUALIZATION_FIELD = ALLOWED_EXPLORE_VISUALIZE_FIELDS[0];
+export const DEFAULT_VISUALIZATION_AGGREGATE = ALLOWED_EXPLORE_VISUALIZE_AGGREGATES[0]!;
+export const DEFAULT_VISUALIZATION_FIELD = ALLOWED_EXPLORE_VISUALIZE_FIELDS[0]!;
 export const DEFAULT_VISUALIZATION = `${DEFAULT_VISUALIZATION_AGGREGATE}(${DEFAULT_VISUALIZATION_FIELD})`;
 
-export function defaultVisualizes(): Visualize[] {
-  return [
-    {
-      chartType: ChartType.LINE,
-      yAxes: [DEFAULT_VISUALIZATION],
-      label: 'A',
-    },
-  ];
-}
+type VisualizeOptions = {chartType?: ChartType};
 
 export interface BaseVisualize {
+  yAxes: readonly string[];
+  chartType?: ChartType;
+}
+
+export class Visualize {
+  isEquation: boolean;
   chartType: ChartType;
-  yAxes: string[];
-}
+  yAxis: string;
+  stack?: string;
+  selectedChartType?: ChartType;
 
-export interface Visualize extends BaseVisualize {
-  label: string;
-}
+  constructor(yAxis: string, options?: VisualizeOptions) {
+    this.yAxis = yAxis;
+    this.selectedChartType = options?.chartType;
+    this.isEquation = isEquation(yAxis);
+    this.chartType = this.selectedChartType ?? determineDefaultChartType([yAxis]);
+    this.stack = 'all';
+  }
 
-export function getVisualizesFromLocation(location: Location): Visualize[] {
-  const rawVisualizes = decodeList(location.query.visualize);
+  isValid(): boolean {
+    if (this.isEquation) {
+      const expression = new Expression(stripEquationPrefix(this.yAxis));
+      return expression.isValid;
+    }
+    return defined(parseFunction(this.yAxis));
+  }
 
-  const result: Visualize[] = rawVisualizes
-    .map(parseVisualizes)
-    .filter(defined)
-    .filter(parsed => parsed.yAxes.length > 0)
-    .map((parsed, i) => {
-      return {
-        chartType: parsed.chartType,
-        yAxes: parsed.yAxes,
-        label: String.fromCharCode(65 + i), // starts from 'A'
-      };
+  clone(): Visualize {
+    return new Visualize(this.yAxis, {chartType: this.selectedChartType});
+  }
+
+  replace({chartType, yAxis}: {chartType?: ChartType; yAxis?: string}): Visualize {
+    return new Visualize(yAxis ?? this.yAxis, {
+      chartType: chartType ?? this.selectedChartType,
     });
+  }
 
-  return result.length ? result : defaultVisualizes();
-}
+  toJSON(): BaseVisualize {
+    const json: BaseVisualize = {yAxes: [this.yAxis]};
 
-function parseVisualizes(raw: string): Omit<Visualize, 'label'> | null {
-  try {
-    const parsed = JSON.parse(raw);
-    if (!defined(parsed) || !Array.isArray(parsed.yAxes)) {
-      return null;
+    if (defined(this.selectedChartType)) {
+      json.chartType = this.selectedChartType;
     }
 
-    const yAxes = parsed.yAxes.filter(parseFunction);
-    if (yAxes.length <= 0) {
-      return null;
-    }
+    return json;
+  }
 
-    let chartType = Number(parsed.chartType);
-    if (isNaN(chartType) || !Object.values(ChartType).includes(chartType)) {
-      chartType = ChartType.LINE;
-    }
-
-    return {yAxes, chartType};
-  } catch (error) {
-    return null;
+  static fromJSON(json: BaseVisualize): Visualize[] {
+    return json.yAxes.map(yAxis => new Visualize(yAxis, {chartType: json.chartType}));
   }
 }
 
-export function updateLocationWithVisualizes(
-  location: Location,
-  visualizes: BaseVisualize[] | null | undefined
-) {
-  if (defined(visualizes)) {
-    location.query.visualize = visualizes.map(visualize =>
-      JSON.stringify({
-        chartType: visualize.chartType,
-        yAxes: visualize.yAxes,
-      })
-    );
-  } else if (visualizes === null) {
-    delete location.query.visualize;
+export function updateVisualizeAggregate({
+  newAggregate,
+  oldAggregate,
+  oldArguments,
+}: {
+  newAggregate: string;
+  oldAggregate?: string;
+  oldArguments?: string[];
+}): string {
+  // the default aggregate only has 1 allowed field
+  if (newAggregate === DEFAULT_VISUALIZATION_AGGREGATE) {
+    return DEFAULT_VISUALIZATION;
   }
+
+  // count_unique uses a different set of fields
+  if (newAggregate === AggregationKey.COUNT_UNIQUE) {
+    // The general thing to do here is to valid the the argument type
+    // and carry the argument if it's the same type, reset to a default
+    // if it's not the same type. Just hard coding it for now for simplicity
+    // as `count_unique` is the only aggregate that takes a string.
+    return `${newAggregate}(${SpanFields.SPAN_OP})`;
+  }
+
+  if (NO_ARGUMENT_SPAN_AGGREGATES.includes(newAggregate as AggregationKey)) {
+    return `${newAggregate}()`;
+  }
+
+  const newFieldDefinition = getFieldDefinition(newAggregate, 'span');
+  const oldFieldDefinition =
+    oldAggregate === HEATMAP_AGGREGATE
+      ? HEATMAP_FIELD_DEFINITION
+      : oldAggregate
+        ? getFieldDefinition(oldAggregate, 'span')
+        : undefined;
+
+  if (newFieldDefinition?.parameters?.length !== oldFieldDefinition?.parameters?.length) {
+    const params = newFieldDefinition?.parameters?.map(p => p.defaultValue || '');
+    return `${newAggregate}(${params?.join(',')})`;
+  }
+
+  // switching away from count_unique or no-argument aggregates means we need
+  // to reset the field. For score functions, use their specific default value
+  // instead of the generic DEFAULT_VISUALIZATION_FIELD.
+  if (
+    oldAggregate === AggregationKey.COUNT_UNIQUE ||
+    NO_ARGUMENT_SPAN_AGGREGATES.includes(oldAggregate as AggregationKey)
+  ) {
+    if (
+      newAggregate === AggregationKey.PERFORMANCE_SCORE ||
+      newAggregate === AggregationKey.OPPORTUNITY_SCORE
+    ) {
+      const params = newFieldDefinition?.parameters?.map(p => p.defaultValue || '');
+      return `${newAggregate}(${params?.join(',')})`;
+    }
+    return `${newAggregate}(${DEFAULT_VISUALIZATION_FIELD})`;
+  }
+
+  // Check if old arguments are valid for score functions with restricted columns
+  if (
+    newAggregate === AggregationKey.PERFORMANCE_SCORE ||
+    newAggregate === AggregationKey.OPPORTUNITY_SCORE
+  ) {
+    if (!oldArguments?.length) {
+      // No old arguments (e.g., switching from count()), use score defaults
+      const params = newFieldDefinition?.parameters?.map(p => p.defaultValue || '');
+      return `${newAggregate}(${params?.join(',')})`;
+    }
+    const param = newFieldDefinition?.parameters?.[0];
+    if (param?.kind === 'column' && typeof param.columnTypes === 'function') {
+      const isValid = param.columnTypes({
+        key: oldArguments[0]!,
+        valueType: FieldValueType.NUMBER,
+      });
+      if (!isValid) {
+        const params = newFieldDefinition!.parameters!.map(p => p.defaultValue || '');
+        return `${newAggregate}(${params.join(',')})`;
+      }
+    }
+  }
+
+  return oldArguments
+    ? `${newAggregate}(${oldArguments?.join(',')})`
+    : `${newAggregate}()`;
+}
+
+const FUNCTION_TO_CHART_TYPE: Record<string, ChartType> = {
+  [AggregationKey.COUNT]: ChartType.BAR,
+  [AggregationKey.COUNT_UNIQUE]: ChartType.BAR,
+  [AggregationKey.SUM]: ChartType.BAR,
+};
+
+export function determineDefaultChartType(yAxes: readonly string[]): ChartType {
+  const counts: Record<ChartType, number> = {
+    [ChartType.BAR]: 0,
+    [ChartType.LINE]: 0,
+    [ChartType.AREA]: 0,
+    [ChartType.HEATMAP]: 0,
+  };
+
+  for (const yAxis of yAxes) {
+    // Parse conditionally so adding an `_if` filter does not change the default chart
+    // type of the underlying aggregate.
+    const func = parseConditionalAggregate(yAxis);
+    if (!defined(func)) {
+      continue;
+    }
+    const chartType = FUNCTION_TO_CHART_TYPE[func.name] ?? ChartType.LINE;
+    counts[chartType] += 1;
+  }
+
+  return [ChartType.AREA, ChartType.BAR, ChartType.LINE].reduce(
+    (acc, ct) => (counts[ct] >= counts[acc] ? ct : acc),
+    ChartType.AREA
+  );
 }

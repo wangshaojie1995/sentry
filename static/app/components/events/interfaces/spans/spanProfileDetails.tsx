@@ -1,20 +1,29 @@
 import {useMemo, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconChevron} from '@sentry/icons/chevron';
+import {IconProfiling} from '@sentry/icons/profiling';
 
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {Button, ButtonBar, LinkButton} from '@sentry/scraps/button';
+import {InfoTip} from '@sentry/scraps/info';
+
 import {SectionHeading} from 'sentry/components/charts/styles';
-import {StackTraceContent} from 'sentry/components/events/interfaces/crashContent/stackTrace';
-import {StackTraceContentPanel} from 'sentry/components/events/interfaces/crashContent/stackTrace/content';
-import QuestionTooltip from 'sentry/components/questionTooltip';
-import {IconChevron, IconProfiling} from 'sentry/icons';
+import {FrameContent} from 'sentry/components/stackTrace/frame/frameContent';
+import {IssueFrameActions} from 'sentry/components/stackTrace/issueStackTrace/issueFrameActions';
+import {StackTraceViewStateProvider} from 'sentry/components/stackTrace/stackTraceContext';
+import {StackTraceFrames} from 'sentry/components/stackTrace/stackTraceFrames';
+import {StackTraceProvider} from 'sentry/components/stackTrace/stackTraceProvider';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {EntryType, type EventTransaction, type Frame} from 'sentry/types/event';
+import {
+  DeviceContextKey,
+  EntryType,
+  EventOrGroupType,
+  type Event,
+  type Frame,
+} from 'sentry/types/event';
 import type {Organization} from 'sentry/types/organization';
-import type {PlatformKey, Project} from 'sentry/types/project';
-import {StackView} from 'sentry/types/stacktrace';
-import {defined} from 'sentry/utils';
+import type {PlatformKey} from 'sentry/types/platform';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {defined} from 'sentry/utils/defined';
 import {formatPercentage} from 'sentry/utils/number/formatPercentage';
 import {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
 import {Frame as ProfilingFrame} from 'sentry/utils/profiling/frame';
@@ -22,49 +31,111 @@ import type {Profile} from 'sentry/utils/profiling/profile/profile';
 import {
   generateContinuousProfileFlamechartRouteWithQuery,
   generateProfileFlamechartRouteWithQuery,
+  PROFILE_CONTEXT_WINDOW_MS,
 } from 'sentry/utils/profiling/routes';
 import {formatTo} from 'sentry/utils/profiling/units/units';
-import useOrganization from 'sentry/utils/useOrganization';
-import useProjects from 'sentry/utils/useProjects';
-import {useProfileGroup} from 'sentry/views/profiling/profileGroupProvider';
-
-import type {SpanType} from './types';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProfileGroup} from 'sentry/views/explore/profiling/profileGroupProvider';
 
 const MAX_STACK_DEPTH = 8;
 const MAX_TOP_NODES = 5;
 const MIN_TOP_NODES = 3;
 const TOP_NODE_MIN_COUNT = 3;
 
-interface SpanProfileDetailsProps {
-  event: Readonly<EventTransaction>;
-  span: Readonly<SpanType>;
-  onNoProfileFound?: () => void;
+function ProfileFrameActions({isHovering}: {isHovering: boolean}) {
+  return <IssueFrameActions isHovering={isHovering} includeIssueOnlyActions={false} />;
+}
+
+export interface SpanProfileDetailsMetadata {
+  endTimestamp: number;
+  profileId: string | undefined;
+  profilerId: string | undefined;
+  projectId: string;
+  projectSlug: string;
+  startTimestamp: number;
+  traceId: string;
+  deviceArch?: string;
+  platform?: PlatformKey;
+  profileStartTimestamp?: number;
+  release?: Event['release'];
+  sdkName?: string;
+  sdkVersion?: string;
+  transactionId?: string;
+  transactionSpanId?: string;
+}
+
+export interface SpanProfileDetailsProps {
+  metadata: SpanProfileDetailsMetadata;
+  span: Readonly<{
+    end_timestamp: number;
+    span_id: string;
+    start_timestamp: number;
+    thread_id?: string;
+  }>;
 }
 
 export function useSpanProfileDetails(
   organization: Organization,
-  project: Project | undefined,
-  event: Readonly<EventTransaction>,
-  span: Readonly<SpanType>
+  metadata: SpanProfileDetailsMetadata,
+  span: SpanProfileDetailsProps['span']
 ) {
   const profileGroup = useProfileGroup();
 
-  const processedEvent = useMemo(() => {
-    const entries: EventTransaction['entries'] = [...(event.entries || [])];
-    if (profileGroup.images) {
-      entries.push({
-        data: {images: profileGroup.images},
-        type: EntryType.DEBUGMETA,
-      });
-    }
-    return {...event, entries};
-  }, [event, profileGroup]);
+  const profileEvent = useMemo<Event>(() => {
+    const entries: Event['entries'] = profileGroup.images
+      ? [{data: {images: profileGroup.images}, type: EntryType.DEBUGMETA}]
+      : [];
+    const timestamp = new Date(metadata.startTimestamp * 1000).toISOString();
+
+    return {
+      contexts: metadata.deviceArch
+        ? {
+            device: {
+              [DeviceContextKey.ARCH]: metadata.deviceArch,
+              [DeviceContextKey.NAME]: '',
+              type: 'device',
+            },
+          }
+        : {},
+      crashFile: null,
+      culprit: '',
+      dateReceived: timestamp,
+      dist: null,
+      entries,
+      errors: [],
+      eventID: metadata.transactionId ?? span.span_id,
+      fingerprints: [],
+      id: metadata.transactionId ?? span.span_id,
+      location: null,
+      message: '',
+      metadata: {},
+      occurrence: null,
+      platform: metadata.platform,
+      projectID: metadata.projectId,
+      release: metadata.release ?? null,
+      resolvedWith: [],
+      sdk: metadata.sdkName
+        ? {name: metadata.sdkName, version: metadata.sdkVersion ?? null}
+        : null,
+      size: 0,
+      tags: [],
+      title: '',
+      type: EventOrGroupType.DEFAULT,
+      user: null,
+    };
+  }, [metadata, profileGroup.images, span.span_id]);
 
   // TODO: Pick another thread if it's more relevant.
-  const threadId = useMemo(
-    () => profileGroup.profiles[profileGroup.activeProfileIndex]?.threadId,
-    [profileGroup]
-  );
+  const threadId = useMemo(() => {
+    const rawThreadId = span.thread_id?.trim();
+    if (rawThreadId) {
+      const maybeThreadId = Number(rawThreadId);
+      if (!isNaN(maybeThreadId)) {
+        return maybeThreadId;
+      }
+    }
+    return profileGroup.profiles[profileGroup.activeProfileIndex]?.threadId;
+  }, [span.thread_id, profileGroup]);
 
   const profile = useMemo(() => {
     if (!defined(threadId)) {
@@ -73,7 +144,7 @@ export function useSpanProfileDetails(
     return profileGroup.profiles.find(p => p.threadId === threadId) ?? null;
   }, [profileGroup.profiles, threadId]);
 
-  const nodes: CallTreeNode[] = useMemo(() => {
+  const nodes = useMemo(() => {
     if (profile === null) {
       return [];
     }
@@ -87,7 +158,8 @@ export function useSpanProfileDetails(
     // If the profile does not contain a timestamp, we fall back to using the
     // start timestamp on the transaction. This won't be as accurate but it's
     // the next best thing.
-    const startTimestamp = profile.timestamp ?? event.startTimestamp;
+    const startTimestamp =
+      profile.timestamp ?? metadata.profileStartTimestamp ?? metadata.startTimestamp;
 
     const relativeStartTimestamp = formatTo(
       span.start_timestamp - startTimestamp,
@@ -95,7 +167,7 @@ export function useSpanProfileDetails(
       profile.unit
     );
     const relativeStopTimestamp = formatTo(
-      span.timestamp - startTimestamp,
+      span.end_timestamp - startTimestamp,
       'second',
       profile.unit
     );
@@ -103,7 +175,7 @@ export function useSpanProfileDetails(
     return getTopNodes(profile, relativeStartTimestamp, relativeStopTimestamp).filter(
       hasApplicationFrame
     );
-  }, [profile, span, event]);
+  }, [profile, span, metadata.profileStartTimestamp, metadata.startTimestamp]);
 
   const [index, setIndex] = useState(0);
 
@@ -115,8 +187,8 @@ export function useSpanProfileDetails(
   const maxNodes = useMemo(() => {
     // find the number of nodes with the minimum number of samples
     let hasMinCount = 0;
-    for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i]!.count >= TOP_NODE_MIN_COUNT) {
+    for (const node of nodes) {
+      if (node.count >= TOP_NODE_MIN_COUNT) {
         hasMinCount += 1;
       } else {
         break;
@@ -134,47 +206,48 @@ export function useSpanProfileDetails(
     }
 
     return {
-      frames: extractFrames(nodes[index]!, event.platform || 'other'),
+      frames: extractFrames(nodes[index]!, metadata.platform || 'other'),
       hasPrevious: index > 0,
       hasNext: index + 1 < maxNodes,
     };
-  }, [index, maxNodes, event, nodes]);
+  }, [metadata.platform, index, maxNodes, nodes]);
 
   const profileTarget = useMemo(() => {
-    if (defined(project)) {
-      const profileContext = event.contexts.profile ?? {};
-
-      if (defined(profileContext.profile_id)) {
-        return generateProfileFlamechartRouteWithQuery({
-          orgSlug: organization.slug,
-          projectSlug: project.slug,
-          profileId: profileContext.profile_id,
-          query: {
-            spanId: span.span_id,
-          },
-        });
-      }
-
-      if (defined(profileContext.profiler_id)) {
-        return generateContinuousProfileFlamechartRouteWithQuery({
-          orgSlug: organization.slug,
-          projectSlug: project.slug,
-          profilerId: profileContext.profiler_id,
-          start: new Date(event.startTimestamp * 1000).toISOString(),
-          end: new Date(event.endTimestamp * 1000).toISOString(),
-          query: {
-            eventId: event.id,
-            spanId: span.span_id,
-          },
-        });
-      }
+    if (metadata.profileId) {
+      return generateProfileFlamechartRouteWithQuery({
+        organization,
+        projectSlug: metadata.projectSlug,
+        profileId: metadata.profileId,
+        query: {spanId: span.span_id},
+      });
     }
 
-    return undefined;
-  }, [organization, project, event, span]);
+    if (metadata.profilerId) {
+      return generateContinuousProfileFlamechartRouteWithQuery({
+        organization,
+        projectSlug: metadata.projectSlug,
+        profilerId: metadata.profilerId,
+        start: new Date(
+          metadata.startTimestamp * 1000 - PROFILE_CONTEXT_WINDOW_MS
+        ).toISOString(),
+        end: new Date(
+          metadata.endTimestamp * 1000 + PROFILE_CONTEXT_WINDOW_MS
+        ).toISOString(),
+        query: {
+          spanId: span.span_id,
+          tid: defined(threadId) ? String(threadId) : undefined,
+          traceId: metadata.traceId,
+          eventId: metadata.transactionSpanId ? undefined : metadata.transactionId,
+          transactionId: metadata.transactionSpanId,
+        },
+      });
+    }
+
+    return;
+  }, [organization, metadata, span.span_id, threadId]);
 
   return {
-    processedEvent,
+    profileEvent,
     profileGroup,
     profileTarget,
     profile,
@@ -189,16 +262,10 @@ export function useSpanProfileDetails(
   };
 }
 
-export function SpanProfileDetails({
-  event,
-  span,
-  onNoProfileFound,
-}: SpanProfileDetailsProps) {
+export function SpanProfileDetails({metadata, span}: SpanProfileDetailsProps) {
   const organization = useOrganization();
-  const {projects} = useProjects();
-  const project = projects.find(p => p.id === event.projectID);
   const {
-    processedEvent,
+    profileEvent,
     profileTarget,
     nodes,
     index,
@@ -208,16 +275,13 @@ export function SpanProfileDetails({
     hasPrevious,
     totalWeight,
     frames,
-  } = useSpanProfileDetails(organization, project, event, span);
+  } = useSpanProfileDetails(organization, metadata, span);
 
   if (!defined(profileTarget)) {
     return null;
   }
 
   if (!frames.length) {
-    if (onNoProfileFound) {
-      onNoProfileFound();
-    }
     return null;
   }
 
@@ -238,7 +302,7 @@ export function SpanProfileDetails({
             })}
           </SectionSubtext>
         </SpanDetailsItem>
-        <QuestionTooltip
+        <InfoTip
           position="top"
           size="xs"
           title={t(
@@ -249,7 +313,7 @@ export function SpanProfileDetails({
           )}
         />
         <SpanDetailsItem>
-          <ButtonBar merged>
+          <ButtonBar>
             <Button
               icon={<IconChevron direction="left" />}
               aria-label={t('Previous')}
@@ -257,6 +321,10 @@ export function SpanProfileDetails({
               disabled={!hasPrevious}
               onClick={() => {
                 setIndex(prevIndex => prevIndex - 1);
+                trackAnalytics('profiling_views.trace.profile_context.pagination', {
+                  organization,
+                  direction: 'Previous',
+                });
               }}
             />
             <Button
@@ -266,6 +334,10 @@ export function SpanProfileDetails({
               disabled={!hasNext}
               onClick={() => {
                 setIndex(prevIndex => prevIndex + 1);
+                trackAnalytics('profiling_views.trace.profile_context.pagination', {
+                  organization,
+                  direction: 'Next',
+                });
               }}
             />
           </ButtonBar>
@@ -276,32 +348,36 @@ export function SpanProfileDetails({
           </LinkButton>
         </SpanDetailsItem>
       </SpanDetails>
-      <StackTraceContent
-        event={processedEvent}
-        newestFirst
-        platform={event.platform || 'other'}
-        stacktrace={{
-          framesOmitted: null,
-          hasSystemFrames: false,
-          registers: null,
-          frames,
-        }}
-        stackView={StackView.APP}
-        inlined
-        maxDepth={MAX_STACK_DEPTH}
-      />
+      <StackTraceViewStateProvider platform={metadata.platform || 'other'}>
+        <StackTraceProvider
+          event={profileEvent}
+          stacktrace={{
+            framesOmitted: null,
+            hasSystemFrames: false,
+            registers: null,
+            frames,
+          }}
+          maxDepth={MAX_STACK_DEPTH}
+        >
+          <StackTraceFrames
+            borderless
+            frameActionsComponent={ProfileFrameActions}
+            frameContextComponent={FrameContent}
+          />
+        </StackTraceProvider>
+      </StackTraceViewStateProvider>
     </SpanContainer>
   );
 }
 
 function getTopNodes(
   profile: Profile,
-  startTimestamp: any,
-  stopTimestamp: any
+  startTimestamp: number,
+  stopTimestamp: number
 ): CallTreeNode[] {
   let duration = profile.startedAt;
 
-  const callTree: CallTreeNode = new CallTreeNode(ProfilingFrame.Root, null);
+  const callTree = new CallTreeNode(ProfilingFrame.Root, null);
 
   for (let i = 0; i < profile.samples.length; i++) {
     const sample = profile.samples[i]!;
@@ -389,7 +465,7 @@ function extractFrames(node: CallTreeNode | null, platform: PlatformKey): Frame[
   const frames: Frame[] = [];
 
   while (node && !node.isRoot) {
-    const frame = {
+    const frame: Frame = {
       absPath: node.frame.path ?? null,
       colNo: node.frame.column ?? null,
       context: [],
@@ -400,8 +476,10 @@ function extractFrames(node: CallTreeNode | null, platform: PlatformKey): Frame[
       lineNo: node.frame.line ?? null,
       module: node.frame.module ?? null,
       package: node.frame.package ?? null,
+      parentIndex: null,
       platform,
       rawFunction: null,
+      sampleCount: null,
       symbol: node.frame.symbol ?? null,
       symbolAddr: node.frame.symbolAddr ?? null,
       symbolicatorStatus: node.frame.symbolicatorStatus,
@@ -421,20 +499,15 @@ function extractFrames(node: CallTreeNode | null, platform: PlatformKey): Frame[
 
 const SpanContainer = styled('div')`
   container: profiling-container / inline-size;
-  border: 1px solid ${p => p.theme.innerBorder};
-  border-radius: ${p => p.theme.borderRadius};
+  border: 1px solid ${p => p.theme.tokens.border.secondary};
+  border-radius: ${p => p.theme.radius.md};
   overflow: hidden;
-
-  ${StackTraceContentPanel} {
-    margin-bottom: 0;
-    box-shadow: none;
-  }
 `;
 const SpanDetails = styled('div')`
-  padding: ${space(0.5)} ${space(1)};
+  padding: ${p => p.theme.space.xs} ${p => p.theme.space.md};
   display: flex;
   align-items: center;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
 `;
 
 const SpanDetailsItem = styled('span')<{grow?: boolean}>`
@@ -461,6 +534,6 @@ const SpanDetailsItem = styled('span')<{grow?: boolean}>`
 `;
 
 const SectionSubtext = styled('span')`
-  color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeMedium};
+  color: ${p => p.theme.tokens.content.secondary};
+  font-size: ${p => p.theme.font.size.md};
 `;

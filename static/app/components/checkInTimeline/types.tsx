@@ -1,7 +1,6 @@
-import type {DateTimeProps} from 'sentry/components/dateTime';
-import type {ColorOrAlias} from 'sentry/utils/theme';
+import type {Theme} from '@emotion/react';
 
-export type TimeWindow = '1h' | '24h' | '7d' | '30d';
+import type {DateTimeOptions} from '@sentry/scraps/dateTime';
 
 interface MarkerIntervals {
   /**
@@ -38,17 +37,28 @@ export interface RollupConfig {
    * How many total number of buckets are we fitting into our timeline
    */
   totalBuckets: number;
+  /**
+   * How many total buckets are part of the underscan area
+   */
+  underscanBuckets: number;
+  /**
+   * The negative pixel offset that must be applied to all ticks when the
+   * underscan width cannot evenly fit each bucket. This happens because the
+   * underscan is the "remaining" size of the timeine container and thus will
+   * not always be an even multiple of the pixel bucket size.
+   */
+  underscanStartOffset: number;
 }
 
 export interface TimeWindowConfig {
   /**
    * The time format used for the cursor label and job tick tooltip
    */
-  dateLabelFormat: string;
+  dateLabelOptions: DateTimeOptions;
   /**
    * Props to pass to <DateTime> when displaying a time marker
    */
-  dateTimeProps: Partial<DateTimeProps>;
+  dateTimeProps: DateTimeOptions;
   /**
    * The elapsed minutes based on the selected resolution
    */
@@ -62,40 +72,51 @@ export interface TimeWindowConfig {
    */
   intervals: MarkerIntervals;
   /**
+   * The start of the window excluding the underscan period.
+   */
+  periodStart: Date;
+  /**
    * Configures how check-ins are bucketed into the timeline
    */
   rollupConfig: RollupConfig;
   /**
-   * When true the underscan help indicator should be rendered after the date
-   * time markers.
-   */
-  showUnderscanHelp: boolean;
-  /**
-   * The start of the window
+   * The start of the window.
+   *
+   * NOTE that this includes the underscan period. The periodStart value is
+   * what the selected period is actually configured for.
    */
   start: Date;
   /**
    * The width in pixels of the timeline. This value is clamped such that there
-   * may be some underscan. See the RollupConfig for more details.
+   * may be some underscan, this value does not include the width of the
+   * underscan. See the RollupConfig for more details.
    */
   timelineWidth: number;
+  /**
+   * The timezone to use for grid line calculations and date formatting
+   */
+  timezone: string;
 }
 
-export interface TickStyle {
+interface StatusStyle {
   /**
    * The color of the tooltip label
    */
-  labelColor: ColorOrAlias;
+  labelColor: string;
   /**
    * The color of the tick
    */
-  tickColor: ColorOrAlias;
+  tickColor: string;
   /**
    * Use a cross hatch fill for the tick instead of a solid color. The tick
    * color will be used as the border color
    */
-  hatchTick?: ColorOrAlias;
+  hatchTick?: string;
 }
+
+export type TickStyle<Status extends string> = (
+  theme: Theme
+) => Record<Status, StatusStyle>;
 
 export type CheckInBucket<Status extends string> = [
   timestamp: number,

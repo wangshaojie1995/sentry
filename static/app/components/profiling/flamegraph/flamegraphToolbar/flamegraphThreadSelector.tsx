@@ -1,39 +1,70 @@
 import {useCallback, useMemo} from 'react';
 import styled from '@emotion/styled';
+import {IconList} from '@sentry/icons/list';
+import * as Sentry from '@sentry/react';
 
-import type {SelectOption} from 'sentry/components/compactSelect';
-import {CompactSelect} from 'sentry/components/compactSelect';
-import {IconList} from 'sentry/icons';
+import type {SelectOption} from '@sentry/scraps/compactSelect';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {Flex} from '@sentry/scraps/layout';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
 import {t, tn} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import {defined} from 'sentry/utils';
+import {trackAnalytics} from 'sentry/utils/analytics';
+import {defined} from 'sentry/utils/defined';
 import type {FlamegraphState} from 'sentry/utils/profiling/flamegraph/flamegraphStateProvider/flamegraphContext';
 import type {ProfileGroup} from 'sentry/utils/profiling/profile/importProfile';
 import type {Profile} from 'sentry/utils/profiling/profile/profile';
 import {makeFormatter} from 'sentry/utils/profiling/units/units';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
 export interface FlamegraphThreadSelectorProps {
   onThreadIdChange: (threadId: Profile['threadId']) => void;
   profileGroup: ProfileGroup;
+  profileType: 'transaction profile' | 'continuous profile';
   threadId: FlamegraphState['profiles']['threadId'];
 }
 
 function FlamegraphThreadSelector({
+  profileType,
   threadId,
   onThreadIdChange,
   profileGroup,
 }: FlamegraphThreadSelectorProps) {
+  const organization = useOrganization();
+
   const [profileOptions, emptyProfileOptions]: [
     Array<SelectOption<number>>,
     Array<SelectOption<number>>,
   ] = useMemo(() => {
     const profiles: Array<SelectOption<number>> = [];
     const emptyProfiles: Array<SelectOption<number>> = [];
+
     const activeThreadId =
       typeof profileGroup.activeProfileIndex === 'number'
         ? profileGroup.profiles[profileGroup.activeProfileIndex]?.threadId
         : undefined;
-    const sortedProfiles = [...profileGroup.profiles].sort(
+
+    // Sanity check and redirect to the correct thread id if the tid that was set
+    // is not present in the profile group and/or points to a non existing thread.
+    if (profileGroup.profiles.length > 0 && typeof threadId === 'number') {
+      const profileWithThreadId = profileGroup.profiles.find(
+        profile => profile.threadId === threadId
+      );
+
+      if (!profileWithThreadId) {
+        const fallbackThreadId =
+          profileGroup.profiles[profileGroup.activeProfileIndex]?.threadId ?? 0;
+
+        if (fallbackThreadId !== threadId) {
+          onThreadIdChange(fallbackThreadId);
+          Sentry.captureMessage(
+            `Thread id ${threadId} not found in profile group, redirecting to ${fallbackThreadId}`
+          );
+        }
+      }
+    }
+
+    const sortedProfiles = profileGroup.profiles.toSorted(
       compareProfiles(activeThreadId)
     );
 
@@ -60,34 +91,33 @@ function FlamegraphThreadSelector({
     });
 
     return [profiles, emptyProfiles];
-  }, [profileGroup]);
+  }, [profileGroup, threadId, onThreadIdChange]);
 
   const handleChange: (opt: SelectOption<any>) => void = useCallback(
     opt => {
       if (defined(opt) && typeof opt.value === 'number') {
         onThreadIdChange(opt.value);
+        trackAnalytics('profiling_views.flamegraph.thread.change', {
+          organization,
+          profile_type: profileType,
+        });
       }
     },
-    [onThreadIdChange]
+    [onThreadIdChange, organization, profileType]
   );
 
   return (
     <StyledCompactSelect
-      triggerProps={{
-        icon: <IconList />,
-        size: 'xs',
-      }}
+      trigger={triggerProps => (
+        <OverlayTrigger.Button {...triggerProps} icon={<IconList />} size="xs" />
+      )}
       options={[
         {key: 'profiles', label: t('Profiles'), options: profileOptions},
-        {
-          key: 'empty-profiles',
-          label: t('Empty Profiles'),
-          options: emptyProfileOptions,
-        },
+        {key: 'empty-profiles', label: t('Empty Profiles'), options: emptyProfileOptions},
       ]}
       value={threadId ?? 0}
       onChange={handleChange}
-      searchable
+      search
     />
   );
 }
@@ -99,17 +129,14 @@ interface ThreadLabelDetailsProps {
 
 function ThreadLabelDetails(props: ThreadLabelDetailsProps) {
   return (
-    <DetailsContainer>
+    <Flex justify="between" gap="md">
       <div>{props.duration}</div>
       <div>{tn('%s sample', '%s samples', props.samples)}</div>
-    </DetailsContainer>
+    </Flex>
   );
 }
 
-type ProfileLight = {
-  name: Profile['name'];
-  threadId: Profile['threadId'];
-};
+type ProfileLight = {name: Profile['name']; threadId: Profile['threadId']};
 
 export function compareProfiles(activeThreadId?: number) {
   return function (a: ProfileLight, b: ProfileLight): number {
@@ -140,13 +167,6 @@ export function compareProfiles(activeThreadId?: number) {
     return a.name > b.name ? 1 : -1;
   };
 }
-
-const DetailsContainer = styled('div')`
-  display: flex;
-  flex-direction: row;
-  justify-content: space-between;
-  gap: ${space(1)};
-`;
 
 const StyledCompactSelect = styled(CompactSelect)`
   width: 14ch;

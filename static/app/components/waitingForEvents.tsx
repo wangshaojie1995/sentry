@@ -1,16 +1,21 @@
-import {useEffect, useState} from 'react';
-import styled from '@emotion/styled';
+import {Fragment} from 'react';
+import {skipToken, useQuery} from '@tanstack/react-query';
 
 import waitingForEventImg from 'sentry-images/spot/waiting-for-event.svg';
 
-import {LinkButton} from 'sentry/components/button';
-import Link from 'sentry/components/links/link';
+import {LinkButton} from '@sentry/scraps/button';
+import {EmptyState} from '@sentry/scraps/emptyState';
+import {Image} from '@sentry/scraps/image';
+import {Link} from '@sentry/scraps/link';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import useApi from 'sentry/utils/useApi';
-import CreateSampleEventButton from 'sentry/views/onboarding/createSampleEventButton';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {makeProjectsPathname} from 'sentry/views/projects/pathname';
+
+import {CreateSampleEventButton} from './onboarding/createSampleEventButton';
+import {PeekingBug} from './peekingBug/peekingBug';
 
 type Props = {
   org: Organization;
@@ -25,115 +30,79 @@ type Props = {
 };
 
 function WaitingForEvents({org, project, sampleIssueId: sampleIssueIdProp}: Props) {
-  const api = useApi();
-
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<boolean | string>(false);
-  const [sampleIssueId, setSampleIssueId] = useState(sampleIssueIdProp);
-
-  useEffect(() => {
-    async function loadSampleData() {
-      if (!project) {
-        return;
+  const {data, error, isPending} = useQuery(
+    apiOptions.as<Array<{id: string}>>()(
+      '/projects/$organizationIdOrSlug/$projectIdOrSlug/issues/',
+      {
+        staleTime: Infinity,
+        data: {limit: 1},
+        path:
+          project && sampleIssueIdProp === undefined
+            ? {organizationIdOrSlug: org.slug, projectIdOrSlug: project.slug}
+            : skipToken,
       }
+    )
+  );
 
-      if (sampleIssueIdProp !== undefined) {
-        return;
-      }
-
-      setLoading(true);
-
-      try {
-        const data = await api.requestPromise(
-          `/projects/${org.slug}/${project.slug}/issues/`,
-          {
-            method: 'GET',
-            data: {limit: 1},
-          }
-        );
-        setSampleIssueId((data.length > 0 && data[0].id) || '');
-      } catch (err) {
-        setError(err?.responseJSON?.detail ?? true);
-      }
-    }
-
-    loadSampleData();
-  }, [api, org, project, sampleIssueIdProp]);
+  const sampleIssueId = sampleIssueIdProp ?? data?.[0]?.id ?? '';
 
   const sampleLink =
-    project && (loading || error ? null : sampleIssueId) ? (
-      <p>
-        <Link to={`/${org.slug}/${project.slug}/issues/${sampleIssueId}/?sample`}>
-          {t('Or see your sample event')}
-        </Link>
-      </p>
+    project && (isPending || error ? null : sampleIssueId) ? (
+      <Link to={`/${org.slug}/${project.slug}/issues/${sampleIssueId}/?sample`}>
+        {t('Or see your sample event')}
+      </Link>
     ) : (
-      <p>
-        <CreateSampleEventButton
-          priority="link"
-          project={project}
-          source="issues_list"
-          disabled={!project}
-          title={!project ? t('Select a project to create a sample event') : undefined}
-        >
-          {t('Create a sample event')}
-        </CreateSampleEventButton>
-      </p>
+      <CreateSampleEventButton
+        variant="link"
+        project={project}
+        source="issues_list"
+        disabled={!project}
+        tooltipProps={{
+          title: project ? undefined : t('Select a project to create a sample event'),
+        }}
+      >
+        {t('Create a sample event')}
+      </CreateSampleEventButton>
     );
 
   return (
-    <Wrapper data-test-id="awaiting-events" className="awaiting-events">
-      <img
-        src={waitingForEventImg}
-        alt="No errors found spot illustration"
-        height={200}
-      />
-      <MessageContainer>
-        <h3>{t('Waiting for events…')}</h3>
-        <p>{t('Your code sleuth eagerly awaits its first mission.')}</p>
-        <p>
+    <EmptyState
+      data-test-id="awaiting-events"
+      padding="3xl"
+      align="center"
+      justify="center"
+      title={t('Waiting for events…')}
+      description={t('Your code sleuth eagerly awaits its first mission.')}
+      illustration={
+        <Image
+          width="auto"
+          height={{zero: '150px', lg: '185px'}}
+          loading="eager"
+          src={waitingForEventImg}
+          alt={t('Illustration of a detective waiting for events')}
+        />
+      }
+      action={
+        <Fragment>
           {project && (
-            <LinkButton
-              data-test-id="install-instructions"
-              priority="primary"
-              to={`/${org.slug}/${project.slug}/getting-started/${
-                project.platform || ''
-              }`}
-            >
-              {t('Installation Instructions')}
-            </LinkButton>
+            <PeekingBug>
+              <LinkButton
+                data-test-id="install-instructions"
+                variant="primary"
+                to={makeProjectsPathname({
+                  path: `/${project.slug}/getting-started/`,
+                  organization: org,
+                })}
+              >
+                {t('Installation Instructions')}
+              </LinkButton>
+            </PeekingBug>
           )}
-        </p>
-        {sampleLink}
-      </MessageContainer>
-    </Wrapper>
+          {sampleLink}
+        </Fragment>
+      }
+    />
   );
 }
 
 export default WaitingForEvents;
-
-const Wrapper = styled('div')`
-  display: flex;
-  justify-content: center;
-  font-size: ${p => p.theme.fontSizeLarge};
-  border-radius: 0 0 3px 3px;
-  padding: 40px ${space(3)};
-  min-height: 260px;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    flex-direction: column;
-    align-items: center;
-    padding: ${space(3)};
-    text-align: center;
-  }
-`;
-
-const MessageContainer = styled('div')`
-  align-self: center;
-  max-width: 480px;
-  margin-left: 40px;
-
-  @media (max-width: ${p => p.theme.breakpoints.small}) {
-    margin: 0;
-  }
-`;

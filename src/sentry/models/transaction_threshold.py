@@ -1,9 +1,12 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
 from enum import Enum
 
 from django.db import models
 
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import DefaultFieldsModelExisting, FlexibleForeignKey, region_silo_model
+from sentry.db.models import DefaultFieldsModelExisting, FlexibleForeignKey, cell_silo_model
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
 from sentry.utils.cache import cache
 from sentry.utils.hashlib import md5_text
@@ -27,13 +30,26 @@ TRANSACTION_METRICS = {
 PROJECT_TRANSACTION_THRESHOLD_CACHE_TTL = 3600
 
 
-def get_project_threshold_cache_key(model_name, project_ids, org_id, order_by, value_list):
+def get_project_threshold_cache_key(
+    model_name: str,
+    project_ids: Sequence[int],
+    org_id: int,
+    order_by: Sequence[str],
+    value_list: Sequence[str],
+) -> str:
     return "{}:{}".format(
         model_name, md5_text(f"{project_ids}:{org_id}:{order_by}:{value_list}").hexdigest()
     )
 
 
-def _filter_and_cache(cls, cache_key, project_ids, organization_id, order_by, value_list):
+def _filter_and_cache(
+    cls: type[ProjectTransactionThreshold] | type[ProjectTransactionThresholdOverride],
+    cache_key: str,
+    project_ids: Sequence[int],
+    organization_id: int,
+    order_by: Sequence[str],
+    value_list: Sequence[str],
+) -> list[tuple[object, ...]]:
     cache_result = cache.get(cache_key)
 
     if cache_result is None:
@@ -51,7 +67,7 @@ def _filter_and_cache(cls, cache_key, project_ids, organization_id, order_by, va
         return cache_result
 
 
-@region_silo_model
+@cell_silo_model
 class ProjectTransactionThresholdOverride(DefaultFieldsModelExisting):
     __relocation_scope__ = RelocationScope.Excluded
 
@@ -69,7 +85,13 @@ class ProjectTransactionThresholdOverride(DefaultFieldsModelExisting):
         unique_together = (("project", "transaction"),)
 
     @classmethod
-    def filter(cls, project_ids, organization_id, order_by, value_list):
+    def filter(
+        cls,
+        project_ids: Sequence[int],
+        organization_id: int,
+        order_by: Sequence[str],
+        value_list: Sequence[str],
+    ) -> list[tuple[object, ...]]:
         cache_key = get_project_threshold_cache_key(
             "sentry_projecttransactionthresholdoverride",
             project_ids,
@@ -81,7 +103,7 @@ class ProjectTransactionThresholdOverride(DefaultFieldsModelExisting):
         return _filter_and_cache(cls, cache_key, project_ids, organization_id, order_by, value_list)
 
 
-@region_silo_model
+@cell_silo_model
 class ProjectTransactionThreshold(DefaultFieldsModelExisting):
     __relocation_scope__ = RelocationScope.Excluded
 
@@ -96,7 +118,13 @@ class ProjectTransactionThreshold(DefaultFieldsModelExisting):
         db_table = "sentry_projecttransactionthreshold"
 
     @classmethod
-    def filter(cls, project_ids, organization_id, order_by, value_list):
+    def filter(
+        cls,
+        project_ids: Sequence[int],
+        organization_id: int,
+        order_by: Sequence[str],
+        value_list: Sequence[str],
+    ) -> list[tuple[object, ...]]:
         cache_key = get_project_threshold_cache_key(
             "sentry_projecttransactionthreshold",
             project_ids,

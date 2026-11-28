@@ -1,68 +1,70 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {TeamFixture} from 'sentry-fixture/team';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import TeamStore from 'sentry/stores/teamStore';
-import TeamDetails from 'sentry/views/settings/organizationTeams/teamDetails';
+import {TeamStore} from 'sentry/stores/teamStore';
 
-describe('TeamMembers', () => {
+import TeamDetails from './teamDetails';
+
+describe('TeamDetails', () => {
   let joinMock: any;
 
   const organization = OrganizationFixture();
-  const team = TeamFixture({hasAccess: false});
+  const teamNoAccess = TeamFixture({slug: 'flask', hasAccess: false});
   const teamHasAccess = TeamFixture({id: '1337', slug: 'django', hasAccess: true});
 
   beforeEach(() => {
     TeamStore.init();
-    TeamStore.loadInitialData([team, teamHasAccess]);
+    TeamStore.loadInitialData([teamNoAccess, teamHasAccess]);
     joinMock = MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/members/me/teams/${team.slug}/`,
+      url: `/organizations/${organization.slug}/members/me/teams/${teamNoAccess.slug}/`,
       method: 'POST',
     });
   });
 
   afterEach(() => {
     MockApiClient.clearMockResponses();
-    TeamStore.reset();
   });
 
   it('can request membership', async () => {
-    const {routerProps, router} = initializeOrg({
+    render(<TeamDetails />, {
       organization,
-      router: {
-        params: {orgId: organization.slug, teamId: team.slug},
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/teams/${teamNoAccess.slug}/`,
+        },
+        route: '/settings/:orgId/teams/:teamId/',
       },
     });
 
-    render(
-      <TeamDetails {...routerProps}>
-        <div data-test-id="test" />
-      </TeamDetails>,
-      {organization, router}
-    );
+    // No access - tabs are not shown
+    expect(await screen.findByText('#flask')).toBeInTheDocument();
+    expect(screen.queryByText('Members')).not.toBeInTheDocument();
+    expect(screen.queryByText('Projects')).not.toBeInTheDocument();
+    expect(screen.queryByText('Notifications')).not.toBeInTheDocument();
+    expect(screen.queryByText('Settings')).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', {name: 'Request Access'}));
     expect(joinMock).toHaveBeenCalled();
-
-    expect(screen.queryByTestId('test')).not.toBeInTheDocument();
   });
 
-  it('displays children', () => {
-    const {router, routerProps} = initializeOrg({
+  it('renders tabs when team has access', async () => {
+    render(<TeamDetails />, {
       organization,
-      router: {
-        params: {orgId: organization.slug, teamId: teamHasAccess.slug},
+      initialRouterConfig: {
+        location: {
+          pathname: `/settings/${organization.slug}/teams/${teamHasAccess.slug}/`,
+        },
+        route: '/settings/:orgId/teams/:teamId/',
       },
     });
-    render(
-      <TeamDetails {...routerProps}>
-        <div data-test-id="test" />
-      </TeamDetails>,
-      {organization, router}
-    );
 
-    expect(screen.getByTestId('test')).toBeInTheDocument();
+    // Has access - team name & tabs are shown
+    expect(await screen.findByText('#django')).toBeInTheDocument();
+    expect(screen.getByText('Members')).toBeInTheDocument();
+    expect(screen.getByText('Projects')).toBeInTheDocument();
+    expect(screen.getByText('Notifications')).toBeInTheDocument();
+    expect(screen.getByText('Settings')).toBeInTheDocument();
   });
 });

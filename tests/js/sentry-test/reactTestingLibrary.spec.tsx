@@ -1,12 +1,44 @@
 import {useRef} from 'react';
-import {useSearchParams} from 'react-router-dom';
+import {useSearchParams} from 'react-router';
 
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
-import Link from 'sentry/components/links/link';
+import {Link} from '@sentry/scraps/link';
+
 import {useLocation} from 'sentry/utils/useLocation';
 import {useNavigate} from 'sentry/utils/useNavigate';
 import {useParams} from 'sentry/utils/useParams';
+
+describe('focus events', () => {
+  it('clears the related target after the focused element is removed', async () => {
+    const onFocus = jest.fn();
+    const {rerender} = render(
+      <div>
+        <button key="first">First</button>
+        <button key="second" onFocus={event => onFocus(event.relatedTarget)}>
+          Second
+        </button>
+      </div>
+    );
+
+    const first = screen.getByRole('button', {name: 'First'});
+    await userEvent.click(first);
+    await userEvent.click(screen.getByRole('button', {name: 'Second'}));
+    expect(onFocus).toHaveBeenLastCalledWith(first);
+
+    await userEvent.click(first);
+    rerender(
+      <div>
+        <button key="second" onFocus={event => onFocus(event.relatedTarget)}>
+          Second
+        </button>
+      </div>
+    );
+    await userEvent.click(screen.getByRole('button', {name: 'Second'}));
+
+    expect(onFocus).toHaveBeenLastCalledWith(null);
+  });
+});
 
 describe('rerender', () => {
   // Taken from https://testing-library.com/docs/example-update-props/
@@ -38,8 +70,7 @@ describe('rerender', () => {
 describe('disableRouterMocks', () => {
   it('starts with the correct initial location', () => {
     const {router} = render(<div />, {
-      disableRouterMocks: true,
-      initialRouterConfig: {location: '/foo/'},
+      initialRouterConfig: {location: {pathname: '/foo/'}},
     });
 
     expect(router.location.pathname).toBe('/foo/');
@@ -57,9 +88,7 @@ describe('disableRouterMocks', () => {
       );
     }
 
-    const {router} = render(<TestComp />, {
-      disableRouterMocks: true,
-    });
+    const {router} = render(<TestComp />, {});
 
     const link = screen.getByText('Click me');
     await userEvent.click(link);
@@ -81,9 +110,7 @@ describe('disableRouterMocks', () => {
       );
     }
 
-    const {router} = render(<TestComp />, {
-      disableRouterMocks: true,
-    });
+    const {router} = render(<TestComp />, {});
 
     const button = screen.getByText('Click me');
     await userEvent.click(button);
@@ -99,7 +126,7 @@ describe('disableRouterMocks', () => {
       return <div>{location.pathname}</div>;
     }
 
-    const {router} = render(<TestComp />, {disableRouterMocks: true});
+    const {router} = render(<TestComp />);
 
     expect(screen.getByText('/mock-pathname/')).toBeInTheDocument();
 
@@ -130,10 +157,9 @@ describe('disableRouterMocks', () => {
     }
 
     render(<TestComp />, {
-      disableRouterMocks: true,
       initialRouterConfig: {
         route: '/projects/:projectId/',
-        location: '/projects/123/',
+        location: {pathname: '/projects/123/'},
       },
     });
 
@@ -156,14 +182,10 @@ describe('disableRouterMocks', () => {
     }
 
     const {router} = render(<TestComp />, {
-      disableRouterMocks: true,
       initialRouterConfig: {
         location: {
           pathname: '/organizations/org-slug/issues/',
-          query: {
-            id: '100',
-            name: 'John Doe',
-          },
+          query: {id: '100', name: 'John Doe'},
         },
       },
     });

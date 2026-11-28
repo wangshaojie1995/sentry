@@ -1,23 +1,26 @@
-import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {useQuery} from '@tanstack/react-query';
+
+import {toast} from '@sentry/scraps/toast';
+
 import {deleteExternalIssue} from 'sentry/actionCreators/platformExternalIssues';
-import type {GroupIntegrationIssueResult} from 'sentry/components/group/externalIssuesList/hooks/types';
+import {sentryAppInstallationsApiOptions} from 'sentry/actionCreators/sentryAppInstallations';
 import {useExternalIssues} from 'sentry/components/group/externalIssuesList/useExternalIssues';
-import {doOpenSentryAppIssueModal} from 'sentry/components/group/sentryAppExternalIssueActions';
-import SentryAppComponentIcon from 'sentry/components/sentryAppComponentIcon';
+import {openSentryAppIssueModal} from 'sentry/components/group/sentryAppExternalIssueModal';
+import {SentryAppComponentIcon} from 'sentry/components/sentryAppComponentIcon';
 import {t} from 'sentry/locale';
-import SentryAppInstallationStore from 'sentry/stores/sentryAppInstallationsStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
 import type {Event} from 'sentry/types/event';
 import type {Group} from 'sentry/types/group';
-import useApi from 'sentry/utils/useApi';
-import useOrganization from 'sentry/utils/useOrganization';
-import useSentryAppComponentsStore from 'sentry/utils/useSentryAppComponentsStore';
+import {useApi} from 'sentry/utils/useApi';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useSentryAppComponents} from 'sentry/utils/useSentryAppComponents';
+
+import type {GroupIntegrationIssueResult} from './types';
 
 export function useSentryAppExternalIssues({
   group,
   event,
 }: {
-  event: Event;
+  event: Event | undefined;
   group: Group;
 }): GroupIntegrationIssueResult {
   const api = useApi();
@@ -26,12 +29,13 @@ export function useSentryAppExternalIssues({
     data: externalIssues,
     isLoading,
     onDeleteExternalIssue,
-  } = useExternalIssues({
-    group,
-    organization,
-  });
-  const sentryAppComponents = useSentryAppComponentsStore({componentType: 'issue-link'});
-  const sentryAppInstallations = useLegacyStore(SentryAppInstallationStore);
+  } = useExternalIssues({group, organization});
+  const sentryAppComponents = useSentryAppComponents({componentType: 'issue-link'});
+  // Tickets from installed apps without an issue-link component still show,
+  // components alone can't tell us those apps are installed
+  const {data: sentryAppInstallations = []} = useQuery(
+    sentryAppInstallationsApiOptions({orgSlug: organization.slug})
+  );
 
   const result: GroupIntegrationIssueResult = {
     integrations: [],
@@ -39,15 +43,8 @@ export function useSentryAppExternalIssues({
     isLoading,
   };
 
+  const displayedExternalIssues = new Set<string>();
   for (const component of sentryAppComponents) {
-    const installation = sentryAppInstallations.find(
-      i => i.app.uuid === component.sentryApp.uuid
-    );
-
-    if (!installation) {
-      continue;
-    }
-
     const externalIssue = externalIssues.find(
       i => i.serviceType === component.sentryApp.slug
     );
@@ -57,7 +54,7 @@ export function useSentryAppExternalIssues({
     );
     if (externalIssue) {
       result.linkedIssues.push({
-        key: externalIssue.id,
+        key: `sentryapp-linked-${externalIssue.id}`,
         displayName: externalIssue.displayName,
         url: externalIssue.webUrl,
         // Some display names look like PROJ#1234
@@ -68,19 +65,21 @@ export function useSentryAppExternalIssues({
           : `${appDisplayName}: ${externalIssue.displayName}`,
         displayIcon,
         onUnlink: () => {
-          deleteExternalIssue(api, group.id, externalIssue.id)
+          deleteExternalIssue(api, organization.slug, group.id, externalIssue.id)
             .then(_data => {
               onDeleteExternalIssue(externalIssue);
-              addSuccessMessage(t('Successfully unlinked issue.'));
+              toast.success(t('Successfully unlinked issue.'));
             })
             .catch(_error => {
-              addErrorMessage(t('Unable to unlink issue.'));
+              toast.error(t('Unable to unlink issue.'));
             });
         },
       });
+
+      displayedExternalIssues.add(externalIssue.id);
     } else {
       result.integrations.push({
-        key: component.sentryApp.slug,
+        key: `sentryapp-${component.sentryApp.slug}`,
         displayName: appDisplayName,
         displayIcon,
         disabled: Boolean(component.error),
@@ -90,19 +89,52 @@ export function useSentryAppExternalIssues({
             id: component.sentryApp.slug,
             name: 'Create Issue',
             onClick: () => {
-              doOpenSentryAppIssueModal({
+              openSentryAppIssueModal({
                 organization,
                 group,
                 event,
                 sentryAppComponent: component,
-                sentryAppInstallation: installation,
-                externalIssue,
+                sentryAppInstallationUuid: component.installationUuid,
               });
             },
           },
         ],
       });
     }
+  }
+
+  for (const externalIssue of externalIssues) {
+    // Loop through to find any issues that are not already displayed
+    if (displayedExternalIssues.has(externalIssue.id)) {
+      continue;
+    }
+
+    // Match the components endpoint, which only covers installed apps
+    const isInstalled = sentryAppInstallations.some(
+      i => i.status === 'installed' && i.app.slug === externalIssue.serviceType
+    );
+    if (!isInstalled) {
+      continue;
+    }
+
+    result.linkedIssues.push({
+      key: `sentryapp-linked-${externalIssue.id}`,
+      displayName: externalIssue.displayName,
+      url: externalIssue.webUrl,
+      title: externalIssue.displayName,
+      onUnlink: () => {
+        deleteExternalIssue(api, organization.slug, group.id, externalIssue.id)
+          .then(_data => {
+            onDeleteExternalIssue(externalIssue);
+            toast.success(t('Successfully unlinked issue.'));
+          })
+          .catch(_error => {
+            toast.error(t('Unable to unlink issue.'));
+          });
+      },
+    });
+
+    displayedExternalIssues.add(externalIssue.id);
   }
 
   return result;

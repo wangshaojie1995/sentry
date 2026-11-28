@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
+from django.conf import settings
 from django.http.request import HttpRequest
 
-from sentry import options
 from sentry.auth.partnership_configs import SPONSOR_OAUTH_NAME, ChannelName
 from sentry.auth.providers.oauth2 import OAuth2Callback, OAuth2Provider
 from sentry.auth.services.auth.model import RpcAuthProvider
+from sentry.auth.view import AuthView
 from sentry.organizations.services.organization.model import RpcOrganization
 from sentry.plugins.base.response import DeferredResponse
 
@@ -17,28 +19,33 @@ from .views import FetchUser, FlyOAuth2Login, fly_configure_view
 
 class FlyOAuth2Provider(OAuth2Provider):
     name = SPONSOR_OAUTH_NAME[ChannelName.FLY_IO]
+    key = ChannelName.FLY_IO.value
     is_partner = True
     access_token_url = ACCESS_TOKEN_URL
     authorize_url = AUTHORIZE_URL
 
-    def __init__(self, org=None, **config):
+    def __init__(self, org: RpcOrganization | None = None, **config: Any) -> None:
         self.org = org
         super().__init__(**config)
 
-    def get_client_id(self):
-        return options.get("auth-fly.client-id")
+    def get_client_id(self) -> str:
+        client_id = settings.SENTRY_AUTH_FLY_CLIENT_ID
+        return client_id
 
-    def get_client_secret(self):
-        return options.get("auth-fly.client-secret")
+    def get_client_secret(self) -> str:
+        client_secret = settings.SENTRY_AUTH_FLY_CLIENT_SECRET
+        return client_secret
 
     def get_configure_view(
         self,
-    ) -> Callable[[HttpRequest, RpcOrganization, RpcAuthProvider], DeferredResponse]:
+    ) -> Callable[
+        [HttpRequest, RpcOrganization | dict[str, Any], RpcAuthProvider], DeferredResponse
+    ]:
         # Utilized from organization_auth_settings.py when configuring the app
         # Injected into the configuration form
         return fly_configure_view
 
-    def get_auth_pipeline(self):
+    def get_auth_pipeline(self) -> list[AuthView]:
         return [
             FlyOAuth2Login(client_id=self.get_client_id()),
             OAuth2Callback(
@@ -49,11 +56,11 @@ class FlyOAuth2Provider(OAuth2Provider):
             FetchUser(org=self.org),
         ]
 
-    def get_refresh_token_url(self):
+    def get_refresh_token_url(self) -> str:
         return ACCESS_TOKEN_URL
 
     @classmethod
-    def build_config(self, resource):
+    def build_config(self, resource: dict[str, Any]) -> dict[str, dict[str, Any]]:
         """
         On configuration, we determine which provider organization to configure sentry SSO for.
         This configuration is then stored and passed into the pipeline instances during SSO
@@ -61,7 +68,7 @@ class FlyOAuth2Provider(OAuth2Provider):
         """
         return {"org": {"id": resource.get("id")}}
 
-    def build_identity(self, state):
+    def build_identity(self, state: Mapping[str, Any]) -> Mapping[str, Any]:
         """
         ex Response:
         {
@@ -100,4 +107,5 @@ class NonPartnerFlyOAuth2Provider(FlyOAuth2Provider):
     """
 
     name = SPONSOR_OAUTH_NAME[ChannelName.FLY_NON_PARTNER]
+    key = ChannelName.FLY_NON_PARTNER.value
     is_partner = False

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import abc
-from typing import NotRequired, TypedDict
+from collections.abc import Mapping
+from typing import Any, NotRequired, TypedDict, _TypedDict
 from urllib.parse import urlparse
 
 import sentry_sdk
@@ -9,17 +10,23 @@ from django.contrib import messages
 from django.contrib.auth import logout
 from django.http import HttpResponse, HttpResponseServerError
 from django.http.request import HttpRequest
+from django.http.response import HttpResponseBase, HttpResponseRedirect
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.csrf import csrf_exempt
 from onelogin.saml2.auth import OneLogin_Saml2_Auth, OneLogin_Saml2_Settings
 from onelogin.saml2.constants import OneLogin_Saml2_Constants
+from rest_framework.request import Request
 
 from sentry import features, options
 from sentry.auth.exceptions import IdentityNotValid
+from sentry.auth.helper import AuthHelper
+from sentry.auth.principal import acting_user_id
 from sentry.auth.provider import Provider
+from sentry.auth.store import FLOW_LOGIN
 from sentry.auth.view import AuthView
+from sentry.models.authidentity import AuthIdentity
 from sentry.models.authprovider import AuthProvider
 from sentry.models.organization import OrganizationStatus
 from sentry.models.organizationmapping import OrganizationMapping
@@ -31,6 +38,14 @@ from sentry.web.frontend.base import BaseView, control_silo_view
 
 ERR_NO_SAML_SSO = _("The organization does not exist or does not have SAML SSO enabled.")
 ERR_SAML_FAILED = _("SAML SSO failed, {reason}")
+
+
+def strip_op_from_post(request: HttpRequest) -> None:
+    # op is only meaningful at /auth/sso/; strip it here.
+    if "op" in request.POST:
+        post = request.POST.copy()
+        del post["op"]
+        request.POST = post  # type: ignore[assignment]
 
 
 def get_provider(organization_slug: str) -> SAML2Provider | None:
@@ -54,25 +69,31 @@ def get_provider(organization_slug: str) -> SAML2Provider | None:
 
 
 class SAML2LoginView(AuthView):
-    def dispatch(self, request: HttpRequest, helper) -> HttpResponse:
+    def dispatch(self, request: HttpRequest, pipeline: AuthHelper) -> HttpResponseBase:
         if "SAMLResponse" in request.POST:
-            return helper.next_step()
+            return pipeline.next_step()
 
-        provider = helper.provider
+        provider = pipeline.provider
 
         # During the setup pipeline, the provider will not have been configured yet,
         # so build the config first from the state.
         if not provider.config:
-            provider.config = provider.build_config(helper.fetch_state())
+            provider.config = provider.build_config(pipeline.fetch_state())
 
         if request.subdomain:
             # See auth.helper.handle_existing_identity()
-            helper.bind_state("subdomain", request.subdomain)
+            pipeline.bind_state("subdomain", request.subdomain)
 
-        saml_config = build_saml_config(provider.config, helper.organization.slug)
+        saml_config = build_saml_config(provider.config, pipeline.organization.slug)
         auth = build_auth(request, saml_config)
 
-        return self.redirect(auth.login())
+        # Encode provider key in RelayState so it survives the SAML redirect.
+        # This allows detecting when a user completes a SAML flow that was started
+        # for a different provider (e.g., multiple SSO tabs open).
+        # Format: "provider_key:{key}" or just return_to URL for backward compat
+        relay_state = f"provider_key:{pipeline.provider.key}"
+
+        return HttpResponseRedirect(auth.login(return_to=relay_state))
 
 
 # With SAML, the SSO request can be initiated by both the Service Provider
@@ -83,13 +104,15 @@ class SAML2LoginView(AuthView):
 @control_silo_view
 class SAML2AcceptACSView(BaseView):
     @method_decorator(csrf_exempt)
-    def dispatch(self, request: HttpRequest, organization_slug):
+    def dispatch(self, request: HttpRequest, organization_slug: str) -> HttpResponseBase:
         from sentry.auth.helper import AuthHelper
 
-        helper = AuthHelper.get_for_request(request)
+        strip_op_from_post(request)
+
+        pipeline = AuthHelper.get_for_request(request)
 
         # SP initiated authentication, request helper is provided
-        if helper:
+        if pipeline:
             from sentry.web.frontend.auth_provider_login import AuthProviderLoginView
 
             sso_login = AuthProviderLoginView()
@@ -111,44 +134,58 @@ class SAML2AcceptACSView(BaseView):
             messages.add_message(request, messages.ERROR, ERR_NO_SAML_SSO)
             return self.redirect(reverse("sentry-login"))
 
-        helper = AuthHelper(
+        pipeline = AuthHelper(
             request=request,
             organization=(org_context.organization),
             auth_provider=auth_provider,
-            flow=AuthHelper.FLOW_LOGIN,
+            flow=FLOW_LOGIN,
         )
 
-        helper.initialize()
-        return helper.current_step()
+        pipeline.initialize()
+        return pipeline.current_step()
 
 
+@control_silo_view
 class SAML2ACSView(AuthView):
     @method_decorator(csrf_exempt)
-    def dispatch(self, request: HttpRequest, helper) -> HttpResponse:
-        provider = helper.provider
+    def dispatch(self, request: HttpRequest, pipeline: AuthHelper) -> HttpResponseBase:
+        strip_op_from_post(request)
+
+        provider = pipeline.provider
 
         # If we're authenticating during the setup pipeline the provider will
         # not have been configured yet, build the config first from the state
         if not provider.config:
-            provider.config = provider.build_config(helper.fetch_state())
+            provider.config = provider.build_config(pipeline.fetch_state())
 
-        saml_config = build_saml_config(provider.config, helper.organization.slug)
+        saml_config = build_saml_config(provider.config, pipeline.organization.slug)
 
         auth = build_auth(request, saml_config)
         auth.process_response()
 
         # SSO response verification failed
         if auth.get_errors():
-            return helper.error(ERR_SAML_FAILED.format(reason=auth.get_last_error_reason()))
+            return pipeline.error(ERR_SAML_FAILED.format(reason=auth.get_last_error_reason()))
 
-        helper.bind_state("auth_attributes", auth.get_attributes())
+        pipeline.bind_state("auth_attributes", auth.get_attributes())
 
-        return helper.next_step()
+        # Extract the provider key from the RelayState parameter.
+        # This was encoded when the SAML flow started (in SAML2LoginView) and survives
+        # the redirect through the IdP, allowing us to detect if the user completed
+        # a SAML flow that was started for a different provider.
+        provider_key = None
+        relay_state = request.POST.get("RelayState") or request.GET.get("RelayState")
+        if relay_state and relay_state.startswith("provider_key:"):
+            provider_key = relay_state.split(":", 1)[1]
+        pipeline.bind_state("provider_key", provider_key)
+
+        return pipeline.next_step()
 
 
+@control_silo_view
 class SAML2SLSView(BaseView):
     @method_decorator(csrf_exempt)
-    def dispatch(self, request: HttpRequest, organization_slug):
+    def dispatch(self, request: HttpRequest, organization_slug: str) -> HttpResponseRedirect:
         provider = get_provider(organization_slug)
         if provider is None:
             messages.add_message(request, messages.ERROR, ERR_NO_SAML_SSO)
@@ -160,7 +197,7 @@ class SAML2SLSView(BaseView):
         # No need to logout an anonymous user.
         should_logout = request.user.is_authenticated
 
-        def force_logout():
+        def force_logout() -> None:
             logout(request)
 
         redirect_to = auth.process_slo(
@@ -173,8 +210,9 @@ class SAML2SLSView(BaseView):
         return self.redirect(redirect_to)
 
 
+@control_silo_view
 class SAML2MetadataView(BaseView):
-    def dispatch(self, request: HttpRequest, organization_slug):
+    def dispatch(self, request: HttpRequest, organization_slug: str) -> HttpResponse:
         provider = get_provider(organization_slug)
         config = provider.config if provider else {}
 
@@ -247,32 +285,32 @@ class SAML2Provider(Provider, abc.ABC):
     required_feature = "organizations:sso-saml2"
     is_saml = True
 
-    def get_auth_pipeline(self):
+    def get_auth_pipeline(self) -> list[AuthView]:
         return [SAML2LoginView(), SAML2ACSView()]
 
-    def get_setup_pipeline(self):
+    def get_setup_pipeline(self) -> list[AuthView]:
         return self.get_saml_setup_pipeline() + self.get_auth_pipeline()
 
     @abc.abstractmethod
-    def get_saml_setup_pipeline(self):
+    def get_saml_setup_pipeline(self) -> list[AuthView]:
         """
         Return a list of AuthViews to setup the SAML provider.
 
-        The setup AuthView(s) must bind the `idp` parameter into the helper
+        The setup AuthView(s) must bind the `idp` parameter into the pipeline
         state.
         """
 
-    def attribute_mapping(self):
+    def attribute_mapping(self) -> Mapping[str, Any]:
         """
         Returns the default Attribute Key -> IdP attribute key mapping.
 
         This value will be merged into the configuration by self.build_config,
-        however, should a attribute_mapping exist in the helper state at
+        however, should a attribute_mapping exist in the pipeline state at
         configuration build time, these may be overridden.
         """
         return {}
 
-    def build_config(self, state):
+    def build_config(self, state: dict[str, Any]) -> dict[str, Any]:
         config = state
 
         # Default attribute mapping if none bound
@@ -281,7 +319,7 @@ class SAML2Provider(Provider, abc.ABC):
 
         return config
 
-    def build_identity(self, state):
+    def build_identity(self, state: Mapping[str, Any]) -> Mapping[str, Any]:
         raw_attributes = state["auth_attributes"]
         attributes = {}
 
@@ -308,7 +346,7 @@ class SAML2Provider(Provider, abc.ABC):
             "name": name,
         }
 
-    def refresh_identity(self, auth_identity):
+    def refresh_identity(self, auth_identity: AuthIdentity) -> None:
         # Nothing to refresh
         return
 
@@ -354,7 +392,7 @@ class SamlConfig(TypedDict):
     idp: NotRequired[_SamlConfigIdp]
 
 
-def build_saml_config(provider_config, org) -> SamlConfig:
+def build_saml_config(provider_config: Mapping[str, Any], org: str) -> SamlConfig:
     """
     Construct the SAML configuration dict to be passed into the OneLogin SAML
     library.
@@ -378,7 +416,7 @@ def build_saml_config(provider_config, org) -> SamlConfig:
         "requestedAuthnContext": False,
     }
 
-    # TODO(epurkhiser): This is also available in the helper and should probably come from there.
+    # TODO(epurkhiser): This is also available in the pipeline and should probably come from there.
     acs_url = absolute_uri(reverse("sentry-auth-organization-saml-acs", args=[org]))
     sls_url = absolute_uri(reverse("sentry-auth-organization-saml-sls", args=[org]))
     metadata_url = absolute_uri(reverse("sentry-auth-organization-saml-metadata", args=[org]))
@@ -418,7 +456,7 @@ def build_saml_config(provider_config, org) -> SamlConfig:
     return saml_config
 
 
-def build_auth(request, saml_config):
+def build_auth(request: HttpRequest, saml_config: _TypedDict) -> OneLogin_Saml2_Auth:
     """
     Construct a OneLogin_Saml2_Auth object for the current request.
     """
@@ -435,7 +473,7 @@ def build_auth(request, saml_config):
     return OneLogin_Saml2_Auth(saml_request, saml_config)
 
 
-def handle_saml_single_logout(request):
+def handle_saml_single_logout(request: Request) -> OneLogin_Saml2_Auth:
     """
     This method will attempt to call the backend of the IdP. However, not
     all IdP will invalidate the user session from their end.
@@ -445,7 +483,10 @@ def handle_saml_single_logout(request):
     """
     # Do not handle SLO if a user is in more than 1 organization
     # Propagating it to multiple IdPs results in confusion for the user
-    organizations = user_service.get_organizations(user_id=request.user.id)
+    user_id = acting_user_id(request.user)
+    if user_id is None:
+        return
+    organizations = user_service.get_organizations(user_id=user_id)
     if not len(organizations) == 1:
         return
 
@@ -460,7 +501,7 @@ def handle_saml_single_logout(request):
     # Try/catch is needed because IdP may not support SLO and
     # will return an error
     try:
-        saml_config = build_saml_config(provider.config, org)
+        saml_config = build_saml_config(provider.config, org.slug)
         idp_auth = build_auth(request, saml_config)
         idp_slo_url = idp_auth.get_slo_url()
 

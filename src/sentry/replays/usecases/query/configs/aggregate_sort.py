@@ -13,7 +13,7 @@ from snuba_sdk import Column, Function
 from sentry.replays.usecases.query.conditions.activity import aggregate_activity
 
 
-def any_if(column_name):
+def any_if(column_name: str) -> Function:
     return Function(
         "anyIf", parameters=[Column(column_name), Function("notEmpty", [Column(column_name)])]
     )
@@ -70,6 +70,7 @@ sort_config = {
 sort_config["browser"] = sort_config["browser.name"]
 sort_config["os"] = sort_config["os.name"]
 sort_config["os_name"] = sort_config["os.name"]
+sort_config["count_screens"] = sort_config["count_urls"]
 
 
 def sort_is_scalar_compatible(sort: str) -> bool:

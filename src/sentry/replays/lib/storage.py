@@ -15,9 +15,9 @@ from django.conf import settings
 from django.db.utils import IntegrityError
 from google.api_core.exceptions import TooManyRequests
 
-from sentry import options
 from sentry.models.files.file import File
 from sentry.models.files.utils import get_storage
+from sentry.objectstore.metrics import measure_storage_operation
 from sentry.replays.models import ReplayRecordingSegment
 from sentry.utils import metrics
 
@@ -60,12 +60,7 @@ def _make_recording_filename(
     segment_id: int,
 ) -> str:
     """Return a recording segment filename."""
-    return "{}/{}/{}/{}".format(
-        retention_days or 30,
-        project_id,
-        replay_id,
-        segment_id,
-    )
+    return f"{retention_days or 30}/{project_id}/{replay_id}/{segment_id}"
 
 
 def _make_video_filename(
@@ -112,7 +107,8 @@ class FilestoreBlob(Blob):
 
     @metrics.wraps("replays.lib.storage.FilestoreBlob.get")
     def get(self, segment: RecordingSegmentStorageMeta) -> bytes:
-        return self._segment_file(segment).getfile().read()
+        content = self._segment_file(segment).getfile().read()
+        return content
 
     @metrics.wraps("replays.lib.storage.FilestoreBlob.set")
     def set(self, segment: RecordingSegmentStorageMeta, value: bytes) -> None:
@@ -176,8 +172,8 @@ class StorageBlob(Blob):
     def set(self, segment: RecordingSegmentStorageMeta, value: bytes) -> None:
         return storage_kv.set(self.make_key(segment), value)
 
-    def initialize_client(self):
-        return storage_kv.initialize_client()
+    def initialize_client(self) -> None:
+        storage_kv.initialize_client()
 
     def make_key(self, segment: RecordingSegmentStorageMeta) -> str:
         return _make_recording_filename(
@@ -193,8 +189,11 @@ class SimpleStorageBlob:
     def get(self, key: str) -> bytes | None:
         try:
             storage = get_storage(self._make_storage_options())
-            blob = storage.open(key)
-            result = blob.read()
+            with measure_storage_operation("get", "replays") as metric_emitter:
+                blob = storage.open(key)
+                result = blob.read()
+                if result:
+                    metric_emitter.record_compressed_size(len(result), "gzip")
             blob.close()
         except Exception as e:
             logger.warning("Storage GET error: %s", repr(e))
@@ -206,7 +205,8 @@ class SimpleStorageBlob:
     def set(self, key: str, value: bytes) -> None:
         storage = get_storage(self._make_storage_options())
         try:
-            storage.save(key, BytesIO(value))
+            with measure_storage_operation("put", "replays", None, len(value), "gzip"):
+                storage.save(key, BytesIO(value))
         except TooManyRequests:
             # if we 429 because of a dupe segment problem, ignore it
             metrics.incr("replays.lib.storage.TooManyRequests")
@@ -214,9 +214,10 @@ class SimpleStorageBlob:
     @metrics.wraps("replays.lib.storage.SimpleStorageBlob.delete")
     def delete(self, key: str) -> None:
         storage = get_storage(self._make_storage_options())
-        storage.delete(key)
+        with measure_storage_operation("delete", "replays"):
+            storage.delete(key)
 
-    def initialize_client(self):
+    def initialize_client(self) -> None:
         storage = get_storage(self._make_storage_options())
         # acccess the storage client so it is initialized below.
         # this will prevent race condition parallel credential getting during segment download
@@ -225,10 +226,10 @@ class SimpleStorageBlob:
         if hasattr(storage, "client"):
             storage.client
 
-    def _make_storage_options(self) -> dict | None:
-        backend = options.get("replay.storage.backend")
+    def _make_storage_options(self) -> dict[str, object] | None:
+        backend = settings.SENTRY_REPLAY_STORAGE_BACKEND
         if backend:
-            return {"backend": backend, "options": options.get("replay.storage.options")}
+            return {"backend": backend, "options": settings.SENTRY_REPLAY_STORAGE_OPTIONS}
         else:
             return None
 

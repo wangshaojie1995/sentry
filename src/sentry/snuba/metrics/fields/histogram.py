@@ -1,6 +1,6 @@
 import math
 
-import sentry_sdk
+from sentry_sdk import traces
 from snuba_sdk import Column, Function
 
 from sentry.exceptions import InvalidParams
@@ -49,12 +49,14 @@ def rebucket_histogram(
 
     rv = {bucket: 0.0 for bucket in buckets}
 
-    with sentry_sdk.start_span(
-        op="sentry.snuba.metrics.fields.histogram.rebucket_histogram"
-    ) as span:
-        span.set_data("len_data", len(data))
-        span.set_data("len_rv", len(rv))
-
+    with traces.start_span(
+        name="sentry.snuba.metrics.fields.histogram.rebucket_histogram",
+        attributes={
+            "sentry.op": "sentry.snuba.metrics.fields.histogram.rebucket_histogram",
+            "len_data": len(data),
+            "len_rv": len(rv),
+        },
+    ):
         # XXX: quadratic function
         assert len(data) < 300
         assert len(rv) < 300

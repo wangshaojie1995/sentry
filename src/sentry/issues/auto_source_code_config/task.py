@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any
 
+import sentry_sdk
+from django.db import router, transaction
+from google.api_core.exceptions import DeadlineExceeded
 from sentry_sdk import set_tag, set_user
 
-from sentry import eventstore
 from sentry.integrations.base import IntegrationInstallation
 from sentry.integrations.models.repository_project_path_config import RepositoryProjectPathConfig
+from sentry.integrations.services.integration.model import RpcOrganizationIntegration
 from sentry.integrations.source_code_management.metrics import (
     SCMIntegrationInteractionEvent,
     SCMIntegrationInteractionType,
@@ -17,16 +21,24 @@ from sentry.issues.auto_source_code_config.code_mapping import CodeMapping, Code
 from sentry.locks import locks
 from sentry.models.organization import Organization
 from sentry.models.project import Project
+from sentry.models.projectrepository import ProjectRepository, ProjectRepositorySource
 from sentry.models.repository import Repository
+from sentry.services import eventstore
+from sentry.services.eventstore.models import Event, GroupEvent
 from sentry.shared_integrations.exceptions import ApiError
+from sentry.utils import metrics
 from sentry.utils.locking import UnableToAcquireLock
 
+from .constants import METRIC_PREFIX
+from .in_app_stack_trace_rules import save_in_app_stack_trace_rules
 from .integration_utils import (
     InstallationCannotGetTreesError,
     InstallationNotFoundError,
     get_installation,
 )
-from .stacktraces import identify_stacktrace_paths
+from .stacktraces import get_frames_to_process
+from .utils.platform import PlatformConfig
+from .utils.repository import create_repository
 
 logger = logging.getLogger(__name__)
 
@@ -37,19 +49,27 @@ class DeriveCodeMappingsErrorReason(StrEnum):
     EMPTY_TREES = "The trees are empty."
 
 
-def process_event(project_id: int, group_id: int, event_id: str) -> None:
+def process_event(
+    project_id: int, group_id: int, event_id: str
+) -> tuple[list[CodeMapping], list[str]]:
     """
     Process errors for customers with source code management installed and calculate code mappings
     among other things.
 
     This task is queued at most once per hour per project.
     """
-    project = Project.objects.get(id=project_id)
+    try:
+        project = Project.objects.get(id=project_id)
+    except Project.DoesNotExist:
+        logger.warning("Project %s not found, skipping auto_source_code_config.", project_id)
+        return [], []
     org = Organization.objects.get(id=project.organization_id)
     set_tag("organization.slug", org.slug)
+    sentry_sdk.set_attribute("organization.slug", org.slug)
     # When you look at the performance page the user is a default column
     set_user({"username": org.slug})
     set_tag("project.slug", project.slug)
+    sentry_sdk.set_attribute("project.slug", project.slug)
     extra = {
         "organization.slug": org.slug,
         "project_id": project_id,
@@ -57,27 +77,60 @@ def process_event(project_id: int, group_id: int, event_id: str) -> None:
         "event_id": event_id,
     }
 
-    event = eventstore.backend.get_event_by_id(project_id, event_id, group_id)
+    event = fetch_event(project_id, event_id, group_id, extra)
     if event is None:
-        logger.error("Event not found.", extra=extra)
-        return
+        return [], []
 
-    stacktrace_paths = identify_stacktrace_paths(event.data)
-    if not stacktrace_paths:
-        return
+    platform = event.platform
+    assert platform is not None
+    set_tag("platform", platform)
+    sentry_sdk.set_attribute("platform", platform)
 
+    platform_config = PlatformConfig(platform)
+    if not platform_config.is_supported():
+        return [], []
+
+    frames_to_process = get_frames_to_process(event.data, platform)
+    if not frames_to_process:
+        return [], []
+
+    code_mappings: list[CodeMapping] = []
+    in_app_stack_trace_rules: list[str] = []
     try:
         installation = get_installation(org)
         trees = get_trees_for_org(installation, org, extra)
         trees_helper = CodeMappingTreesHelper(trees)
-        code_mappings = trees_helper.generate_code_mappings(stacktrace_paths)
-        set_project_codemappings(code_mappings, installation, project)
-    except InstallationNotFoundError:
-        logger.info("No installation or organization integration found.", extra=extra)
-        return
-    except InstallationCannotGetTreesError:
-        logger.info("Installation does not have required method get_trees_for_org", extra=extra)
-        return
+        code_mappings = trees_helper.generate_code_mappings(frames_to_process, platform)
+        _, in_app_stack_trace_rules = create_configurations(
+            code_mappings, installation, project, platform_config
+        )
+
+    except (InstallationNotFoundError, InstallationCannotGetTreesError):
+        pass
+
+    return code_mappings, in_app_stack_trace_rules
+
+
+def fetch_event(
+    project_id: int, event_id: str, group_id: int, extra: dict[str, Any]
+) -> GroupEvent | Event | None:
+    event: GroupEvent | Event | None = None
+    failure_reason = None
+    try:
+        event = eventstore.backend.get_event_by_id(project_id, event_id, group_id)
+        if event is None:
+            failure_reason = "event_not_found"
+    except DeadlineExceeded:
+        failure_reason = "nodestore_deadline_exceeded"
+    except Exception:
+        logger.exception("Error fetching event.", extra=extra)
+        failure_reason = "event_fetching_exception"
+
+    if failure_reason:
+        metrics.incr(
+            key=f"{METRIC_PREFIX}.failure", tags={"reason": failure_reason}, sample_rate=1.0
+        )
+    return event
 
 
 def process_error(error: ApiError, extra: dict[str, Any]) -> None:
@@ -111,13 +164,10 @@ def process_error(error: ApiError, extra: dict[str, Any]) -> None:
         logger.warning("Github has blocked this org. We will not continue.", extra=extra)
         return
 
-    # Logging the exception and returning is better than re-raising the error
+    # Logging the warning and returning is better than re-raising the error
     # Otherwise, API errors would not group them since the HTTPError in the stack
     # has unique URLs, thus, separating the errors
-    logger.error(
-        "Unhandled ApiError occurred. Nothing is broken. Investigate. Multiple issues grouped.",
-        extra=extra,
-    )
+    logger.warning("Unhandled ApiError occurred. Multiple issues grouped.", extra=extra)
 
 
 def get_trees_for_org(
@@ -125,18 +175,16 @@ def get_trees_for_org(
 ) -> dict[str, Any]:
     trees: dict[str, Any] = {}
     if not hasattr(installation, "get_trees_for_org"):
-        # XXX: We should not get to this point, thus, report it as an error
-        logger.error(
-            "Installation does not have required method get_trees_for_org",
-            extra={"installation_type": type(installation).__name__, **extra},
-        )
         return trees
 
     # Acquire the lock for a maximum of 10 minutes
     lock = locks.get(key=f"get_trees_for_org:{org.slug}", duration=60 * 10, name="process_pending")
 
     with SCMIntegrationInteractionEvent(
-        SCMIntegrationInteractionType.DERIVE_CODEMAPPINGS, provider_key=installation.model.provider
+        SCMIntegrationInteractionType.DERIVE_CODEMAPPINGS,
+        provider_key=installation.model.provider,
+        organization_id=org.id,
+        integration_id=installation.org_integration.integration_id,
     ).capture() as lifecycle:
         try:
             with lock.acquire():
@@ -147,62 +195,79 @@ def get_trees_for_org(
             process_error(error, extra)
             lifecycle.record_halt(error, extra)
         except UnableToAcquireLock as error:
-            extra["error"] = str(error)
-            lifecycle.record_failure(error, extra)
+            lifecycle.record_halt(error, extra)
         except Exception:
             lifecycle.record_failure(DeriveCodeMappingsErrorReason.UNEXPECTED_ERROR, extra=extra)
 
         return trees
 
 
-def set_project_codemappings(
+def create_configurations(
     code_mappings: list[CodeMapping],
     installation: IntegrationInstallation,
     project: Project,
-) -> None:
+    platform_config: PlatformConfig,
+) -> tuple[list[CodeMapping], list[str]]:
     """
-    Given a list of code mappings, create a new repository project path
-    config for each mapping.
+    Given a set of trees and frames to process, create code mappings & in-app stacktrace rules.
+
+    Returns a tuple of code mappings and in-app stacktrace rules even when running in dry-run mode.
     """
-    organization_integration = installation.org_integration
-    if not organization_integration:
+    org_integration = installation.org_integration
+    if not org_integration:
         raise InstallationNotFoundError
 
-    organization_id = organization_integration.organization_id
-    for code_mapping in code_mappings:
-        repository = (
-            Repository.objects.filter(name=code_mapping.repo.name, organization_id=organization_id)
-            .order_by("-date_added")
-            .first()
-        )
-
-        if not repository:
-            repository = Repository.objects.create(
-                name=code_mapping.repo.name,
-                organization_id=organization_id,
-                integration_id=organization_integration.integration_id,
+    dry_run = platform_config.is_dry_run_platform(project.organization)
+    platform = platform_config.platform
+    tags: Mapping[str, str | bool] = {"platform": platform, "dry_run": dry_run}
+    with metrics.timer(f"{METRIC_PREFIX}.create_configurations.duration", tags=tags):
+        for code_mapping in code_mappings:
+            repository = create_repository(
+                code_mapping.repo.name,
+                org_integration,
+                installation.model.provider,
+                tags,
+                code_mapping.repo.external_id,
             )
+            create_code_mapping(code_mapping, repository, project, org_integration, tags)
 
-        cm, created = RepositoryProjectPathConfig.objects.get_or_create(
-            project=project,
-            stack_root=code_mapping.stacktrace_root,
-            defaults={
-                "repository": repository,
-                "organization_integration_id": organization_integration.id,
-                "integration_id": organization_integration.integration_id,
-                "organization_id": organization_integration.organization_id,
-                "source_root": code_mapping.source_path,
-                "default_branch": code_mapping.repo.branch,
-                "automatically_generated": True,
-            },
+    in_app_stack_trace_rules: list[str] = []
+    if platform_config.creates_in_app_stack_trace_rules():
+        in_app_stack_trace_rules = save_in_app_stack_trace_rules(
+            project, code_mappings, platform_config
         )
-        if not created:
-            logger.info(
-                "Code mapping already exists",
-                extra={
-                    "project": project,
-                    "stacktrace_root": code_mapping.stacktrace_root,
-                    "new_code_mapping": code_mapping,
-                    "existing_code_mapping": cm,
+
+    # We return this to allow tests running in dry-run mode to assert
+    # what would have been created.
+    return code_mappings, in_app_stack_trace_rules
+
+
+def create_code_mapping(
+    code_mapping: CodeMapping,
+    repository: Repository | None,
+    project: Project,
+    org_integration: RpcOrganizationIntegration,
+    tags: Mapping[str, str | bool],
+) -> None:
+    created = False
+    if not tags["dry_run"] and repository is not None:
+        with transaction.atomic(using=router.db_for_write(RepositoryProjectPathConfig)):
+            project_repo, _ = ProjectRepository.objects.get_or_create_with_source(
+                project_id=project.id,
+                repository_id=repository.id,
+                source=ProjectRepositorySource.AUTO_EVENT,
+            )
+            _, created = RepositoryProjectPathConfig.objects.get_or_create(
+                project_repository=project_repo,
+                stack_root=code_mapping.stacktrace_root,
+                source_root=code_mapping.source_path,
+                defaults={
+                    "organization_integration_id": org_integration.id,
+                    "integration_id": org_integration.integration_id,
+                    "organization_id": org_integration.organization_id,
+                    "default_branch": code_mapping.repo.branch,
+                    "automatically_generated": True,
                 },
             )
+    if created or tags["dry_run"]:
+        metrics.incr(key=f"{METRIC_PREFIX}.code_mapping.created", tags=tags, sample_rate=1.0)

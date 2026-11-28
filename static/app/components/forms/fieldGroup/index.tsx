@@ -1,13 +1,15 @@
-import QuestionTooltip from 'sentry/components/questionTooltip';
+import {useStackedLayout} from '@sentry/scraps/form';
 
-import ControlState from './controlState';
-import ControlWrapper from './controlWrapper';
-import FieldDescription from './fieldDescription';
-import FieldHelp from './fieldHelp';
-import FieldLabel from './fieldLabel';
-import FieldQuestion from './fieldQuestion';
-import FieldRequiredBadge from './fieldRequiredBadge';
-import FieldWrapper from './fieldWrapper';
+import {QuestionTooltip} from 'sentry/components/questionTooltip';
+
+import {ControlState} from './controlState';
+import {ControlWrapper} from './controlWrapper';
+import {FieldDescription} from './fieldDescription';
+import {FieldHelp} from './fieldHelp';
+import {FieldLabel} from './fieldLabel';
+import {FieldQuestion} from './fieldQuestion';
+import {FieldRequiredBadge} from './fieldRequiredBadge';
+import {FieldWrapper} from './fieldWrapper';
 import type {FieldGroupProps} from './types';
 
 /**
@@ -16,19 +18,21 @@ import type {FieldGroupProps} from './types';
  *
  * This is unconnected to any Form state
  */
-function FieldGroup({
+export function FieldGroup({
   className,
   disabled = false,
-  inline = true,
+  inline: inlineProp = true,
   visible = true,
   ...rest
 }: FieldGroupProps) {
-  const props = {
-    inline,
-    disabled,
-    visible,
-    ...rest,
-  };
+  // Inline rows split the width 50/50, which leaves no room for the control in
+  // narrow containers. Stack them there, at the same breakpoint as FieldLayout.Row.
+  // An `alignRight` control keeps its own width and sits left, under its label.
+  const isStackLayout = useStackedLayout();
+  const isStackedInline = inlineProp && isStackLayout;
+  const inline = inlineProp && !isStackedInline;
+
+  const props = {inline, disabled, visible, ...rest};
 
   const {
     alignRight,
@@ -51,10 +55,7 @@ function FieldGroup({
     style,
   } = props;
 
-  const isVisible = typeof visible === 'function' ? visible(props) : visible;
-  const isDisabled = typeof disabled === 'function' ? disabled(props) : disabled;
-
-  if (!isVisible) {
+  if (!visible) {
     return null;
   }
 
@@ -62,7 +63,6 @@ function FieldGroup({
     <ControlState error={error} isSaving={isSaving} isSaved={isSaved} />
   );
 
-  const helpElement = typeof help === 'function' ? help(props) : help;
   const shouldRenderLabel = !hideLabel && !!label;
 
   // Provide an `aria-label` to the FieldDescription label if our label is a
@@ -83,38 +83,38 @@ function FieldGroup({
       style={style}
     >
       <FieldDescription
-        displayNone={!shouldRenderLabel && !helpElement}
+        displayNone={!shouldRenderLabel && !help}
         inline={inline}
         htmlFor={id}
         aria-label={ariaLabel}
       >
         {shouldRenderLabel && (
-          <FieldLabel disabled={isDisabled}>
+          <FieldLabel disabled={disabled}>
             <span>
               {label}
               {required && <FieldRequiredBadge />}
             </span>
-            {helpElement && showHelpInTooltip && (
+            {help && showHelpInTooltip && (
               <FieldQuestion>
                 <QuestionTooltip
                   position="top"
                   size="sm"
-                  {...(showHelpInTooltip !== true ? showHelpInTooltip : {})}
-                  title={helpElement}
+                  {...(showHelpInTooltip === true ? {} : showHelpInTooltip)}
+                  title={help}
                 />
               </FieldQuestion>
             )}
           </FieldLabel>
         )}
-        {helpElement && !showHelpInTooltip && (
+        {help && !showHelpInTooltip && (
           <FieldHelp id={helpId} stacked={stacked} inline={inline}>
-            {helpElement}
+            {help}
           </FieldHelp>
         )}
       </FieldDescription>
       <ControlWrapper
         inline={inline}
-        alignRight={alignRight}
+        controlAlign={alignRight ? (isStackedInline ? 'start' : 'end') : undefined}
         flexibleControlStateSize={flexibleControlStateSize}
         hideControlState={hideControlState}
         controlState={controlStateElement}
@@ -124,5 +124,3 @@ function FieldGroup({
     </FieldWrapper>
   );
 }
-
-export default FieldGroup;

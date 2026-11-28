@@ -3,11 +3,11 @@ import startCase from 'lodash/startCase';
 import moment from 'moment-timezone';
 
 import type {TooltipSubLabel} from 'sentry/components/charts/components/tooltip';
-import type {DataCategoryInfo, IntervalPeriod} from 'sentry/types/core';
+import type {DataCategory, IntervalPeriod} from 'sentry/types/core';
 import {Outcome} from 'sentry/types/core';
 
 import {getDateFromMoment} from './usageChart/utils';
-import {getReasonGroupName} from './getReasonGroupName';
+import {getReasonGroupName, VERBATIM_REASON_GROUP_NAMES} from './getReasonGroupName';
 import type {UsageSeries, UsageStat} from './types';
 import type {ChartStats} from './usageChart';
 import {SeriesTypes} from './usageChart';
@@ -22,13 +22,14 @@ export function mapSeriesToChart({
 }: {
   chartDateInterval: IntervalPeriod;
   chartDateUtc: boolean;
-  dataCategory: DataCategoryInfo['plural'];
+  dataCategory: DataCategory;
   endpointQuery: Record<string, unknown>;
   orgStats?: UsageSeries;
 }): {
   cardStats: {
     accepted?: string;
     accepted_stored?: string;
+    clientDiscard?: string;
     filtered?: string;
     invalid?: string;
     rateLimited?: string;
@@ -45,6 +46,7 @@ export function mapSeriesToChart({
     filtered: undefined,
     invalid: undefined,
     rateLimited: undefined,
+    clientDiscard: undefined,
   };
   const chartStats: ChartStats = {
     accepted: [],
@@ -94,17 +96,21 @@ export function mapSeriesToChart({
     orgStats.groups.forEach(group => {
       const {outcome, category} = group.by;
 
+      if (outcome === Outcome.CLIENT_DISCARD && group.by.reason === 'no_parent_span') {
+        return;
+      }
+
       // For spans, we additionally query for `span_indexed` data
       // to get the `accepted_stored` count
-      if (category !== 'span_indexed') {
+      if (category === 'span_indexed') {
+        if (outcome === Outcome.ACCEPTED) {
+          countAcceptedStored += group.totals['sum(quantity)']!;
+        }
+      } else {
         if (outcome !== Outcome.CLIENT_DISCARD) {
           count.total += group.totals['sum(quantity)']!;
         }
         (count as any)[outcome!] += group.totals['sum(quantity)']!;
-      } else {
-        if (outcome === Outcome.ACCEPTED) {
-          countAcceptedStored += group.totals['sum(quantity)']!;
-        }
       }
 
       if (category === 'span_indexed' && outcome !== Outcome.ACCEPTED) {
@@ -121,7 +127,9 @@ export function mapSeriesToChart({
         // Function to handle chart sub-label updates
         const updateChartSubLabels = (
           parentLabel: SeriesTypes,
-          label = startCase(reason.replace(/-|_/g, ' '))
+          label = VERBATIM_REASON_GROUP_NAMES.has(reason)
+            ? reason
+            : startCase(reason.replace(/-|_/g, ' '))
         ) => {
           const existingSubLabel = chartSubLabels.find(
             subLabel => subLabel.label === label && subLabel.parentLabel === parentLabel
@@ -137,11 +145,7 @@ export function mapSeriesToChart({
               existingSubLabel.data.push(dataObject);
             }
           } else {
-            chartSubLabels.push({
-              parentLabel,
-              label,
-              data: [dataObject],
-            });
+            chartSubLabels.push({parentLabel, label, data: [dataObject]});
           }
         };
 
@@ -202,10 +206,7 @@ export function mapSeriesToChart({
 
       // Chart Data
       const chartData = [
-        {
-          key: 'accepted',
-          value: stat.accepted,
-        },
+        {key: 'accepted', value: stat.accepted},
         ...(isSampled ? [{key: 'accepted_stored', value: stat.accepted_stored}] : []),
         {key: 'filtered', value: stat.filtered},
         {key: 'rateLimited', value: stat.rateLimited},
@@ -255,6 +256,11 @@ export function mapSeriesToChart({
         ),
         rateLimited: formatUsageWithUnits(
           count[Outcome.RATE_LIMITED],
+          dataCategory,
+          getFormatUsageOptions(dataCategory)
+        ),
+        clientDiscard: formatUsageWithUnits(
+          count[Outcome.CLIENT_DISCARD],
           dataCategory,
           getFormatUsageOptions(dataCategory)
         ),

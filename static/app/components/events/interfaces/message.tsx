@@ -1,25 +1,25 @@
 import styled from '@emotion/styled';
 
-import {renderLinksInText} from 'sentry/components/events/interfaces/crashContent/exception/utils';
-import KeyValueList from 'sentry/components/events/interfaces/keyValueList';
+import {AnsiText} from 'sentry/components/ansiText';
 import {AnnotatedText} from 'sentry/components/events/meta/annotatedText';
+import {StructuredData} from 'sentry/components/structuredEventData';
+import {KeyValueTableCard} from 'sentry/components/tables/keyValueTable';
 import {t} from 'sentry/locale';
 import type {Event} from 'sentry/types/event';
 import {EntryType} from 'sentry/types/event';
 import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
-import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
-import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
+import {SectionKey} from 'sentry/views/issueDetails/context';
+import {FoldSection} from 'sentry/views/issueDetails/foldSection';
+
+import {renderLinksInText} from './crashContent/exception/utils';
 
 type Props = {
-  data: {
-    formatted: string | null;
-    params?: Record<string, any> | any[] | null;
-  };
+  data: {formatted: string | null; params?: Record<string, any> | any[] | null};
   event: Event;
 };
 
 function renderParams(params: Props['data']['params'], meta: any) {
-  if (!params || isEmptyObject(params)) {
+  if (!params || (Array.isArray(params) ? params.length === 0 : isEmptyObject(params))) {
     return null;
   }
 
@@ -28,44 +28,49 @@ function renderParams(params: Props['data']['params'], meta: any) {
   // only format some parameters into the formatted string, but we want to
   // display all of them.
 
-  if (Array.isArray(params)) {
-    const arrayData = params.map((value, i) => {
-      const key = `#${i}`;
-      return {
-        key,
-        value,
-        subject: key,
-        meta: meta?.data?.params?.[i]?.[''],
-      };
-    });
+  const entries = Array.isArray(params)
+    ? params.map((value, i) => [`#${i}`, value, meta?.data?.params?.[i]?.['']] as const)
+    : Object.entries(params).map(
+        ([key, value]) => [key, value, meta?.data?.params?.[key]?.['']] as const
+      );
 
-    return <KeyValueList data={arrayData} shouldSort={false} isContextData />;
-  }
-
-  const objectData = Object.entries(params).map(([key, value]) => ({
-    key,
-    value,
-    subject: key,
-    meta: meta?.data?.params?.[key]?.[''],
-  }));
-
-  return <KeyValueList data={objectData} shouldSort={false} isContextData />;
+  return (
+    <KeyValueTableCard
+      variant="label"
+      contentItems={entries.map(([key, value, valueMeta]) => ({
+        item: {
+          key,
+          subject: key,
+          value: (
+            <StructuredData
+              withAnnotatedText
+              value={value}
+              maxDefaultDepth={2}
+              meta={valueMeta}
+            />
+          ),
+        },
+      }))}
+    />
+  );
 }
 
 export function Message({data, event}: Props) {
   const entryIndex = event.entries.findIndex(entry => entry.type === EntryType.MESSAGE);
   const meta = event?._meta?.entries?.[entryIndex] ?? {};
-  const messageData = data.formatted
-    ? renderLinksInText({exceptionText: data.formatted})
-    : null;
+  const messageData = data.formatted ? (
+    <AnsiText renderText={text => renderLinksInText({exceptionText: text})}>
+      {data.formatted}
+    </AnsiText>
+  ) : null;
 
   return (
-    <InterimSection title={t('Message')} type={SectionKey.MESSAGE}>
+    <FoldSection title={t('Message')} sectionKey={SectionKey.MESSAGE}>
       <PlainPre>
         <AnnotatedText value={messageData} meta={meta?.data?.formatted?.['']} />
       </PlainPre>
       {renderParams(data.params, meta)}
-    </InterimSection>
+    </FoldSection>
   );
 }
 
@@ -75,5 +80,6 @@ const PlainPre = styled('pre')`
   border: 0;
   margin-bottom: 0;
   white-space: pre-wrap;
+  overflow-x: unset;
   word-break: break-all;
 `;

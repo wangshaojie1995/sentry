@@ -1,127 +1,147 @@
-import {useCallback, useMemo} from 'react';
-import styled from '@emotion/styled';
+import {IconCopyId} from '@sentry/icons/copyId';
+import {IconEllipsis} from '@sentry/icons/ellipsis';
+import {IconOpen} from '@sentry/icons/open';
+import omit from 'lodash/omit';
 
-import {LinkButton} from 'sentry/components/button';
-import FeedbackWidgetButton from 'sentry/components/feedback/widget/feedbackWidgetButton';
-import * as Layout from 'sentry/components/layouts/thirds';
-import type {ProfilingBreadcrumbsProps} from 'sentry/components/profiling/profilingBreadcrumbs';
-import {ProfilingBreadcrumbs} from 'sentry/components/profiling/profilingBreadcrumbs';
+import {ProjectsBadge} from 'sentry/components/core/badge/projectsBadge';
+import {extractSelectionParameters} from 'sentry/components/pageFilters/parse';
+import {Placeholder} from 'sentry/components/placeholder';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
-import type {Event} from 'sentry/types/event';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
-import {isSchema, isSentrySampledProfile} from 'sentry/utils/profiling/guards/profile';
+import {getShortEventId} from 'sentry/utils/events';
+import {generateProfilingRouteWithQuery} from 'sentry/utils/profiling/routes';
+import {useCopyToClipboard} from 'sentry/utils/useCopyToClipboard';
 import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import {useProfiles} from 'sentry/views/profiling/profilesProvider';
-
-function getTransactionName(input: Profiling.ProfileInput): string {
-  if (isSchema(input)) {
-    return input.metadata.transactionName;
-  }
-  if (isSentrySampledProfile(input)) {
-    return input.transaction.name || t('Unknown Transaction');
-  }
-
-  return t('Unknown Transaction');
-}
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useProjects} from 'sentry/utils/useProjects';
+import type {SpanResponse} from 'sentry/views/insights/types';
+import {TopBar} from 'sentry/views/navigation/topBar';
+import {profilesRouteWithQuery} from 'sentry/views/performance/transactionSummary/transactionProfiles/utils';
 
 interface ProfileHeaderProps {
-  eventId: string;
+  /** A profile ID, or a profiler ID for a continuous profile. */
+  profileId: string;
   projectId: string;
-  transaction: Event | null;
+  transactionName: string;
+  transactionSpan:
+    | Pick<SpanResponse, 'trace' | 'span_id' | 'precise.finish_ts'>
+    | undefined;
+  variant: 'continuous' | 'transaction';
 }
 
-function ProfileHeader({transaction, projectId, eventId}: ProfileHeaderProps) {
+export function ProfileHeader({
+  profileId,
+  projectId,
+  transactionName,
+  transactionSpan,
+  variant,
+}: ProfileHeaderProps) {
   const location = useLocation();
   const organization = useOrganization();
-  const profiles = useProfiles();
+  const {copy} = useCopyToClipboard();
+  const {projects} = useProjects();
 
-  const transactionName =
-    profiles.type === 'resolved' ? getTransactionName(profiles.data) : '';
-  const profileId = eventId ?? '';
-  const projectSlug = projectId ?? '';
+  const isContinuous = variant === 'continuous';
+  const copyIdLabel = isContinuous
+    ? t('Copy profiler ID to clipboard')
+    : t('Copy profile ID to clipboard');
 
-  const transactionTarget = transaction?.id
+  const project = projects.find(p => p.slug === projectId);
+
+  const projectGraphic = project ? (
+    <ProjectsBadge
+      projectPlatforms={project.platform ? [project.platform] : ['default']}
+    />
+  ) : (
+    <Placeholder width="16px" height="16px" />
+  );
+
+  const pageFilters = extractSelectionParameters(location.query);
+  // A continuous profile's start/end are the chunk window, not a page filter.
+  const selection = isContinuous
+    ? omit(pageFilters, ['start', 'end', 'utc'])
+    : pageFilters;
+
+  const transactionSummaryTarget =
+    transactionName && project
+      ? profilesRouteWithQuery({
+          organization,
+          transaction: transactionName,
+          projectID: project.id,
+          query: selection,
+        })
+      : null;
+
+  const items = [
+    {
+      type: 'link' as const,
+      label: t('Profiles'),
+      to: generateProfilingRouteWithQuery({organization, query: selection}),
+    },
+    ...(transactionSummaryTarget
+      ? [
+          {
+            type: 'link' as const,
+            label: transactionName,
+            leadingGraphic: projectGraphic,
+            to: {
+              ...transactionSummaryTarget,
+              query: {...selection, ...transactionSummaryTarget.query},
+            },
+          },
+        ]
+      : []),
+  ];
+
+  const transactionTarget = transactionSpan?.span_id
     ? generateLinkToEventInTraceView({
-        timestamp: transaction.endTimestamp ?? '',
-        eventId: transaction.id,
-        projectSlug,
-        traceSlug: transaction.contexts?.trace?.trace_id ?? '',
+        timestamp: transactionSpan['precise.finish_ts'],
+        targetId: transactionSpan.span_id,
+        traceSlug: transactionSpan.trace,
         location,
         organization,
-        transactionName,
       })
     : null;
 
-  const handleGoToTransaction = useCallback(() => {
-    trackAnalytics('profiling_views.go_to_transaction', {
-      organization,
-      source: 'transaction_details',
-    });
-  }, [organization]);
-
-  const breadcrumbTrails: ProfilingBreadcrumbsProps['trails'] = useMemo(() => {
-    return [
-      {type: 'landing', payload: {query: location.query}},
-      {
-        type: 'profile summary',
-        payload: {
-          projectSlug,
-          transaction: transactionName,
-          query: location.query,
-        },
-      },
-      {
-        type: 'flamechart',
-        payload: {
-          transaction: transactionName,
-          profileId,
-          projectSlug,
-          query: location.query,
-        },
-      },
-    ];
-  }, [location, projectSlug, transactionName, profileId]);
+  const handleGoToTransaction = () => {
+    trackAnalytics('profiling_views.go_to_transaction', {organization});
+  };
 
   return (
-    <SmallerLayoutHeader>
-      <SmallerHeaderContent>
-        <SmallerProfilingBreadcrumbsWrapper>
-          <ProfilingBreadcrumbs organization={organization} trails={breadcrumbTrails} />
-        </SmallerProfilingBreadcrumbsWrapper>
-      </SmallerHeaderContent>
-      <StyledHeaderActions>
-        <FeedbackWidgetButton />
-        {transactionTarget && (
-          <LinkButton size="sm" onClick={handleGoToTransaction} to={transactionTarget}>
-            {t('Go to Transaction')}
-          </LinkButton>
-        )}
-      </StyledHeaderActions>
-    </SmallerLayoutHeader>
+    <TopBar.Slot
+      name="breadcrumbs"
+      title={{
+        type: 'page-title',
+        label: getShortEventId(profileId),
+        labelTooltip: profileId,
+        leadingGraphic: projectGraphic,
+        trailingActions: {
+          type: 'menu',
+          triggerLabel: t('Profile Actions'),
+          triggerIcon: <IconEllipsis />,
+          items: [
+            {
+              key: 'copy-profile-id',
+              label: copyIdLabel,
+              leadingItems: <IconCopyId variant="muted" />,
+              onAction: () => copy(profileId),
+            },
+            ...(transactionTarget
+              ? [
+                  {
+                    key: 'open-trace',
+                    label: t('Open Trace'),
+                    leadingItems: <IconOpen variant="muted" />,
+                    to: transactionTarget,
+                    onAction: handleGoToTransaction,
+                  },
+                ]
+              : []),
+          ],
+        },
+      }}
+      items={items}
+    />
   );
 }
-
-const StyledHeaderActions = styled(Layout.HeaderActions)`
-  display: flex;
-  flex-direction: row;
-  gap: ${space(1)};
-`;
-
-const SmallerHeaderContent = styled(Layout.HeaderContent)`
-  margin-bottom: ${space(1.5)};
-`;
-
-const SmallerProfilingBreadcrumbsWrapper = styled('div')`
-  nav {
-    padding-bottom: ${space(1)};
-  }
-`;
-
-const SmallerLayoutHeader = styled(Layout.Header)`
-  padding: ${space(1)} ${space(2)} 0 ${space(2)} !important;
-`;
-
-export {ProfileHeader};

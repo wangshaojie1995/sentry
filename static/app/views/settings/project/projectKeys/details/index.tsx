@@ -1,56 +1,49 @@
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {t} from 'sentry/locale';
-import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
-import type {Organization} from 'sentry/types/organization';
-import type {Project, ProjectKey} from 'sentry/types/project';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import {setApiQueryData, useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
-import useApi from 'sentry/utils/useApi';
-import RouteError from 'sentry/views/routeError';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import PermissionAlert from 'sentry/views/settings/project/permissionAlert';
-import {KeySettings} from 'sentry/views/settings/project/projectKeys/details/keySettings';
-import KeyStats from 'sentry/views/settings/project/projectKeys/details/keyStats';
+import type {ProjectKey} from 'sentry/types/project';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
+import {RouteError} from 'sentry/views/routeError';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {RelayDsnOverrideAlert} from 'sentry/views/settings/project/projectKeys/relayDsnOverrideAlert';
+import {ProjectPermissionAlert} from 'sentry/views/settings/project/projectPermissionAlert';
+import {useProjectSettingsOutlet} from 'sentry/views/settings/project/projectSettingsLayout';
 
-type Props = {
-  organization: Organization;
-  project: Project;
-} & RouteComponentProps<
-  {
-    keyId: string;
-    projectId: string;
-  },
-  {}
->;
+import {KeySettings} from './keySettings';
+import {KeyStats} from './keyStats';
 
-export default function ProjectKeyDetails({organization, params, project}: Props) {
+export default function ProjectKeyDetails() {
+  const organization = useOrganization();
+  const {project} = useProjectSettingsOutlet();
+  const params = useParams<{keyId: string; projectId: string}>();
   const {keyId, projectId} = params;
-  const api = useApi();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const {
-    data: projKeyData,
-    isError,
-    isPending,
-  } = useApiQuery<ProjectKey>(
-    [`/projects/${organization.slug}/${projectId}/keys/${keyId}/`],
-    {staleTime: 0}
+  const projectKeyOptions = apiOptions.as<ProjectKey>()(
+    '/projects/$organizationIdOrSlug/$projectIdOrSlug/keys/$keyId/',
+    {
+      path: {organizationIdOrSlug: organization.slug, projectIdOrSlug: projectId, keyId},
+      staleTime: 0,
+    }
   );
+  const {data: projKeyData, isError, isPending} = useQuery(projectKeyOptions);
 
   function onDataChange(data: ProjectKey) {
-    setApiQueryData<ProjectKey>(
-      queryClient,
-      [`/projects/${organization.slug}/${projectId}/keys/${keyId}/`],
-      data
-    );
+    queryClient.setQueryData(projectKeyOptions.queryKey, previous => ({
+      json: data,
+      headers: previous?.headers ?? {},
+    }));
   }
 
   const handleRemove = () => {
-    browserHistory.push(
-      normalizeUrl(`/settings/${organization.slug}/projects/${projectId}/keys/`)
-    );
+    navigate(normalizeUrl(`/settings/${organization.slug}/projects/${projectId}/keys/`));
   };
 
   if (isError) {
@@ -63,17 +56,20 @@ export default function ProjectKeyDetails({organization, params, project}: Props
 
   return (
     <SentryDocumentTitle title={t('Key Details')}>
-      <SettingsPageHeader title={t('Key Details')} data-test-id="key-details" />
-      <PermissionAlert project={project} />
-      <KeyStats api={api} organization={organization} params={params} />
-      <KeySettings
-        data={projKeyData}
-        updateData={onDataChange}
-        onRemove={handleRemove}
-        organization={organization}
-        project={project}
-        params={params}
-      />
+      <div data-test-id="key-details">
+        <SettingsPageHeader title={t('Key Details')} />
+        <ProjectPermissionAlert project={project} />
+        <RelayDsnOverrideAlert />
+        <KeyStats />
+        <KeySettings
+          data={projKeyData}
+          updateData={onDataChange}
+          onRemove={handleRemove}
+          organization={organization}
+          project={project}
+          params={params}
+        />
+      </div>
     </SentryDocumentTitle>
   );
 }

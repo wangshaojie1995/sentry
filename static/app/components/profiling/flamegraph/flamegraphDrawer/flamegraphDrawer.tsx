@@ -1,13 +1,16 @@
 import type {MouseEventHandler} from 'react';
 import {memo, useCallback, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
+import {IconPanel} from '@sentry/icons/panel';
 
-import {Button} from 'sentry/components/button';
-import Checkbox from 'sentry/components/checkbox';
+import {Button} from '@sentry/scraps/button';
+import {Checkbox} from '@sentry/scraps/checkbox';
+import {Flex} from '@sentry/scraps/layout';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
 import {ExportProfileButton} from 'sentry/components/profiling/exportProfileButton';
-import {IconPanel} from 'sentry/icons';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
+import {defined} from 'sentry/utils/defined';
 import type {
   CanvasPoolManager,
   CanvasScheduler,
@@ -18,15 +21,16 @@ import type {FlamegraphPreferences} from 'sentry/utils/profiling/flamegraph/flam
 import {useFlamegraphPreferences} from 'sentry/utils/profiling/flamegraph/hooks/useFlamegraphPreferences';
 import {useDispatchFlamegraphState} from 'sentry/utils/profiling/flamegraph/hooks/useFlamegraphState';
 import type {FlamegraphFrame} from 'sentry/utils/profiling/flamegraphFrame';
+import type {TransactionSpan} from 'sentry/utils/profiling/hooks/useTransactionAsSpans';
 import type {ProfileGroup} from 'sentry/utils/profiling/profile/importProfile';
 import {invertCallTree} from 'sentry/utils/profiling/profile/utils';
 import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
-import useOrganization from 'sentry/utils/useOrganization';
+import {useOrganization} from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
-import type {useProfileTransaction} from 'sentry/views/profiling/profilesProvider';
 
 import {FlamegraphTreeTable} from './flamegraphTreeTable';
 import {ProfileDetails} from './profileDetails';
+import {ProfilingDetailsFrameTabs, ProfilingDetailsListItem} from './styles';
 
 interface FlamegraphDrawerProps {
   canvasPoolManager: CanvasPoolManager;
@@ -35,14 +39,16 @@ interface FlamegraphDrawerProps {
   formatDuration: Flamegraph['formatter'];
   getFrameColor: (frame: FlamegraphFrame) => string;
   profileGroup: ProfileGroup;
-  profileTransaction: ReturnType<typeof useProfileTransaction> | null;
   referenceNode: FlamegraphFrame;
   rootNodes: FlamegraphFrame[];
   onResize?: MouseEventHandler<HTMLElement>;
   onResizeReset?: MouseEventHandler<HTMLElement>;
+  transactionSpan?: TransactionSpan;
 }
 
-const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerProps) {
+const FlamegraphDrawer = memo(function FlamegraphDrawerImpl(
+  props: FlamegraphDrawerProps
+) {
   const params = useParams();
   const orgSlug = useOrganization().slug;
   const flamegraphPreferences = useFlamegraphPreferences();
@@ -64,9 +70,9 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
           : () => false;
 
     const maybeFilteredRoots =
-      treeType !== 'all'
-        ? filterFlamegraphTree(props.rootNodes, skipFunction)
-        : props.rootNodes;
+      treeType === 'all'
+        ? props.rootNodes
+        : filterFlamegraphTree(props.rootNodes, skipFunction);
 
     if (tab === 'top down') {
       return maybeFilteredRoots;
@@ -75,12 +81,9 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
     return invertCallTree(maybeFilteredRoots);
   }, [tab, treeType, props.rootNodes]);
 
-  const handleRecursionChange = useCallback(
-    (evt: React.ChangeEvent<HTMLInputElement>) => {
-      setRecursion(evt.currentTarget.checked ? 'collapsed' : null);
-    },
-    []
-  );
+  const handleRecursionChange = (evt: React.ChangeEvent<HTMLInputElement>) => {
+    setRecursion(evt.currentTarget.checked ? 'collapsed' : null);
+  };
 
   const onBottomUpClick = useCallback(() => {
     setTab('bottom up');
@@ -90,17 +93,17 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
     setTab('top down');
   }, [setTab]);
 
-  const onAllApplicationsClick = useCallback(() => {
+  const onAllApplicationsClick = () => {
     setTreeType('all');
-  }, []);
+  };
 
-  const onApplicationsClick = useCallback(() => {
+  const onApplicationsClick = () => {
     setTreeType('application');
-  }, []);
+  };
 
-  const onSystemsClick = useCallback(() => {
+  const onSystemsClick = () => {
     setTreeType('system');
-  }, []);
+  };
 
   const onTableLeftClick = useCallback(() => {
     dispatch({type: 'set layout', payload: 'table left'});
@@ -120,7 +123,7 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         <ProfilingDetailsListItem className={tab === 'bottom up' ? 'active' : undefined}>
           <Button
             data-title={t('Bottom Up')}
-            priority="link"
+            variant="link"
             size="zero"
             onClick={onBottomUpClick}
           >
@@ -133,7 +136,7 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         >
           <Button
             data-title={t('Top Down')}
-            priority="link"
+            variant="link"
             size="zero"
             onClick={onTopDownClick}
           >
@@ -144,7 +147,7 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         <ProfilingDetailsListItem className={treeType === 'all' ? 'active' : undefined}>
           <Button
             data-title={t('All Frames')}
-            priority="link"
+            variant="link"
             size="zero"
             onClick={onAllApplicationsClick}
           >
@@ -156,7 +159,7 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         >
           <Button
             data-title={t('Application Frames')}
-            priority="link"
+            variant="link"
             size="zero"
             onClick={onApplicationsClick}
           >
@@ -169,7 +172,7 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         >
           <Button
             data-title={t('System Frames')}
-            priority="link"
+            variant="link"
             size="zero"
             onClick={onSystemsClick}
           >
@@ -180,7 +183,6 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         <ProfilingDetailsListItem>
           <FrameDrawerLabel>
             <Checkbox
-              size="xs"
               checked={recursion === 'collapsed'}
               onChange={handleRecursionChange}
             />
@@ -202,43 +204,52 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
               : undefined
           }
         />
-        <ProfilingDetailsListItem margin="none">
-          <ExportProfileButton
-            variant="xs"
-            eventId={params.eventId}
-            projectId={params.projectId}
-            orgId={orgSlug}
-            disabled={params.eventId === undefined || params.projectId === undefined}
-          />
-        </ProfilingDetailsListItem>
+        {defined(params.eventId) && defined(params.projectId) && (
+          <ProfilingDetailsListItem margin="none">
+            <ExportProfileButton
+              size="zero"
+              variant="transparent"
+              eventId={params.eventId}
+              projectId={params.projectId}
+              orgId={orgSlug}
+              disabled={params.eventId === undefined || params.projectId === undefined}
+            />
+          </ProfilingDetailsListItem>
+        )}
         <Separator />
         <ProfilingDetailsListItem>
-          <LayoutSelectionContainer>
-            <StyledButton
-              active={flamegraphPreferences.layout === 'table left'}
-              onClick={onTableLeftClick}
-              size="xs"
-              title={t('Table left')}
-            >
-              <IconPanel size="xs" direction="left" />
-            </StyledButton>
-            <StyledButton
-              active={flamegraphPreferences.layout === 'table bottom'}
-              onClick={onTableBottomClick}
-              size="xs"
-              title={t('Table bottom')}
-            >
-              <IconPanel size="xs" direction="down" />
-            </StyledButton>
-            <StyledButton
-              active={flamegraphPreferences.layout === 'table right'}
-              onClick={onTableRightClick}
-              size="xs"
-              title={t('Table right')}
-            >
-              <IconPanel size="xs" direction="right" />
-            </StyledButton>
-          </LayoutSelectionContainer>
+          <Flex align="center" gap="2xs" height="100%">
+            <Tooltip title={t('Table left')} skipWrapper>
+              <StyledButton
+                variant="transparent"
+                onClick={onTableLeftClick}
+                tooltipProps={{title: t('Table left')}}
+                aria-label={t('Table left')}
+                size="xs"
+                icon={<IconPanel direction="left" />}
+              />
+            </Tooltip>
+            <Tooltip title={t('Table bottom')} skipWrapper>
+              <StyledButton
+                variant="transparent"
+                onClick={onTableBottomClick}
+                tooltipProps={{title: t('Table bottom')}}
+                aria-label={t('Table bottom')}
+                size="xs"
+                icon={<IconPanel direction="down" />}
+              />
+            </Tooltip>
+            <Tooltip title={t('Table right')} skipWrapper>
+              <StyledButton
+                variant="transparent"
+                onClick={onTableRightClick}
+                tooltipProps={{title: t('Table right')}}
+                aria-label={t('Table right')}
+                size="xs"
+                icon={<IconPanel direction="right" />}
+              />
+            </Tooltip>
+          </Flex>
         </ProfilingDetailsListItem>
       </ProfilingDetailsFrameTabs>
 
@@ -256,11 +267,7 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
       />
       {props.profileGroup.type === 'transaction' ? (
         <ProfileDetails
-          transaction={
-            props.profileTransaction && props.profileTransaction.type === 'resolved'
-              ? props.profileTransaction.data
-              : null
-          }
+          transactionSpan={props.transactionSpan ?? null}
           projectId={params.projectId!}
           profileGroup={props.profileGroup}
         />
@@ -284,13 +291,14 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
 const ResizableVerticalDrawer = styled('div')`
   width: 1px;
   grid-area: drawer;
-  background-color: ${p => p.theme.border};
+  /* oxlint-disable-next-line @sentry/scraps/use-semantic-token */
+  background-color: ${p => p.theme.tokens.border.primary};
   position: relative;
 `;
 
 const InvisibleHandler = styled('div')`
   opacity: 0;
-  width: ${space(1)};
+  width: ${p => p.theme.space.md};
   position: absolute;
   inset: 0;
   cursor: ew-resize;
@@ -304,8 +312,8 @@ const FrameDrawerLabel = styled('label')`
   white-space: nowrap;
   margin-bottom: 0;
   height: 100%;
-  font-weight: ${p => p.theme.fontWeightNormal};
-  gap: ${space(0.5)};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
+  gap: ${p => p.theme.space.xs};
 `;
 
 // Linter produces a false positive for the grid layout. I did not manage to find out
@@ -339,84 +347,11 @@ const FrameDrawer = styled('div')<{layout: FlamegraphPreferences['layout']}>`
 const Separator = styled('li')`
   width: 1px;
   height: 66%;
-  margin: 0 ${space(1)};
-  background: 1px solid ${p => p.theme.border};
+  margin: 0 ${p => p.theme.space.md};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
   transform: translateY(29%);
 `;
 
-export const ProfilingDetailsFrameTabs = styled('ul')`
-  display: flex;
-  list-style-type: none;
-  padding: 0 ${space(1)};
-  margin: 0;
-  border-top: 1px solid ${prop => prop.theme.border};
-  background-color: ${props => props.theme.surface200};
-  user-select: none;
-  grid-area: tabs;
-`;
-
-export const ProfilingDetailsListItem = styled('li')<{
-  margin?: 'none';
-  size?: 'sm';
-}>`
-  font-size: ${p => p.theme.fontSizeSmall};
-  margin-right: ${p => (p.margin === 'none' ? 0 : space(1))};
-
-  button {
-    border: none;
-    border-top: 2px solid transparent;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
-    margin: 0;
-    padding: ${space(0.5)} 0;
-    color: ${p => p.theme.textColor};
-    max-height: auto;
-
-    &::after {
-      display: block;
-      content: attr(data-title);
-      font-weight: ${p => p.theme.fontWeightBold};
-      height: 1px;
-      color: transparent;
-      overflow: hidden;
-      visibility: hidden;
-      white-space: nowrap;
-    }
-
-    &:hover {
-      color: ${p => p.theme.textColor};
-    }
-  }
-
-  &.active button {
-    font-weight: ${p => p.theme.fontWeightBold};
-    border-bottom: 2px solid ${prop => prop.theme.active};
-  }
-`;
-
-const StyledButton = styled(Button)<{active: boolean}>`
-  border: none;
-  background-color: transparent;
-  box-shadow: none;
-  transition: none !important;
-  opacity: ${p => (p.active ? 0.7 : 0.5)};
-  line-height: 26px;
-
-  &:not(:last-child) {
-    margin-right: ${space(1)};
-  }
-
-  &:hover {
-    border: none;
-    background-color: transparent;
-    box-shadow: none;
-    opacity: ${p => (p.active ? 0.6 : 0.5)};
-  }
-`;
-
-const LayoutSelectionContainer = styled('div')`
-  display: flex;
-  align-items: center;
-`;
+const StyledButton = Button;
 
 export {FlamegraphDrawer};

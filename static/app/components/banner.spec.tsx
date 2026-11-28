@@ -1,9 +1,9 @@
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import Banner from 'sentry/components/banner';
+import {Banner} from './banner';
 
-describe('Banner', function () {
-  it('can be dismissed', async function () {
+describe('Banner', () => {
+  it('can be dismissed', async () => {
     render(<Banner dismissKey="test" title="test" />);
     expect(screen.getByText('test')).toBeInTheDocument();
 
@@ -11,10 +11,5 @@ describe('Banner', function () {
 
     expect(screen.queryByText('test')).not.toBeInTheDocument();
     expect(localStorage.getItem('test-banner-dismissed')).toBe('true');
-  });
-
-  it('is not dismissable', function () {
-    render(<Banner isDismissable={false} />);
-    expect(screen.queryByLabelText('Close')).not.toBeInTheDocument();
   });
 });

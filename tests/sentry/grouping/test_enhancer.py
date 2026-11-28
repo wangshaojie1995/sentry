@@ -4,96 +4,125 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from unittest import mock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sentry.conf.server import DEFAULT_GROUPING_CONFIG
+from sentry.grouping.api import get_grouping_config_dict_for_project, load_grouping_config
 from sentry.grouping.component import FrameGroupingComponent, StacktraceGroupingComponent
 from sentry.grouping.enhancer import (
-    Enhancements,
-    is_valid_profiling_action,
-    is_valid_profiling_matcher,
+    DEFAULT_ENHANCEMENTS_BASE,
+    ENHANCEMENT_BASES,
+    LEGACY_ENHANCEMENT_BASE_HASHES,
+    EnhancementsConfig,
+    _is_valid_profiling_action,
+    _is_valid_profiling_matcher,
+    _load_enhancement_bases,
+    _split_rules,
     keep_profiling_rules,
 )
 from sentry.grouping.enhancer.exceptions import InvalidEnhancerConfig
-from sentry.grouping.enhancer.matchers import _cached, create_match_frame
+from sentry.grouping.enhancer.parser import parse_enhancements
+from sentry.grouping.utils import hash_from_values
 from sentry.testutils.cases import TestCase
+from sentry.testutils.pytest.fixtures import InstaSnapshotter
 
 
-def dump_obj(obj):
+def convert_to_dict(obj: object) -> object | dict[str, Any]:
     if not isinstance(getattr(obj, "__dict__", None), dict):
         return obj
-    rv: dict[str, Any] = {}
+
+    d: dict[str, Any] = {}
     for key, value in obj.__dict__.items():
+        if key == "custom_rule_strings":
+            key += " (sorted for snapshot stability - not in application order)"
+
         if key.startswith("_"):
             continue
-        elif key == "rust_enhancements":
+        elif key in [
+            "rust_enhancements",
+            "classifier_rust_enhancements",
+            "contributes_rust_enhancements",
+            "is_classifier",
+            "sets_contributes",
+            "has_classifier_actions",
+            "has_contributes_actions",
+            "run_split_enhancements",
+        ]:
             continue
+        elif isinstance(value, set):
+            d[key] = [convert_to_dict(x) for x in sorted(value)]
         elif isinstance(value, list):
-            rv[key] = [dump_obj(x) for x in value]
+            d[key] = [convert_to_dict(x) for x in value]
         elif isinstance(value, dict):
-            rv[key] = {k: dump_obj(v) for k, v in value.items()}
+            d[key] = {k: convert_to_dict(v) for k, v in value.items()}
         else:
-            rv[key] = value
-    return rv
+            d[key] = value
+    return d
 
 
-@pytest.mark.parametrize("version", [2])
-def test_basic_parsing(insta_snapshot, version):
-    enhancement = Enhancements.from_config_string(
+@pytest.mark.parametrize("version", [3])
+def test_basic_parsing(insta_snapshot: InstaSnapshotter, version: int) -> None:
+    enhancements = EnhancementsConfig.from_rules_text(
         """
-# This is a config
-path:*/code/game/whatever/*                     +app
-function:panic_handler                          ^-group -group
-function:ThreadStartWin32                       v-group
-function:ThreadStartLinux                       v-group
-function:ThreadStartMac                         v-group
-family:native module:std::*                     -app
-module:core::*                                  -app
-family:javascript path:*/test.js                -app
-family:javascript app:1 path:*/test.js          -app
-family:native                                   max-frames=3
-
-error.value:"*something*"                       max-frames=12
-""",
-        bases=["common:v1"],
+            path:*/code/game/whatever/*                     +app
+            function:panic_handler                          ^-group -group
+            function:ThreadStartWin32                       v-group
+            function:ThreadStartLinux                       v-group
+            function:ThreadStartMac                         v-group
+            family:native module:std::*                     -app
+            module:core::*                                  -app
+            family:javascript path:*/test.js                -app
+            family:javascript app:1 path:*/test.js          -app
+            family:native                                   max-frames=3
+            error.value:"*something*"                       max-frames=12
+        """,
+        bases=[DEFAULT_ENHANCEMENTS_BASE],
+        version=version,
     )
-    enhancement.version = version
 
-    insta_snapshot(dump_obj(enhancement))
+    insta_snapshot(convert_to_dict(enhancements))
 
-    dumped = enhancement.dumps()
-    assert Enhancements.loads(dumped).dumps() == dumped
-    assert Enhancements.loads(dumped)._to_config_structure() == enhancement._to_config_structure()
-    assert isinstance(dumped, str)
+    enhancements_str = enhancements.base64_string
+    assert EnhancementsConfig.from_base64_string(enhancements_str).base64_string == enhancements_str
+    assert EnhancementsConfig.from_base64_string(enhancements_str)._get_base64_bytes_from_rules(
+        enhancements.rules
+    ) == enhancements._get_base64_bytes_from_rules(enhancements.rules)
+    assert isinstance(enhancements_str, str)
 
 
-def test_parse_empty_with_base():
-    enhancement = Enhancements.from_config_string(
+def test_parse_empty_with_base() -> None:
+    enhancements = EnhancementsConfig.from_rules_text(
         "",
-        bases=["newstyle:2023-01-11"],
+        bases=[DEFAULT_ENHANCEMENTS_BASE],
     )
-    assert enhancement
+    assert enhancements
 
 
-def test_parsing_errors():
+def test_parsing_errors() -> None:
     with pytest.raises(InvalidEnhancerConfig):
-        Enhancements.from_config_string("invalid.message:foo -> bar")
+        EnhancementsConfig.from_rules_text("invalid.message:foo -> bar")
 
 
-def test_caller_recursion():
+def test_caller_recursion() -> None:
     # Remove this test when CallerMatch can be applied recursively
     with pytest.raises(InvalidEnhancerConfig):
-        Enhancements.from_config_string("[ category:foo ] | [ category:bar ] | category:baz +app")
+        EnhancementsConfig.from_rules_text(
+            "[ category:foo ] | [ category:bar ] | category:baz +app"
+        )
 
 
-def test_callee_recursion():
+def test_callee_recursion() -> None:
     # Remove this test when CalleeMatch can be applied recursively
     with pytest.raises(InvalidEnhancerConfig):
-        Enhancements.from_config_string(" category:foo | [ category:bar ] | [ category:baz ] +app")
+        EnhancementsConfig.from_rules_text(
+            " category:foo | [ category:bar ] | [ category:baz ] +app"
+        )
 
 
-def test_flipflop_inapp():
-    enhancement = Enhancements.from_config_string(
+def test_flipflop_inapp() -> None:
+    enhancements = EnhancementsConfig.from_rules_text(
         """
         family:all +app
         family:all -app
@@ -101,381 +130,22 @@ def test_flipflop_inapp():
     )
 
     frames: list[dict[str, Any]] = [{}]
-    enhancement.apply_category_and_updated_in_app_to_frames(frames, "javascript", {})
+    enhancements.apply_category_and_updated_in_app_to_frames(frames, "javascript", {})
 
     assert frames[0]["data"]["orig_in_app"] == -1  # == None
     assert frames[0]["in_app"] is False
 
     frames = [{"in_app": False}]
-    enhancement.apply_category_and_updated_in_app_to_frames(frames, "javascript", {})
+    enhancements.apply_category_and_updated_in_app_to_frames(frames, "javascript", {})
 
     assert "data" not in frames[0]  # no changes were made
     assert frames[0]["in_app"] is False
 
     frames = [{"in_app": True}]
-    enhancement.apply_category_and_updated_in_app_to_frames(frames, "javascript", {})
+    enhancements.apply_category_and_updated_in_app_to_frames(frames, "javascript", {})
 
     assert frames[0]["data"]["orig_in_app"] == 1  # == True
     assert frames[0]["in_app"] is False
-
-
-def _get_matching_frame_actions(rule, frames, platform, exception_data=None, cache=None):
-    """Convenience function for rule tests"""
-    if cache is None:
-        cache = {}
-
-    match_frames = [create_match_frame(frame, platform) for frame in frames]
-
-    return rule.get_matching_frame_actions(match_frames, exception_data, cache)
-
-
-def test_basic_path_matching():
-    enhancement = Enhancements.from_config_string(
-        """
-        path:**/test.js              +app
-    """
-    )
-    js_rule = enhancement.rules[0]
-
-    assert bool(
-        _get_matching_frame_actions(
-            js_rule,
-            [{"abs_path": "http://example.com/foo/test.js", "filename": "/foo/test.js"}],
-            "javascript",
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(
-            js_rule,
-            [{"abs_path": "http://example.com/foo/bar.js", "filename": "/foo/bar.js"}],
-            "javascript",
-        )
-    )
-
-    assert bool(
-        _get_matching_frame_actions(
-            js_rule, [{"abs_path": "http://example.com/foo/test.js"}], "javascript"
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(js_rule, [{"filename": "/foo/bar.js"}], "javascript")
-    )
-
-    assert bool(
-        _get_matching_frame_actions(
-            js_rule, [{"abs_path": "http://example.com/foo/TEST.js"}], "javascript"
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(
-            js_rule, [{"abs_path": "http://example.com/foo/bar.js"}], "javascript"
-        )
-    )
-
-
-def test_family_matching():
-    enhancement = Enhancements.from_config_string(
-        """
-        family:javascript path:**/test.js              +app
-        family:native function:std::*                  -app
-    """
-    )
-    js_rule, native_rule = enhancement.rules
-
-    assert bool(
-        _get_matching_frame_actions(
-            js_rule, [{"abs_path": "http://example.com/foo/TEST.js"}], "javascript"
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(
-            js_rule, [{"abs_path": "http://example.com/foo/TEST.js"}], "native"
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(
-            native_rule,
-            [{"abs_path": "http://example.com/foo/TEST.js", "function": "std::whatever"}],
-            "javascript",
-        )
-    )
-
-    assert bool(_get_matching_frame_actions(native_rule, [{"function": "std::whatever"}], "native"))
-
-
-def test_app_matching():
-    enhancement = Enhancements.from_config_string(
-        """
-        family:javascript path:**/test.js app:yes       +app
-        family:native path:**/test.c app:no            -group
-    """
-    )
-    app_yes_rule, app_no_rule = enhancement.rules
-
-    assert bool(
-        _get_matching_frame_actions(
-            app_yes_rule,
-            [{"abs_path": "http://example.com/foo/TEST.js", "in_app": True}],
-            "javascript",
-        )
-    )
-    assert not bool(
-        _get_matching_frame_actions(
-            app_yes_rule,
-            [{"abs_path": "http://example.com/foo/TEST.js", "in_app": False}],
-            "javascript",
-        )
-    )
-
-    assert bool(
-        _get_matching_frame_actions(
-            app_no_rule, [{"abs_path": "/test.c", "in_app": False}], "native"
-        )
-    )
-    assert not bool(
-        _get_matching_frame_actions(
-            app_no_rule, [{"abs_path": "/test.c", "in_app": True}], "native"
-        )
-    )
-
-
-def test_invalid_app_matcher():
-    enhancements = Enhancements.from_config_string("app://../../src/some-file.ts -app")
-    (rule,) = enhancements.rules
-
-    assert not bool(_get_matching_frame_actions(rule, [{}], "javascript"))
-    assert not bool(_get_matching_frame_actions(rule, [{"in_app": True}], "javascript"))
-    assert not bool(_get_matching_frame_actions(rule, [{"in_app": False}], "javascript"))
-
-
-def test_package_matching():
-    # This tests a bunch of different rules from the default in-app logic that
-    # was ported from the former native plugin.
-    enhancement = Enhancements.from_config_string(
-        """
-        family:native package:/var/**/Frameworks/**                  -app
-        family:native package:**/*.app/Contents/**                   +app
-        family:native package:linux-gate.so                          -app
-        family:native package:?:/Windows/**                          -app
-    """
-    )
-
-    bundled_rule, macos_rule, linux_rule, windows_rule = enhancement.rules
-
-    assert bool(
-        _get_matching_frame_actions(
-            bundled_rule, [{"package": "/var/containers/MyApp/Frameworks/libsomething"}], "native"
-        )
-    )
-
-    assert bool(
-        _get_matching_frame_actions(
-            macos_rule, [{"package": "/Applications/MyStuff.app/Contents/MacOS/MyStuff"}], "native"
-        )
-    )
-
-    assert bool(_get_matching_frame_actions(linux_rule, [{"package": "linux-gate.so"}], "native"))
-
-    assert bool(
-        _get_matching_frame_actions(
-            windows_rule, [{"package": "D:\\Windows\\System32\\kernel32.dll"}], "native"
-        )
-    )
-
-    assert bool(
-        _get_matching_frame_actions(
-            windows_rule, [{"package": "d:\\windows\\System32\\kernel32.dll"}], "native"
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(
-            bundled_rule, [{"package": "/var2/containers/MyApp/Frameworks/libsomething"}], "native"
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(
-            bundled_rule, [{"package": "/var/containers/MyApp/MacOs/MyApp"}], "native"
-        )
-    )
-
-    assert not bool(
-        _get_matching_frame_actions(bundled_rule, [{"package": "/usr/lib/linux-gate.so"}], "native")
-    )
-
-
-def test_type_matching():
-    enhancement = Enhancements.from_config_string(
-        """
-        family:other error.type:ZeroDivisionError -app
-        family:other error.type:*Error -app
-    """
-    )
-
-    zero_rule, error_rule = enhancement.rules
-
-    assert not _get_matching_frame_actions(zero_rule, [{"function": "foo"}], "python")
-    assert not _get_matching_frame_actions(zero_rule, [{"function": "foo"}], "python", None)
-    assert not _get_matching_frame_actions(error_rule, [{"function": "foo"}], "python")
-    assert not _get_matching_frame_actions(error_rule, [{"function": "foo"}], "python", None)
-
-    assert _get_matching_frame_actions(
-        zero_rule, [{"function": "foo"}], "python", {"type": "ZeroDivisionError"}
-    )
-
-    assert not _get_matching_frame_actions(
-        zero_rule, [{"function": "foo"}], "native", {"type": "FooError"}
-    )
-
-    assert _get_matching_frame_actions(
-        error_rule, [{"function": "foo"}], "python", {"type": "ZeroDivisionError"}
-    )
-
-    assert _get_matching_frame_actions(
-        error_rule, [{"function": "foo"}], "python", {"type": "FooError"}
-    )
-
-
-def test_value_matching():
-    enhancement = Enhancements.from_config_string(
-        """
-        family:other error.value:foo -app
-        family:other error.value:Failed* -app
-    """
-    )
-
-    foo_rule, failed_rule = enhancement.rules
-
-    assert not _get_matching_frame_actions(foo_rule, [{"function": "foo"}], "python")
-    assert not _get_matching_frame_actions(foo_rule, [{"function": "foo"}], "python", None)
-    assert not _get_matching_frame_actions(failed_rule, [{"function": "foo"}], "python")
-    assert not _get_matching_frame_actions(failed_rule, [{"function": "foo"}], "python", None)
-
-    assert _get_matching_frame_actions(foo_rule, [{"function": "foo"}], "python", {"value": "foo"})
-
-    assert not _get_matching_frame_actions(
-        foo_rule, [{"function": "foo"}], "native", {"value": "Failed to download"}
-    )
-
-    assert not _get_matching_frame_actions(
-        failed_rule, [{"function": "foo"}], "python", {"value": "foo"}
-    )
-
-    assert _get_matching_frame_actions(
-        failed_rule, [{"function": "foo"}], "python", {"value": "Failed to download"}
-    )
-
-
-def test_mechanism_matching():
-    enhancement = Enhancements.from_config_string(
-        """
-        family:other error.mechanism:NSError -app
-    """
-    )
-
-    (rule,) = enhancement.rules
-
-    assert not _get_matching_frame_actions(rule, [{"function": "foo"}], "python")
-    assert not _get_matching_frame_actions(rule, [{"function": "foo"}], "python", None)
-
-    assert _get_matching_frame_actions(
-        rule, [{"function": "foo"}], "python", {"mechanism": {"type": "NSError"}}
-    )
-
-    assert not _get_matching_frame_actions(
-        rule, [{"function": "foo"}], "native", {"mechanism": {"type": "NSError"}}
-    )
-
-    assert not _get_matching_frame_actions(
-        rule, [{"function": "foo"}], "python", {"mechanism": {"type": "fooerror"}}
-    )
-
-
-def test_mechanism_matching_no_frames():
-    enhancement = Enhancements.from_config_string(
-        """
-        error.mechanism:NSError -app
-    """
-    )
-    (rule,) = enhancement.rules
-    exception_data = {"mechanism": {"type": "NSError"}}
-
-    # Does not crash:
-    assert [] == _get_matching_frame_actions(rule, [], "python", exception_data)
-
-    # Matcher matches:
-    (matcher,) = rule._exception_matchers
-    assert matcher.matches_frame([], None, exception_data, {})
-
-
-def test_range_matching():
-    enhancement = Enhancements.from_config_string(
-        """
-        [ function:foo ] | function:* | [ function:baz ] category=bar
-    """
-    )
-
-    (rule,) = enhancement.rules
-
-    assert sorted(
-        dict(
-            _get_matching_frame_actions(
-                rule,
-                [
-                    {"function": "main"},
-                    {"function": "foo"},
-                    {"function": "bar"},
-                    {"function": "baz"},
-                    {"function": "abort"},
-                ],
-                "python",
-            )
-        )
-    ) == [2]
-
-
-def test_range_matching_direct():
-    enhancement = Enhancements.from_config_string(
-        """
-        function:bar | [ function:baz ] -group
-    """
-    )
-
-    (rule,) = enhancement.rules
-
-    assert sorted(
-        dict(
-            _get_matching_frame_actions(
-                rule,
-                [
-                    {"function": "main"},
-                    {"function": "foo"},
-                    {"function": "bar"},
-                    {"function": "baz"},
-                    {"function": "abort"},
-                ],
-                "python",
-            )
-        )
-    ) == [2]
-
-    assert not _get_matching_frame_actions(
-        rule,
-        [
-            {"function": "main"},
-            {"function": "foo"},
-            {"function": "bar"},
-            {"function": "abort"},
-            {"function": "baz"},
-        ],
-        "python",
-    )
 
 
 @pytest.mark.parametrize(
@@ -485,24 +155,10 @@ def test_range_matching_direct():
         {"function": "foo", "in_app": False},
     ],
 )
-def test_app_no_matches(frame):
-    enhancements = Enhancements.from_config_string("app:no +app")
+def test_app_no_matches(frame: dict[str, Any]) -> None:
+    enhancements = EnhancementsConfig.from_rules_text("app:no +app")
     enhancements.apply_category_and_updated_in_app_to_frames([frame], "native", {})
-    assert frame.get("in_app")
-
-
-def test_cached_with_kwargs():
-    """Order of kwargs should not matter"""
-
-    foo = mock.Mock()
-
-    cache: dict[object, object] = {}
-    _cached(cache, foo, kw1=1, kw2=2)
-    assert foo.call_count == 1
-
-    # Call with different kwargs order - call_count is still one:
-    _cached(cache, foo, kw2=2, kw1=1)
-    assert foo.call_count == 1
+    assert frame.get("in_app") is True
 
 
 @pytest.mark.parametrize(
@@ -521,8 +177,8 @@ def test_cached_with_kwargs():
         ),  # we don't allow siblings matchers
     ],
 )
-def test_valid_profiling_matchers(test_input, expected):
-    assert is_valid_profiling_matcher(test_input) == expected
+def test_valid_profiling_matchers(test_input: list[str], expected: bool) -> None:
+    assert _is_valid_profiling_matcher(test_input) == expected
 
 
 @pytest.mark.parametrize(
@@ -536,8 +192,8 @@ def test_valid_profiling_matchers(test_input, expected):
         ("vapp", False),
     ],
 )
-def test_valid_profiling_action(test_input, expected):
-    assert is_valid_profiling_action(test_input) == expected
+def test_valid_profiling_action(test_input: str, expected: bool) -> None:
+    assert _is_valid_profiling_action(test_input) == expected
 
 
 @pytest.mark.parametrize(
@@ -565,61 +221,314 @@ family:javascript,native -group
         ),
     ],
 )
-def test_keep_profiling_rules(test_input, expected):
+def test_keep_profiling_rules(test_input: str, expected: str) -> None:
     assert keep_profiling_rules(test_input) == expected
 
 
-@dataclass
-class DummyRustComponent:
-    contributes: bool | None
-    hint: str | None
+def test_legacy_rules_are_not_updated() -> None:
+    # We never want to modify older grouping config enhancement rules, as the whole point of keeping
+    # them around is to ensure continuity with previously-calculated grouping hashes. This test
+    # checks that the file contents of older enhancements files hasn't changed.
+    legacy_ruleset_hashes = {
+        base_id: hash_from_values([rule.text for rule in enhancements_base.rules])
+        for base_id, enhancements_base in (
+            # Load a new copy of the bases to avoid having to deal with any aliasing the canonical
+            # set might contain
+            _load_enhancement_bases().items()
+        )
+        if base_id != DEFAULT_ENHANCEMENTS_BASE
+    }
+
+    for base_id, hash_value in legacy_ruleset_hashes.items():
+        if base_id not in LEGACY_ENHANCEMENT_BASE_HASHES:
+            raise Exception(
+                "Unexpected legacy (non-default) enhancements base found. If this is on purpose (if"
+                + f" we've updated the default base), please add the new legacy base ('{base_id}')"
+                + f" to `LEGACY_ENHANCEMENT_BASE_HASHES`, with the hash value '{hash_value}'."
+            )
+
+        expected_hash = LEGACY_ENHANCEMENT_BASE_HASHES[base_id]
+        if hash_value != expected_hash:
+            raise Exception(
+                f"Hash mismatch for enhancements base '{base_id}'.\nTo preserve grouping continuity"
+                + " during config transitions, legacy (non-default) bases shouldn't be updated. If"
+                + " you're sure you are doing the right thing, update the hash value for"
+                + f" '{base_id}' in `LEGACY_ENHANCEMENT_BASE_HASHES` to '{hash_value}'."
+            )
 
 
-@dataclass
-class DummyRustAssembleResult:
-    contributes: bool | None
-    hint: str | None
+class EnhancementsTest(TestCase):
+    def setUp(self) -> None:
+        self.rules_text = """
+            function:sit              +app                  # should end up in classifiers
+            function:roll_over        category=trick        # should end up in classifiers
+            function:shake            +group                # should end up in contributes
+            function:lie_down         max-frames=11         # should end up in contributes
+            function:stay             min-frames=12         # should end up in contributes
+            function:kangaroo         -app -group           # should end up in both
+            """
 
+    def test_differentiates_between_classifier_and_contributes_rules(self) -> None:
+        rules = parse_enhancements(self.rules_text)
 
-DummyRustExceptionData = dict[str, bytes | None]
-DummyRustFrame = dict[str, Any]
-
-
-class MockRustEnhancements:
-    def __init__(
-        self,
-        frame_results: Sequence[tuple[bool, str | None]],
-        stacktrace_results: tuple[bool, str | None] = (True, None),
-    ):
-        self.frame_results = frame_results
-        self.stacktrace_results = stacktrace_results
-
-    def assemble_stacktrace_component(
-        self,
-        _match_frames: list[DummyRustFrame],
-        _exception_data: DummyRustExceptionData,
-        rust_components: list[DummyRustComponent],
-    ) -> DummyRustAssembleResult:
-        # The real (rust) version of this function modifies the components in
-        # `rust_components` in place, but that's not possible from python, so instead we
-        # replace the contents of the list with our own components
-        dummy_rust_components = [
-            DummyRustComponent(contributes, hint) for contributes, hint in self.frame_results
+        expected_results = [
+            # (has_classifier_actions, has_contributes_actions, classifier_actions, contributes_actions)
+            (True, False, ["+app"], None),
+            (True, False, ["category=trick"], None),
+            (False, True, None, ["+group"]),
+            (False, True, None, ["max-frames=11"]),
+            (False, True, None, ["min-frames=12"]),
+            (True, True, ["-app"], ["-group"]),
         ]
-        rust_components[:] = dummy_rust_components
 
-        return DummyRustAssembleResult(*self.stacktrace_results)
+        for i, expected in enumerate(expected_results):
+            (
+                expected_has_classifier_actions_value,
+                expected_has_contributes_actions_value,
+                expected_as_classifier_rule_actions,
+                expected_as_contributes_rule_actions,
+            ) = expected
+            rule = rules[i]
+
+            classifier_rule = rule.as_classifier_rule()
+            classifier_rule_actions = (
+                [str(action) for action in classifier_rule.actions] if classifier_rule else None
+            )
+            contributes_rule = rule.as_contributes_rule()
+            contributes_rule_actions = (
+                [str(action) for action in contributes_rule.actions] if contributes_rule else None
+            )
+
+            assert rule.has_classifier_actions == expected_has_classifier_actions_value
+            assert rule.has_contributes_actions == expected_has_contributes_actions_value
+            assert classifier_rule_actions == expected_as_classifier_rule_actions
+            assert contributes_rule_actions == expected_as_contributes_rule_actions
+
+    def test_splits_rules_correctly(self) -> None:
+        enhancements = EnhancementsConfig.from_rules_text(self.rules_text, version=3)
+        assert [rule.text for rule in enhancements.classifier_rules] == [
+            "function:sit +app",
+            "function:roll_over category=trick",
+            "function:kangaroo -app",  # Split of `function:kangaroo -app -group`
+        ]
+        assert [rule.text for rule in enhancements.contributes_rules] == [
+            "function:shake +group",
+            "function:lie_down max-frames=11",
+            "function:stay min-frames=12",
+            "function:kangaroo -group",  # Split of `function:kangaroo -app -group`
+        ]
+
+    def test_adds_split_rules_to_base_enhancements(self) -> None:
+        for base in ENHANCEMENT_BASES.values():
+            # Make these sets so checking in them is faster
+            classifier_rules = set(base.classifier_rules)
+            contributes_rules = set(base.contributes_rules)
+
+            for rule in base.rules:
+                if rule.has_classifier_actions:
+                    assert rule.as_classifier_rule() in classifier_rules
+                if rule.has_contributes_actions:
+                    assert rule.as_contributes_rule() in contributes_rules
+
+    @patch("sentry.grouping.enhancer.parse_enhancements", wraps=parse_enhancements)
+    def test_caches_enhancements(self, parse_enhancements_spy: MagicMock) -> None:
+        self.project.update_option(
+            "sentry:grouping_enhancements", "stack.function:recordMetrics +app -group"
+        )
+        get_grouping_config_dict_for_project(self.project)
+        assert parse_enhancements_spy.call_count == 1
+
+        get_grouping_config_dict_for_project(self.project)
+        # We didn't parse again because the result was cached
+        assert parse_enhancements_spy.call_count == 1
+
+    @patch("sentry.grouping.enhancer.parse_enhancements", wraps=parse_enhancements)
+    def test_caches_split_enhancements(self, parse_enhancements_spy: MagicMock) -> None:
+        self.project.update_option("sentry:grouping_enhancements", "function:playFetch +app +group")
+
+        # Using version 3 forces the enhancements to be split, and we know a split will happen
+        # because the custom rule added above has both an in-app and a contributes action
+        with patch("sentry.grouping.api.get_enhancements_version", return_value=3):
+            get_grouping_config_dict_for_project(self.project)
+            assert parse_enhancements_spy.call_count == 1
+
+            get_grouping_config_dict_for_project(self.project)
+            # We didn't parse again because the result was cached
+            assert parse_enhancements_spy.call_count == 1
+
+    def test_loads_enhancements_from_base64_string(self) -> None:
+        enhancements = EnhancementsConfig.from_rules_text("function:playFetch +app")
+        assert len(enhancements.rules) == 1
+        assert str(enhancements.rules[0]) == "<EnhancementRule function:playFetch +app>"
+        assert enhancements.id is None
+
+        strategy_config = load_grouping_config(
+            {"id": DEFAULT_GROUPING_CONFIG, "enhancements": enhancements.base64_string}
+        )
+        assert len(strategy_config.enhancements.rules) == 1
+        assert str(enhancements.rules[0]) == "<EnhancementRule function:playFetch +app>"
+        assert strategy_config.enhancements.id is None
+
+    @patch("sentry.grouping.enhancer._split_rules", wraps=_split_rules)
+    def test_loads_split_enhancements_from_base64_string(self, split_rules_spy: MagicMock) -> None:
+        # Using version 3 forces the enhancements to be split, and we know a split will happen
+        # because the rule below has both an in-app and a contributes action
+        enhancements = EnhancementsConfig.from_rules_text(
+            "function:playFetch +app +group", version=3
+        )
+        assert len(enhancements.rules) == 1
+        assert len(enhancements.classifier_rules) == 1
+        assert len(enhancements.contributes_rules) == 1
+        assert str(enhancements.rules[0]) == "<EnhancementRule function:playFetch +app +group>"
+        assert str(enhancements.classifier_rules[0]) == "<EnhancementRule function:playFetch +app>"
+        assert (
+            str(enhancements.contributes_rules[0]) == "<EnhancementRule function:playFetch +group>"
+        )
+        assert enhancements.id is None
+        assert split_rules_spy.call_count == 1
+
+        strategy_config = load_grouping_config(
+            {"id": DEFAULT_GROUPING_CONFIG, "enhancements": enhancements.base64_string}
+        )
+        assert len(strategy_config.enhancements.rules) == 1
+        assert len(strategy_config.enhancements.classifier_rules) == 1
+        assert len(strategy_config.enhancements.contributes_rules) == 1
+        assert (
+            str(strategy_config.enhancements.rules[0])
+            == "<EnhancementRule function:playFetch +app +group>"
+        )
+        assert (
+            str(strategy_config.enhancements.classifier_rules[0])
+            == "<EnhancementRule function:playFetch +app>"
+        )
+        assert (
+            str(strategy_config.enhancements.contributes_rules[0])
+            == "<EnhancementRule function:playFetch +group>"
+        )
+        assert strategy_config.enhancements.id is None
+        # Rules didn't have to be split again because they were cached in split form
+        assert split_rules_spy.call_count == 1
+
+    def test_uses_default_enhancements_when_loading_string_with_invalid_version(self) -> None:
+        enhancements = EnhancementsConfig.from_rules_text("function:playFetch +app")
+        assert len(enhancements.rules) == 1
+        assert str(enhancements.rules[0]) == "<EnhancementRule function:playFetch +app>"
+        assert enhancements.id is None
+
+        # Version 1 no longer exists
+        enhancements.version = 1
+
+        strategy_config = load_grouping_config(
+            {"id": DEFAULT_GROUPING_CONFIG, "enhancements": enhancements.base64_string}
+        )
+        assert len(strategy_config.enhancements.rules) > 1
+        assert "<EnhancementRule function:playFetch +app>" not in {
+            str(rule) for rule in strategy_config.enhancements.rules
+        }
+        assert strategy_config.enhancements.id == DEFAULT_ENHANCEMENTS_BASE
+
+    # TODO: This and `test_base64_string_with_old_enhancements_name_runs_default_rules` are here in
+    # order to test the temporary shim in the enhancements module which makes the default
+    # enhancements able to be looked up by their old name. Once that's removed (once the relevat
+    # events have aged out, after Nov 2025), these tests can be removed as well.
+    def test_successfully_loads_base64_string_with_old_enhancements_name(self) -> None:
+        enhancements = EnhancementsConfig.from_rules_text(
+            "function:playFetch +app", bases=["newstyle:2023-01-11"]
+        )
+        assert len(enhancements.rules) == 1
+        assert str(enhancements.rules[0]) == "<EnhancementRule function:playFetch +app>"
+        assert enhancements.id is None
+        assert enhancements.bases == ["newstyle:2023-01-11"]
+
+        strategy_config = load_grouping_config(
+            {"id": DEFAULT_GROUPING_CONFIG, "enhancements": enhancements.base64_string}
+        )
+        assert len(strategy_config.enhancements.rules) == 1
+        assert str(enhancements.rules[0]) == "<EnhancementRule function:playFetch +app>"
+        assert strategy_config.enhancements.id is None
+        assert strategy_config.enhancements.bases == ["newstyle:2023-01-11"]
+
+    def test_base64_string_with_old_enhancements_name_runs_default_rules(self) -> None:
+        old_name_enhancements = EnhancementsConfig.from_rules_text(
+            "", bases=["newstyle:2023-01-11"]
+        )
+        default_enhancements = EnhancementsConfig.from_rules_text(
+            "", bases=["all-platforms:2023-01-11"]
+        )
+
+        old_name_strategy_config = load_grouping_config(
+            {"id": DEFAULT_GROUPING_CONFIG, "enhancements": old_name_enhancements.base64_string}
+        )
+        default_strategy_config = load_grouping_config(
+            {"id": DEFAULT_GROUPING_CONFIG, "enhancements": default_enhancements.base64_string}
+        )
+
+        # Internal Node function, should get marked out of app by our default rules
+        frame1: dict[str, Any] = {"function": "nextTick", "filename": "dogs/are/great.js"}
+        frame2: dict[str, Any] = {"function": "nextTick", "filename": "dogs/are/great.js"}
+
+        old_name_strategy_config.enhancements.apply_category_and_updated_in_app_to_frames(
+            [frame1], "node", {}
+        )
+        default_strategy_config.enhancements.apply_category_and_updated_in_app_to_frames(
+            [frame2], "node", {}
+        )
+
+        # Enhancements with the old name behave the same as our default enhancements
+        assert frame1["in_app"] is False
+        assert frame2["in_app"] is False
 
 
-def in_app_frame(contributes: bool, hint: str | None) -> FrameGroupingComponent:
-    return FrameGroupingComponent(values=[], in_app=True, contributes=contributes, hint=hint)
-
-
-def system_frame(contributes: bool, hint: str | None) -> FrameGroupingComponent:
-    return FrameGroupingComponent(values=[], in_app=False, contributes=contributes, hint=hint)
-
-
+# Note: This primarily tests `assemble_stacktrace_component`'s handling of `contributes` values, as
+# hints are tested separately in `test_hints.py`.
 class AssembleStacktraceComponentTest(TestCase):
+    @dataclass
+    class DummyRustFrame:
+        contributes: bool | None
+        hint: str | None
+
+    @dataclass
+    class DummyRustStacktraceResult:
+        contributes: bool | None
+        hint: str | None
+
+    DummyRustExceptionData = dict[str, bytes | None]
+    DummyMatchFrame = dict[str, Any]
+
+    class MockRustEnhancements:
+        def __init__(
+            self,
+            frame_results: Sequence[tuple[bool, str | None]],
+            stacktrace_results: tuple[bool, str | None] = (True, None),
+        ):
+            self.frame_results = frame_results
+            self.stacktrace_results = stacktrace_results
+
+        def assemble_stacktrace_component(
+            self,
+            _match_frames: list[AssembleStacktraceComponentTest.DummyMatchFrame],
+            _exception_data: AssembleStacktraceComponentTest.DummyRustExceptionData,
+            rust_frames: list[AssembleStacktraceComponentTest.DummyRustFrame],
+        ) -> AssembleStacktraceComponentTest.DummyRustStacktraceResult:
+            # The real (rust) version of this function modifies the RustFrames in `rust_frames` in
+            # place, but that's not possible from python, so instead we replace the contents of the
+            # list with our own RustFrames
+            dummy_rust_frames = [
+                AssembleStacktraceComponentTest.DummyRustFrame(contributes, hint)
+                for contributes, hint in self.frame_results
+            ]
+            rust_frames[:] = dummy_rust_frames
+
+            return AssembleStacktraceComponentTest.DummyRustStacktraceResult(
+                *self.stacktrace_results
+            )
+
+    def in_app_frame(self, contributes: bool, hint: str | None) -> FrameGroupingComponent:
+        return FrameGroupingComponent(values=[], in_app=True, contributes=contributes, hint=hint)
+
+    def system_frame(self, contributes: bool, hint: str | None) -> FrameGroupingComponent:
+        return FrameGroupingComponent(values=[], in_app=False, contributes=contributes, hint=hint)
+
     def assert_frame_values_match_expected(
         self,
         stacktrace_component: StacktraceGroupingComponent,
@@ -633,131 +542,39 @@ class AssembleStacktraceComponentTest(TestCase):
             stacktrace_component.values,
             expected_frame_results,
         ):
-            assert (
-                frame_component.contributes is expected_contributes
-            ), f"frame {i} has incorrect `contributes` value"
+            assert frame_component.contributes is expected_contributes, (
+                f"frame {i} has incorrect `contributes` value. Expected {expected_contributes} but got {frame_component.contributes}."
+            )
 
-            assert frame_component.hint == expected_hint, f"frame {i} has incorrect `hint` value"
+            assert frame_component.hint == expected_hint, (
+                f"frame {i} has incorrect `hint` value. Expected '{expected_hint}' but got '{frame_component.hint}'."
+            )
 
-    def test_uses_results_from_rust_enhancers_simple(self):
-        """
-        Test that the `contributing` and `hint` results from the rust enhancers are used for both
-        frame and stacktrace components.
-        """
-        frame_components = [
-            # All four types of frames (all combos of app vs system, contributing vs not), twice
-            # each because in each case there are three possible hints rust could send back
-            in_app_frame(contributes=True, hint=None),
-            in_app_frame(contributes=True, hint=None),
-            in_app_frame(contributes=False, hint=None),
-            in_app_frame(contributes=False, hint=None),
-            system_frame(contributes=True, hint=None),
-            system_frame(contributes=True, hint=None),
-            system_frame(contributes=False, hint=None),
-            system_frame(contributes=False, hint=None),
-        ]
+    def test_marks_system_frames_non_contributing_in_app_variant(self) -> None:
+        # For the app variant, out-of-app frames are automatically marked non-contributing when
+        # they're created. Thus the only way they could even _try_ to contribute is if they match
+        # an un-ignore rule.
 
-        rust_frame_results = [
-            # All of these change the `contributes` value of their respective frames, to show that
-            # it's the rust value which gets used in the end. Note that in the cases where the hint
-            # is about the in-app-ness of the frame, it means that both a `+/-group` rule applied
-            # and a `+/-app` rule applied, with the latter second, such that its "marked in/out of
-            # app" hint overwrote the "ignored/unignored" hint. Note that egardless of the hint, the
-            # first value in each tuple is a `contributes` value, not an `in_app` value.
-            (False, "ignored by stacktrace rule (...)"),
-            (False, "marked in-app by stacktrace rule (...)"),
-            (True, "un-ignored by stacktrace rule (...)"),
-            (True, "marked in-app by stacktrace rule (...)"),
-            (False, "ignored by stacktrace rule (...)"),
-            (False, "marked out of app by stacktrace rule (...)"),
-            (True, "un-ignored by stacktrace rule (...)"),
-            (True, "marked out of app by stacktrace rule (...)"),
-        ]
+        incoming_frames = [{"in_app": False}]
 
-        enhancements = Enhancements.from_config_string("")
-        mock_rust_enhancements = MockRustEnhancements(
-            frame_results=rust_frame_results,
-            stacktrace_results=(True, "some stacktrace hint"),
+        frame_components = [self.system_frame(contributes=False, hint="non app frame")]
+
+        rust_frame_results = [(True, "un-ignored by stacktrace rule (...)")]
+
+        app_expected_frame_results = [(False, "non app frame")]
+
+        enhancements = EnhancementsConfig.from_rules_text("")
+        mock_rust_enhancements = self.MockRustEnhancements(
+            frame_results=rust_frame_results, stacktrace_results=(False, "some stacktrace hint")
         )
 
-        with mock.patch.object(enhancements, "rust_enhancements", mock_rust_enhancements):
-            stacktrace_component = enhancements.assemble_stacktrace_component(
-                variant_name="system",
-                frame_components=frame_components,
-                frames=[{}] * 8,
-                platform="javascript",
-                exception_data={},
-            )
-
-            self.assert_frame_values_match_expected(
-                stacktrace_component, expected_frame_results=rust_frame_results
-            )
-
-            assert stacktrace_component.contributes is True
-            assert stacktrace_component.hint == "some stacktrace hint"
-
-    def test_always_marks_app_variant_system_frames_non_contributing(self):
-        """
-        Test that the rust results are used or ignored as appropriate when handling the app variant,
-        and are always used when handling the system variant.
-        """
-        app_variant_frame_components = [
-            system_frame(contributes=False, hint="non app frame"),
-            system_frame(contributes=False, hint="non app frame"),
-            system_frame(contributes=False, hint="non app frame"),
-            system_frame(contributes=False, hint="non app frame"),
-            system_frame(contributes=False, hint="non app frame"),
-            system_frame(contributes=False, hint="non app frame"),
-        ]
-        system_variant_frame_components = [
-            system_frame(contributes=True, hint=None),
-            system_frame(contributes=True, hint=None),
-            system_frame(contributes=True, hint=None),
-            system_frame(contributes=True, hint=None),
-            system_frame(contributes=True, hint=None),
-            system_frame(contributes=True, hint=None),
-        ]
-
-        rust_frame_results = [
-            # All the possible results which could be sent back for system frames (IOW, everything
-            # but "marked in-app"). See more detail about possible hints in both the
-            # `Enhancements.assemble_stacktrace_component` code and the `test_simple` test above.
-            (False, "ignored by stacktrace rule (...)"),
-            (False, "marked out of app by stacktrace rule (...)"),
-            (False, None),
-            (True, "un-ignored by stacktrace rule (...)"),
-            (True, "marked out of app by stacktrace rule (...)"),
-            (True, None),
-        ]
-
-        app_expected_frame_results = [
-            # None of the frames contributes, because they're all out of app, and the rust hint is
-            # only used when it relates to a `-app` rule.
-            (False, "non app frame"),
-            (False, "marked out of app by stacktrace rule (...)"),
-            (False, "non app frame"),
-            (False, "non app frame"),
-            (False, "marked out of app by stacktrace rule (...)"),
-            (False, "non app frame"),
-        ]
-        # The system variant just takes its values straight from rust
-        system_expected_frame_results = rust_frame_results
-
-        enhancements = Enhancements.from_config_string("")
-        mock_rust_enhancements = MockRustEnhancements(frame_results=rust_frame_results)
-
-        with mock.patch.object(enhancements, "rust_enhancements", mock_rust_enhancements):
+        with mock.patch.object(
+            enhancements, "contributes_rust_enhancements", mock_rust_enhancements
+        ):
             app_stacktrace_component = enhancements.assemble_stacktrace_component(
                 variant_name="app",
-                frame_components=app_variant_frame_components,
-                frames=[{}] * 6,
-                platform="javascript",
-                exception_data={},
-            )
-            system_stacktrace_component = enhancements.assemble_stacktrace_component(
-                variant_name="system",
-                frame_components=system_variant_frame_components,
-                frames=[{}] * 6,
+                frame_components=frame_components,
+                frames=incoming_frames,
                 platform="javascript",
                 exception_data={},
             )
@@ -765,92 +582,3 @@ class AssembleStacktraceComponentTest(TestCase):
             self.assert_frame_values_match_expected(
                 app_stacktrace_component, expected_frame_results=app_expected_frame_results
             )
-            self.assert_frame_values_match_expected(
-                system_stacktrace_component, expected_frame_results=system_expected_frame_results
-            )
-
-    def test_marks_app_stacktrace_non_contributing_if_no_in_app_frames(self):
-        """
-        Test that if frame special-casing for the app variant results in no contributing frames, the
-        stacktrace is marked non-contributing.
-        """
-        frame_components = [
-            # All possibilities (all combos of app vs system, contributing vs not) except a
-            # contributing system frame, since that will never be passed to
-            # `assemble_stacktrace_component` when dealing with the app variant
-            system_frame(contributes=False, hint="non app frame"),
-            in_app_frame(contributes=False, hint="ignored due to recursion"),
-            in_app_frame(contributes=True, hint=None),
-        ]
-
-        # With these results, there will still be a contributing frame in the end
-        rust_frame_results1 = [
-            (True, "un-ignored by stacktrace rule (...)"),
-            (False, None),
-            (True, None),
-        ]
-        # With these results, there won't
-        rust_frame_results2 = [
-            (True, "un-ignored by stacktrace rule (...)"),
-            (False, None),
-            (False, "ignored by stacktrace rule (...)"),
-        ]
-
-        # In both cases, the first frame doesn't contribute because it's a system frame, even though
-        # the rust results say it should
-        expected_frame_results1 = [
-            (False, "non app frame"),
-            (False, "ignored due to recursion"),
-            (True, None),
-        ]
-        expected_frame_results2 = [
-            (False, "non app frame"),
-            (False, "ignored due to recursion"),
-            (False, "ignored by stacktrace rule (...)"),
-        ]
-
-        enhancements1 = Enhancements.from_config_string("")
-        mock_rust_enhancements1 = MockRustEnhancements(
-            frame_results=rust_frame_results1, stacktrace_results=(True, None)
-        )
-        enhancements2 = Enhancements.from_config_string("")
-        mock_rust_enhancements2 = MockRustEnhancements(
-            frame_results=rust_frame_results2, stacktrace_results=(True, None)
-        )
-
-        # In this case, even after we force the system frame not to contribute, we'll still have
-        # another contributing frame, so we'll use rust's `contributing: True` for the stacktrace
-        # component.
-        with mock.patch.object(enhancements1, "rust_enhancements", mock_rust_enhancements1):
-            stacktrace_component1 = enhancements1.assemble_stacktrace_component(
-                variant_name="app",
-                frame_components=frame_components,
-                frames=[{}] * 3,
-                platform="javascript",
-                exception_data={},
-            )
-
-            self.assert_frame_values_match_expected(
-                stacktrace_component1, expected_frame_results=expected_frame_results1
-            )
-
-            assert stacktrace_component1.contributes is True
-            assert stacktrace_component1.hint is None
-
-        # In this case, once we force the system frame not to contribute, we won't have any
-        # contributing frames, so we'll force `contributing: False` for the stacktrace component.
-        with mock.patch.object(enhancements2, "rust_enhancements", mock_rust_enhancements2):
-            stacktrace_component2 = enhancements2.assemble_stacktrace_component(
-                variant_name="app",
-                frame_components=frame_components,
-                frames=[{}] * 3,
-                platform="javascript",
-                exception_data={},
-            )
-
-            self.assert_frame_values_match_expected(
-                stacktrace_component2, expected_frame_results=expected_frame_results2
-            )
-
-            assert stacktrace_component2.contributes is False
-            assert stacktrace_component2.hint is None

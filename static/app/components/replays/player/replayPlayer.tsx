@@ -1,11 +1,7 @@
-import {type HTMLAttributes, useEffect, useLayoutEffect, useRef} from 'react';
-import {type Interpolation, type Theme, useTheme} from '@emotion/react';
-import {Replayer} from '@sentry-internal/rrweb';
+import {useEffect, useLayoutEffect, useRef, type HTMLAttributes} from 'react';
+import {useTheme, type Interpolation, type Theme} from '@emotion/react';
+import {Replayer} from '@sentry/rrweb';
 
-import {
-  baseReplayerCss,
-  sentryReplayerCss,
-} from 'sentry/components/replays/player/styles';
 import {useReplayPlayerPlugins} from 'sentry/utils/replays/playback/providers/replayPlayerPluginsContext';
 import {
   useReplayPlayerStateDispatch,
@@ -13,6 +9,8 @@ import {
 } from 'sentry/utils/replays/playback/providers/replayPlayerStateContext';
 import {useReplayPrefs} from 'sentry/utils/replays/playback/providers/replayPreferencesContext';
 import {useReplayReader} from 'sentry/utils/replays/playback/providers/replayReaderProvider';
+
+import {baseReplayerCss, sentryReplayerCss} from './styles';
 
 function useReplayerInstance() {
   // The div that is emitted from react, where we will attach the replayer to
@@ -39,16 +37,20 @@ function useReplayerInstance() {
       return () => {};
     }
 
-    const webFrames = replay.getRRWebFrames();
+    const webFrames = replay?.getRRWebFrames();
+    if (!webFrames) {
+      return () => {};
+    }
 
     const replayer = new Replayer(webFrames, {
       root,
       blockClass: 'sentry-block',
+      showWarning: false,
       mouseTail: {
         duration: 0.75 * 1000,
         lineCap: 'round',
         lineWidth: 2,
-        strokeStyle: theme.purple200,
+        strokeStyle: theme.tokens.border.accent.moderate,
       },
       plugins: getPlugins(webFrames),
       skipInactive: initialPrefsRef.current.isSkippingInactive,
@@ -81,11 +83,10 @@ function useReplayerInstance() {
 
 interface Props extends HTMLAttributes<HTMLDivElement> {
   css?: Interpolation<Theme>;
-  inspectable?: boolean;
   offsetMs?: undefined | number;
 }
 
-export default function ReplayPlayer({offsetMs, ...props}: Props) {
+export function ReplayPlayer({offsetMs, ...props}: Props) {
   const mountPointRef = useReplayerInstance();
   const userAction = useReplayUserAction();
 

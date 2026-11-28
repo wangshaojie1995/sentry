@@ -1,60 +1,54 @@
 import {useMemo} from 'react';
 
-import type {Series} from 'sentry/types/echarts';
-import type {
-  Confidence,
-  EventsStats,
-  GroupedMultiSeriesEventsStats,
-  MultiSeriesEventsStats,
-} from 'sentry/types/organization';
-import {defined} from 'sentry/utils';
-import {encodeSort} from 'sentry/utils/discover/eventView';
-import {DURATION_UNITS, SIZE_UNITS} from 'sentry/utils/discover/fieldRenderers';
-import {getAggregateAlias} from 'sentry/utils/discover/fields';
-import {
-  type DiscoverQueryProps,
-  useGenericDiscoverQuery,
-} from 'sentry/utils/discover/genericDiscoverQuery';
+import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
+import type {CaseInsensitive} from 'sentry/components/searchQueryBuilder/hooks';
+import type {EventsStats} from 'sentry/types/organization';
+import {defined} from 'sentry/utils/defined';
+import type {DataUnit} from 'sentry/utils/discover/fields';
 import {DiscoverDatasets} from 'sentry/utils/discover/types';
-import type {MutableSearch} from 'sentry/utils/tokenizeSearch';
-import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
-import usePageFilters from 'sentry/utils/usePageFilters';
-import {determineSeriesConfidence} from 'sentry/views/alerts/rules/metric/utils/determineSeriesConfidence';
-import {getSeriesEventView} from 'sentry/views/insights/common/queries/getSeriesEventView';
-import type {SpanFunctions, SpanIndexedField} from 'sentry/views/insights/types';
+import {intervalToMilliseconds} from 'sentry/utils/duration/intervalToMilliseconds';
+import {decodeSorts} from 'sentry/utils/queryString';
+import {getTimeSeriesInterval} from 'sentry/utils/timeSeries/getTimeSeriesInterval';
+import {markDelayedData} from 'sentry/utils/timeSeries/markDelayedData';
+import {useFetchEventsTimeSeries} from 'sentry/utils/timeSeries/useFetchEventsTimeSeries';
+import type {AnyMutableSearch} from 'sentry/utils/url/formatSearchStringForQueryParam';
+import type {
+  TimeSeries,
+  TimeSeriesItem,
+} from 'sentry/views/dashboards/widgets/common/types';
+import type {SamplingMode} from 'sentry/views/explore/hooks/useProgressiveQuery';
+import {FALLBACK_SERIES_NAME} from 'sentry/views/explore/settings';
+import type {SpanFields, SpanFunctions} from 'sentry/views/insights/types';
 
-import {
-  isEventsStats,
-  isMultiSeriesEventsStats,
-} from '../../../dashboards/utils/isEventsStats';
-import {getRetryDelay, shouldRetryHandler} from '../utils/retryHandlers';
+import {getSeriesEventView} from './getSeriesEventView';
+import {isEventViewEndInFuture} from './useSpansQuery';
 
-type SeriesMap = {
-  [seriesName: string]: Series[];
-};
+type SeriesMap = Record<string, TimeSeries[]>;
 
 interface Options<Fields> {
+  caseInsensitive?: CaseInsensitive;
+  disableAggregateExtrapolation?: string;
   enabled?: boolean;
   fields?: string[];
   interval?: string;
+  logQuery?: string[];
+  metricQuery?: string[];
   orderby?: string | string[];
-  overriddenRoute?: string;
-  referrer?: string;
-  search?: MutableSearch;
+  samplingMode?: SamplingMode;
+  search?: AnyMutableSearch;
+  spanQuery?: string[];
   topEvents?: number;
+  transformations?: ReadonlyArray<readonly string[]>;
   yAxis?: Fields;
 }
 
 export const useSortedTimeSeries = <
-  Fields extends SpanIndexedField[] | SpanFunctions[] | string[],
+  Fields extends SpanFields[] | SpanFunctions[] | string[],
 >(
   options: Options<Fields> = {},
   referrer: string,
   dataset?: DiscoverDatasets
 ) => {
-  const location = useLocation();
-  const organization = useOrganization();
   const {
     search,
     yAxis = [],
@@ -62,8 +56,14 @@ export const useSortedTimeSeries = <
     topEvents,
     fields,
     orderby,
-    overriddenRoute,
     enabled,
+    samplingMode,
+    disableAggregateExtrapolation,
+    caseInsensitive,
+    logQuery,
+    metricQuery,
+    spanQuery,
+    transformations,
   } = options;
 
   const pageFilters = usePageFilters();
@@ -74,7 +74,7 @@ export const useSortedTimeSeries = <
     pageFilters.selection,
     yAxis,
     topEvents,
-    dataset ?? DiscoverDatasets.SPANS_INDEXED,
+    dataset ?? DiscoverDatasets.SPANS,
     orderby
   );
 
@@ -82,146 +82,120 @@ export const useSortedTimeSeries = <
     eventView.interval = interval;
   }
 
-  const result = useGenericDiscoverQuery<
-    MultiSeriesEventsStats | GroupedMultiSeriesEventsStats,
-    DiscoverQueryProps
-  >({
-    route: overriddenRoute ?? 'events-stats',
-    eventView,
-    location,
-    orgSlug: organization.slug,
-    getRequestPayload: () => ({
-      ...eventView.getEventsAPIPayload(location),
-      yAxis: eventView.yAxis,
-      topEvents: eventView.topEvents,
-      excludeOther: 0,
-      partial: 1,
-      orderby: eventView.sorts?.[0] ? encodeSort(eventView.sorts?.[0]) : undefined,
-      interval: eventView.interval,
-    }),
-    options: {
-      enabled: enabled && pageFilters.isReady,
-      refetchOnWindowFocus: false,
-      retry: shouldRetryHandler,
-      retryDelay: getRetryDelay,
-      staleTime: Infinity,
+  const usesRelativeDateRange =
+    !defined(eventView.start) &&
+    !defined(eventView.end) &&
+    defined(eventView.statsPeriod);
+
+  const intervalInMilliseconds = eventView.interval
+    ? intervalToMilliseconds(eventView.interval)
+    : undefined;
+
+  let staleTime = isEventViewEndInFuture(eventView) ? 0 : Infinity;
+  if (
+    usesRelativeDateRange &&
+    defined(intervalInMilliseconds) &&
+    intervalInMilliseconds !== 0
+  ) {
+    staleTime = intervalInMilliseconds;
+  }
+
+  const groupBy = fields?.filter(
+    field => !(yAxis as unknown as string[]).includes(field)
+  );
+
+  const result = useFetchEventsTimeSeries(
+    dataset ?? DiscoverDatasets.SPANS,
+    {
+      yAxis: yAxis as unknown as any,
+      transformations,
+      query: search,
+      topEvents,
+      groupBy,
+      pageFilters: pageFilters.selection,
+      sort: decodeSorts(orderby)[0],
+      caseInsensitive: Boolean(caseInsensitive),
+      logQuery,
+      metricQuery,
+      spanQuery,
+      interval,
+      sampling: samplingMode,
+      extrapolate: !disableAggregateExtrapolation,
+      queryOptions: {enabled: enabled && pageFilters.isReady, staleTime},
     },
-    referrer,
-  });
+    referrer
+  );
 
-  const isFetchingOrLoading = result.isPending || result.isFetching;
-
-  const data: SeriesMap = useMemo(() => {
-    return isFetchingOrLoading ? {} : transformToSeriesMap(result.data, yAxis);
-  }, [isFetchingOrLoading, result.data, yAxis]);
-
-  const pageLinks = result.response?.getResponseHeader('Link') ?? undefined;
-
-  return {
-    ...result,
-    pageLinks,
-    data,
-    meta: result.data?.meta,
-  };
-};
-
-export function transformToSeriesMap(
-  result: MultiSeriesEventsStats | GroupedMultiSeriesEventsStats | undefined,
-  yAxis: string[]
-): SeriesMap {
-  if (!result) {
-    return {};
-  }
-
-  // Single series, applies to single axis queries
-  const firstYAxis = yAxis[0] || '';
-  if (isEventsStats(result)) {
-    const [, series] = processSingleEventStats(firstYAxis, result);
-    return {
-      [firstYAxis]: [series],
-    };
-  }
-
-  // Multiple series, applies to multi axis or topN events queries
-  const hasMultipleYAxes = yAxis.length > 1;
-  if (isMultiSeriesEventsStats(result)) {
-    const processedResults: Array<[number, Series]> = Object.keys(result).map(
-      seriesName => processSingleEventStats(seriesName, result[seriesName]!)
-    );
-
-    if (!hasMultipleYAxes) {
-      return {
-        [firstYAxis]: processedResults
-          .sort(([a], [b]) => a - b)
-          .map(([, series]) => series),
-      };
+  const data = useMemo(() => {
+    if (!result.data) {
+      return {};
     }
 
-    return processedResults
-      .sort(([a], [b]) => a - b)
-      .reduce((acc, [, series]) => {
-        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-        acc[series.seriesName] = [series];
-        return acc;
-      }, {});
-  }
+    // Each response group repeats the requested axes in order, without an axis index.
+    const series = transformations
+      ? result.data.timeSeries.map((timeSeries, index) => ({
+          ...timeSeries,
+          requestedTransformations: transformations[index % yAxis.length] ?? [],
+        }))
+      : result.data.timeSeries;
 
-  // Grouped multi series, applies to topN events queries with multiple y-axes
-  // First, we process the grouped multi series into a list of [seriesName, order, {[aggFunctionAlias]: EventsStats}]
-  // to enable sorting.
-  const processedResults: Array<[string, number, MultiSeriesEventsStats]> = [];
-  Object.keys(result).forEach(groupName => {
-    const {order: groupOrder, ...groupData} = result[groupName]!;
-    processedResults.push([
-      groupName,
-      groupOrder || 0,
-      groupData as MultiSeriesEventsStats,
-    ]);
-  });
+    return Object.groupBy(series, ts => ts.yAxis) as SeriesMap;
+  }, [result.data, transformations, yAxis]);
 
-  return processedResults
-    .sort(([, orderA], [, orderB]) => orderA - orderB)
-    .reduce((acc, [seriesName, , groupData]) => {
-      Object.keys(groupData).forEach(aggFunctionAlias => {
-        const [, series] = processSingleEventStats(
-          seriesName,
-          groupData[aggFunctionAlias]!
-        );
+  return {...result, data, meta: result.data?.meta};
+};
 
-        if (!acc[aggFunctionAlias]) {
-          acc[aggFunctionAlias] = [series];
-        } else {
-          acc[aggFunctionAlias].push(series);
+export type SortedTimeSeries = ReturnType<typeof useSortedTimeSeries>;
+
+export function convertEventsStatsToTimeSeriesData(
+  yAxis: string,
+  seriesData: EventsStats,
+  order?: number
+): [number, TimeSeries] {
+  const values: TimeSeriesItem[] = seriesData.data.map(
+    ([timestamp, countsForTimestamp], index) => {
+      const item: TimeSeriesItem = {
+        timestamp: timestamp * 1000,
+        value: countsForTimestamp.reduce((acc, {count}) => acc + count, 0),
+      };
+
+      if (seriesData.meta?.accuracy) {
+        const confidenceItem = seriesData.meta.accuracy.confidence?.[index];
+        if (defined(confidenceItem) && Object.hasOwn(confidenceItem, 'value')) {
+          item.confidence = confidenceItem.value;
         }
-      });
-      return acc;
-    }, {} as SeriesMap);
-}
 
-function processSingleEventStats(
-  seriesName: string,
-  seriesData: EventsStats
-): [number, Series] {
-  let scale = 1;
-  if (seriesName) {
-    const unit = seriesData.meta?.units?.[getAggregateAlias(seriesName)];
-    // Scale series values to milliseconds or bytes depending on units from meta
-    // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
-    scale = (unit && (DURATION_UNITS[unit] ?? SIZE_UNITS[unit])) ?? 1;
-  }
+        const sampleCountItem = seriesData.meta.accuracy.sampleCount?.[index];
+        if (defined(sampleCountItem) && Object.hasOwn(sampleCountItem, 'value')) {
+          item.sampleCount = sampleCountItem.value;
+        }
 
-  const processedData: Series = {
-    seriesName: seriesName || '(empty string)',
-    data: seriesData.data.map(([timestamp, countsForTimestamp]) => ({
-      name: timestamp * 1000,
-      value: countsForTimestamp.reduce((acc, {count}) => acc + count, 0) * scale,
-    })),
+        const sampleRateItem = seriesData.meta.accuracy.samplingRate?.[index];
+        if (defined(sampleRateItem) && Object.hasOwn(sampleRateItem, 'value')) {
+          item.sampleRate = sampleRateItem.value;
+        }
+      }
+
+      return item;
+    }
+  );
+
+  const timeSeries: TimeSeries = {
+    values,
+    yAxis: yAxis ?? FALLBACK_SERIES_NAME,
+    meta: {
+      valueType: seriesData.meta?.fields?.[yAxis]!,
+      valueUnit: seriesData.meta?.units?.[yAxis] as DataUnit,
+      interval: getTimeSeriesInterval(values),
+      dataScanned: seriesData.meta?.dataScanned,
+    },
   };
 
-  const confidence: Confidence = determineSeriesConfidence(seriesData);
-  if (defined(confidence)) {
-    processedData.confidence = confidence;
+  const delayedTimeSeries = markDelayedData(timeSeries, 90);
+
+  if (defined(order)) {
+    delayedTimeSeries.meta.order = order;
   }
 
-  return [seriesData.order || 0, processedData];
+  return [delayedTimeSeries.meta.order ?? 0, delayedTimeSeries];
 }

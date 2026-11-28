@@ -1,44 +1,44 @@
-import {
-  addErrorMessage,
-  addLoadingMessage,
-  addSuccessMessage,
-} from 'sentry/actionCreators/indicator';
-import {LinkButton} from 'sentry/components/button';
-import EmptyMessage from 'sentry/components/emptyMessage';
-import ExternalLink from 'sentry/components/links/externalLink';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import PanelBody from 'sentry/components/panels/panelBody';
-import PanelHeader from 'sentry/components/panels/panelHeader';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
+import {IconAdd} from '@sentry/icons/add';
+import {useQuery, useMutation, useQueryClient} from '@tanstack/react-query';
+
+import {LinkButton} from '@sentry/scraps/button';
+import {Stack} from '@sentry/scraps/layout';
+import {ExternalLink} from '@sentry/scraps/link';
+import type {TableColumnConfig} from '@sentry/scraps/table';
+import {toast} from '@sentry/scraps/toast';
+
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {SimpleTable} from 'sentry/components/tables/simpleTable';
 import {t, tct} from 'sentry/locale';
 import type {InternalAppApiToken} from 'sentry/types/user';
-import {
-  getApiQueryData,
-  setApiQueryData,
-  useApiQuery,
-  useMutation,
-  useQueryClient,
-} from 'sentry/utils/queryClient';
-import useApi from 'sentry/utils/useApi';
-import ApiTokenRow from 'sentry/views/settings/account/apiTokenRow';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
-import TextBlock from 'sentry/views/settings/components/text/textBlock';
+import {isDemoModeActive} from 'sentry/utils/demoMode';
+import {useApi} from 'sentry/utils/useApi';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
 
-const PAGE_TITLE = t('User Auth Tokens');
-const API_TOKEN_QUERY_KEY = ['/api-tokens/'] as const;
+import {ApiTokenRow} from './apiTokenRow';
+import {apiTokensOptions} from './apiTokensOptions';
 
-export function ApiTokens() {
+const PAGE_TITLE = t('Personal Tokens');
+
+const API_TOKEN_COLUMNS: TableColumnConfig[] = [
+  {key: 'token'},
+  {key: 'created'},
+  {key: 'scopes'},
+  {key: 'actions', width: 'min-content'},
+];
+
+function ApiTokens() {
   const api = useApi();
   const queryClient = useQueryClient();
 
   const {
-    data: tokenList,
-    isPending,
+    data: tokenList = [],
+    isLoading,
     isError,
     refetch,
-  } = useApiQuery<InternalAppApiToken[]>(API_TOKEN_QUERY_KEY, {staleTime: 0});
+  } = useQuery({...apiTokensOptions, enabled: !isDemoModeActive()});
 
   const {mutate: deleteToken} = useMutation({
     mutationFn: (token: InternalAppApiToken) => {
@@ -48,44 +48,35 @@ export function ApiTokens() {
       });
     },
     onMutate: token => {
-      addLoadingMessage();
-      queryClient.cancelQueries({queryKey: API_TOKEN_QUERY_KEY});
+      toast.loading(t('Saving changes...'));
+      queryClient.cancelQueries({queryKey: apiTokensOptions.queryKey});
 
-      const previous = getApiQueryData<InternalAppApiToken[]>(
-        queryClient,
-        API_TOKEN_QUERY_KEY
-      );
+      const previous = queryClient.getQueryData(apiTokensOptions.queryKey);
 
-      setApiQueryData<InternalAppApiToken[]>(
-        queryClient,
-        API_TOKEN_QUERY_KEY,
-        oldTokenList => {
-          return oldTokenList?.filter(tk => tk.id !== token.id);
-        }
+      queryClient.setQueryData(apiTokensOptions.queryKey, response =>
+        response?.json
+          ? {...response, json: response.json.filter(tk => tk.id !== token.id)}
+          : response
       );
 
       return {previous};
     },
     onSuccess: _data => {
-      addSuccessMessage(t('Removed token'));
+      toast.success(t('Removed token'));
     },
     onError: (_error, _variables, context) => {
-      addErrorMessage(t('Unable to remove token. Please try again.'));
+      toast.error(t('Unable to remove token. Please try again.'));
 
-      if (context?.previous) {
-        setApiQueryData<InternalAppApiToken[]>(
-          queryClient,
-          API_TOKEN_QUERY_KEY,
-          context.previous
-        );
+      if (context?.previous?.json) {
+        queryClient.setQueryData(apiTokensOptions.queryKey, context.previous);
       }
     },
     onSettled: () => {
-      queryClient.invalidateQueries({queryKey: API_TOKEN_QUERY_KEY});
+      queryClient.invalidateQueries({queryKey: apiTokensOptions.queryKey});
     },
   });
 
-  if (isPending) {
+  if (isLoading) {
     return <LoadingIndicator />;
   }
 
@@ -97,8 +88,9 @@ export function ApiTokens() {
 
   const action = (
     <LinkButton
-      priority="primary"
-      size="sm"
+      variant="primary"
+      size="md"
+      icon={<IconAdd />}
       to="/settings/account/api/auth-tokens/new-token/"
     >
       {t('Create New Token')}
@@ -107,35 +99,46 @@ export function ApiTokens() {
 
   return (
     <SentryDocumentTitle title={PAGE_TITLE}>
-      <SettingsPageHeader title={PAGE_TITLE} action={action} />
-      <TextBlock>
-        {t(
-          "Authentication tokens allow you to perform actions against the Sentry API on behalf of your account. They're the easiest way to get started using the API."
-        )}
-      </TextBlock>
-      <TextBlock>
-        {tct(
-          'For more information on how to use the web API, see our [link:documentation].',
-          {
-            link: <ExternalLink href="https://docs.sentry.io/api/" />,
-          }
-        )}
-      </TextBlock>
-      <Panel>
-        <PanelHeader>{t('Auth Token')}</PanelHeader>
-
-        <PanelBody>
-          {isEmpty && (
-            <EmptyMessage>
-              {t("You haven't created any authentication tokens yet.")}
-            </EmptyMessage>
-          )}
-
-          {tokenList?.map(token => (
+      <SettingsPageHeader
+        title={PAGE_TITLE}
+        action={action}
+        subtitle={
+          <Stack gap="md">
+            <div>
+              {t(
+                "Personal tokens allow you to perform actions against the Sentry API on behalf of your account. They're the easiest way to get started using the API."
+              )}
+            </div>
+            <div>
+              {tct(
+                'For more information on how to use the web API, see our [link:documentation].',
+                {link: <ExternalLink href="https://docs.sentry.io/api/" />}
+              )}
+            </div>
+          </Stack>
+        }
+      />
+      <SimpleTable
+        columns={API_TOKEN_COLUMNS}
+        header={
+          <SimpleTable.HeaderRow>
+            <SimpleTable.HeaderCell>{t('Token')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>{t('Created On')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell>{t('Scopes')}</SimpleTable.HeaderCell>
+            <SimpleTable.HeaderCell />
+          </SimpleTable.HeaderRow>
+        }
+      >
+        {isEmpty ? (
+          <SimpleTable.Empty>
+            {t("You haven't created any authentication tokens yet.")}
+          </SimpleTable.Empty>
+        ) : (
+          tokenList?.map(token => (
             <ApiTokenRow key={token.id} token={token} onRemove={deleteToken} canEdit />
-          ))}
-        </PanelBody>
-      </Panel>
+          ))
+        )}
+      </SimpleTable>
     </SentryDocumentTitle>
   );
 }

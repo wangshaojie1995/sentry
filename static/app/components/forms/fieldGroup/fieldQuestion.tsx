@@ -1,8 +1,5 @@
-import styled from '@emotion/styled';
+import {Flex, type FlexProps} from '@sentry/scraps/layout';
 
-const FieldQuestion = styled('div')`
-  display: flex;
-  align-items: center;
-`;
-
-export default FieldQuestion;
+export function FieldQuestion(props: FlexProps) {
+  return <Flex align="center" {...props} />;
+}

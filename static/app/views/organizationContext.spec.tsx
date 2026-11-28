@@ -1,7 +1,5 @@
-import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 import {TeamFixture} from 'sentry-fixture/team';
 import {UserFixture} from 'sentry-fixture/user';
 
@@ -9,20 +7,19 @@ import {render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
 
 import * as orgsActionCreators from 'sentry/actionCreators/organizations';
 import {openSudo} from 'sentry/actionCreators/sudoModal';
-import ConfigStore from 'sentry/stores/configStore';
-import OrganizationStore from 'sentry/stores/organizationStore';
-import ProjectsStore from 'sentry/stores/projectsStore';
-import TeamStore from 'sentry/stores/teamStore';
-import type {RouteContextInterface} from 'sentry/types/legacyReactRouter';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {OrganizationStore} from 'sentry/stores/organizationStore';
+import {ProjectsStore} from 'sentry/stores/projectsStore';
+import {TeamStore} from 'sentry/stores/teamStore';
 import type {Organization} from 'sentry/types/organization';
-import useOrganization from 'sentry/utils/useOrganization';
+import * as intercom from 'sentry/utils/intercom';
+import {useOrganization} from 'sentry/utils/useOrganization';
 
-import {OrganizationContextProvider, useEnsureOrganization} from './organizationContext';
-import {TestRouteContext} from './routeContext';
+import {OrganizationContextProvider} from './organizationContext';
 
 jest.mock('sentry/actionCreators/sudoModal');
 
-describe('OrganizationContext', function () {
+describe('OrganizationContext', () => {
   let getOrgMock: jest.Mock;
   let getProjectsMock: jest.Mock;
   let getTeamsMock: jest.Mock;
@@ -31,11 +28,9 @@ describe('OrganizationContext', function () {
   const project = ProjectFixture();
   const team = TeamFixture();
 
-  const router: RouteContextInterface = {
-    router: RouterFixture(),
-    location: LocationFixture(),
-    routes: [],
-    params: {orgId: organization.slug},
+  const initialRouterConfig = {
+    route: '/organizations/:orgId/',
+    location: {pathname: `/organizations/${organization.slug}/`},
   };
 
   function setupOrgMocks(org: Organization) {
@@ -55,7 +50,7 @@ describe('OrganizationContext', function () {
     return {orgMock, projectMock, teamMock};
   }
 
-  beforeEach(function () {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
 
     const {orgMock, projectMock, teamMock} = setupOrgMocks(organization);
@@ -63,24 +58,11 @@ describe('OrganizationContext', function () {
     getProjectsMock = projectMock;
     getTeamsMock = teamMock;
 
-    jest.spyOn(TeamStore, 'loadInitialData');
-    jest.spyOn(ProjectsStore, 'loadInitialData');
-
+    TeamStore.reset();
+    ProjectsStore.reset();
     ConfigStore.init();
     OrganizationStore.reset();
-
-    jest.spyOn(console, 'error').mockImplementation(jest.fn());
   });
-
-  afterEach(function () {
-    // eslint-disable-next-line no-console
-    jest.mocked(console.error).mockRestore();
-  });
-
-  function OrganizationLoaderStub() {
-    useEnsureOrganization();
-    return null;
-  }
 
   /**
    * Used to test that the organization context is propegated
@@ -91,12 +73,12 @@ describe('OrganizationContext', function () {
     return <div>{org?.slug ?? 'no-org'}</div>;
   }
 
-  it('fetches org, projects, teams, and provides organization context', async function () {
+  it('fetches org, projects, teams, and provides organization context', async () => {
     render(
       <OrganizationContextProvider>
-        <OrganizationLoaderStub />
         <OrganizationName />
-      </OrganizationContextProvider>
+      </OrganizationContextProvider>,
+      {initialRouterConfig}
     );
 
     expect(await screen.findByText(organization.slug)).toBeInTheDocument();
@@ -105,56 +87,42 @@ describe('OrganizationContext', function () {
     expect(getTeamsMock).toHaveBeenCalled();
   });
 
-  it('does not fetch if organization is already set', async function () {
-    OrganizationStore.onUpdate(organization);
-
-    render(
-      <OrganizationContextProvider>
-        <OrganizationLoaderStub />
-        <OrganizationName />
-      </OrganizationContextProvider>
-    );
-
-    expect(await screen.findByText(organization.slug)).toBeInTheDocument();
-    expect(getOrgMock).not.toHaveBeenCalled();
-  });
-
-  it('fetches new org when router params change', async function () {
+  it('fetches new org when router params change', async () => {
     // First render with org-slug
-    const {rerender} = render(
-      <TestRouteContext.Provider value={router}>
-        <OrganizationContextProvider>
-          <OrganizationLoaderStub />
-          <OrganizationName />
-        </OrganizationContextProvider>
-      </TestRouteContext.Provider>
+    const {router: testRouter} = render(
+      <OrganizationContextProvider>
+        <OrganizationName />
+      </OrganizationContextProvider>,
+      {initialRouterConfig}
     );
 
     expect(await screen.findByText(organization.slug)).toBeInTheDocument();
+    expect(JSON.stringify(OrganizationStore.getState().organization)).toEqual(
+      JSON.stringify(organization)
+    );
+
     const anotherOrg = OrganizationFixture({slug: 'another-org'});
 
     const {orgMock, projectMock, teamMock} = setupOrgMocks(anotherOrg);
 
     const switchOrganization = jest.spyOn(orgsActionCreators, 'switchOrganization');
+    const shutdownIntercom = jest.spyOn(intercom, 'shutdownIntercom');
 
     // re-render with another-org
-    rerender(
-      <TestRouteContext.Provider value={{...router, params: {orgId: 'another-org'}}}>
-        <OrganizationContextProvider>
-          <OrganizationLoaderStub />
-          <OrganizationName />
-        </OrganizationContextProvider>
-      </TestRouteContext.Provider>
-    );
+    testRouter.navigate(`/organizations/${anotherOrg.slug}/`);
 
     expect(await screen.findByText(anotherOrg.slug)).toBeInTheDocument();
     expect(orgMock).toHaveBeenCalled();
     expect(projectMock).toHaveBeenCalled();
     expect(teamMock).toHaveBeenCalled();
     expect(switchOrganization).toHaveBeenCalled();
+    expect(shutdownIntercom).toHaveBeenCalled();
+    expect(JSON.stringify(OrganizationStore.getState().organization)).toEqual(
+      JSON.stringify(anotherOrg)
+    );
   });
 
-  it('opens sudo modal for superusers for nonmember org with active staff', async function () {
+  it('opens sudo modal for superusers for nonmember org with active staff', async () => {
     ConfigStore.set('user', UserFixture({isSuperuser: true, isStaff: true}));
     organization.access = [];
 
@@ -165,9 +133,9 @@ describe('OrganizationContext', function () {
 
     render(
       <OrganizationContextProvider>
-        <OrganizationLoaderStub />
         <OrganizationName />
-      </OrganizationContextProvider>
+      </OrganizationContextProvider>,
+      {initialRouterConfig}
     );
 
     await waitFor(() => !OrganizationStore.getState().loading);
@@ -175,7 +143,8 @@ describe('OrganizationContext', function () {
     await waitFor(() => expect(openSudo).toHaveBeenCalled());
   });
 
-  it('opens sudo modal for superusers on 403s', async function () {
+  it('opens sudo modal for superusers on 403s', async () => {
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation();
     ConfigStore.set('user', UserFixture({isSuperuser: true}));
 
     getOrgMock = MockApiClient.addMockResponse({
@@ -185,22 +154,22 @@ describe('OrganizationContext', function () {
 
     render(
       <OrganizationContextProvider>
-        <OrganizationLoaderStub />
         <OrganizationName />
-      </OrganizationContextProvider>
+      </OrganizationContextProvider>,
+      {initialRouterConfig}
     );
 
     await waitFor(() => !OrganizationStore.getState().loading);
 
-    // eslint-disable-next-line no-console
-    await waitFor(() => expect(console.error).toHaveBeenCalled());
-    expect(openSudo).toHaveBeenCalled();
+    await waitFor(() => expect(openSudo).toHaveBeenCalled());
+    expect(errorSpy).toHaveBeenCalledWith(expect.objectContaining({status: 403}));
+    errorSpy.mockRestore();
   });
 
   /**
    * This test will rarely happen since most configurations are now using customer domains
    */
-  it('uses last organization slug from ConfigStore', async function () {
+  it('uses last organization slug from ConfigStore', async () => {
     const configStoreOrg = OrganizationFixture({slug: 'config-store-org'});
 
     ConfigStore.set('lastOrganization', configStoreOrg.slug);
@@ -209,12 +178,15 @@ describe('OrganizationContext', function () {
 
     // orgId is not present in the router.
     render(
-      <TestRouteContext.Provider value={{...router, params: {}}}>
-        <OrganizationContextProvider>
-          <OrganizationLoaderStub />
-          <OrganizationName />
-        </OrganizationContextProvider>
-      </TestRouteContext.Provider>
+      <OrganizationContextProvider>
+        <OrganizationName />
+      </OrganizationContextProvider>,
+      {
+        initialRouterConfig: {
+          route: '/organizations/',
+          location: {pathname: '/organizations/'},
+        },
+      }
     );
 
     expect(await screen.findByText(configStoreOrg.slug)).toBeInTheDocument();

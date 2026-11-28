@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from time import time
 from typing import Any
@@ -7,8 +8,8 @@ from unittest import mock
 
 import pytest
 
+from sentry.conf.server import DEFAULT_GROUPING_CONFIG
 from sentry.event_manager import _create_group
-from sentry.eventstore.models import Event
 from sentry.grouping.ingest.hashing import (
     _calculate_primary_hashes_and_variants,
     _calculate_secondary_hashes,
@@ -17,17 +18,20 @@ from sentry.grouping.ingest.hashing import (
 from sentry.grouping.ingest.metrics import record_hash_calculation_metrics
 from sentry.models.grouphash import GroupHash
 from sentry.models.project import Project
-from sentry.projectoptions.defaults import DEFAULT_GROUPING_CONFIG, LEGACY_GROUPING_CONFIG
+from sentry.services.eventstore.models import Event
 from sentry.testutils.helpers.eventprocessing import save_new_event
 from sentry.testutils.pytest.fixtures import django_db_all
 from sentry.testutils.pytest.mocking import capture_results
 from sentry.testutils.skips import requires_snuba
+from tests.sentry.grouping import NO_MSG_PARAM_CONFIG
 
 pytestmark = [requires_snuba]
 
 
 @contextmanager
-def patch_grouping_helpers(return_values: dict[str, Any]):
+def patch_grouping_helpers(
+    return_values: dict[str, Any],
+) -> Iterator[dict[str, mock.MagicMock]]:
     wrapped_find_grouphash_with_group = capture_results(find_grouphash_with_group, return_values)
     wrapped_calculate_primary_hashes = capture_results(
         _calculate_primary_hashes_and_variants, return_values
@@ -74,7 +78,7 @@ def set_grouping_configs(
     secondary_config: str | None,
     transition_expiry: float | None = None,
     in_transition: bool = False,
-):
+) -> None:
     project.update_option("sentry:grouping_config", primary_config)
     project.update_option("sentry:secondary_grouping_config", secondary_config)
     if in_transition:
@@ -127,7 +131,7 @@ def get_results_from_saving_event(
     secondary_config: str,
     in_transition: bool,
     existing_group_id: int | None = None,
-):
+) -> dict[str, object]:
     # Whether or not these are assigned a value depends on the values of `in_transition` and
     # `existing_group_id`. Everything else we'll return will definitely get a value and therefore
     # doesn't need to be initialized.
@@ -189,12 +193,12 @@ def get_results_from_saving_event(
         if primary_grouphash_existed_already:
             existing_primary_hash_group_id = existing_grouphashes.get(primary_hash)
             post_save_primary_hash_group_id = post_save_grouphashes.get(primary_hash)
-            assert (
-                post_save_primary_hash_group_id == existing_primary_hash_group_id
-            ), "Existing primary hash's group id changed"
-            assert (
-                existing_group_id
-            ), "Primary grouphash already exists. Either something's wrong or you forgot to pass an existing group id"
+            assert post_save_primary_hash_group_id == existing_primary_hash_group_id, (
+                "Existing primary hash's group id changed"
+            )
+            assert existing_group_id, (
+                "Primary grouphash already exists. Either something's wrong or you forgot to pass an existing group id"
+            )
 
         if existing_group_id:
             event_assigned_to_given_existing_group = (
@@ -214,12 +218,12 @@ def get_results_from_saving_event(
             if secondary_grouphash_existed_already:
                 existing_secondary_hash_group_id = existing_grouphashes.get(secondary_hash)
                 post_save_secondary_hash_group_id = post_save_grouphashes.get(secondary_hash)
-                assert (
-                    post_save_secondary_hash_group_id == existing_secondary_hash_group_id
-                ), "Existing secondary hash's group id changed"
-                assert (
-                    existing_group_id
-                ), "Secondary grouphash already exists. Either something's wrong or you forgot to pass an existing group id"
+                assert post_save_secondary_hash_group_id == existing_secondary_hash_group_id, (
+                    "Existing secondary hash's group id changed"
+                )
+                assert existing_group_id, (
+                    "Secondary grouphash already exists. Either something's wrong or you forgot to pass an existing group id"
+                )
 
         result_tag_value_for_metrics = record_calculation_metrics_spy.call_args.args[5]
 
@@ -257,7 +261,7 @@ def get_results_from_saving_event(
 def test_new_group(
     in_transition: bool,
     default_project: Project,
-):
+) -> None:
     project = default_project
     event_data = {"message": "testing, testing, 123"}
 
@@ -265,7 +269,7 @@ def test_new_group(
         event_data=event_data,
         project=project,
         primary_config=DEFAULT_GROUPING_CONFIG,
-        secondary_config=LEGACY_GROUPING_CONFIG,
+        secondary_config=NO_MSG_PARAM_CONFIG,
         in_transition=in_transition,
     )
 
@@ -311,19 +315,19 @@ def test_new_group(
 def test_existing_group_no_new_hash(
     in_transition: bool,
     default_project: Project,
-):
+) -> None:
     project = default_project
     event_data = {"message": "testing, testing, 123"}
 
     # Set the stage by creating a group with the soon-to-be-secondary hash
-    existing_event = save_event_with_grouping_config(event_data, project, LEGACY_GROUPING_CONFIG)
+    existing_event = save_event_with_grouping_config(event_data, project, NO_MSG_PARAM_CONFIG)
 
     # Now save a new, identical, event with an updated grouping config
     results = get_results_from_saving_event(
         event_data=event_data,
         project=project,
         primary_config=DEFAULT_GROUPING_CONFIG,
-        secondary_config=LEGACY_GROUPING_CONFIG,
+        secondary_config=NO_MSG_PARAM_CONFIG,
         in_transition=in_transition,
         existing_group_id=existing_event.group_id,
     )
@@ -374,17 +378,18 @@ def test_existing_group_new_hash_exists(
     secondary_hash_exists: bool,
     in_transition: bool,
     default_project: Project,
-):
+) -> None:
     project = default_project
     event_data = {"message": "testing, testing, 123"}
 
-    # Set the stage by creating a group tied to the new hash (and possibly the legacy hash as well)
+    # Set the stage by creating a group tied to the new hash (and, depending on the value of
+    # `secondary_hash_exists`, a secondary hash tied to the same group as well)
     if secondary_hash_exists:
         existing_event_with_secondary_hash = save_event_with_grouping_config(
-            event_data, project, LEGACY_GROUPING_CONFIG
+            event_data, project, NO_MSG_PARAM_CONFIG
         )
         existing_event_with_primary_hash = save_event_with_grouping_config(
-            event_data, project, DEFAULT_GROUPING_CONFIG, LEGACY_GROUPING_CONFIG, True
+            event_data, project, DEFAULT_GROUPING_CONFIG, NO_MSG_PARAM_CONFIG, True
         )
         group_id = existing_event_with_primary_hash.group_id
 
@@ -407,7 +412,7 @@ def test_existing_group_new_hash_exists(
         event_data=event_data,
         project=project,
         primary_config=DEFAULT_GROUPING_CONFIG,
-        secondary_config=LEGACY_GROUPING_CONFIG,
+        secondary_config=NO_MSG_PARAM_CONFIG,
         in_transition=in_transition,
         existing_group_id=group_id,
     )

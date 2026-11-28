@@ -1,7 +1,7 @@
 """
-    This list is tracking old api endpoints that don't correctly implement pagination.
-    The goal is to eventually add pagination for all and shrink this list.
-    DO NOT ADD ANY NEW APIS
+This list is tracking old api endpoints that don't correctly implement pagination.
+The goal is to eventually add pagination for all and shrink this list.
+DO NOT ADD ANY NEW APIS
 """
 
 SENTRY_API_PAGINATION_ALLOWLIST_DO_NOT_MODIFY = {
@@ -18,10 +18,8 @@ SENTRY_API_PAGINATION_ALLOWLIST_DO_NOT_MODIFY = {
     "GitlabIssueSearchEndpoint",
     "GroupEventsEndpoint",
     "GroupIntegrationsEndpoint",
-    "GroupSimilarIssuesEmbeddingsEndpoint",
     "GroupStatsEndpoint",
     "GroupTagsEndpoint",
-    "GroupingConfigsEndpoint",
     "IntegrationFeaturesEndpoint",
     "InternalQueueTasksEndpoint",
     "InternalStatsEndpoint",
@@ -29,18 +27,12 @@ SENTRY_API_PAGINATION_ALLOWLIST_DO_NOT_MODIFY = {
     "JiraServerSearchEndpoint",
     "KeyTransactionEndpoint",
     "OrganizationAccessRequestDetailsEndpoint",
-    "OrganizationAlertRuleAvailableActionIndexEndpoint",
     "OrganizationApiKeyIndexEndpoint",
     "OrganizationAuthProvidersEndpoint",
     "OrganizationAuthTokensEndpoint",
     "OrganizationDeriveCodeMappingsEndpoint",
     "OrganizationEnvironmentsEndpoint",
     "OrganizationEventsFacetsEndpoint",
-    "OrganizationEventsNewTrendsStatsEndpoint",
-    "OrganizationEventsRelatedIssuesEndpoint",
-    "OrganizationEventsRootCauseAnalysisEndpoint",
-    "OrganizationEventsSpansHistogramEndpoint",
-    "OrganizationEventsVitalsEndpoint",
     "OrganizationGroupIndexEndpoint",
     "OrganizationGroupIndexStatsEndpoint",
     "OrganizationIndexEndpoint",
@@ -52,9 +44,9 @@ SENTRY_API_PAGINATION_ALLOWLIST_DO_NOT_MODIFY = {
     "OrganizationMetricsTagsEndpoint",
     "OrganizationMissingMembersEndpoint",
     "OrganizationMonitorScheduleSampleDataEndpoint",
+    "OrganizationMonitorScheduleSampleBucketsEndpoint",
+    "OrganizationMonitorScheduleSampleWindowEndpoint",
     "OrganizationMonitorStatsEndpoint",
-    "OrganizationPluginsConfigsEndpoint",
-    "OrganizationPluginsEndpoint",
     "OrganizationProcessingIssuesEndpoint",
     "OrganizationProfilingFiltersEndpoint",
     "OrganizationProjectsEndpoint",
@@ -77,21 +69,17 @@ SENTRY_API_PAGINATION_ALLOWLIST_DO_NOT_MODIFY = {
     "ProjectEnvironmentsEndpoint",
     "ProjectFiltersEndpoint",
     "ProjectGroupIndexEndpoint",
-    "ProjectGroupingConfigsEndpoint",
     "ProjectIssuesResolvedInReleaseEndpoint",
     "ProjectMemberIndexEndpoint",
     "ProjectMonitorStatsEndpoint",
-    "ProjectPluginsEndpoint",
     "ProjectReleaseSetupCompletionEndpoint",
-    "ProjectRuleStatsIndexEndpoint",
-    "ProjectServiceHookStatsEndpoint",
     "ProjectStatsEndpoint",
     "ProjectSymbolSourcesEndpoint",
     "ProjectTagsEndpoint",
-    "ProjectUserStatsEndpoint",
     "ProjectUsersEndpoint",
-    "ReleaseThresholdEndpoint",
+    "SentryAppInstallationServiceHookProjectsEndpoint",
     "SentryAppRequestsEndpoint",
+    "SentryAppWebhookRequestsEndpoint",
     "SentryAppsStatsEndpoint",
     "SentryInternalAppTokensEndpoint",
     "TeamGroupsOldEndpoint",
@@ -103,8 +91,7 @@ SENTRY_API_PAGINATION_ALLOWLIST_DO_NOT_MODIFY = {
     "UserNotificationSettingsProvidersEndpoint",
     "UserPermissionsConfigEndpoint",
     "UserPermissionsEndpoint",
-    "UserRolesEndpoint",
     "UserSubscriptionsEndpoint",
-    "UserUserRolesEndpoint",
     "VstsSearchEndpoint",
+    "OrganizationWorkflowStatsEndpoint",
 }

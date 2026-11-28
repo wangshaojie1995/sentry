@@ -1,15 +1,15 @@
 import styled from '@emotion/styled';
 
-import UserAvatar from 'sentry/components/avatar/userAvatar';
-import CommitLink from 'sentry/components/commitLink';
+import {UserAvatar} from '@sentry/scraps/avatar';
+import {ExternalLink} from '@sentry/scraps/link';
+import {Tooltip} from '@sentry/scraps/tooltip';
+
+import {CommitLink} from 'sentry/components/commitLink';
 import type {CommitRowProps} from 'sentry/components/commitRow';
 import {formatCommitMessage} from 'sentry/components/commitRow';
-import ExternalLink from 'sentry/components/links/externalLink';
-import PanelItem from 'sentry/components/panels/panelItem';
-import TextOverflow from 'sentry/components/textOverflow';
-import {Tooltip} from 'sentry/components/tooltip';
+import {PanelItem} from 'sentry/components/panels/panelItem';
+import {TextOverflow} from 'sentry/components/textOverflow';
 import {t, tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import {useUser} from 'sentry/utils/useUser';
 
 function QuickContextCommitRow({commit}: CommitRowProps) {
@@ -20,7 +20,7 @@ function QuickContextCommitRow({commit}: CommitRowProps) {
 
   return (
     <StyledPanelItem key={commit.id} data-test-id="quick-context-commit-row">
-      <UserAvatar size={24} user={commit.author} />
+      {commit.author ? <UserAvatar size={24} user={commit.author} /> : null}
       <CommitLinks>
         {hasPullRequestURL && commit.message && (
           <Tooltip containerDisplayMode="inline" showOnlyOnOverflow title={commitMessage}>
@@ -36,7 +36,7 @@ function QuickContextCommitRow({commit}: CommitRowProps) {
           data-test-id="quick-context-commit-row-commit-link"
         >
           {tct('View commit [commitLink] by [author]', {
-            author: isUser ? t('You') : commit.author?.name ?? t('Unknown author'),
+            author: isUser ? t('You') : (commit.author?.name ?? t('Unknown author')),
             commitLink: (
               <CommitLink
                 inline
@@ -55,12 +55,12 @@ function QuickContextCommitRow({commit}: CommitRowProps) {
 const StyledPanelItem = styled(PanelItem)`
   display: flex;
   align-items: center;
-  gap: ${space(1)};
+  gap: ${p => p.theme.space.md};
   padding: 0;
   border: none;
 
   & + & {
-    margin-top: ${space(1)};
+    margin-top: ${p => p.theme.space.md};
   }
 `;
 
@@ -71,13 +71,14 @@ const CommitLinks = styled('div')`
 `;
 
 const LinkToPullRequest = styled(TextOverflow)`
-  font-size: ${p => p.theme.fontSizeLarge};
+  font-size: ${p => p.theme.font.size.lg};
   line-height: 1.2;
 `;
 
 const LinkToCommit = styled(TextOverflow)<{hasPrTitle: string | null | undefined}>`
-  font-size: ${p => (p.hasPrTitle ? p.theme.fontSizeSmall : p.theme.fontSizeLarge)};
-  color: ${p => (p.hasPrTitle ? p.theme.subText : p.theme.textColor)};
+  font-size: ${p => (p.hasPrTitle ? p.theme.font.size.sm : p.theme.font.size.lg)};
+  color: ${p =>
+    p.hasPrTitle ? p.theme.tokens.content.secondary : p.theme.tokens.content.primary};
   line-height: 1.5;
   margin: 0;
 `;

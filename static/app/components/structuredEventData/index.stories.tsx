@@ -1,26 +1,22 @@
 import {Fragment, useState} from 'react';
 
-import {addSuccessMessage} from 'sentry/actionCreators/indicator';
-import {CodeSnippet} from 'sentry/components/codeSnippet';
-import JSXNode from 'sentry/components/stories/jsxNode';
-import JSXProperty from 'sentry/components/stories/jsxProperty';
-import Matrix from 'sentry/components/stories/matrix';
-import SideBySide from 'sentry/components/stories/sideBySide';
-import StructuredEventData from 'sentry/components/structuredEventData';
-import storyBook from 'sentry/stories/storyBook';
+import {CodeBlock} from '@sentry/scraps/codeBlock';
 
-export default storyBook('StructuredEventData', story => {
+import {StructuredEventData} from 'sentry/components/structuredEventData';
+import * as Storybook from 'sentry/stories';
+
+export default Storybook.story('StructuredEventData', story => {
   story('Default', () => {
     return (
       <Fragment>
         <p>
-          The <JSXNode name="StructuredEventData" /> component is used to render event
-          data in a way that is easy grok. This includes differentiation between boolean
-          and null values, as well as rendering collapsible objects and arrays.
+          The <Storybook.JSXNode name="StructuredEventData" /> component is used to render
+          event data in a way that is easy grok. This includes differentiation between
+          boolean and null values, as well as rendering collapsible objects and arrays.
         </p>
         <StructuredEventData data="foo" />
         <StructuredEventData data={100} />
-        <StructuredEventData data={null} />
+        <StructuredEventData />
         <StructuredEventData data={false} />
         <StructuredEventData data={{foo: 'bar', arr: [1, 2, 3, 4, 5, 6]}} />
         <StructuredEventData data={['one', 2, null]} />
@@ -29,18 +25,12 @@ export default storyBook('StructuredEventData', story => {
   });
 
   story('Auto-Expanded items', () => (
-    <Matrix
+    <Storybook.PropMatrix
       propMatrix={{
         data: [
           {
             foo: 'bar',
-            'the_real_world?': {
-              the_city: {
-                the_hotel: {
-                  the_fortress: 'a pinwheel',
-                },
-              },
-            },
+            'the_real_world?': {the_city: {the_hotel: {the_fortress: 'a pinwheel'}}},
             arr5: [1, 2, 3, 4, 5],
             arr6: [1, 2, 3, 4, 5, 6],
           },
@@ -56,18 +46,12 @@ export default storyBook('StructuredEventData', story => {
   story('Manually expanded items', () => {
     const data = {
       foo: 'bar',
-      'the_real_world?': {
-        the_city: {
-          the_hotel: {
-            the_fortress: 'a pinwheel',
-          },
-        },
-      },
+      'the_real_world?': {the_city: {the_hotel: {the_fortress: 'a pinwheel'}}},
       arr5: [1, 2, 3, 4, 5],
       arr6: [1, 2, 3, 4, 5, 6],
     };
     return (
-      <SideBySide>
+      <Storybook.SideBySide>
         <div>
           <p>Nothing</p>
           <StructuredEventData data={data} initialExpandedPaths={[]} />
@@ -96,7 +80,7 @@ export default storyBook('StructuredEventData', story => {
             ]}
           />
         </div>
-      </SideBySide>
+      </Storybook.SideBySide>
     );
   });
 
@@ -110,8 +94,8 @@ export default storyBook('StructuredEventData', story => {
           scrolling list).
         </p>
         <p>
-          The <JSXProperty name="onToggleExpand" value={Function} /> callback is not
-          triggered on mount.
+          The <Storybook.JSXProperty name="onToggleExpand" value={Function} /> callback is
+          not triggered on mount.
         </p>
         <p>Current expanded state: {JSON.stringify(state, null, '\t')}</p>
         <StructuredEventData
@@ -126,9 +110,9 @@ export default storyBook('StructuredEventData', story => {
     return (
       <Fragment>
         <p>
-          The <JSXProperty name="meta" value /> property accepts the event{' '}
+          The <Storybook.JSXProperty name="meta" value /> property accepts the event{' '}
           <code>_meta</code> and can annotate filtered values with
-          <JSXProperty name="withAnnotatedText" value="true" />.
+          <Storybook.JSXProperty name="withAnnotatedText" value="true" />.
         </p>
         <StructuredEventData
           data={{obj: {foo: '[Filtered]'}}}
@@ -143,18 +127,20 @@ export default storyBook('StructuredEventData', story => {
     return (
       <Fragment>
         <p>
-          Using the <JSXProperty name="config" value /> property, you can customize when
-          and how certain data types are displayed.
+          Using the <Storybook.JSXProperty name="config" value /> property, you can
+          customize when and how certain data types are displayed.
         </p>
         <p>Input:</p>
-        <CodeSnippet language="javascript">{`data: {nil: null, bool: 'this_should_look_like_a_boolean'}`}</CodeSnippet>
+        <CodeBlock language="javascript">
+          {"data: {nil: null, bool: 'this_should_look_like_a_boolean'}"}
+        </CodeBlock>
         <p>Config:</p>
-        <CodeSnippet language="javascript">
+        <CodeBlock language="javascript">
           {`const config = {
   renderNull: () => 'nulllllll',
   isBoolean: value => value === 'this_should_look_like_a_boolean',
 }`}
-        </CodeSnippet>
+        </CodeBlock>
         <p>Output:</p>
         <StructuredEventData
           data={{nil: null, bool: 'this_should_look_like_a_boolean'}}
@@ -167,15 +153,15 @@ export default storyBook('StructuredEventData', story => {
           By default, strings within object values will render without quotes around them,
           as you can see in the example above. In order to render values with quotes (or
           any other custom formatting), you can set the <code>isString</code>
-          <JSXProperty name=" config" value /> with something like this:
+          <Storybook.JSXProperty name=" config" value /> with something like this:
         </p>
-        <CodeSnippet language="javascript">
+        <CodeBlock language="javascript">
           {`const config = {
   isString: (v: any) => {
     return typeof v === 'string';
   },
 }; `}
-        </CodeSnippet>
+        </CodeBlock>
       </Fragment>
     );
   });
@@ -184,17 +170,10 @@ export default storyBook('StructuredEventData', story => {
     return (
       <Fragment>
         <p>
-          Using the <JSXProperty name="showCopyButton" value /> property and
-          <JSXProperty name="onCopy" value /> callback, you can customize whether to show
-          a copy to clipboard button, and what happens when copy is pressed.
+          Use the <Storybook.JSXProperty name="showCopyButton" value /> property to show a
+          copy to clipboard button.
         </p>
-        <StructuredEventData
-          data={{red: 'fish', blue: 'fish'}}
-          showCopyButton
-          onCopy={() => {
-            addSuccessMessage('Copied successfully!');
-          }}
-        />
+        <StructuredEventData data={{red: 'fish', blue: 'fish'}} showCopyButton />
       </Fragment>
     );
   });

@@ -1,9 +1,9 @@
 import styled from '@emotion/styled';
+import {IconOpen} from '@sentry/icons/open';
 
-import ExternalLink from 'sentry/components/links/externalLink';
-import {IconOpen} from 'sentry/icons';
+import {ExternalLink} from '@sentry/scraps/link';
+
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import {useStatusPageList} from 'sentry/views/insights/http/queries/useStatusPageList';
 
 interface Props {
@@ -33,8 +33,8 @@ export function DomainStatusLink({domain}: Props) {
 
 const ExternalDomainLink = styled(ExternalLink)`
   display: inline-flex;
-  font-weight: ${p => p.theme.fontWeightNormal};
+  font-weight: ${p => p.theme.font.weight.sans.regular};
   align-items: center;
-  font-size: ${p => p.theme.fontSizeMedium};
-  gap: ${space(1)};
+  font-size: ${p => p.theme.font.size.md};
+  gap: ${p => p.theme.space.md};
 `;

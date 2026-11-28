@@ -1,23 +1,28 @@
 import {Fragment} from 'react';
-import cloneDeep from 'lodash/cloneDeep';
+import {useQuery, mutationOptions, useQueryClient} from '@tanstack/react-query';
+import {z} from 'zod';
+
+import {AutoSaveForm, DisplayField, FieldGroup, FormSearch} from '@sentry/scraps/form';
+import {Link} from '@sentry/scraps/link';
+import {Text} from '@sentry/scraps/text';
 
 import {updateUser} from 'sentry/actionCreators/account';
-import AvatarChooser from 'sentry/components/avatarChooser';
-import type {FormProps} from 'sentry/components/forms/form';
-import Form from 'sentry/components/forms/form';
-import JsonForm from 'sentry/components/forms/jsonForm';
-import type {FieldObject} from 'sentry/components/forms/types';
-import LoadingError from 'sentry/components/loadingError';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
-import accountDetailsFields from 'sentry/data/forms/accountDetails';
-import accountPreferencesFields from 'sentry/data/forms/accountPreferences';
-import {t} from 'sentry/locale';
-import type {User} from 'sentry/types/user';
-import type {ApiQueryKey} from 'sentry/utils/queryClient';
-import {setApiQueryData, useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
-import useOrganization from 'sentry/utils/useOrganization';
-import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
+import {AvatarChooser} from 'sentry/components/avatarChooser';
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
+import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {languages} from 'sentry/data/languages';
+import {timezoneOptions} from 'sentry/data/timezones';
+import {t, tct} from 'sentry/locale';
+import {StacktraceOrder, type User} from 'sentry/types/user';
+import {apiOptions} from 'sentry/utils/api/apiOptions';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation} from 'sentry/utils/queryClient';
+import {removeBodyTheme} from 'sentry/utils/removeBodyTheme';
+import {useOrganization} from 'sentry/utils/useOrganization';
+import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
+import {getSettingsScopeTitle} from 'sentry/views/settings/settingsScope';
+import {useSettingsV3} from 'sentry/views/settings/useSettingsV3';
 
 // The avatar endpoint ("/users/me/avatar/") returns a User-like type without `options` and other properties that are present in User
 export type ChangeAvatarUser = Omit<
@@ -36,23 +41,68 @@ export type ChangeAvatarUser = Omit<
     >
   >;
 
-const USER_ENDPOINT = '/users/me/';
-const USER_ENDPOINT_QUERY_KEY: ApiQueryKey = [USER_ENDPOINT];
+const USER_ENDPOINT = getApiUrl('/users/$userId/', {path: {userId: 'me'}});
+
+const accountDetailsSchema = z.object({
+  name: z.string().min(1, 'Name is required'),
+  username: z.string().min(1, 'Username is required'),
+  id: z.string(),
+});
+
+const languageCodes = languages.map(([code]) => code);
+type Language = (typeof languageCodes)[number];
+
+export const themeSchema = z.enum(['light', 'dark', 'system']);
+
+const preferencesSchema = z.object({
+  theme: themeSchema,
+  language: z.enum(languageCodes),
+  timezone: z.string(),
+  stacktraceOrder: z.string(),
+  defaultIssueEvent: z.string(),
+  clock24Hours: z.boolean(),
+});
+
+type Preferences = z.infer<typeof preferencesSchema>;
+
+export const THEME_OPTIONS: Array<{label: string; value: User['options']['theme']}> = [
+  {value: 'light', label: t('Light')},
+  {value: 'dark', label: t('Dark')},
+  {value: 'system', label: t('Default to system')},
+];
+
+const LANGUAGE_OPTIONS = languages.map(([value, label]) => ({value, label}));
+
+const STACKTRACE_ORDER_OPTIONS = [
+  {value: String(StacktraceOrder.DEFAULT), label: t('Default')},
+  {value: String(StacktraceOrder.MOST_RECENT_LAST), label: t('Oldest first')},
+  {value: String(StacktraceOrder.MOST_RECENT_FIRST), label: t('Newest first')},
+];
+
+const DEFAULT_ISSUE_EVENT_OPTIONS = [
+  {value: 'recommended', label: t('Recommended')},
+  {value: 'latest', label: t('Latest')},
+  {value: 'oldest', label: t('Oldest')},
+];
+
+const userOptions = apiOptions.as<User>()('/users/$userId/', {
+  path: {userId: 'me'},
+  staleTime: 0,
+});
 
 function AccountDetails() {
+  const settingsV3 = useSettingsV3();
   const organization = useOrganization({allowNull: true});
+  // The theme field moves to the Appearance page when theme variants are on
+  const hasThemeVariants = organization?.features.includes('theme-variants') ?? false;
+  const title = settingsV3 ? t('General') : t('Account Details');
   const queryClient = useQueryClient();
-  const {
-    data: user,
-    isPending,
-    isError,
-    refetch,
-  } = useApiQuery<User>(USER_ENDPOINT_QUERY_KEY, {staleTime: 0});
+  const {data: user, isPending, isError, refetch} = useQuery(userOptions);
 
   if (isPending) {
     return (
       <Fragment>
-        <SettingsPageHeader title={t('Account Details')} />
+        <SettingsPageHeader title={title} />
         <LoadingIndicator />
       </Fragment>
     );
@@ -67,56 +117,256 @@ function AccountDetails() {
     // No components listen to the ConfigStore, they just access it directly
     updateUser(userData);
     // We need to update the state, because AvatarChooser is using it,
-    // otherwise it will flick
-    setApiQueryData(queryClient, USER_ENDPOINT_QUERY_KEY, userData);
+    // otherwise it will flick.
+    // Use an updater function to merge with existing data because the avatar
+    // endpoint returns a partial `User` without `options` and other fields.
+    queryClient.setQueryData(userOptions.queryKey, response => {
+      if (!response) {
+        return {json: userData as User, headers: {}};
+      }
+      return {
+        ...response,
+        json: {
+          ...response.json,
+          ...userData,
+          options: {...response.json.options, ...userData.options},
+        },
+      };
+    });
   };
 
-  const formCommonProps: Partial<FormProps> = {
-    apiEndpoint: USER_ENDPOINT,
-    apiMethod: 'PUT',
-    allowUndo: true,
-    saveOnBlur: true,
-    onSubmitSuccess: handleSubmitSuccess,
-  };
-
-  const formConfig = cloneDeep(accountDetailsFields);
-
-  const userIdField: FieldObject = {
-    name: 'userId',
-    type: 'string',
-    disabled: true,
-    label: t('User ID'),
-    setValue(_, _name) {
-      return user.id;
+  const userMutationOptions = mutationOptions({
+    mutationFn: (data: Partial<User>) => {
+      return fetchMutation<User>({method: 'PUT', url: USER_ENDPOINT, data});
     },
-    help: `The unique identifier for your account. It cannot be modified.`,
-  };
+    onSuccess: data => {
+      handleSubmitSuccess(data);
+    },
+  });
 
-  formConfig[0]!.fields = [...formConfig[0]!.fields, userIdField];
+  const userOptionsMutationOptions = mutationOptions({
+    mutationFn: (data: Partial<Preferences>) => {
+      return fetchMutation<User>({
+        method: 'PUT',
+        url: USER_ENDPOINT,
+        data: {options: data},
+      });
+    },
+    onSuccess: data => {
+      handleSubmitSuccess(data);
+    },
+  });
+
+  const themeMutationOptions = mutationOptions({
+    mutationFn: (data: Partial<Preferences>) => {
+      return fetchMutation<User>({
+        method: 'PUT',
+        url: USER_ENDPOINT,
+        data: {options: data},
+      });
+    },
+    onSuccess: data => {
+      handleSubmitSuccess(data);
+      removeBodyTheme();
+    },
+  });
 
   return (
     <Fragment>
-      <SentryDocumentTitle title={t('Account Details')} />
-      <SettingsPageHeader title={t('Account Details')} />
-      <Form initialData={user} {...formCommonProps}>
-        <JsonForm forms={formConfig} additionalFieldProps={{user}} />
-      </Form>
-      <Form initialData={user.options} {...formCommonProps}>
-        <JsonForm
-          forms={accountPreferencesFields}
-          additionalFieldProps={{
-            user,
-            organization,
-          }}
-        />
-      </Form>
+      <SentryDocumentTitle
+        title={settingsV3 ? getSettingsScopeTitle('account') : t('Account Details')}
+      />
+      <SettingsPageHeader title={title} />
+      <FormSearch route="/settings/account/details/">
+        <FieldGroup title={t('Account Details')}>
+          <AutoSaveForm
+            name="name"
+            schema={accountDetailsSchema}
+            initialValue={user.name}
+            mutationOptions={userMutationOptions}
+          >
+            {field => (
+              <field.Layout.Row label={t('Name')} hintText={t('Your full name')} required>
+                <field.Input
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                  placeholder="e.g. John Doe"
+                />
+              </field.Layout.Row>
+            )}
+          </AutoSaveForm>
+
+          {user.email !== user.username && (
+            <AutoSaveForm
+              name="username"
+              schema={accountDetailsSchema}
+              initialValue={user.username}
+              mutationOptions={userMutationOptions}
+            >
+              {field => (
+                <field.Layout.Row label={t('Username')} required>
+                  <field.Input
+                    value={field.state.value}
+                    onChange={field.handleChange}
+                    placeholder="e.g. name@example.com"
+                    disabled={user.isManaged}
+                  />
+                </field.Layout.Row>
+              )}
+            </AutoSaveForm>
+          )}
+
+          <AutoSaveForm
+            name="id"
+            schema={accountDetailsSchema}
+            initialValue={user.id}
+            mutationOptions={userMutationOptions}
+          >
+            {field => (
+              <field.Layout.Row
+                label={t('User ID')}
+                hintText={t(
+                  'The unique identifier for your account. It cannot be modified.'
+                )}
+              >
+                <field.Input
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                  disabled
+                />
+              </field.Layout.Row>
+            )}
+          </AutoSaveForm>
+        </FieldGroup>
+
+        <FieldGroup title={t('Preferences')}>
+          {hasThemeVariants ? (
+            // We'll eventually remove this link once people know where to find theme settings
+            <DisplayField.Row label={t('Theme')}>
+              <Text>
+                {tct('Theme settings moved to [link:Appearance].', {
+                  link: <Link to="/settings/account/appearance/" />,
+                })}
+              </Text>
+            </DisplayField.Row>
+          ) : (
+            <AutoSaveForm
+              name="theme"
+              schema={preferencesSchema}
+              initialValue={user.options.theme}
+              mutationOptions={themeMutationOptions}
+            >
+              {field => (
+                <field.Layout.Row
+                  label={t('Theme')}
+                  hintText={t(
+                    "Select your theme preference. It can be synced to your system's theme, always light mode, or always dark mode."
+                  )}
+                >
+                  <field.Select
+                    value={field.state.value}
+                    onChange={field.handleChange}
+                    options={THEME_OPTIONS}
+                  />
+                </field.Layout.Row>
+              )}
+            </AutoSaveForm>
+          )}
+
+          <AutoSaveForm
+            name="language"
+            schema={preferencesSchema}
+            initialValue={user.options.language as Language}
+            mutationOptions={userOptionsMutationOptions}
+          >
+            {field => (
+              <field.Layout.Row label={t('Language')}>
+                <field.Select
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                  options={LANGUAGE_OPTIONS}
+                />
+              </field.Layout.Row>
+            )}
+          </AutoSaveForm>
+
+          <AutoSaveForm
+            name="timezone"
+            schema={preferencesSchema}
+            initialValue={user.options.timezone}
+            mutationOptions={userOptionsMutationOptions}
+          >
+            {field => (
+              <field.Layout.Row label={t('Timezone')}>
+                <field.Select
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                  options={timezoneOptions}
+                />
+              </field.Layout.Row>
+            )}
+          </AutoSaveForm>
+
+          <AutoSaveForm
+            name="clock24Hours"
+            schema={preferencesSchema}
+            initialValue={user.options.clock24Hours}
+            mutationOptions={userOptionsMutationOptions}
+          >
+            {field => (
+              <field.Layout.Row label={t('Use a 24-hour clock')}>
+                <field.Switch checked={field.state.value} onChange={field.handleChange} />
+              </field.Layout.Row>
+            )}
+          </AutoSaveForm>
+
+          <AutoSaveForm
+            name="stacktraceOrder"
+            schema={preferencesSchema}
+            initialValue={String(user.options.stacktraceOrder)}
+            mutationOptions={userOptionsMutationOptions}
+          >
+            {field => (
+              <field.Layout.Row
+                label={t('Stack Trace Order')}
+                hintText={t('Choose the default ordering of frames in stack traces')}
+              >
+                <field.Select
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                  options={STACKTRACE_ORDER_OPTIONS}
+                />
+              </field.Layout.Row>
+            )}
+          </AutoSaveForm>
+
+          <AutoSaveForm
+            name="defaultIssueEvent"
+            schema={preferencesSchema}
+            initialValue={user.options.defaultIssueEvent}
+            mutationOptions={userOptionsMutationOptions}
+          >
+            {field => (
+              <field.Layout.Row
+                label={t('Default Issue Event')}
+                hintText={t('Choose what event gets displayed by default')}
+              >
+                <field.Select
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                  options={DEFAULT_ISSUE_EVENT_OPTIONS}
+                />
+              </field.Layout.Row>
+            )}
+          </AutoSaveForm>
+        </FieldGroup>
+      </FormSearch>
       <AvatarChooser
         endpoint="/users/me/avatar/"
+        supportedTypes={['letter_avatar', 'gravatar', 'upload']}
         model={user}
-        onSave={resp => {
-          handleSubmitSuccess(resp as ChangeAvatarUser);
-        }}
-        isUser
+        type="user"
+        onSave={resp => handleSubmitSuccess(resp as ChangeAvatarUser)}
       />
     </Fragment>
   );

@@ -1,0 +1,72 @@
+import {useMemo} from 'react';
+
+import {OrderBy} from 'sentry/components/events/featureFlags/utils';
+import type {Group} from 'sentry/types/group';
+import type {GroupTag} from 'sentry/views/issueDetails/groupTags/useGroupTags';
+
+import {useGroupFeatureFlags} from './useGroupFeatureFlags';
+
+interface Props {
+  environments: string[];
+  group: Group;
+  orderBy: OrderBy;
+  search: string;
+}
+
+interface Response {
+  allGroupFlagCount: number;
+  displayFlags: GroupTag[];
+  isError: boolean;
+  isPending: boolean;
+  refetch: () => void;
+}
+
+export function useGroupFlagDrawerData({
+  environments,
+  group,
+  orderBy,
+  search,
+}: Props): Response {
+  // Fetch the base flag data
+  const {
+    data: groupFlags = [],
+    isError: isFlagsError,
+    isPending: isFlagsPending,
+    refetch: refetchFlags,
+  } = useGroupFeatureFlags({groupId: group.id, environment: environments});
+
+  const filteredFlags = useMemo(() => {
+    const searchLower = search.toLowerCase();
+    return groupFlags.filter(flag => {
+      return (
+        flag.name.includes(searchLower) ||
+        flag.key.includes(searchLower) ||
+        flag.topValues.some(tv => tv.value?.toLowerCase().includes(searchLower))
+      );
+    });
+  }, [groupFlags, search]);
+
+  const displayFlags = useMemo(() => {
+    if (orderBy === OrderBy.A_TO_Z) {
+      return filteredFlags.toSorted((a, b) => a.key.localeCompare(b.key));
+    }
+    if (orderBy === OrderBy.Z_TO_A) {
+      return filteredFlags.toSorted((a, b) => b.key.localeCompare(a.key));
+    }
+    if (orderBy === OrderBy.OLDEST) {
+      return Array.from(filteredFlags).reverse();
+    }
+    // orderBy === OrderBy.NEWEST
+    return filteredFlags;
+  }, [filteredFlags, orderBy]);
+
+  return {
+    allGroupFlagCount: groupFlags.length,
+    displayFlags,
+    isError: isFlagsError,
+    isPending: isFlagsPending,
+    refetch: () => {
+      refetchFlags();
+    },
+  };
+}

@@ -1,16 +1,30 @@
-from unittest.mock import patch
+import re
+from collections.abc import Sequence
+from unittest.mock import MagicMock, patch
 
 import orjson
+import responses
 from django.core import mail
-from django.core.mail.message import EmailMultiAlternatives
+from django.core.mail.message import EmailMessage, EmailMultiAlternatives
+from django.db.models import F
 from slack_sdk.web import SlackResponse
 
 from sentry.models.activity import Activity
+from sentry.models.group import Group
+from sentry.models.groupowner import GroupOwner, GroupOwnerType
+from sentry.models.organization import Organization
+from sentry.models.project import Project
+from sentry.models.team import Team
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.skips import requires_snuba
 from sentry.types.activity import ActivityType
+from sentry.users.models.user import User
 
 pytestmark = [requires_snuba]
+
+# Test addresses have no Gravatar, so the real lookup returns 404 and the email
+# falls back to a letter avatar.
+GRAVATAR_AVATAR_URL = re.compile(r"https://gravatar\.com/avatar/")
 
 
 @patch(
@@ -26,27 +40,43 @@ pytestmark = [requires_snuba]
     ),
 )
 class AssignedNotificationAPITest(APITestCase):
-    def validate_email(self, outbox, index, email, txt_msg, html_msg):
+    def validate_email(
+        self,
+        outbox: Sequence[EmailMessage | EmailMultiAlternatives],
+        index: int,
+        email: str,
+        txt_msg: str,
+        html_msg: str,
+    ) -> None:
         msg = outbox[index]
         assert msg.to == [email]
         assert isinstance(msg, EmailMultiAlternatives)
         # check the txt version
         assert txt_msg in msg.body
         # check the html version
-        assert isinstance(msg.alternatives[0][0], str)
-        assert html_msg in msg.alternatives[0][0]
+        alt0 = msg.alternatives[0][0]
+        assert isinstance(alt0, str)
+        assert html_msg in alt0
 
-    def validate_slack_message(self, msg, group, project, user_id, mock_post, index=0):
+    def validate_slack_message(
+        self,
+        msg: str,
+        group: Group,
+        project: Project,
+        user_id: int,
+        mock_post: MagicMock,
+        index: int = 0,
+    ) -> None:
         blocks = orjson.loads(mock_post.call_args_list[index].kwargs["blocks"])
         fallback_text = mock_post.call_args_list[index].kwargs["text"]
         assert fallback_text == msg
 
         assert group.title in blocks[1]["text"]["text"]
-        assert project.slug in blocks[-2]["elements"][0]["text"]
+        assert project.slug in blocks[-1]["elements"][0]["text"]
         channel = mock_post.call_args_list[index].kwargs["channel"]
         assert channel == str(user_id)
 
-    def setup_user(self, user, team):
+    def setup_user(self, user: User, team: Team) -> None:
         member = self.create_member(user=user, organization=self.organization, role="member")
         self.create_team_membership(team, member, role="admin")
         self.create_user_option(user=user, key="self_notifications", value="1")
@@ -56,7 +86,7 @@ class AssignedNotificationAPITest(APITestCase):
             user=user, identity_provider=self.provider, external_id=user.id
         )
 
-    def setUp(self):
+    def setUp(self) -> None:
         super().setUp()
         self.integration = self.create_integration(
             organization=self.organization,
@@ -73,7 +103,7 @@ class AssignedNotificationAPITest(APITestCase):
 
         self.login_as(self.user)
 
-    def test_sends_assignment_notification(self, mock_post):
+    def test_sends_assignment_notification(self, mock_post: MagicMock) -> None:
         """
         Test that an email AND Slack notification are sent with
         the expected values when an issue is assigned.
@@ -82,7 +112,7 @@ class AssignedNotificationAPITest(APITestCase):
         self.setup_user(user, self.team)
         self.login_as(user)
 
-        url = f"/api/0/issues/{self.group.id}/"
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{self.group.id}/"
         with self.tasks():
             response = self.client.put(url, format="json", data={"assignedTo": user.username})
         assert response.status_code == 200, response.content
@@ -92,17 +122,275 @@ class AssignedNotificationAPITest(APITestCase):
         # check the txt version
         assert f"assigned {self.group.qualified_short_id} to themselves" in msg.body
         # check the html version
-        assert isinstance(msg.alternatives[0][0], str)
-        assert f"{self.group.qualified_short_id}</a> to themselves</p>" in msg.alternatives[0][0]
+        alt0 = msg.alternatives[0][0]
+        assert isinstance(alt0, str)
+        assert f"{self.group.qualified_short_id}</a> to themselves</p>" in alt0
 
         blocks = orjson.loads(mock_post.call_args.kwargs["blocks"])
         fallback_text = mock_post.call_args.kwargs["text"]
-
         assert fallback_text == f"Issue assigned to {user.get_display_name()} by themselves"
         assert self.group.title in blocks[1]["text"]["text"]
-        assert self.project.slug in blocks[-2]["elements"][0]["text"]
+        assert self.project.slug in blocks[-1]["elements"][0]["text"]
 
-    def test_sends_reassignment_notification_user(self, mock_post):
+    @responses.activate
+    def test_sends_assignment_notification_with_suspect_commits(self, mock_post: MagicMock) -> None:
+        """
+        Test that suspect commits are included in assignment notification emails
+        when GroupOwner records exist.
+        """
+        responses.add(responses.GET, GRAVATAR_AVATAR_URL, status=404)
+        user = self.create_user()
+        self.setup_user(user, self.team)
+        self.login_as(user)
+
+        # Create a repository and commit for suspect commit testing
+        repo = self.create_repo(
+            project=self.project,
+            name="example/repo",
+        )
+        commit = self.create_commit(
+            project=self.project,
+            repo=repo,
+            author=self.create_commit_author(project=self.project, user=user),
+            key="abc123def456",
+            message="feat: Add new feature\n\nThis is a longer commit message with details.",
+        )
+
+        # Create a GroupOwner record for suspect commit
+        GroupOwner.objects.create(
+            group=self.group,
+            user_id=user.id,
+            project=self.project,
+            organization=self.organization,
+            type=GroupOwnerType.SUSPECT_COMMIT.value,
+            context={"commitId": commit.id},
+        )
+
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{self.group.id}/"
+        with self.tasks():
+            response = self.client.put(url, format="json", data={"assignedTo": user.username})
+        assert response.status_code == 200, response.content
+
+        msg = mail.outbox[0]
+        assert isinstance(msg, EmailMultiAlternatives)
+
+        # Check that suspect commits appear in plain text email
+        assert "Suspect Commits" in msg.body
+        assert "feat: Add new feature" in msg.body  # commit subject
+        assert "abc123d" in msg.body  # shortened commit ID
+        assert user.get_display_name() in msg.body  # commit author
+
+        # Check that suspect commits appear in HTML email
+        html_content = msg.alternatives[0][0]
+        assert isinstance(html_content, str)
+        assert "Suspect Commits" in html_content
+        assert "feat: Add new feature" in html_content  # commit subject
+        assert "abc123d" in html_content  # shortened commit ID
+        assert user.get_display_name() in html_content  # commit author
+
+    def test_sends_assignment_notification_without_suspect_commits(
+        self, mock_post: MagicMock
+    ) -> None:
+        """
+        Test that assignment notifications work normally when no suspect commits exist.
+        """
+        user = self.create_user()
+        self.setup_user(user, self.team)
+        self.login_as(user)
+
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{self.group.id}/"
+        with self.tasks():
+            response = self.client.put(url, format="json", data={"assignedTo": user.username})
+        assert response.status_code == 200, response.content
+
+        msg = mail.outbox[0]
+        assert isinstance(msg, EmailMultiAlternatives)
+
+        # Check that no suspect commits section appears
+        assert "Suspect Commits" not in msg.body
+        html_content = msg.alternatives[0][0]
+        assert isinstance(html_content, str)
+        assert "Suspect Commits" not in html_content
+
+        # But assignment notification should still work
+        assert f"assigned {self.group.qualified_short_id} to themselves" in msg.body
+
+    def test_enhanced_privacy_hides_suspect_commits_in_emails(self, mock_post: MagicMock) -> None:
+        user = self.create_user()
+        self.setup_user(user, self.team)
+        self.login_as(user)
+
+        repo = self.create_repo(
+            project=self.project,
+            name="example/repo",
+        )
+        commit = self.create_commit(
+            project=self.project,
+            repo=repo,
+            author=self.create_commit_author(project=self.project, user=user),
+            key="abc123def456",
+            message="feat: Add new feature\n\nThis is a longer commit message with details.",
+        )
+        GroupOwner.objects.create(
+            group=self.group,
+            user_id=user.id,
+            project=self.project,
+            organization=self.organization,
+            type=GroupOwnerType.SUSPECT_COMMIT.value,
+            context={"commitId": commit.id},
+        )
+
+        # Enable enhanced privacy flag
+        self.organization.update(flags=F("flags").bitor(Organization.flags.enhanced_privacy))
+        self.organization.refresh_from_db()
+        assert getattr(self.organization.flags, "enhanced_privacy").is_set is True
+
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{self.group.id}/"
+        with self.tasks():
+            response = self.client.put(url, format="json", data={"assignedTo": user.username})
+        assert response.status_code == 200, response.content
+
+        msg = mail.outbox[0]
+        assert isinstance(msg, EmailMultiAlternatives)
+
+        assert "Suspect Commits" not in msg.body  # plaintext version
+        assert "feat: Add new feature" not in msg.body  # commit subject should not appear
+        assert "abc123d" not in msg.body  # shortened commit ID should not appear
+
+        html_content = msg.alternatives[0][0]
+        assert isinstance(html_content, str)
+        assert "Suspect Commits" not in html_content  # HTML version
+        assert "feat: Add new feature" not in html_content  # commit subject should not appear
+        assert "abc123d" not in html_content  # shortened commit ID should not appear
+
+        # assignment notification should still work normally
+        assert f"assigned {self.group.qualified_short_id} to themselves" in msg.body
+
+    @responses.activate
+    def test_enhanced_privacy_default_shows_suspect_commits_in_emails(
+        self, mock_post: MagicMock
+    ) -> None:
+        """
+        Test that suspect commits are shown by default in assignment notification emails
+        when enhanced privacy is not set.
+        """
+        responses.add(responses.GET, GRAVATAR_AVATAR_URL, status=404)
+        user = self.create_user()
+        self.setup_user(user, self.team)
+        self.login_as(user)
+
+        repo = self.create_repo(
+            project=self.project,
+            name="example/repo",
+        )
+        commit = self.create_commit(
+            project=self.project,
+            repo=repo,
+            author=self.create_commit_author(project=self.project, user=user),
+            key="abc123def456",
+            message="feat: Add new feature\n\nThis is a longer commit message with details.",
+        )
+        GroupOwner.objects.create(
+            group=self.group,
+            user_id=user.id,
+            project=self.project,
+            organization=self.organization,
+            type=GroupOwnerType.SUSPECT_COMMIT.value,
+            context={"commitId": commit.id},
+        )
+
+        assert getattr(self.organization.flags, "enhanced_privacy").is_set is False
+
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{self.group.id}/"
+        with self.tasks():
+            response = self.client.put(url, format="json", data={"assignedTo": user.username})
+        assert response.status_code == 200, response.content
+
+        msg = mail.outbox[0]
+        assert isinstance(msg, EmailMultiAlternatives)
+
+        assert "Suspect Commits" in msg.body  # plaintext version
+        assert "feat: Add new feature" in msg.body  # commit subject should appear
+        assert "abc123d" in msg.body  # shortened commit ID should appear
+
+        html_content = msg.alternatives[0][0]
+        assert isinstance(html_content, str)
+        assert "Suspect Commits" in html_content  # HTML version
+        assert "feat: Add new feature" in html_content  # commit subject should appear
+        assert "abc123d" in html_content  # shortened commit ID should appear
+
+        # assignment notification should still work normally
+        assert f"assigned {self.group.qualified_short_id} to themselves" in msg.body
+
+    @responses.activate
+    def test_sends_assignment_notification_with_multiple_suspect_commits(
+        self, mock_post: MagicMock
+    ) -> None:
+        """
+        Test that when multiple suspect commits exist, the most recent one is displayed in notifications.
+        """
+        responses.add(responses.GET, GRAVATAR_AVATAR_URL, status=404)
+        user1 = self.create_user(name="Alice", email="alice@example.com")
+        user2 = self.create_user(name="Bob", email="bob@example.com")
+        self.setup_user(user1, self.team)
+        self.login_as(user1)
+
+        # Create a repository and multiple commits
+        repo = self.create_repo(
+            project=self.project,
+            name="example/repo",
+        )
+        commit1 = self.create_commit(
+            project=self.project,
+            repo=repo,
+            author=self.create_commit_author(project=self.project, user=user1),
+            key="abc123def456",
+            message="feat: Add feature A",
+        )
+        commit2 = self.create_commit(
+            project=self.project,
+            repo=repo,
+            author=self.create_commit_author(project=self.project, user=user2),
+            key="def456ghi789",
+            message="fix: Bug fix for feature A",
+        )
+
+        # Create GroupOwner records for both commits
+        GroupOwner.objects.create(
+            group=self.group,
+            user_id=user1.id,
+            project=self.project,
+            organization=self.organization,
+            type=GroupOwnerType.SUSPECT_COMMIT.value,
+            context={"commitId": commit1.id},
+        )
+        GroupOwner.objects.create(
+            group=self.group,
+            user_id=user2.id,
+            project=self.project,
+            organization=self.organization,
+            type=GroupOwnerType.SUSPECT_COMMIT.value,
+            context={"commitId": commit2.id},
+        )
+
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{self.group.id}/"
+        with self.tasks():
+            response = self.client.put(url, format="json", data={"assignedTo": user1.username})
+        assert response.status_code == 200, response.content
+
+        msg = mail.outbox[0]
+        assert isinstance(msg, EmailMultiAlternatives)
+
+        # Check that only the most recent commit appears (commit2 since it was created later)
+        assert "Suspect Commits" in msg.body
+        assert "fix: Bug fix for feature A" in msg.body  # This is the more recent commit
+        assert "def456g" in msg.body
+        assert "Bob" in msg.body
+
+        # The earlier commit should not appear
+        assert "feat: Add feature A" not in msg.body
+
+    def test_sends_reassignment_notification_user(self, mock_post: MagicMock) -> None:
         """Test that if a user is assigned to an issue and then the issue is reassigned to a different user
         that the original assignee receives an unassignment notification as well as the new assignee
         receiving an assignment notification"""
@@ -112,7 +400,7 @@ class AssignedNotificationAPITest(APITestCase):
         self.setup_user(user2, self.team)
         self.login_as(user1)
 
-        url = f"/api/0/issues/{self.group.id}/"
+        url = f"/api/0/organizations/{self.organization.slug}/issues/{self.group.id}/"
 
         # assign to user 1
         with self.tasks():
@@ -122,7 +410,12 @@ class AssignedNotificationAPITest(APITestCase):
                 data={"assignedTo": user1.username, "assignedBy": user1.username},
             )
         assert response.status_code == 200, response.content
-        data = {"assignee": str(user1.id), "assigneeEmail": user1.email, "assigneeType": "user"}
+        data = {
+            "assignee": str(user1.id),
+            "assigneeEmail": user1.email,
+            "assigneeName": user1.name,
+            "assigneeType": "user",
+        }
         assert Activity.objects.filter(
             group_id=self.group.id, type=ActivityType.ASSIGNED.value, user_id=user1.id, data=data
         ).exists()
@@ -143,7 +436,12 @@ class AssignedNotificationAPITest(APITestCase):
                 data={"assignedTo": user2.username, "assignedBy": user1.username},
             )
         assert response.status_code == 200, response.content
-        data = {"assignee": str(user2.id), "assigneeEmail": user2.email, "assigneeType": "user"}
+        data = {
+            "assignee": str(user2.id),
+            "assigneeEmail": user2.email,
+            "assigneeName": user2.name,
+            "assigneeType": "user",
+        }
         assert Activity.objects.filter(
             group_id=self.group.id, type=ActivityType.ASSIGNED.value, user_id=user1.id, data=data
         ).exists()
@@ -161,7 +459,7 @@ class AssignedNotificationAPITest(APITestCase):
         self.validate_slack_message(msg, self.group, self.project, user1.id, mock_post, index=1)
         self.validate_slack_message(msg, self.group, self.project, user2.id, mock_post, index=2)
 
-    def test_sends_reassignment_notification_team(self, mock_post):
+    def test_sends_reassignment_notification_team(self, mock_post: MagicMock) -> None:
         """Test that if a team is assigned to an issue and then the issue is reassigned to a different team
         that the originally assigned team receives an unassignment notification as well as the new assigned
         team receiving an assignment notification"""
@@ -180,7 +478,7 @@ class AssignedNotificationAPITest(APITestCase):
 
         self.login_as(user1)
 
-        url = f"/api/0/issues/{group.id}/"
+        url = f"/api/0/organizations/{group.organization.slug}/issues/{group.id}/"
 
         # assign to team1
         with self.tasks():
@@ -190,7 +488,12 @@ class AssignedNotificationAPITest(APITestCase):
                 data={"assignedTo": f"team:{team1.id}", "assignedBy": self.user.username},
             )
         assert response.status_code == 200, response.content
-        data = {"assignee": str(team1.id), "assigneeEmail": None, "assigneeType": "team"}
+        data = {
+            "assignee": str(team1.id),
+            "assigneeEmail": None,
+            "assigneeName": team1.name,
+            "assigneeType": "team",
+        }
         assert Activity.objects.filter(
             group_id=group.id, user_id=user1.id, type=ActivityType.ASSIGNED.value, data=data
         ).exists()
@@ -213,7 +516,12 @@ class AssignedNotificationAPITest(APITestCase):
                 data={"assignedTo": f"team:{team2.id}", "assignedBy": self.user.username},
             )
         assert response.status_code == 200, response.content
-        data = {"assignee": str(team2.id), "assigneeEmail": None, "assigneeType": "team"}
+        data = {
+            "assignee": str(team2.id),
+            "assigneeEmail": None,
+            "assigneeName": team2.name,
+            "assigneeType": "team",
+        }
         assert Activity.objects.filter(
             group_id=group.id, user_id=user1.id, type=ActivityType.ASSIGNED.value, data=data
         ).exists()

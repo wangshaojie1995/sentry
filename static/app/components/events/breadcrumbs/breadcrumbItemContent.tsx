@@ -2,10 +2,10 @@ import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
 import {openNavigateToExternalLinkModal} from 'sentry/actionCreators/modal';
+import {AnsiText} from 'sentry/components/ansiText';
 import {AnnotatedText} from 'sentry/components/events/meta/annotatedText';
 import {StructuredData} from 'sentry/components/structuredEventData';
-import Timeline from 'sentry/components/timeline';
-import {space} from 'sentry/styles/space';
+import {Timeline} from 'sentry/components/timeline';
 import {
   BreadcrumbMessageFormat,
   BreadcrumbType,
@@ -14,8 +14,9 @@ import {
   type BreadcrumbTypeNavigation,
   type RawCrumb,
 } from 'sentry/types/breadcrumbs';
-import {defined} from 'sentry/utils';
-import {isUrl} from 'sentry/utils/string/isUrl';
+import {hasAnsi} from 'sentry/utils/ansiEscapeCodes';
+import {defined} from 'sentry/utils/defined';
+import {isValidUrl} from 'sentry/utils/string/isValidUrl';
 import {usePrismTokens} from 'sentry/utils/usePrismTokens';
 
 const DEFAULT_STRUCTURED_DATA_PROPS = {
@@ -24,15 +25,13 @@ const DEFAULT_STRUCTURED_DATA_PROPS = {
   withOnlyFormattedText: true,
 };
 
-const MESSAGE_PREVIEW_CHAR_LIMIT = 200;
-
 interface BreadcrumbItemContentProps {
   breadcrumb: RawCrumb;
   fullyExpanded?: boolean;
   meta?: Record<string, any>;
 }
 
-export default function BreadcrumbItemContent({
+export function BreadcrumbItemContent({
   breadcrumb: bc,
   meta,
   fullyExpanded = true,
@@ -47,29 +46,28 @@ export default function BreadcrumbItemContent({
 
   const defaultMessage = defined(bc.message) ? (
     <BreadcrumbText>
-      {fullyExpanded ? (
-        <StructuredData
-          value={bc.message}
-          meta={meta?.message}
-          {...structuredDataProps}
-        />
+      {!meta?.message && hasAnsi(bc.message) ? (
+        <AnsiText>{bc.message}</AnsiText>
       ) : (
         <StructuredData
-          value={
-            bc.message.length > MESSAGE_PREVIEW_CHAR_LIMIT
-              ? bc.message.substring(0, MESSAGE_PREVIEW_CHAR_LIMIT) + '\u2026'
-              : bc.message
-          }
-          // Note: Annotations applying to trimmed content will not be applied.
+          value={bc.message}
           meta={meta?.message}
           {...structuredDataProps}
         />
       )}
     </BreadcrumbText>
   ) : null;
-  const defaultData = defined(bc.data) ? (
+
+  const cleanedBreadcrumbData = cleanBreadcrumbData(bc.data);
+
+  const defaultData = defined(cleanedBreadcrumbData) ? (
     <Timeline.Data>
-      <StructuredData value={bc.data} meta={meta?.data} {...structuredDataProps} />
+      <StructuredData
+        value={cleanedBreadcrumbData}
+        meta={meta?.data}
+        {...structuredDataProps}
+        forceDefaultExpand={!shouldCollapseData(bc, cleanedBreadcrumbData)}
+      />
     </Timeline.Data>
   ) : null;
 
@@ -124,14 +122,19 @@ function HTTPCrumbContent({
   structuredDataProps: typeof DEFAULT_STRUCTURED_DATA_PROPS;
   meta?: Record<string, any>;
 }) {
-  const {method, url, status_code: statusCode, ...otherData} = breadcrumb?.data ?? {};
-  const isValidUrl = !meta && defined(url) && isUrl(url);
+  const {
+    method,
+    url,
+    status_code: statusCode,
+    ...otherData
+  } = cleanBreadcrumbData(breadcrumb?.data) ?? {};
+  const showUrlAsLink = !meta && defined(url) && isValidUrl(url);
   return (
     <Fragment>
       {children}
       <BreadcrumbText>
         {defined(method) && `${method}: `}
-        {isValidUrl ? (
+        {showUrlAsLink ? (
           <Link
             role="link"
             onClick={() => openNavigateToExternalLinkModal({linkText: url})}
@@ -145,7 +148,12 @@ function HTTPCrumbContent({
       </BreadcrumbText>
       {Object.keys(otherData).length > 0 ? (
         <Timeline.Data>
-          <StructuredData value={otherData} meta={meta?.data} {...structuredDataProps} />
+          <StructuredData
+            value={otherData}
+            meta={meta?.data}
+            {...structuredDataProps}
+            forceDefaultExpand={!shouldCollapseData(breadcrumb, otherData)}
+          />
         </Timeline.Data>
       ) : null}
     </Fragment>
@@ -180,6 +188,20 @@ function SQLCrumbContent({
   );
 }
 
+const formatValue = (val: unknown): string => {
+  if (val === null || val === undefined) {
+    return '';
+  }
+  if (Array.isArray(val)) {
+    // Array might contain objects
+    return val.map(item => formatValue(item)).join(', ');
+  }
+  if (typeof val === 'object') {
+    return JSON.stringify(val);
+  }
+  return `${val as string | number}`;
+};
+
 function ExceptionCrumbContent({
   breadcrumb,
   meta,
@@ -192,11 +214,16 @@ function ExceptionCrumbContent({
   meta?: Record<string, any>;
 }) {
   const {type, value, ...otherData} = breadcrumb?.data ?? {};
+
+  const hasValue = value !== null && value !== undefined && value !== '';
+  const formattedValue = hasValue ? formatValue(value) : '';
+
   return (
     <Fragment>
       <BreadcrumbText>
-        {type && type}
-        {type ? value && `: ${value}` : value && value}
+        {type ? type : null}
+        {type && hasValue ? ': ' : null}
+        {hasValue ? <AnsiText>{formattedValue}</AnsiText> : null}
       </BreadcrumbText>
       {children}
       {Object.keys(otherData).length > 0 ? (
@@ -208,8 +235,58 @@ function ExceptionCrumbContent({
   );
 }
 
+function cleanBreadcrumbData<B extends Record<string, any> | undefined | null>(
+  breadcrumbData: B
+): B {
+  if (!breadcrumbData) {
+    return breadcrumbData;
+  }
+
+  const cleanedBreadcrumbData = {...breadcrumbData};
+
+  // The JS SDK emits the __span property since forever (3+ years).
+  // Originally it was introduced to potentially be able to go from the breadcrumb to a particular span within a trace.
+  // Up until now, this link wasn't built. Showing the span property is extremely noisy within the interface so we hide it.
+  // We can at any point in time use this data again to link to a trace, however, to be able to link to a trace we need to be sure that the trace actually exists.
+  if ('__span' in cleanedBreadcrumbData) {
+    delete cleanedBreadcrumbData.__span;
+  }
+
+  return cleanedBreadcrumbData;
+}
+
+/**
+ * Collapse data that only has fields the JS SDKs add on their own.
+ */
+function shouldCollapseData(breadcrumb: RawCrumb, data: Record<string, any>): boolean {
+  const onlyHas = (...keys: string[]) =>
+    Object.keys(data).every(key => keys.includes(key));
+
+  // The message is the arguments joined, except objects become "[object Object]"
+  if (breadcrumb.category === 'console') {
+    const args = data.arguments ?? [];
+    return (
+      onlyHas('logger', 'arguments') &&
+      Array.isArray(args) &&
+      args.every(arg => typeof arg !== 'object' || arg === null)
+    );
+  }
+
+  // The component name is already in the message
+  if (breadcrumb.category?.startsWith('ui.')) {
+    return onlyHas('ui.component_name');
+  }
+
+  // Replay adds body sizes to fetch and xhr
+  if (breadcrumb.type === BreadcrumbType.HTTP) {
+    return onlyHas('request_body_size', 'response_body_size');
+  }
+
+  return false;
+}
+
 const Link = styled('a')`
-  color: ${p => p.theme.textColor};
+  color: ${p => p.theme.tokens.content.primary};
   text-decoration: underline;
   text-decoration-style: dotted;
   word-break: break-all;
@@ -218,15 +295,16 @@ const Link = styled('a')`
 const SQLText = styled('pre')`
   &.language-sql {
     margin: 0;
-    padding: ${space(0.25)} 0;
-    font-size: ${p => p.theme.fontSizeSmall};
+    padding: ${p => p.theme.space['2xs']} 0;
+    font-size: ${p => p.theme.font.size.sm};
     white-space: pre-wrap;
   }
 `;
 
 const BreadcrumbText = styled(Timeline.Text)`
   white-space: pre-wrap;
-  font-family: ${p => p.theme.text.familyMono};
-  font-size: ${p => p.theme.codeFontSize};
-  color: ${p => p.theme.textColor};
+  word-break: break-all;
+  font-family: ${p => p.theme.font.family.mono};
+  font-size: ${p => p.theme.font.size.sm};
+  color: ${p => p.theme.tokens.content.primary};
 `;

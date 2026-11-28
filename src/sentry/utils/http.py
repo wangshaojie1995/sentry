@@ -1,15 +1,48 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple, TypeGuard, overload
+from collections.abc import Callable, Collection, Generator, Iterator
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard, overload
 from urllib.parse import quote, urljoin, urlparse
 
 from django.conf import settings
 from django.http import HttpRequest
+from rest_framework.request import Request
 
 from sentry import options
 
 if TYPE_CHECKING:
     from sentry.models.project import Project
+
+from ipaddress import ip_address, ip_interface, ip_network
+
+# TODO(granian): Remove this and related code paths when we fully switch from uwsgi to granian
+uwsgi: Any = None
+try:
+    import uwsgi
+except ImportError:
+    pass
+
+# User-agent prefix set by the official Sentry MCP server (source of truth:
+# getsentry/sentry-mcp). Used to attribute requests originating from the MCP.
+MCP_USER_AGENT_PREFIX = "sentry-mcp/"
+
+MCP_CLIENT_FAMILY_HEADER = "HTTP_X_SENTRY_MCP_CLIENT_FAMILY"
+
+# Standardized client families the MCP buckets its callers into and forwards via
+# X-Sentry-MCP-Client-Family (source of truth: client-family.ts in getsentry/sentry-mcp).
+KNOWN_MCP_CLIENT_FAMILIES = frozenset(
+    {"claude-code", "cursor", "copilot", "opencode", "claude", "codex"}
+)
+# Families older MCP versions sent, mapped to their current name. `claude-desktop` was
+# assigned to every `Claude-User` request, which covers claude.ai, Desktop, mobile, and
+# Claude routines alike, so it never identified Desktop specifically.
+LEGACY_MCP_CLIENT_FAMILY_ALIASES: dict[str, str] = {"claude-desktop": "claude"}
+MCP_CATCHALL_CLIENT_FAMILIES = frozenset({"other", "unknown"})
+
+# Header Seer sets on the API calls it makes on a user's behalf. Shared so that
+# every caller-attribution site keys off the same signal (see `sentry.api.client_kind`
+# and `sentry.issues.action_log`).
+SEER_REFERRER_HEADER = "HTTP_X_SEER_REFERRER"
 
 
 class ParsedUriMatch(NamedTuple):
@@ -103,7 +136,7 @@ def parse_uri_match(value: str) -> ParsedUriMatch:
 
 
 def is_valid_origin(
-    origin: str | None, project: Project | None = None, allowed: frozenset[str] | None = None
+    origin: str | None, project: Project | None = None, allowed: Collection[str] | None = None
 ) -> bool:
     """
     Given an ``origin`` which matches a base URI (e.g. http://example.com)
@@ -210,6 +243,31 @@ def origin_from_request(request: HttpRequest) -> str | None:
     return rv
 
 
+def is_mcp_request(request: HttpRequest | Request) -> bool:
+    """
+    Whether the request originated from the official Sentry MCP server, identified
+    by its `sentry-mcp/` user-agent prefix.
+    """
+    return request.META.get("HTTP_USER_AGENT", "").startswith(MCP_USER_AGENT_PREFIX)
+
+
+def get_mcp_client_family(request: HttpRequest | Request) -> str | None:
+    """The client family (`claude-code`, `cursor`, ...) the MCP server declares for its caller.
+
+    Returns None when the header is absent or the MCP bucketed the caller into a catch-all.
+    Legacy family names are translated via `LEGACY_MCP_CLIENT_FAMILY_ALIASES`.
+    A value outside `KNOWN_MCP_CLIENT_FAMILIES` is still returned: this set can lag
+    client-family.ts upstream, so callers decide whether to log the unrecognized value.
+
+    Declared by the client, so untrusted -- unlike `is_mcp_request`, which is derived.
+    """
+    family = request.META.get(MCP_CLIENT_FAMILY_HEADER, "").strip().lower()
+    if not family or family in MCP_CATCHALL_CLIENT_FAMILIES:
+        return None
+    alias = LEGACY_MCP_CLIENT_FAMILY_ALIASES.get(family, family)
+    return alias
+
+
 def percent_encode(val: str) -> str:
     # see https://en.wikipedia.org/wiki/Percent-encoding
     return quote(val).replace("%7E", "~").replace("/", "%2F")
@@ -223,3 +281,144 @@ class _HttpRequestWithSubdomain(HttpRequest):
 
 def is_using_customer_domain(request: HttpRequest) -> TypeGuard[_HttpRequestWithSubdomain]:
     return bool(hasattr(request, "subdomain") and request.subdomain)
+
+
+def is_valid_ip(maybe_ip_str: str) -> bool:
+    # Validate the string by attempting to pass it to the three built-in factory functions for
+    # creating different types of ip address objects. If any of them succeeds, it's a valid IP. If
+    # all three raise an error, it's not.
+    for fn, kwargs in (
+        (ip_address, {}),
+        (ip_interface, {}),
+        (ip_network, {"strict": False}),  # `strict: False` allows host bits
+    ):
+        try:
+            fn(maybe_ip_str, **kwargs)
+        except ValueError:
+            pass
+        else:
+            return True
+
+    return False
+
+
+class BodyWithLength:
+    """Wraps an HttpRequest with a __len__ so that the requests library does not assume length=0 in all cases"""
+
+    def __init__(self, request: HttpRequest):
+        self.request = request
+
+    def __iter__(self) -> Iterator[bytes]:
+        return iter(self.request)
+
+    def __len__(self) -> int:
+        return int(self.request.headers.get("Content-Length", "0"))
+
+    def read(self, size: int | None = None) -> bytes:
+        return self.request.read(size)
+
+
+def request_body_stream(
+    request: HttpRequest,
+) -> bytes | Generator[bytes] | ChunkedEncodingDecoder | BodyWithLength | None:
+    """
+    Returns the request body in a form the requests library can send upstream.
+
+    A body sent with a `Content-Length` comes back as `request.body`. Django reads a chunked body
+    as empty, so that one is read from `wsgi.input` in whatever way the server needs.
+    """
+    if request.body:
+        return request.body
+
+    wsgi_input = request.META.get("wsgi.input")
+    if "granian" in request.META.get("SERVER_SOFTWARE", "").lower():
+        return wsgi_input
+
+    # uwsgi and wsgiref will respectively raise an exception and hang when attempting to read wsgi.input while there's no body.
+    # For now, support bodies only on PUT and POST requests when not using Granian.
+    if request.method not in ("PUT", "POST"):
+        return None
+
+    if uwsgi:
+        if request.headers.get("Transfer-Encoding", "").lower() == "chunked":
+
+            def stream_generator() -> Generator[bytes]:
+                while True:
+                    chunk = uwsgi.chunked_read()
+                    if not chunk:
+                        break
+                    yield chunk
+
+            return stream_generator()
+
+        return wsgi_input
+
+    # wsgiref (dev/test server)
+    if (
+        hasattr(wsgi_input, "_read")
+        and request.headers.get("Transfer-Encoding", "").lower() == "chunked"
+    ):
+        return ChunkedEncodingDecoder(wsgi_input._read)  # type: ignore[union-attr]
+
+    # wsgiref and the request has been already proxied through control silo
+    return BodyWithLength(request)
+
+
+class ChunkedEncodingDecoder:
+    """
+    Wrapper around a read function that returns chunked transfer encoded data.
+    Provides a file-like interface to the decoded data stream.
+    This should only be needed in dev/test mode, when we need to manually decode wsgi.input.
+    """
+
+    def __init__(self, read: Callable[[int], bytes]):
+        self._read = read
+        self._done = False
+        self._current_chunk_remaining = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if self._done:
+            return b""
+
+        read = 0
+        buffer: list[bytes] = []
+        while size == -1 or read < size:
+            if self._current_chunk_remaining == 0:
+                # Read next chunk size line
+                size_line = b""
+                while not size_line.endswith(b"\r\n"):
+                    byte = self._read(1)
+                    if not byte:
+                        self._done = True
+                        return b"".join(buffer)
+                    size_line += byte
+
+                chunk_size = int(size_line.strip(), 16)
+                if chunk_size == 0:
+                    trail = self._read(2)
+                    if trail != b"\r\n":
+                        raise ValueError("Malformed chunk encoded stream")
+                    self._done = True
+                    return b"".join(buffer)
+
+                self._current_chunk_remaining = chunk_size
+            else:
+                # Read (part of) next chunk
+                to_read = (
+                    min(self._current_chunk_remaining, size - read)
+                    if size != -1
+                    else self._current_chunk_remaining
+                )
+                chunk = self._read(to_read)
+                if not chunk:
+                    raise ValueError("Unexpected end of stream")
+                buffer.append(chunk)
+                read += len(chunk)
+                self._current_chunk_remaining -= len(chunk)
+
+                if self._current_chunk_remaining == 0:
+                    trail = self._read(2)
+                    if trail != b"\r\n":
+                        raise ValueError("Malformed chunk encoded stream")
+
+        return b"".join(buffer)

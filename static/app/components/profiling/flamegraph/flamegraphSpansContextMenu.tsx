@@ -1,4 +1,7 @@
 import {Fragment} from 'react';
+import {IconCopy} from '@sentry/icons/copy';
+import {IconCopyId} from '@sentry/icons/copyId';
+import {IconOpen} from '@sentry/icons/open';
 
 import {
   ProfilingContextMenu,
@@ -7,22 +10,22 @@ import {
   ProfilingContextMenuItemButton,
   ProfilingContextMenuLayer,
 } from 'sentry/components/profiling/profilingContextMenu';
-import {IconCopy, IconOpen} from 'sentry/icons';
 import {t, tct} from 'sentry/locale';
 import type {useContextMenu} from 'sentry/utils/profiling/hooks/useContextMenu';
 import type {SpanChartNode} from 'sentry/utils/profiling/spanChart';
+import {SpanFields} from 'sentry/views/insights/types';
 
 function getNodeType(node: SpanChartNode | null) {
   if (!node) {
     return '';
   }
-  if (node.node.span.op === 'transaction') {
+  if (node.node.span[SpanFields.SPAN_OP] === 'transaction') {
     return t('Transaction');
   }
   return t('Span');
 }
 
-export interface SpansContextMenuProps {
+interface SpansContextMenuProps {
   contextMenu: ReturnType<typeof useContextMenu>;
   hoveredNode: SpanChartNode | null;
   onCopyDescription: () => void;
@@ -63,8 +66,8 @@ export function SpansContextMenu(props: SpansContextMenuProps) {
             </ProfilingContextMenuItemButton>
             <ProfilingContextMenuItemButton
               disabled={
-                !props.hoveredNode.node.span.event_id &&
-                !props.hoveredNode.node.span.span_id
+                !props.hoveredNode.node.span[SpanFields.TRANSACTION_EVENT_ID] &&
+                !props.hoveredNode.node.span[SpanFields.SPAN_ID]
               }
               {...props.contextMenu.getMenuItemProps({
                 onClick: () => {
@@ -73,12 +76,12 @@ export function SpansContextMenu(props: SpansContextMenuProps) {
                   props.contextMenu.setOpen(false);
                 },
               })}
-              icon={<IconCopy size="xs" />}
+              icon={<IconCopyId size="xs" />}
             >
               {tct('Copy Event ID', {type: title})}
             </ProfilingContextMenuItemButton>
             <ProfilingContextMenuItemButton
-              disabled={!props.hoveredNode.node.span.description}
+              disabled={!props.hoveredNode.node.span[SpanFields.SPAN_DESCRIPTION]}
               {...props.contextMenu.getMenuItemProps({
                 onClick: () => {
                   props.onCopyDescription();
@@ -91,7 +94,7 @@ export function SpansContextMenu(props: SpansContextMenuProps) {
               {tct('Copy [type] Description', {type: title})}
             </ProfilingContextMenuItemButton>
             <ProfilingContextMenuItemButton
-              disabled={!props.hoveredNode.node.span.op}
+              disabled={!props.hoveredNode.node.span[SpanFields.SPAN_OP]}
               {...props.contextMenu.getMenuItemProps({
                 onClick: () => {
                   props.onCopyOperation();
@@ -101,9 +104,7 @@ export function SpansContextMenu(props: SpansContextMenuProps) {
               })}
               icon={<IconCopy size="xs" />}
             >
-              {tct('Copy [type] Operation', {
-                type: title,
-              })}
+              {tct('Copy [type] Operation', {type: title})}
             </ProfilingContextMenuItemButton>
           </ProfilingContextMenuGroup>
         ) : null}

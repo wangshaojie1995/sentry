@@ -1,9 +1,9 @@
-import type {Replayer} from '@sentry-internal/rrweb';
+import type {Replayer} from '@sentry/rrweb';
 
 const DEFAULT_HIGHLIGHT_COLOR = 'rgba(168, 196, 236, 0.75)';
 
-const highlightsByNodeIds: Map<number, {canvas: HTMLCanvasElement}> = new Map();
-const highlightsBySelector: Map<string, {canvas: HTMLCanvasElement}> = new Map();
+const highlightsByNodeIds = new Map<number, {canvas: HTMLCanvasElement}>();
+const highlightsBySelector = new Map<string, {canvas: HTMLCanvasElement}>();
 
 type DrawProps = {annotation: string; color: string; spotlight: boolean};
 
@@ -16,13 +16,7 @@ interface AddHighlightBySelectorParams extends Partial<DrawProps> {
 
 type AddHighlightParams = AddHighlightByNodeIdsParams | AddHighlightBySelectorParams;
 
-type RemoveHighlightParams =
-  | {
-      nodeIds: number[];
-    }
-  | {
-      selector: string;
-    };
+type RemoveHighlightParams = {nodeIds: number[]} | {selector: string};
 
 export function clearAllHighlights(replayer: Replayer) {
   for (const nodeId of highlightsByNodeIds.keys()) {
@@ -43,15 +37,19 @@ export function removeHighlightedNode(replayer: Replayer, props: RemoveHighlight
   if ('nodeIds' in props) {
     for (const nodeId of props.nodeIds) {
       const highlightObj = highlightsByNodeIds.get(nodeId);
-      if (highlightObj && replayer.wrapper.contains(highlightObj.canvas)) {
-        replayer.wrapper.removeChild(highlightObj.canvas);
+      if (highlightObj) {
+        if (replayer.wrapper?.contains(highlightObj.canvas)) {
+          replayer.wrapper.removeChild(highlightObj.canvas);
+        }
         highlightsByNodeIds.delete(nodeId);
       }
     }
   } else {
     const highlightObj = highlightsBySelector.get(props.selector);
-    if (highlightObj && replayer.wrapper.contains(highlightObj.canvas)) {
-      replayer.wrapper.removeChild(highlightObj.canvas);
+    if (highlightObj) {
+      if (replayer.wrapper?.contains(highlightObj.canvas)) {
+        replayer.wrapper.removeChild(highlightObj.canvas);
+      }
       highlightsBySelector.delete(props.selector);
     }
   }
@@ -61,7 +59,6 @@ export function removeHighlightedNode(replayer: Replayer, props: RemoveHighlight
  * Attempt to highlight the node inside of a replay recording
  */
 export function highlightNode(replayer: Replayer, props: AddHighlightParams) {
-  const {wrapper} = replayer;
   const mirror = replayer.getMirror();
 
   const nodes =
@@ -109,7 +106,7 @@ export function highlightNode(replayer: Replayer, props: AddHighlightParams) {
       highlightsBySelector.set(props.selector, {canvas});
     }
 
-    wrapper.insertBefore(canvas, replayer.iframe);
+    replayer.iframe.before(canvas);
   }
 }
 

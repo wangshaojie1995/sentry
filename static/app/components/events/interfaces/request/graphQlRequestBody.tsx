@@ -1,17 +1,19 @@
 import {useEffect, useRef} from 'react';
 import styled from '@emotion/styled';
 import omit from 'lodash/omit';
+import sortBy from 'lodash/sortBy';
 import Prism from 'prismjs';
 
-import Alert from 'sentry/components/alert';
-import KeyValueList from 'sentry/components/events/interfaces/keyValueList';
-import List from 'sentry/components/list';
+import {Alert} from '@sentry/scraps/alert';
+import {loadPrismLanguage} from '@sentry/scraps/codeBlock';
+import {Grid, Stack} from '@sentry/scraps/layout';
+
+import {List} from 'sentry/components/list';
+import {KeyValueTableDataRow} from 'sentry/components/tables/keyValueTable';
 import {t, tn} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {EntryRequestDataGraphQl, Event} from 'sentry/types/event';
-import {defined} from 'sentry/utils';
 import {uniq} from 'sentry/utils/array/uniq';
-import {loadPrismLanguage} from 'sentry/utils/prism';
+import {defined} from 'sentry/utils/defined';
 
 type GraphQlBodyProps = {data: EntryRequestDataGraphQl['data']; event: Event};
 
@@ -28,10 +30,11 @@ function getGraphQlErrorsFromResponseContext(event: Event): GraphQlError[] {
     responseData &&
     typeof responseData === 'object' &&
     'errors' in responseData &&
-    Array.isArray(responseData.errors) &&
-    responseData.errors.every((error: any) => typeof error === 'object')
+    Array.isArray(responseData.errors)
   ) {
-    return responseData.errors;
+    return responseData.errors.filter(
+      (error): error is GraphQlError => typeof error === 'object' && error !== null
+    );
   }
 
   return [];
@@ -72,23 +75,24 @@ function ErrorsAlert({errors}: {errors: GraphQlError[]}) {
   }
 
   return (
-    <StyledAlert
-      type="error"
-      showIcon
-      expand={
-        <List symbol="bullet">
-          {errorsWithMessage.map((error, i) => (
-            <li key={i}>{formatErrorAlertMessage(error)}</li>
-          ))}
-        </List>
-      }
-    >
-      {tn(
-        'There was %s GraphQL error raised during this request.',
-        'There were %s errors raised during this request.',
-        errorsWithMessage.length
-      )}
-    </StyledAlert>
+    <Alert.Container>
+      <StyledAlert
+        variant="danger"
+        expand={
+          <List symbol="bullet">
+            {errorsWithMessage.map((error, i) => (
+              <li key={i}>{formatErrorAlertMessage(error)}</li>
+            ))}
+          </List>
+        }
+      >
+        {tn(
+          'There was %s GraphQL error raised during this request.',
+          'There were %s errors raised during this request.',
+          errorsWithMessage.length
+        )}
+      </StyledAlert>
+    </Alert.Container>
   );
 }
 
@@ -97,7 +101,7 @@ export function GraphQlRequestBody({data, event}: GraphQlBodyProps) {
 
   // https://prismjs.com/plugins/line-highlight/
   useEffect(() => {
-    // @ts-expect-error TS(7016): Could not find a declaration file for module 'pris... Remove this comment to see the full error message
+    // oxlint-disable-next-line react/todo
     import('prismjs/plugins/line-highlight/prism-line-highlight');
   }, []);
 
@@ -119,25 +123,27 @@ export function GraphQlRequestBody({data, event}: GraphQlBodyProps) {
   const erroredLines = getErrorLineNumbers(errors);
 
   return (
-    <div>
+    <Stack gap="sm">
       <pre className="language-graphql" data-line={erroredLines.join(',')}>
         <code className="language-graphql" ref={ref}>
           {data.query}
         </code>
       </pre>
       <ErrorsAlert errors={errors} />
-      <KeyValueList
-        data={Object.entries(omit(data, 'query')).map(([key, value]) => ({
-          key,
-          subject: key,
-          value: value as React.ReactNode,
-        }))}
-        isContextData
-      />
-    </div>
+      <Grid columns="fit-content(50%) 1fr" gap="0 lg">
+        {sortBy(Object.entries(omit(data, 'query')), ([key]) => key.toLowerCase()).map(
+          ([key, value]) => (
+            <KeyValueTableDataRow
+              key={key}
+              item={{key, subject: key, value: value as React.ReactNode}}
+            />
+          )
+        )}
+      </Grid>
+    </Stack>
   );
 }
 
 const StyledAlert = styled(Alert)`
-  margin-top: -${space(1)};
+  margin-top: -${p => p.theme.space.md};
 `;

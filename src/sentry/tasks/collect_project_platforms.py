@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from datetime import timedelta
 
 from django.utils import timezone
@@ -8,9 +9,10 @@ from sentry.models.project import Project
 from sentry.models.projectplatform import ProjectPlatform
 from sentry.silo.base import SiloMode
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.namespaces import issues_tasks
 
 
-def paginate_project_ids(paginate):
+def paginate_project_ids(paginate: int) -> Iterator[list[int]]:
     id_cursor = -1
     while True:
         queryset = (
@@ -25,10 +27,11 @@ def paginate_project_ids(paginate):
 
 @instrumented_task(
     name="sentry.tasks.collect_project_platforms",
-    queue="stats",
-    silo_mode=SiloMode.REGION,
+    namespace=issues_tasks,
+    processing_deadline_duration=30,
+    silo_mode=SiloMode.CELL,
 )
-def collect_project_platforms(paginate=1000, **kwargs):
+def collect_project_platforms(paginate: int = 1000, **kwargs: object) -> None:
     now = timezone.now()
 
     for page_of_project_ids in paginate_project_ids(paginate):
@@ -49,8 +52,8 @@ def collect_project_platforms(paginate=1000, **kwargs):
             platform = platform.lower()
             if platform not in VALID_PLATFORMS:
                 continue
-            ProjectPlatform.objects.create_or_update(
-                project_id=project_id, platform=platform, values={"last_seen": now}
+            ProjectPlatform.objects.update_or_create(
+                project_id=project_id, platform=platform, defaults={"last_seen": now}
             )
 
     # remove (likely) unused platform associations

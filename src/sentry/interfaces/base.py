@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from html import escape
-from typing import Any, ClassVar, Union
+from typing import Any, ClassVar, Self
 
 from django.conf import settings
 from django.utils.functional import classproperty
@@ -11,12 +11,10 @@ from django.utils.translation import gettext as _
 
 from sentry.utils.imports import import_string
 from sentry.utils.json import prune_empty_keys
-from sentry.utils.safe import get_path, safe_execute
+from sentry.utils.safe import safe_execute
 
 logger = logging.getLogger("sentry.events")
 interface_logger = logging.getLogger("sentry.interfaces")
-
-DataPath = list[Union[str, int]]
 
 
 def get_interface(name: str) -> type[Interface]:
@@ -45,7 +43,7 @@ def get_interfaces(event: Mapping[str, Any]) -> dict[str, Interface]:
         except ValueError:
             continue
 
-        value = safe_execute(cls.to_python, data, datapath=[key])
+        value = safe_execute(cls.to_python, data)
         if not value:
             continue
 
@@ -68,47 +66,47 @@ class Interface:
     display_score: ClassVar[int | None] = None
     ephemeral = False
     grouping_variants = ["default"]
-    datapath = None
 
-    def __init__(self, **data):
+    def __init__(self, data: dict[str, Any] | None = None):
         self._data = data or {}
 
     @classproperty
-    def path(cls):
+    def path(cls: type[Interface]) -> str:
         """The 'path' of the interface which is the root key in the data."""
         return cls.__name__.lower()
 
     @classproperty
-    def external_type(cls):
+    def external_type(cls: type[Interface]) -> str:
         """The external name of the interface.  This is mostly the same as
         path with some small differences (message, debugmeta).
+        Also used as the display name for grouping strategy hints.
         """
         return cls.path
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
         if not isinstance(self, type(other)):
             return False
-        return self._data == other._data
+        return self._data == getattr(other, "_data", None)
 
-    def __getstate__(self):
+    def __getstate__(self) -> dict[str, Any]:
         return {"_data": self._data}
 
-    def __setstate__(self, state):
+    def __setstate__(self, state: Mapping[str, Any]) -> None:
         self.__dict__.update(state)
         if not hasattr(self, "_data"):
             self._data = {}
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return self._data[name]
 
-    def __setattr__(self, name, value):
+    def __setattr__(self, name: str, value: Any) -> None:
         if name == "_data":
             self.__dict__["_data"] = value
         else:
             self._data[name] = value
 
     @classmethod
-    def to_python(cls, data, datapath: DataPath | None = None):
+    def to_python(cls, data: Any) -> Self | None:
         """Creates a python interface object from the given raw data.
 
         This function can assume fully normalized and valid data. It can create
@@ -118,32 +116,29 @@ class Interface:
         if data is None:
             return None
 
-        rv = cls(**data)
-        object.__setattr__(rv, "datapath", datapath)
-        return rv
+        return cls(data)
 
-    @classmethod
-    def to_python_subpath(cls, data, path: DataPath, datapath: DataPath | None = None):
-        if data is None:
-            return None
-
-        subdata = get_path(data, *path)
-        return cls.to_python(subdata, datapath=datapath + path if datapath else None)
-
-    def get_raw_data(self):
+    def get_raw_data(self) -> dict[str, Any]:
         """Returns the underlying raw data."""
         return self._data
 
-    def get_api_context(self, is_public=False, platform=None):
+    def get_api_context(
+        self, is_public: bool = False, platform: str | None = None
+    ) -> Mapping[str, Any]:
         return self.to_json()
 
-    def get_api_meta(self, meta, is_public=False, platform=None):
+    def get_api_meta(
+        self,
+        meta: Mapping[str, Any],
+        is_public: bool = False,
+        platform: str | None = None,
+    ) -> Mapping[str, Any] | None:
         return meta
 
-    def to_json(self):
+    def to_json(self) -> Any:
         return prune_empty_keys(self._data)
 
-    def get_title(self):
+    def get_title(self) -> str:
         return _(type(self).__name__)
 
     def get_display_score(self) -> int:
@@ -152,13 +147,13 @@ class Interface:
     def get_score(self) -> int:
         return self.score
 
-    def iter_tags(self):
+    def iter_tags(self) -> Iterator[tuple[str, str]]:
         return iter(())
 
-    def to_string(self, event) -> str:
+    def to_string(self, event: Any) -> str:
         return ""
 
-    def to_email_html(self, event, **kwargs):
+    def to_email_html(self, event: Any, **kwargs: Any) -> str:
         body = self.to_string(event)
         if not body:
             return ""

@@ -1,10 +1,11 @@
 import {Fragment} from 'react';
 
-import StructuredEventData from 'sentry/components/structuredEventData';
-import storyBook from 'sentry/stories/storyBook';
-import useOrganization from 'sentry/utils/useOrganization';
+import {StructuredEventData} from 'sentry/components/structuredEventData';
+import * as Storybook from 'sentry/stories';
 
-export default storyBook('useOrganization', story => {
+import {useOrganization} from './useOrganization';
+
+export default Storybook.story('useOrganization', story => {
   story('Default', () => {
     const org = useOrganization();
 
