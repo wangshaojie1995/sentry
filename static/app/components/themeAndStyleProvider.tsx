@@ -12,6 +12,7 @@ import {NODE_ENV} from 'sentry/constants';
 import {ConfigStore} from 'sentry/stores/configStore';
 import {OrganizationStore} from 'sentry/stores/organizationStore';
 import {GlobalStyles} from 'sentry/styles/global';
+import {getThemeDark} from 'sentry/utils/getThemeDark';
 
 const SentryComponentInspector =
   NODE_ENV === 'development'
@@ -54,23 +55,23 @@ export function ThemeAndStyleProvider({children}: Props) {
     ConfigStore,
     state => state.user?.options.themeVariantDark
   );
-  const hasThemeVariants = useStore(
+  const organizationFeatures = useStore(
     OrganizationStore,
-    state => state.organization?.features.includes('theme-variants') ?? false
+    state => state.organization?.features
   );
+  const organizationLoading = useStore(OrganizationStore, state => state.loading);
   // theme.css only reads `ash` and `midnight`; without the attribute it uses the default dark theme.
-  const themeDark =
-    hasThemeVariants && themeVariantDark && themeVariantDark !== 'default'
-      ? themeVariantDark
-      : undefined;
+  const themeDark = getThemeDark(themeVariantDark, organizationFeatures);
 
   useLayoutEffect(() => {
     if (themeDark) {
       document.documentElement.dataset.themeDark = themeDark;
-    } else {
+    } else if (!organizationLoading) {
+      // Django and the SPA bootstrap set the attribute before React mounts, so keep
+      // it until the organization says whether theme variants are enabled.
       delete document.documentElement.dataset.themeDark;
     }
-  }, [themeDark]);
+  }, [themeDark, organizationLoading]);
 
   const theme = colorMode === 'dark' ? darkTheme : lightTheme;
 
