@@ -476,6 +476,7 @@ class SeerInvestigationAnnouncement(NotificationData):
 
     headline: str
     investigation_url: str
+    summary: str | None = None
     source: NotificationSource = NotificationSource.SEER_INVESTIGATION_ANNOUNCEMENT
 
 
@@ -492,7 +493,9 @@ class SeerInvestigationAnnouncementTemplate(NotificationTemplate[SeerInvestigati
     def render(self, data: SeerInvestigationAnnouncement) -> NotificationRenderedTemplate:
         return NotificationRenderedTemplate(
             subject=data.headline,
-            body=[],
+            body=[ParagraphSection(blocks=[PlainTextBlock(text=data.summary)])]
+            if data.summary
+            else [],
             actions=[
                 NotificationRenderedAction(label="View investigation", link=data.investigation_url)
             ],
