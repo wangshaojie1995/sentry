@@ -685,6 +685,18 @@ class WorkflowFailedPayloadSerializer(RelaxedContractSerializer):
     projection = OrchestrationProjectionSerializer(required=False, allow_null=True)
 
 
+MAX_NOTIFICATION_TEXT_CHARS = 600
+NOTIFICATION_KINDS = ("update",)
+
+
+class NotificationRequestedPayloadSerializer(RelaxedContractSerializer):
+    """A message Seer decided is worth sending to the people following the investigation."""
+
+    key = StrictCharField(max_length=256)
+    kind = serializers.ChoiceField(choices=NOTIFICATION_KINDS)
+    text = StrictCharField(max_length=MAX_NOTIFICATION_TEXT_CHARS)
+
+
 class ReportFailedPayloadSerializer(_ReportRevisionMixin):
     error = ProjectionErrorSerializer()
     projection = OrchestrationProjectionSerializer(required=False, allow_null=True)
@@ -747,4 +759,5 @@ EVENT_PAYLOAD_SERIALIZERS: dict[str, type[RelaxedContractSerializer]] = {
     "action_withdrawn": ActionWithdrawnPayloadSerializer,
     "rerun_updated": RerunUpdatedPayloadSerializer,
     "workflow_failed": WorkflowFailedPayloadSerializer,
+    "notification_requested": NotificationRequestedPayloadSerializer,
 }
