@@ -54,7 +54,7 @@ export function SeerWalletCard({organization}: {organization: Organization}) {
         </Flex>,
         <Stack key="balance" gap="xs">
           <Text size="xl" density="compressed" bold>
-            {Math.max(wallet.balance, 0).toLocaleString()}
+            {wallet.balance.toLocaleString()}
           </Text>
           {hasPurchasedCredits ? (
             <Flex align="center" gap="xs">
@@ -173,7 +173,7 @@ function CreditBreakdown({wallet}: {wallet: SeerWalletBalance}) {
       <Stack gap="xs">
         <Text size="sm" align="left" bold>
           {tct('[remaining] included credits remaining', {
-            remaining: Math.max(included.remaining, 0).toLocaleString(),
+            remaining: included.remaining.toLocaleString(),
           })}
         </Text>
         {included.resetsAt && (
@@ -188,7 +188,7 @@ function CreditBreakdown({wallet}: {wallet: SeerWalletBalance}) {
       <Stack gap="xs">
         <Text size="sm" align="left" bold>
           {tct('[remaining] purchased credits remaining', {
-            remaining: Math.max(purchased.remaining, 0).toLocaleString(),
+            remaining: purchased.remaining.toLocaleString(),
           })}
         </Text>
         {purchased.expiresAt && (
