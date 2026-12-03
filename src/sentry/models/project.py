@@ -176,6 +176,7 @@ GETTING_STARTED_DOCS_PLATFORMS = [
     "ruby-rack",
     "ruby-rails",
     "rust",
+    "rust-tracing",
     "unity",
     "unreal",
     "xbox",
