@@ -7,40 +7,43 @@ import {baseTheme, themeVariables} from '@sentry/scraps/theme';
 function colors() {
   const {background, border, content, dataviz, focus} = themeVariables.tokens;
   const button = themeVariables.tokens.interactive.chonky.embossed;
+  // Scraps sets color-scheme on each theme scope. In dark mode the page uses
+  // its darkest surface, and muted highlights stay visible inside popovers.
+  const {primary, secondary, tertiary, overlay} = background;
 
   return {
-    background: background.primary,
+    background: `light-dark(${primary}, ${tertiary})`,
     foreground: content.primary,
-    card: background.primary,
+    card: `light-dark(${primary}, ${secondary})`,
     'card-foreground': content.primary,
-    popover: background.overlay,
+    popover: `light-dark(${overlay}, ${secondary})`,
     'popover-foreground': content.primary,
     primary: button.accent.background,
     'primary-foreground': button.accent.content,
-    secondary: background.tertiary,
+    secondary: `light-dark(${tertiary}, ${overlay})`,
     'secondary-foreground': content.primary,
-    muted: background.secondary,
+    muted: `light-dark(${secondary}, ${primary})`,
     'muted-foreground': content.secondary,
-    accent: background.tertiary,
+    accent: `light-dark(${tertiary}, ${overlay})`,
     'accent-foreground': content.primary,
     // shadcn uses `destructive` as text too (`text-destructive`, form errors,
     // destructive menu items), and dims it for dark buttons, so it needs the
     // text token: the danger fill is under 4.5:1 as text on dark surfaces.
     destructive: content.danger,
     'destructive-foreground': button.danger.content,
-    border: border.primary,
-    input: border.primary,
+    border: border.transparent.neutral.muted,
+    input: border.transparent.neutral.muted,
     ring: focus.default,
     ...Object.fromEntries(
       dataviz.categorical[4].map((color, index) => [`chart-${index + 1}`, color])
     ),
-    sidebar: background.secondary,
+    sidebar: secondary,
     'sidebar-foreground': content.primary,
     'sidebar-primary': button.accent.background,
     'sidebar-primary-foreground': button.accent.content,
-    'sidebar-accent': background.tertiary,
+    'sidebar-accent': `light-dark(${tertiary}, ${overlay})`,
     'sidebar-accent-foreground': content.primary,
-    'sidebar-border': border.primary,
+    'sidebar-border': border.transparent.neutral.muted,
     'sidebar-ring': focus.default,
     success: button.success.background,
     'success-foreground': button.success.content,
@@ -54,9 +57,8 @@ function colors() {
 /**
  * Builds the shadcn registry in `static/packages/scraps/registry.json`, which
  * the repository's root `registry.json` includes. Its `scraps` item installs
- * `@sentry/scraps`, imports `theme.css`, and points shadcn's variables at the
- * `--scraps-*` variables, so `data-color-scheme` and `data-theme-dark` pick the
- * colors for shadcn and Scraps components alike.
+ * `@sentry/scraps`, imports its fonts and variables, and maps shadcn's tokens
+ * to `--scraps-*` variables. Both follow `data-color-scheme` and `data-theme-dark`.
  */
 export function generateShadcnRegistry() {
   const shadcnColors = colors();
@@ -77,12 +79,12 @@ export function generateShadcnRegistry() {
     type: 'registry:theme',
     title: 'Scraps',
     description:
-      "Sentry's Scraps design tokens for shadcn/ui: colors, status colors, chart colors, radii, breakpoints, and fonts from @sentry/scraps/theme.css.",
-    // 0.8.0 is the first release whose `theme.css` loads the fonts.
+      "Sentry's Scraps design tokens for shadcn/ui: colors, status colors, chart colors, radii, breakpoints, and bundled fonts.",
     dependencies: ['@sentry/scraps@>=0.8.0'],
-    // shadcn writes this after `@import "tailwindcss"`, so without `layer(base)`
-    // the `scraps` layers would sort above Tailwind's utilities and beat them.
-    css: {'@import "@sentry/scraps/theme.css" layer(base)': {}},
+    css: {
+      '@import "@sentry/scraps/fonts.css" layer(base)': {},
+      '@import "@sentry/scraps/variables.css" layer(base)': {},
+    },
     cssVars: {
       theme: {
         'font-sans': 'var(--scraps-font-family-sans)',
@@ -102,7 +104,7 @@ export function generateShadcnRegistry() {
       light: cssVars,
       dark: cssVars,
     },
-    docs: 'Scraps colors follow data-color-scheme on <html>, not the .dark class. For dark mode, also add the scraps/theme-provider item, which replaces components/theme-provider.tsx and sets both.',
+    docs: 'For a dark-only site, set class="dark" and data-color-scheme="dark" on <html>. For theme switching in Vite, add the scraps/theme-provider item.',
   };
 
   const themeProvider = {

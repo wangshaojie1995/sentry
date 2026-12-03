@@ -18,7 +18,7 @@ describe('generateShadcnRegistry', () => {
     expect(committed).toEqual(registry);
   });
 
-  it('only references variables that theme.css declares', () => {
+  it('only references variables that variables.css declares', () => {
     const css = readFileSync(path.join(__dirname, '../theme/variables.css'), 'utf8');
     const values = [
       ...Object.entries(item.cssVars.theme)
@@ -28,10 +28,12 @@ describe('generateShadcnRegistry', () => {
     ];
 
     for (const value of values) {
-      const [, name] = value.match(/^var\((--scraps-[a-z0-9-]+)\)$/) ?? [];
+      const references = [...value.matchAll(/var\((--scraps-[a-z0-9-]+)\)/g)];
 
-      expect(name).toBeDefined();
-      expect(css).toContain(`${name}:`);
+      expect(references.length).toBeGreaterThan(0);
+      for (const [, name] of references) {
+        expect(css).toContain(`${name}:`);
+      }
     }
   });
 
