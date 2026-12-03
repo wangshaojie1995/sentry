@@ -11,15 +11,24 @@ from sentry.integrations.services.integration import RpcIntegration
 from sentry.integrations.slack.work_objects.base import (
     SlackWorkObjectLink,
     match_work_object_link,
+    parse_external_ref,
     resolve_organization,
 )
 from sentry.integrations.slack.work_objects.investigations import (
+    build_investigation_details,
     build_investigation_entity,
     get_notebook,
 )
 from sentry.models.organization import Organization
+from sentry.models.organizationmember import InviteStatus, OrganizationMember
+from sentry.users.services.user.model import RpcUser
 
 logger = logging.getLogger(__name__)
+
+# TODO(Leander): We can add some custom language or disclose partial info if we want
+# Per https://docs.slack.dev/reference/methods/entity.presentdetails#errors
+NOT_FOUND = {"error": {"status": "not_found"}}
+RESTRICTED = {"error": {"status": "restricted"}}
 
 
 def build_work_object_entity(
@@ -37,6 +46,43 @@ def build_work_object_entity(
         return build_investigation_entity(
             notebook=notebook, integration=integration, app_unfurl_url=url
         )
+
+
+def get_work_object_details(
+    *,
+    integration: Integration | RpcIntegration,
+    external_ref: Any,
+    user: RpcUser | None,
+    user_auth_url: str,
+) -> dict[str, Any]:
+    """
+    The `entity.presentDetails` arguments for a flexpane: the details for a linked org member, a
+    prompt to link for anyone else, or an error.
+    See https://docs.slack.dev/messaging/work-objects-implementation#implementation-flexpane
+    """
+    ref = parse_external_ref(external_ref)
+    if ref is None:
+        return NOT_FOUND
+    organization = resolve_organization(
+        integration=integration, organization_id=ref["organization_id"]
+    )
+    if organization is None:
+        return NOT_FOUND
+    if user is None:
+        return {"user_auth_required": True, "user_auth_url": user_auth_url}
+    if not OrganizationMember.objects.filter(
+        organization_id=organization.id,
+        user_id=user.id,
+        invite_status=InviteStatus.APPROVED.value,
+    ).exists():
+        return RESTRICTED
+
+    metadata = None
+    if ref["link_type"] == SlackWorkObjectLink.INVESTIGATION:
+        notebook = get_notebook(organization=organization, notebook_id=ref["object_id"], actor=user)
+        if notebook is not None:
+            metadata = build_investigation_details(notebook=notebook, integration=integration)
+    return {"metadata": metadata} if metadata is not None else NOT_FOUND
 
 
 def get_slack_urls(*, slack_data: Mapping[str, Any]) -> list[str]:

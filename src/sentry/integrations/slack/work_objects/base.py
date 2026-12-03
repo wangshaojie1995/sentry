@@ -86,12 +86,40 @@ def match_work_object_link(*, url: str) -> WorkObjectLinkMatch | None:
     return None
 
 
-def resolve_organization(
-    *, integration: Integration | RpcIntegration, organization_slug: str
-) -> Organization | None:
-    organization = Organization.objects.get_or_none(
-        slug=organization_slug, status=OrganizationStatus.ACTIVE
+class WorkObjectRef(TypedDict):
+    link_type: SlackWorkObjectLink
+    organization_id: int
+    object_id: str
+
+
+def parse_external_ref(external_ref: Any) -> WorkObjectRef | None:
+    """The inverse of `create_external_ref`, or None for refs we didn't create."""
+    if not isinstance(external_ref, dict):
+        return None
+    organization_id, _, object_id = str(external_ref.get("id", "")).partition(":")
+    try:
+        link_type = SlackWorkObjectLink(str(external_ref.get("type")))
+    except ValueError:
+        return None
+    if not organization_id.isdigit() or not object_id:
+        return None
+    return WorkObjectRef(
+        link_type=link_type, organization_id=int(organization_id), object_id=object_id
     )
+
+
+def resolve_organization(
+    *,
+    integration: Integration | RpcIntegration,
+    organization_slug: str | None = None,
+    organization_id: int | None = None,
+) -> Organization | None:
+    """
+    Resolve an organization via slug (from links) and ID (from the external_ref we send to Slack).
+    Validate it has access to the Work Objects feature and are associated with this integration.
+    """
+    lookup = {"slug": organization_slug} if organization_id is None else {"id": organization_id}
+    organization = Organization.objects.get_or_none(**lookup, status=OrganizationStatus.ACTIVE)
     if organization is None or not features.has(WORK_OBJECTS_FEATURE, organization):
         return None
     if not integration_service.get_organization_integrations(
@@ -112,13 +140,13 @@ def create_external_ref(
 
 
 def slack_users(
-    *, integration: Integration | RpcIntegration, user_ids: Sequence[int]
+    *, integration: Integration | RpcIntegration, user_ids: Sequence[int], limit: int = MAX_USERS
 ) -> list[EntityArrayItemField]:
     """
-    The first MAX_USERS users as their linked Slack user or their name, then "+N more".
+    The first `limit` users as their linked Slack user or their name, then "+N more".
     """
     total = len(user_ids)
-    user_ids = user_ids[:MAX_USERS]
+    user_ids = user_ids[:limit]
     names = {user.id: user.name for user in user_service.get_many_by_id(ids=list(user_ids))}
     users: list[EntityUserIDField | EntityUserField] = []
     for user_id in user_ids:
@@ -140,11 +168,15 @@ def slack_users(
     return [EntityArrayItemField(type=USER_TYPE, user=user) for user in users]
 
 
-def text_field(*, key: str, label: str, value: str | None) -> EntityCustomField | None:
+def text_field(
+    *, key: str, label: str, value: str | None, long: bool = True, tag_color: str | None = None
+) -> EntityCustomField | None:
     # Plain strings, not markdown: generated text must not be able to mention people or channels.
     if not value:
         return None
-    return LabeledCustomField(key=key, label=label, type="string", long=True, value=value)
+    return LabeledCustomField(
+        key=key, label=label, type="string", long=long or None, tag_color=tag_color, value=value
+    )
 
 
 def users_field(
@@ -183,7 +215,8 @@ def build_entity(
 ) -> EntityMetadata:
     """
     A Work Object entity, sent as `metadata=EventAndEntityMetadata(entities=[...])` to
-    `chat.unfurl` or `chat.postMessage`. Only unfurls have an `app_unfurl_url`.
+    `chat.unfurl` or `chat.postMessage`, or as the flexpane's `metadata` to
+    `entity.presentDetails`. Only unfurls have an `app_unfurl_url`.
     """
     present_custom_fields = [field for field in custom_fields if field is not None]
     present = {*fields.to_dict(), *(field.key for field in present_custom_fields)}

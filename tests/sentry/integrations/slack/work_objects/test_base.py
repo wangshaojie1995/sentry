@@ -51,9 +51,10 @@ def test_create_external_ref() -> None:
 
 
 def test_parse_external_ref_round_trips() -> None:
+    # Slack sends back the external_ref JSON we gave it.
     ref = create_external_ref(
         organization_id=1, link_type=SlackWorkObjectLink.INVESTIGATION, object_id="123"
-    )
+    ).to_dict()
     assert parse_external_ref(ref) == {
         "link_type": SlackWorkObjectLink.INVESTIGATION,
         "organization_id": 1,
