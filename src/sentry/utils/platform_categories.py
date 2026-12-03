@@ -120,6 +120,7 @@ BACKEND = {
     "ruby-rack",
     "ruby-rails",
     "rust",
+    "rust-actix",
 }
 
 # Mirrors `const serverless` in sentry/static/app/data/platformCategories.tsx
