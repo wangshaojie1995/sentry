@@ -574,6 +574,7 @@ describe('Inbox', () => {
 
   it('reopens the issue drawer for the next previewed issue', async () => {
     const otherIssueId = '7656018582';
+    const nextPath = `/organizations/org-slug/inbox/issue/${otherIssueId}/`;
     mockIssuePreviewRequests(issueItem.subject.id, [
       ActivityFeedFixture({id: '123', data: {text: 'First issue comment'}}),
     ]);
@@ -586,7 +587,7 @@ describe('Inbox', () => {
         ...INBOX_ROUTER_CONFIG,
         location: {
           pathname: `/organizations/org-slug/inbox/issue/${issueItem.subject.id}/`,
-          query: {drawer: 'activity'},
+          query: {subjectType: 'issue', drawer: 'activity'},
         },
       },
     });
@@ -594,11 +595,7 @@ describe('Inbox', () => {
     const drawer = await screen.findByRole('complementary', {name: 'Issue Activity'});
     expect(await within(drawer).findByText('First issue comment')).toBeInTheDocument();
 
-    act(() =>
-      router.navigate(
-        `/organizations/org-slug/inbox/issue/${otherIssueId}/?drawer=activity`
-      )
-    );
+    act(() => router.navigate(`${nextPath}?subjectType=issue&drawer=activity`));
 
     // The first issue's drawer closes, and one opens for the next issue.
     await waitFor(() => {
@@ -606,6 +603,10 @@ describe('Inbox', () => {
       expect(within(nextDrawer).getByText('Next issue comment')).toBeInTheDocument();
     });
     expect(screen.queryByText('First issue comment')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', {name: 'Close Drawer'}));
+    await waitFor(() => expect(router.location.query).toEqual({subjectType: 'issue'}));
+    expect(router.location.pathname).toBe(nextPath);
   });
 
   it('reveals the linked activity inside a collapsed status rollup', async () => {

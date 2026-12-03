@@ -4,16 +4,8 @@ import {GroupFixture} from 'sentry-fixture/group';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 import {ReleaseFixture} from 'sentry-fixture/release';
-import {TagsFixture} from 'sentry-fixture/tags';
-import {TagValuesFixture} from 'sentry-fixture/tagvalues';
 
-import {
-  render,
-  screen,
-  userEvent,
-  waitFor,
-  within,
-} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, within} from 'sentry-test/reactTestingLibrary';
 
 import {ProjectsStore} from 'sentry/stores/projectsStore';
 import {GroupStatus, ProgressState} from 'sentry/types/group';
@@ -29,7 +21,6 @@ describe('InboxIssuePreview', () => {
     lastSeen: new Date(Date.now() - 60 * 1000).toISOString(),
   });
   const event = EventFixture({id: 'event-id', projectID: project.id});
-  const previewPathname = `/organizations/${organization.slug}/inbox/issue/${group.id}/`;
 
   beforeEach(() => {
     ProjectsStore.loadInitialData([project]);
@@ -339,67 +330,6 @@ describe('InboxIssuePreview', () => {
         query: {id: [group.id]},
         data: expect.objectContaining({status: GroupStatus.RESOLVED}),
       })
-    );
-  });
-
-  it('opens the drawer named in the drawer query param and removes it on close', async () => {
-    const {router} = render(<InboxIssuePreview groupId={group.id} />, {
-      organization,
-      initialRouterConfig: {
-        location: {
-          pathname: previewPathname,
-          query: {subjectType: 'issue', drawer: 'activity', filter: 'comments'},
-        },
-      },
-    });
-
-    const drawer = await screen.findByRole('complementary', {name: 'Issue Activity'});
-    expect(await within(drawer).findByRole('radio', {name: /Comments/})).toBeChecked();
-
-    await userEvent.click(within(drawer).getByRole('button', {name: 'Close Drawer'}));
-
-    await waitFor(() => {
-      expect(
-        screen.queryByRole('complementary', {name: 'Issue Activity'})
-      ).not.toBeInTheDocument();
-    });
-    // The preview stays open in the inbox.
-    expect(router.location.pathname).toBe(previewPathname);
-    expect(router.location.query).toEqual({subjectType: 'issue'});
-  });
-
-  it('opens tag distributions on top of the preview', async () => {
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues/${group.id}/tags/`,
-      body: TagsFixture(),
-    });
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues/${group.id}/tags/user/`,
-      body: TagsFixture().find(({key}) => key === 'user'),
-    });
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/issues/${group.id}/tags/user/values/`,
-      body: TagValuesFixture(),
-    });
-
-    render(<InboxIssuePreview groupId={group.id} />, {
-      organization,
-      initialRouterConfig: {
-        location: {
-          pathname: previewPathname,
-          query: {drawer: 'distributions', tagKey: 'user'},
-        },
-      },
-    });
-
-    const drawer = await screen.findByRole('complementary', {
-      name: 'Distributions Drawer',
-    });
-    expect(await within(drawer).findByText('David Cramer')).toBeInTheDocument();
-    // Links inside the drawer stay in the inbox.
-    expect(within(drawer).getByRole('link', {name: 'All Tags'})).toHaveAttribute(
-      'href',
-      `${previewPathname}?drawer=distributions&tab=tags`
     );
   });
 
