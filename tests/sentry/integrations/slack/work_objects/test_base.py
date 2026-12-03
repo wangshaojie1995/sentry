@@ -4,6 +4,7 @@ from sentry.integrations.slack.work_objects.base import (
     SlackWorkObjectLink,
     create_external_ref,
     match_work_object_link,
+    parse_external_ref,
     resolve_organization,
     slack_users,
 )
@@ -49,6 +50,33 @@ def test_create_external_ref() -> None:
     ).to_dict() == {"id": "1:123", "type": "investigation"}
 
 
+def test_parse_external_ref_round_trips() -> None:
+    ref = create_external_ref(
+        organization_id=1, link_type=SlackWorkObjectLink.INVESTIGATION, object_id="123"
+    )
+    assert parse_external_ref(ref) == {
+        "link_type": SlackWorkObjectLink.INVESTIGATION,
+        "organization_id": 1,
+        "object_id": "123",
+    }
+
+
+@pytest.mark.parametrize(
+    "external_ref",
+    [
+        None,
+        "1:123",
+        {"id": "1:123"},
+        {"id": "1:123", "type": "document"},
+        {"id": "123", "type": "investigation"},
+        {"id": "acme:123", "type": "investigation"},
+        {"id": "1:", "type": "investigation"},
+    ],
+)
+def test_parse_external_ref_rejects_foreign_refs(external_ref: object) -> None:
+    assert parse_external_ref(external_ref) is None
+
+
 @cell_silo_test
 class ResolveOrganizationTest(TestCase):
     def setUp(self) -> None:
@@ -60,6 +88,13 @@ class ResolveOrganizationTest(TestCase):
             resolve_organization(
                 integration=self.integration, organization_slug=self.organization.slug
             )
+            == self.organization
+        )
+
+    @with_feature("organizations:slack-work-objects")
+    def test_resolves_by_id(self) -> None:
+        assert (
+            resolve_organization(integration=self.integration, organization_id=self.organization.id)
             == self.organization
         )
 
