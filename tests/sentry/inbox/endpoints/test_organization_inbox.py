@@ -332,6 +332,7 @@ class OrganizationInboxIndexTest(APITestCase):
         response = self.get_success_response(self.organization.slug, exclude_subject_type="issue")
         assert response.data == []
 
+    @with_feature("organizations:investigations")
     def test_recipient_filter(self) -> None:
         items_by_recipient: dict[str, list[str]] = {"team": [], "user": []}
         for recipient, event_type, data in (
