@@ -1,8 +1,11 @@
+import Cookies from 'js-cookie';
+
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
 import {BrandPageLayout} from 'sentry/components/brandPageLayout';
+import {registerOverride} from 'sentry/overrideRegistry';
 import {ConfigStore} from 'sentry/stores/configStore';
-import type {AuthConfig} from 'sentry/types/auth';
+import type {AuthConfig, SignupResult} from 'sentry/types/auth';
 import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
 
 import AuthRegister from './index';
@@ -38,6 +41,70 @@ describe('AuthRegister', () => {
   beforeEach(() => {
     ConfigStore.loadInitialData(configState);
   });
+
+  afterEach(() => {
+    Cookies.remove('sentry-signup-preview');
+  });
+
+  it('renders the SaaS signup form and follows the email verification URL', async () => {
+    function SignupPreview({onComplete}: {onComplete: (result: SignupResult) => void}) {
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            onComplete({
+              pendingVerification: true,
+              verifyUrl: '/auth/signup/verify-email/',
+            })
+          }
+        >
+          Submit SaaS signup
+        </button>
+      );
+    }
+
+    registerOverride('component:signup-form', () => SignupPreview);
+    Cookies.set('sentry-signup-preview', '1');
+    mockAuthConfig({
+      canRegister: false,
+      signupCaptcha: {v2SiteKey: 'v2-key', v3SiteKey: 'v3-key'},
+    });
+
+    renderRegister();
+
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Submit SaaS signup'})
+    );
+    expect(testableWindowLocation.assign).toHaveBeenCalledWith(
+      '/auth/signup/verify-email/'
+    );
+  });
+
+  it.each([
+    {cookie: false, signupCaptcha: {v2SiteKey: 'v2-key', v3SiteKey: 'v3-key'}},
+    {cookie: true, signupCaptcha: null},
+    {cookie: true, signupCaptcha: {v2SiteKey: 'v2-key', v3SiteKey: ''}},
+    {cookie: true, signupCaptcha: {v2SiteKey: '', v3SiteKey: 'v3-key'}},
+  ])(
+    'requires the preview cookie and both CAPTCHA keys (%#)',
+    async ({cookie, signupCaptcha}) => {
+      registerOverride(
+        'component:signup-form',
+        () =>
+          function SignupPreview() {
+            return null;
+          }
+      );
+      if (cookie) {
+        Cookies.set('sentry-signup-preview', '1');
+      }
+      mockAuthConfig({canRegister: false, signupCaptcha});
+
+      renderRegister();
+
+      expect(await screen.findByText('Registration is unavailable.')).toBeVisible();
+    }
+  );
 
   it('registers an account and follows the destination from the API', async () => {
     mockAuthConfig({hasNewsletter: true});

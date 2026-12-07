@@ -109,6 +109,7 @@ const config = defineConfig({
     // Analyze both static and dynamic imports for boundary checks.
     // https://www.jsboundaries.dev/docs/setup/settings/#boundariesdependency-nodes
     'boundaries/dependency-nodes': ['import', 'dynamic-import'],
+    'boundaries/root-path': import.meta.dirname,
     // Order matters because several element roots are nested inside static/app.
     'boundaries/elements': [
       {type: 'icons', pattern: 'static/packages/icons/src', partialMatch: false},
