@@ -12,7 +12,6 @@ from sentry.apidocs.descriptions import ApiDescription
 from sentry.constants import ObjectStatus, ObjectStatusName
 from sentry.hybridcloud.rpc.service import RpcException
 from sentry.integrations.base import IntegrationProvider
-from sentry.integrations.constants import SlackScope
 from sentry.integrations.models.integration import Integration
 from sentry.integrations.models.organization_integration import OrganizationIntegration
 from sentry.integrations.services.integration import (
@@ -280,18 +279,17 @@ class IntegrationSerializer(Serializer):
                         "github_permissions.stale_snapshot",
                         extra={"integration_id": obj.id},
                     )
-            case "slack":
-                out_of_date = SlackScope.APP_MENTIONS_READ not in (obj.metadata.get("scopes") or [])
-                missing_features = []
-                if out_of_date:
-                    missing_features.append(
-                        {
-                            "key": "seer_mentions",
-                            "description": (
-                                "Mention @Sentry in Slack to ask any questions and investigate issues."
-                            ),
-                        }
+            case "slack" | "slack_staging":
+                # Imported here because importing the Slack package at module load is circular.
+                from sentry.integrations.slack.scopes import get_missing_slack_features
+
+                missing_features = [
+                    {"key": feature.key, "description": feature.description}
+                    for feature in get_missing_slack_features(
+                        provider_key=provider.key, granted_scopes=obj.metadata.get("scopes")
                     )
+                ]
+                out_of_date = bool(missing_features)
 
         return {
             "id": str(obj.id),

@@ -25,6 +25,7 @@ from sentry.integrations.models.integration import Integration
 from sentry.integrations.pipeline import IntegrationPipeline
 from sentry.integrations.slack import workspace
 from sentry.integrations.slack.metrics import translate_slack_api_error
+from sentry.integrations.slack.scopes import get_requested_slack_scopes
 from sentry.integrations.slack.sdk_client import SlackSdkClient
 from sentry.integrations.slack.tasks.link_slack_user_identities import link_slack_user_identities
 from sentry.integrations.slack.utils.constants import SlackScope
@@ -349,7 +350,7 @@ class SlackIntegrationProvider(IntegrationProvider):
         outdated installation of the Slack App without the new scope.
         See https://api.slack.com/authentication/quickstart
         """
-        return frozenset(options.get("slack.oauth-scopes"))
+        return get_requested_slack_scopes(provider_key=self.key)
 
     setup_url_path = "/extensions/slack/setup/"
 
