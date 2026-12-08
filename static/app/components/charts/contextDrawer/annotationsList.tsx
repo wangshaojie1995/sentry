@@ -26,17 +26,17 @@ const COLUMNS: TableColumnConfig[] = [
 
 interface AnnotationsListProps {
   colors: AnnotationCategoryColors;
-  onPageChange: (page: number) => void;
-  page: number;
-  pageCount: number;
+  hasNext: boolean;
+  hasPrevious: boolean;
+  onPageChange: (delta: -1 | 1) => void;
   rows: readonly AnnotationItem[];
 }
 
 export function AnnotationsList({
   rows,
   colors,
-  page,
-  pageCount,
+  hasPrevious,
+  hasNext,
   onPageChange,
 }: AnnotationsListProps) {
   const {selection} = usePageFilters();
@@ -74,11 +74,11 @@ export function AnnotationsList({
           );
         })}
       </Table>
-      {pageCount > 1 && (
+      {(hasPrevious || hasNext) && (
         <Pagination
-          previous={{cursor: String(page - 1), disabled: page === 0}}
-          next={{cursor: String(page + 1), disabled: page >= pageCount - 1}}
-          onCursor={cursor => onPageChange(Number(cursor))}
+          previous={{disabled: !hasPrevious}}
+          next={{disabled: !hasNext}}
+          onCursor={(_cursor, delta) => onPageChange(delta)}
         />
       )}
     </Stack>
