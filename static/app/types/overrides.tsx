@@ -266,6 +266,7 @@ export type FeatureDisabledOverrides = {
  * Interface chrome overrides.
  */
 type InterfaceChromeOverrides = {
+  'cmdk:admin-actions': GenericComponentOverride;
   'cmdk:global-settings-actions': GenericComponentOverride;
   'sidebar:billing-status': GenericOrganizationComponentOverride;
   'sidebar:item-label': SidebarItemLabelOverride;
