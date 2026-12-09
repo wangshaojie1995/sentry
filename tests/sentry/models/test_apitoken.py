@@ -6,6 +6,7 @@ import pytest
 from django.db import router, transaction
 from django.utils import timezone
 
+from sentry.auth.services.auth.serial import serialize_api_token
 from sentry.conf.server import SENTRY_SCOPE_HIERARCHY_MAPPING, SENTRY_SCOPES
 from sentry.hybridcloud.models import ApiTokenReplica
 from sentry.hybridcloud.models.outbox import ControlOutbox, outbox_context
@@ -73,6 +74,20 @@ class ApiTokenTest(TestCase):
             assert ApiTokenReplica.objects.get(apitoken_id=token.id).organization_id is None
 
         assert token.organization_id is None
+
+    def test_service_account_id_replicates(self) -> None:
+        service_account = self.create_service_account(organization=self.organization)
+        with outbox_runner():
+            token = ApiToken.objects.create(
+                user=self.user,
+                scoping_organization_id=self.organization.id,
+                service_account_id=service_account.id,
+            )
+
+        with assume_test_silo_mode(SiloMode.CELL):
+            replica = ApiTokenReplica.objects.get(apitoken_id=token.id)
+            assert replica.service_account_id == service_account.id
+        assert serialize_api_token(token).service_account_id == service_account.id
 
     def test_last_chars_are_set(self) -> None:
         user = self.create_user()
