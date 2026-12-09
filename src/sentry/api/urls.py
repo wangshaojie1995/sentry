@@ -723,6 +723,8 @@ from sentry.sentry_apps.api.endpoints.sentry_internal_app_tokens import (
     SentryInternalAppTokensEndpoint,
 )
 from sentry.service_accounts.endpoints.organization_service_account_tokens import (
+    OrganizationServiceAccountOAuthApplicationDetailsEndpoint,
+    OrganizationServiceAccountOAuthApplicationIndexEndpoint,
     OrganizationServiceAccountTokenDetailsEndpoint,
     OrganizationServiceAccountTokenIndexEndpoint,
 )
@@ -1863,6 +1865,16 @@ ORGANIZATION_URLS: list[URLPattern | URLResolver] = [
         r"^(?P<organization_id_or_slug>[^/]+)/service-accounts/(?P<service_account_id>\d+)/tokens/(?P<token_id>\d+)/$",
         OrganizationServiceAccountTokenDetailsEndpoint.as_view(),
         name="sentry-api-0-organization-service-account-token-details",
+    ),
+    re_path(
+        r"^(?P<organization_id_or_slug>[^/]+)/service-accounts/(?P<service_account_id>\d+)/oauth-apps/$",
+        OrganizationServiceAccountOAuthApplicationIndexEndpoint.as_view(),
+        name="sentry-api-0-organization-service-account-oauth-applications",
+    ),
+    re_path(
+        r"^(?P<organization_id_or_slug>[^/]+)/service-accounts/(?P<service_account_id>\d+)/oauth-apps/(?P<application_id>\d+)/$",
+        OrganizationServiceAccountOAuthApplicationDetailsEndpoint.as_view(),
+        name="sentry-api-0-organization-service-account-oauth-application-details",
     ),
     re_path(
         r"^(?P<organization_id_or_slug>[^/]+)/service-accounts/(?P<service_account_id>\d+)/viewer-context/$",

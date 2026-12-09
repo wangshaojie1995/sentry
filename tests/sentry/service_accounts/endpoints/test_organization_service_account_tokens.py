@@ -10,6 +10,9 @@ from rest_framework.request import Request
 from sentry import audit_log
 from sentry.auth.access import RpcBackedAccess
 from sentry.auth.services.auth import AuthenticatedToken
+from sentry.models.apidevicecode import ApiDeviceCode
+from sentry.models.apigrant import ApiGrant
+from sentry.models.apitoken import ApiToken
 from sentry.models.auditlogentry import AuditLogEntry
 from sentry.seer.agent_token import AGENT_TOKEN_KIND
 from sentry.service_accounts.auth import SERVICE_ACCOUNT_TOKEN_KIND
@@ -630,3 +633,81 @@ class DisallowAgentTokenWritesTest(TestCase):
     def test_allows_agent_reads_and_other_writes(self) -> None:
         assert self.check("GET", AGENT_TOKEN_KIND)
         assert self.check("POST", "api_token")
+
+
+@control_silo_test
+class OrganizationServiceAccountOAuthApplicationsTest(ServiceAccountTokenTestCase):
+    def test_another_manager_lists_and_revokes(self) -> None:
+        approver = self.create_user()
+        self.create_member(organization=self.organization, user=approver, role="owner")
+        application = self.create_api_application(name="Deploy Bot")
+        other_account = self.create_service_account(organization=self.organization, name="other")
+        for account, scope in [
+            (self.service_account, "project:read"),
+            (self.service_account, "org:read"),
+            (other_account, "org:read"),
+        ]:
+            self.create_user_auth_token(
+                approver,
+                scope_list=[scope],
+                application=application,
+                scoping_organization_id=self.organization.id,
+                service_account_id=account.id,
+            )
+        index = reverse(
+            "sentry-api-0-organization-service-account-oauth-applications",
+            args=[self.organization.slug, self.service_account.id],
+        )
+        with self.feature(FEATURE_FLAG):
+            listed = self.client.get(index)
+            revoked = self.client.delete(f"{index}{application.id}/")
+            revoked_again = self.client.delete(f"{index}{application.id}/")
+
+        # Two approvals of one application are one row with their combined access.
+        assert [(row["id"], row["name"], row["scopes"]) for row in listed.data] == [
+            (str(application.id), "Deploy Bot", ["org:read", "project:read"])
+        ]
+        assert revoked.status_code == 204
+        assert revoked_again.status_code == 404
+        # The application keeps its access to the other account.
+        assert [token.service_account_id for token in ApiToken.objects.all()] == [other_account.id]
+        entry = AuditLogEntry.objects.get(
+            organization_id=self.organization.id,
+            event=audit_log.get_event_id("SERVICE_ACCOUNT_TOKEN_REMOVE"),
+        )
+        assert entry.actor_id == self.user.id
+        assert entry.target_object == self.service_account.id
+
+    def test_revoke_deletes_unexchanged_approvals(self) -> None:
+        application = self.create_api_application(name="Deploy Bot")
+        other_account = self.create_service_account(organization=self.organization, name="other")
+        self.create_user_auth_token(
+            self.user,
+            scope_list=["org:read"],
+            application=application,
+            scoping_organization_id=self.organization.id,
+            service_account_id=self.service_account.id,
+        )
+        for account in (self.service_account, other_account):
+            ApiGrant.objects.create(
+                user=self.user,
+                application=application,
+                redirect_uri="https://example.com",
+                organization_id=self.organization.id,
+                service_account_id=account.id,
+            )
+            self.create_api_device_code(application=application, service_account_id=account.id)
+        url = reverse(
+            "sentry-api-0-organization-service-account-oauth-application-details",
+            args=[self.organization.slug, self.service_account.id, application.id],
+        )
+
+        with self.feature(FEATURE_FLAG):
+            response = self.client.delete(url)
+
+        # Exchanging either one later would give the application its access back.
+        assert response.status_code == 204
+        assert [grant.service_account_id for grant in ApiGrant.objects.all()] == [other_account.id]
+        assert [code.service_account_id for code in ApiDeviceCode.objects.all()] == [
+            other_account.id
+        ]
