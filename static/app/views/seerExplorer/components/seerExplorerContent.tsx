@@ -50,6 +50,7 @@ import {useChatSuggestions} from 'sentry/views/seerExplorer/hooks/useChatSuggest
 import {useCopySessionDataToClipboard} from 'sentry/views/seerExplorer/hooks/useCopySessionDataToClipboard';
 import {usePendingUserInput} from 'sentry/views/seerExplorer/hooks/usePendingUserInput';
 import {useSeerExplorer} from 'sentry/views/seerExplorer/hooks/useSeerExplorer';
+import {useSeerHarnessChat} from 'sentry/views/seerExplorer/hooks/useSeerHarnessChat';
 import {useStartInvestigation} from 'sentry/views/seerExplorer/hooks/useStartInvestigation';
 import {
   useSeerExplorerChatDispatch,
@@ -214,6 +215,8 @@ export function SeerExplorerContent({
   }, []);
 
   // - Session data and mutators ----------------------------------------------
+  const explorerChat = useSeerExplorer();
+  const harnessChat = useSeerHarnessChat();
   const {
     runId,
     sessionData,
@@ -233,7 +236,9 @@ export function SeerExplorerContent({
     interruptRun,
     hasSentInterrupt,
     chatModelSelection,
-  } = useSeerExplorer();
+  } = organization?.features.includes('use-harness-v2-for-ask-seer')
+    ? harnessChat
+    : explorerChat;
 
   // Persist the input draft per-run so drawer closes / run switches
   // don't lose the user's in-progress text.
