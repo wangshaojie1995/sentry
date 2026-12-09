@@ -48,6 +48,21 @@ class OAuthUserInfoTest(APITestCase):
         assert response.data["error_description"] == "Access token not found"
         assert response["WWW-Authenticate"] == 'Bearer realm="api", error="invalid_token"'
 
+    def test_declines_service_account_token(self) -> None:
+        service_account = self.create_service_account(organization=self.organization)
+        token = ApiToken.objects.create(
+            user=self.user,
+            scope_list=["openid"],
+            scoping_organization_id=self.organization.id,
+            service_account_id=service_account.id,
+        )
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer " + token.token)
+
+        response = self.client.get(self.path)
+
+        assert response.status_code == 401
+        assert response.data["error"] == "invalid_token"
+
     def test_declines_if_no_openid_scope(self) -> None:
         token_without_openid_scope = self.create_user_auth_token(user=self.user, scope_list=[])
         self.client.credentials(HTTP_AUTHORIZATION="Bearer " + token_without_openid_scope.token)

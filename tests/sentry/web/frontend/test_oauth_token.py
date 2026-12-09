@@ -29,6 +29,7 @@ from sentry.testutils.helpers.analytics import (
 from sentry.testutils.helpers.options import override_options
 from sentry.testutils.outbox import outbox_runner
 from sentry.testutils.silo import assume_test_silo_mode, control_silo_test
+from sentry.types.token import AuthTokenType
 from sentry.utils import json
 
 if TYPE_CHECKING:
@@ -898,6 +899,47 @@ class OAuthTokenOrganizationScopedTest(TestCase):
         assert token.user == self.grant.user
         assert token.get_scopes() == self.grant.get_scopes()
         assert token.organization_id == self.organization.id
+
+    def test_service_account_grant(self) -> None:
+        service_account = self.create_service_account(organization=self.organization)
+        self.grant.update(service_account_id=service_account.id)
+        self.login_as(self.user)
+
+        resp = self.client.post(
+            self.path,
+            {
+                "grant_type": "authorization_code",
+                "redirect_uri": self.application.get_default_redirect_uri(),
+                "code": self.grant.code,
+                "client_id": self.application.client_id,
+                "client_secret": self.client_secret,
+            },
+        )
+
+        assert resp.status_code == 200
+        data = json.loads(resp.content)
+        assert data["service_account_id"] == str(service_account.id)
+        assert "user" not in data
+        assert data["access_token"].startswith(AuthTokenType.SERVICE_ACCOUNT)
+        assert data["refresh_token"].startswith(AuthTokenType.SERVICE_ACCOUNT)
+        token = ApiToken.objects.get(token=data["access_token"])
+        assert token.service_account_id == service_account.id
+
+        resp = self.client.post(
+            self.path,
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": data["refresh_token"],
+                "client_id": self.application.client_id,
+                "client_secret": self.client_secret,
+            },
+        )
+
+        assert resp.status_code == 200
+        refreshed = json.loads(resp.content)
+        assert refreshed["service_account_id"] == str(service_account.id)
+        assert refreshed["access_token"].startswith(AuthTokenType.SERVICE_ACCOUNT)
+        assert refreshed["refresh_token"].startswith(AuthTokenType.SERVICE_ACCOUNT)
 
 
 @control_silo_test
