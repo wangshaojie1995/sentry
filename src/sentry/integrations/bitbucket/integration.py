@@ -10,6 +10,9 @@ from django.utils.datastructures import OrderedSet
 from django.utils.translation import gettext_lazy as _
 from rest_framework.fields import CharField
 from rest_framework.serializers import Serializer
+from scm import actions as scm_actions
+from scm.errors import SCMCodedError
+from scm.types import ListRepositoryWebhooksProtocol
 
 from sentry.integrations.base import (
     FeatureDescription,
@@ -37,12 +40,13 @@ from sentry.models.repository import Repository
 from sentry.organizations.services.organization.model import RpcOrganization
 from sentry.pipeline.types import PipelineStepResult
 from sentry.pipeline.views.base import ApiPipelineSteps
+from sentry.scm.factory import uses_scm_platform
 from sentry.shared_integrations.exceptions import ApiError, ApiPaginationTruncated
 from sentry.utils.http import absolute_uri
 
 from .client import BitbucketApiClient
 from .issues import BitbucketIssuesSpec
-from .repository import BitbucketRepositoryProvider
+from .repository import BitbucketRepositoryProvider, bitbucket_scm
 from .utils import parse_bitbucket_src_url
 
 DESCRIPTION = """
@@ -191,10 +195,22 @@ class BitbucketIntegration(RepositoryIntegration[BitbucketApiClient], BitbucketI
         return repos
 
     def has_repo_access(self, repo: RpcRepository) -> bool:
+        if uses_scm_platform(self.organization, self.model.provider):
+            return self._has_repo_access_with_scm(repo)
+
         client = self.get_client()
         try:
             client.get_hooks(repo.config["name"])
         except ApiError:
+            return False
+        return True
+
+    def _has_repo_access_with_scm(self, repo: RpcRepository) -> bool:
+        try:
+            scm = bitbucket_scm(repo, self.model.id, referrer="repository-access")
+            assert isinstance(scm, ListRepositoryWebhooksProtocol)
+            scm_actions.list_repository_webhooks(scm)
+        except SCMCodedError:
             return False
         return True
 
