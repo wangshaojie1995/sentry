@@ -16,8 +16,8 @@ from sentry.models.apitoken import ApiToken
 from sentry.models.orgauthtoken import OrgAuthToken
 from sentry.security.models.exposedtokenrevocation import ExposedTokenRevocation
 from sentry.sentry_apps.models.sentry_app_installation_token import SentryAppInstallationToken
-from sentry.service_accounts.audit import token_audit_log_data
-from sentry.service_accounts.models import ServiceAccountToken
+from sentry.service_accounts.audit import oauth_token_audit_log_data, token_audit_log_data
+from sentry.service_accounts.models import ServiceAccount, ServiceAccountToken
 from sentry.types.token import AuthTokenType
 from sentry.utils import metrics
 from sentry.utils.audit import create_system_audit_entry
@@ -153,7 +153,7 @@ def _revoke_token(
         )
     if token.token_type == AuthTokenType.SERVICE_ACCOUNT:
         (token_hash,) = token.hashes
-        return _deactivate_token(
+        result = _deactivate_token(
             ServiceAccountToken,
             AuthTokenType.SERVICE_ACCOUNT,
             token_hash,
@@ -162,6 +162,11 @@ def _revoke_token(
             dry_run=dry_run,
             audit_event="SERVICE_ACCOUNT_TOKEN_REMOVE",
             audit_data=lambda t: token_audit_log_data(t.service_account, t),
+        )
+        if result.outcome != Outcome.NOT_FOUND:
+            return result
+        return _delete_service_account_oauth_token(
+            token_hash, reference=reference, source=source, dry_run=dry_run
         )
     return _delete_user_token(token, reference=reference, source=source, dry_run=dry_run)
 
@@ -212,6 +217,60 @@ def _deactivate_token(
             event=audit_log.get_event_id(audit_event),
             data={**audit_data(token), "revoked_by": REVOKED_BY_LABEL, "reference": reference},
         )
+    return result
+
+
+def _delete_service_account_oauth_token(
+    token_hash: str, *, reference: str, source: str | None, dry_run: bool
+) -> TokenResult:
+    """
+    An OAuth token issued to a service account shares the account's prefix. The access and
+    refresh token are one row, so either one leaking deletes it, even when the access token
+    has expired, because the refresh token can still mint a new one.
+    """
+    with _revocation_transaction(ApiToken):
+        try:
+            api_token = ApiToken.objects.select_for_update().get(
+                Q(hashed_token=token_hash) | Q(hashed_refresh_token=token_hash),
+                service_account_id__isnull=False,
+            )
+        except ApiToken.DoesNotExist:
+            return TokenResult(AuthTokenType.SERVICE_ACCOUNT, Outcome.NOT_FOUND)
+        # The lookup guarantees an account, but the type doesn't know that.
+        if api_token.service_account_id is None:
+            return TokenResult(AuthTokenType.SERVICE_ACCOUNT, Outcome.NOT_FOUND)
+        service_account_id = api_token.service_account_id
+
+        organization_id = api_token.scoping_organization_id
+        result = TokenResult(
+            AuthTokenType.SERVICE_ACCOUNT, Outcome.REVOKED, organization_id=organization_id
+        )
+        if dry_run:
+            return result
+
+        _record(
+            api_token,
+            AuthTokenType.SERVICE_ACCOUNT,
+            token_hash,
+            reference,
+            source,
+            organization_id=organization_id,
+        )
+        api_token.delete()
+        service_account = ServiceAccount.objects.get_or_none(id=service_account_id)
+        if organization_id is not None and service_account is not None:
+            create_system_audit_entry(
+                organization_id=organization_id,
+                target_object=service_account.id,
+                event=audit_log.get_event_id("SERVICE_ACCOUNT_TOKEN_REMOVE"),
+                data={
+                    **oauth_token_audit_log_data(
+                        service_account, api_token.application, api_token.get_scopes()
+                    ),
+                    "revoked_by": REVOKED_BY_LABEL,
+                    "reference": reference,
+                },
+            )
     return result
 
 

@@ -134,6 +134,59 @@ class RevokeExposedTokensTest(TestCase):
         assert entry.data["revoked_by"] == REVOKED_BY_LABEL
         assert ExposedTokenRevocation.objects.get().token_id == token.id
 
+    def create_sa_oauth_token(self) -> ApiToken:
+        service_account = self.create_service_account(organization=self.organization)
+        application = self.create_api_application(name="Deploy Bot", requires_org_level_access=True)
+        with outbox_runner():
+            return ApiToken.objects.create(
+                user=self.user,
+                application=application,
+                scope_list=["org:read"],
+                scoping_organization_id=self.organization.id,
+                service_account_id=service_account.id,
+            )
+
+    def test_deletes_service_account_oauth_token_everywhere(self) -> None:
+        token = self.create_sa_oauth_token()
+
+        results = self.revoke([token.plaintext_token])
+
+        assert results == [
+            TokenResult("sntrym_", Outcome.REVOKED, organization_id=self.organization.id)
+        ]
+        assert not ApiToken.objects.filter(id=token.id).exists()
+        with assume_test_silo_mode(SiloMode.CELL):
+            assert not ApiTokenReplica.objects.filter(apitoken_id=token.id).exists()
+        entry = AuditLogEntry.objects.get(
+            organization_id=self.organization.id,
+            event=audit_log.get_event_id("SERVICE_ACCOUNT_TOKEN_REMOVE"),
+        )
+        assert entry.target_object == token.service_account_id
+        assert entry.data["name"] == "Deploy Bot (OAuth)"
+        assert entry.data["revoked_by"] == REVOKED_BY_LABEL
+        record = ExposedTokenRevocation.objects.get()
+        assert record.token_id == token.id
+        assert record.organization_id == self.organization.id
+
+    def test_service_account_oauth_refresh_token_deletes_token(self) -> None:
+        token = self.create_sa_oauth_token()
+        # Expired, but its refresh token can still mint a new access token.
+        token.update(expires_at=timezone.now() - timedelta(days=1))
+
+        results = self.revoke([token.plaintext_refresh_token])
+
+        assert [r.outcome for r in results] == [Outcome.REVOKED]
+        assert not ApiToken.objects.filter(id=token.id).exists()
+
+    def test_dry_run_keeps_service_account_oauth_token(self) -> None:
+        token = self.create_sa_oauth_token()
+
+        results = self.revoke([token.plaintext_token], dry_run=True)
+
+        assert [r.outcome for r in results] == [Outcome.REVOKED]
+        assert ApiToken.objects.filter(id=token.id).exists()
+        assert not ExposedTokenRevocation.objects.exists()
+
     def test_token_of_deactivated_service_account_is_left_alone(self) -> None:
         plaintext, token = self.create_sa_token()
         with outbox_runner():
