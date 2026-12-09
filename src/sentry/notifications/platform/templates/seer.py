@@ -152,6 +152,7 @@ class SeerAutofixUpdate(NotificationData):
     summary: str | None = None
     handoff_target: CodingAgentProviderType | None = None
     hide_next_trigger: bool = False
+    earlier_stages: list[SeerAutofixUpdate] = Field(default_factory=list)
     source: NotificationSource = NotificationSource.SEER_AUTOFIX_UPDATE
 
     @property
@@ -171,6 +172,9 @@ class SeerAutofixUpdate(NotificationData):
                 return has_coding_enabled
             case AutofixStoppingPoint.OPEN_PR:
                 return False
+
+
+SeerAutofixUpdate.update_forward_refs()
 
 
 @template_registry.register(NotificationSource.SEER_AUTOFIX_UPDATE)

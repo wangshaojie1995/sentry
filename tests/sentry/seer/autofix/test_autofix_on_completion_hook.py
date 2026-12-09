@@ -3627,6 +3627,50 @@ class TestSingleRunCompletion(TestCase):
         mocks["ready"].assert_called_once()
         mocks["push"].assert_not_called()
 
+    def test_pr_sends_one_combined_entrypoint_update(self) -> None:
+        state = self._state(single_run_memory_block(_ROOT_CAUSE, with_code=True))
+        state.repo_pr_states = _created_pr()
+
+        mocks = self._execute(state)
+
+        (call,) = mocks["updates"].call_args_list
+        kwargs = call.kwargs["kwargs"]
+        assert kwargs["event_type"] == SentryAppEventType.SEER_PR_CREATED
+        assert [s["event_type"] for s in kwargs["event_payload"]["earlier_stages"]] == [
+            "seer.root_cause_completed",
+            "seer.coding_completed",
+        ]
+        assert self._events(mocks) == ["root_cause_completed", "coding_completed", "pr_created"]
+        assert Activity.objects.filter(
+            group=self.group, type=ActivityType.SEER_RCA_COMPLETED.value
+        ).exists()
+        assert Activity.objects.filter(
+            group=self.group, type=ActivityType.SEER_CODING_COMPLETED.value
+        ).exists()
+        for c in mocks["broadcast"].call_args_list:
+            assert "earlier_stages" not in c.kwargs["payload"]
+
+    def test_failed_pr_combines_earlier_stages_then_sends_failure(self) -> None:
+        state = self._state(single_run_memory_block(_ROOT_CAUSE, with_code=True))
+        state.repo_pr_states = {
+            "test-repo": RepoPRState(repo_name="test-repo", pr_creation_status="error")
+        }
+
+        mocks = self._execute(state)
+
+        first, second = (c.kwargs["kwargs"] for c in mocks["updates"].call_args_list)
+        assert first["event_type"] == SentryAppEventType.SEER_CODING_COMPLETED
+        assert [s["event_type"] for s in first["event_payload"]["earlier_stages"]] == [
+            "seer.root_cause_completed"
+        ]
+        assert second["event_type"] == SentryAppEventType.SEER_ERRORED
+
+    def test_root_cause_only_sends_no_earlier_stages(self) -> None:
+        mocks = self._execute(self._state(single_run_memory_block(_ROOT_CAUSE)))
+
+        (call,) = mocks["updates"].call_args_list
+        assert "earlier_stages" not in call.kwargs["kwargs"]["event_payload"]
+
     def test_draft_pr_is_not_marked_ready(self) -> None:
         state = self._state(single_run_memory_block(_ROOT_CAUSE, with_code=True))
         state.repo_pr_states = _created_pr()

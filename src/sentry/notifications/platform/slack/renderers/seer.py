@@ -304,10 +304,36 @@ class SeerSlackRenderer(NotificationRenderer[SlackRenderable]):
                 cls._render_autofix_button(data=SeerAutofixTrigger.from_update(data))
             )
 
-        config = AUTOFIX_CONFIG[data.current_point]
-        blocks: list[Block] = [
-            SectionBlock(text=MarkdownTextObject(text=config["heading"]), block_id=first_block_id)
+        blocks = [
+            block
+            for update in [*data.earlier_stages, data]
+            for block in cls._render_autofix_sections(update)
         ]
+        blocks[0].block_id = first_block_id
+        for pr in data.pull_requests[:MAX_PRS]:
+            action_elements.append(
+                LinkButtonElement(
+                    text=f"View PR (#{pr['pr_number']})",
+                    style="primary",
+                    url=link_decorator.decorate_url(pr["pr_url"]),
+                    action_id=encode_action_id(
+                        action=SlackAction.SEER_AUTOFIX_VIEW_PR.value,
+                        organization_id=data.organization_id,
+                        project_id=data.project_id,
+                        suffix=str(pr["pr_number"]),
+                    ),
+                )
+            )
+
+        if action_elements:
+            blocks.append(ActionsBlock(elements=action_elements))
+
+        return SlackRenderable(blocks=blocks, text="Seer has emerged with news from its voyage")
+
+    @classmethod
+    def _render_autofix_sections(cls, data: SeerAutofixUpdate) -> list[Block]:
+        config = AUTOFIX_CONFIG[data.current_point]
+        blocks: list[Block] = [SectionBlock(text=MarkdownTextObject(text=config["heading"]))]
 
         if data.summary:
             blocks.append(cls._render_section(data.summary))
@@ -342,25 +368,7 @@ class SeerSlackRenderer(NotificationRenderer[SlackRenderable]):
                     if max_diff_length >= len("..."):
                         text += f"\n```{truncatechars(diff, max_diff_length)}```"
                 blocks.append(cls._render_section(text))
-        for pr in data.pull_requests[:MAX_PRS]:
-            action_elements.append(
-                LinkButtonElement(
-                    text=f"View PR (#{pr['pr_number']})",
-                    style="primary",
-                    url=link_decorator.decorate_url(pr["pr_url"]),
-                    action_id=encode_action_id(
-                        action=SlackAction.SEER_AUTOFIX_VIEW_PR.value,
-                        organization_id=data.organization_id,
-                        project_id=data.project_id,
-                        suffix=str(pr["pr_number"]),
-                    ),
-                )
-            )
-
-        if action_elements:
-            blocks.append(ActionsBlock(elements=action_elements))
-
-        return SlackRenderable(blocks=blocks, text="Seer has emerged with news from its voyage")
+        return blocks
 
     @classmethod
     def _render_agent_error(cls, data: SeerAgentError) -> SlackRenderable:

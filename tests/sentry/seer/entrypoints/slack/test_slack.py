@@ -365,6 +365,44 @@ class SlackAutofixEntrypointTest(TestCase):
         update = self._update_for(SentryAppEventType.SEER_CODING_COMPLETED)
         assert update.has_next_trigger is True
 
+    def _update_with_earlier_stages(
+        self, earlier_event_types: list[SentryAppEventType]
+    ) -> tuple[MagicMock, SeerAutofixUpdate]:
+        ep = self._get_entrypoint()
+        event_payload = {
+            **MOCK_SEER_WEBHOOKS[SentryAppEventType.SEER_PR_CREATED],
+            "earlier_stages": [
+                {"event_type": event_type.value, "event_payload": MOCK_SEER_WEBHOOKS[event_type]}
+                for event_type in earlier_event_types
+            ],
+        }
+        with patch(
+            "sentry.seer.entrypoints.slack.entrypoint.schedule_all_thread_updates"
+        ) as mock_schedule:
+            ep.on_autofix_update(
+                event_type=SentryAppEventType.SEER_PR_CREATED,
+                event_payload=event_payload,
+                cache_payload=ep.create_autofix_cache_payload(),
+            )
+        return mock_schedule, mock_schedule.call_args.kwargs["data"]
+
+    def test_on_autofix_update_combines_earlier_stages(self) -> None:
+        mock_schedule, data = self._update_with_earlier_stages(
+            [SentryAppEventType.SEER_ROOT_CAUSE_COMPLETED, SentryAppEventType.SEER_CODING_COMPLETED]
+        )
+        mock_schedule.assert_called_once()
+        assert data.current_point == AutofixStoppingPoint.OPEN_PR
+        assert [e.current_point for e in data.earlier_stages] == [
+            AutofixStoppingPoint.ROOT_CAUSE,
+            AutofixStoppingPoint.CODE_CHANGES,
+        ]
+        root_cause, coding = data.earlier_stages
+        assert root_cause.summary == "Test description"
+        assert (
+            coding.changes
+            == MOCK_SEER_WEBHOOKS[SentryAppEventType.SEER_CODING_COMPLETED]["changes"]
+        )
+
     @patch.object(SeerAutofixOperator, "has_access", return_value=True)
     @patch(
         "sentry.integrations.slack.integration.SlackIntegration.send_threaded_message",
