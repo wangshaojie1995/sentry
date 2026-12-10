@@ -85,6 +85,9 @@ const MAX_PINGS = 3;
 const JUNIOR_PINGS_ENABLED = true;
 const APIS_ARE_PUBLIC_DOCS_URL =
   'https://develop.sentry.dev/backend/api/design/#apis-are-public';
+// where to ask about a finding or the check itself, on the comments people have to act on
+const CONTACT_LINE =
+  'Questions or concerns about this comment? Reach out in #proj-fix-the-api on Slack.';
 
 // keeps the comment well under githubs character limit since a renamed file's
 // findings all show as new
@@ -221,7 +224,9 @@ If a method reads the same input more than once and we can't tell which read thi
 
 Add \`# api-exception: <rule> <status> - <reason>\` next to the error if it's intentional. Use \`debt-breaking\` as the status if a fix would reject input that works today. Note: the comment doesn't silence anything yet but will be used in the future to bypass these checks.
 
-Is this accurate? React with 👍 or 👎. If it's 👎, please reply with which finding is wrong so that we know what edge case to fix in our tooling`;
+Is this accurate? React with 👍 or 👎. If it's 👎, please reply with which finding is wrong so that we know what edge case to fix in our tooling
+
+${CONTACT_LINE}`;
 }
 
 function failedBody(runUrl: string, signatures: Set<string> | null): string {
@@ -229,7 +234,9 @@ function failedBody(runUrl: string, signatures: Set<string> | null): string {
 ${NEW_API_FINDINGS_FAILED_MARKER}
 ## New API findings
 
-Couldn't run the API findings check, see [the run](${runUrl}).`;
+Couldn't run the API findings check, see [the run](${runUrl}).
+
+${CONTACT_LINE}`;
 }
 
 /**
