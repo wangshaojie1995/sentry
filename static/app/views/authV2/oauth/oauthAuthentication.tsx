@@ -37,12 +37,14 @@ interface OAuthAuthenticationProps {
   onAuthenticated: (result: AuthenticatedResult, config: AuthConfig) => void;
   returnTo: string;
   isPreparingConsent?: boolean;
+  onCreateAccount?: () => void;
 }
 
 export function OAuthAuthentication({
   authConfig,
   isPreparingConsent = false,
   onAuthenticated,
+  onCreateAccount,
   returnTo,
 }: OAuthAuthenticationProps) {
   const handleAuthenticated = useCallback(
@@ -58,6 +60,13 @@ export function OAuthAuthentication({
   const organization = organizationQuery.data;
   const requiresSso = organization?.ssoRequired && !organization.authenticated;
   const signupHref = getSignupHref(authConfig, returnTo);
+  const registration = onCreateAccount ? (
+    <Button variant="link" size="zero" onClick={onCreateAccount}>
+      {null}
+    </Button>
+  ) : signupHref ? (
+    <ExternalLink href={signupHref} openInNewTab={false} />
+  ) : null;
   const pendingMfa =
     mfaMethods === undefined
       ? authConfig.pendingMfa?.mfaMethods
@@ -137,12 +146,10 @@ export function OAuthAuthentication({
                 }
               )}
             </Text>
-          ) : signupHref ? (
+          ) : registration ? (
             <Text as="p" align="center" size="sm">
               {tct('New to Sentry? [register:Create an account]', {
-                // ExternalLink covers both targets: the SaaS signup is on another
-                // site, and a full page load into /auth/register/ works too.
-                register: <ExternalLink href={signupHref} openInNewTab={false} />,
+                register: registration,
               })}
             </Text>
           ) : (
