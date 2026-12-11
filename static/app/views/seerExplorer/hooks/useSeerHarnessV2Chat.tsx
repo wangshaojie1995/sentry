@@ -1,12 +1,14 @@
-import {useCallback, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
 import {parseAsString, useQueryState} from 'nuqs';
 
 import {toast} from '@sentry/scraps/toast';
 
 import {t} from 'sentry/locale';
+import {QUERY_API_CLIENT} from 'sentry/utils/api/apiFetch';
 import {apiOptions} from 'sentry/utils/api/apiOptions';
 import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {getCsrfToken} from 'sentry/utils/getCsrfToken';
 import {uniqueId} from 'sentry/utils/guid';
 import {fetchMutation} from 'sentry/utils/queryClient';
 import {RequestError} from 'sentry/utils/requestError/requestError';
@@ -28,9 +30,19 @@ const POLL_INTERVAL = 1000;
 const IDLE_POLL_INTERVAL = 3000;
 // The agent answers by calling its output tool with `{answer: string}`.
 const OUTPUT_TOOL = 'final_result';
+// Seer accepts these image types, up to 5,000,000 bytes each.
+export const HARNESS_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const MAX_IMAGE_BYTES = 5_000_000;
+
+interface FilePart {
+  blobId: string;
+  contentType: string;
+  type: 'file';
+}
 
 type ContentPart =
   | {text: string; type: 'text'}
+  | FilePart
   | {arguments: Record<string, unknown>; id: string; name: string; type: 'tool_call'}
   | {
       outcome: 'success' | 'failed' | 'denied' | 'interrupted';
@@ -65,6 +77,69 @@ interface MessagesPage {
 
 interface SendResponse {
   conversation?: {id: string};
+}
+
+interface UploadedBlob {
+  contentType: string;
+  id: string;
+  size: number;
+}
+
+interface PendingImage {
+  file: File;
+  previewUrl: string;
+}
+
+export interface HarnessAttachments {
+  add: (files: File[]) => void;
+  images: PendingImage[];
+  remove: (index: number) => void;
+}
+
+function blobPath(orgSlug: string, conversationId: string, blobId?: string) {
+  const path = getApiUrl(
+    '/organizations/$organizationIdOrSlug/agents/$agent/conversations/$conversationId/blobs/',
+    {path: {organizationIdOrSlug: orgSlug, agent: AGENT, conversationId}}
+  );
+  return blobId ? `${path}${blobId}/` : path;
+}
+
+/**
+ * Prototype: raw-body requests to Sentry's API. The API client JSON-encodes request bodies and
+ * parses responses, so neither an upload nor an image download can go through it.
+ */
+export async function fetchSentryApi(path: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  if (init.method && init.method !== 'GET') {
+    headers.set('X-CSRFToken', getCsrfToken());
+  }
+  const response = await fetch(`${QUERY_API_CLIENT.baseUrl}${path}`, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    const detail = await response
+      .json()
+      .then(body => (typeof body?.detail === 'string' ? body.detail : null))
+      .catch(() => null);
+    throw new Error(detail ?? t('Request failed with status %s', response.status));
+  }
+  return response;
+}
+
+async function uploadImage(orgSlug: string, conversationId: string, file: File) {
+  const response = await fetchSentryApi(blobPath(orgSlug, conversationId), {
+    method: 'POST',
+    headers: {'Content-Type': file.type},
+    body: file,
+  });
+  return (await response.json()) as UploadedBlob;
+}
+
+/** The API path of an image a message refers to, for `fetchSentryApi`. */
+function imagePath(orgSlug: string, conversationId: string, part: FilePart) {
+  return blobPath(orgSlug, conversationId, part.blobId);
 }
 
 const messagesApiOptions = (orgSlug: string, conversationId: string) =>
@@ -102,7 +177,10 @@ function runFailureText(event: RunFinishedEvent) {
     : t('Seer ran into an error and could not answer. Try again.');
 }
 
-function toBlocks(messages: HarnessMessage[]): Block[] {
+function toBlocks(
+  messages: HarnessMessage[],
+  imageSrc: (part: FilePart) => string
+): Block[] {
   const blocks: Block[] = [];
   const blockByToolCall = new Map<string, Block>();
 
@@ -112,6 +190,9 @@ function toBlocks(messages: HarnessMessage[]): Block[] {
         id: message.id,
         timestamp: message.dateCreated,
         message: {role: 'user', content: textOf(message.content)},
+        images: message.content
+          .filter(part => part.type === 'file')
+          .map(part => imageSrc(part)),
         author_user_id: message.actor?.actorId ?? undefined,
         queued: message.status === 'queued',
       });
@@ -184,7 +265,9 @@ function toBlocks(messages: HarnessMessage[]): Block[] {
   return blocks;
 }
 
-export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
+export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> & {
+  attachments: HarnessAttachments;
+} {
   const queryClient = useQueryClient();
   const organization = useOrganization({allowNull: true});
   const orgSlug = organization?.slug ?? '';
@@ -206,6 +289,47 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
   const [pendingQuery, setPendingQuery] = useState<string | null>(null);
   const [pendingSentAt, setPendingSentAt] = useState('');
   const [hasSentInterrupt, setHasSentInterrupt] = useState(false);
+  const [images, setImages] = useState<PendingImage[]>([]);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+
+  // Object URLs hold their file in memory until revoked.
+  const previewUrls = useRef(new Set<string>());
+  useEffect(() => {
+    const urls = previewUrls.current;
+    return () => urls.forEach(url => URL.revokeObjectURL(url));
+  }, []);
+
+  const addImages = useCallback((files: File[]) => {
+    const accepted = files.filter(file => {
+      if (!HARNESS_IMAGE_TYPES.includes(file.type)) {
+        toast.error(t('%s is not a PNG, JPEG, GIF or WebP image.', file.name));
+        return false;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        toast.error(t('%s is larger than 5 MB.', file.name));
+        return false;
+      }
+      return true;
+    });
+    const added = accepted.map(file => {
+      const previewUrl = URL.createObjectURL(file);
+      previewUrls.current.add(previewUrl);
+      return {file, previewUrl};
+    });
+    setImages(current => [...current, ...added]);
+  }, []);
+
+  const removeImage = useCallback((index: number) => {
+    setImages(current => {
+      const removed = current[index];
+      if (removed) {
+        URL.revokeObjectURL(removed.previewUrl);
+        previewUrls.current.delete(removed.previewUrl);
+      }
+      return current.filter((_, i) => i !== index);
+    });
+  }, []);
+
   const {
     data,
     isError,
@@ -228,38 +352,62 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
 
   const {mutate} = useMutation<
     SendResponse,
-    RequestError,
-    {conversationId: string | null; query: string}
+    RequestError | Error,
+    {conversationId: string | null; files: File[]; query: string}
   >({
-    mutationFn: ({query, conversationId: targetId}) => {
-      const content = [{type: 'text', text: query}];
-      const options = {headers: {'Idempotency-Key': uniqueId()}};
-      if (targetId) {
+    mutationFn: async ({query, files, conversationId: targetId}) => {
+      const text = query ? [{type: 'text', text: query}] : [];
+      const headers = {'Idempotency-Key': uniqueId()};
+
+      const sendTo = async (id: string, content: Array<Record<string, unknown>>) => {
+        const blobs = await Promise.all(
+          files.map(file => uploadImage(orgSlug, id, file))
+        );
         return fetchMutation<SendResponse>({
           url: getApiUrl(
             '/organizations/$organizationIdOrSlug/agents/$agent/conversations/$conversationId/messages/',
-            {
-              path: {
-                organizationIdOrSlug: orgSlug,
-                agent: AGENT,
-                conversationId: targetId,
-              },
-            }
+            {path: {organizationIdOrSlug: orgSlug, agent: AGENT, conversationId: id}}
           ),
           method: 'POST',
-          options,
-          data: {content},
+          options: {headers: {'Idempotency-Key': uniqueId()}},
+          data: {
+            content: [
+              ...content,
+              ...blobs.map(blob => ({
+                type: 'file',
+                blobId: blob.id,
+                contentType: blob.contentType,
+              })),
+            ],
+          },
         });
+      };
+
+      if (targetId) {
+        return sendTo(targetId, text);
       }
-      return fetchMutation<SendResponse>({
+      // Blobs belong to a conversation, so images can only follow the message that creates it.
+      const title = query || t('Image');
+      const created = await fetchMutation<SendResponse>({
         url: getApiUrl(
           '/organizations/$organizationIdOrSlug/agents/$agent/conversations/',
           {path: {organizationIdOrSlug: orgSlug, agent: AGENT}}
         ),
         method: 'POST',
-        options,
-        data: {title: query.slice(0, 255), message: {content}},
+        options: {headers},
+        data: {
+          title: title.slice(0, 255),
+          message: {
+            content: text.length
+              ? text
+              : [{type: 'text', text: t('Look at this image.')}],
+          },
+        },
       });
+      if (files.length && created.conversation) {
+        await sendTo(created.conversation.id, []);
+      }
+      return created;
     },
     onSuccess: (response, {conversationId: targetId}) => {
       if (response.conversation) {
@@ -271,11 +419,13 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
       }
     },
     onError: error => {
-      const detail = error.responseJSON?.detail;
+      const detail =
+        error instanceof RequestError ? error.responseJSON?.detail : error.message;
       toast.error(typeof detail === 'string' ? detail : t('Seer failed to respond.'));
     },
     onSettled: () => {
       setPendingQuery(null);
+      setPendingImages([]);
     },
   });
 
@@ -290,7 +440,8 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
     }
     const history = [...messages, ...queued];
     const lastActivity = history.at(-1)?.dateCreated ?? pendingSentAt;
-    const blocks = toBlocks(messages);
+    const imageSrc = (part: FilePart) => imagePath(orgSlug, conversationId ?? '', part);
+    const blocks = toBlocks(messages, imageSrc);
     const failure = finished && runFailureText(finished);
     if (failure) {
       blocks.push({
@@ -308,12 +459,13 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
       });
     }
     // Queued messages wait below the run in progress.
-    blocks.push(...toBlocks(queued));
+    blocks.push(...toBlocks(queued, imageSrc));
     if (pendingQuery !== null) {
       blocks.push({
         id: 'pending-user',
         timestamp: lastActivity,
         message: {role: 'user', content: pendingQuery},
+        images: pendingImages.map(image => image.previewUrl),
         author_user_id: Number(user.id),
         queued: !!conversationId,
       });
@@ -325,7 +477,9 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
     };
   }, [
     conversationId,
+    orgSlug,
     pendingQuery,
+    pendingImages,
     pendingSentAt,
     messages,
     queued,
@@ -340,6 +494,7 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
         return;
       }
       setPendingQuery(query);
+      setPendingImages(images);
       setPendingSentAt(new Date().toISOString());
       // An explicit null run id asks for a new chat, so don't post into the open one.
       const targetId = explicitRunId === null ? null : conversationId;
@@ -347,9 +502,10 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
         setConversationId(null);
       }
       setHasSentInterrupt(false);
-      mutate({query, conversationId: targetId});
+      mutate({query, files: images.map(image => image.file), conversationId: targetId});
+      setImages([]);
     },
-    [mutate, orgSlug, conversationId, setConversationId]
+    [mutate, orgSlug, images, conversationId, setConversationId]
   );
 
   const switchToRun = useCallback(
@@ -400,5 +556,6 @@ export function useSeerHarnessV2Chat(): ReturnType<typeof useSeerExplorer> {
     hasSentInterrupt,
     respondToUserInput: () => {},
     chatModelSelection: null,
+    attachments: {images, add: addImages, remove: removeImage},
   };
 }
