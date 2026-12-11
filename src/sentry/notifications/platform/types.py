@@ -310,7 +310,7 @@ class NotificationRenderedTemplate:
                 text.append(f"{block.text} ({block.url})")
             else:
                 text.append(block.text)
-        return " ".join(text)
+        return join_rendered_text(text)
 
     @property
     def subject_blocks(self) -> list[NotificationTextBlock]:
@@ -402,6 +402,10 @@ class NotificationTextBlockType(StrEnum):
     LINK = "link"
     """
     A hyperlink with display text.
+    """
+    LINE_BREAK = "line_break"
+    """
+    Starts a new line within the same section, without the spacing of a new paragraph.
     """
 
 
@@ -520,6 +524,33 @@ class LinkTextBlock(NotificationTextBlock):
     text: str
     url: str
     type: Literal[NotificationTextBlockType.LINK] = NotificationTextBlockType.LINK
+
+
+@dataclass
+class LineBreakTextBlock(NotificationTextBlock):
+    text: str = "\n"
+    type: Literal[NotificationTextBlockType.LINE_BREAK] = NotificationTextBlockType.LINE_BREAK
+
+
+def join_rendered_text(texts: list[str], line_break: str = "\n") -> str:
+    """
+    Joins rendered text blocks with spaces, except around line breaks (a LineBreakTextBlock
+    rendered as `line_break`), so lines don't start or end with a space. A block that is exactly
+    "(" or ")" also gets no space on its inner side, to wrap another block in parentheses.
+    """
+    result = ""
+    previous = None
+    for text in texts:
+        if (
+            result
+            and text not in (line_break, ")")
+            and not result.endswith(line_break)
+            and previous != "("
+        ):
+            result += " "
+        result += text
+        previous = text
+    return result
 
 
 class NotificationTemplate[T: NotificationData](abc.ABC):

@@ -29,6 +29,7 @@ from sentry.notifications.platform.types import (
     NotificationTargetResourceType,
     NotificationTextBlock,
     NotificationTextBlockType,
+    join_rendered_text,
 )
 from sentry.organizations.services.organization.model import RpcOrganizationSummary
 from sentry.shared_integrations.exceptions import IntegrationError
@@ -162,7 +163,9 @@ class MSTeamsRenderer(NotificationRenderer[MSTeamsRenderable]):
                 texts.append(f"`{block.text}`")
             elif block.type == NotificationTextBlockType.LINK and isinstance(block, LinkTextBlock):
                 texts.append(f"[{block.text}]({block.url})")
-        return " ".join(texts)
+            elif block.type == NotificationTextBlockType.LINE_BREAK:
+                texts.append("\n")
+        return join_rendered_text(texts)
 
 
 @provider_registry.register(NotificationProviderKey.MSTEAMS)
