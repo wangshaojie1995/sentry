@@ -112,6 +112,7 @@ class LoadConversationTest(BaseAIConversationsTestCase):
 
         assert DATASET.load(self.project, "conversation") == TelemetryInput(
             events=[
+                {"role": "system", "content": "You are helpful."},
                 {"role": "user", "content": "Use PostgreSQL."},
                 {"role": "assistant", "content": "Here is MySQL."},
                 {"role": "user", "content": "I said PostgreSQL!"},

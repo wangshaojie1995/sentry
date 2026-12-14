@@ -33,7 +33,6 @@ MAX_MESSAGE_CHARS = 4_000
 
 # Message attributes and the role assumed when a message doesn't name one.
 _MESSAGE_ATTRIBUTES = {"gen_ai.input.messages": "user", "gen_ai.output.messages": "assistant"}
-_ROLES = frozenset({"user", "assistant"})
 # Span columns copied from the newest span onto results, by public alias and EAP attribute name.
 _COPIED_ATTRIBUTES = {
     "environment": "sentry.environment",
@@ -103,7 +102,7 @@ class ConversationDataset:
         return [row[CONVERSATION_ID] for row in result["data"]]
 
     def load(self, project: Project, entity_id: str) -> TelemetryInput | None:
-        """Load the conversation's newest spans with messages as user and assistant messages."""
+        """Load the conversation's newest spans with messages as message events."""
         now = timezone.now()
         result = Spans.run_table_query(
             params=SnubaParams(
@@ -155,7 +154,7 @@ class ConversationDataset:
 
 
 def _message_events(spans: Sequence[Mapping[str, Any]]) -> tuple[list[Event], bool]:
-    """Turn oldest-first spans into one event per distinct user or assistant message.
+    """Turn oldest-first spans into one event per distinct message, of any role.
 
     Each LLM span repeats the history before it, so a message is kept only the first time it
     appears. Returns the events and whether any message was cut to MAX_MESSAGE_CHARS.
@@ -168,7 +167,7 @@ def _message_events(spans: Sequence[Mapping[str, Any]]) -> tuple[list[Event], bo
             for message in normalize_to_messages(span.get(attribute), default_role) or []:
                 role = message["role"]
                 content = stringify_message_content(message["content"])
-                if role not in _ROLES or not content or not content.strip():
+                if not content or not content.strip():
                     continue
                 if (role, content) in seen:
                     continue

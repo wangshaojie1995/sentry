@@ -193,7 +193,10 @@ class ClassifyEntityTest(ClassifierTaskTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.source = TelemetryInput(
-            events=[{"role": "user", "content": "This is broken"}],
+            events=[
+                {"role": "user", "content": "This is broken"},
+                {"role": "tool", "content": "No results"},
+            ],
             truncated=False,
             trace_id="a" * 32,
             timestamp=datetime(2020, 1, 1, 12, 0, tzinfo=UTC),
@@ -212,6 +215,7 @@ class ClassifyEntityTest(ClassifierTaskTestCase):
         self.dataset.load.assert_called_once_with(self.project, "conversation")
         self.classify.assert_called_once_with(
             resolve_prebuilt_definition("conversation_user_frustration", Dataset.CONVERSATION),
+            # The classifier's processor drops the tool message.
             ({"role": "user", "content": "This is broken"},),
             self.organization,
         )
