@@ -18,6 +18,7 @@ import {isActiveSuperuser} from 'sentry/utils/isActiveSuperuser';
 import {navigateIfQueryChanged} from 'sentry/utils/navigateIfQueryChanged';
 import {omit} from 'sentry/utils/object/omit';
 import {pick} from 'sentry/utils/object/pick';
+import * as qs from 'sentry/utils/url/qs';
 import type {ReactRouter3Navigate} from 'sentry/utils/useNavigate';
 
 import type {PageFilterAdjustments} from './adjustments';
@@ -522,9 +523,12 @@ function applyFilterUpdate(
   navigate?: ReactRouter3Navigate,
   options?: Options
 ) {
-  const current = location && (navigate?.getCurrentLocation?.() ?? location);
-  if (current?.pathname !== location?.pathname) {
+  const current = location && navigate?.getCurrentLocation?.();
+  if (current && current.pathname !== location?.pathname) {
     return;
+  }
+  if (location && current && current.search !== location.search) {
+    location = {...location, search: current.search, query: qs.parse(current.search)};
   }
 
   let filters: PinnedPageFilter[];
@@ -551,7 +555,7 @@ function applyFilterUpdate(
     }
   }
 
-  updateParams(update, current, navigate, options);
+  updateParams(update, location, navigate, options);
 }
 
 /**
