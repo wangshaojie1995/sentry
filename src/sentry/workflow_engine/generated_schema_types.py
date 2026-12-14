@@ -1343,12 +1343,18 @@ class IssueStreamDetectorConfigResponse(TypedDict):
     organizationId: NotRequired[int]
 
 
+class MetricIssueDetectorConfigFloor(TypedDict):
+    type: Literal["error_count"]
+    value: int
+
+
 # config_schema of the metric_issue detector
 class MetricIssueDetectorConfig(TypedDict):
     """A representation of a metric detector config dict"""
 
     comparison_delta: NotRequired[Literal[300, 900, 3600, 86400, 604800, 2592000]]
     detection_type: Literal["static", "percent", "dynamic"]
+    floor: NotRequired[MetricIssueDetectorConfigFloor]
 
 
 # config_schema of the metric_issue detector
@@ -1357,6 +1363,7 @@ class MetricIssueDetectorConfigResponse(TypedDict):
 
     comparisonDelta: NotRequired[Literal[300, 900, 3600, 86400, 604800, 2592000]]
     detectionType: Literal["static", "percent", "dynamic"]
+    floor: NotRequired[MetricIssueDetectorConfigFloor]
 
 
 # config_schema of the preprod_size_analysis detector
