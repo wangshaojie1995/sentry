@@ -14,8 +14,15 @@ from django.utils import timezone
 from urllib3.response import HTTPResponse
 
 from sentry.constants import ObjectStatus
+from sentry.incidents.models.alert_rule import AlertRuleDetectionType
 from sentry.incidents.subscription_processor import SubscriptionProcessor
-from sentry.incidents.utils.types import QuerySubscriptionUpdate
+from sentry.incidents.utils.types import (
+    PercentDetectorDataPacket,
+    PercentDetectorProcessedSubscriptionUpdate,
+    QuerySubscriptionUpdate,
+    StaticDetectorDataPacket,
+    StaticDetectorProcessedSubscriptionUpdate,
+)
 from sentry.seer.anomaly_detection.types import (
     AnomalyDetectionSeasonality,
     AnomalyDetectionSensitivity,
@@ -27,11 +34,13 @@ from sentry.sentry_metrics.configuration import UseCaseKey
 from sentry.sentry_metrics.utils import resolve_tag_key
 from sentry.snuba.dataset import Dataset, EntityKey
 from sentry.snuba.models import QuerySubscription, SnubaQuery
+from sentry.snuba.referrer import Referrer
 from sentry.testutils.cases import BaseMetricsTestCase
 from sentry.testutils.factories import DEFAULT_EVENT_DATA
 from sentry.testutils.helpers.features import with_feature
 from sentry.workflow_engine.models.data_condition import Condition, DataCondition
 from sentry.workflow_engine.models.detector import Detector
+from sentry.workflow_engine.processors.data_packet import process_data_packet
 from sentry.workflow_engine.types import DetectorPriorityLevel
 from tests.sentry.incidents.subscription_processor.test_subscription_processor_base import (
     ProcessUpdateBaseClass,
@@ -52,6 +61,17 @@ class ProcessUpdateTest(ProcessUpdateBaseClass):
         """
         self.send_update(self.critical_threshold + 1)
         assert self.get_detector_state(self.metric_detector) == DetectorPriorityLevel.HIGH
+
+    def test_static_packet(self) -> None:
+        with patch(
+            "sentry.incidents.subscription_processor.process_data_packet",
+            wraps=process_data_packet,
+        ) as mock_process_data_packet:
+            self.send_update(self.critical_threshold + 1)
+
+        data_packet: StaticDetectorDataPacket = mock_process_data_packet.call_args.args[0]
+        assert type(data_packet.packet) is StaticDetectorProcessedSubscriptionUpdate
+        assert data_packet.packet.values == {"value": self.critical_threshold + 1}
 
     @patch("sentry.incidents.subscription_processor.metrics")
     def test_missing_project(self, mock_metrics: MagicMock) -> None:
@@ -453,6 +473,208 @@ class PercentDetectorProcessUpdateTest(ProcessUpdateBaseClass):
         self.send_update(6, timedelta(minutes=-5))
         assert self.get_detector_state(detector) == DetectorPriorityLevel.OK
 
+    def test_percent_packet(self) -> None:
+        detector = self.increase_detector
+        baseline_window_end = timezone.now() - timedelta(
+            seconds=detector.config["comparison_delta"]
+        )
+        for i in range(4):
+            self.store_event(
+                data={
+                    "timestamp": (baseline_window_end - timedelta(minutes=30 + i)).isoformat(),
+                    "environment": self.environment.name,
+                },
+                project_id=self.project.id,
+            )
+
+        with patch(
+            "sentry.incidents.subscription_processor.process_data_packet",
+            wraps=process_data_packet,
+        ) as mock_process_data_packet:
+            self.send_update(7, timedelta(minutes=-6))
+
+        data_packet: PercentDetectorDataPacket = mock_process_data_packet.call_args.args[0]
+        assert type(data_packet.packet) is PercentDetectorProcessedSubscriptionUpdate
+        assert data_packet.packet.values == {"value": 175.0, "current": 7.0, "baseline": 4.0}
+        # Conditions still see the percentage: 7/4 == 175% > 150%
+        assert self.get_detector_state(detector) == DetectorPriorityLevel.HIGH
+
+
+class FloorComparisonValueTest(ProcessUpdateBaseClass):
+    """
+    Tests for `SubscriptionProcessor._maybe_add_floor_comparison_value`, called directly with
+    hand-built processed updates so that each path can be checked without real Snuba data.
+
+    The floor is set on the in-memory detector without saving it, so that the tests aren't limited
+    to floors the detector config schema accepts.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.detector.config = {
+            "detection_type": AlertRuleDetectionType.PERCENT.value,
+            "comparison_delta": 60 * 60,
+            "floor": {"type": "error_count", "value": 10},
+        }
+        self.subscription_update = cast(
+            QuerySubscriptionUpdate, self.build_subscription_update(self.sub, value=7)
+        )
+        self.timestamp = self.subscription_update["timestamp"]
+        # The detector's query has a 1-minute time window
+        self.time_window = timedelta(minutes=1)
+        self.comparison_delta = timedelta(hours=1)
+
+    def build_percent_update(
+        self, current: float, baseline: float
+    ) -> PercentDetectorProcessedSubscriptionUpdate:
+        return PercentDetectorProcessedSubscriptionUpdate(
+            entity="events",
+            subscription_id="some-subscription-id",
+            values={"value": current / baseline * 100, "current": current, "baseline": baseline},
+            timestamp=self.timestamp,
+        )
+
+    def build_static_update(self, value: float) -> StaticDetectorProcessedSubscriptionUpdate:
+        return StaticDetectorProcessedSubscriptionUpdate(
+            entity="events",
+            subscription_id="some-subscription-id",
+            values={"value": value},
+            timestamp=self.timestamp,
+        )
+
+    def add_floor_comparison_value(
+        self,
+        processed_update: (
+            PercentDetectorProcessedSubscriptionUpdate | StaticDetectorProcessedSubscriptionUpdate
+        ),
+        flag_on: bool = True,
+    ) -> None:
+        processor = SubscriptionProcessor(self.sub, self.detector)
+        with self.feature({"organizations:metric-detector-volume-floor": flag_on}):
+            processor._maybe_add_floor_comparison_value(self.subscription_update, processed_update)
+
+    @patch("sentry.incidents.subscription_processor.run_query_for_window")
+    def test_increase_uses_current_value(self, mock_run_query: MagicMock) -> None:
+        processed_update = self.build_percent_update(current=7, baseline=4)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert processed_update.values["floor_comparison_value"] == 7
+        # The floor and the detector both use `count()`, so no query is needed
+        mock_run_query.assert_not_called()
+
+    @patch("sentry.incidents.subscription_processor.run_query_for_window")
+    def test_decrease_uses_baseline_value(self, mock_run_query: MagicMock) -> None:
+        processed_update = self.build_percent_update(current=2, baseline=8)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert processed_update.values["floor_comparison_value"] == 8
+        mock_run_query.assert_not_called()
+
+    def test_no_change_uses_current_value(self) -> None:
+        processed_update = self.build_percent_update(current=5, baseline=5)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert processed_update.values["floor_comparison_value"] == 5
+
+    def test_no_floor(self) -> None:
+        del self.detector.config["floor"]
+        processed_update = self.build_percent_update(current=7, baseline=4)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert "floor_comparison_value" not in processed_update.values
+
+    def test_flag_off(self) -> None:
+        processed_update = self.build_percent_update(current=7, baseline=4)
+
+        self.add_floor_comparison_value(processed_update, flag_on=False)
+
+        assert "floor_comparison_value" not in processed_update.values
+
+    @patch("sentry.incidents.subscription_processor.logger")
+    def test_unrecognized_floor_type(self, mock_logger: MagicMock) -> None:
+        self.detector.config["floor"]["type"] = "not_a_floor_type"
+        processed_update = self.build_percent_update(current=7, baseline=4)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert "floor_comparison_value" not in processed_update.values
+        mock_logger.warning.assert_called_once_with(
+            "metric_detector.floor.unsupported",
+            extra={
+                "detector_id": self.detector.id,
+                "floor_type": "not_a_floor_type",
+                "dataset": Dataset.Events.value,
+                "detection_type": AlertRuleDetectionType.PERCENT.value,
+            },
+        )
+
+    @patch("sentry.incidents.subscription_processor.logger")
+    def test_floor_type_unsupported_for_detector(self, mock_logger: MagicMock) -> None:
+        # `error_count` floors are only supported on percent detectors
+        self.detector.config = {
+            "detection_type": AlertRuleDetectionType.STATIC.value,
+            "floor": {"type": "error_count", "value": 10},
+        }
+        processed_update = self.build_static_update(7)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert "floor_comparison_value" not in processed_update.values
+        mock_logger.warning.assert_called_once_with(
+            "metric_detector.floor.unsupported",
+            extra={
+                "detector_id": self.detector.id,
+                "floor_type": "error_count",
+                "dataset": Dataset.Events.value,
+                "detection_type": AlertRuleDetectionType.STATIC.value,
+            },
+        )
+
+    @patch("sentry.incidents.subscription_processor.run_query_for_window", return_value=12.0)
+    def test_different_aggregate_queries_current_window(self, mock_run_query: MagicMock) -> None:
+        self.get_snuba_query(self.detector).update(aggregate="count_unique(user)")
+        processed_update = self.build_percent_update(current=7, baseline=4)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert processed_update.values["floor_comparison_value"] == 12.0
+        mock_run_query.assert_called_once()
+        call_kwargs = mock_run_query.call_args.kwargs
+        assert call_kwargs["aggregate"] == "count()"
+        assert call_kwargs["referrer"] == Referrer.SUBSCRIPTION_PROCESSOR_FLOOR_QUERY
+        assert call_kwargs["window_start"] == self.timestamp - self.time_window
+        assert call_kwargs["window_end"] == self.timestamp
+
+    @patch("sentry.incidents.subscription_processor.run_query_for_window", return_value=12.0)
+    def test_different_aggregate_queries_baseline_window(self, mock_run_query: MagicMock) -> None:
+        self.get_snuba_query(self.detector).update(aggregate="count_unique(user)")
+        processed_update = self.build_percent_update(current=2, baseline=8)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert processed_update.values["floor_comparison_value"] == 12.0
+        mock_run_query.assert_called_once()
+        call_kwargs = mock_run_query.call_args.kwargs
+        assert call_kwargs["aggregate"] == "count()"
+        assert call_kwargs["referrer"] == Referrer.SUBSCRIPTION_PROCESSOR_FLOOR_QUERY
+        baseline_window_end = self.timestamp - self.comparison_delta
+        assert call_kwargs["window_start"] == baseline_window_end - self.time_window
+        assert call_kwargs["window_end"] == baseline_window_end
+
+    @patch("sentry.incidents.subscription_processor.run_query_for_window", return_value=None)
+    def test_failed_floor_query(self, mock_run_query: MagicMock) -> None:
+        self.get_snuba_query(self.detector).update(aggregate="count_unique(user)")
+        processed_update = self.build_percent_update(current=7, baseline=4)
+
+        self.add_floor_comparison_value(processed_update)
+
+        assert "floor_comparison_value" not in processed_update.values
+        self.metrics.incr.assert_any_call("incidents.subscription_processor.floor_query_failed")
+
 
 class ProcessUpdateUpsampledCountTest(ProcessUpdateBaseClass):
     """Test that upsampled_count() aggregate works correctly with sample weight data"""
@@ -655,6 +877,31 @@ class MetricsCrashRateDetectorProcessUpdateTest(ProcessUpdateBaseClass, BaseMetr
             subscription=self.sub,
         )
         assert self.get_detector_state(self.detector) == DetectorPriorityLevel.OK
+
+    def test_percent_crash_rate_detector(self) -> None:
+        # Crash-rate detectors stored as percent are evaluated as static, but get dummy `current`
+        # and `baseline` values (see `_create_data_packet`)
+        self.detector.update(
+            config={
+                "detection_type": AlertRuleDetectionType.PERCENT.value,
+                "comparison_delta": 3600,
+            }
+        )
+
+        with patch(
+            "sentry.incidents.subscription_processor.process_data_packet",
+            wraps=process_data_packet,
+        ) as mock_process_data_packet:
+            # 1 crash in 4 sessions, so a crash-free rate of 75%
+            self.send_crash_rate_detector_update(
+                value=0.25, time_delta=timedelta(minutes=-2), subscription=self.sub
+            )
+
+        data_packet: PercentDetectorDataPacket = mock_process_data_packet.call_args.args[0]
+        assert type(data_packet.packet) is PercentDetectorProcessedSubscriptionUpdate
+        assert data_packet.packet.values == {"value": 75.0, "current": -1, "baseline": -1}
+        # The crash-free rate is compared to the thresholds directly: 75 < 80
+        assert self.get_detector_state(self.detector) == DetectorPriorityLevel.HIGH
 
     @with_feature("organizations:anomaly-detection-alerts")
     @override_settings(SEER_API_SHARED_SECRET="viewer-context-test-secret")

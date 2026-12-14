@@ -4,14 +4,17 @@ from unittest import mock
 from django.utils import timezone
 
 from sentry.incidents.utils.query_helpers import (
+    get_window_for_query,
     normalize_snuba_query_result,
     run_query_for_window,
 )
+from sentry.incidents.utils.types import QuerySubscriptionUpdate
 from sentry.search.exceptions import InvalidIssueSearchQuery
 from sentry.snuba.dataset import Dataset
 from sentry.snuba.models import SnubaQuery, SnubaQueryEventType
 from sentry.snuba.subscriptions import create_snuba_query
-from sentry.testutils.cases import TestCase
+from sentry.testutils.cases import SnubaTestCase, TestCase
+from sentry.testutils.helpers.datetime import before_now
 
 
 class InvalidIssueSearchQueryTest(TestCase):
@@ -60,6 +63,90 @@ class RunQueryForWindowTest(TestCase):
             mock_logger.info.assert_called_once()
             call_args = mock_logger.info.call_args
             assert "invalid search query" in call_args[0][0]
+
+
+class RunQueryForWindowAggregateTest(TestCase, SnubaTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.snuba_query = create_snuba_query(
+            query_type=SnubaQuery.Type.ERROR,
+            dataset=Dataset.Events,
+            query="",
+            aggregate="count()",
+            time_window=timedelta(minutes=10),
+            resolution=timedelta(minutes=1),
+            environment=None,
+            event_types=[
+                SnubaQueryEventType.EventType.ERROR,
+                SnubaQueryEventType.EventType.DEFAULT,
+            ],
+        )
+        self.window_end = before_now(seconds=1)
+        self.window_start = self.window_end - timedelta(minutes=10)
+
+        # Three events from two users
+        for minutes_ago, user_id in [(1, "1"), (2, "1"), (3, "2")]:
+            self.store_event(
+                data={
+                    "timestamp": (self.window_end - timedelta(minutes=minutes_ago)).isoformat(),
+                    "user": {"id": user_id},
+                },
+                project_id=self.project.id,
+            )
+
+    def run_query(self, aggregate: str | None = None) -> float | None:
+        return run_query_for_window(
+            snuba_query=self.snuba_query,
+            subscription_id="test-sub-id",
+            org_id=self.organization.id,
+            project_ids=[self.project.id],
+            window_start=self.window_start,
+            window_end=self.window_end,
+            referrer="test.referrer",
+            aggregate=aggregate,
+        )
+
+    def test_uses_query_aggregate_by_default(self) -> None:
+        assert self.run_query() == 3
+
+    def test_uses_passed_aggregate(self) -> None:
+        assert self.run_query(aggregate="count_unique(user)") == 2
+
+    def test_passed_aggregate_doesnt_change_stored_query(self) -> None:
+        self.run_query(aggregate="count_unique(user)")
+
+        assert self.snuba_query.aggregate == "count()"
+        self.snuba_query.refresh_from_db()
+        assert self.snuba_query.aggregate == "count()"
+
+
+class GetWindowForQueryTest(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.snuba_query = SnubaQuery(time_window=int(timedelta(minutes=10).total_seconds()))
+        self.timestamp = before_now(seconds=1)
+        self.subscription_update = QuerySubscriptionUpdate(
+            entity="events",
+            subscription_id="test-sub-id",
+            values={"data": [{"count": 1}]},
+            timestamp=self.timestamp,
+        )
+
+    def test_current_window(self) -> None:
+        assert get_window_for_query(self.snuba_query, self.subscription_update) == (
+            self.timestamp - timedelta(minutes=10),
+            self.timestamp,
+        )
+
+    def test_offset_window(self) -> None:
+        offset_seconds = int(timedelta(hours=1).total_seconds())
+
+        assert get_window_for_query(
+            self.snuba_query, self.subscription_update, offset_seconds=offset_seconds
+        ) == (
+            self.timestamp - timedelta(hours=1, minutes=10),
+            self.timestamp - timedelta(hours=1),
+        )
 
 
 class NormalizeSnubaQueryResultTest(TestCase):
