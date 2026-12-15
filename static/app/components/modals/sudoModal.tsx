@@ -47,22 +47,19 @@ type AccessDetails = {superuserAccessCategory: string; superuserReason: string};
 
 type SuperuserStep = {step: 'access'} | {access: AccessDetails; step: 'webauthn'};
 
-type DefaultProps = {closeButton?: boolean};
-
-type Props = DefaultProps &
-  Pick<ModalRenderProps, 'Body' | 'Footer' | 'Header' | 'Title'> & {
-    closeModal: () => void;
-    accessMode?: 'sudo' | 'superuser' | 'staff';
-    /**
-     * Org slug for per-org authorization. When set, the modal shows a
-     * lightweight category + reason form instead of the full U2F flow.
-     */
-    orgSlug?: string;
-    /**
-     * expects a function that returns a Promise
-     */
-    retryRequest?: () => Promise<any>;
-  };
+type Props = Pick<ModalRenderProps, 'Body' | 'Footer' | 'Header' | 'Title'> & {
+  closeModal: () => void;
+  accessMode?: 'sudo' | 'superuser' | 'staff';
+  /**
+   * Org slug for per-org authorization. When set, the modal shows a
+   * lightweight category + reason form instead of the full U2F flow.
+   */
+  orgSlug?: string;
+  /**
+   * expects a function that returns a Promise
+   */
+  retryRequest?: () => Promise<any>;
+};
 
 const passwordSchema = z.object({password: z.string()});
 
@@ -102,7 +99,6 @@ export function SudoModal({
   Title,
   Body,
   Footer,
-  closeButton,
 }: Props) {
   const user = useUser();
   const params = useParams<{orgId?: string}>();
@@ -317,7 +313,7 @@ export function SudoModal({
   const isSelfHosted = ConfigStore.get('isSelfHosted');
   const validateSUForm = ConfigStore.get('validateSUForm');
   const header = (
-    <Header closeButton={closeButton}>
+    <Header>
       <Title>{isStaff ? t('Admin access') : t('Confirm Password to Continue')}</Title>
     </Header>
   );

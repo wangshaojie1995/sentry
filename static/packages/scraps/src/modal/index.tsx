@@ -153,8 +153,8 @@ function ModalHost({portal}: {portal: HTMLDivElement}) {
     [onCloseButtonClick]
   );
   const Header = useMemo(
-    () => makeClosableHeader(onCloseButtonClick),
-    [onCloseButtonClick]
+    () => makeClosableHeader(onCloseButtonClick, closeEvents !== 'none'),
+    [onCloseButtonClick, closeEvents]
   );
 
   const titleId = useId();
@@ -371,7 +371,7 @@ function ModalUnderlay({
  *
  * openModal(({Header, Title, Body, Footer, closeModal}) => (
  *   <Fragment>
- *     <Header closeButton>
+ *     <Header>
  *       <Title>Title</Title>
  *     </Header>
  *     <Body>Content</Body>

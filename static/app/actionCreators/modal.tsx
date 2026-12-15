@@ -269,7 +269,7 @@ export async function openWidgetViewerModal({
     const {TextWidgetViewerModal: Modal, modalCss} =
       await import('sentry/views/dashboards/modals/textWidgetViewerModal');
     openModal(deps => <Modal {...deps} {...options} />, {
-      closeEvents: 'none',
+      closeEvents: 'escape-key',
       modalCss,
       backdrop: {zIndex: 'widgetBuilderDrawer'},
       onClose,
@@ -278,7 +278,7 @@ export async function openWidgetViewerModal({
     const {DataWidgetViewerModal: Modal, modalCss} =
       await import('sentry/views/dashboards/modals/dataWidgetViewerModal');
     openModal(deps => <Modal {...deps} {...options} />, {
-      closeEvents: 'none',
+      closeEvents: 'escape-key',
       modalCss,
       backdrop: {zIndex: 'widgetBuilderDrawer'},
       onClose,

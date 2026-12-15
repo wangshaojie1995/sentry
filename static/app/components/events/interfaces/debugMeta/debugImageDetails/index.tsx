@@ -306,7 +306,7 @@ export function DebugImageDetails({
 
   return (
     <Fragment>
-      <Header closeButton>
+      <Header>
         <Container width="calc(100% - 40px)">
           <Heading as="h4" variant="inherit" wordBreak="break-all">
             <Grid as="span" align="center" columns="max-content 1fr" gap="md">

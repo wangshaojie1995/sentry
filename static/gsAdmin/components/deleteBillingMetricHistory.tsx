@@ -99,7 +99,7 @@ function DeleteBillingMetricHistoryModal({
   if (isLoadingBillingConfig || !billingConfig) {
     return (
       <Fragment>
-        <Header closeButton>
+        <Header>
           <Title>Delete Billing Metric History</Title>
         </Header>
         <Body>
@@ -118,7 +118,7 @@ function DeleteBillingMetricHistoryModal({
 
   return (
     <form.AppForm form={form}>
-      <Header closeButton>
+      <Header>
         <Title>Delete Billing Metric History</Title>
       </Header>
       <Body>

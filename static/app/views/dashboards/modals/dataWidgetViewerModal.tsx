@@ -730,7 +730,7 @@ export function DataWidgetViewerModal(props: Props) {
 
   return (
     <SavedDashboardQueryPriorityProvider priority={queryPriority}>
-      <Header closeButton>
+      <Header>
         <Stack gap="md">
           <Flex align="center" gap="sm">
             <Title>{widget.title}</Title>

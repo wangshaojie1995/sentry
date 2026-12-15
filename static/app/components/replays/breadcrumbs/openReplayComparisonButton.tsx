@@ -53,7 +53,7 @@ export function OpenReplayComparisonButton({
             <Suspense
               fallback={
                 <Fragment>
-                  <deps.Header closeButton>
+                  <deps.Header>
                     <deps.Header>
                       <h4>{t('Hydration Error')}</h4>
                     </deps.Header>

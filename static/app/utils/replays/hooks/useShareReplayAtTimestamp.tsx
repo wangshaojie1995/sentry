@@ -36,7 +36,7 @@ function ShareModal({currentTimeSec, Header, Title, Body}: any) {
 
   return (
     <div>
-      <Header closeButton>
+      <Header>
         <Title>{t('Share Replay')}</Title>
       </Header>
       <Body>
