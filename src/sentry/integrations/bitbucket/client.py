@@ -3,7 +3,11 @@ from __future__ import annotations
 import base64
 import datetime
 import logging
-from collections.abc import Mapping, MutableMapping, Sequence
+import math
+import time
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
@@ -27,10 +31,16 @@ from sentry.scm.factory import uses_scm_platform
 from sentry.shared_integrations.exceptions import ApiError, ApiPaginationTruncated
 from sentry.shared_integrations.response import MappingApiResponse
 from sentry.utils import jwt
+from sentry.utils.concurrent import ContextPropagatingThreadPoolExecutor
 from sentry.utils.hashlib import md5_text
 from sentry.utils.patch_set import FileChange, patch_to_file_changes
 
 logger = logging.getLogger(__name__)
+
+# Webhook creation uses the same Bitbucket rate limit, so keep this small.
+REPOSITORY_LIST_MAX_WORKERS = 5
+# Stop well before the repo sync task's 10-minute deadline.
+REPOSITORY_LIST_TIME_LIMIT_SECONDS = 5 * 60
 
 
 class BitbucketAPIPath:
@@ -70,7 +80,7 @@ class BitbucketApiClient(ApiClient, RepositoryClient):
 
     # Bitbucket Cloud defaults to pagelen=10 and caps at 100.
     page_size = 100
-    page_number_limit = 200
+    page_number_limit = 1000
 
     def __init__(self, integration: RpcIntegration | Integration) -> None:
         self.shared_secret = integration.metadata["shared_secret"]
@@ -145,51 +155,34 @@ class BitbucketApiClient(ApiClient, RepositoryClient):
         )
         return response
 
-    def _get_all_from_paginated(
-        self,
-        path: str,
-        params: dict[str, Any] | None = None,
-        page_number_limit: int | None = None,
-        raise_on_page_limit: bool = False,
-    ) -> list[dict[str, Any]]:
-        """
-        Aggregate all pages from a Bitbucket Cloud paginated endpoint.
-
-        Bitbucket uses a ``next`` URL in the response body (not headers)
-        to link to the next page.
-        """
-        if page_number_limit is None or page_number_limit > self.page_number_limit:
-            page_number_limit = self.page_number_limit
-
-        if params is None:
-            params = {}
-        params.setdefault("pagelen", self.page_size)
-
-        output: list[dict[str, Any]] = []
-        resp = self.get_mapping(path, params=params)
-        output.extend(resp.get("values", []))
-
-        page_number = 1
-        while "next" in resp and page_number < page_number_limit:
-            resp = self.get_mapping(resp["next"])
-            output.extend(resp.get("values", []))
-            page_number += 1
-
-        if raise_on_page_limit and "next" in resp:
-            raise ApiPaginationTruncated(output)
-
-        return output
-
     def get_repos(
         self,
         username: str,
         page_number_limit: int | None = None,
         raise_on_page_limit: bool = False,
     ) -> list[dict[str, Any]]:
-        # Full repo objects make each page take seconds; these fields take well under one.
-        return self._get_all_from_paginated(
-            BitbucketAPIPath.repositories.format(username=username),
-            params={"fields": "next,values.uuid,values.full_name"},
+        path = BitbucketAPIPath.repositories.format(username=username)
+
+        def fetch_page(page_number: int) -> RepositoryPage[dict[str, Any]]:
+            params: dict[str, Any] = {
+                "pagelen": self.page_size,
+                "sort": "created_on",
+                # Bitbucket counts the repos only when asked, so ask once.
+                "fields": "next,size,values.uuid,values.full_name"
+                if page_number == 1
+                else "next,values.uuid,values.full_name",
+            }
+            if page_number > 1:
+                params["page"] = page_number
+            resp = self.get_mapping(path, params=params)
+            return RepositoryPage(
+                items=resp.get("values", []), total=resp.get("size"), has_next="next" in resp
+            )
+
+        return get_repository_pages(
+            fetch_page,
+            key=lambda repo: repo["uuid"],
+            page_size=self.page_size,
             page_number_limit=page_number_limit,
             raise_on_page_limit=raise_on_page_limit,
         )
@@ -337,3 +330,71 @@ class BitbucketApiClient(ApiClient, RepositoryClient):
         text = base64.b64decode(content).decode("utf-8", errors="replace")
         self.set_cache(cache_key, text, self.cache_time)
         return text
+
+
+@dataclass(frozen=True)
+class RepositoryPage[T]:
+    items: list[T]
+    # The workspace's repo count. Only the first page needs it.
+    total: int | None = None
+    has_next: bool = False
+
+
+def get_repository_pages[T](
+    fetch_page: Callable[[int], RepositoryPage[T]],
+    key: Callable[[T], str],
+    page_size: int,
+    page_number_limit: int | None,
+    raise_on_page_limit: bool,
+) -> list[T]:
+    """
+    List a workspace's repos from pages that `fetch_page` returns oldest first.
+
+    With the repo count from page 1, the other pages are fetched in parallel from the
+    last page back, so the newest repos come first if the time limit stops the listing.
+    Without the count, pages are fetched one at a time from page 1.
+    """
+    max_pages = BitbucketApiClient.page_number_limit
+    if page_number_limit is not None:
+        max_pages = max(1, min(page_number_limit, max_pages))
+    deadline = time.monotonic() + REPOSITORY_LIST_TIME_LIMIT_SECONDS
+
+    first = fetch_page(1)
+    pages = {1: first.items}
+    if first.total is None:
+        page = first
+        while page.has_next and len(pages) < max_pages and time.monotonic() < deadline:
+            page = fetch_page(len(pages) + 1)
+            pages[len(pages) + 1] = page.items
+        truncated = page.has_next
+    else:
+        last_page = max(1, math.ceil(first.total / page_size))
+        to_fetch = iter(range(last_page, 1, -1)[: max_pages - 1])
+        with ContextPropagatingThreadPoolExecutor(
+            thread_name_prefix=__name__, max_workers=REPOSITORY_LIST_MAX_WORKERS
+        ) as executor:
+            running: dict[Future[RepositoryPage[T]], int] = {}
+
+            def start_next() -> None:
+                if time.monotonic() < deadline and (n := next(to_fetch, None)) is not None:
+                    running[executor.submit(fetch_page, n)] = n
+
+            for _ in range(REPOSITORY_LIST_MAX_WORKERS):
+                start_next()
+            while running:
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    pages[running.pop(future)] = future.result().items
+                    start_next()
+        truncated = len(pages) < last_page
+
+    # Repos created or deleted during the listing move the later pages, so a repo can
+    # show up on two pages.
+    repos: dict[str, T] = {}
+    for page_number in sorted(pages):
+        for repo in pages[page_number]:
+            repos.setdefault(key(repo), repo)
+    output = list(repos.values())
+    if raise_on_page_limit and truncated:
+        raise ApiPaginationTruncated(output)
+    return output
