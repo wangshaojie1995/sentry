@@ -1390,6 +1390,39 @@ class OrganizationDetectorDetailsPutTest(OrganizationDetectorDetailsBaseTest):
             source_id=int(self.data_source.source_id), organization=self.organization
         )
 
+    @with_feature("organizations:anomaly-detection-alerts")
+    @mock.patch("sentry.seer.anomaly_detection.delete_rule.delete_rule_in_seer")
+    def test_anomaly_detector_update_with_invalid_config_keeps_seer_data(
+        self, mock_seer_request: mock.MagicMock
+    ) -> None:
+        self.detector.config = {"detection_type": AlertRuleDetectionType.DYNAMIC}
+        self.detector.save()
+
+        # Passes the validator's own config checks, but not the config schema
+        data = {
+            "config": {
+                "detectionType": AlertRuleDetectionType.PERCENT.value,
+                "comparisonDelta": 1234,
+            }
+        }
+
+        with self.tasks():
+            response = self.get_error_response(
+                self.organization.slug,
+                self.detector.id,
+                **data,
+                status_code=400,
+            )
+
+        assert response.data["config"][0] == ErrorDetail(
+            string="Invalid config: 1234 is not one of [300, 900, 3600, 86400, 604800, 2592000]",
+            code="invalid",
+        )
+        # The update was rejected before Seer was told to delete the detector's data
+        self.detector.refresh_from_db()
+        assert self.detector.config == {"detection_type": AlertRuleDetectionType.DYNAMIC}
+        mock_seer_request.assert_not_called()
+
     def test_update_data_source_marks_user_updated_when_snapshot_exists(self) -> None:
         data_source_detector = DataSourceDetector.objects.get(detector=self.detector)
         data_source = DataSource.objects.get(id=data_source_detector.data_source.id)
