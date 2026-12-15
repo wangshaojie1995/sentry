@@ -11,7 +11,7 @@ import {Container, Flex, Grid, Stack} from '@sentry/scraps/layout';
 import {ExternalLink} from '@sentry/scraps/link';
 import type {ModalRenderProps} from '@sentry/scraps/modal';
 import {openModal} from '@sentry/scraps/modal';
-import {Heading, Text} from '@sentry/scraps/text';
+import {Text} from '@sentry/scraps/text';
 import {toast} from '@sentry/scraps/toast';
 
 import {SearchQueryBuilder} from 'sentry/components/searchQueryBuilder';
@@ -1026,6 +1026,7 @@ export function getFilterDraftFromLog(message: string): FilterDraftValues {
 
 function CustomFilterModal({
   Header,
+  Title,
   Body,
   Footer,
   closeModal,
@@ -1174,7 +1175,7 @@ function CustomFilterModal({
     <form.AppForm form={form}>
       <Header closeButton>
         <Stack gap="xs">
-          <Heading as="h4">{getModalTitle(isReadOnly, !!filter)}</Heading>
+          <Title>{getModalTitle(isReadOnly, !!filter)}</Title>
           <Text variant="muted" size="sm">
             {getModalDescription(
               legacyCondition,

@@ -7,7 +7,7 @@ import {defaultFormOptions, useScrapsForm} from '@sentry/scraps/form';
 import {Stack} from '@sentry/scraps/layout';
 import type {ModalRenderProps} from '@sentry/scraps/modal';
 import {openModal} from '@sentry/scraps/modal';
-import {Heading, Text} from '@sentry/scraps/text';
+import {Text} from '@sentry/scraps/text';
 import {toast} from '@sentry/scraps/toast';
 
 import {LoadingIndicator} from 'sentry/components/loadingIndicator';
@@ -52,6 +52,7 @@ function DeleteBillingMetricHistoryModal({
   organization,
   closeModal,
   Header,
+  Title,
   Body,
   Footer,
 }: ModalProps) {
@@ -99,7 +100,7 @@ function DeleteBillingMetricHistoryModal({
     return (
       <Fragment>
         <Header closeButton>
-          <Heading as="h4">Delete Billing Metric History</Heading>
+          <Title>Delete Billing Metric History</Title>
         </Header>
         <Body>
           <LoadingIndicator />
@@ -118,7 +119,7 @@ function DeleteBillingMetricHistoryModal({
   return (
     <form.AppForm form={form}>
       <Header closeButton>
-        <Heading as="h4">Delete Billing Metric History</Heading>
+        <Title>Delete Billing Metric History</Title>
       </Header>
       <Body>
         <Stack gap="lg">

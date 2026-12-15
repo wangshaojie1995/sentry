@@ -19,7 +19,7 @@ import {Container, Flex, Grid, Stack} from '@sentry/scraps/layout';
 import {useModal} from '@sentry/scraps/modal';
 import type {ModalRenderProps} from '@sentry/scraps/modal';
 import {Table, type TableColumnConfig} from '@sentry/scraps/table';
-import {Heading, Text} from '@sentry/scraps/text';
+import {Text} from '@sentry/scraps/text';
 import {toast} from '@sentry/scraps/toast';
 
 import {EmptyMessage} from 'sentry/components/emptyMessage';
@@ -287,11 +287,9 @@ export function VercelIntegrationForm({
                   <Confirm
                     onConfirm={() => handleUnlink(vercelProjectId)}
                     header={
-                      <Heading as="h4">
-                        {vercelProject
-                          ? t('Unlink %s?', vercelProject.label)
-                          : t('Unlink this Vercel project?')}
-                      </Heading>
+                      vercelProject
+                        ? t('Unlink %s?', vercelProject.label)
+                        : t('Unlink this Vercel project?')
                     }
                     message={
                       <Stack gap="md">
@@ -339,6 +337,7 @@ export function VercelIntegrationForm({
 
 function LinkProjectModal({
   Header,
+  Title,
   Body,
   Footer,
   closeModal,
@@ -406,7 +405,7 @@ function LinkProjectModal({
   return (
     <form.AppForm form={form}>
       <Header closeButton>
-        <Heading as="h4">{t('Link Vercel Project')}</Heading>
+        <Title>{t('Link Vercel Project')}</Title>
       </Header>
       <Body>
         <Stack gap="xl">
