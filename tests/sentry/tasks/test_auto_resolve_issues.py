@@ -181,7 +181,7 @@ class ScheduleAutoResolutionTest(TestCase):
 
 
 class AutoResolutionBatchTest(TestCase):
-    @freeze_time()
+    @freeze_time("2026-12-15T22:38:21.629724Z")
     def test_deadline_continues_a_short_page_with_the_original_cutoff(self) -> None:
         self.project.update_option("sentry:resolve_age", 1)
         now = timezone.now()
@@ -201,7 +201,8 @@ class AutoResolutionBatchTest(TestCase):
         assert second.status == GroupStatus.UNRESOLVED
         enqueue.assert_called_once()
         child = enqueue.call_args.kwargs
-        assert child["kwargs"]["cutoff"] == (now - timedelta(hours=1)).timestamp()
+        cutoff = datetime.fromtimestamp(child["kwargs"]["cutoff"], tz=now.tzinfo)
+        assert cutoff == now - timedelta(hours=1)
         assert child["expires"] == 600
         assert child["headers"] == {"sentry-propagate-traces": False}
 
@@ -256,7 +257,7 @@ class AutoResolutionBatchTest(TestCase):
         second.refresh_from_db()
         assert second.status == GroupStatus.UNRESOLVED
 
-    @freeze_time()
+    @freeze_time("2026-12-15T22:38:21.629724Z")
     def test_legacy_continuation_respects_current_age_and_batch_limit(self) -> None:
         self.project.update_option("sentry:resolve_age", 2)
         now = timezone.now()
@@ -273,11 +274,11 @@ class AutoResolutionBatchTest(TestCase):
             )
 
         enqueue.assert_called_once()
-        assert enqueue.call_args.kwargs["kwargs"] == {
-            "cutoff": (now - timedelta(hours=2)).timestamp(),
-            "chunk_size": 1,
-            "resolve_age": 2,
-        }
+        child_kwargs = enqueue.call_args.kwargs["kwargs"]
+        cutoff = datetime.fromtimestamp(child_kwargs["cutoff"], tz=now.tzinfo)
+        assert cutoff == now - timedelta(hours=2)
+        assert child_kwargs["chunk_size"] == 1
+        assert child_kwargs["resolve_age"] == 2
         assert Group.objects.filter(project=self.project, status=GroupStatus.RESOLVED).count() == 1
         recent.refresh_from_db()
         assert recent.status == GroupStatus.UNRESOLVED
