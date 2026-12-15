@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import partial
 from time import monotonic, time
 from typing import Any
 
+from django.db import router, transaction
 from django.db.models import Exists, OuterRef
 from django.utils import timezone as django_timezone
 from taskbroker_client.state import current_task
@@ -21,7 +23,7 @@ from sentry.models.grouphistory import GroupHistoryStatus, record_group_history
 from sentry.models.groupopenperiod import update_group_open_period
 from sentry.models.options.project_option import ProjectOption
 from sentry.models.project import Project
-from sentry.signals import issue_resolved
+from sentry.signals import issue_resolved, post_update
 from sentry.silo.base import SiloMode
 from sentry.tasks.base import instrumented_task
 from sentry.taskworker.namespaces import issues_tasks
@@ -151,33 +153,52 @@ def auto_resolve_project_issues(
 def _resolve_group(group: Group, eligible: BaseQuerySet[Group], age: int) -> bool:
     project = group.project
     resolution_time = django_timezone.now()
-    # Recheck this issue's Activity in the UPDATE: it may have been reopened
-    # after candidate selection. Status and Activity writes are not atomic,
-    # so a reopening whose Activity is not yet committed can still race.
-    happened = eligible.filter(id=group.id).update(
-        status=GroupStatus.RESOLVED, resolved_at=resolution_time, substatus=None
-    )
-    if not happened:
-        return False
-
-    group.status = GroupStatus.RESOLVED
-    group.resolved_at = resolution_time
-    group.substatus = None
-
-    with action_context_scope(ActionSource.SYSTEM, SYSTEM_ACTOR):
-        Activity.objects.create(
-            group=group,
-            project=project,
-            type=ActivityType.SET_RESOLVED_BY_AGE.value,
-            data={"age": age},
+    using = router.db_for_write(Group)
+    with transaction.atomic(using=using):
+        # Recheck eligibility in the UPDATE. A concurrent reopening whose
+        # SET_UNRESOLVED activity hasn't committed yet can still race this write.
+        happened = (
+            eligible.filter(id=group.id)
+            .with_post_update_signal(False)
+            .update(status=GroupStatus.RESOLVED, resolved_at=resolution_time, substatus=None)
         )
-        record_group_history(group, GroupHistoryStatus.AUTO_RESOLVED)
-    update_group_open_period(
-        group=group,
-        new_status=GroupStatus.RESOLVED,
-        resolution_time=resolution_time,
-    )
+        if not happened:
+            return False
 
+        group.status = GroupStatus.RESOLVED
+        group.resolved_at = resolution_time
+        group.substatus = None
+
+        # The default post_update receiver publishes a search snapshot immediately.
+        # Defer the signal, including cache invalidation, until the writes commit.
+        transaction.on_commit(
+            partial(
+                post_update.send,
+                sender=Group,
+                updated_fields=["status", "resolved_at", "substatus"],
+                model_ids=[group.id],
+            ),
+            using=using,
+        )
+        with action_context_scope(ActionSource.SYSTEM, SYSTEM_ACTOR):
+            Activity.objects.create(
+                group=group,
+                project=project,
+                type=ActivityType.SET_RESOLVED_BY_AGE.value,
+                data={"age": age},
+            )
+            record_group_history(group, GroupHistoryStatus.AUTO_RESOLVED)
+        update_group_open_period(
+            group=group,
+            new_status=GroupStatus.RESOLVED,
+            resolution_time=resolution_time,
+        )
+        transaction.on_commit(partial(_notify_resolution, group), using=using)
+    return True
+
+
+def _notify_resolution(group: Group) -> None:
+    project = group.project
     kick_off_status_syncs.apply_async(kwargs={"project_id": group.project_id, "group_id": group.id})
 
     analytics.record(
@@ -198,4 +219,3 @@ def _resolve_group(group: Group, eligible: BaseQuerySet[Group], age: int) -> boo
         commit_id=None,
         sender="auto_resolve_issues",
     )
-    return True
