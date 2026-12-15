@@ -1,4 +1,5 @@
 import type * as React from 'react';
+import type {ComponentProps} from 'react';
 import {
   useCallback,
   useEffect,
@@ -9,6 +10,7 @@ import {
   useState,
 } from 'react';
 import {css, useTheme} from '@emotion/react';
+import {useDialog} from '@react-aria/dialog';
 import {
   ariaHideOutside,
   Overlay,
@@ -35,7 +37,6 @@ import {TooltipContext} from '@sentry/scraps/tooltip';
 import {useTranslation} from '@sentry/scraps/translation/useTranslation';
 
 import {useRegisterOverlayHost} from '../overlayHosts';
-import {useOverlayInitialFocus} from '../useOverlayInitialFocus';
 
 import {
   makeClosableHeader,
@@ -216,11 +217,8 @@ function ModalHost({portal}: {portal: HTMLDivElement}) {
                 {/* Render tooltips inside the modal so users can click links and
                     select text in them. */}
                 <TooltipContext value={{container}}>
-                  <MotionContainer
-                    role="dialog"
-                    aria-modal
+                  <ModalDialog
                     aria-labelledby={titleCount > 0 ? titleId : undefined}
-                    tabIndex={-1}
                     width="640px"
                     maxWidth="100%"
                     pointerEvents="auto"
@@ -270,7 +268,7 @@ function ModalHost({portal}: {portal: HTMLDivElement}) {
                         </Container>
                       )}
                     </Surface>
-                  </MotionContainer>
+                  </ModalDialog>
                 </TooltipContext>
               </UNSAFE_PortalProvider>
             </ModalUnderlay>
@@ -278,6 +276,28 @@ function ModalHost({portal}: {portal: HTMLDivElement}) {
         )}
       </AnimatePresence>
     </ContainerQueryProvider>
+  );
+}
+
+function ModalDialog({
+  'aria-labelledby': ariaLabelledBy,
+  ...props
+}: ComponentProps<typeof MotionContainer>) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Focuses the dialog itself on open, unless something inside already has
+  // focus, so screen readers announce its title first.
+  const {dialogProps} = useDialog({'aria-labelledby': ariaLabelledBy}, ref);
+
+  return (
+    <MotionContainer
+      {...props}
+      ref={ref}
+      role={dialogProps.role}
+      tabIndex={dialogProps.tabIndex}
+      aria-labelledby={dialogProps['aria-labelledby']}
+      aria-modal
+      onBlur={dialogProps.onBlur}
+    />
   );
 }
 
@@ -338,8 +358,6 @@ function ModalUnderlay({
     }
     return ariaHideOutside([underlay]);
   }, [state.isOpen]);
-
-  useOverlayInitialFocus(underlayRef, {target: 'first-tabbable-or-focusable'});
 
   useEffect(() => {
     if (!isPresent) {
