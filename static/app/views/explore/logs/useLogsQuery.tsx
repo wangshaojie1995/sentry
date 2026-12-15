@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useMemo} from 'react';
-import type {QueryClient} from '@tanstack/react-query';
+import type {DefaultError, InfiniteData, QueryClient} from '@tanstack/react-query';
 import {useInfiniteQuery, useQueryClient} from '@tanstack/react-query';
 
 import {apiFetch, type ApiResponse} from 'sentry/utils/api/apiFetch';
@@ -125,7 +125,14 @@ export function useInfiniteLogsQuery({
     [anchor, autoRefresh, sortBys]
   );
 
-  const queryResult = useInfiniteQuery({
+  // Without these, react-query types `data.pageParams` as `unknown[]`.
+  const queryResult = useInfiniteQuery<
+    ApiResponse<EventsLogsResult>,
+    DefaultError,
+    InfiniteData<ApiResponse<EventsLogsResult>, LogPageParam>,
+    LogsInfiniteQueryKey,
+    LogPageParam
+  >({
     queryKey: queryKeyWithInfinite,
     queryFn: async ({pageParam, queryKey, client, signal, meta}) => {
       const {options: baseOptions} = parseQueryKey(queryKey);
@@ -279,7 +286,7 @@ export function useInfiniteLogsQuery({
 
   const lastPage = data?.pages.at(-1);
   const bytesScanned = lastPage
-    ? getTotalBytesScanned(lastPage, data?.pageParams.at(-1) as LogPageParam)
+    ? getTotalBytesScanned(lastPage, data?.pageParams.at(-1))
     : 0;
 
   const {rows: _data, routingHintsByRow} = useMemo(() => {
