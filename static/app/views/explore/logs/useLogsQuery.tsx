@@ -203,8 +203,12 @@ export function useInfiniteLogsQuery({
     refetch,
   } = queryResult;
 
+  // Remove empty pages from the query data. In the case of auto refresh it's possible that the most recent page in time is empty.
+  // Runs whenever `data` changes, so pages are pruned after every fetch, not only when the query key changes.
   useEffect(() => {
-    // Remove empty pages from the query data. In the case of auto refresh it's possible that the most recent page in time is empty.
+    if (!data) {
+      return;
+    }
     queryClient.setQueryData(queryKeyWithInfinite, oldData => {
       if (!oldData) {
         return oldData;
@@ -248,7 +252,7 @@ export function useInfiniteLogsQuery({
         ),
       };
     });
-  }, [highFidelity, queryClient, queryKeyWithInfinite, sortBys]);
+  }, [data, highFidelity, queryClient, queryKeyWithInfinite, sortBys]);
 
   const {virtualStreamedTimestamp} = useVirtualStreaming({data, highFidelity});
 

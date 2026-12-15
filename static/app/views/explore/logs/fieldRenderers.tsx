@@ -540,11 +540,11 @@ export function LogFieldRenderer(props: LogFieldRendererProps) {
     {...props.extra, theme: props.extra.theme}
   );
 
-  const customRenderer = LogAttributesRendererMap[props.item.fieldKey];
+  const CustomRenderer = LogAttributesRendererMap[props.item.fieldKey];
 
   const align = logsFieldAlignment(adjustedFieldKey, type);
 
-  if (!customRenderer) {
+  if (!CustomRenderer) {
     return (
       <AnnotatedAttributeWrapper extra={props.extra} fieldKey={props.item.fieldKey}>
         {basicRendered}
@@ -555,7 +555,7 @@ export function LogFieldRenderer(props: LogFieldRendererProps) {
   return (
     <AnnotatedAttributeWrapper extra={props.extra} fieldKey={props.item.fieldKey}>
       <AlignedCellContent align={align}>
-        {customRenderer({...props, basicRendered})}
+        <CustomRenderer {...props} basicRendered={basicRendered} />
       </AlignedCellContent>
     </AnnotatedAttributeWrapper>
   );

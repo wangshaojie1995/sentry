@@ -7,6 +7,7 @@ import {IconLink} from '@sentry/icons/link';
 import {IconMoon} from '@sentry/icons/moon';
 import {IconSun} from '@sentry/icons/sun';
 import {IconWarning} from '@sentry/icons/warning';
+import {useStore} from 'zustand';
 
 import {Alert} from '@sentry/scraps/alert';
 import {Tag} from '@sentry/scraps/badge';
@@ -52,7 +53,7 @@ export function DarkAware({
 }) {
   // `isDark` is an absolute target: only impose a theme when it differs from the
   // site theme, otherwise inherit the ambient one.
-  const siteIsDark = ConfigStore.get('theme') === 'dark';
+  const siteIsDark = useSiteIsDark();
   if (isDark === siteIsDark) {
     return children;
   }
@@ -63,14 +64,20 @@ export function DarkAware({
 
 type CanvasTheme = 'light' | 'dark' | 'auto';
 
-function isDarkCanvas(theme: CanvasTheme): boolean {
+// Subscribe instead of reading ConfigStore.get('theme') during render, so a site
+// theme change re-renders the canvas even when the component is memoized.
+function useSiteIsDark(): boolean {
+  return useStore(ConfigStore, state => state.theme === 'dark');
+}
+
+function isDarkCanvas(theme: CanvasTheme, siteIsDark: boolean): boolean {
   switch (theme) {
     case 'dark':
       return true;
     case 'light':
       return false;
     case 'auto':
-      return ConfigStore.get('theme') === 'dark';
+      return siteIsDark;
   }
 }
 
@@ -81,6 +88,7 @@ export function useCanvasTheme(
   imageTheme: SnapshotImage['canvas_theme'],
   resyncKey?: string
 ): {isDark: boolean; toggleIsDark: () => void} {
+  const siteIsDark = useSiteIsDark();
   const [canvasTheme, setCanvasTheme] = useState<CanvasTheme>(() => imageTheme ?? 'auto');
 
   const [lastKey, setLastKey] = useState(resyncKey);
@@ -92,11 +100,11 @@ export function useCanvasTheme(
   }
 
   const toggleIsDark = useCallback(
-    () => setCanvasTheme(theme => (isDarkCanvas(theme) ? 'light' : 'dark')),
-    []
+    () => setCanvasTheme(theme => (isDarkCanvas(theme, siteIsDark) ? 'light' : 'dark')),
+    [siteIsDark]
   );
 
-  return {isDark: isDarkCanvas(canvasTheme), toggleIsDark};
+  return {isDark: isDarkCanvas(canvasTheme, siteIsDark), toggleIsDark};
 }
 
 export function ErroredBanner() {

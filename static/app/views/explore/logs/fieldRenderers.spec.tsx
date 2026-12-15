@@ -18,8 +18,8 @@ import type {RendererExtra} from './fieldRenderers';
 import {LogAttributesRendererMap, SpanIDRenderer} from './fieldRenderers';
 import {OurLogKnownFieldKey, type LogRowItem} from './types';
 
-const TimestampRenderer = LogAttributesRendererMap[OurLogKnownFieldKey.TIMESTAMP];
-const TraceIDRenderer = LogAttributesRendererMap[OurLogKnownFieldKey.TRACE_ID];
+const TimestampRenderer = LogAttributesRendererMap[OurLogKnownFieldKey.TIMESTAMP]!;
+const TraceIDRenderer = LogAttributesRendererMap[OurLogKnownFieldKey.TRACE_ID]!;
 
 type LogFieldRendererProps = AttributesFieldRendererProps<RendererExtra>;
 
@@ -65,7 +65,7 @@ describe('Logs Field Renderers', () => {
     it('renders timestamp in 12h format by default', () => {
       expect(TimestampRenderer).toBeDefined();
       const props = makeRendererProps(timestamp);
-      const result = TimestampRenderer!(props);
+      const result = <TimestampRenderer {...props} />;
 
       render(
         <DateTimeProvider value={{timezone: 'UTC', clock: '12'}}>
@@ -79,7 +79,7 @@ describe('Logs Field Renderers', () => {
       expect(TimestampRenderer).toBeDefined();
 
       const props = makeRendererProps(timestamp);
-      const result = TimestampRenderer!(props);
+      const result = <TimestampRenderer {...props} />;
 
       render(
         <DateTimeProvider value={{timezone: 'UTC', clock: '24'}}>
@@ -93,7 +93,7 @@ describe('Logs Field Renderers', () => {
     it('renders milliseconds when present', () => {
       expect(TimestampRenderer).toBeDefined();
       const props = makeRendererProps(timestamp);
-      const result = TimestampRenderer!(props);
+      const result = <TimestampRenderer {...props} />;
 
       render(
         <DateTimeProvider value={{timezone: 'UTC', clock: '12'}}>
@@ -109,7 +109,7 @@ describe('Logs Field Renderers', () => {
       const props = makeRendererProps(timestamp, {
         [OurLogKnownFieldKey.TIMESTAMP_PRECISE]: preciseTimestamp,
       });
-      const result = TimestampRenderer!(props);
+      const result = <TimestampRenderer {...props} />;
 
       render(
         <DateTimeProvider value={{timezone: 'UTC', clock: '12'}}>
@@ -126,7 +126,7 @@ describe('Logs Field Renderers', () => {
       ConfigStore.set('user', user);
 
       const props = makeRendererProps(timestamp);
-      const result = TimestampRenderer!(props);
+      const result = <TimestampRenderer {...props} />;
 
       render(
         <DateTimeProvider value={{timezone: 'UTC', clock: '12'}}>
@@ -140,7 +140,7 @@ describe('Logs Field Renderers', () => {
       expect(TimestampRenderer).toBeDefined();
 
       const props = makeRendererProps(timestamp);
-      const result = TimestampRenderer!(props);
+      const result = <TimestampRenderer {...props} />;
 
       render(
         <DateTimeProvider value={{timezone: 'Asia/Tokyo', clock: '24'}}>
@@ -154,7 +154,7 @@ describe('Logs Field Renderers', () => {
     it('renders tooltip on hover', async () => {
       expect(TimestampRenderer).toBeDefined();
       const props = makeRendererProps(timestamp, {}, true);
-      const result = TimestampRenderer!(props);
+      const result = <TimestampRenderer {...props} />;
 
       render(
         <DateTimeProvider value={{timezone: 'UTC', clock: '12'}}>
@@ -190,7 +190,7 @@ describe('Logs Field Renderers', () => {
         timestamp,
         logTimestamp ? {[OurLogKnownFieldKey.TIMESTAMP]: logTimestamp} : {}
       );
-      const result = TraceIDRenderer!({
+      const rendererProps: LogFieldRendererProps = {
         ...props,
         item: {
           fieldKey: OurLogKnownFieldKey.TRACE_ID,
@@ -204,9 +204,9 @@ describe('Logs Field Renderers', () => {
           location: LocationFixture({query: locationQuery}),
         },
         basicRendered: <span>{traceId}</span>,
-      });
+      };
 
-      render(<Fragment>{result}</Fragment>);
+      render(<TraceIDRenderer {...rendererProps} />);
 
       const link = screen.getByRole('link', {name: traceId});
 
@@ -263,7 +263,7 @@ describe('Logs Field Renderers', () => {
 
     const renderSpanLink = (attributes: Record<string, string>) => {
       const props = makeRendererProps(logTimestamp, attributes);
-      return SpanIDRenderer!({
+      const rendererProps: LogFieldRendererProps = {
         ...props,
         item: {
           fieldKey: OurLogKnownFieldKey.SPAN_ID,
@@ -272,7 +272,8 @@ describe('Logs Field Renderers', () => {
           unit: null,
         } as LogRowItem,
         basicRendered: <span>{spanId}</span>,
-      });
+      };
+      return <SpanIDRenderer {...rendererProps} />;
     };
 
     it('links to the waterfall with the span node open', () => {

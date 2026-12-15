@@ -49,7 +49,7 @@ export function AttributesTreeValue<RendererExtra extends RenderFunctionBaggage>
 
   // Check if we have a custom renderer for this attribute
   const attributeKey = originalAttribute.original_attribute_key;
-  const renderer = renderers[attributeKey];
+  const Renderer = renderers[attributeKey];
   const value = String(content.value);
 
   const defaultValue = <span>{value}</span>;
@@ -58,12 +58,14 @@ export function AttributesTreeValue<RendererExtra extends RenderFunctionBaggage>
     return value;
   }
 
-  if (renderer) {
-    return renderer({
-      item: getAttributeItem(attributeKey, content.value),
-      basicRendered: defaultValue,
-      extra: renderExtra,
-    });
+  if (Renderer) {
+    return (
+      <Renderer
+        item={getAttributeItem(attributeKey, content.value)}
+        basicRendered={defaultValue}
+        extra={renderExtra}
+      />
+    );
   }
 
   if (hasScrubbedValue(renderExtra.traceItemMeta, attributeKey)) {
