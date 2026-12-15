@@ -87,7 +87,10 @@ export function AnnotationsPanel({
   const organization = useOrganization();
   const {since, until} = usePageFilterDates();
   const timeRange = {start: since.getTime(), end: until.getTime()};
-  const [{contextStart, contextEnd}] = useQueryStates(ANNOTATION_FOCUS_PARSERS);
+  const [{contextStart, contextEnd}, setFocusQuery] = useQueryStates(
+    ANNOTATION_FOCUS_PARSERS,
+    {history: 'replace'}
+  );
   const selectedChip =
     defined(contextStart) && defined(contextEnd)
       ? {start: contextStart, end: contextEnd}
@@ -222,6 +225,33 @@ export function AnnotationsPanel({
       direction: nextDirection,
     });
   };
+  const listEmptyState = hasPrevious ? (
+    <EmptyState title={t('No more annotations.')} />
+  ) : selectedTypes ? (
+    <EmptyState
+      title={t('No annotations match these types.')}
+      action={
+        <Button size="sm" onClick={() => changeTypes([])}>
+          {t('Show all types')}
+        </Button>
+      }
+    />
+  ) : focus ? (
+    <EmptyState
+      title={t('No annotations in the selected stretch.')}
+      action={
+        <Button
+          size="sm"
+          onClick={() => void setFocusQuery({contextStart: null, contextEnd: null})}
+        >
+          {t('Clear selection')}
+        </Button>
+      }
+    />
+  ) : (
+    <EmptyState title={t('No annotations to list.')} />
+  );
+
   const directionToggleLabel =
     direction === 'desc' ? t('Sort ascending') : t('Sort descending');
 
@@ -338,7 +368,6 @@ export function AnnotationsPanel({
             </Container>
           </SortBar>
         </Flex>
-        {/* A full last page still returns a cursor, so Next can land on an empty page */}
         {isListError ? (
           <LoadingError
             message={t('There was an error loading annotations.')}
@@ -346,16 +375,17 @@ export function AnnotationsPanel({
           />
         ) : isListLoading ? (
           <LoadingIndicator />
-        ) : rows.length > 0 || hasPrevious ? (
+        ) : (
           <AnnotationsList
             rows={rows}
             colors={iconColors}
+            empty={listEmptyState}
             isUpdating={isListUpdating}
             hasPrevious={hasPrevious}
             hasNext={hasNext}
             onPageChange={goToPage}
           />
-        ) : null}
+        )}
       </Stack>
     </Fragment>
   );

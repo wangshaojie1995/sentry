@@ -1,3 +1,4 @@
+import type {ReactNode} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 import {IconPin} from '@sentry/icons/pin';
@@ -32,6 +33,7 @@ const COLUMNS: TableColumnConfig[] = [
 
 interface AnnotationsListProps {
   colors: AnnotationCategoryColors;
+  empty: ReactNode;
   hasNext: boolean;
   hasPrevious: boolean;
   isUpdating: boolean;
@@ -42,6 +44,7 @@ interface AnnotationsListProps {
 export function AnnotationsList({
   rows,
   colors,
+  empty,
   hasPrevious,
   hasNext,
   isUpdating,
@@ -51,6 +54,7 @@ export function AnnotationsList({
     <Stack>
       <Container position="relative">
         <Table aria-label={t('Annotations')} columns={COLUMNS} aria-busy={isUpdating}>
+          {rows.length === 0 ? <Table.Empty>{empty}</Table.Empty> : null}
           {rows.map(item => {
             const {label, icon: CategoryIcon} = ANNOTATION_CATEGORIES[item.category];
             return (
