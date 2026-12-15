@@ -20,6 +20,7 @@ from sentry.integrations.bitbucket.utils import get_bitbucket_key
 from sentry.integrations.client import ApiClient
 from sentry.integrations.models.integration import Integration
 from sentry.integrations.services.integration.model import RpcIntegration
+from sentry.integrations.source_code_management.constants import SYNC_DEADLINE_SECONDS
 from sentry.integrations.source_code_management.repository import RepositoryClient
 from sentry.integrations.types import IntegrationProviderSlug
 from sentry.integrations.utils.atlassian_connect import get_query_hash
@@ -39,8 +40,8 @@ logger = logging.getLogger(__name__)
 
 # Webhook creation uses the same Bitbucket rate limit, so keep this small.
 REPOSITORY_LIST_MAX_WORKERS = 5
-# Stop well before the repo sync task's 10-minute deadline.
-REPOSITORY_LIST_TIME_LIMIT_SECONDS = 5 * 60
+# Leave time for requests still running and for the sync's work after the listing.
+REPOSITORY_LIST_TIME_LIMIT_SECONDS = SYNC_DEADLINE_SECONDS - 2 * 60
 
 
 class BitbucketAPIPath:
