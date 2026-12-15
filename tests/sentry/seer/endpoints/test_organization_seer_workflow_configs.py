@@ -46,6 +46,7 @@ from sentry.seer.workflows.workflow import SeerWorkflow
 from sentry.service_accounts.models import (
     ServiceAccount,
     ServiceAccountProject,
+    ServiceAccountReplica,
     ServiceAccountToken,
 )
 from sentry.service_accounts.tokens import generate_token, stored_token_fields
@@ -1288,7 +1289,7 @@ class OrganizationSeerWorkflowConfigDetailsTest(APITestCase):
         assert account.all_projects
         assert response.data["updatedBy"] == str(self.user.id)
         assert response.data["serviceAccount"] == {
-            "serviceAccountId": str(account.id),
+            "serviceAccountId": str(account.public_user_id),
             "scopes": ["project:read"],
             "projectIds": [],
             "allProjects": True,
@@ -1585,7 +1586,7 @@ class OrganizationSeerWorkflowConfigDetailsTest(APITestCase):
         )
 
         assert response.data["serviceAccount"] == {
-            "serviceAccountId": str(account.id),
+            "serviceAccountId": str(account.public_user_id),
             "scopes": ["event:read"],
             "projectIds": sorted([self.project.id, additional_project.id]),
             "allProjects": False,
@@ -1880,6 +1881,8 @@ class OrganizationSeerWorkflowConfigCreateTest(APITestCase):
         )
 
         config = SeerWorkflowConfig.objects.get(organization=self.organization)
+        assert config.service_account_id is not None
+        account = ServiceAccountReplica.objects.get(service_account_id=config.service_account_id)
         assert response.data == {
             "id": str(config.id),
             "strategy": "scheduled_investigation",
@@ -1888,7 +1891,7 @@ class OrganizationSeerWorkflowConfigCreateTest(APITestCase):
             "projects": [],
             "monitorIds": [],
             "serviceAccount": {
-                "serviceAccountId": str(config.service_account_id),
+                "serviceAccountId": str(account.public_user_id),
                 "scopes": ["event:read"],
                 "projectIds": [],
                 "allProjects": False,
@@ -1987,7 +1990,10 @@ class OrganizationSeerWorkflowConfigCreateTest(APITestCase):
         assert account.name.startswith("Seer: Checkout errors ")
         assert service_account_project_ids(account) == [self.project.id, additional_project.id]
         assert SeerWorkflowConfig.objects.get(id=response.data["id"]).version == 1
-        assert response.data["serviceAccount"] == {"serviceAccountId": str(account.id), **agent}
+        assert response.data["serviceAccount"] == {
+            "serviceAccountId": str(account.public_user_id),
+            **agent,
+        }
         assert response.data["projects"] == [self.project.id]
         assert response.data["monitorIds"] == [monitor.id]
 
@@ -2005,7 +2011,7 @@ class OrganizationSeerWorkflowConfigCreateTest(APITestCase):
         assert account.name.startswith("Seer automation ")
         assert account.all_projects
         assert response.data["serviceAccount"] == {
-            "serviceAccountId": str(account.id),
+            "serviceAccountId": str(account.public_user_id),
             "scopes": ["event:read"],
             "projectIds": [],
             "allProjects": True,
