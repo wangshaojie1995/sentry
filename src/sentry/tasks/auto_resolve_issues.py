@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from time import time
+from datetime import datetime, timezone
+from time import monotonic, time
 from typing import Any
 
 from django.db.models import Exists, OuterRef
 from django.utils import timezone as django_timezone
+from taskbroker_client.state import current_task
 
 from sentry import analytics
 from sentry.analytics.events.issue_auto_resolved import IssueAutoResolvedEvent
@@ -23,9 +24,15 @@ from sentry.signals import issue_resolved
 from sentry.silo.base import SiloMode
 from sentry.tasks.base import instrumented_task
 from sentry.taskworker.namespaces import issues_tasks
+from sentry.taskworker.selfchain_idempotency import already_spawned, mark_spawned
 from sentry.types.activity import ActivityType
+from sentry.utils import metrics
 
 TEN_MINUTES = 10 * 60
+MAX_BATCH_SIZE = 100
+# Leave time for the last issue's callbacks and the continuation before the 90s deadline.
+WORK_BUDGET_SECONDS = 60
+_TASK_KEY = "auto_resolve_project_issues"
 
 
 @instrumented_task(
@@ -69,21 +76,26 @@ def schedule_auto_resolution() -> None:
 )
 def auto_resolve_project_issues(
     project_id: int,
-    cutoff: int | None = None,
-    chunk_size: int = 1000,
+    cutoff: float | None = None,
+    chunk_size: int = MAX_BATCH_SIZE,
+    resolve_age: int | None = None,
     **kwargs: Any,
 ) -> None:
+    deadline = monotonic() + WORK_BUDGET_SECONDS
     project = Project.objects.get_from_cache(id=project_id)
     age = project.get_option("sentry:resolve_age", None)
-    if not age:
+    if not age or (resolve_age is not None and resolve_age != int(age)):
         return
 
-    project.update_option("sentry:_last_auto_resolve", int(time()))
+    now = time()
+    project.update_option("sentry:_last_auto_resolve", int(now))
 
-    if cutoff:
-        cutoff_dt = datetime.fromtimestamp(cutoff, timezone.utc)
-    else:
-        cutoff_dt = django_timezone.now() - timedelta(hours=int(age))
+    # Older continuations carry a cutoff and chunk size but no age. A longer
+    # resolution interval must still protect issues that are now too recent.
+    current_cutoff = now - int(age) * 3600
+    cutoff = min(cutoff, current_cutoff) if cutoff is not None else current_cutoff
+    cutoff_dt = datetime.fromtimestamp(cutoff, timezone.utc)
+    chunk_size = min(chunk_size, MAX_BATCH_SIZE)
 
     filter_conditions: dict[str, Any] = {
         "project": project,
@@ -103,13 +115,25 @@ def auto_resolve_project_issues(
             group_id=OuterRef("id")
         )
     )
-    queryset = list(
-        Group.objects.filter(**filter_conditions).exclude(recently_reopened)[:chunk_size]
-    )
+    with metrics.timer("issues.auto_resolve.select"):
+        candidates = list(
+            Group.objects.filter(**filter_conditions)
+            .exclude(recently_reopened)
+            .order_by("last_seen", "id")[: chunk_size + 1]
+        )
+    if not candidates:
+        return
 
-    might_have_more = len(queryset) == chunk_size
+    task = current_task()
+    if task and already_spawned(_TASK_KEY, task.id):
+        return
 
-    for group in queryset:
+    resolved = 0
+    reason = "limit" if len(candidates) > chunk_size else "complete"
+    for group in candidates[:chunk_size]:
+        if monotonic() >= deadline:
+            reason = "time"
+            break
         resolution_time = django_timezone.now()
         # Recheck this issue's Activity in the UPDATE: it may have been reopened
         # after candidate selection. Status and Activity writes are not atomic,
@@ -122,6 +146,7 @@ def auto_resolve_project_issues(
         if not happened:
             continue
 
+        resolved += 1
         group.status = GroupStatus.RESOLVED
         group.resolved_at = resolution_time
         group.substatus = None
@@ -166,10 +191,17 @@ def auto_resolve_project_issues(
             sender="auto_resolve_issues",
         )
 
-    if might_have_more:
+    metrics.distribution(
+        "issues.auto_resolve.resolved", resolved, tags={"reason": reason}, sample_rate=1.0
+    )
+    # Successful updates remove rows from the next page. If we made no
+    # progress, let the scheduler retry instead of chaining the same page.
+    if resolved and reason != "complete":
         auto_resolve_project_issues.apply_async(
             args=[project_id],
-            kwargs={"cutoff": int(cutoff_dt.strftime("%s")), "chunk_size": chunk_size},
+            kwargs={"cutoff": cutoff, "chunk_size": chunk_size, "resolve_age": int(age)},
             expires=TEN_MINUTES,
             headers={"sentry-propagate-traces": False},
         )
+        if task:
+            mark_spawned(_TASK_KEY, task.id)
