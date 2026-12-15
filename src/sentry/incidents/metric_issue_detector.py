@@ -2,6 +2,7 @@ from datetime import timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError
+from jsonschema import ValidationError as JSONSchemaValidationError
 from parsimonious.exceptions import ParseError
 from rest_framework import serializers
 from urllib3.exceptions import MaxRetryError, TimeoutError
@@ -285,6 +286,13 @@ class MetricIssueDetectorValidator(BaseDetectorTypeValidator):
         # `update` and `create` methods, so that an invalid config is rejected before our `update`
         # contacts Seer. Cleaning has to come first, because the schema rejects unknown keys.
         self._clean_config(config)
+        self._validate_config_schema(config)
+
+    def _validate_config_schema(self, config: dict[str, Any]) -> None:
+        try:
+            Detector(type=DetectorType.METRIC_ISSUE, config=config).enforce_config_schema()
+        except JSONSchemaValidationError as error:
+            raise serializers.ValidationError({"config": [str(error)]})
 
     def _validate_comparison_delta(
         self, detection_type: AlertRuleDetectionType, config: dict[str, Any]
