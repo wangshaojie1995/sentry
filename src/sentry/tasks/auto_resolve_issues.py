@@ -11,6 +11,7 @@ from taskbroker_client.state import current_task
 
 from sentry import analytics
 from sentry.analytics.events.issue_auto_resolved import IssueAutoResolvedEvent
+from sentry.db.models.manager.base_query_set import BaseQuerySet
 from sentry.integrations.tasks.kick_off_status_syncs import kick_off_status_syncs
 from sentry.issues import grouptype
 from sentry.issues.action_log import SYSTEM_ACTOR, ActionSource, action_context_scope
@@ -97,30 +98,24 @@ def auto_resolve_project_issues(
     cutoff_dt = datetime.fromtimestamp(cutoff, timezone.utc)
     chunk_size = min(chunk_size, MAX_BATCH_SIZE)
 
-    filter_conditions: dict[str, Any] = {
-        "project": project,
-        "last_seen__lte": cutoff_dt,
-        "status": GroupStatus.UNRESOLVED,
-    }
-
     enabled_auto_resolve_types = [
         group_type.type_id
         for group_type in grouptype.registry.all()
         if group_type.enable_auto_resolve
     ]
-    filter_conditions["type__in"] = enabled_auto_resolve_types
-
     recently_reopened = Exists(
         Activity.objects.get_recent_unresolved_activities(project.id, cutoff_dt).filter(
             group_id=OuterRef("id")
         )
     )
+    # The reverse manager populates group.project for history and signal handlers.
+    eligible = project.group_set.filter(
+        last_seen__lte=cutoff_dt,
+        status=GroupStatus.UNRESOLVED,
+        type__in=enabled_auto_resolve_types,
+    ).exclude(recently_reopened)
     with metrics.timer("issues.auto_resolve.select"):
-        candidates = list(
-            Group.objects.filter(**filter_conditions)
-            .exclude(recently_reopened)
-            .order_by("last_seen", "id")[: chunk_size + 1]
-        )
+        candidates = list(eligible.order_by("last_seen", "id")[: chunk_size + 1])
     if not candidates:
         return
 
@@ -134,62 +129,8 @@ def auto_resolve_project_issues(
         if monotonic() >= deadline:
             reason = "time"
             break
-        resolution_time = django_timezone.now()
-        # Recheck this issue's Activity in the UPDATE: it may have been reopened
-        # after candidate selection. Status and Activity writes are not atomic,
-        # so a reopening whose Activity is not yet committed can still race.
-        happened = (
-            Group.objects.filter(id=group.id, **filter_conditions)
-            .exclude(recently_reopened)
-            .update(status=GroupStatus.RESOLVED, resolved_at=resolution_time, substatus=None)
-        )
-        if not happened:
-            continue
-
-        resolved += 1
-        group.status = GroupStatus.RESOLVED
-        group.resolved_at = resolution_time
-        group.substatus = None
-
-        with action_context_scope(ActionSource.SYSTEM, SYSTEM_ACTOR):
-            Activity.objects.create(
-                group=group,
-                project=project,
-                type=ActivityType.SET_RESOLVED_BY_AGE.value,
-                data={"age": age},
-            )
-            record_group_history(group, GroupHistoryStatus.AUTO_RESOLVED)
-        update_group_open_period(
-            group=group,
-            new_status=GroupStatus.RESOLVED,
-            resolution_time=resolution_time,
-        )
-
-        kick_off_status_syncs.apply_async(
-            kwargs={"project_id": group.project_id, "group_id": group.id}
-        )
-
-        analytics.record(
-            IssueAutoResolvedEvent(
-                project_id=project.id,
-                organization_id=project.organization_id,
-                group_id=group.id,
-                issue_type=group.issue_type.slug,
-                issue_category=group.issue_category.name.lower(),
-            )
-        )
-        # auto-resolve is a kind of resolve and this signal makes
-        # sure all things that need to happen after resolve are triggered
-        # examples are analytics and webhooks
-        issue_resolved.send_robust(
-            organization_id=project.organization_id,
-            user=None,
-            group=group,
-            project=project,
-            resolution_type="autoresolve",
-            commit_id=None,
-            sender="auto_resolve_issues",
-        )
+        if _resolve_group(group, eligible, age):
+            resolved += 1
 
     metrics.distribution(
         "issues.auto_resolve.resolved", resolved, tags={"reason": reason}, sample_rate=1.0
@@ -205,3 +146,56 @@ def auto_resolve_project_issues(
         )
         if task:
             mark_spawned(_TASK_KEY, task.id)
+
+
+def _resolve_group(group: Group, eligible: BaseQuerySet[Group], age: int) -> bool:
+    project = group.project
+    resolution_time = django_timezone.now()
+    # Recheck this issue's Activity in the UPDATE: it may have been reopened
+    # after candidate selection. Status and Activity writes are not atomic,
+    # so a reopening whose Activity is not yet committed can still race.
+    happened = eligible.filter(id=group.id).update(
+        status=GroupStatus.RESOLVED, resolved_at=resolution_time, substatus=None
+    )
+    if not happened:
+        return False
+
+    group.status = GroupStatus.RESOLVED
+    group.resolved_at = resolution_time
+    group.substatus = None
+
+    with action_context_scope(ActionSource.SYSTEM, SYSTEM_ACTOR):
+        Activity.objects.create(
+            group=group,
+            project=project,
+            type=ActivityType.SET_RESOLVED_BY_AGE.value,
+            data={"age": age},
+        )
+        record_group_history(group, GroupHistoryStatus.AUTO_RESOLVED)
+    update_group_open_period(
+        group=group,
+        new_status=GroupStatus.RESOLVED,
+        resolution_time=resolution_time,
+    )
+
+    kick_off_status_syncs.apply_async(kwargs={"project_id": group.project_id, "group_id": group.id})
+
+    analytics.record(
+        IssueAutoResolvedEvent(
+            project_id=project.id,
+            organization_id=project.organization_id,
+            group_id=group.id,
+            issue_type=group.issue_type.slug,
+            issue_category=group.issue_category.name.lower(),
+        )
+    )
+    issue_resolved.send_robust(
+        organization_id=project.organization_id,
+        user=None,
+        group=group,
+        project=project,
+        resolution_type="autoresolve",
+        commit_id=None,
+        sender="auto_resolve_issues",
+    )
+    return True
