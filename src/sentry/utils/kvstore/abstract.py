@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import timedelta
 from typing import Generic, TypeVar
 
@@ -40,6 +40,27 @@ class KVStorage(ABC, Generic[K, V]):
             if value is not None:
                 yield key, value
 
+    def scan(self, prefix: K, *, limit: int | None = None) -> Iterator[tuple[K, V]]:
+        """
+        Fetch unexpired items whose key starts with ``prefix``, in key order.
+        Stops after ``limit`` items. Pass ``limit + 1`` to detect truncation.
+        """
+        raise NotImplementedError
+
+    def scan_many(
+        self, prefixes: Sequence[K], *, limit: int | None = None
+    ) -> Iterator[tuple[K, K, V]]:
+        """
+        Run ``scan`` for each of the provided prefixes. Yields
+        ``(prefix, key, value)`` triples. ``limit`` applies to each prefix,
+        and the order across prefixes is unspecified.
+        """
+        # This implementation can/should be overridden by concrete subclasses
+        # to improve performance using batched operations where possible.
+        for prefix in prefixes:
+            for key, value in self.scan(prefix, limit=limit):
+                yield prefix, key, value
+
     @abstractmethod
     def set(self, key: K, value: V, ttl: timedelta | None = None) -> None:
         """
@@ -47,6 +68,19 @@ class KVStorage(ABC, Generic[K, V]):
         already existed at that key.
         """
         raise NotImplementedError
+
+    def set_many(self, items: Iterable[tuple[K, V]], ttl: timedelta | None = None) -> None:
+        """
+        Set multiple values in the store, overwriting any data that already
+        existed at those keys.
+
+        This operation is not guaranteed to be atomic and may result in only
+        a subset of items being written if an error occurs. Retrying is safe.
+        """
+        # This implementation can/should be overridden by concrete subclasses
+        # to improve performance using batched operations where possible.
+        for key, value in items:
+            self.set(key, value, ttl)
 
     @abstractmethod
     def delete(self, key: K) -> None:

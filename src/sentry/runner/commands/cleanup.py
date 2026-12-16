@@ -611,6 +611,7 @@ def _handle_project_organization_cleanup(
             organization_id = get_organization_id_or_fail(organization)
         else:
             remove_old_nodestore_values(days)
+            remove_expired_kv_entries()
 
     return project_id, organization_id
 
@@ -867,6 +868,20 @@ def remove_old_nodestore_values(days: int) -> None:
         nodestore.backend.cleanup(cutoff)
     except NotImplementedError:
         click.echo("NodeStore backend does not support cleanup operation", err=True)
+
+
+@continue_on_error("kvstore_cleanup")
+def remove_expired_kv_entries() -> None:
+    from sentry import options
+    from sentry.utils.kvstore.django import delete_expired_entries
+
+    debug_output("Removing expired KV store entries")
+
+    if options.get("cleanup.abort_execution"):
+        raise CleanupExecutionAborted()
+
+    # Rows carry their own expiry, so --days does not apply.
+    delete_expired_entries()
 
 
 def remove_cross_project_bulk_query_models(
