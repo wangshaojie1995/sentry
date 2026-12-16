@@ -174,6 +174,8 @@ def delete_expired_entries(batch_size: int = CLEANUP_BATCH_SIZE) -> int:
                 """,
                 [batch_size],
             )
-            deleted += cursor.rowcount
-            if cursor.rowcount < batch_size:
+            # A short batch does not mean we are done: the recheck above can
+            # skip refreshed rows while more expired rows remain.
+            if cursor.rowcount == 0:
                 return deleted
+            deleted += cursor.rowcount
