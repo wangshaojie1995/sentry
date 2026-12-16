@@ -163,11 +163,14 @@ def delete_expired_entries(batch_size: int = CLEANUP_BATCH_SIZE) -> int:
     deleted = 0
     with connections[router.db_for_write(KVEntry)].cursor() as cursor:
         while True:
+            # The outer expires_at check makes Postgres recheck rows that a
+            # concurrent set() refreshed after the subquery selected them, so
+            # refreshed rows survive.
             cursor.execute(
                 f"""
-                DELETE FROM {table} WHERE id IN (
-                    SELECT id FROM {table} WHERE expires_at <= now() LIMIT %s
-                )
+                DELETE FROM {table}
+                WHERE id IN (SELECT id FROM {table} WHERE expires_at <= now() LIMIT %s)
+                  AND expires_at <= now()
                 """,
                 [batch_size],
             )
