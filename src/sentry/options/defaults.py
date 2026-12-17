@@ -5072,3 +5072,11 @@ register(
     type=Bool,
     flags=FLAG_AUTOMATOR_MODIFIABLE,
 )
+
+# Killswitch for creating issues when agent traces call deprecated AI models
+register(
+    "ai-agent-monitoring.deprecated-model-detection.enabled",
+    type=Bool,
+    default=False,
+    flags=FLAG_AUTOMATOR_MODIFIABLE,
+)

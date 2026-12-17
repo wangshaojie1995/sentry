@@ -1,9 +1,10 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import meteorjson as orjson
 import pytest
+import responses
 from django.db import IntegrityError, router, transaction
 from django.test import override_settings
 from sentry_conventions.attributes import ATTRIBUTE
@@ -19,16 +20,31 @@ from sentry.ai_monitoring.conversation_titles import (
     generate_conversation_title,
     generate_title_with_seer,
 )
+from sentry.ai_monitoring.deprecated_models import (
+    CACHE_KEY,
+    CACHE_TTL,
+    LITELLM_URL,
+    get_deprecations,
+)
+from sentry.ai_monitoring.grouptype import DeprecatedAIModelGroupType
 from sentry.ai_monitoring.models import AIConversationMetadata
 from sentry.ai_monitoring.tasks import (
     CONVERSATION_TITLE_ROLLOUT_RATE_OPTION,
+    DEPRECATED_MODEL_DETECTION_SPREAD_SECONDS,
+    NoDeprecationsError,
+    detect_deprecated_ai_models_for_organization,
     generate_ai_conversation_title,
+    run_deprecated_ai_model_detection,
     spawn_conversation_title_generation,
 )
+from sentry.models.organization import OrganizationStatus
 from sentry.taskworker.adapters import ViewerContextHook
-from sentry.testutils.cases import TestCase
+from sentry.testutils.cases import SnubaTestCase, SpanTestCase, TestCase
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.helpers.options import override_options
+from sentry.types.group import PriorityLevel
 from sentry.utils import json
+from sentry.utils.cache import cache
 from sentry.viewer_context import (
     Actor,
     ActorType,
@@ -480,3 +496,293 @@ class SpawnConversationTitleGenerationTest(TestCase):
         )
         assert mock_extract.call_count == 1
         mock_delay.assert_called_once()
+
+
+DEPRECATION_OPTIONS = {"ai-agent-monitoring.deprecated-model-detection.enabled": True}
+DEPRECATED_MODEL_INGEST_FEATURE = "organizations:issue-deprecated-ai-model-ingest"
+
+
+def _in_days(today: date, days: int) -> str:
+    return (today + timedelta(days=days)).isoformat()
+
+
+def _mock_deprecations(today: date) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "gpt-4-0613--openai",
+            "n": "GPT-4",
+            "s": "gpt-4-0613",
+            "p": "openai",
+            "pn": "OpenAI",
+            "d": _in_days(today, 5),
+            "ids": ["gpt-4-0613"],
+            "observed": "2024-01-02",
+            "r": "gpt-4o",
+            "ref": "https://example.com/deprecations",
+            "rl": "example.com",
+        },
+        {"p": "azure", "pn": "Azure OpenAI", "d": _in_days(today, 60), "ids": ["azure/gpt-5.2"]},
+        {"p": "openai", "pn": "OpenAI", "d": _in_days(today, 60), "ids": ["not a model id"]},
+        # Outside the horizon: already shut down, shutting down today, and too far off.
+        {"p": "openai", "pn": "OpenAI", "d": _in_days(today, -30), "ids": ["gpt-3.5-turbo-0301"]},
+        {"p": "openai", "pn": "OpenAI", "d": _in_days(today, 0), "ids": ["gpt-4-0314"]},
+        {"p": "openai", "pn": "OpenAI", "d": _in_days(today, 91), "ids": ["gpt-4.1"]},
+    ]
+
+
+UPCOMING = [("azure", "gpt-5.2"), (None, "gpt-4-0613")]
+
+
+def _cache_deprecations(today: date) -> None:
+    cache.set(CACHE_KEY, _mock_deprecations(today), CACHE_TTL)
+
+
+class RunDeprecatedAIModelDetectionTest(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.today = datetime.now(UTC).date()
+        _cache_deprecations(self.today)
+        self.agent_project = self.create_project(organization=self.organization)
+        self.agent_project.flags.has_insights_agent_monitoring = True
+        self.agent_project.save()
+
+    def _run(self) -> None:
+        with override_options(DEPRECATION_OPTIONS):
+            run_deprecated_ai_model_detection()
+
+    def _assert_dispatched(self, mock_apply_async: MagicMock) -> None:
+        mock_apply_async.assert_called_once_with(args=[self.organization.id], countdown=0)
+
+    @responses.activate
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_refreshes_the_list_and_dispatches_organizations_with_agent_projects(
+        self, mock_apply_async: MagicMock
+    ) -> None:
+        cache.delete(CACHE_KEY)
+        responses.add(responses.GET, LITELLM_URL, json=_mock_deprecations(self.today))
+        # Projects that send no agent spans aren't queried.
+        self.create_project(organization=self.create_organization())
+        # An organization with several agent projects gets one task.
+        second_agent_project = self.create_project(organization=self.organization)
+        second_agent_project.flags.has_insights_agent_monitoring = True
+        second_agent_project.save()
+
+        self._run()
+
+        assert sorted(get_deprecations(self.today) or {}, key=str) == UPCOMING
+        # Only the entries within the horizon are cached.
+        assert [entry["ids"] for entry in cache.get(CACHE_KEY)] == [
+            ["gpt-4-0613"],
+            ["azure/gpt-5.2"],
+            ["not a model id"],
+        ]
+        self._assert_dispatched(mock_apply_async)
+
+    @responses.activate
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_spreads_organizations_evenly_over_the_hour(self, mock_apply_async: MagicMock) -> None:
+        responses.add(responses.GET, LITELLM_URL, json=_mock_deprecations(self.today))
+        organization_ids = [self.organization.id]
+        for _ in range(3):
+            project = self.create_project(organization=self.create_organization())
+            project.flags.has_insights_agent_monitoring = True
+            project.save()
+            organization_ids.append(project.organization_id)
+
+        self._run()
+
+        calls = [c.kwargs for c in mock_apply_async.call_args_list]
+        # In order of organization ID, every 15 minutes of the hour.
+        assert [c["args"] for c in calls] == [[i] for i in sorted(organization_ids)]
+        assert [c["countdown"] for c in calls] == [0, 900, 1800, 2700]
+        assert DEPRECATED_MODEL_DETECTION_SPREAD_SECONDS == 3600
+
+    @responses.activate
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_keeps_last_good_copy_when_the_list_is_empty(self, mock_apply_async: MagicMock) -> None:
+        responses.add(responses.GET, LITELLM_URL, json=[])
+
+        self._run()
+
+        assert sorted(get_deprecations(self.today) or {}, key=str) == UPCOMING
+        self._assert_dispatched(mock_apply_async)
+
+    @responses.activate
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_keeps_last_good_copy_when_the_fetch_fails(self, mock_apply_async: MagicMock) -> None:
+        responses.add(responses.GET, LITELLM_URL, status=500)
+
+        self._run()
+
+        assert sorted(get_deprecations(self.today) or {}, key=str) == UPCOMING
+        self._assert_dispatched(mock_apply_async)
+
+    @responses.activate
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_raises_without_deprecations(self, mock_apply_async: MagicMock) -> None:
+        cache.delete(CACHE_KEY)
+        responses.add(responses.GET, LITELLM_URL, status=500)
+
+        with pytest.raises(NoDeprecationsError):
+            self._run()
+
+        assert not mock_apply_async.called
+
+    @responses.activate
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_skips_quietly_when_nothing_shuts_down_soon(self, mock_apply_async: MagicMock) -> None:
+        cache.delete(CACHE_KEY)
+        far_off = {"p": "openai", "d": _in_days(self.today, 200), "ids": ["gpt-4.1"]}
+        responses.add(responses.GET, LITELLM_URL, json=[far_off])
+
+        self._run()
+
+        assert get_deprecations(self.today) == {}
+        assert not mock_apply_async.called
+
+    @responses.activate
+    @override_settings(SENTRY_AIR_GAP=True)
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_does_nothing_when_air_gapped(self, mock_apply_async: MagicMock) -> None:
+        cache.delete(CACHE_KEY)
+
+        self._run()
+
+        assert len(responses.calls) == 0
+        assert not mock_apply_async.called
+
+    @responses.activate
+    @patch("sentry.ai_monitoring.tasks.detect_deprecated_ai_models_for_organization.apply_async")
+    def test_does_nothing_when_disabled(self, mock_apply_async: MagicMock) -> None:
+        run_deprecated_ai_model_detection()
+
+        assert len(responses.calls) == 0
+        assert not mock_apply_async.called
+
+
+@pytest.mark.snuba
+class DetectDeprecatedAIModelsForOrganizationTest(TestCase, SnubaTestCase, SpanTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.today = datetime.now(UTC).date()
+        _cache_deprecations(self.today)
+        self.project.flags.has_insights_agent_monitoring = True
+        self.project.save()
+
+    def _store_gen_ai_span(self, model: str, provider: str = "openai") -> dict[str, Any]:
+        span = self.create_span(
+            {
+                "description": "chat",
+                "sentry_tags": {"op": "gen_ai.chat"},
+                "data": {"gen_ai.request.model": model, "gen_ai.provider.name": provider},
+            },
+            project=self.project,
+            start_ts=before_now(hours=1),
+        )
+        self.store_spans([span])
+        return span
+
+    def _detect(self) -> None:
+        with override_options(DEPRECATION_OPTIONS), self.feature(DEPRECATED_MODEL_INGEST_FEATURE):
+            detect_deprecated_ai_models_for_organization(self.organization.id)
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_creates_issue_for_deprecated_model(self, mock_produce: MagicMock) -> None:
+        span = self._store_gen_ai_span("openai/gpt-4-0613")
+        self._store_gen_ai_span("gpt-4o")
+
+        self._detect()
+
+        assert mock_produce.call_count == 1
+        occurrence = mock_produce.call_args.kwargs["occurrence"]
+        assert occurrence.type == DeprecatedAIModelGroupType
+        assert occurrence.project_id == self.project.id
+        assert occurrence.fingerprint == ["deprecated-ai-model:gpt-4-0613"]
+        assert occurrence.culprit == "gpt-4-0613"
+        assert occurrence.issue_title == (
+            f"Agent calls gpt-4-0613, which shuts down on {_in_days(self.today, 5)}"
+        )
+        assert occurrence.priority == PriorityLevel.HIGH
+        assert occurrence.level == "fatal"
+        assert occurrence.evidence_data["reported_models"] == ["openai/gpt-4-0613"]
+        assert occurrence.evidence_data["span_count"] == 1
+        event_data = mock_produce.call_args.kwargs["event_data"]
+        assert event_data["contexts"]["trace"]["trace_id"] == span["trace_id"]
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_host_retirement_only_matches_calls_through_the_host(
+        self, mock_produce: MagicMock
+    ) -> None:
+        # Only Azure retires gpt-5.2, so the call to OpenAI's API doesn't count.
+        self._store_gen_ai_span("gpt-5.2", provider="openai")
+        self._store_gen_ai_span("gpt-5.2", provider="azure.ai.openai")
+
+        self._detect()
+
+        assert mock_produce.call_count == 1
+        occurrence = mock_produce.call_args.kwargs["occurrence"]
+        assert occurrence.culprit == "gpt-5.2"
+        assert occurrence.evidence_data["provider"] == "Azure OpenAI"
+        assert occurrence.evidence_data["span_count"] == 1
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_leaves_issue_open_when_model_is_no_longer_called(
+        self, mock_produce: MagicMock
+    ) -> None:
+        self.create_group(
+            project=self.project,
+            type=DeprecatedAIModelGroupType.type_id,
+            culprit="gpt-4-0613",
+        )
+
+        self._detect()
+
+        assert not mock_produce.called
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_does_nothing_without_feature(self, mock_produce: MagicMock) -> None:
+        self._store_gen_ai_span("gpt-4-0613")
+
+        with override_options(DEPRECATION_OPTIONS):
+            detect_deprecated_ai_models_for_organization(self.organization.id)
+
+        assert not mock_produce.called
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_ignores_models_outside_the_horizon(self, mock_produce: MagicMock) -> None:
+        self._store_gen_ai_span("gpt-3.5-turbo-0301")
+        self._store_gen_ai_span("gpt-4-0314")
+        self._store_gen_ai_span("gpt-4.1")
+
+        self._detect()
+
+        assert not mock_produce.called
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_does_nothing_without_deprecations(self, mock_produce: MagicMock) -> None:
+        # The list can expire between dispatch and the organization's turn. Only the
+        # dispatching task reports a missing list, not every organization's task.
+        self._store_gen_ai_span("gpt-4-0613")
+        cache.delete(CACHE_KEY)
+
+        self._detect()
+
+        assert not mock_produce.called
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_does_nothing_when_disabled(self, mock_produce: MagicMock) -> None:
+        self._store_gen_ai_span("gpt-4-0613")
+
+        with self.feature(DEPRECATED_MODEL_INGEST_FEATURE):
+            detect_deprecated_ai_models_for_organization(self.organization.id)
+
+        assert not mock_produce.called
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_skips_inactive_organizations(self, mock_produce: MagicMock) -> None:
+        self._store_gen_ai_span("gpt-4-0613")
+        self.organization.update(status=OrganizationStatus.PENDING_DELETION)
+
+        self._detect()
+
+        assert not mock_produce.called
