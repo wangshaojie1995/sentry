@@ -454,7 +454,8 @@ def send_deprecated_model_occurrence(usage: DeprecatedModelUsage, now: datetime)
     event_data: dict[str, Any] = {
         "event_id": event_id,
         "project_id": usage.project.id,
-        "platform": usage.project.platform,
+        # The event schema requires a platform, and projects can have none.
+        "platform": usage.project.platform or "other",
         "timestamp": now.isoformat(),
         "received": now.isoformat(),
         "level": level,

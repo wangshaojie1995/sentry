@@ -37,6 +37,7 @@ from sentry.ai_monitoring.tasks import (
     run_deprecated_ai_model_detection,
     spawn_conversation_title_generation,
 )
+from sentry.issues.json_schemas import validate_event_payload
 from sentry.models.organization import OrganizationStatus
 from sentry.taskworker.adapters import ViewerContextHook
 from sentry.testutils.cases import SnubaTestCase, SpanTestCase, TestCase
@@ -708,6 +709,20 @@ class DetectDeprecatedAIModelsForOrganizationTest(TestCase, SnubaTestCase, SpanT
         assert occurrence.evidence_data["span_count"] == 1
         event_data = mock_produce.call_args.kwargs["event_data"]
         assert event_data["contexts"]["trace"]["trace_id"] == span["trace_id"]
+
+    @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
+    def test_sends_a_valid_event_for_a_project_without_platform(
+        self, mock_produce: MagicMock
+    ) -> None:
+        self.project.update(platform=None)
+        self._store_gen_ai_span("gpt-4-0613")
+
+        self._detect()
+
+        event_data = mock_produce.call_args.kwargs["event_data"]
+        assert event_data["platform"] == "other"
+        # The occurrence consumer drops events that fail this.
+        validate_event_payload(event_data)
 
     @patch("sentry.ai_monitoring.deprecated_models.produce_occurrence_to_kafka")
     def test_host_retirement_only_matches_calls_through_the_host(
