@@ -75,6 +75,8 @@ from sentry.utils import json
 logger = logging.getLogger(__name__)
 
 _RETRY_NOT_ALLOWED_DETAIL = "This message can't be retried."
+_LEGACY_RUN_READ_ONLY_CODE = "legacy_run_read_only"
+_LEGACY_RUN_READ_ONLY_DETAIL = "This run can no longer be continued. Start a new run."
 
 
 _DASHBOARD_GENERATE_RUN_SOURCE = "dashboard_generate"
@@ -278,11 +280,12 @@ def _maybe_reply_to_single_run(
     request: Request,
     organization: Organization,
     resolved: ResolvedSeerRun,
+    run_state: SeerRunState,
     reply: str,
     retry_block_id: str | None,
     retry_input_revision: int | None,
 ) -> Response | None:
-    """Continue an Autofix single run with the reply; None if the run isn't one."""
+    """Continue an Autofix single run with the already loaded state, if this is one."""
     single_run = (
         SeerAgentRun.objects.filter(
             run__organization_id=organization.id,
@@ -301,9 +304,6 @@ def _maybe_reply_to_single_run(
     if not request.access.has_any_project_scope(project, AUTOFIX_RUN_SCOPES):
         raise PermissionDenied("You do not have access to this run.")
     try:
-        run_state = SeerAgentClient(organization, request.user).get_run(
-            run_id=resolved.seer_run_state_id
-        )
         if run_state.status == "processing":
             return Response(
                 {
@@ -334,10 +334,14 @@ def _maybe_reply_to_single_run(
             return Response({"detail": _RETRY_NOT_ALLOWED_DETAIL}, status=409)
         sentry_sdk.capture_exception(e)
         return Response({"detail": "Failed to start or continue chat session"}, status=500)
-    except ValueError:
-        logger.exception("Error getting agent run state")
-        return Response({"session": None}, status=404)
     return Response({"run_id": resolved.seer_run_state_id, "sentry_run_id": resolved.uuid})
+
+
+def _legacy_run_read_only_response() -> Response:
+    return Response(
+        {"detail": _LEGACY_RUN_READ_ONLY_DETAIL, "code": _LEGACY_RUN_READ_ONLY_CODE},
+        status=409,
+    )
 
 
 @cell_silo_endpoint
@@ -520,10 +524,37 @@ class OrganizationSeerAgentChatEndpoint(OrganizationEndpoint):
                 return result
             resolved = result
 
+        is_dashboard_generate_run = resolved is not None and _is_dashboard_generate_run(
+            organization, resolved
+        )
+        if not has_access and not is_dashboard_generate_run:
+            raise PermissionDenied(error)
+
+        if resolved is not None:
+            try:
+                run_state = SeerAgentClient(organization, request.user).get_run(
+                    run_id=resolved.seer_run_state_id
+                )
+            except SeerApiError as e:
+                if e.status == 404:
+                    return Response({"session": None}, status=404)
+                sentry_sdk.capture_exception(e)
+                return Response({"detail": "Failed to start or continue chat session"}, status=500)
+            except ValueError:
+                logger.exception("Error getting agent run state")
+                return Response({"session": None}, status=404)
+
+            # This is the public API boundary for stale clients and non-UI callers. Reject before
+            # checking credits or asking Seer to enqueue work; the current UI already renders the
+            # same run read-only from this persisted field.
+            if not run_state.billing_feature:
+                return _legacy_run_read_only_response()
+
             single_run_response = _maybe_reply_to_single_run(
                 request,
                 organization,
                 resolved,
+                run_state,
                 query,
                 retry_block_id,
                 validated_data.get("retry_input_revision"),
@@ -533,11 +564,6 @@ class OrganizationSeerAgentChatEndpoint(OrganizationEndpoint):
                     record_manual_continuation(request, run_id=resolved.seer_run_state_id)
                 return single_run_response
 
-        is_dashboard_generate_run = resolved is not None and _is_dashboard_generate_run(
-            organization, resolved
-        )
-        if not has_access and not is_dashboard_generate_run:
-            raise PermissionDenied(error)
         # Do not bill for dashboard generation.
         if not is_dashboard_generate_run:
             credits = check_seer_operation(
