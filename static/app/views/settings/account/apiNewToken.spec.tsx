@@ -12,6 +12,7 @@ import {selectEvent} from 'sentry-test/selectEvent';
 
 import {toast} from '@sentry/scraps/toast';
 
+import {ConfigStore} from 'sentry/stores/configStore';
 import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
 
 import ApiNewToken from './apiNewToken';
@@ -19,8 +20,7 @@ import ApiNewToken from './apiNewToken';
 describe('ApiNewToken', () => {
   beforeEach(() => {
     MockApiClient.clearMockResponses();
-    // Choosing organizations is off.
-    MockApiClient.addMockResponse({url: '/token-organizations/', statusCode: 404});
+    ConfigStore.set('features', new Set());
   });
 
   it('renders', () => {
@@ -449,10 +449,8 @@ describe('ApiNewToken', () => {
 
     beforeEach(() => {
       sessionStorage.clear();
-      MockApiClient.addMockResponse({
-        url: '/token-organizations/',
-        body: {organizations},
-      });
+      ConfigStore.set('features', new Set(['api:token-organizations']));
+      MockApiClient.addMockResponse({url: '/organizations/', body: organizations});
     });
 
     it('creates a token for the selected organizations', async () => {
@@ -480,6 +478,28 @@ describe('ApiNewToken', () => {
       );
     });
 
+    it('waits for every page of organizations', async () => {
+      MockApiClient.addMockResponse({
+        url: '/organizations/',
+        body: [organizations[0]],
+        headers: {
+          Link: '<http://localhost/api/0/organizations/?cursor=0:100:0>; rel="next"; results="true"; cursor="0:100:0"',
+        },
+      });
+      MockApiClient.addMockResponse({
+        url: '/organizations/',
+        body: [{id: '3', name: 'Another', slug: 'another', ssoLoginUrl: null}],
+        match: [MockApiClient.matchQuery({cursor: '0:100:0'})],
+      });
+      render(<ApiNewToken />);
+
+      expect(await screen.findByRole('checkbox', {name: 'Open'})).toBeChecked();
+      expect(screen.getAllByRole('checkbox').map(box => box.ariaLabel)).toEqual([
+        'Another',
+        'Open',
+      ]);
+    });
+
     it('keeps the form while completing SSO, and selects the organization', async () => {
       const {unmount} = render(<ApiNewToken />, {
         initialRouterConfig: {
@@ -499,8 +519,8 @@ describe('ApiNewToken', () => {
       unmount();
 
       MockApiClient.addMockResponse({
-        url: '/token-organizations/',
-        body: {organizations: organizations.map(org => ({...org, ssoLoginUrl: null}))},
+        url: '/organizations/',
+        body: organizations.map(org => ({...org, ssoLoginUrl: null})),
       });
       const returned = render(<ApiNewToken />);
 

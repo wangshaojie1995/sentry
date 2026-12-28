@@ -4,6 +4,8 @@ import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrar
 
 import {toast} from '@sentry/scraps/toast';
 
+import {ConfigStore} from 'sentry/stores/configStore';
+
 import ApiTokenDetails from './apiTokenDetails';
 
 const ROUTER_CONFIG = {
@@ -16,8 +18,7 @@ const ROUTER_CONFIG = {
 describe('ApiTokenDetails', () => {
   beforeEach(() => {
     MockApiClient.clearMockResponses();
-    // Choosing organizations is off.
-    MockApiClient.addMockResponse({url: '/token-organizations/', statusCode: 404});
+    ConfigStore.set('features', new Set());
   });
 
   it('renders token name, preview, and scopes', async () => {
@@ -164,15 +165,14 @@ describe('ApiTokenDetails', () => {
   });
 
   it('changes only the organizations', async () => {
+    ConfigStore.set('features', new Set(['api:token-organizations']));
     MockApiClient.addMockResponse({
-      url: '/token-organizations/',
-      body: {
-        organizations: [
-          {id: '1', name: 'First', slug: 'first', ssoLoginUrl: null},
-          // Chosen before, so it can stay without SSO.
-          {id: '2', name: 'Second', slug: 'second', ssoLoginUrl: '/auth/login/second/'},
-        ],
-      },
+      url: '/organizations/',
+      body: [
+        {id: '1', name: 'First', slug: 'first', ssoLoginUrl: null},
+        // Chosen before, so it can stay without SSO.
+        {id: '2', name: 'Second', slug: 'second', ssoLoginUrl: '/auth/login/second/'},
+      ],
     });
     MockApiClient.addMockResponse({
       url: '/api-tokens/1/',

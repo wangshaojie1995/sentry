@@ -2,13 +2,14 @@ import {ApiApplicationFixture} from 'sentry-fixture/apiApplication';
 
 import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
+import {ConfigStore} from 'sentry/stores/configStore';
+
 import AccountAuthorizations from './accountAuthorizations';
 
 describe('AccountAuthorizations', () => {
   beforeEach(() => {
     MockApiClient.clearMockResponses();
-    // Choosing organizations is off.
-    MockApiClient.addMockResponse({url: '/token-organizations/', statusCode: 404});
+    ConfigStore.set('features', new Set());
   });
 
   it('renders empty', async () => {
@@ -63,14 +64,13 @@ describe('AccountAuthorizations', () => {
   });
 
   it('changes the organizations of an application', async () => {
+    ConfigStore.set('features', new Set(['api:token-organizations']));
     MockApiClient.addMockResponse({
-      url: '/token-organizations/',
-      body: {
-        organizations: [
-          {id: '1', name: 'First', slug: 'first', ssoLoginUrl: null},
-          {id: '2', name: 'Second', slug: 'second', ssoLoginUrl: null},
-        ],
-      },
+      url: '/organizations/',
+      body: [
+        {id: '1', name: 'First', slug: 'first', ssoLoginUrl: null},
+        {id: '2', name: 'Second', slug: 'second', ssoLoginUrl: null},
+      ],
     });
     const authorization = {
       application: ApiApplicationFixture({name: 'Shrimp'}),
