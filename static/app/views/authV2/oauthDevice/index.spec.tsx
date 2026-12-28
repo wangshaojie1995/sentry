@@ -141,6 +141,64 @@ describe('OAuthDevice', () => {
     );
   });
 
+  it('keeps the selected organization while the user leaves for SSO', async () => {
+    const context = OAuthContextFixture();
+    const organizations = [
+      {id: '1', name: 'First', slug: 'first'},
+      {id: '2', name: 'Secure', slug: 'secure'},
+    ];
+    MockApiClient.addMockResponse({
+      url: '/auth/oauth/device/context/',
+      body: {
+        ...context,
+        application: {...context.application, requiresOrgLevelAccess: true},
+        userCode: 'ABCD-EFGH',
+      },
+    });
+    const prepare = (ssoLoginUrl: string | null) =>
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/device/',
+        body: {
+          ...consent,
+          organizationOptions: organizations,
+          tokenOrganizations: {
+            options: [
+              {...organizations[0], ssoLoginUrl: null},
+              {...organizations[1], ssoLoginUrl},
+            ],
+            selectedIds: null,
+          },
+        },
+      });
+    const approve = MockApiClient.addMockResponse({
+      url: '/auth/oauth/device/',
+      method: 'POST',
+      body: {stage: 'approved'},
+    });
+
+    prepare('/auth/login/secure/');
+    const {unmount} = render(<OAuthDevice />, {initialRouterConfig: {location}});
+    await userEvent.click(await screen.findByRole('button', {name: 'Change'}));
+    await userEvent.click(await screen.findByRole('option', {name: /Secure/}));
+    const sso = await screen.findByRole('button', {name: 'Continue with SSO'});
+    sso.addEventListener('click', event => event.preventDefault());
+    await userEvent.click(sso);
+    unmount();
+
+    prepare(null);
+    render(<OAuthDevice />, {initialRouterConfig: {location}});
+    await userEvent.click(await waitForAuthorization());
+
+    await waitFor(() =>
+      expect(approve).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          data: {op: 'approve', userCode: 'ABCD-EFGH', selectedOrganizationId: '2'},
+        })
+      )
+    );
+  });
+
   it('allows editing an expired code in place', async () => {
     MockApiClient.addMockResponse({
       url: '/auth/oauth/device/context/',

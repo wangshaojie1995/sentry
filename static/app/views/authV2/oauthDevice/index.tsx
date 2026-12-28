@@ -30,7 +30,7 @@ export default function OAuthDevice() {
     application: state.context?.application,
     consent: state.status === 'consent' ? state.consent : undefined,
     consentKey: state.status === 'consent' ? state.sessionKey : undefined,
-    storageKey: 'oauth-device',
+    storageKey: state.returnTo,
     userId: state.user?.id,
   });
   const theme = useTheme();

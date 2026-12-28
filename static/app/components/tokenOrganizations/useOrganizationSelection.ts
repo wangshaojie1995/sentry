@@ -10,6 +10,7 @@ import type {TokenOrganizationOption} from './types';
 
 interface OrganizationSelectionDraft {
   selectedIds: string[];
+  storageKey: string;
   userId: string;
 }
 
@@ -26,12 +27,11 @@ export interface OrganizationSelection {
   isSelectable: (option: TokenOrganizationOption) => boolean;
   onChange: (selectedIds: string[]) => void;
   options: TokenOrganizationOption[];
-  /**
-   * Keep the selection while the user leaves to sign in. Pass the organization they sign in
-   * to, so that it's selected when they come back.
-   */
-  saveDraft: (organizationId?: string) => void;
+  /** Keep the organizations while the user leaves to sign in. */
+  saveDraft: (organizationIds?: string[]) => void;
   selectedIds: string[];
+  /** What the user selected here or before leaving. Undefined when they changed nothing. */
+  wantedIds: string[] | undefined;
 }
 
 function getStorageKey(storageKey: string) {
@@ -70,21 +70,22 @@ export function useOrganizationSelection({
   const isSelectable = (option: TokenOrganizationOption) =>
     !option.ssoLoginUrl || !!savedIds?.includes(option.id);
 
-  const current = selection?.userId === userId ? selection?.selectedIds : undefined;
-  const wanted = current ?? savedIds ?? options.map(option => option.id);
+  const wantedIds =
+    selection?.userId === userId && selection?.storageKey === storageKey
+      ? selection.selectedIds
+      : undefined;
+  const initialIds = wantedIds ?? savedIds ?? options.map(option => option.id);
   const selectedIds = options
-    .filter(option => wanted.includes(option.id) && isSelectable(option))
+    .filter(option => initialIds.includes(option.id) && isSelectable(option))
     .map(option => option.id);
 
   return {
     options,
     isSelectable,
     selectedIds,
-    onChange: ids => userId && setSelection({userId, selectedIds: ids}),
-    saveDraft: organizationId =>
-      writeStorageValue(key, {
-        userId,
-        selectedIds: organizationId ? [...selectedIds, organizationId] : selectedIds,
-      }),
+    wantedIds,
+    onChange: ids => userId && setSelection({storageKey, userId, selectedIds: ids}),
+    saveDraft: (organizationIds = selectedIds) =>
+      writeStorageValue(key, {storageKey, userId, selectedIds: organizationIds}),
   };
 }

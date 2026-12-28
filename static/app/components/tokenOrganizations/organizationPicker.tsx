@@ -62,7 +62,8 @@ export function OrganizationPicker({
                   )
                 }
                 onAuthorize={() => {
-                  selection.saveDraft(option.id);
+                  // So that it's selected when they come back.
+                  selection.saveDraft([...selectedIds, option.id]);
                   onLeave?.();
                 }}
               />

@@ -39,10 +39,6 @@ export function useConsentOrganizations({
   storageKey,
   userId,
 }: UseConsentOrganizationsOptions) {
-  const {organization, onChange} = useOAuthOrganization(
-    consent?.organizationOptions ?? [],
-    consentKey
-  );
   const available = consent?.tokenOrganizations;
   const selection = useOrganizationSelection({
     options: available?.options ?? [],
@@ -50,21 +46,28 @@ export function useConsentOrganizations({
     storageKey,
     userId,
   });
+  const {organization, onChange} = useOAuthOrganization(
+    consent?.organizationOptions ?? [],
+    consentKey,
+    selection.wantedIds?.[0]
+  );
 
   if (application?.requiresOrgLevelAccess) {
     const ssoLoginUrl = available?.options.find(
       option => option.id === organization?.id
     )?.ssoLoginUrl;
+    const saveDraft = () => organization && selection.saveDraft([organization.id]);
     return {
       single: organization && {
         organization,
         organizations: consent?.organizationOptions ?? [],
         onChange,
+        saveDraft,
         ssoLoginUrl,
       },
       canApprove: !!organization && !ssoLoginUrl,
       chosen: {selectedOrganizationId: organization?.id} as ChosenOrganizations,
-      saveDraft: () => {},
+      saveDraft,
     };
   }
 
@@ -87,6 +90,7 @@ interface ConsentOrganizationsProps {
     onChange: (organizationId: string) => void;
     organization: OAuthOrganization;
     organizations: OAuthOrganization[];
+    saveDraft: () => void;
     ssoLoginUrl?: string | null;
   };
 }
@@ -116,6 +120,7 @@ export function ConsentOrganizations({
               size="xs"
               variant="primary"
               href={getSsoUrl(single.ssoLoginUrl, returnTo)}
+              onClick={single.saveDraft}
             >
               {t('Continue with SSO')}
             </LinkButton>
