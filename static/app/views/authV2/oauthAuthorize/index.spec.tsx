@@ -432,4 +432,114 @@ describe('OAuthAuthorize', () => {
     );
     expect(screen.getByRole('button', {name: 'Switch account'})).toBeEnabled();
   });
+
+  describe('with organizations', () => {
+    const options = [
+      {id: '1', name: 'Open', slug: 'open', ssoLoginUrl: null},
+      {id: '2', name: 'Secure', slug: 'secure', ssoLoginUrl: '/auth/login/secure/'},
+    ];
+    const redirect = {stage: 'redirect', redirectUrl: 'https://example.com/callback'};
+
+    it('approves only the selected organizations', async () => {
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        body: OAuthConsentFixture({tokenOrganizations: {options, selectedIds: null}}),
+      });
+      const approve = MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        method: 'POST',
+        body: redirect,
+      });
+      render(<OAuthAuthorize />, {initialRouterConfig: {location}});
+
+      const button = await waitForAuthorization();
+      expect(screen.getByRole('checkbox', {name: 'Open'})).toBeChecked();
+      expect(screen.getByRole('checkbox', {name: 'Secure'})).toBeDisabled();
+      expect(
+        screen.getByRole('button', {name: 'Authorize Secure with SSO'})
+      ).toHaveAttribute('href', expect.stringContaining('/auth/login/secure/?next='));
+      await userEvent.click(button);
+
+      await waitFor(() =>
+        expect(approve).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            data: {
+              op: 'approve',
+              transactionId: 'prepared-transaction',
+              organizationIds: ['1'],
+            },
+          })
+        )
+      );
+    });
+
+    it('keeps the earlier choice when it approves automatically', async () => {
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        body: OAuthConsentFixture({
+          hasExistingConsent: true,
+          tokenOrganizations: {options, selectedIds: ['2']},
+        }),
+      });
+      const approve = MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        method: 'POST',
+        body: redirect,
+      });
+      render(<OAuthAuthorize />, {initialRouterConfig: {location}});
+
+      await waitFor(() =>
+        expect(approve).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            data: expect.objectContaining({organizationIds: ['2']}),
+          })
+        )
+      );
+    });
+
+    it('offers to sign in again without losing the request', async () => {
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        body: OAuthConsentFixture({tokenOrganizations: {options, selectedIds: null}}),
+      });
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        method: 'POST',
+        statusCode: 403,
+        body: {detail: {code: 'recent-sign-in-required', message: 'Sign in again'}},
+      });
+      render(<OAuthAuthorize />, {initialRouterConfig: {location}});
+
+      await userEvent.click(await waitForAuthorization());
+
+      expect(await screen.findByRole('button', {name: 'Sign in again'})).toBeEnabled();
+      expect(screen.getByRole('button', {name: 'Authorize'})).toBeEnabled();
+    });
+
+    it('requires SSO for the only organization of an application', async () => {
+      const context = OAuthContextFixture();
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/context/',
+        body: {
+          ...context,
+          application: {...context.application, requiresOrgLevelAccess: true},
+        },
+      });
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        body: OAuthConsentFixture({
+          organizationOptions: [{id: '2', name: 'Secure', slug: 'secure'}],
+          tokenOrganizations: {options, selectedIds: null},
+        }),
+      });
+      render(<OAuthAuthorize />, {initialRouterConfig: {location}});
+
+      expect(
+        await screen.findByRole('button', {name: 'Continue with SSO'})
+      ).toHaveAttribute('href', expect.stringContaining('/auth/login/secure/?next='));
+      expect(screen.getByRole('button', {name: 'Authorize'})).toBeDisabled();
+    });
+  });
 });

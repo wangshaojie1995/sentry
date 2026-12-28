@@ -13,6 +13,8 @@ import {FieldGroup} from 'sentry/components/forms/fieldGroup';
 import {LoadingError} from 'sentry/components/loadingError';
 import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
+import {OrganizationsEditor} from 'sentry/components/tokenOrganizations/organizationsEditor';
+import {useTokenOrganizationOptions} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
 import {t, tct} from 'sentry/locale';
 import type {InternalAppApiToken} from 'sentry/types/user';
 import {apiOptions} from 'sentry/utils/api/apiOptions';
@@ -49,6 +51,18 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
     () => navigate(normalizeUrl(API_INDEX_ROUTE)),
     [navigate]
   );
+
+  const {options: organizationOptions} = useTokenOrganizationOptions();
+  const saveOrganizations = async (organizationIds: string[]) => {
+    await fetchMutation({
+      url: getApiUrl('/api-tokens/$tokenId/', {path: {tokenId: token.id}}),
+      method: 'PUT',
+      data: {organizationIds},
+    });
+    await queryClient.invalidateQueries({
+      queryKey: tokenOptions({tokenId: token.id}).queryKey,
+    });
+  };
 
   const mutation = useMutation({
     mutationFn: (data: z.infer<typeof schema>) =>
@@ -125,6 +139,20 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
         >
           <div>{token.scopes.toSorted().join(', ')}</div>
         </FieldGroup>
+
+        {organizationOptions && (
+          <FieldGroup
+            label={t('Organizations')}
+            help={t('The organizations this token can access.')}
+          >
+            <OrganizationsEditor
+              options={organizationOptions}
+              organizationIds={token.organizationIds ?? null}
+              storageKey={`token:${token.id}`}
+              onSave={saveOrganizations}
+            />
+          </FieldGroup>
+        )}
       </form.FieldGroup>
 
       <Flex justify="end" gap="md" padding="md">

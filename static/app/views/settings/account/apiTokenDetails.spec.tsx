@@ -14,8 +14,13 @@ const ROUTER_CONFIG = {
 };
 
 describe('ApiTokenDetails', () => {
-  it('renders token name, preview, and scopes', async () => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
+    // Choosing organizations is off.
+    MockApiClient.addMockResponse({url: '/token-organizations/', statusCode: 404});
+  });
+
+  it('renders token name, preview, and scopes', async () => {
     MockApiClient.addMockResponse({
       method: 'GET',
       url: '/api-tokens/1/',
@@ -36,7 +41,6 @@ describe('ApiTokenDetails', () => {
   });
 
   it('shows error state when token fails to load', async () => {
-    MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
       method: 'GET',
       url: '/api-tokens/1/',
@@ -49,7 +53,6 @@ describe('ApiTokenDetails', () => {
   });
 
   it('renames token to new name', async () => {
-    MockApiClient.clearMockResponses();
     jest.spyOn(toast, 'success');
 
     const mock1 = MockApiClient.addMockResponse({
@@ -85,7 +88,6 @@ describe('ApiTokenDetails', () => {
   });
 
   it('removes token name', async () => {
-    MockApiClient.clearMockResponses();
     jest.spyOn(toast, 'success');
 
     const mock1 = MockApiClient.addMockResponse({
@@ -121,7 +123,6 @@ describe('ApiTokenDetails', () => {
   });
 
   it('does not accept long name', async () => {
-    MockApiClient.clearMockResponses();
     jest.spyOn(toast, 'error');
 
     const mock1 = MockApiClient.addMockResponse({
@@ -160,5 +161,42 @@ describe('ApiTokenDetails', () => {
     );
 
     expect(toast.error).toHaveBeenCalled();
+  });
+
+  it('changes only the organizations', async () => {
+    MockApiClient.addMockResponse({
+      url: '/token-organizations/',
+      body: {
+        organizations: [
+          {id: '1', name: 'First', slug: 'first', ssoLoginUrl: null},
+          // Chosen before, so it can stay without SSO.
+          {id: '2', name: 'Second', slug: 'second', ssoLoginUrl: '/auth/login/second/'},
+        ],
+      },
+    });
+    MockApiClient.addMockResponse({
+      url: '/api-tokens/1/',
+      body: ApiTokenFixture({id: '1', name: 'token1', organizationIds: ['1', '2']}),
+    });
+    const save = MockApiClient.addMockResponse({
+      url: '/api-tokens/1/',
+      method: 'PUT',
+      body: {},
+    });
+    render(<ApiTokenDetails />, ROUTER_CONFIG);
+
+    expect(await screen.findByText('First, Second')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', {name: 'Edit organizations'}));
+    expect(screen.getByRole('checkbox', {name: 'Second'})).toBeChecked();
+    expect(screen.queryByRole('button', {name: /with SSO/})).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('checkbox', {name: 'First'}));
+    await userEvent.click(screen.getByRole('button', {name: 'Save'}));
+
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith(
+        '/api-tokens/1/',
+        expect.objectContaining({data: {organizationIds: ['2']}})
+      )
+    );
   });
 });

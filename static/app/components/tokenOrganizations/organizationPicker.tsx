@@ -1,0 +1,148 @@
+import {Fragment, useId} from 'react';
+
+import {Avatar} from '@sentry/scraps/avatar';
+import {LinkButton} from '@sentry/scraps/button';
+import {Checkbox} from '@sentry/scraps/checkbox';
+import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {Text} from '@sentry/scraps/text';
+
+import {t} from 'sentry/locale';
+
+import type {TokenOrganizationOption} from './types';
+import type {OrganizationSelection} from './useOrganizationSelection';
+
+interface OrganizationPickerProps {
+  /** Where to come back to after an organization's SSO, relative to the current origin. */
+  returnTo: string;
+  selection: OrganizationSelection;
+  disabled?: boolean;
+  /** Called before the user leaves for an organization's SSO. */
+  onLeave?: () => void;
+}
+
+/**
+ * Lists the user's organizations. One that requires SSO can be selected after completing it.
+ */
+export function OrganizationPicker({
+  returnTo,
+  selection,
+  disabled = false,
+  onLeave,
+}: OrganizationPickerProps) {
+  const {options, selectedIds, onChange} = selection;
+
+  return (
+    <Fragment>
+      <Container
+        borderColor="secondary"
+        radius="md"
+        width="100%"
+        maxHeight="296px"
+        overflowY="auto"
+      >
+        <Stack as="ul" margin="0" padding="xs 0" aria-label={t('Organizations')}>
+          {options.map(option => (
+            <OrganizationRow
+              key={option.id}
+              option={option}
+              returnTo={returnTo}
+              checked={selectedIds.includes(option.id)}
+              canSelect={selection.isSelectable(option)}
+              disabled={disabled}
+              onToggle={checked =>
+                onChange(
+                  checked
+                    ? [...selectedIds, option.id]
+                    : selectedIds.filter(id => id !== option.id)
+                )
+              }
+              onAuthorize={() => {
+                selection.saveDraft(option.id);
+                onLeave?.();
+              }}
+            />
+          ))}
+        </Stack>
+      </Container>
+      {selectedIds.length === 0 && (
+        <Text as="p" size="sm" variant="muted">
+          {t("Without an organization, it can't access any of their data.")}
+        </Text>
+      )}
+    </Fragment>
+  );
+}
+
+interface OrganizationRowProps {
+  canSelect: boolean;
+  checked: boolean;
+  disabled: boolean;
+  onAuthorize: () => void;
+  onToggle: (checked: boolean) => void;
+  option: TokenOrganizationOption;
+  returnTo: string;
+}
+
+function OrganizationRow({
+  option,
+  returnTo,
+  checked,
+  canSelect,
+  disabled,
+  onToggle,
+  onAuthorize,
+}: OrganizationRowProps) {
+  const id = useId();
+
+  return (
+    <Flex as="li" align="center" justify="between" gap="lg" padding="xs lg" height="36px">
+      <Flex
+        as="label"
+        htmlFor={id}
+        align="center"
+        gap="md"
+        flex="1"
+        minWidth="0"
+        margin="0"
+      >
+        <Checkbox
+          id={id}
+          checked={checked}
+          aria-label={option.name}
+          disabled={disabled || !canSelect}
+          onChange={event => onToggle(event.target.checked)}
+        />
+        <Avatar
+          type="letter_avatar"
+          identifier={option.slug}
+          name={option.name}
+          size={20}
+        />
+        <Text ellipsis variant={canSelect ? 'primary' : 'muted'}>
+          {option.name}
+        </Text>
+      </Flex>
+      {!canSelect && option.ssoLoginUrl && (
+        <LinkButton
+          size="xs"
+          href={getSsoUrl(option.ssoLoginUrl, returnTo)}
+          disabled={disabled}
+          onClick={onAuthorize}
+          aria-label={t('Authorize %s with SSO', option.name)}
+        >
+          {t('Authorize')}
+        </LinkButton>
+      )}
+    </Flex>
+  );
+}
+
+/** The URL to complete an organization's SSO and come back. */
+export function getSsoUrl(ssoLoginUrl: string, returnTo: string) {
+  // The login URL is absolute for an organization on its own domain, so the return URL has to
+  // be absolute too.
+  const {origin} = window.location;
+  const url = new URL(ssoLoginUrl, origin);
+  url.searchParams.set('next', new URL(returnTo, origin).toString());
+  return url.toString();
+}

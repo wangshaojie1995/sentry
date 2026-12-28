@@ -1,3 +1,5 @@
+import type {TokenOrganizationOption} from 'sentry/components/tokenOrganizations/types';
+
 export interface OAuthApplication {
   clientId: string;
   homepageUrl: string | null;
@@ -38,25 +40,39 @@ export interface OAuthOrganization {
   slug: string;
 }
 
+/** The organizations that an application's tokens can access. */
+export interface ConsentOrganizations {
+  options: TokenOrganizationOption[];
+  /** What the user chose before, or null when they haven't chosen yet. */
+  selectedIds: string[] | null;
+}
+
 export interface AuthorizationConsent {
   hasExistingConsent: boolean;
   organizationOptions: OAuthOrganization[];
   stage: 'consent';
   transactionId: string;
+  /** Missing while people can't choose organizations. */
+  tokenOrganizations?: ConsentOrganizations | null;
 }
 
 export interface DeviceConsent {
   organizationOptions: OAuthOrganization[];
   stage: 'consent';
   userCode: string;
+  tokenOrganizations?: ConsentOrganizations | null;
 }
 
 export type DeviceContext = (OAuthContext & {userCode: string}) | {stage: 'codeEntry'};
 export type OAuthDecision = 'approve' | 'deny';
 export type AuthorizationParameters = Record<string, string>;
 
-export interface ConsentDecision {
+export interface ConsentDecision extends ChosenOrganizations {
   op: OAuthDecision;
+}
+
+export interface ChosenOrganizations {
+  organizationIds?: string[];
   selectedOrganizationId?: string;
 }
 

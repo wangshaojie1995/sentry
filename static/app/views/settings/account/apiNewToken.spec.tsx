@@ -12,9 +12,17 @@ import {selectEvent} from 'sentry-test/selectEvent';
 
 import {toast} from '@sentry/scraps/toast';
 
+import {testableWindowLocation} from 'sentry/utils/testableWindowLocation';
+
 import ApiNewToken from './apiNewToken';
 
 describe('ApiNewToken', () => {
+  beforeEach(() => {
+    MockApiClient.clearMockResponses();
+    // Choosing organizations is off.
+    MockApiClient.addMockResponse({url: '/token-organizations/', statusCode: 404});
+  });
+
   it('renders', () => {
     render(<ApiNewToken />);
   });
@@ -26,7 +34,6 @@ describe('ApiNewToken', () => {
   });
 
   it('submits with correct hierarchical scopes', async () => {
-    MockApiClient.clearMockResponses();
     const assignMock = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -79,7 +86,6 @@ describe('ApiNewToken', () => {
   });
 
   it('creates token with optional name', async () => {
-    MockApiClient.clearMockResponses();
     const assignMock = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -117,7 +123,6 @@ describe('ApiNewToken', () => {
   });
 
   it('creates token without name', async () => {
-    MockApiClient.clearMockResponses();
     const assignMock = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -153,7 +158,6 @@ describe('ApiNewToken', () => {
   });
 
   it('shows new token modal after successful creation', async () => {
-    MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -185,7 +189,6 @@ describe('ApiNewToken', () => {
   it('shows error message when token creation fails', async () => {
     jest.spyOn(toast, 'error');
 
-    MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({method: 'POST', url: '/api-tokens/', statusCode: 400});
 
     render(<ApiNewToken />);
@@ -211,7 +214,6 @@ describe('ApiNewToken', () => {
   });
 
   it('submits attachment scopes', async () => {
-    MockApiClient.clearMockResponses();
     const assignMock = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -239,7 +241,6 @@ describe('ApiNewToken', () => {
   });
 
   it('submits saved query scopes', async () => {
-    MockApiClient.clearMockResponses();
     const assignMock = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -267,7 +268,6 @@ describe('ApiNewToken', () => {
   });
 
   it('submits user preference scopes', async () => {
-    MockApiClient.clearMockResponses();
     const assignMock = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -298,7 +298,6 @@ describe('ApiNewToken', () => {
     {selection: 'Read', scopes: ['inbox:read']},
     {selection: 'Read & Write', scopes: ['inbox:read', 'inbox:write']},
   ])('submits personal inbox scopes for $selection', async ({selection, scopes}) => {
-    MockApiClient.clearMockResponses();
     const createToken = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -319,7 +318,6 @@ describe('ApiNewToken', () => {
   });
 
   it('submits service account scopes', async () => {
-    MockApiClient.clearMockResponses();
     const assignMock = MockApiClient.addMockResponse({
       method: 'POST',
       url: '/api-tokens/',
@@ -439,6 +437,108 @@ describe('ApiNewToken', () => {
             data: expect.objectContaining({scopes: ['bundle:read_only']}),
           })
         )
+      );
+    });
+  });
+
+  describe('with organizations', () => {
+    const organizations = [
+      {id: '1', name: 'Open', slug: 'open', ssoLoginUrl: null},
+      {id: '2', name: 'Secure', slug: 'secure', ssoLoginUrl: '/auth/login/secure/'},
+    ];
+
+    beforeEach(() => {
+      sessionStorage.clear();
+      MockApiClient.addMockResponse({
+        url: '/token-organizations/',
+        body: {organizations},
+      });
+    });
+
+    it('creates a token for the selected organizations', async () => {
+      const create = MockApiClient.addMockResponse({
+        method: 'POST',
+        url: '/api-tokens/',
+        body: ApiTokenFixture(),
+      });
+      render(<ApiNewToken />);
+
+      expect(await screen.findByRole('checkbox', {name: 'Open'})).toBeChecked();
+      expect(screen.getByRole('checkbox', {name: 'Secure'})).not.toBeChecked();
+      expect(screen.getByRole('checkbox', {name: 'Secure'})).toBeDisabled();
+
+      await selectEvent.select(screen.getByRole('combobox', {name: 'Project'}), 'Read');
+      await userEvent.click(screen.getByRole('button', {name: 'Create Token'}));
+
+      await waitFor(() =>
+        expect(create).toHaveBeenCalledWith(
+          '/api-tokens/',
+          expect.objectContaining({
+            data: {name: '', scopes: ['project:read'], organizationIds: ['1']},
+          })
+        )
+      );
+    });
+
+    it('keeps the form while completing SSO, and selects the organization', async () => {
+      const {unmount} = render(<ApiNewToken />, {
+        initialRouterConfig: {
+          location: {pathname: '/settings/account/api/auth-tokens/new-token/'},
+        },
+      });
+      await userEvent.type(await screen.findByLabelText('Name'), 'My Token');
+      await userEvent.click(await screen.findByRole('checkbox', {name: 'Open'}));
+
+      const authorize = screen.getByRole('button', {name: 'Authorize Secure with SSO'});
+      expect(authorize).toHaveAttribute(
+        'href',
+        'http://localhost/auth/login/secure/?next=http%3A%2F%2Flocalhost%2Fsettings%2Faccount%2Fapi%2Fauth-tokens%2Fnew-token%2F'
+      );
+      authorize.addEventListener('click', event => event.preventDefault());
+      await userEvent.click(authorize);
+      unmount();
+
+      MockApiClient.addMockResponse({
+        url: '/token-organizations/',
+        body: {organizations: organizations.map(org => ({...org, ssoLoginUrl: null}))},
+      });
+      const returned = render(<ApiNewToken />);
+
+      expect(await screen.findByRole('checkbox', {name: 'Secure'})).toBeChecked();
+      expect(screen.getByRole('checkbox', {name: 'Open'})).not.toBeChecked();
+      expect(screen.getByLabelText('Name')).toHaveValue('My Token');
+      returned.unmount();
+
+      // A later visit starts over.
+      render(<ApiNewToken />);
+      expect(await screen.findByRole('checkbox', {name: 'Open'})).toBeChecked();
+      expect(screen.getByLabelText('Name')).toHaveValue('');
+    });
+
+    it('asks a user without a password to sign in again', async () => {
+      MockApiClient.addMockResponse({
+        method: 'POST',
+        url: '/api-tokens/',
+        statusCode: 403,
+        body: {detail: {code: 'recent-sign-in-required', message: 'Sign in again'}},
+      });
+      const logout = MockApiClient.addMockResponse({
+        method: 'DELETE',
+        url: '/auth/',
+        body: {},
+      });
+      render(<ApiNewToken />, {
+        initialRouterConfig: {location: {pathname: '/settings/account/api/new/'}},
+      });
+      await screen.findByRole('checkbox', {name: 'Open'});
+      await selectEvent.select(screen.getByRole('combobox', {name: 'Project'}), 'Read');
+      await userEvent.click(screen.getByRole('button', {name: 'Create Token'}));
+
+      await userEvent.click(await screen.findByRole('button', {name: 'Sign in again'}));
+
+      await waitFor(() => expect(logout).toHaveBeenCalled());
+      expect(testableWindowLocation.assign).toHaveBeenCalledWith(
+        '/auth/login/?next=%2Fsettings%2Faccount%2Fapi%2Fnew%2F'
       );
     });
   });
