@@ -1,15 +1,18 @@
-import {Fragment, useId} from 'react';
+import {useId} from 'react';
 
 import {Avatar} from '@sentry/scraps/avatar';
 import {LinkButton} from '@sentry/scraps/button';
 import {Checkbox} from '@sentry/scraps/checkbox';
-import {Container, Flex, Stack} from '@sentry/scraps/layout';
+import {Container, Flex, Grid, Stack} from '@sentry/scraps/layout';
 import {Text} from '@sentry/scraps/text';
 
 import {t} from 'sentry/locale';
 
 import type {TokenOrganizationOption} from './types';
 import type {OrganizationSelection} from './useOrganizationSelection';
+
+// Ends in the middle of a row, so a longer list visibly continues.
+const MAX_HEIGHT = '274px';
 
 interface OrganizationPickerProps {
   /** Where to come back to after an organization's SSO, relative to the current origin. */
@@ -32,12 +35,13 @@ export function OrganizationPicker({
   const {options, selectedIds, onChange} = selection;
 
   return (
-    <Fragment>
+    // A zero minimum lets long names truncate instead of widening the parent.
+    <Grid columns="minmax(0, 1fr)" gap="md">
       <Container
         borderColor="secondary"
         radius="md"
         width="100%"
-        maxHeight="296px"
+        maxHeight={MAX_HEIGHT}
         overflowY="auto"
       >
         <Stack as="ul" margin="0" padding="xs 0" aria-label={t('Organizations')}>
@@ -69,7 +73,7 @@ export function OrganizationPicker({
           {t("Without an organization, it can't access any of their data.")}
         </Text>
       )}
-    </Fragment>
+    </Grid>
   );
 }
 

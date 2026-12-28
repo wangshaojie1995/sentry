@@ -527,6 +527,8 @@ describe('ApiNewToken', () => {
         url: '/auth/',
         body: {},
       });
+      MockApiClient.addMockResponse({url: '/auth-v2/csrf/', body: {}});
+      const authConfig = MockApiClient.addMockResponse({url: '/auth/config/', body: {}});
       render(<ApiNewToken />, {
         initialRouterConfig: {location: {pathname: '/settings/account/api/new/'}},
       });
@@ -536,9 +538,13 @@ describe('ApiNewToken', () => {
 
       await userEvent.click(await screen.findByRole('button', {name: 'Sign in again'}));
 
-      await waitFor(() => expect(logout).toHaveBeenCalled());
-      expect(testableWindowLocation.assign).toHaveBeenCalledWith(
-        '/auth/login/?next=%2Fsettings%2Faccount%2Fapi%2Fnew%2F'
+      await waitFor(() =>
+        expect(testableWindowLocation.assign).toHaveBeenCalledWith('/auth/login/')
+      );
+      expect(logout).toHaveBeenCalled();
+      expect(authConfig).toHaveBeenCalledWith(
+        '/auth/config/',
+        expect.objectContaining({query: {next: '/settings/account/api/new/'}})
       );
     });
   });

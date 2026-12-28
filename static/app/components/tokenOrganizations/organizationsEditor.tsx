@@ -18,6 +18,8 @@ import type {TokenOrganizationOption} from './types';
 import {hasOrganizationDraft, useOrganizationSelection} from './useOrganizationSelection';
 import {useSignInAgain} from './useSignInAgain';
 
+const MAX_SUMMARY_NAMES = 3;
+
 interface OrganizationsEditorProps {
   /** Saves the organizations. The editor closes when it resolves. */
   onSave: (organizationIds: string[]) => Promise<unknown>;
@@ -43,7 +45,7 @@ export function OrganizationsEditor(props: OrganizationsEditorProps) {
   }
 
   return (
-    <Flex align="center" justify="between" gap="lg">
+    <Flex align="center" gap="lg">
       <Text size="sm">{getSummary(options, organizationIds)}</Text>
       <Button
         size="xs"
@@ -129,5 +131,10 @@ function getSummary(
   const names = options
     .filter(option => organizationIds.includes(option.id))
     .map(option => option.name);
-  return names.length > 0 ? names.join(', ') : t('No organizations');
+  if (names.length === 0) {
+    return t('No organizations');
+  }
+  const shown = names.slice(0, MAX_SUMMARY_NAMES).join(', ');
+  const hiddenCount = names.length - MAX_SUMMARY_NAMES;
+  return hiddenCount > 0 ? t('%s, and %s more', shown, hiddenCount) : shown;
 }

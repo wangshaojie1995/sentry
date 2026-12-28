@@ -144,6 +144,7 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
           <FieldGroup
             label={t('Organizations')}
             help={t('The organizations this token can access.')}
+            hideControlState
           >
             <OrganizationsEditor
               options={organizationOptions}
