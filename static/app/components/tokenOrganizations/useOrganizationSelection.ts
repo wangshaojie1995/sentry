@@ -85,7 +85,14 @@ export function useOrganizationSelection({
     selectedIds,
     wantedIds,
     onChange: ids => userId && setSelection({storageKey, userId, selectedIds: ids}),
-    saveDraft: (organizationIds = selectedIds) =>
-      writeStorageValue(key, {storageKey, userId, selectedIds: organizationIds}),
+    saveDraft: (organizationIds = selectedIds) => {
+      if (!userId) {
+        return;
+      }
+      const draft = {storageKey, userId, selectedIds: organizationIds};
+      writeStorageValue(key, draft);
+      // Signing in can also happen without leaving the page, which never reads the draft.
+      setSelection(draft);
+    },
   };
 }
