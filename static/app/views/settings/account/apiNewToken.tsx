@@ -189,6 +189,11 @@ export default function ApiNewToken() {
         toast.dismiss();
         return;
       }
+      const detail = error.responseJSON?.detail;
+      if (error.status === 429 && typeof detail === 'string') {
+        toast.error(detail);
+        return;
+      }
       const message = t('Failed to create a new personal token.');
       handleXhrErrorResponse(message, error);
       toast.error(message);
