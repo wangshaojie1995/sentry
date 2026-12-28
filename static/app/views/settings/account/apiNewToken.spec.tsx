@@ -515,6 +515,31 @@ describe('ApiNewToken', () => {
       expect(screen.getByLabelText('Name')).toHaveValue('');
     });
 
+    it('shows no error when the user closes the password prompt', async () => {
+      jest.spyOn(toast, 'error');
+      MockApiClient.addMockResponse({
+        method: 'POST',
+        url: '/api-tokens/',
+        statusCode: 401,
+        body: {
+          detail: {code: 'sudo-required', message: 'Account verification required.'},
+        },
+      });
+      MockApiClient.addMockResponse({url: '/authenticators/', body: []});
+      render(<ApiNewToken />);
+      renderGlobalModal();
+      await screen.findByRole('checkbox', {name: 'Open'});
+      await selectEvent.select(screen.getByRole('combobox', {name: 'Project'}), 'Read');
+      await userEvent.click(screen.getByRole('button', {name: 'Create Token'}));
+
+      await userEvent.click(await screen.findByRole('button', {name: 'Close Modal'}));
+
+      await waitFor(() =>
+        expect(screen.getByRole('button', {name: 'Create Token'})).toBeEnabled()
+      );
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
     it('asks a user without a password to sign in again', async () => {
       MockApiClient.addMockResponse({
         method: 'POST',

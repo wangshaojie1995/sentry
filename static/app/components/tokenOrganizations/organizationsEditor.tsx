@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {useLocation} from 'react-router';
 import {useMutation} from '@tanstack/react-query';
 
@@ -27,6 +27,7 @@ interface OrganizationsEditorProps {
   /** Null when it can access every organization of the user. */
   organizationIds: string[] | null;
   storageKey: string;
+  onEditingChange?: (isEditing: boolean) => void;
 }
 
 /**
@@ -34,11 +35,13 @@ interface OrganizationsEditorProps {
  * them.
  */
 export function OrganizationsEditor(props: OrganizationsEditorProps) {
-  const {options, organizationIds, storageKey} = props;
+  const {options, organizationIds, storageKey, onEditingChange} = props;
   const user = useUser();
   const [isEditing, setIsEditing] = useState(() =>
     hasOrganizationDraft(storageKey, user.id)
   );
+
+  useEffect(() => onEditingChange?.(isEditing), [isEditing, onEditingChange]);
 
   if (isEditing) {
     return <OrganizationsForm {...props} onClose={() => setIsEditing(false)} />;

@@ -189,6 +189,10 @@ describe('ApiTokenDetails', () => {
     await userEvent.click(screen.getByRole('button', {name: 'Edit organizations'}));
     expect(screen.getByRole('checkbox', {name: 'Second'})).toBeChecked();
     expect(screen.queryByRole('button', {name: /with SSO/})).not.toBeInTheDocument();
+    // The page's own save button would leave without saving the organizations.
+    expect(screen.queryByRole('button', {name: 'Save Changes'})).not.toBeInTheDocument();
+    await userEvent.type(screen.getByRole('textbox'), '{Enter}');
+    expect(save).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('checkbox', {name: 'First'}));
     await userEvent.click(screen.getByRole('button', {name: 'Save'}));
 
@@ -198,5 +202,6 @@ describe('ApiTokenDetails', () => {
         expect.objectContaining({data: {organizationIds: ['2']}})
       )
     );
+    expect(await screen.findByRole('button', {name: 'Save Changes'})).toBeInTheDocument();
   });
 });

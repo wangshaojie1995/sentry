@@ -1,4 +1,4 @@
-import {useCallback} from 'react';
+import {useCallback, useState} from 'react';
 import {useNavigate} from 'react-router';
 import {useQuery, useMutation, useQueryClient} from '@tanstack/react-query';
 import {z} from 'zod';
@@ -53,6 +53,7 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
   );
 
   const {options: organizationOptions} = useTokenOrganizationOptions();
+  const [isEditingOrganizations, setIsEditingOrganizations] = useState(false);
   const saveOrganizations = async (organizationIds: string[]) => {
     await fetchMutation({
       url: getApiUrl('/api-tokens/$tokenId/', {path: {tokenId: token.id}}),
@@ -106,9 +107,13 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
     ...defaultFormOptions,
     defaultValues: {name: token.name},
     validators: {onDynamic: schema},
-    onSubmit: ({value}) => {
+    onSubmit: async ({value}) => {
+      // This saves only the name and leaves the page, which would drop the organizations.
+      if (isEditingOrganizations) {
+        return;
+      }
       toast.loading(t('Saving changes...'));
-      return mutation.mutateAsync(value).catch(() => {});
+      await mutation.mutateAsync(value).catch(() => {});
     },
   });
 
@@ -151,15 +156,18 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
               organizationIds={token.organizationIds ?? null}
               storageKey={`token:${token.id}`}
               onSave={saveOrganizations}
+              onEditingChange={setIsEditingOrganizations}
             />
           </FieldGroup>
         )}
       </form.FieldGroup>
 
-      <Flex justify="end" gap="md" padding="md">
-        <Button onClick={handleGoBack}>{t('Cancel')}</Button>
-        <form.SubmitButton>{t('Save Changes')}</form.SubmitButton>
-      </Flex>
+      {!isEditingOrganizations && (
+        <Flex justify="end" gap="md" padding="md">
+          <Button onClick={handleGoBack}>{t('Cancel')}</Button>
+          <form.SubmitButton>{t('Save Changes')}</form.SubmitButton>
+        </Flex>
+      )}
     </form.AppForm>
   );
 }

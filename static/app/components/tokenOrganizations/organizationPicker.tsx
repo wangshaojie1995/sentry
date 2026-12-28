@@ -37,37 +37,39 @@ export function OrganizationPicker({
   return (
     // A zero minimum lets long names truncate instead of widening the parent.
     <Grid columns="minmax(0, 1fr)" gap="md">
-      <Container
-        borderColor="secondary"
-        radius="md"
-        width="100%"
-        maxHeight={MAX_HEIGHT}
-        overflowY="auto"
-      >
-        <Stack as="ul" margin="0" padding="xs 0" aria-label={t('Organizations')}>
-          {options.map(option => (
-            <OrganizationRow
-              key={option.id}
-              option={option}
-              returnTo={returnTo}
-              checked={selectedIds.includes(option.id)}
-              canSelect={selection.isSelectable(option)}
-              disabled={disabled}
-              onToggle={checked =>
-                onChange(
-                  checked
-                    ? [...selectedIds, option.id]
-                    : selectedIds.filter(id => id !== option.id)
-                )
-              }
-              onAuthorize={() => {
-                selection.saveDraft(option.id);
-                onLeave?.();
-              }}
-            />
-          ))}
-        </Stack>
-      </Container>
+      {options.length > 0 && (
+        <Container
+          borderColor="secondary"
+          radius="md"
+          width="100%"
+          maxHeight={MAX_HEIGHT}
+          overflowY="auto"
+        >
+          <Stack as="ul" margin="0" padding="xs 0" aria-label={t('Organizations')}>
+            {options.map(option => (
+              <OrganizationRow
+                key={option.id}
+                option={option}
+                returnTo={returnTo}
+                checked={selectedIds.includes(option.id)}
+                canSelect={selection.isSelectable(option)}
+                disabled={disabled}
+                onToggle={checked =>
+                  onChange(
+                    checked
+                      ? [...selectedIds, option.id]
+                      : selectedIds.filter(id => id !== option.id)
+                  )
+                }
+                onAuthorize={() => {
+                  selection.saveDraft(option.id);
+                  onLeave?.();
+                }}
+              />
+            ))}
+          </Stack>
+        </Container>
+      )}
       {selectedIds.length === 0 && (
         <Text as="p" size="sm" variant="muted">
           {t("Without an organization, it can't access any of their data.")}

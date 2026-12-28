@@ -17,7 +17,10 @@ import {PanelHeader} from 'sentry/components/panels/panelHeader';
 import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {OrganizationPicker} from 'sentry/components/tokenOrganizations/organizationPicker';
 import {SignInAgainAlert} from 'sentry/components/tokenOrganizations/signInAgainAlert';
-import {isRecentSignInRequired} from 'sentry/components/tokenOrganizations/signInErrors';
+import {
+  isRecentSignInRequired,
+  isSudoCanceled,
+} from 'sentry/components/tokenOrganizations/signInErrors';
 import {useOrganizationSelection} from 'sentry/components/tokenOrganizations/useOrganizationSelection';
 import {useSignInAgain} from 'sentry/components/tokenOrganizations/useSignInAgain';
 import {useTokenOrganizationOptions} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
@@ -182,7 +185,7 @@ export default function ApiNewToken() {
       displayNewToken(token.token, handleGoBack);
     },
     onError: (error: RequestError) => {
-      if (isRecentSignInRequired(error)) {
+      if (isSudoCanceled(error) || isRecentSignInRequired(error)) {
         toast.dismiss();
         return;
       }
