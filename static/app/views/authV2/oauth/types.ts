@@ -41,7 +41,7 @@ export interface OAuthOrganization {
 }
 
 /** The organizations that an application's tokens can access. */
-export interface ConsentOrganizations {
+interface ConsentOrganizations {
   options: TokenOrganizationOption[];
   /** What the user chose before, or null when they haven't chosen yet. */
   selectedIds: string[] | null;
