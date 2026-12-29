@@ -581,7 +581,7 @@ describe('ApiNewToken', () => {
       await selectEvent.select(screen.getByRole('combobox', {name: 'Project'}), 'Read');
       await userEvent.click(screen.getByRole('button', {name: 'Create Token'}));
 
-      await userEvent.click(await screen.findByRole('button', {name: 'Sign in again'}));
+      await userEvent.click(await screen.findByRole('button', {name: 'Sign In Again'}));
 
       await waitFor(() =>
         expect(testableWindowLocation.assign).toHaveBeenCalledWith('/auth/login/')

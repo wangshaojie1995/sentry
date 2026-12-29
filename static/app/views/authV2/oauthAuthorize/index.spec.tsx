@@ -514,7 +514,7 @@ describe('OAuthAuthorize', () => {
 
       await userEvent.click(await waitForAuthorization());
 
-      expect(await screen.findByRole('button', {name: 'Sign in again'})).toBeEnabled();
+      expect(await screen.findByRole('button', {name: 'Sign In Again'})).toBeEnabled();
       expect(screen.getByRole('button', {name: 'Authorize'})).toBeEnabled();
     });
 

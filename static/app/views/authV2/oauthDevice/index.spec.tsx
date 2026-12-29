@@ -250,7 +250,7 @@ describe('OAuthDevice', () => {
     await userEvent.click(await screen.findByRole('option', {name: /Second/}));
     await userEvent.click(await waitForAuthorization());
 
-    await userEvent.click(await screen.findByRole('button', {name: 'Sign in again'}));
+    await userEvent.click(await screen.findByRole('button', {name: 'Sign In Again'}));
     await userEvent.type(
       await screen.findByRole('textbox', {name: 'Email'}),
       'user@example.com'

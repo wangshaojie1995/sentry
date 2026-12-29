@@ -14,11 +14,11 @@ export function SignInAgainAlert({onSignIn, busy}: SignInAgainAlertProps) {
       variant="warning"
       trailingItems={
         <Button size="xs" busy={busy} onClick={onSignIn}>
-          {t('Sign in again')}
+          {t('Sign In Again')}
         </Button>
       }
     >
-      {t("Confirm it's you to continue. Your changes will still be here.")}
+      {t("Sign in again to continue. We'll keep your changes.")}
     </Alert>
   );
 }

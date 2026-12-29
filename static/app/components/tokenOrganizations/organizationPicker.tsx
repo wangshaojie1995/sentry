@@ -73,7 +73,7 @@ export function OrganizationPicker({
       )}
       {selectedIds.length === 0 && (
         <Text as="p" size="sm" variant="muted">
-          {t("Without an organization, it can't access any of their data.")}
+          {t('Choose at least one organization to give access to its data.')}
         </Text>
       )}
     </Grid>
