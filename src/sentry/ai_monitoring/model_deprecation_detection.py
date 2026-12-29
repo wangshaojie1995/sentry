@@ -13,8 +13,11 @@ from sentry.ai_monitoring.model_deprecations import (
     find_host,
     parse_model_id,
 )
+from sentry.issues.ingest import hash_fingerprint
 from sentry.issues.issue_occurrence import IssueEvidence, IssueOccurrence
 from sentry.issues.producer import PayloadType, produce_occurrence_to_kafka
+from sentry.models.group import GroupStatus
+from sentry.models.grouphash import GroupHash
 from sentry.models.project import Project
 from sentry.search.eap.types import SearchResolverConfig
 from sentry.search.events.types import SnubaParams
@@ -65,9 +68,11 @@ class DeprecatedModelUsage:
     trace_id: str | None
 
 
-def find_ai_model_calls(projects: list[Project], now: datetime) -> list[dict[str, Any]]:
+def find_ai_model_calls(
+    projects: list[Project], start: datetime, end: datetime
+) -> list[dict[str, Any]]:
     result = Spans.run_table_query(
-        params=SnubaParams(start=now - LOOKBACK, end=now, projects=projects),
+        params=SnubaParams(start=start, end=end, projects=projects),
         query_string="has:gen_ai.request.model",
         selected_columns=[
             "project.id",
@@ -110,6 +115,48 @@ def find_deprecated_model_usages(
 
 def build_fingerprint(deprecation: Deprecation) -> list[str]:
     return [f"deprecated-ai-model:{deprecation.platform}:{deprecation.model_id}"]
+
+
+def find_recent_resolutions(
+    usages: list[DeprecatedModelUsage], since: datetime
+) -> dict[tuple[int, str], datetime | None]:
+    hashes = {hash_fingerprint(build_fingerprint(usage.deprecation))[0] for usage in usages}
+    rows = GroupHash.objects.filter(
+        project_id__in={usage.project.id for usage in usages},
+        hash__in=hashes,
+        group__status=GroupStatus.RESOLVED,
+        group__resolved_at__gt=since,
+    ).values_list("project_id", "hash", "group__resolved_at")
+    return {(project_id, hash): resolved_at for project_id, hash, resolved_at in rows}
+
+
+def drop_calls_before_resolution(
+    usages: list[DeprecatedModelUsage], deprecations: Deprecations, now: datetime
+) -> list[DeprecatedModelUsage]:
+    resolutions = find_recent_resolutions(usages, now - LOOKBACK)
+    if not resolutions:
+        return usages
+
+    kept = []
+    calls_since_resolution: dict[tuple[int, str], list[DeprecatedModelUsage]] = {}
+    for usage in usages:
+        key = (usage.project.id, hash_fingerprint(build_fingerprint(usage.deprecation))[0])
+        resolved_at = resolutions.get(key)
+        if resolved_at is None:
+            kept.append(usage)
+            continue
+        if key not in calls_since_resolution:
+            rows = find_ai_model_calls([usage.project], resolved_at, now)
+            calls_since_resolution[key] = find_deprecated_model_usages(
+                rows, [usage.project], deprecations
+            )
+        for later_usage in calls_since_resolution[key]:
+            if (
+                later_usage.deprecation == usage.deprecation
+                and later_usage.reported_model == usage.reported_model
+            ):
+                kept.append(later_usage)
+    return kept
 
 
 def get_severity(deprecation: Deprecation, today: date) -> tuple[PriorityLevel, str]:

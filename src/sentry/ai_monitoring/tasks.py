@@ -19,7 +19,9 @@ from sentry.ai_monitoring.conversation_titles import (
 )
 from sentry.ai_monitoring.grouptype import DeprecatedAIModelGroupType
 from sentry.ai_monitoring.model_deprecation_detection import (
+    LOOKBACK,
     MAX_MODEL_CALL_ROWS,
+    drop_calls_before_resolution,
     find_ai_model_calls,
     find_deprecated_model_usages,
     send_deprecated_model_occurrence,
@@ -243,8 +245,9 @@ def detect_deprecated_ai_models_for_organization(organization_id: int) -> None:
     if not projects:
         return
 
-    rows = find_ai_model_calls(projects, now)
+    rows = find_ai_model_calls(projects, now - LOOKBACK, now)
     usages = find_deprecated_model_usages(rows, projects, deprecations)
+    usages = drop_calls_before_resolution(usages, deprecations, now)
     for usage in usages:
         send_deprecated_model_occurrence(usage, now)
     if usages:
