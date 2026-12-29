@@ -775,6 +775,23 @@ class DetectDeprecatedAIModelsForOrganizationTest(TestCase, SnubaTestCase, SpanT
         assert group.status == GroupStatus.UNRESOLVED
         assert group.substatus == GroupSubStatus.REGRESSED
 
+    def test_calls_after_the_resolve_under_two_providers_send_one_occurrence_each(self) -> None:
+        resolved_at = before_now(minutes=30)
+        self._store_gen_ai_span("gpt-4-0613", start_ts=resolved_at + timedelta(minutes=10))
+        self._store_gen_ai_span(
+            "gpt-4-0613", provider="openai.chat", start_ts=resolved_at + timedelta(minutes=11)
+        )
+        self._resolve_deprecated_model_issue(resolved_at)
+
+        with patch(
+            "sentry.ai_monitoring.model_deprecation_detection.produce_occurrence_to_kafka"
+        ) as mock_produce:
+            self._detect()
+
+        occurrences = [call.kwargs["occurrence"] for call in mock_produce.call_args_list]
+        assert len(occurrences) == 2
+        assert all(o.evidence_data["span_count"] == 1 for o in occurrences)
+
     @patch("sentry.ai_monitoring.model_deprecation_detection.produce_occurrence_to_kafka")
     def test_creates_issue_for_deprecated_model(self, mock_produce: MagicMock) -> None:
         span = self._store_gen_ai_span("openai/gpt-4-0613")

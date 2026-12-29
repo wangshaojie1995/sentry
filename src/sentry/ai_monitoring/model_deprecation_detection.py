@@ -138,25 +138,26 @@ def drop_calls_before_resolution(
         return usages
 
     kept = []
-    calls_since_resolution: dict[tuple[int, str], list[DeprecatedModelUsage]] = {}
+    # Several usages can share an issue, like a model reported under two provider names, so
+    # each resolved issue's calls since the resolve are added once.
+    replaced: set[tuple[int, str]] = set()
     for usage in usages:
-        key = (usage.project.id, hash_fingerprint(build_fingerprint(usage.deprecation))[0])
+        key = _resolution_key(usage)
         resolved_at = resolutions.get(key)
         if resolved_at is None:
             kept.append(usage)
             continue
-        if key not in calls_since_resolution:
-            rows = find_ai_model_calls([usage.project], resolved_at, now)
-            calls_since_resolution[key] = find_deprecated_model_usages(
-                rows, [usage.project], deprecations
-            )
-        for later_usage in calls_since_resolution[key]:
-            if (
-                later_usage.deprecation == usage.deprecation
-                and later_usage.reported_model == usage.reported_model
-            ):
-                kept.append(later_usage)
+        if key in replaced:
+            continue
+        replaced.add(key)
+        rows = find_ai_model_calls([usage.project], resolved_at, now)
+        later_usages = find_deprecated_model_usages(rows, [usage.project], deprecations)
+        kept.extend(later for later in later_usages if _resolution_key(later) == key)
     return kept
+
+
+def _resolution_key(usage: DeprecatedModelUsage) -> tuple[int, str]:
+    return (usage.project.id, hash_fingerprint(build_fingerprint(usage.deprecation))[0])
 
 
 def get_severity(deprecation: Deprecation, today: date) -> tuple[PriorityLevel, str]:
