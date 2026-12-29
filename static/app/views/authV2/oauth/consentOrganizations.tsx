@@ -119,6 +119,7 @@ export function ConsentOrganizations({
             <LinkButton
               size="xs"
               variant="primary"
+              disabled={disabled}
               href={getSsoUrl(single.ssoLoginUrl, returnTo)}
               onClick={single.saveDraft}
             >

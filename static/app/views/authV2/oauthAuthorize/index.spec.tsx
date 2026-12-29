@@ -540,6 +540,20 @@ describe('OAuthAuthorize', () => {
         await screen.findByRole('button', {name: 'Continue with SSO'})
       ).toHaveAttribute('href', expect.stringContaining('/auth/login/secure/?next='));
       expect(screen.getByRole('button', {name: 'Authorize'})).toBeDisabled();
+
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        method: 'POST',
+        body: {},
+        asyncDelay: 100_000,
+      });
+      await userEvent.click(screen.getByRole('button', {name: 'Deny'}));
+      await waitFor(() =>
+        expect(screen.getByRole('button', {name: 'Continue with SSO'})).toHaveAttribute(
+          'aria-disabled',
+          'true'
+        )
+      );
     });
   });
 });
