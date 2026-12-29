@@ -1,4 +1,4 @@
-import {useCallback, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import {useNavigate} from 'react-router';
 import {useQuery, useMutation, useQueryClient} from '@tanstack/react-query';
 import {z} from 'zod';
@@ -14,7 +14,7 @@ import {LoadingError} from 'sentry/components/loadingError';
 import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {OrganizationsEditor} from 'sentry/components/tokenOrganizations/organizationsEditor';
-import {useTokenOrganizationOptions} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
+import {useHasTokenOrganizations} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
 import {t, tct} from 'sentry/locale';
 import type {InternalAppApiToken} from 'sentry/types/user';
 import {apiOptions} from 'sentry/utils/api/apiOptions';
@@ -24,6 +24,11 @@ import {fetchMutation} from 'sentry/utils/queryClient';
 import type {RequestError} from 'sentry/utils/requestError/requestError';
 import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
 import {useParams} from 'sentry/utils/useParams';
+import {
+  readStorageValue,
+  removeStorageValue,
+  writeStorageValue,
+} from 'sentry/utils/useSessionStorage';
 import {SettingsPageHeader} from 'sentry/views/settings/components/settingsPageHeader';
 import {TextBlock} from 'sentry/views/settings/components/text/textBlock';
 import {tokenPreview} from 'sentry/views/settings/organizationAuthTokens/tokenUtils';
@@ -52,7 +57,13 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
     [navigate]
   );
 
-  const {options: organizationOptions} = useTokenOrganizationOptions();
+  // Keeps an unsaved name while the user leaves to sign in. It's only for the return, not for
+  // later visits.
+  const draftKey = `personal-token-name:${token.id}`;
+  const [draftName] = useState(() => readStorageValue<string | null>(draftKey, null));
+  useEffect(() => removeStorageValue(draftKey), [draftKey]);
+
+  const hasTokenOrganizations = useHasTokenOrganizations();
   const [isEditingOrganizations, setIsEditingOrganizations] = useState(false);
   const saveOrganizations = async (organizationIds: string[]) => {
     await fetchMutation({
@@ -105,7 +116,7 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
 
   const form = useScrapsForm({
     ...defaultFormOptions,
-    defaultValues: {name: token.name},
+    defaultValues: {name: draftName ?? token.name},
     validators: {onDynamic: schema},
     onSubmit: async ({value}) => {
       // This saves only the name and leaves the page, which would drop the organizations.
@@ -145,18 +156,18 @@ function ApiTokenDetailsForm({token}: {token: InternalAppApiToken}) {
           <div>{token.scopes.toSorted().join(', ')}</div>
         </FieldGroup>
 
-        {organizationOptions && (
+        {hasTokenOrganizations && (
           <FieldGroup
             label={t('Organizations')}
             help={t('The organizations this token can access.')}
             hideControlState
           >
             <OrganizationsEditor
-              options={organizationOptions}
               organizationIds={token.organizationIds ?? null}
               storageKey={`token:${token.id}`}
               onSave={saveOrganizations}
               onEditingChange={setIsEditingOrganizations}
+              onLeave={() => writeStorageValue(draftKey, form.state.values.name)}
             />
           </FieldGroup>
         )}

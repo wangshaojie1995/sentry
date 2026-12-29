@@ -16,7 +16,7 @@ import {PanelHeader} from 'sentry/components/panels/panelHeader';
 import {PanelItem} from 'sentry/components/panels/panelItem';
 import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
 import {OrganizationsEditor} from 'sentry/components/tokenOrganizations/organizationsEditor';
-import {useTokenOrganizationOptions} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
+import {useHasTokenOrganizations} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
 import {t, tct} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
 import type {ApiApplication} from 'sentry/types/user';
@@ -45,7 +45,7 @@ export default function AccountAuthorizations() {
   const queryClient = useQueryClient();
 
   const {data, isPending, isError, refetch} = useQuery(authorizationsOptions);
-  const {options: organizationOptions} = useTokenOrganizationOptions();
+  const hasTokenOrganizations = useHasTokenOrganizations();
 
   if (isPending) {
     return <LoadingIndicator />;
@@ -128,10 +128,9 @@ export default function AccountAuthorizations() {
                         {authorization.organization.slug}
                       </DetailRow>
                     )}
-                    {organizationOptions && !authorization.organization && (
+                    {hasTokenOrganizations && !authorization.organization && (
                       <Container paddingTop="md">
                         <OrganizationsEditor
-                          options={organizationOptions}
                           organizationIds={authorization.organizationIds}
                           storageKey={`application:${authorization.id}`}
                           onSave={organizationIds =>

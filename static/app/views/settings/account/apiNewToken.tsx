@@ -23,7 +23,10 @@ import {
 } from 'sentry/components/tokenOrganizations/signInErrors';
 import {useOrganizationSelection} from 'sentry/components/tokenOrganizations/useOrganizationSelection';
 import {useSignInAgain} from 'sentry/components/tokenOrganizations/useSignInAgain';
-import {useTokenOrganizationOptions} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
+import {
+  useHasTokenOrganizations,
+  useTokenOrganizationOptions,
+} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
 import {
   ATTACHMENT_SENTRY_APP_PERMISSION,
   DISTRIBUTION_SENTRY_APP_PERMISSION,
@@ -151,7 +154,9 @@ export default function ApiNewToken() {
 
   const user = useUser();
   const {pathname, search} = useLocation();
-  const organizations = useTokenOrganizationOptions();
+  const organizations = useTokenOrganizationOptions({
+    isEnabled: useHasTokenOrganizations(),
+  });
   const selection = useOrganizationSelection({
     options: organizations.options ?? [],
     savedIds: null,

@@ -204,4 +204,50 @@ describe('ApiTokenDetails', () => {
     );
     expect(await screen.findByRole('button', {name: 'Save Changes'})).toBeInTheDocument();
   });
+
+  it('keeps an unsaved name while the user completes SSO', async () => {
+    ConfigStore.set('features', new Set(['api:token-organizations']));
+    MockApiClient.addMockResponse({
+      url: '/organizations/',
+      body: [
+        {id: '1', name: 'First', slug: 'first', ssoLoginUrl: null},
+        {id: '2', name: 'Second', slug: 'second', ssoLoginUrl: '/auth/login/second/'},
+      ],
+    });
+    MockApiClient.addMockResponse({
+      url: '/api-tokens/1/',
+      body: ApiTokenFixture({id: '1', name: 'token1', organizationIds: ['1']}),
+    });
+    const {unmount} = render(<ApiTokenDetails />, ROUTER_CONFIG);
+
+    await userEvent.type(await screen.findByRole('textbox', {name: /name/i}), '-new');
+    await userEvent.click(
+      await screen.findByRole('button', {name: 'Edit organizations'})
+    );
+    const sso = screen.getByRole('button', {name: 'Authorize Second with SSO'});
+    sso.addEventListener('click', event => event.preventDefault());
+    await userEvent.click(sso);
+    unmount();
+
+    render(<ApiTokenDetails />, ROUTER_CONFIG);
+    expect(await screen.findByRole('textbox', {name: /name/i})).toHaveValue('token1-new');
+  });
+
+  it('can retry when the organizations fail to load', async () => {
+    ConfigStore.set('features', new Set(['api:token-organizations']));
+    MockApiClient.addMockResponse({url: '/organizations/', statusCode: 500, body: {}});
+    MockApiClient.addMockResponse({
+      url: '/api-tokens/1/',
+      body: ApiTokenFixture({id: '1', name: 'token1', organizationIds: ['1']}),
+    });
+    render(<ApiTokenDetails />, ROUTER_CONFIG);
+
+    const retry = await screen.findByRole('button', {name: 'Retry'});
+    MockApiClient.addMockResponse({
+      url: '/organizations/',
+      body: [{id: '1', name: 'First', slug: 'first', ssoLoginUrl: null}],
+    });
+    await userEvent.click(retry);
+    expect(await screen.findByText('First')).toBeInTheDocument();
+  });
 });

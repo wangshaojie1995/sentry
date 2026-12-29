@@ -2,6 +2,8 @@ import {LinkButton} from '@sentry/scraps/button';
 import {Flex, Stack} from '@sentry/scraps/layout';
 import {Text} from '@sentry/scraps/text';
 
+import {LoadingError} from 'sentry/components/loadingError';
+import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {
   getSsoUrl,
   OrganizationPicker,
@@ -10,6 +12,7 @@ import {
   useOrganizationSelection,
   type OrganizationSelection,
 } from 'sentry/components/tokenOrganizations/useOrganizationSelection';
+import {useTokenOrganizationOptions} from 'sentry/components/tokenOrganizations/useTokenOrganizationOptions';
 import {t} from 'sentry/locale';
 
 import {OrganizationConsentCard} from './organizationConsentCard';
@@ -27,6 +30,7 @@ interface UseConsentOrganizationsOptions {
   consent: AuthorizationConsent | DeviceConsent | undefined;
   /** Changes when the user has to select an application's only organization again. */
   consentKey: string | undefined;
+  sessionKey: string;
   storageKey: string;
   userId: string | undefined;
 }
@@ -36,13 +40,20 @@ export function useConsentOrganizations({
   application,
   consent,
   consentKey,
+  sessionKey,
   storageKey,
   userId,
 }: UseConsentOrganizationsOptions) {
-  const available = consent?.tokenOrganizations;
+  const chosenBefore = consent?.tokenOrganizations;
+  const {options, isPending, isError, refetch} = useTokenOrganizationOptions({
+    isEnabled: !!chosenBefore,
+    sessionKey,
+  });
+  const loading = {isPending, isError, onRetry: refetch};
+  const isReady = !chosenBefore || !!options;
   const selection = useOrganizationSelection({
-    options: available?.options ?? [],
-    savedIds: available?.selectedIds ?? null,
+    options: options ?? [],
+    savedIds: chosenBefore?.selectedIds ?? null,
     storageKey,
     userId,
   });
@@ -53,11 +64,12 @@ export function useConsentOrganizations({
   );
 
   if (application?.requiresOrgLevelAccess) {
-    const ssoLoginUrl = available?.options.find(
+    const ssoLoginUrl = options?.find(
       option => option.id === organization?.id
     )?.ssoLoginUrl;
     const saveDraft = () => organization && selection.saveDraft([organization.id]);
     return {
+      loading,
       single: organization && {
         organization,
         organizations: consent?.organizationOptions ?? [],
@@ -65,16 +77,17 @@ export function useConsentOrganizations({
         saveDraft,
         ssoLoginUrl,
       },
-      canApprove: !!organization && !ssoLoginUrl,
+      canApprove: isReady && !!organization && !ssoLoginUrl,
       chosen: {selectedOrganizationId: organization?.id} as ChosenOrganizations,
       saveDraft,
     };
   }
 
   return {
-    selection: available ? selection : undefined,
-    canApprove: true,
-    chosen: (available
+    loading,
+    selection: chosenBefore ? selection : undefined,
+    canApprove: isReady,
+    chosen: (chosenBefore
       ? {organizationIds: selection.selectedIds}
       : {}) as ChosenOrganizations,
     saveDraft: () => selection.saveDraft(),
@@ -83,6 +96,8 @@ export function useConsentOrganizations({
 
 interface ConsentOrganizationsProps {
   disabled: boolean;
+  /** Loads the organizations to choose from, and the SSO that they need. */
+  loading: {isError: boolean; isPending: boolean; onRetry: () => void};
   returnTo: string;
   selection?: OrganizationSelection;
   /** The organization of an application that only gets one. */
@@ -97,10 +112,18 @@ interface ConsentOrganizationsProps {
 
 export function ConsentOrganizations({
   disabled,
+  loading,
   returnTo,
   selection,
   single,
 }: ConsentOrganizationsProps) {
+  if (loading.isError) {
+    return <LoadingError onRetry={loading.onRetry} />;
+  }
+  if (loading.isPending) {
+    return <LoadingIndicator />;
+  }
+
   if (single) {
     return (
       <Stack gap="sm">

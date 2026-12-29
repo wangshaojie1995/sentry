@@ -26,6 +26,7 @@ export default function OAuthAuthorize() {
     application: state.context?.application,
     consent: state.status === 'consent' ? state.consent : undefined,
     consentKey: state.status === 'consent' ? state.consent.transactionId : undefined,
+    sessionKey: state.sessionKey,
     storageKey: state.returnTo,
     userId: state.user?.id,
   });
@@ -84,6 +85,7 @@ export default function OAuthAuthorize() {
               <ConsentOrganizations
                 selection={organizations.selection}
                 single={organizations.single}
+                loading={organizations.loading}
                 returnTo={state.returnTo}
                 disabled={state.busy}
               />

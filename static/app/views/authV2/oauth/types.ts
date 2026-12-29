@@ -1,5 +1,3 @@
-import type {TokenOrganizationOption} from 'sentry/components/tokenOrganizations/types';
-
 export interface OAuthApplication {
   clientId: string;
   homepageUrl: string | null;
@@ -42,7 +40,6 @@ export interface OAuthOrganization {
 
 /** The organizations that an application's tokens can access. */
 interface ConsentOrganizations {
-  options: TokenOrganizationOption[];
   /** What the user chose before, or null when they haven't chosen yet. */
   selectedIds: string[] | null;
 }

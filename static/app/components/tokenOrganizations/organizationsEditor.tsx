@@ -7,6 +7,8 @@ import {Flex, Stack} from '@sentry/scraps/layout';
 import {Text} from '@sentry/scraps/text';
 import {toast} from '@sentry/scraps/toast';
 
+import {LoadingError} from 'sentry/components/loadingError';
+import {Placeholder} from 'sentry/components/placeholder';
 import {t} from 'sentry/locale';
 import {getRequestErrorUserMessage} from 'sentry/utils/requestError/getRequestErrorUserMessage';
 import {useUser} from 'sentry/utils/useUser';
@@ -17,17 +19,19 @@ import {isRecentSignInRequired, isSudoCanceled} from './signInErrors';
 import type {TokenOrganizationOption} from './types';
 import {hasOrganizationDraft, useOrganizationSelection} from './useOrganizationSelection';
 import {useSignInAgain} from './useSignInAgain';
+import {useTokenOrganizationOptions} from './useTokenOrganizationOptions';
 
 const MAX_SUMMARY_NAMES = 3;
 
 interface OrganizationsEditorProps {
   /** Saves the organizations. The editor closes when it resolves. */
   onSave: (organizationIds: string[]) => Promise<unknown>;
-  options: TokenOrganizationOption[];
   /** Null when it can access every organization of the user. */
   organizationIds: string[] | null;
   storageKey: string;
   onEditingChange?: (isEditing: boolean) => void;
+  /** Called before the user leaves the page to sign in. */
+  onLeave?: () => void;
 }
 
 /**
@@ -35,7 +39,8 @@ interface OrganizationsEditorProps {
  * them.
  */
 export function OrganizationsEditor(props: OrganizationsEditorProps) {
-  const {options, organizationIds, storageKey, onEditingChange} = props;
+  const {organizationIds, storageKey, onEditingChange} = props;
+  const {options, isError, refetch} = useTokenOrganizationOptions({isEnabled: true});
   const user = useUser();
   const [isEditing, setIsEditing] = useState(() =>
     hasOrganizationDraft(storageKey, user.id)
@@ -43,8 +48,21 @@ export function OrganizationsEditor(props: OrganizationsEditorProps) {
 
   useEffect(() => onEditingChange?.(isEditing), [isEditing, onEditingChange]);
 
+  if (isError) {
+    return <LoadingError onRetry={refetch} />;
+  }
+  if (!options) {
+    return <Placeholder height="26px" />;
+  }
+
   if (isEditing) {
-    return <OrganizationsForm {...props} onClose={() => setIsEditing(false)} />;
+    return (
+      <OrganizationsForm
+        {...props}
+        options={options}
+        onClose={() => setIsEditing(false)}
+      />
+    );
   }
 
   return (
@@ -63,11 +81,12 @@ export function OrganizationsEditor(props: OrganizationsEditorProps) {
 
 function OrganizationsForm({
   onClose,
+  onLeave,
   onSave,
   options,
   organizationIds,
   storageKey,
-}: OrganizationsEditorProps & {onClose: () => void}) {
+}: OrganizationsEditorProps & {onClose: () => void; options: TokenOrganizationOption[]}) {
   const user = useUser();
   const {pathname, search} = useLocation();
   const selection = useOrganizationSelection({
@@ -97,12 +116,14 @@ function OrganizationsForm({
         selection={selection}
         returnTo={`${pathname}${search}`}
         disabled={save.isPending}
+        onLeave={onLeave}
       />
       {isRecentSignInRequired(save.error) && (
         <SignInAgainAlert
           busy={signInAgain.isPending}
           onSignIn={() => {
             selection.saveDraft();
+            onLeave?.();
             signInAgain.mutate();
           }}
         />

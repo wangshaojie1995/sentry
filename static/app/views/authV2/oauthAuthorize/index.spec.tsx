@@ -439,11 +439,32 @@ describe('OAuthAuthorize', () => {
       {id: '2', name: 'Secure', slug: 'secure', ssoLoginUrl: '/auth/login/secure/'},
     ];
     const redirect = {stage: 'redirect', redirectUrl: 'https://example.com/callback'};
+    beforeEach(() => {
+      MockApiClient.addMockResponse({url: '/organizations/', body: options});
+    });
+
+    it('needs the organizations before it can be approved', async () => {
+      MockApiClient.addMockResponse({url: '/organizations/', statusCode: 500, body: {}});
+      MockApiClient.addMockResponse({
+        url: '/auth/oauth/authorize/',
+        body: OAuthConsentFixture({tokenOrganizations: {selectedIds: null}}),
+      });
+      render(<OAuthAuthorize />, {initialRouterConfig: {location}});
+
+      const retry = await screen.findByRole('button', {name: 'Retry'});
+      expect(screen.getByRole('button', {name: 'Authorize'})).toBeDisabled();
+      expect(screen.getByRole('button', {name: 'Deny'})).toBeEnabled();
+
+      MockApiClient.addMockResponse({url: '/organizations/', body: options});
+      await userEvent.click(retry);
+      expect(await screen.findByRole('checkbox', {name: 'Open'})).toBeChecked();
+      expect(await waitForAuthorization()).toBeEnabled();
+    });
 
     it('approves only the selected organizations', async () => {
       MockApiClient.addMockResponse({
         url: '/auth/oauth/authorize/',
-        body: OAuthConsentFixture({tokenOrganizations: {options, selectedIds: null}}),
+        body: OAuthConsentFixture({tokenOrganizations: {selectedIds: null}}),
       });
       const approve = MockApiClient.addMockResponse({
         url: '/auth/oauth/authorize/',
@@ -479,7 +500,7 @@ describe('OAuthAuthorize', () => {
         url: '/auth/oauth/authorize/',
         body: OAuthConsentFixture({
           hasExistingConsent: true,
-          tokenOrganizations: {options, selectedIds: ['2']},
+          tokenOrganizations: {selectedIds: ['2']},
         }),
       });
       const approve = MockApiClient.addMockResponse({
@@ -502,7 +523,7 @@ describe('OAuthAuthorize', () => {
     it('offers to sign in again without losing the request', async () => {
       MockApiClient.addMockResponse({
         url: '/auth/oauth/authorize/',
-        body: OAuthConsentFixture({tokenOrganizations: {options, selectedIds: null}}),
+        body: OAuthConsentFixture({tokenOrganizations: {selectedIds: null}}),
       });
       MockApiClient.addMockResponse({
         url: '/auth/oauth/authorize/',
@@ -531,7 +552,7 @@ describe('OAuthAuthorize', () => {
         url: '/auth/oauth/authorize/',
         body: OAuthConsentFixture({
           organizationOptions: [{id: '2', name: 'Secure', slug: 'secure'}],
-          tokenOrganizations: {options, selectedIds: null},
+          tokenOrganizations: {selectedIds: null},
         }),
       });
       render(<OAuthAuthorize />, {initialRouterConfig: {location}});

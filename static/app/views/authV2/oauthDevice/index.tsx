@@ -30,6 +30,7 @@ export default function OAuthDevice() {
     application: state.context?.application,
     consent: state.status === 'consent' ? state.consent : undefined,
     consentKey: state.status === 'consent' ? state.sessionKey : undefined,
+    sessionKey: state.sessionKey,
     storageKey: state.returnTo,
     userId: state.user?.id,
   });
@@ -121,6 +122,7 @@ export default function OAuthDevice() {
                 <ConsentOrganizations
                   selection={organizations.selection}
                   single={organizations.single}
+                  loading={organizations.loading}
                   returnTo={state.returnTo}
                   disabled={state.busy}
                 />

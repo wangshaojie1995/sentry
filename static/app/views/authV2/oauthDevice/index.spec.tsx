@@ -155,20 +155,21 @@ describe('OAuthDevice', () => {
         userCode: 'ABCD-EFGH',
       },
     });
-    const prepare = (ssoLoginUrl: string | null) =>
+    MockApiClient.addMockResponse({
+      url: '/auth/oauth/device/',
+      body: {
+        ...consent,
+        organizationOptions: organizations,
+        tokenOrganizations: {selectedIds: null},
+      },
+    });
+    const mockOptions = (ssoLoginUrl: string | null) =>
       MockApiClient.addMockResponse({
-        url: '/auth/oauth/device/',
-        body: {
-          ...consent,
-          organizationOptions: organizations,
-          tokenOrganizations: {
-            options: [
-              {...organizations[0], ssoLoginUrl: null},
-              {...organizations[1], ssoLoginUrl},
-            ],
-            selectedIds: null,
-          },
-        },
+        url: '/organizations/',
+        body: [
+          {...organizations[0], ssoLoginUrl: null},
+          {...organizations[1], ssoLoginUrl},
+        ],
       });
     const approve = MockApiClient.addMockResponse({
       url: '/auth/oauth/device/',
@@ -176,7 +177,7 @@ describe('OAuthDevice', () => {
       body: {stage: 'approved'},
     });
 
-    prepare('/auth/login/secure/');
+    mockOptions('/auth/login/secure/');
     const {unmount} = render(<OAuthDevice />, {initialRouterConfig: {location}});
     await userEvent.click(await screen.findByRole('button', {name: 'Change'}));
     await userEvent.click(await screen.findByRole('option', {name: /Secure/}));
@@ -185,7 +186,7 @@ describe('OAuthDevice', () => {
     await userEvent.click(sso);
     unmount();
 
-    prepare(null);
+    mockOptions(null);
     render(<OAuthDevice />, {initialRouterConfig: {location}});
     await userEvent.click(await waitForAuthorization());
 
@@ -218,11 +219,12 @@ describe('OAuthDevice', () => {
       body: {
         ...consent,
         organizationOptions: organizations,
-        tokenOrganizations: {
-          options: organizations.map(org => ({...org, ssoLoginUrl: null})),
-          selectedIds: null,
-        },
+        tokenOrganizations: {selectedIds: null},
       },
+    });
+    MockApiClient.addMockResponse({
+      url: '/organizations/',
+      body: organizations.map(org => ({...org, ssoLoginUrl: null})),
     });
     MockApiClient.addMockResponse({
       url: '/auth/oauth/device/',
