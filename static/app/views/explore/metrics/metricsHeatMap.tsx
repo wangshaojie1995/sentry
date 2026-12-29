@@ -5,12 +5,13 @@ import {Container, Flex} from '@sentry/scraps/layout';
 import {Text} from '@sentry/scraps/text';
 
 import {ChartLayersControl} from 'sentry/components/charts/chartLayersControl';
-import {useConfidenceLayer} from 'sentry/components/charts/useConfidenceLayer';
+import {useChartLayers} from 'sentry/components/charts/useChartLayers';
 import {LoadingIndicator} from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
 import {getUtcDateString} from 'sentry/utils/dates';
 import {DiscoverDatasets} from 'sentry/utils/discover/types';
 import {pageFilterParsers} from 'sentry/utils/url/pageFilterParsers';
+import {useChartInterval} from 'sentry/utils/useChartInterval';
 import {WidgetLoadingPanel} from 'sentry/views/dashboards/widgets/common/widgetLoadingPanel';
 import {
   HeatMapWidgetVisualization,
@@ -68,10 +69,13 @@ export function MetricsHeatMap({
   const {series: heatMapSeries, isPending, isPartial, isFetching, error} = heatMapData;
   const heatMap = heatMapSeries ? new HeatMap(heatMapSeries) : null;
 
-  const confidence = useConfidenceLayer({
+  const [interval] = useChartInterval();
+  const {layerControl, showConfidence} = useChartLayers({
     dataset: DiscoverDatasets.TRACEMETRICS,
-    hasLowConfidence: heatMap?.hasLowConfidence ?? false,
+    interval,
+    plottables: heatMap ? [heatMap] : [],
     source: 'explore',
+    visualization: 'heatMap',
   });
 
   const aggregate = visualize.yAxis;
@@ -135,7 +139,7 @@ export function MetricsHeatMap({
         <HeatMapWidgetVisualization
           plottables={[heatMap]}
           onZoom={handleZoom}
-          showConfidence={confidence.showConfidence}
+          showConfidence={showConfidence}
         />
         {isFetching || isPending ? <LoadingOverlay /> : null}
       </Container>
@@ -159,12 +163,7 @@ export function MetricsHeatMap({
         Title={<Widget.WidgetTitle title={chartTitle} />}
         Actions={
           <Fragment>
-            {confidence.layer ? (
-              <ChartLayersControl
-                layers={[confidence.layer]}
-                onChange={confidence.onLayerChange}
-              />
-            ) : null}
+            {layerControl ? <ChartLayersControl {...layerControl} /> : null}
             {actions}
           </Fragment>
         }

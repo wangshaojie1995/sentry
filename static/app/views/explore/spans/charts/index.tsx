@@ -18,7 +18,6 @@ import {Tooltip} from '@sentry/scraps/tooltip';
 
 import {ChartLayersControl} from 'sentry/components/charts/chartLayersControl';
 import {useChartLayers} from 'sentry/components/charts/useChartLayers';
-import {useConfidenceLayer} from 'sentry/components/charts/useConfidenceLayer';
 import {DroppedDataFilterNote} from 'sentry/components/droppedData/droppedDataFilterNote';
 import {DroppedDataLLMContext} from 'sentry/components/droppedData/droppedDataLLMContext';
 import {usePageFilters} from 'sentry/components/pageFilters/usePageFilters';
@@ -34,6 +33,7 @@ import {useChartInterval} from 'sentry/utils/useChartInterval';
 import {useDismissAlert} from 'sentry/utils/useDismissAlert';
 import {useOrganization} from 'sentry/utils/useOrganization';
 import {WidgetSyncContextProvider} from 'sentry/views/dashboards/contexts/widgetSyncContext';
+import type {HeatMap} from 'sentry/views/dashboards/widgets/heatMapWidget/plottables/heatMap';
 import {plottablesCanBeVisualized} from 'sentry/views/dashboards/widgets/plottablesCanBeVisualized';
 import {TimeSeriesWidgetVisualization} from 'sentry/views/dashboards/widgets/timeSeriesWidget/timeSeriesWidgetVisualization';
 import {Widget} from 'sentry/views/dashboards/widgets/widget/widget';
@@ -374,6 +374,7 @@ function Chart({
   );
 
   const plottables = useChartInfosPlottables(chartInfos);
+  const [heatMapPlottables, setHeatMapPlottables] = useState<HeatMap[] | null>(null);
 
   const hasAnomalyDetection =
     organization.features.includes('explore-anomaly-detection') &&
@@ -392,18 +393,10 @@ function Chart({
         : undefined,
       dataset,
       interval: chartInterval,
-      plottables,
+      plottables: isHeatMap ? (heatMapPlottables ?? []) : plottables,
       source: 'explore',
-      enabled: !isHeatMap,
+      visualization: isHeatMap ? 'heatMap' : 'timeSeries',
     });
-
-  const [hasLowConfidenceHeatMap, setHasLowConfidenceHeatMap] = useState(false);
-  const heatMapConfidence = useConfidenceLayer({
-    dataset,
-    hasLowConfidence: hasLowConfidenceHeatMap,
-    source: 'explore',
-    enabled: isHeatMap,
-  });
 
   const anomaliesResult = useAnomalies({
     // Wait for the final result, so a faster, less accurate one isn't sent to Seer
@@ -542,12 +535,6 @@ function Chart({
         </InfoText>
       ) : null}
       {layerControl ? <ChartLayersControl {...layerControl} /> : null}
-      {heatMapConfidence.layer ? (
-        <ChartLayersControl
-          layers={[heatMapConfidence.layer]}
-          onChange={heatMapConfidence.onLayerChange}
-        />
-      ) : null}
       <Tooltip
         title={
           isHeatMap
@@ -647,8 +634,8 @@ function Chart({
                 outlierCutoff !== OUTLIERS_OFF && heatMapOutlierBound.isPending
               }
               samplingMode={samplingMode}
-              showConfidence={heatMapConfidence.showConfidence}
-              onHasLowConfidenceChange={setHasLowConfidenceHeatMap}
+              showConfidence={showConfidence}
+              onPlottablesChange={setHeatMapPlottables}
             />
           ) : (
             <ChartVisualization

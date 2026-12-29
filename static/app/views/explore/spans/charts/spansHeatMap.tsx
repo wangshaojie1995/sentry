@@ -83,10 +83,10 @@ export function isSpansHeatMap(visualize: Visualize, organization: Organization)
 interface SpansHeatMapProps {
   chartIndex: number;
   /**
-   * Reports whether the loaded heat map has low confidence data, so the chart's
-   * header can offer the Confidence layer.
+   * Reports the loaded heat map, so the chart's header can offer the layers
+   * that apply to it.
    */
-  onHasLowConfidenceChange: (hasLowConfidence: boolean) => void;
+  onPlottablesChange: (plottables: HeatMap[] | null) => void;
   query: string;
   showConfidence: boolean;
   yAxis: SpansHeatMapYAxis;
@@ -101,7 +101,7 @@ interface SpansHeatMapProps {
 
 export function SpansHeatMap({
   chartIndex,
-  onHasLowConfidenceChange,
+  onPlottablesChange,
   query,
   showConfidence,
   yAxis,
@@ -198,10 +198,9 @@ export function SpansHeatMap({
     [data]
   );
 
-  const hasLowConfidence = plottables?.[0].hasLowConfidence ?? false;
   useEffect(() => {
-    onHasLowConfidenceChange(hasLowConfidence);
-  }, [hasLowConfidence, onHasLowConfidenceChange]);
+    onPlottablesChange(plottables);
+  }, [plottables, onPlottablesChange]);
 
   // Each selection action has to land in a single URL write, a separate query
   // params write would race and clobber the other changes.
