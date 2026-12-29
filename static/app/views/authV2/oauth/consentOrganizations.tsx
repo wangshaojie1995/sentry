@@ -105,7 +105,7 @@ export function ConsentOrganizations({
     return (
       <Stack gap="sm">
         <Text as="p" size="sm" variant="muted" align="left">
-          {t('With access only to…')}
+          {t('With access to…')}
         </Text>
         <OrganizationConsentCard
           organization={single.organization}
@@ -137,7 +137,7 @@ export function ConsentOrganizations({
   return (
     <Stack gap="sm">
       <Text as="p" size="sm" variant="muted" align="left">
-        {t('With access only to…')}
+        {t('With access to…')}
       </Text>
       <OrganizationPicker selection={selection} returnTo={returnTo} disabled={disabled} />
     </Stack>
