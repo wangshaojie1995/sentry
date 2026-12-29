@@ -51,7 +51,8 @@ describe('HeatMap', () => {
     {confidences: [undefined, null], expected: 'full'},
     {confidences: ['high', null], expected: 'high'},
     {confidences: ['high', 'low'], expected: 'mixed'},
-    {confidences: ['low', null], expected: 'low'},
+    {confidences: ['low', null], expected: 'mixed'},
+    {confidences: ['low', 'low'], expected: 'low'},
   ] as const)(
     'has $expected confidence when its cells have $confidences',
     ({confidences, expected}) => {

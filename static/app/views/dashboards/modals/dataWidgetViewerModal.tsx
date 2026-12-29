@@ -1,4 +1,4 @@
-import {Fragment, memo, useCallback, useEffect, useMemo, useState} from 'react';
+import {Fragment, memo, useCallback, useEffect, useId, useMemo, useState} from 'react';
 import {useLocation, useNavigate, useNavigationType} from 'react-router';
 import {css, useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
@@ -8,6 +8,7 @@ import moment from 'moment-timezone';
 import {createLoader, parseAsString} from 'nuqs';
 
 import {Alert} from '@sentry/scraps/alert';
+import {BoundaryContextProvider} from '@sentry/scraps/boundaryContext';
 import {Button, LinkButton} from '@sentry/scraps/button';
 import {InfoTip} from '@sentry/scraps/info';
 import {Container, Flex, Grid, Stack} from '@sentry/scraps/layout';
@@ -255,6 +256,7 @@ export function DataWidgetViewerModal(props: Props) {
     queryPriority,
     widgetInterval,
   } = props;
+  const bodyId = useId();
   const {selection} = usePageFilters();
   const theme = useTheme();
   const location = useLocation();
@@ -579,7 +581,6 @@ export function DataWidgetViewerModal(props: Props) {
                 <Flex justify="end">
                   <ChartLayersControl
                     triggerLabel="title"
-                    position="bottom-end"
                     {...chartLayers.layerControl}
                   />
                 </Flex>
@@ -682,36 +683,39 @@ export function DataWidgetViewerModal(props: Props) {
   return (
     <SavedDashboardQueryPriorityProvider priority={queryPriority}>
       <Header title={widget.title} description={widget.description} />
-      <Body>
-        {widget.displayType === DisplayType.AGENTS_TRACES_TABLE ? (
-          <Stack height="100%">
-            <Stack overflowY="auto" flexShrink={0} maxHeight="50%">
+      {/* The body clips menus, so they have to fit in it rather than in the page */}
+      <BoundaryContextProvider value={bodyId}>
+        <Body id={bodyId}>
+          {widget.displayType === DisplayType.AGENTS_TRACES_TABLE ? (
+            <Stack height="100%">
+              <Stack overflowY="auto" flexShrink={0} maxHeight="50%">
+                {chartAndFilters}
+              </Stack>
+              <AgentsTracesTableWidgetVisualization
+                limit={FULL_TABLE_ITEM_LIMIT}
+                tableWidths={widget.tableWidths}
+                dashboardFilters={dashboardFilters}
+              />
+            </Stack>
+          ) : shouldRenderTable ? (
+            <WidgetViewerQueries
+              cursor={cursor ?? undefined}
+              dashboardFilters={dashboardFilters}
+              modalSelection={modalSelection}
+              onIssuesDataFetched={onIssuesDataFetched}
+              tableWidget={tableWidget}
+              widget={widget}
+              widgetInterval={widgetInterval}
+            >
+              {renderTable}
+            </WidgetViewerQueries>
+          ) : (
+            <Stack height="100%" overflowY="auto">
               {chartAndFilters}
             </Stack>
-            <AgentsTracesTableWidgetVisualization
-              limit={FULL_TABLE_ITEM_LIMIT}
-              tableWidths={widget.tableWidths}
-              dashboardFilters={dashboardFilters}
-            />
-          </Stack>
-        ) : shouldRenderTable ? (
-          <WidgetViewerQueries
-            cursor={cursor ?? undefined}
-            dashboardFilters={dashboardFilters}
-            modalSelection={modalSelection}
-            onIssuesDataFetched={onIssuesDataFetched}
-            tableWidget={tableWidget}
-            widget={widget}
-            widgetInterval={widgetInterval}
-          >
-            {renderTable}
-          </WidgetViewerQueries>
-        ) : (
-          <Stack height="100%" overflowY="auto">
-            {chartAndFilters}
-          </Stack>
-        )}
-      </Body>
+          )}
+        </Body>
+      </BoundaryContextProvider>
       <Footer>
         <Flex align="center" justify="between" gap="md" flex="1">
           {renderTotalResults(totalResults, widget.widgetType)}

@@ -50,16 +50,14 @@ export class HeatMap implements HeatMapPlottable {
   }
 
   get confidence(): PlottableConfidence {
-    const extrapolated = this.heatMapSeries.values.filter(item =>
-      defined(item.confidence)
-    );
-    if (extrapolated.length === 0) {
-      return 'full';
+    const values = this.heatMapSeries.values.filter(item => item.zAxis !== null);
+    const lowCount = values.filter(isLowConfidenceHeatMapItem).length;
+
+    if (lowCount > 0) {
+      return lowCount === values.length ? 'low' : 'mixed';
     }
-    if (extrapolated.every(isLowConfidenceHeatMapItem)) {
-      return 'low';
-    }
-    return extrapolated.some(isLowConfidenceHeatMapItem) ? 'mixed' : 'high';
+
+    return values.some(item => defined(item.confidence)) ? 'high' : 'full';
   }
 
   get yAxisValueType(): PlottableTimeSeriesValueType {

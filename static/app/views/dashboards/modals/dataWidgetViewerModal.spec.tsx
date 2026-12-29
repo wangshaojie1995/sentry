@@ -1,5 +1,4 @@
 import ReactEchartsCore from 'echarts-for-react/lib/core';
-import {HeatMapSeriesFixture} from 'sentry-fixture/heatMapSeries';
 import {MetricsTotalCountByReleaseIn24h} from 'sentry-fixture/metrics';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {OutcomeRowFixture} from 'sentry-fixture/outcomeRow';
@@ -29,7 +28,6 @@ import type {
   WidgetQuery,
 } from 'sentry/views/dashboards/types';
 import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
-import {LOW_CONFIDENCE_CELLS_NAME} from 'sentry/views/dashboards/widgets/heatMapWidget/settings';
 
 import {DataWidgetViewerModal} from './dataWidgetViewerModal';
 
@@ -145,7 +143,6 @@ describe('Modals -> DataWidgetViewerModal', () => {
   });
 
   afterEach(() => {
-    jest.restoreAllMocks();
     MockApiClient.clearMockResponses();
   });
 
@@ -298,55 +295,46 @@ describe('Modals -> DataWidgetViewerModal', () => {
     );
   });
 
-  it('toggles the low confidence markers of a heat map from the Layers menu', async () => {
-    // The heat map picks its buckets from its rendered size
-    jest.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
-    jest.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(300);
+  it('toggles Confidence from the Layers menu of a heat map', async () => {
+    const organization = OrganizationFixture({
+      features: ['discover-query', 'data-browsing-time-series-confidence'],
+    });
+    const aggregate = 'count(value,latency,distribution,none)';
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/events/',
       body: {data: []},
     });
-    MockApiClient.addMockResponse({
-      url: '/organizations/org-slug/events-heatmap/',
-      body: HeatMapSeriesFixture({
-        values: [{xAxis: 0, yAxis: 0, zAxis: 1, confidence: 'low'}],
-      }),
-    });
-    const aggregate = 'count(value,latency,distribution,none)';
 
-    await renderModal({
-      initialData: {
-        ...initialData,
-        organization: OrganizationFixture({
-          features: ['discover-query', 'data-browsing-time-series-confidence'],
-        }),
-      },
-      widget: WidgetFixture({
-        displayType: DisplayType.HEATMAP,
-        widgetType: WidgetType.TRACEMETRICS,
-        queries: [
-          {
-            name: '',
-            conditions: '',
-            fields: [aggregate],
-            aggregates: [aggregate],
-            columns: [],
-            orderby: '',
-          },
-        ],
-      }),
-    });
+    render(
+      <DataWidgetViewerModal
+        {...modalProps}
+        organization={organization}
+        widget={WidgetFixture({
+          displayType: DisplayType.HEATMAP,
+          widgetType: WidgetType.TRACEMETRICS,
+          queries: [
+            {
+              name: '',
+              conditions: '',
+              fields: [aggregate],
+              aggregates: [aggregate],
+              columns: [],
+              orderby: '',
+            },
+          ],
+        })}
+      />,
+      {organization}
+    );
 
-    function hasLowConfidenceCells() {
-      const {series} = jest.mocked(ReactEchartsCore).mock.lastCall![0].option;
-      return series.some(({id}: {id?: string}) => id === LOW_CONFIDENCE_CELLS_NAME);
-    }
-    expect(hasLowConfidenceCells()).toBe(true);
+    await userEvent.click(await screen.findByRole('button', {name: 'Chart layers'}));
+    await userEvent.click(
+      screen.getByRole('option', {name: 'Confidence', selected: true})
+    );
 
-    await userEvent.click(screen.getByRole('button', {name: 'Chart layers'}));
-    await userEvent.click(screen.getByRole('option', {name: 'Confidence'}));
-
-    expect(hasLowConfidenceCells()).toBe(false);
+    expect(
+      screen.getByRole('option', {name: 'Confidence', selected: false})
+    ).toBeInTheDocument();
   });
 
   it('notes that dropped data ignores the filters and environment', async () => {

@@ -33,7 +33,6 @@ import {useChartInterval} from 'sentry/utils/useChartInterval';
 import {useDismissAlert} from 'sentry/utils/useDismissAlert';
 import {useOrganization} from 'sentry/utils/useOrganization';
 import {WidgetSyncContextProvider} from 'sentry/views/dashboards/contexts/widgetSyncContext';
-import type {HeatMap} from 'sentry/views/dashboards/widgets/heatMapWidget/plottables/heatMap';
 import {plottablesCanBeVisualized} from 'sentry/views/dashboards/widgets/plottablesCanBeVisualized';
 import {TimeSeriesWidgetVisualization} from 'sentry/views/dashboards/widgets/timeSeriesWidget/timeSeriesWidgetVisualization';
 import {Widget} from 'sentry/views/dashboards/widgets/widget/widget';
@@ -91,6 +90,7 @@ import type {SortedTimeSeries} from 'sentry/views/insights/common/queries/useSor
 
 import {ConfidenceFooter} from './confidenceFooter';
 import {getSpansHeatMapYAxis, isSpansHeatMap, SpansHeatMap} from './spansHeatMap';
+import {useSpansHeatMap} from './useSpansHeatMap';
 import {
   OUTLIER_CUTOFFS,
   useSpansHeatMapOutlierBound,
@@ -349,6 +349,25 @@ function Chart({
   const [outlierCutoff, setOutlierCutoff] = useState<OutlierCutoff | typeof OUTLIERS_OFF>(
     OUTLIER_CUTOFFS[0]
   );
+  const appliedOutlierCutoff =
+    outlierCutoff === OUTLIERS_OFF ||
+    heatMapOutlierBound.isPending ||
+    defined(heatMapOutlierBound.bounds[outlierCutoff])
+      ? outlierCutoff
+      : OUTLIERS_OFF;
+  const heatMapYBounds =
+    isHeatMap && appliedOutlierCutoff !== OUTLIERS_OFF
+      ? heatMapOutlierBound.bounds[appliedOutlierCutoff]
+      : undefined;
+  const heatMap = useSpansHeatMap({
+    // Wait for the bounds, so the heat map isn't fetched twice
+    enabled:
+      isHeatMap && !(outlierCutoff !== OUTLIERS_OFF && heatMapOutlierBound.isPending),
+    query,
+    samplingMode,
+    yAxis: heatMapYAxis,
+    yBounds: heatMapYBounds,
+  });
   const chartHeight = visualize.visible
     ? organization.features.includes('explore-dev-features')
       ? DEV_CHART_HEIGHT
@@ -374,7 +393,6 @@ function Chart({
   );
 
   const plottables = useChartInfosPlottables(chartInfos);
-  const [heatMapPlottables, setHeatMapPlottables] = useState<HeatMap[] | null>(null);
 
   const hasAnomalyDetection =
     organization.features.includes('explore-anomaly-detection') &&
@@ -393,7 +411,7 @@ function Chart({
         : undefined,
       dataset,
       interval: chartInterval,
-      plottables: isHeatMap ? (heatMapPlottables ?? []) : plottables,
+      plottables: isHeatMap ? (heatMap.plottables ?? []) : plottables,
       source: 'explore',
       visualization: isHeatMap ? 'heatMap' : 'timeSeries',
     });
@@ -452,16 +470,6 @@ function Chart({
         );
         return reason ? [{yAxis: info.yAxis, reason}] : [];
       });
-  const appliedOutlierCutoff =
-    outlierCutoff === OUTLIERS_OFF ||
-    heatMapOutlierBound.isPending ||
-    defined(heatMapOutlierBound.bounds[outlierCutoff])
-      ? outlierCutoff
-      : OUTLIERS_OFF;
-  const heatMapYBounds =
-    isHeatMap && appliedOutlierCutoff !== OUTLIERS_OFF
-      ? heatMapOutlierBound.bounds[appliedOutlierCutoff]
-      : undefined;
   const outlierCutoffOptions: Array<SelectOption<OutlierCutoff | typeof OUTLIERS_OFF>> = [
     {value: OUTLIERS_OFF, label: t('Show all')},
     ...OUTLIER_CUTOFFS.map(cutoff => {
@@ -627,15 +635,11 @@ function Chart({
           (isHeatMap && defined(heatMapYAxis) ? (
             <SpansHeatMap
               chartIndex={index}
+              heatMap={heatMap}
               query={query}
               yAxis={heatMapYAxis}
-              yBounds={heatMapYBounds}
-              isYBoundsPending={
-                outlierCutoff !== OUTLIERS_OFF && heatMapOutlierBound.isPending
-              }
               samplingMode={samplingMode}
               showConfidence={showConfidence}
-              onPlottablesChange={setHeatMapPlottables}
             />
           ) : (
             <ChartVisualization

@@ -265,7 +265,7 @@ function HeatmapMeasuredArea({
   );
 
   return (
-    <Container ref={chartAreaRef} height="100%" minHeight="0" width="100%">
+    <Container ref={chartAreaRef} height="100%" width="100%">
       {children({
         widgetInterval: bucketDimensions?.interval,
         yBuckets: bucketDimensions?.yBuckets,
